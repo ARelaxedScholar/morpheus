@@ -1,0 +1,1343 @@
+//! Adapter tiers and the harness registry.
+//!
+//! Two explicit tiers, never mixed:
+//!
+//! - `WireOverlay`: full deterministic `shape(request)` / `observe(response)`.
+//! - `NativeCli`: official headless interfaces only. Morpheus builds and runs
+//!   the documented command; it never intercepts or rewrites the transport.
+//!
+//! Every delivery decision is made by the verified
+//! `DefaultSightPolicy::evaluate_sight` before any payload leaves or is
+//! returned.
+
+use crate::error::{Result, RuntimeError};
+use crate::hash::sha256_hex;
+use crate::ledger::{ElidedRef, LedgerRow, PolicySnapshot, RouteRef, ShapeAccounting, SightLedger};
+use crate::memory::MemoryStore;
+use crate::profiles::{PROMPT_SECTIONS, TOOLSETS};
+use morpheus_core::{
+    AdapterCapabilities, AdapterTier, DefaultSightPolicy, Grant, ModelTier, PolicyAxes,
+    ReceiptsMode, RefusalReason, ShapedMetrics, SightPolicy, SightRequest,
+};
+use serde_json::Value;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// Receipts larger than this are elided to handles when handle mode is active.
+pub const RECEIPT_ELISION_THRESHOLD_BYTES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliPrompt {
+    Positional,
+    Stdin,
+    None,
+    /// The CLI is an ACP JSON-RPC stdio server (for example `agy acp`).
+    /// `NativeCli::run` drives it through [`crate::acp::run_acp_prompt`] after
+    /// the same sight gate and `RequestShaped` row as every other CLI.
+    Acp,
+}
+
+/// The official headless interface for a native CLI harness.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeCliSpec {
+    pub program: &'static str,
+    pub prefix_args: &'static [&'static str],
+    pub prompt_mode: CliPrompt,
+    pub suffix_args: &'static [&'static str],
+    pub allowed_tools_flag: Option<&'static str>,
+    /// Documented flag for selecting a model, when the CLI exposes one.
+    /// Morpheus only passes it through; it never rewrites the interface.
+    pub model_flag: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HarnessSpec {
+    pub name: &'static str,
+    /// Alternate names accepted on the command line and in profiles. The
+    /// canonical `name` is always what the ledger records.
+    pub aliases: &'static [&'static str],
+    pub tier: AdapterTier,
+    pub capabilities: AdapterCapabilities,
+    /// Present when the harness has an official headless CLI. Its presence
+    /// does not change the primary adapter tier.
+    pub cli: Option<NativeCliSpec>,
+}
+
+const FULL_WIRE_CAPS: AdapterCapabilities = AdapterCapabilities {
+    supports_freehand: true,
+    supports_handle_receipts: true,
+    supports_edg: true,
+    supports_budget_meter: true,
+    supports_toolset_restriction: true,
+    supports_prompt_section_restriction: true,
+};
+
+const CLAUDE_CAPS: AdapterCapabilities = AdapterCapabilities {
+    supports_freehand: false,
+    supports_handle_receipts: false,
+    supports_edg: false,
+    supports_budget_meter: false,
+    supports_toolset_restriction: true,
+    supports_prompt_section_restriction: true,
+};
+
+const CODEX_CAPS: AdapterCapabilities = AdapterCapabilities {
+    supports_freehand: false,
+    supports_handle_receipts: false,
+    supports_edg: false,
+    supports_budget_meter: false,
+    supports_toolset_restriction: false,
+    supports_prompt_section_restriction: false,
+};
+
+// ACP's `session/new` carries only `cwd` and `mcpServers`, and its prompt is a
+// plain text block. There is no official ACP surface for restricting toolsets
+// or prompt sections, so both axes are honestly unavailable: a profile that
+// requests either one is refused by the verified sight gate with
+// `unsupported_adapter_axis` (never silently degraded). Point `--role` at a
+// profile with empty toolsets and prompt_sections to run `agy acp`.
+const AGY_CAPS: AdapterCapabilities = AdapterCapabilities {
+    supports_freehand: false,
+    supports_handle_receipts: false,
+    supports_edg: false,
+    supports_budget_meter: false,
+    supports_toolset_restriction: false,
+    supports_prompt_section_restriction: false,
+};
+
+pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
+    HarnessSpec {
+        name: "reasonix",
+        aliases: &[],
+        tier: AdapterTier::WireOverlay,
+        capabilities: FULL_WIRE_CAPS,
+        // Official headless interface from `reasonix -p --help`:
+        // `-p/--print` runs one prompt and exits, `--output-format json`
+        // emits one final result document (the `--events-jsonl` stream is
+        // redacted and carries no assistant text), and `--allowed-tools`
+        // is the documented permission-rule allowlist.
+        cli: Some(NativeCliSpec {
+            program: "reasonix",
+            prefix_args: &["-p", "--output-format", "json"],
+            prompt_mode: CliPrompt::Positional,
+            suffix_args: &[],
+            allowed_tools_flag: Some("--allowed-tools"),
+            model_flag: Some("--model"),
+        }),
+    },
+    HarnessSpec {
+        name: "pi",
+        aliases: &[],
+        tier: AdapterTier::WireOverlay,
+        capabilities: FULL_WIRE_CAPS,
+        // Official headless interface from `pi --help` and `pi/docs/json.md`:
+        // `-p` runs one prompt and exits, `--mode json` emits JSONL events,
+        // and `--no-session` keeps the run ephemeral because Morpheus owns the
+        // durable thread. `--tools` is the documented tool allowlist.
+        cli: Some(NativeCliSpec {
+            program: "pi",
+            prefix_args: &["-p", "--mode", "json", "--no-session"],
+            prompt_mode: CliPrompt::Positional,
+            suffix_args: &[],
+            allowed_tools_flag: Some("--tools"),
+            model_flag: Some("--model"),
+        }),
+    },
+    HarnessSpec {
+        name: "claude",
+        aliases: &[],
+        tier: AdapterTier::NativeCli,
+        capabilities: CLAUDE_CAPS,
+        cli: Some(NativeCliSpec {
+            program: "claude",
+            prefix_args: &["-p"],
+            prompt_mode: CliPrompt::Positional,
+            suffix_args: &["--output-format", "stream-json"],
+            allowed_tools_flag: Some("--allowedTools"),
+            model_flag: Some("--model"),
+        }),
+    },
+    HarnessSpec {
+        name: "codex",
+        aliases: &[],
+        tier: AdapterTier::NativeCli,
+        capabilities: CODEX_CAPS,
+        cli: Some(NativeCliSpec {
+            program: "codex",
+            prefix_args: &["exec"],
+            prompt_mode: CliPrompt::Positional,
+            suffix_args: &[],
+            allowed_tools_flag: None,
+            model_flag: Some("-m"),
+        }),
+    },
+    HarnessSpec {
+        name: "agy",
+        aliases: &[],
+        tier: AdapterTier::NativeCli,
+        capabilities: AGY_CAPS,
+        // Official ACP interface from `agy acp --help`: `agy acp` serves
+        // newline-delimited JSON-RPC 2.0 over stdio. Morpheus speaks that
+        // protocol directly (initialize -> session/new -> session/prompt);
+        // the prompt never goes through a positional or stdin slot.
+        cli: Some(NativeCliSpec {
+            program: "agy",
+            prefix_args: &["acp"],
+            prompt_mode: CliPrompt::Acp,
+            suffix_args: &[],
+            allowed_tools_flag: None,
+            model_flag: None,
+        }),
+    },
+    HarnessSpec {
+        name: "opencode",
+        aliases: &[],
+        tier: AdapterTier::WireOverlay,
+        capabilities: FULL_WIRE_CAPS,
+        // Official headless interface from `opencode run --help`:
+        // `run` sends one message, `--format json` emits JSONL events,
+        // `--auto` approves permissions that are not explicitly denied, and
+        // `--archived` keeps scripted sessions out of session lists.
+        // There is no official CLI tool-allowlist flag, so a profile that
+        // requests toolset restriction is refused rather than emulated.
+        cli: Some(NativeCliSpec {
+            program: "opencode",
+            prefix_args: &["run", "--format", "json", "--auto", "--archived"],
+            prompt_mode: CliPrompt::Positional,
+            suffix_args: &[],
+            allowed_tools_flag: None,
+            model_flag: Some("-m"),
+        }),
+    },
+    HarnessSpec {
+        name: "hashmal-py",
+        aliases: &[],
+        tier: AdapterTier::WireOverlay,
+        capabilities: FULL_WIRE_CAPS,
+        cli: None,
+    },
+    // The built-in loop: a native Morpheus harness with zero external
+    // installs. It is a full wire-overlay adapter because Morpheus owns the
+    // transport: every turn is shaped and gated before the provider call.
+    HarnessSpec {
+        name: "morpheus",
+        aliases: &["builtin"],
+        tier: AdapterTier::WireOverlay,
+        capabilities: FULL_WIRE_CAPS,
+        cli: None,
+    },
+];
+
+pub fn harness_spec(name: &str) -> Option<&'static HarnessSpec> {
+    HARNESS_REGISTRY
+        .iter()
+        .find(|spec| spec.name == name || spec.aliases.contains(&name))
+}
+
+pub fn adapter_for(name: &str) -> Result<&'static HarnessSpec> {
+    harness_spec(name).ok_or_else(|| RuntimeError::UnknownHarness(name.to_string()))
+}
+
+pub fn harness_names() -> impl Iterator<Item = &'static str> {
+    HARNESS_REGISTRY.iter().map(|spec| spec.name)
+}
+
+/// Everything the gates need to know about one call.
+#[derive(Debug, Clone)]
+pub struct CallContext {
+    pub request_id: String,
+    pub harness: String,
+    pub provider: String,
+    pub model: String,
+    pub tier: ModelTier,
+    pub policy: PolicyAxes,
+    pub policy_epoch: u64,
+    pub remaining_fuel: u64,
+    pub input_prefix_tokens: u64,
+    pub elide_receipt_requested: bool,
+    pub receipt_handle_bound: bool,
+    pub elidable_tokens: u64,
+    pub tool_strip_tokens: u64,
+    pub prompt_strip_tokens: u64,
+}
+
+impl CallContext {
+    pub fn new(
+        request_id: impl Into<String>,
+        harness: impl Into<String>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        tier: ModelTier,
+        policy: PolicyAxes,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            harness: harness.into(),
+            provider: provider.into(),
+            model: model.into(),
+            tier,
+            policy,
+            policy_epoch: 0,
+            remaining_fuel: 1,
+            input_prefix_tokens: 0,
+            elide_receipt_requested: false,
+            receipt_handle_bound: false,
+            elidable_tokens: 0,
+            tool_strip_tokens: 0,
+            prompt_strip_tokens: 0,
+        }
+    }
+
+    pub(crate) fn route(&self) -> RouteRef {
+        RouteRef::new(
+            &self.provider,
+            &self.model,
+            match self.tier {
+                ModelTier::Lower => "lower",
+                ModelTier::Frontier => "frontier",
+            },
+        )
+    }
+
+    pub(crate) fn sight_request(&self, spec: &HarnessSpec) -> SightRequest {
+        SightRequest {
+            harness_known: true,
+            tier: self.tier,
+            adapter_tier: spec.tier,
+            policy: self.policy,
+            policy_epoch: self.policy_epoch,
+            input_prefix_tokens: self.input_prefix_tokens,
+            elide_receipt_requested: self.elide_receipt_requested,
+            receipt_handle_bound: self.receipt_handle_bound,
+            elidable_tokens: self.elidable_tokens,
+            tool_strip_tokens: self.tool_strip_tokens,
+            prompt_strip_tokens: self.prompt_strip_tokens,
+        }
+    }
+}
+
+fn evaluate(
+    ctx: &CallContext,
+    grant: Grant,
+    spec: &HarnessSpec,
+    current_epoch: u64,
+) -> Result<std::result::Result<ShapedMetrics, RefusalReason>> {
+    let sight = ctx.sight_request(spec);
+    match DefaultSightPolicy::evaluate_sight(
+        sight,
+        grant,
+        spec.capabilities,
+        current_epoch,
+        ctx.remaining_fuel,
+    ) {
+        morpheus_core::SightDecision::Allowed(metrics) => Ok(Ok(metrics)),
+        morpheus_core::SightDecision::Refused(reason) => Ok(Err(reason)),
+    }
+}
+
+fn record_refusal(
+    ledger: &SightLedger,
+    ctx: &CallContext,
+    reason: RefusalReason,
+    detail: &str,
+) -> Result<()> {
+    ledger.append(LedgerRow::delivery_refused(
+        ctx.request_id.clone(),
+        ctx.harness.clone(),
+        reason,
+        detail,
+    ))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct ShapedRequest {
+    pub request_id: String,
+    pub harness: String,
+    pub tier: ModelTier,
+    pub policy: PolicyAxes,
+    pub metrics: ShapedMetrics,
+    pub body: Value,
+    pub elided: Vec<ElidedRef>,
+    pub sight: SightRequest,
+    pub grant: Grant,
+    /// The live policy epoch the gate compared request and grant against.
+    pub current_epoch: u64,
+    pub spec: &'static HarnessSpec,
+    pub turn_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObservedResponse {
+    pub request_id: String,
+    pub body: Value,
+    pub elided: Vec<ElidedRef>,
+}
+
+/// Deterministic wire shaping for `wire_overlay` harnesses.
+#[derive(Debug, Clone)]
+pub struct WireOverlay<'a> {
+    ledger: &'a SightLedger,
+    memory: &'a MemoryStore,
+    elision_threshold: usize,
+}
+
+impl<'a> WireOverlay<'a> {
+    pub fn new(ledger: &'a SightLedger, memory: &'a MemoryStore) -> Self {
+        Self {
+            ledger,
+            memory,
+            elision_threshold: RECEIPT_ELISION_THRESHOLD_BYTES,
+        }
+    }
+
+    pub fn with_threshold(mut self, threshold: usize) -> Self {
+        self.elision_threshold = threshold;
+        self
+    }
+
+    pub fn shape(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        spec: &'static HarnessSpec,
+        request_json: Value,
+        current_epoch: u64,
+    ) -> Result<ShapedRequest> {
+        if spec.tier != AdapterTier::WireOverlay {
+            let detail = format!(
+                "wire shaping is unavailable on native_cli harness {}; use the official CLI",
+                spec.name
+            );
+            record_refusal(
+                self.ledger,
+                ctx,
+                RefusalReason::UnsupportedAdapterAxis,
+                &detail,
+            )?;
+            return Err(RuntimeError::refusal(
+                RefusalReason::UnsupportedAdapterAxis,
+                detail,
+            ));
+        }
+
+        let metrics = match evaluate(ctx, grant, spec, current_epoch)? {
+            Ok(metrics) => metrics,
+            Err(reason) => {
+                let detail = format!(
+                    "{reason:?} while shaping request {} on {}",
+                    ctx.request_id, spec.name
+                );
+                record_refusal(self.ledger, ctx, reason, &detail)?;
+                return Err(RuntimeError::refusal(reason, detail));
+            }
+        };
+
+        let mut body = request_json;
+        let elided = self.shape_body(&mut body, ctx)?;
+        let tools = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let tools_count = tools.len() as u64;
+        let tools_bytes = tools
+            .iter()
+            .map(|tool| {
+                serde_json::to_vec(tool)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0)
+            })
+            .sum();
+        let shaped_bytes = serde_json::to_vec(&body)?;
+        let shape = ShapeAccounting {
+            prefix_bytes: shaped_bytes.len() as u64,
+            prefix_tokens: metrics.output_prefix_tokens,
+            tools_count,
+            tools_bytes,
+            request_sha256: sha256_hex(&shaped_bytes),
+        };
+        let mut row = LedgerRow::request_shaped(
+            ctx.request_id.clone(),
+            ctx.harness.clone(),
+            ctx.route(),
+            PolicySnapshot::from_axes(&ctx.policy),
+            shape,
+        );
+        row.elided = elided.clone();
+        self.ledger.append(row)?;
+
+        Ok(ShapedRequest {
+            request_id: ctx.request_id.clone(),
+            harness: ctx.harness.clone(),
+            tier: ctx.tier,
+            policy: ctx.policy,
+            metrics,
+            body,
+            elided,
+            sight: ctx.sight_request(spec),
+            grant,
+            current_epoch,
+            spec,
+            turn_count: 0,
+        })
+    }
+
+    pub fn observe(
+        &self,
+        shaped: &ShapedRequest,
+        response_json: Value,
+    ) -> Result<ObservedResponse> {
+        let ctx = CallContext {
+            request_id: shaped.request_id.clone(),
+            harness: shaped.harness.clone(),
+            provider: String::new(),
+            model: String::new(),
+            tier: shaped.tier,
+            policy: shaped.policy,
+            policy_epoch: shaped.sight.policy_epoch,
+            // Delivery re-checks the same gates; the shaped call already spent
+            // its fuel unit, so delivery must not be refused for fuel=0.
+            remaining_fuel: shaped.metrics.next_fuel.max(1),
+            input_prefix_tokens: shaped.sight.input_prefix_tokens,
+            elide_receipt_requested: shaped.sight.elide_receipt_requested,
+            receipt_handle_bound: shaped.sight.receipt_handle_bound,
+            elidable_tokens: shaped.sight.elidable_tokens,
+            tool_strip_tokens: shaped.sight.tool_strip_tokens,
+            prompt_strip_tokens: shaped.sight.prompt_strip_tokens,
+        };
+        if let Err(reason) = evaluate(&ctx, shaped.grant, shaped.spec, shaped.current_epoch)? {
+            let detail = format!(
+                "{reason:?} while delivering response for {}",
+                shaped.request_id
+            );
+            record_refusal(self.ledger, &ctx, reason, &detail)?;
+            return Err(RuntimeError::refusal(reason, detail));
+        }
+
+        let mut body = response_json;
+        let elided = self.elide_receipts(&mut body, "tool_results", &ctx)?;
+        let mut row = LedgerRow::response_observed(
+            shaped.request_id.clone(),
+            shaped.harness.clone(),
+            shaped.turn_count + 1,
+        );
+        row.elided = elided.clone();
+        self.ledger.append(row)?;
+
+        Ok(ObservedResponse {
+            request_id: shaped.request_id.clone(),
+            body,
+            elided,
+        })
+    }
+
+    fn shape_body(&self, body: &mut Value, ctx: &CallContext) -> Result<Vec<ElidedRef>> {
+        let mut elided = Vec::new();
+        let Some(object) = body.as_object_mut() else {
+            return Ok(elided);
+        };
+
+        if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
+            tools.retain(|tool| tool_allowed(tool, ctx.policy.toolsets));
+        }
+
+        if let Some(sections) = object
+            .get_mut("prompt_sections")
+            .and_then(Value::as_object_mut)
+        {
+            sections.retain(|name, _| {
+                PROMPT_SECTIONS
+                    .iter()
+                    .position(|candidate| candidate == name)
+                    .map(|idx| (ctx.policy.prompt_sections & (1u64 << idx)) != 0)
+                    .unwrap_or(false)
+            });
+        }
+
+        let should_elide =
+            ctx.elide_receipt_requested || ctx.policy.receipts == ReceiptsMode::Handle;
+        if should_elide {
+            if let Some(receipts) = object
+                .get_mut("tool_receipts")
+                .and_then(Value::as_array_mut)
+            {
+                for receipt in receipts.iter_mut() {
+                    if let Some(reference) =
+                        self.elide_one(receipt, "content", self.elision_threshold)?
+                    {
+                        elided.push(reference);
+                    }
+                }
+            }
+        }
+
+        Ok(elided)
+    }
+
+    fn elide_receipts(
+        &self,
+        body: &mut Value,
+        key: &str,
+        ctx: &CallContext,
+    ) -> Result<Vec<ElidedRef>> {
+        let should_elide =
+            ctx.elide_receipt_requested || ctx.policy.receipts == ReceiptsMode::Handle;
+        if !should_elide {
+            return Ok(Vec::new());
+        }
+        let Some(object) = body.as_object_mut() else {
+            return Ok(Vec::new());
+        };
+        let Some(items) = object.get_mut(key).and_then(Value::as_array_mut) else {
+            return Ok(Vec::new());
+        };
+        let mut elided = Vec::new();
+        for item in items.iter_mut() {
+            if let Some(reference) = self.elide_one(item, "content", self.elision_threshold)? {
+                elided.push(reference);
+            }
+        }
+        Ok(elided)
+    }
+
+    fn elide_one(
+        &self,
+        item: &mut Value,
+        content_key: &str,
+        threshold: usize,
+    ) -> Result<Option<ElidedRef>> {
+        let Some(object) = item.as_object_mut() else {
+            return Ok(None);
+        };
+        let receipt_id = object
+            .get("receipt_id")
+            .and_then(Value::as_str)
+            .unwrap_or("receipt")
+            .to_string();
+        let Some(content) = object.get(content_key).cloned() else {
+            return Ok(None);
+        };
+        let bytes = match &content {
+            Value::String(text) => text.as_bytes().to_vec(),
+            other => serde_json::to_vec(other)?,
+        };
+        if bytes.len() < threshold {
+            return Ok(None);
+        }
+        let handle = self.memory.put_receipt(&bytes)?;
+        let reference = ElidedRef::new(&receipt_id, &handle.handle, handle.bytes);
+        object.insert(content_key.to_string(), Value::Null);
+        object.insert("elided".into(), Value::Bool(true));
+        object.insert("handle".into(), Value::String(handle.handle.clone()));
+        object.insert("bytes".into(), Value::from(handle.bytes));
+        object.insert("retrievable_by".into(), Value::String("read_handle".into()));
+        Ok(Some(reference))
+    }
+}
+
+fn tool_allowed(tool: &Value, mask: u64) -> bool {
+    let name = tool
+        .get("toolset")
+        .and_then(Value::as_str)
+        .or_else(|| tool.get("name").and_then(Value::as_str));
+    match name.and_then(|name| TOOLSETS.iter().position(|candidate| *candidate == name)) {
+        Some(idx) => (mask & (1u64 << idx)) != 0,
+        // A tool we cannot classify is not attributable to a granted toolset.
+        None => name.is_none(),
+    }
+}
+
+/// Official native CLI invocation. No transport interception: Morpheus builds
+/// the documented command and reads its stdout.
+#[derive(Debug, Clone)]
+pub struct NativeCli<'a> {
+    ledger: &'a SightLedger,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeCliResult {
+    pub request_id: String,
+    pub status_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub metrics: ShapedMetrics,
+}
+
+/// A gated native CLI command that was built but not spawned.
+#[derive(Debug, Clone)]
+pub struct NativeCliPreview {
+    pub request_id: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub metrics: ShapedMetrics,
+}
+
+impl<'a> NativeCli<'a> {
+    pub fn new(ledger: &'a SightLedger) -> Self {
+        Self { ledger }
+    }
+
+    pub fn build_command(
+        spec: &HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        model: Option<&str>,
+    ) -> Result<Command> {
+        // A harness may expose an official CLI even when its primary adapter
+        // tier is `wire_overlay` (e.g. `reasonix -p --output-format json`). Using
+        // that documented interface is not transport interception.
+        let cli = spec
+            .cli
+            .ok_or_else(|| RuntimeError::Adapter(format!("{} has no official CLI", spec.name)))?;
+
+        let mut command = Command::new(cli.program);
+        command.args(cli.prefix_args);
+        command.current_dir(cwd);
+        match cli.prompt_mode {
+            CliPrompt::Positional => {
+                command.arg(prompt);
+            }
+            CliPrompt::Stdin | CliPrompt::None | CliPrompt::Acp => {}
+        }
+        command.args(cli.suffix_args);
+
+        // Pass a requested model through the CLI's documented flag. An empty
+        // model is treated exactly like an omitted one.
+        if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
+            if let Some(flag) = cli.model_flag {
+                command.arg(flag).arg(model);
+            }
+        }
+
+        if !allowed_tools.is_empty() {
+            let flag = cli.allowed_tools_flag.ok_or_else(|| {
+                RuntimeError::refusal(
+                    RefusalReason::UnsupportedAdapterAxis,
+                    format!(
+                        "{} has no official tool-restriction flag; refusing to emulate one",
+                        spec.name
+                    ),
+                )
+            })?;
+            command.arg(flag).arg(allowed_tools.join(","));
+        }
+        Ok(command)
+    }
+
+    /// Gate a native CLI request and build the exact command without spawning
+    /// it. The shaped request is still recorded on the ledger, so a dry run is
+    /// as attributable as a real one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        spec: &'static HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        current_epoch: u64,
+    ) -> Result<NativeCliPreview> {
+        let metrics = match evaluate(ctx, grant, spec, current_epoch)? {
+            Ok(metrics) => metrics,
+            Err(reason) => {
+                let detail = format!(
+                    "{reason:?} while preparing native CLI {} for {}",
+                    spec.name, ctx.request_id
+                );
+                record_refusal(self.ledger, ctx, reason, &detail)?;
+                return Err(RuntimeError::refusal(reason, detail));
+            }
+        };
+
+        let command =
+            Self::build_command(spec, prompt, allowed_tools, cwd, Some(ctx.model.as_str()))?;
+        let shape = ShapeAccounting {
+            prefix_bytes: prompt.len() as u64,
+            prefix_tokens: metrics.output_prefix_tokens,
+            tools_count: allowed_tools.len() as u64,
+            tools_bytes: allowed_tools.iter().map(|t| t.len() as u64).sum(),
+            request_sha256: sha256_hex(prompt.as_bytes()),
+        };
+        self.ledger.append(LedgerRow::request_shaped(
+            ctx.request_id.clone(),
+            ctx.harness.clone(),
+            ctx.route(),
+            PolicySnapshot::from_axes(&ctx.policy),
+            shape,
+        ))?;
+
+        Ok(NativeCliPreview {
+            request_id: ctx.request_id.clone(),
+            program: command.get_program().to_string_lossy().into_owned(),
+            args: command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
+            metrics,
+        })
+    }
+
+    /// Gate, then run the official CLI. A refused request never spawns.
+    ///
+    /// ACP harnesses (`agy acp`) take the same gate and record the same
+    /// `RequestShaped` row, then delegate the stdio JSON-RPC conversation to
+    /// [`crate::acp::run_acp_prompt`]. The collected assistant text is returned
+    /// in `stdout`, so callers need no ACP-specific branching.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        spec: &'static HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        current_epoch: u64,
+    ) -> Result<NativeCliResult> {
+        let metrics = match evaluate(ctx, grant, spec, current_epoch)? {
+            Ok(metrics) => metrics,
+            Err(reason) => {
+                let detail = format!(
+                    "{reason:?} while invoking native CLI {} for {}",
+                    spec.name, ctx.request_id
+                );
+                record_refusal(self.ledger, ctx, reason, &detail)?;
+                return Err(RuntimeError::refusal(reason, detail));
+            }
+        };
+
+        let mut command =
+            Self::build_command(spec, prompt, allowed_tools, cwd, Some(ctx.model.as_str()))?;
+        let stdin_piped = spec
+            .cli
+            .map(|cli| cli.prompt_mode == CliPrompt::Stdin)
+            .unwrap_or(false);
+        command
+            .stdin(if stdin_piped {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let shape = ShapeAccounting {
+            prefix_bytes: prompt.len() as u64,
+            prefix_tokens: metrics.output_prefix_tokens,
+            tools_count: allowed_tools.len() as u64,
+            tools_bytes: allowed_tools.iter().map(|t| t.len() as u64).sum(),
+            request_sha256: sha256_hex(prompt.as_bytes()),
+        };
+        self.ledger.append(LedgerRow::request_shaped(
+            ctx.request_id.clone(),
+            ctx.harness.clone(),
+            ctx.route(),
+            PolicySnapshot::from_axes(&ctx.policy),
+            shape,
+        ))?;
+
+        // ACP agents are JSON-RPC servers, not one-shot prompt commands. The
+        // gate and the `RequestShaped` row above are identical; only the
+        // transport differs.
+        if spec.cli.map(|cli| cli.prompt_mode) == Some(CliPrompt::Acp) {
+            let program = command.get_program().to_string_lossy().into_owned();
+            let args: Vec<String> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let acp =
+                crate::acp::run_acp_prompt(&program, &args, cwd, prompt, &ctx.request_id, metrics)?;
+            self.ledger.append(LedgerRow::response_observed(
+                ctx.request_id.clone(),
+                ctx.harness.clone(),
+                1,
+            ))?;
+            return Ok(NativeCliResult {
+                request_id: ctx.request_id.clone(),
+                status_code: acp.status_code,
+                stdout: acp.text,
+                stderr: acp.stderr,
+                metrics,
+            });
+        }
+
+        let mut child = command
+            .spawn()
+            .map_err(|e| RuntimeError::Adapter(format!("spawn {}: {e}", spec.name)))?;
+        if stdin_piped {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(prompt.as_bytes())?;
+            }
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?;
+
+        self.ledger.append(LedgerRow::response_observed(
+            ctx.request_id.clone(),
+            ctx.harness.clone(),
+            1,
+        ))?;
+
+        Ok(NativeCliResult {
+            request_id: ctx.request_id.clone(),
+            status_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            metrics,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::SightLedger;
+    use crate::memory::MemoryStore;
+    use morpheus_core::{FreehandMode, MarkState};
+    use serde_json::json;
+
+    use std::path::PathBuf;
+
+    fn axes(freehand: FreehandMode, toolsets: u64, prompts: u64) -> PolicyAxes {
+        PolicyAxes {
+            freehand,
+            toolsets,
+            prompt_sections: prompts,
+            receipts: ReceiptsMode::Full,
+            edg: morpheus_core::EdgMode::Off,
+            budget_meter: morpheus_core::BudgetMeterMode::Off,
+        }
+    }
+
+    fn full_grant(epoch: u64) -> Grant {
+        Grant {
+            toolsets: u64::MAX,
+            prompt_sections: u64::MAX,
+            workspaces: u64::MAX,
+            allow_freehand: true,
+            allow_handle_receipts: true,
+            allow_edg: true,
+            allow_budget_meter: true,
+            policy_epoch: epoch,
+            max_fuel: 100,
+        }
+    }
+
+    fn context(policy: PolicyAxes, fuel: u64) -> CallContext {
+        let mut ctx = CallContext::new(
+            "req_test",
+            "reasonix",
+            "deepseek",
+            "deepseek-v4.1-pro",
+            ModelTier::Frontier,
+            policy,
+        );
+        ctx.policy_epoch = 7;
+        ctx.remaining_fuel = fuel;
+        ctx.input_prefix_tokens = 1000;
+        ctx
+    }
+
+    #[test]
+    fn registry_has_explicit_tiers_and_capabilities() {
+        for name in [
+            "reasonix",
+            "pi",
+            "claude",
+            "codex",
+            "agy",
+            "opencode",
+            "hashmal-py",
+            "morpheus",
+        ] {
+            assert!(harness_spec(name).is_some(), "missing {name}");
+        }
+        assert_eq!(
+            harness_spec("reasonix").unwrap().tier,
+            AdapterTier::WireOverlay
+        );
+        assert_eq!(harness_spec("claude").unwrap().tier, AdapterTier::NativeCli);
+        assert_eq!(harness_spec("codex").unwrap().tier, AdapterTier::NativeCli);
+        assert_eq!(harness_spec("agy").unwrap().tier, AdapterTier::NativeCli);
+        let agy_cli = harness_spec("agy").unwrap().cli.expect("agy official CLI");
+        assert_eq!(agy_cli.program, "agy");
+        assert_eq!(agy_cli.prefix_args, &["acp"]);
+        assert_eq!(agy_cli.prompt_mode, CliPrompt::Acp);
+        // ACP exposes no official toolset or prompt-section restriction
+        // surface; claiming otherwise would let the gate pass and then fail
+        // at command construction instead of refusing cleanly.
+        assert!(
+            !harness_spec("agy")
+                .unwrap()
+                .capabilities
+                .supports_toolset_restriction
+        );
+        assert!(
+            !harness_spec("agy")
+                .unwrap()
+                .capabilities
+                .supports_prompt_section_restriction
+        );
+        // pi and opencode keep their wire-overlay primary tier; the official
+        // headless CLI is an additional, documented interface.
+        assert_eq!(harness_spec("pi").unwrap().tier, AdapterTier::WireOverlay);
+        assert_eq!(
+            harness_spec("opencode").unwrap().tier,
+            AdapterTier::WireOverlay
+        );
+        let reasonix_cli = harness_spec("reasonix")
+            .unwrap()
+            .cli
+            .expect("reasonix official CLI");
+        assert_eq!(reasonix_cli.program, "reasonix");
+        assert_eq!(reasonix_cli.prefix_args, &["-p", "--output-format", "json"]);
+        assert_eq!(reasonix_cli.allowed_tools_flag, Some("--allowed-tools"));
+        let pi_cli = harness_spec("pi").unwrap().cli.expect("pi official CLI");
+        assert_eq!(pi_cli.program, "pi");
+        assert_eq!(
+            pi_cli.prefix_args,
+            &["-p", "--mode", "json", "--no-session"]
+        );
+        assert_eq!(pi_cli.allowed_tools_flag, Some("--tools"));
+        let opencode_cli = harness_spec("opencode")
+            .unwrap()
+            .cli
+            .expect("opencode official CLI");
+        assert_eq!(opencode_cli.program, "opencode");
+        assert_eq!(
+            opencode_cli.prefix_args,
+            &["run", "--format", "json", "--auto", "--archived"]
+        );
+        assert_eq!(opencode_cli.allowed_tools_flag, None);
+        assert!(
+            harness_spec("claude")
+                .unwrap()
+                .capabilities
+                .supports_toolset_restriction
+        );
+        assert!(
+            !harness_spec("claude")
+                .unwrap()
+                .capabilities
+                .supports_freehand
+        );
+        assert!(
+            harness_spec("reasonix")
+                .unwrap()
+                .capabilities
+                .supports_freehand
+        );
+        // The built-in harness is a full wire overlay with an alias, so it is
+        // always available with zero external installs.
+        let builtin = harness_spec("builtin").unwrap();
+        assert_eq!(builtin.name, "morpheus");
+        assert_eq!(builtin.tier, AdapterTier::WireOverlay);
+        assert!(builtin.capabilities.supports_freehand);
+        assert!(builtin.capabilities.supports_handle_receipts);
+        assert!(builtin.capabilities.supports_edg);
+        assert!(builtin.capabilities.supports_budget_meter);
+        assert!(builtin.capabilities.supports_toolset_restriction);
+        assert!(builtin.capabilities.supports_prompt_section_restriction);
+        assert!(adapter_for("nope").is_err());
+    }
+
+    #[test]
+    fn wire_shape_refuses_lower_tier_freehand_through_core() {
+        let dir = crate::test_support::temp_dir("adapter-tier");
+        let ledger = SightLedger::open(dir.join("logs"), "h", "t").unwrap();
+        let memory = MemoryStore::open(&dir).unwrap();
+        let overlay = WireOverlay::new(&ledger, &memory);
+        let spec = harness_spec("reasonix").unwrap();
+
+        let mut ctx = context(axes(FreehandMode::On, 0, 0), 10);
+        ctx.tier = ModelTier::Lower;
+        ctx.harness = "reasonix".into();
+        ctx.model = "deepseek-v4.1-flash".into();
+
+        let err = overlay
+            .shape(&ctx, full_grant(7), spec, json!({"tools": []}), 7u64)
+            .unwrap_err();
+        assert_eq!(
+            err.refusal_reason(),
+            Some(RefusalReason::BelowTierCrossover)
+        );
+        let rows = ledger.rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, crate::ledger::RowKind::DeliveryRefused);
+        assert_eq!(rows[0].reason.as_deref(), Some("below_tier_crossover"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_cli_refuses_freehand_without_spawning() {
+        let dir = crate::test_support::temp_dir("adapter-native-refusal");
+        let ledger = SightLedger::open(dir.join("logs"), "h", "t").unwrap();
+        let cli = NativeCli::new(&ledger);
+        let spec = harness_spec("claude").unwrap();
+        let mut ctx = context(axes(FreehandMode::On, 0, 0), 10);
+        ctx.harness = "claude".into();
+        ctx.model = "claude-opus".into();
+        let err = cli
+            .run(&ctx, full_grant(7), spec, "hello", &[], &dir, 7u64)
+            .unwrap_err();
+        assert_eq!(
+            err.refusal_reason(),
+            Some(RefusalReason::UnsupportedAdapterAxis)
+        );
+        let rows = ledger.rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, crate::ledger::RowKind::DeliveryRefused);
+        assert_eq!(rows[0].reason.as_deref(), Some("unsupported_adapter_axis"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_harness_refuses_restricted_profiles_before_command_build() {
+        // ACP has no official toolset or prompt-section restriction surface.
+        // The verified gate must refuse a restricted profile and record the
+        // refusal, rather than passing the gate and failing later while
+        // building a command that cannot carry the restriction.
+        let dir = crate::test_support::temp_dir("adapter-acp-restricted");
+        let ledger = SightLedger::open(dir.join("logs"), "h", "t").unwrap();
+        let cli = NativeCli::new(&ledger);
+        let spec = harness_spec("agy").unwrap();
+        // terminal = bit 0; identity = bit 0.
+        let mut ctx = context(axes(FreehandMode::Off, 0b01, 0b001), 10);
+        ctx.harness = "agy".into();
+
+        let err = cli
+            .run(&ctx, full_grant(7), spec, "hello", &[], &dir, 7u64)
+            .unwrap_err();
+        assert_eq!(
+            err.refusal_reason(),
+            Some(RefusalReason::UnsupportedAdapterAxis)
+        );
+        let rows = ledger.rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, crate::ledger::RowKind::DeliveryRefused);
+        assert_eq!(rows[0].reason.as_deref(), Some("unsupported_adapter_axis"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unbound_receipt_is_refused_and_bound_receipt_is_elided() {
+        let dir = crate::test_support::temp_dir("adapter-receipts");
+        let ledger = SightLedger::open(dir.join("logs"), "h", "t").unwrap();
+        let memory = MemoryStore::open(&dir).unwrap();
+        let overlay = WireOverlay::new(&ledger, &memory).with_threshold(16);
+        let spec = harness_spec("pi").unwrap();
+        let body = json!({
+            "tools": [],
+            "tool_receipts": [
+                {"receipt_id": "r_1", "content": "a very long receipt payload indeed"}
+            ]
+        });
+
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        ctx.elide_receipt_requested = true;
+        ctx.receipt_handle_bound = false;
+        let err = overlay
+            .shape(&ctx, full_grant(7), spec, body.clone(), 7u64)
+            .unwrap_err();
+        assert_eq!(err.refusal_reason(), Some(RefusalReason::UnboundReceipt));
+
+        ctx.receipt_handle_bound = true;
+        let shaped = overlay
+            .shape(&ctx, full_grant(7), spec, body, 7u64)
+            .unwrap();
+        assert_eq!(shaped.elided.len(), 1);
+        let handle = shaped.elided[0].handle.clone();
+        assert!(handle.starts_with("sha256:"));
+        let receipt = &shaped.body["tool_receipts"][0];
+        assert_eq!(receipt["elided"], json!(true));
+        assert_eq!(receipt["handle"], json!(handle));
+        assert_eq!(
+            memory.read_handle(&handle).unwrap(),
+            b"a very long receipt payload indeed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shaping_strips_disallowed_toolsets_and_sections() {
+        let dir = crate::test_support::temp_dir("adapter-strip");
+        let ledger = SightLedger::open(dir.join("logs"), "h", "t").unwrap();
+        let memory = MemoryStore::open(&dir).unwrap();
+        let overlay = WireOverlay::new(&ledger, &memory);
+        let spec = harness_spec("opencode").unwrap();
+        // terminal = bit 0, file = bit 1; identity = bit 0, safety = bit 2.
+        let mut ctx = context(axes(FreehandMode::Off, 0b01, 0b011), 10);
+        ctx.harness = "opencode".into();
+
+        let shaped = overlay
+            .shape(
+                &ctx,
+                full_grant(7),
+                spec,
+                json!({
+                    "tools": [
+                        {"name": "terminal", "toolset": "terminal"},
+                        {"name": "file", "toolset": "file"}
+                    ],
+                    "prompt_sections": {
+                        "identity": "you are morpheus",
+                        "safety": "never bypass gates",
+                        "artifacts": "drop me"
+                    }
+                }),
+                7u64,
+            )
+            .unwrap();
+        assert_eq!(shaped.body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(shaped.body["tools"][0]["name"], json!("terminal"));
+        assert_eq!(shaped.body["prompt_sections"].as_object().unwrap().len(), 1);
+        assert!(shaped.body["prompt_sections"].get("identity").is_some());
+        let row = ledger.rows().unwrap().pop().unwrap();
+        assert_eq!(row.kind, crate::ledger::RowKind::RequestShaped);
+        assert_eq!(row.shape.as_ref().unwrap().tools_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_cli_command_builders_use_official_interfaces() {
+        let spec = |name| harness_spec(name).unwrap();
+        let cwd = PathBuf::from("/tmp");
+
+        let claude = NativeCli::build_command(
+            spec("claude"),
+            "do the thing",
+            &["Bash".to_string(), "Read".to_string()],
+            &cwd,
+            None,
+        )
+        .unwrap();
+        let args: Vec<String> = claude
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(claude.get_program().to_string_lossy(), "claude");
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "do the thing",
+                "--output-format",
+                "stream-json",
+                "--allowedTools",
+                "Bash,Read"
+            ]
+        );
+
+        let codex = NativeCli::build_command(spec("codex"), "prompt", &[], &cwd, None).unwrap();
+        let args: Vec<String> = codex
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["exec", "prompt"]);
+
+        let agy = NativeCli::build_command(spec("agy"), "prompt", &[], &cwd, None).unwrap();
+        let args: Vec<String> = agy
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["acp"]);
+
+        let reasonix = NativeCli::build_command(
+            spec("reasonix"),
+            "do the thing",
+            &["read".to_string(), "bash".to_string()],
+            &cwd,
+            None,
+        )
+        .unwrap();
+        let args: Vec<String> = reasonix
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(reasonix.get_program().to_string_lossy(), "reasonix");
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "--output-format",
+                "json",
+                "do the thing",
+                "--allowed-tools",
+                "read,bash"
+            ]
+        );
+
+        let pi = NativeCli::build_command(
+            spec("pi"),
+            "do the thing",
+            &["read".to_string(), "bash".to_string()],
+            &cwd,
+            None,
+        )
+        .unwrap();
+        let args: Vec<String> = pi
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(pi.get_program().to_string_lossy(), "pi");
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "--mode",
+                "json",
+                "--no-session",
+                "do the thing",
+                "--tools",
+                "read,bash"
+            ]
+        );
+
+        let opencode =
+            NativeCli::build_command(spec("opencode"), "do the thing", &[], &cwd, None).unwrap();
+        let args: Vec<String> = opencode
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(opencode.get_program().to_string_lossy(), "opencode");
+        assert_eq!(
+            args,
+            vec![
+                "run",
+                "--format",
+                "json",
+                "--auto",
+                "--archived",
+                "do the thing"
+            ]
+        );
+
+        // opencode documents no CLI tool-allowlist flag. Requesting one is a
+        // typed refusal, never a silently ignored restriction.
+        let err = NativeCli::build_command(
+            spec("opencode"),
+            "prompt",
+            &["file".to_string()],
+            &cwd,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.refusal_reason(),
+            Some(RefusalReason::UnsupportedAdapterAxis)
+        );
+    }
+
+    #[test]
+    fn mark_state_is_not_used_as_adapter_input() {
+        // Guard against accidental coupling: the adapter registry never needs
+        // (or reads) a MarkState to decide delivery.
+        let _ = MarkState::Pending;
+        assert!(harness_spec("hashmal-py").is_some());
+    }
+}

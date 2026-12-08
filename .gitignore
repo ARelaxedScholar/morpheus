@@ -1,0 +1,8 @@
+/target
+.morpheus/
+.reasonix/
+logs/
+handles/
+*.sqlite*
+result
+result-*

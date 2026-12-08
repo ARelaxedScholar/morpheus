@@ -1,0 +1,472 @@
+//! The runtime facade: workspace, ledger, memory, profiles, marks, hotswap
+//! packets and adapter dispatch, exposed as one clean API for `morpheus-cli`.
+
+use crate::adapters::{
+    adapter_for, CallContext, HarnessSpec, NativeCli, NativeCliPreview, NativeCliResult,
+    ObservedResponse, ShapedRequest, WireOverlay,
+};
+use crate::barricade;
+use crate::error::{Result, RuntimeError};
+use crate::handoff::HandoffPacket;
+use crate::ledger::{ElidedRef, LedgerRow, MarkRow, PolicySnapshot, ShapeAccounting, SightLedger};
+use crate::mark::{self, Mark, VerificationReport};
+use crate::memory::{Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
+use crate::profiles::{self, RoleProfile};
+use morpheus_core::{
+    DefaultGrantPolicy, DefaultSightPolicy, Grant, GrantPolicy, MarkState, ModelTier,
+    RefusalReason, ShapedMetrics, SightDecision, SightPolicy,
+};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+/// One Morpheus workspace. Layout:
+///
+/// ```text
+/// <workspace>/logs/<host>-<tab>.jsonl
+/// <workspace>/handles/<sha256>.blob
+/// <workspace>/cards/<slug>.md
+/// <workspace>/profiles/*.toml        (optional; defaults are built in)
+/// <workspace>/.morpheus/index.sqlite
+/// ```
+#[derive(Debug, Clone)]
+pub struct MorpheusEngine {
+    workspace: PathBuf,
+    host: String,
+    tab: String,
+    policy_epoch: u64,
+    ledger: SightLedger,
+    memory: MemoryStore,
+    profiles: Vec<RoleProfile>,
+}
+
+impl MorpheusEngine {
+    pub fn open(
+        workspace: impl AsRef<Path>,
+        host: impl Into<String>,
+        tab: impl Into<String>,
+    ) -> Result<Self> {
+        let workspace = workspace.as_ref().to_path_buf();
+        std::fs::create_dir_all(&workspace)?;
+        let ledger = SightLedger::open(workspace.join("logs"), host.into(), tab.into())?;
+        let memory = MemoryStore::open(&workspace)?;
+        let profiles_dir = workspace.join("profiles");
+        let profiles = if profiles_dir.is_dir() {
+            let loaded = profiles::load_profiles(&profiles_dir)?;
+            if loaded.is_empty() {
+                profiles::default_profiles()
+            } else {
+                loaded
+            }
+        } else {
+            profiles::default_profiles()
+        };
+        Ok(Self {
+            workspace,
+            host: ledger.host().to_string(),
+            tab: ledger.tab().to_string(),
+            policy_epoch: 0,
+            ledger,
+            memory,
+            profiles,
+        })
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn tab(&self) -> &str {
+        &self.tab
+    }
+
+    pub fn policy_epoch(&self) -> u64 {
+        self.policy_epoch
+    }
+
+    pub fn set_policy_epoch(&mut self, epoch: u64) {
+        self.policy_epoch = epoch;
+    }
+
+    pub fn ledger(&self) -> &SightLedger {
+        &self.ledger
+    }
+
+    pub fn memory(&self) -> &MemoryStore {
+        &self.memory
+    }
+
+    pub fn profiles(&self) -> &[RoleProfile] {
+        &self.profiles
+    }
+
+    pub fn profile(&self, role: &str) -> Result<&RoleProfile> {
+        profiles::find_profile(&self.profiles, role)
+            .ok_or_else(|| RuntimeError::UnknownProfile(role.to_string()))
+    }
+
+    pub fn write_default_profiles(&self) -> Result<Vec<PathBuf>> {
+        profiles::write_default_profiles(self.workspace.join("profiles"))
+    }
+
+    /// Form a role's grant through the verified narrowing rule.
+    pub fn grant_for_role(
+        &self,
+        parent: Grant,
+        role: &str,
+        tier: ModelTier,
+        workspace_mask: u64,
+    ) -> Result<Grant> {
+        let declaration = self.profile(role)?.declaration_grant(self.policy_epoch)?;
+        Ok(DefaultGrantPolicy::narrow_grant(
+            parent,
+            declaration,
+            tier,
+            workspace_mask,
+        ))
+    }
+
+    /// Build a call context from a role profile.
+    pub fn context_for_role(
+        &self,
+        request_id: impl Into<String>,
+        role: &str,
+    ) -> Result<CallContext> {
+        let profile = self.profile(role)?;
+        let mut ctx = CallContext::new(
+            request_id,
+            &profile.harness,
+            &profile.provider,
+            &profile.model,
+            profile.model_tier(),
+            profile.policy_axes()?,
+        );
+        ctx.policy_epoch = self.policy_epoch;
+        ctx.remaining_fuel = profile.max_fuel;
+        Ok(ctx)
+    }
+
+    pub fn adapter(&self, harness: &str) -> Result<&'static HarnessSpec> {
+        adapter_for(harness)
+    }
+
+    /// The operator's root authority in this workspace. Every child grant is
+    /// narrowed from this, never from anything wider.
+    pub fn operator_grant(&self) -> Grant {
+        Grant {
+            toolsets: u64::MAX,
+            prompt_sections: u64::MAX,
+            workspaces: u64::MAX,
+            allow_freehand: true,
+            allow_handle_receipts: true,
+            allow_edg: true,
+            allow_budget_meter: true,
+            policy_epoch: self.policy_epoch,
+            max_fuel: u64::MAX,
+        }
+    }
+
+    /// Record a refusal that happened outside the adapter helpers (for example
+    /// at the artifact barricade). The reason must already be typed by core.
+    pub fn record_refusal(
+        &self,
+        request_id: impl Into<String>,
+        harness: impl Into<String>,
+        reason: RefusalReason,
+        detail: impl Into<String>,
+    ) -> Result<()> {
+        self.ledger.append(LedgerRow::delivery_refused(
+            request_id, harness, reason, detail,
+        ))?;
+        Ok(())
+    }
+
+    /// The most recent Mark state recorded on this tab, or `Pending` when no
+    /// verification has happened yet.
+    pub fn latest_mark_state(&self) -> Result<MarkState> {
+        for row in self.ledger.rows()?.iter().rev() {
+            match row.kind {
+                crate::ledger::RowKind::MarkRecorded => return Ok(MarkState::Marked),
+                crate::ledger::RowKind::VerificationFailed => {
+                    return Ok(MarkState::VerificationFailed)
+                }
+                _ => {}
+            }
+        }
+        Ok(MarkState::Pending)
+    }
+
+    /// Deterministic wire shaping via a `wire_overlay` adapter.
+    pub fn shape(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        harness: &str,
+        request_json: Value,
+    ) -> Result<ShapedRequest> {
+        let spec = adapter_for(harness)?;
+        WireOverlay::new(&self.ledger, &self.memory).shape(
+            ctx,
+            grant,
+            spec,
+            request_json,
+            self.policy_epoch,
+        )
+    }
+
+    pub fn observe(
+        &self,
+        shaped: &ShapedRequest,
+        response_json: Value,
+    ) -> Result<ObservedResponse> {
+        WireOverlay::new(&self.ledger, &self.memory).observe(shaped, response_json)
+    }
+
+    /// Gate one already-shaped turn through the verified sight policy and
+    /// record the decision. This is the door the built-in loop uses: it never
+    /// bypasses `WireOverlay`; it performs the same gate and records the same
+    /// `RequestShaped` / `DeliveryRefused` rows.
+    pub fn gate_sight(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        harness: &str,
+        shape: ShapeAccounting,
+        elided: Vec<ElidedRef>,
+    ) -> Result<ShapedMetrics> {
+        let spec = adapter_for(harness)?;
+        let current_epoch = self.policy_epoch;
+        match DefaultSightPolicy::evaluate_sight(
+            ctx.sight_request(spec),
+            grant,
+            spec.capabilities,
+            current_epoch,
+            ctx.remaining_fuel,
+        ) {
+            SightDecision::Allowed(metrics) => {
+                let mut row = LedgerRow::request_shaped(
+                    ctx.request_id.clone(),
+                    spec.name,
+                    ctx.route(),
+                    PolicySnapshot::from_axes(&ctx.policy),
+                    shape,
+                );
+                row.elided = elided;
+                self.ledger.append(row)?;
+                Ok(metrics)
+            }
+            SightDecision::Refused(reason) => {
+                let detail = format!(
+                    "{reason:?} while shaping built-in turn {} on {}",
+                    ctx.request_id, spec.name
+                );
+                self.ledger.append(LedgerRow::delivery_refused(
+                    ctx.request_id.clone(),
+                    spec.name,
+                    reason,
+                    detail.clone(),
+                ))?;
+                Err(RuntimeError::refusal(reason, detail))
+            }
+        }
+    }
+
+    /// Record that a provider answered the shaped turn. The row is linked to
+    /// the request by `request_id`, exactly like an external adapter.
+    pub fn record_response_observed(
+        &self,
+        request_id: &str,
+        harness: &str,
+        turn_count: u64,
+    ) -> Result<()> {
+        let spec = adapter_for(harness)?;
+        self.ledger.append(LedgerRow::response_observed(
+            request_id, spec.name, turn_count,
+        ))?;
+        Ok(())
+    }
+
+    /// Gate and run an official native CLI interface.
+    ///
+    /// ACP harnesses (`agy acp`) are dispatched through the JSON-RPC client in
+    /// [`crate::acp::run_acp_prompt`] inside [`NativeCli::run`]; the sight gate
+    /// and `RequestShaped` / `ResponseObserved` rows are the same as any other
+    /// native CLI.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_native_cli(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        harness: &str,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: impl AsRef<Path>,
+    ) -> Result<NativeCliResult> {
+        let spec = adapter_for(harness)?;
+        NativeCli::new(&self.ledger).run(
+            ctx,
+            grant,
+            spec,
+            prompt,
+            allowed_tools,
+            cwd.as_ref(),
+            self.policy_epoch,
+        )
+    }
+
+    /// Gate and build the official native CLI command without spawning it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_native_cli(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        harness: &str,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: impl AsRef<Path>,
+    ) -> Result<NativeCliPreview> {
+        let spec = adapter_for(harness)?;
+        NativeCli::new(&self.ledger).prepare(
+            ctx,
+            grant,
+            spec,
+            prompt,
+            allowed_tools,
+            cwd.as_ref(),
+            self.policy_epoch,
+        )
+    }
+
+    pub fn put_receipt(&self, bytes: &[u8]) -> Result<ReceiptHandle> {
+        self.memory.put_receipt(bytes)
+    }
+
+    pub fn read_handle(&self, handle: &str) -> Result<Vec<u8>> {
+        self.memory.read_handle(handle)
+    }
+
+    pub fn promote_card(&self, draft: CardDraft, mark_state: MarkState) -> Result<Card> {
+        self.memory.promote_card(draft, mark_state)
+    }
+
+    pub fn read_card(&self, slug: &str) -> Result<Card> {
+        self.memory.read_card(slug)
+    }
+
+    pub fn rebuild_index(&self) -> Result<usize> {
+        self.memory.rebuild_index()
+    }
+
+    pub fn search_cards(&self, query: &str, limit: usize) -> Result<Vec<CardSearchHit>> {
+        self.memory.search_cards(query, limit)
+    }
+
+    pub fn verify_edelweiss(
+        &self,
+        crate_dir: impl AsRef<Path>,
+        lockfile: impl AsRef<Path>,
+    ) -> Result<VerificationReport> {
+        mark::verify_edelweiss(crate_dir, lockfile)
+    }
+
+    /// Verify and record the attempt: a passing deterministic check becomes a
+    /// `MarkRecorded` row, anything else a `VerificationFailed` row.
+    pub fn verify_and_record_edelweiss(
+        &self,
+        request_id: &str,
+        task_id: &str,
+        claim: &str,
+        crate_dir: impl AsRef<Path>,
+        lockfile: impl AsRef<Path>,
+    ) -> Result<VerificationReport> {
+        let report = mark::verify_edelweiss(crate_dir, lockfile)?;
+        self.record_verification(request_id, task_id, claim, &report)?;
+        Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_record_command<S: AsRef<str>>(
+        &self,
+        request_id: &str,
+        task_id: &str,
+        claim: &str,
+        cmd: &str,
+        args: &[S],
+        cwd: impl AsRef<Path>,
+        artifact_path: impl AsRef<Path>,
+    ) -> Result<VerificationReport> {
+        let report = mark::verify_command(cmd, args, cwd, artifact_path)?;
+        self.record_verification(request_id, task_id, claim, &report)?;
+        Ok(report)
+    }
+
+    pub fn verify_and_record_file_hash(
+        &self,
+        request_id: &str,
+        task_id: &str,
+        claim: &str,
+        artifact_path: impl AsRef<Path>,
+        expected_sha256: &str,
+    ) -> Result<VerificationReport> {
+        let report = mark::verify_file_hash(artifact_path, expected_sha256)?;
+        self.record_verification(request_id, task_id, claim, &report)?;
+        Ok(report)
+    }
+
+    pub fn record_verification(
+        &self,
+        request_id: &str,
+        task_id: &str,
+        claim: &str,
+        report: &VerificationReport,
+    ) -> Result<()> {
+        if let Some(mark) = report.mark_if_passed(task_id, claim) {
+            self.ledger
+                .append(LedgerRow::mark_recorded(request_id, mark_row(&mark)))?;
+        } else {
+            self.ledger.append(LedgerRow::verification_failed(
+                request_id,
+                &report.verifier,
+                &report.detail,
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Validate an artifact at the artifact edge for a role.
+    pub fn check_artifact(&self, role: &str, raw: &str) -> Result<Value> {
+        let profile = self.profile(role)?;
+        barricade::require_structured(raw, profile.artifact_schema.as_deref(), profile.barricade)
+    }
+
+    pub fn handoff(
+        &self,
+        verbatim_user_intent_and_rules: impl Into<String>,
+        memory_and_artifact_handles: Vec<String>,
+        latest_mark_state: MarkState,
+        source_harness: impl Into<String>,
+        target_harness: impl Into<String>,
+    ) -> HandoffPacket {
+        HandoffPacket::new(
+            verbatim_user_intent_and_rules,
+            memory_and_artifact_handles,
+            latest_mark_state,
+            source_harness,
+            target_harness,
+        )
+    }
+}
+
+fn mark_row(mark: &Mark) -> MarkRow {
+    MarkRow {
+        task_id: mark.task_id.clone(),
+        claim: mark.claim.clone(),
+        verifier: mark.verifier.clone(),
+        artifact_ref: mark.artifact_ref.clone(),
+        artifact_sha256: mark.artifact_sha256.clone(),
+        mark_state: mark.mark_state_str().into(),
+    }
+}

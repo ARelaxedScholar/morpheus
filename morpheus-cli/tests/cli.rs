@@ -1,0 +1,1256 @@
+//! Black-box tests for the `morpheus` binary.
+//!
+//! Every test gets a fresh workspace. Nothing here reaches a real model: runs
+//! are gated previews or typed refusals, and verification is deterministic.
+
+use serde_json::Value;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const HELLO_SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let unique = format!(
+        "morpheus-cli-{label}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn base(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_morpheus"));
+    command
+        .arg("--dir")
+        .arg(dir)
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb");
+    command
+}
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    base(dir).args(args).output().expect("spawn morpheus")
+}
+
+fn run_json(dir: &Path, args: &[&str]) -> Output {
+    base(dir)
+        .arg("--json")
+        .args(args)
+        .output()
+        .expect("spawn morpheus")
+}
+
+fn run_with_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = base(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn morpheus");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().expect("wait morpheus")
+}
+
+fn json_of(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout was not JSON: {error}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn ledger_rows(dir: &Path) -> Vec<Value> {
+    let output = run_json(dir, &["ledger", "tail", "-n", "100"]);
+    assert!(
+        output.status.success(),
+        "ledger tail failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    json_of(&output)["rows"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn init_creates_profiles_and_workspace_layout() {
+    let dir = temp_dir("init");
+    let output = run(&dir, &["init"]);
+    assert!(output.status.success(), "{}", stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("[MORPHEUS] initialized"));
+    assert!(text.contains("profiles"));
+
+    for role in ["orchestrator", "implementer", "reviewer", "verifier"] {
+        assert!(
+            dir.join("profiles").join(format!("{role}.toml")).is_file(),
+            "missing profile {role}"
+        );
+    }
+    for sub in ["logs", "cards", "handles", ".morpheus"] {
+        assert!(dir.join(sub).is_dir(), "missing directory {sub}");
+    }
+    assert!(!text.contains('\x1b'), "piped output must not contain ANSI");
+
+    // Re-running is non-destructive.
+    let again = run_json(&dir, &["init"]);
+    assert!(again.status.success());
+    let value = json_of(&again);
+    assert_eq!(value["status"], "initialized");
+    assert_eq!(value["profiles"]["kept_existing"], true);
+    assert_eq!(value["profiles"]["count"], 4);
+}
+
+#[test]
+fn status_reports_workspace_harnesses_profiles_and_chain() {
+    let dir = temp_dir("status");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let output = run_json(&dir, &["status"]);
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["tab"], "main");
+    assert!(value["workspace"].as_str().unwrap().contains("morpheus-cli-status"));
+    assert_eq!(value["profiles"].as_array().unwrap().len(), 4);
+    assert_eq!(value["harnesses"].as_array().unwrap().len(), 7);
+    let builtin = value["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|harness| harness["name"] == "morpheus")
+        .expect("built-in morpheus harness");
+    assert_eq!(builtin["builtin"], true);
+    assert_eq!(builtin["found"], true);
+    assert_eq!(builtin["adapter_tier"], "wire_overlay");
+    assert_eq!(value["ledger"]["chain_ok"], true);
+    assert_eq!(value["ledger"]["rows"], 0);
+    assert_eq!(value["cards"], 0);
+    assert!(!stdout(&output).contains('\x1b'));
+}
+
+#[test]
+fn status_shows_the_builtin_harness_with_zero_external_installs() {
+    let dir = temp_dir("builtin-status");
+    let output = run(&dir, &["status"]);
+    assert!(output.status.success(), "{}", stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("morpheus (built-in)"));
+    assert!(text.contains("built-in"));
+    assert!(text.contains("native loop"));
+    assert!(!text.contains('\x1b'), "piped chrome must be unstyled");
+}
+
+#[test]
+fn builtin_dry_run_shows_four_tools_when_freehand_is_off() {
+    let dir = temp_dir("builtin-freehand-off");
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--receipts",
+            "full",
+            "--dry-run",
+            "hello built-in",
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["status"], "preview");
+    assert_eq!(value["mode"], "builtin_loop");
+    assert_eq!(value["harness"], "morpheus");
+    assert_eq!(value["adapter_tier"], "wire_overlay");
+    assert_eq!(value["provider"], "deepseek");
+    assert!(value["base_url"].as_str().unwrap().contains("deepseek.com"));
+    assert_eq!(
+        value["tools"],
+        serde_json::json!(["read", "write", "edit", "bash", "edelweiss_verify"])
+    );
+    assert_eq!(value["tools_count"], 5);
+    assert_eq!(value["request"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(value["fuel"]["before"], 200);
+    assert_eq!(value["fuel"]["after"], 199);
+    assert!(value["prefix_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(value["request_sha256"].as_str().unwrap().len(), 64);
+    assert!(value["grant"]["toolsets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|toolset| toolset == "terminal"));
+    assert!(value["ledger"]["seq"].as_u64().unwrap() >= 1);
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.last().unwrap()["kind"], "RequestShaped");
+    assert_eq!(rows.last().unwrap()["harness"], "morpheus");
+
+    // The human chrome is the same unified chrome as every external harness.
+    let human = run(
+        &dir,
+        &[
+            "--tab",
+            "human",
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--receipts",
+            "full",
+            "--dry-run",
+            "hi",
+        ],
+    );
+    assert!(human.status.success(), "{}", stdout(&human));
+    let text = stdout(&human);
+    assert!(text.contains("[MORPHEUS] implementer"));
+    assert!(text.contains("morpheus (built-in) (wire_overlay)"));
+    assert!(text.contains("SHAPED REQUEST · built-in loop"));
+    assert!(text.contains("read,write,edit,bash"));
+    assert!(text.contains("grant"));
+    assert!(!text.contains('\x1b'));
+}
+
+#[test]
+fn builtin_dry_run_collapses_to_bash_when_freehand_is_on() {
+    let dir = temp_dir("builtin-freehand-on");
+    let off = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--receipts",
+            "full",
+            "--dry-run",
+            "inspect the tree",
+        ],
+    );
+    assert!(off.status.success(), "{}", stdout(&off));
+    let off = json_of(&off);
+
+    let on = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "builtin",
+            "--freehand",
+            "on",
+            "--tier",
+            "frontier",
+            "--receipts",
+            "full",
+            "--dry-run",
+            "inspect the tree",
+        ],
+    );
+    assert!(on.status.success(), "{}", stdout(&on));
+    let on = json_of(&on);
+
+    assert_eq!(on["status"], "preview");
+    assert_eq!(on["mode"], "builtin_loop");
+    assert_eq!(on["harness"], "morpheus");
+    assert_eq!(
+        on["tools"],
+        serde_json::json!(["bash", "edelweiss_verify"])
+    );
+    assert_eq!(on["tools_count"], 2);
+    assert_eq!(on["request"]["tools"].as_array().unwrap().len(), 2);
+    // The A2 collapse is a real prefix reduction, not a renamed tool list.
+    assert!(
+        on["prefix_tokens"].as_u64().unwrap() < off["prefix_tokens"].as_u64().unwrap(),
+        "freehand on must shape a strictly smaller prefix"
+    );
+    assert!(
+        on["tools_bytes"].as_u64().unwrap() < off["tools_bytes"].as_u64().unwrap(),
+        "freehand on must ship strictly fewer tool bytes"
+    );
+    assert!(on["prefix_bytes"].as_u64().unwrap() < off["prefix_bytes"].as_u64().unwrap());
+
+    let human = run(
+        &dir,
+        &[
+            "--tab",
+            "human-on",
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--freehand",
+            "on",
+            "--tier",
+            "frontier",
+            "--receipts",
+            "full",
+            "--dry-run",
+            "hi",
+        ],
+    );
+    assert!(human.status.success(), "{}", stdout(&human));
+    let text = stdout(&human);
+    assert!(text.contains("bash,edelweiss_verify (2 tools)"));
+    assert!(!text.contains("read,write,edit,bash"));
+}
+
+#[test]
+fn builtin_freehand_on_lower_tier_refuses_before_any_dispatch() {
+    let dir = temp_dir("builtin-below-tier");
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--freehand",
+            "on",
+            "--tier",
+            "lower",
+            "--dry-run",
+            "go fast",
+        ],
+    );
+    assert!(!output.status.success(), "refusal must be non-zero");
+    let value = json_of(&output);
+    assert_eq!(value["status"], "refused");
+    assert_eq!(value["reason"], "below_tier_crossover");
+    assert_eq!(value["harness"], "morpheus");
+    assert!(value["detail"]
+        .as_str()
+        .unwrap()
+        .contains("BelowTierCrossover"));
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "DeliveryRefused");
+    assert_eq!(rows[0]["reason"], "below_tier_crossover");
+    assert_eq!(rows[0]["harness"], "morpheus");
+}
+
+#[test]
+fn builtin_handle_receipts_add_read_handle_to_the_shaped_surface() {
+    let dir = temp_dir("builtin-handles");
+    let off = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--receipts",
+            "handle",
+            "--dry-run",
+            "keep a receipt",
+        ],
+    );
+    assert!(off.status.success(), "{}", stdout(&off));
+    let off = json_of(&off);
+    assert_eq!(
+        off["tools"],
+        serde_json::json!(["read", "write", "edit", "bash", "edelweiss_verify", "read_handle"])
+    );
+
+    let on = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--freehand",
+            "on",
+            "--tier",
+            "frontier",
+            "--receipts",
+            "handle",
+            "--dry-run",
+            "keep a receipt",
+        ],
+    );
+    assert!(on.status.success(), "{}", stdout(&on));
+    let on = json_of(&on);
+    assert_eq!(
+        on["tools"],
+        serde_json::json!(["bash", "edelweiss_verify", "read_handle"])
+    );
+    assert!(on["prefix_tokens"].as_u64().unwrap() < off["prefix_tokens"].as_u64().unwrap());
+}
+
+#[test]
+fn profiles_list_and_show_expose_policy_and_narrowed_grant() {
+    let dir = temp_dir("profiles");
+    let list = run_json(&dir, &["profiles", "list"]);
+    assert!(list.status.success());
+    let value = json_of(&list);
+    let roles: Vec<&str> = value["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|profile| profile["role"].as_str().unwrap())
+        .collect();
+    for role in ["orchestrator", "implementer", "reviewer", "verifier"] {
+        assert!(roles.contains(&role), "missing role {role}");
+    }
+
+    let show = run_json(&dir, &["profiles", "show", "implementer"]);
+    assert!(show.status.success());
+    let value = json_of(&show);
+    assert_eq!(value["profile"]["role"], "implementer");
+    assert_eq!(value["profile"]["adapter_tier"], "wire_overlay");
+    assert_eq!(value["profile"]["barricade"], false);
+    assert_eq!(value["profile"]["narrowed_grant"]["allow_freehand"], true);
+    assert!(value["profile"]["narrowed_grant"]["toolsets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool == "terminal"));
+
+    let reviewer = run_json(&dir, &["profiles", "show", "reviewer"]);
+    let value = json_of(&reviewer);
+    assert_eq!(value["profile"]["barricade"], true);
+    assert_eq!(value["profile"]["adapter_tier"], "native_cli");
+}
+
+#[test]
+fn dry_run_previews_shaped_request_and_logs_a_sighting() {
+    let dir = temp_dir("dry-run");
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "hashmal-py",
+            "--dry-run",
+            "hello from the test",
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["status"], "preview");
+    assert_eq!(value["mode"], "shaped_request");
+    assert_eq!(value["harness"], "hashmal-py");
+    assert_eq!(value["adapter_tier"], "wire_overlay");
+    assert_eq!(value["tier"], "frontier");
+    assert_eq!(value["body"]["prompt"], "hello from the test");
+    assert!(value["request_sha256"].as_str().unwrap().len() == 64);
+    assert!(value["ledger"]["seq"].as_u64().unwrap() >= 1);
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "RequestShaped");
+    assert_eq!(rows[0]["harness"], "hashmal-py");
+    assert!(rows[0]["row_sha256"].as_str().unwrap().len() == 64);
+
+    // The human chrome carries the same ribbon vocabulary.
+    let human = run(
+        &dir,
+        &[
+            "--tab",
+            "human",
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "hashmal-py",
+            "--dry-run",
+            "hi",
+        ],
+    );
+    assert!(human.status.success());
+    let text = stdout(&human);
+    assert!(text.contains("[MORPHEUS] implementer"));
+    assert!(text.contains("hashmal-py (wire_overlay)"));
+    assert!(text.contains("SHAPED REQUEST"));
+    assert!(!text.contains('\x1b'));
+}
+
+#[test]
+fn lower_tier_freehand_refuses_and_logs_a_refusal_row() {
+    let dir = temp_dir("below-tier");
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--tier",
+            "lower",
+            "--freehand",
+            "on",
+            "--dry-run",
+            "this must be refused",
+        ],
+    );
+    assert!(!output.status.success(), "refusal must be non-zero");
+    let value = json_of(&output);
+    assert_eq!(value["status"], "refused");
+    assert_eq!(value["reason"], "below_tier_crossover");
+    assert!(value["detail"]
+        .as_str()
+        .unwrap()
+        .contains("BelowTierCrossover"));
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "DeliveryRefused");
+    assert_eq!(rows[0]["reason"], "below_tier_crossover");
+
+    // The human refusal card names the exact typed reason and the ledger point.
+    let human = run(
+        &dir,
+        &[
+            "--tab",
+            "human",
+            "run",
+            "--role",
+            "implementer",
+            "--tier",
+            "lower",
+            "--freehand",
+            "on",
+            "--dry-run",
+            "refused again",
+        ],
+    );
+    assert!(!human.status.success());
+    let text = stdout(&human);
+    assert!(text.contains("REFUSED · below_tier_crossover"));
+    assert!(text.contains("seq 1"));
+    assert!(text.contains("--tier frontier"));
+}
+
+#[test]
+fn native_cli_freehand_refuses_unsupported_adapter_axis() {
+    let dir = temp_dir("adapter-axis");
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "reviewer",
+            "--harness",
+            "claude",
+            "--freehand",
+            "on",
+            "--dry-run",
+            "review this",
+        ],
+    );
+    assert!(!output.status.success());
+    let value = json_of(&output);
+    assert_eq!(value["status"], "refused");
+    assert_eq!(value["reason"], "unsupported_adapter_axis");
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "DeliveryRefused");
+    assert_eq!(rows[0]["reason"], "unsupported_adapter_axis");
+}
+
+#[test]
+fn pi_dry_run_builds_the_official_headless_command() {
+    let dir = temp_dir("pi-cli");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "reviewer",
+            "--harness",
+            "pi",
+            "--dry-run",
+            "review this",
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["status"], "preview");
+    assert_eq!(value["mode"], "native_cli");
+    assert_eq!(value["harness"], "pi");
+    assert_eq!(value["adapter_tier"], "wire_overlay");
+    assert_eq!(value["command"]["program"], "pi");
+    let args: Vec<&str> = value["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            "-p",
+            "--mode",
+            "json",
+            "--no-session",
+            "review this",
+            "--model",
+            "claude-opus",
+            "--tools",
+            "file,search,terminal"
+        ]
+    );
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.last().unwrap()["kind"], "RequestShaped");
+    assert_eq!(rows.last().unwrap()["harness"], "pi");
+}
+
+#[test]
+fn reasonix_dry_run_uses_print_json_not_the_redacted_event_stream() {
+    let dir = temp_dir("reasonix-cli");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "reasonix",
+            "--dry-run",
+            "say hello",
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["status"], "preview");
+    assert_eq!(value["mode"], "native_cli");
+    assert_eq!(value["harness"], "reasonix");
+    assert_eq!(value["command"]["program"], "reasonix");
+    let args: Vec<&str> = value["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            "-p",
+            "--output-format",
+            "json",
+            "say hello",
+            "--model",
+            "deepseek-v4.1-pro",
+            "--allowed-tools",
+            "search,memory,marks"
+        ]
+    );
+    assert!(!args.contains(&"--events-jsonl"));
+}
+
+/// A stand-in `reasonix` that prints the same final JSON document the real
+/// CLI emits for `-p --output-format json`.
+fn fake_reasonix() -> PathBuf {
+    let dir = temp_dir("fake-reasonix");
+    let script = dir.join("reasonix");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ncat <<'JSON'\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":2213,\"num_turns\":1,\"result\":\"Hello from the fake reasonix.\",\"usage\":{\"input_tokens\":7319,\"output_tokens\":3,\"cache_read_input_tokens\":7026}}\nJSON\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    dir
+}
+
+#[test]
+fn pane_live_turn_prints_clean_text_and_one_muted_footer() {
+    let dir = temp_dir("pane-live");
+    assert!(run(&dir, &["init"]).status.success());
+    let bin = fake_reasonix();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let mut child = base(&dir)
+        .arg("pane")
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn morpheus pane");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"hello reasonix\n/quit\n")
+        .unwrap();
+    let output = child.wait_with_output().expect("wait morpheus pane");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+
+    // The assistant's real prose, not a JSON event line.
+    assert!(text.contains("Hello from the fake reasonix."));
+    assert!(!text.contains("\"type\":\"result\""));
+    assert!(!text.contains("usage"));
+    // Header printed once at startup, never repeated per turn.
+    assert_eq!(
+        text.matches("morpheus · implementer · reasonix · deepseek-v4.1-pro · fuel 200 · Pending")
+            .count(),
+        1
+    );
+    // No ribbon or `── output ──` banner before the reply.
+    assert!(!text.contains("[MORPHEUS] implementer"));
+    assert!(!text.contains("── output · "));
+    // Exactly one subtle muted footer with real stats, no Rust debug output.
+    let footer = text
+        .lines()
+        .find(|line| line.contains("(96% cached)"))
+        .expect("stats footer");
+    assert_eq!(
+        footer,
+        "ok · 2.2s · 7,319 in (96% cached) · 3 out · fuel 199 · seq 2"
+    );
+    assert!(!text.contains("Some("));
+}
+
+#[test]
+fn opencode_dry_run_builds_the_official_headless_command() {
+    let dir = temp_dir("opencode-cli");
+    assert!(run(&dir, &["init"]).status.success());
+    // opencode documents no CLI tool-allowlist flag. Use a profile that does
+    // not request toolset or prompt-section restriction so the official
+    // command is exactly the documented one.
+    std::fs::write(
+        dir.join("profiles").join("opencode_probe.toml"),
+        r#"
+role = "opencode_probe"
+harness = "opencode"
+adapter_tier = "wire_overlay"
+provider = "local"
+model = "deterministic"
+model_tier = "frontier"
+toolsets = []
+prompt_sections = []
+workspaces = ["repo_read"]
+allow_freehand = false
+allow_handle_receipts = false
+allow_edg = false
+allow_budget_meter = false
+max_fuel = 10
+barricade = false
+
+[policy]
+freehand = "off"
+toolsets = []
+prompt_sections = []
+receipts = "full"
+edg = "off"
+budget_meter = "off"
+"#,
+    )
+    .unwrap();
+
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "opencode_probe",
+            "--harness",
+            "opencode",
+            "--dry-run",
+            "review this",
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["status"], "preview");
+    assert_eq!(value["mode"], "native_cli");
+    assert_eq!(value["harness"], "opencode");
+    assert_eq!(value["adapter_tier"], "wire_overlay");
+    assert_eq!(value["command"]["program"], "opencode");
+    let args: Vec<&str> = value["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            "run",
+            "--format",
+            "json",
+            "--auto",
+            "--archived",
+            "review this",
+            "-m",
+            "deterministic"
+        ]
+    );
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.last().unwrap()["kind"], "RequestShaped");
+    assert_eq!(rows.last().unwrap()["harness"], "opencode");
+}
+
+#[test]
+fn opencode_without_a_tool_flag_refuses_instead_of_emulating_one() {
+    let dir = temp_dir("opencode-no-tool-flag");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "reviewer",
+            "--harness",
+            "opencode",
+            "--dry-run",
+            "review this",
+        ],
+    );
+    assert!(!output.status.success());
+    let value = json_of(&output);
+    assert_eq!(value["status"], "refused");
+    assert_eq!(value["reason"], "unsupported_adapter_axis");
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.last().unwrap()["kind"], "DeliveryRefused");
+    assert_eq!(rows.last().unwrap()["reason"], "unsupported_adapter_axis");
+}
+
+#[test]
+fn hash_verifier_exits_zero_only_for_a_mark() {
+    let dir = temp_dir("verify-hash");
+    let artifact = dir.join("artifact.txt");
+    std::fs::write(&artifact, b"hello").unwrap();
+    let artifact_arg = artifact.to_str().unwrap();
+
+    let good = run_json(
+        &dir,
+        &[
+            "verify",
+            "hash",
+            "--task",
+            "task_1",
+            "--claim",
+            "artifact is hello",
+            "--artifact",
+            artifact_arg,
+            "--expected",
+            HELLO_SHA256,
+        ],
+    );
+    assert!(good.status.success(), "{}", stdout(&good));
+    let value = json_of(&good);
+    assert_eq!(value["status"], "marked");
+    assert_eq!(value["mark_state"], "Marked");
+    assert_eq!(value["verifier"], "file_sha256");
+    assert_eq!(value["artifact_sha256"], HELLO_SHA256);
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.last().unwrap()["kind"], "MarkRecorded");
+
+    let bad = run_json(
+        &dir,
+        &[
+            "verify",
+            "hash",
+            "--task",
+            "task_1",
+            "--claim",
+            "artifact is hello",
+            "--artifact",
+            artifact_arg,
+            "--expected",
+            &"0".repeat(64),
+        ],
+    );
+    assert!(!bad.status.success());
+    let value = json_of(&bad);
+    assert_eq!(value["status"], "failed");
+    assert_eq!(value["mark_state"], "Failed");
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.last().unwrap()["kind"], "VerificationFailed");
+}
+
+#[test]
+fn command_verifier_records_a_mark() {
+    let dir = temp_dir("verify-cmd");
+    let artifact = dir.join("artifact.txt");
+    std::fs::write(&artifact, b"hello").unwrap();
+
+    let output = run_json(
+        &dir,
+        &[
+            "verify",
+            "cmd",
+            "--task",
+            "task_cmd",
+            "--claim",
+            "true exits zero",
+            "--artifact",
+            artifact.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            "true",
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["status"], "marked");
+    assert_eq!(value["verifier"], "command");
+    assert_eq!(ledger_rows(&dir).last().unwrap()["kind"], "MarkRecorded");
+}
+
+#[test]
+fn edelweiss_verifier_marks_the_frozen_core() {
+    let dir = temp_dir("verify-edelweiss");
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let core = workspace.join("morpheus-core");
+    let lock = core.join("spec.edw.lock.json");
+
+    let output = run_json(
+        &dir,
+        &[
+            "verify",
+            "edelweiss",
+            core.to_str().unwrap(),
+            "--lock",
+            lock.to_str().unwrap(),
+            "--task",
+            "phase2b",
+            "--claim",
+            "morpheus-core verifies against its lockfile",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["status"], "marked");
+    assert_eq!(value["verifier"], "edelweiss");
+    assert_eq!(value["mark_state"], "Marked");
+    assert_eq!(value["artifact_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(ledger_rows(&dir).last().unwrap()["kind"], "MarkRecorded");
+}
+
+#[test]
+fn swap_seals_and_displays_a_handoff_packet() {
+    let dir = temp_dir("swap");
+    let handle = format!("sha256:{}", "a".repeat(64));
+    // Record a Mark first so the packet carries a verified state.
+    let artifact = dir.join("artifact.txt");
+    std::fs::write(&artifact, b"hello").unwrap();
+    assert!(run_json(
+        &dir,
+        &[
+            "verify",
+            "hash",
+            "--task",
+            "task_swap",
+            "--claim",
+            "artifact is hello",
+            "--artifact",
+            artifact.to_str().unwrap(),
+            "--expected",
+            HELLO_SHA256,
+        ],
+    )
+    .status
+    .success());
+
+    let output = run_json(
+        &dir,
+        &[
+            "swap",
+            "--from",
+            "agy",
+            "--to",
+            "claude",
+            "--intent",
+            "Keep the gates exactly as specified.",
+            "--handles",
+            &format!("{handle},sha256:{}", "b".repeat(64)),
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["status"], "sealed");
+    assert_eq!(value["verified"], true);
+    assert_eq!(value["packet"]["source_harness"], "agy");
+    assert_eq!(value["packet"]["target_harness"], "claude");
+    assert_eq!(value["packet"]["latest_mark_state"], "Marked");
+    assert_eq!(
+        value["packet"]["verbatim_user_intent_and_rules"],
+        "Keep the gates exactly as specified."
+    );
+    assert_eq!(
+        value["packet"]["memory_and_artifact_handles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(value["packet_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(value["packet"]["packet_sha256"], value["packet_sha256"]);
+}
+
+#[test]
+fn swap_between_external_harnesses_and_the_builtin_loop_is_allowed() {
+    let dir = temp_dir("swap-builtin");
+    let output = run_json(
+        &dir,
+        &[
+            "swap",
+            "--from",
+            "reasonix",
+            "--to",
+            "builtin",
+            "--intent",
+            "Hand the thread to the built-in loop.",
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["packet"]["target_harness"], "builtin");
+}
+
+#[test]
+fn ledger_verify_and_stats_are_honest_about_refusals() {
+    let dir = temp_dir("ledger-stats");
+    assert!(run(&dir, &["init"]).status.success());
+    let refused = run(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--tier",
+            "lower",
+            "--freehand",
+            "on",
+            "--dry-run",
+            "refuse me",
+        ],
+    );
+    assert!(!refused.status.success());
+
+    let verify = run_json(&dir, &["ledger", "verify"]);
+    assert!(verify.status.success());
+    let value = json_of(&verify);
+    assert_eq!(value["verified"], true);
+    assert_eq!(value["rows"], 1);
+
+    let stats = run_json(&dir, &["ledger", "stats"]);
+    assert!(stats.status.success());
+    let value = json_of(&stats);
+    assert_eq!(value["refusals"], 1);
+    assert_eq!(value["refusals_by_reason"]["below_tier_crossover"], 1);
+    assert_eq!(value["marks"], 0);
+    assert_eq!(value["turns"], 0);
+}
+
+#[test]
+fn cards_require_a_mark_and_search_after_rebuild() {
+    let dir = temp_dir("cards");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let pending = run_json(
+        &dir,
+        &[
+            "cards",
+            "promote",
+            "--slug",
+            "ownership",
+            "--scope",
+            "morpheus/runtime",
+            "--mark-ref",
+            "mark_1",
+            "--summary",
+            "Ownership rules",
+            "--body",
+            "Durable body about ownership and borrowing.",
+            "--mark-state",
+            "pending",
+        ],
+    );
+    assert!(!pending.status.success());
+    assert_eq!(json_of(&pending)["status"], "rejected");
+    assert!(std::fs::read_dir(dir.join("cards"))
+        .unwrap()
+        .next()
+        .is_none());
+
+    let marked = run_json(
+        &dir,
+        &[
+            "cards",
+            "promote",
+            "--slug",
+            "ownership",
+            "--scope",
+            "morpheus/runtime",
+            "--mark-ref",
+            "mark_1",
+            "--summary",
+            "Ownership rules",
+            "--body",
+            "Durable body about ownership and borrowing.",
+            "--mark-state",
+            "marked",
+        ],
+    );
+    assert!(marked.status.success(), "{}", stdout(&marked));
+    let value = json_of(&marked);
+    assert_eq!(value["status"], "promoted");
+    assert_eq!(value["card"]["slug"], "ownership");
+    let handle = value["card"]["handle"].as_str().unwrap().to_string();
+
+    let rebuild = run_json(&dir, &["cards", "rebuild"]);
+    assert!(rebuild.status.success());
+    assert_eq!(json_of(&rebuild)["indexed"], 1);
+
+    let search = run_json(&dir, &["cards", "search", "ownership"]);
+    assert!(search.status.success());
+    let value = json_of(&search);
+    assert_eq!(value["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(value["hits"][0]["slug"], "ownership");
+
+    let list = run_json(&dir, &["cards", "list"]);
+    assert_eq!(json_of(&list)["cards"].as_array().unwrap().len(), 1);
+
+    let handles = run_json(&dir, &["handles", "list"]);
+    assert_eq!(json_of(&handles)["handles"].as_array().unwrap().len(), 1);
+
+    let blob = run_json(&dir, &["handles", "get", &handle]);
+    assert!(blob.status.success());
+    let value = json_of(&blob);
+    assert_eq!(value["text"], "Durable body about ownership and borrowing.");
+    assert_eq!(value["bytes"], 43);
+}
+
+#[test]
+fn pane_runs_a_scripted_session_under_the_same_chrome() {
+    let dir = temp_dir("pane");
+    assert!(run(&dir, &["init"]).status.success());
+    let output = run_with_stdin(
+        &dir,
+        &["pane"],
+        "/status\n/role implementer\n/dry-run\nfix the pane\n/ledger 3\n/help\n/quit\n",
+    );
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    // One calm status line that carries the whole pane state.
+    assert!(text.contains("morpheus · implementer · reasonix · deepseek-v4.1-pro · fuel 200 · Pending"));
+    // The old ribbon and per-turn output banner are gone.
+    assert!(!text.contains("[MORPHEUS] implementer"));
+    assert!(!text.contains("── output · "));
+    assert!(text.contains("COMMAND PREVIEW"));
+    assert!(text.contains("RequestShaped"));
+    assert!(!text.contains('\x1b'));
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "RequestShaped");
+}
+
+#[test]
+fn pane_can_drive_the_builtin_loop_under_the_same_chrome() {
+    let dir = temp_dir("pane-builtin");
+    assert!(run(&dir, &["init"]).status.success());
+    let output = run_with_stdin(
+        &dir,
+        &["pane", "--harness", "morpheus", "--provider", "openai"],
+        "/role implementer\n/harness morpheus\n/dry-run\nuse the builtin loop\n/quit\n",
+    );
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("morpheus · implementer · morpheus (built-in)"));
+    assert!(text.contains("SHAPED REQUEST · built-in loop"));
+    assert!(text.contains("openai"));
+    assert!(!text.contains("── output · "));
+
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "RequestShaped");
+    assert_eq!(rows[0]["harness"], "morpheus");
+}
+
+#[test]
+fn bare_invocation_prints_an_inviting_quick_start() {
+    let dir = temp_dir("overview");
+    let output = run(&dir, &[]);
+    assert!(output.status.success());
+    let text = stdout(&output);
+    assert!(text.contains("[MORPHEUS] control pane"));
+    assert!(text.contains("quick start"));
+    assert!(text.contains("morpheus init"));
+    assert!(text.contains("not initialized"));
+    // The overview is read-only.
+    assert!(!dir.join("logs").exists());
+}
+
+#[test]
+fn unknown_role_and_harness_fail_cleanly_as_json() {
+    let dir = temp_dir("errors");
+    let output = run_json(&dir, &["run", "--role", "does-not-exist", "--dry-run", "x"]);
+    assert!(!output.status.success());
+    let value = json_of(&output);
+    assert_eq!(value["status"], "error");
+    assert!(value["error"].as_str().unwrap().contains("unknown profile"));
+}

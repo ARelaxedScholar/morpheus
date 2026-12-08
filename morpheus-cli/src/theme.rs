@@ -1,0 +1,1636 @@
+//! Unified Morpheus chrome.
+//!
+//! One restrained ANSI palette for every surface, regardless of which harness
+//! is running underneath. Colours are semantic: teal/cyan is Morpheus chrome,
+//! green is Verified/Marked, amber is Pending/NativeCli, red is Refused/Failed,
+//! and dim is metadata. `NO_COLOR`, `--no-color`, `--json` and a non-TTY stdout
+//! all disable styling.
+
+use morpheus_core::{AdapterTier, MarkState, ModelTier, PolicyAxes, RefusalReason};
+use morpheus_runtime::ledger::refusal_reason_str;
+use morpheus_runtime::profiles::{prompt_section_names, toolset_names};
+use serde_json::{Map, Value};
+use std::fmt::Display;
+use std::io::IsTerminal;
+
+const CARD_WIDTH: usize = 80;
+
+const RESET: &str = "\x1b[0m";
+const BOLD: &str = "\x1b[1m";
+const DIM: &str = "\x1b[2m";
+const RED: &str = "\x1b[31m";
+const GREEN: &str = "\x1b[32m";
+const AMBER: &str = "\x1b[33m";
+const CYAN: &str = "\x1b[36m";
+const TEAL: &str = "\x1b[96m";
+
+/// Semantic tone for a value or table cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    Dim,
+    Chrome,
+    Verified,
+    Pending,
+    Refused,
+}
+
+/// A styled table cell. Width is measured on the plain text only.
+#[derive(Debug, Clone)]
+pub struct Cell {
+    pub text: String,
+    pub tone: Tone,
+}
+
+impl Cell {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tone: Tone::Plain,
+        }
+    }
+
+    pub fn toned(text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            text: text.into(),
+            tone,
+        }
+    }
+
+    pub fn dim(text: impl Into<String>) -> Self {
+        Self::toned(text, Tone::Dim)
+    }
+}
+
+/// One row of a card: a short label and a (possibly long) value.
+#[derive(Debug, Clone)]
+pub struct CardRow {
+    pub label: String,
+    pub value: String,
+    pub tone: Tone,
+}
+
+impl CardRow {
+    pub fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            tone: Tone::Plain,
+        }
+    }
+
+    pub fn toned(label: impl Into<String>, value: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            tone,
+        }
+    }
+}
+
+/// The theme. `enabled == false` renders exactly the same text with no escapes.
+#[derive(Debug, Clone, Copy)]
+pub struct Theme {
+    enabled: bool,
+}
+
+impl Theme {
+    /// Respect `NO_COLOR`, `--no-color`, and whether stdout is a terminal.
+    pub fn detect(no_color: bool) -> Self {
+        let env_no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let term_dumb = std::env::var_os("TERM").is_some_and(|value| value == "dumb");
+        Self {
+            enabled: !no_color && !env_no_color && !term_dumb && std::io::stdout().is_terminal(),
+        }
+    }
+
+    pub fn plain() -> Self {
+        Self { enabled: false }
+    }
+
+    pub fn enabled(self) -> bool {
+        self.enabled
+    }
+
+    fn paint(self, code: &str, text: impl Display) -> String {
+        if self.enabled {
+            format!("{code}{text}{RESET}")
+        } else {
+            text.to_string()
+        }
+    }
+
+    pub fn bold(self, text: impl Display) -> String {
+        self.paint(BOLD, text)
+    }
+
+    pub fn dim(self, text: impl Display) -> String {
+        self.paint(DIM, text)
+    }
+
+    pub fn red(self, text: impl Display) -> String {
+        self.paint(RED, text)
+    }
+
+    pub fn green(self, text: impl Display) -> String {
+        self.paint(GREEN, text)
+    }
+
+    pub fn amber(self, text: impl Display) -> String {
+        self.paint(AMBER, text)
+    }
+
+    pub fn cyan(self, text: impl Display) -> String {
+        self.paint(CYAN, text)
+    }
+
+    pub fn teal(self, text: impl Display) -> String {
+        self.paint(TEAL, text)
+    }
+
+    pub fn tone(self, tone: Tone, text: impl Display) -> String {
+        match tone {
+            Tone::Plain => text.to_string(),
+            Tone::Dim => self.dim(text),
+            Tone::Chrome => self.teal(text),
+            Tone::Verified => self.green(text),
+            Tone::Pending => self.amber(text),
+            Tone::Refused => self.red(text),
+        }
+    }
+
+    /// A section header, always the same width so screens line up.
+    pub fn section(self, title: &str) -> String {
+        let prefix = format!("── {title} ");
+        let fill = CARD_WIDTH.saturating_sub(prefix.chars().count());
+        format!("{}{}", self.dim(prefix), self.dim("─".repeat(fill)))
+    }
+}
+
+/// Label used in the chrome for a Mark state.
+pub fn mark_label(state: MarkState) -> &'static str {
+    match state {
+        MarkState::Marked => "Marked",
+        MarkState::Pending => "Pending",
+        MarkState::VerificationFailed => "Failed",
+    }
+}
+
+pub fn adapter_tier_label(tier: AdapterTier) -> &'static str {
+    match tier {
+        AdapterTier::WireOverlay => "wire_overlay",
+        AdapterTier::NativeCli => "native_cli",
+    }
+}
+
+/// Display name for a harness in the unified chrome. The built-in loop is
+/// called out explicitly because it needs zero external installs.
+pub fn harness_display(name: &str) -> String {
+    if name == "morpheus" || name == "builtin" {
+        "morpheus (built-in)".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// A compact fuel meter: `fuel ████░░░░ 4/10`.
+pub fn render_fuel_bar(theme: &Theme, remaining: u64, total: u64) -> String {
+    let width = 20usize;
+    let total = total.max(1);
+    let capped = remaining.min(total);
+    let filled = ((capped as u128 * width as u128) / total as u128) as usize;
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(width - filled));
+    let tone = if capped == 0 {
+        Tone::Refused
+    } else if capped * 4 < total {
+        Tone::Pending
+    } else {
+        Tone::Verified
+    };
+    format!(
+        "{} {} {}/{}",
+        theme.dim("fuel"),
+        theme.tone(tone, bar),
+        capped,
+        total
+    )
+}
+
+pub fn model_tier_label(tier: ModelTier) -> &'static str {
+    match tier {
+        ModelTier::Lower => "lower",
+        ModelTier::Frontier => "frontier",
+    }
+}
+
+pub fn mark_tone(state: MarkState) -> Tone {
+    match state {
+        MarkState::Marked => Tone::Verified,
+        MarkState::Pending => Tone::Pending,
+        MarkState::VerificationFailed => Tone::Refused,
+    }
+}
+
+/// Abbreviate a SHA-256 for inline metadata; cards may still show it in full.
+pub fn short_hash(hash: &str) -> String {
+    let hash = hash.strip_prefix("sha256:").unwrap_or(hash);
+    if hash.chars().count() <= 22 {
+        hash.to_string()
+    } else {
+        let start: String = hash.chars().take(12).collect();
+        let end: String = hash
+            .chars()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{start}…{end}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ribbon
+// ---------------------------------------------------------------------------
+
+/// Inputs for the one-line status ribbon.
+pub struct Ribbon<'a> {
+    pub role: &'a str,
+    pub harness: &'a str,
+    pub adapter_tier: AdapterTier,
+    pub model: &'a str,
+    pub model_tier: ModelTier,
+    pub policy: PolicyAxes,
+    pub fuel: u64,
+    pub mark: MarkState,
+    pub tab: &'a str,
+}
+
+/// `[MORPHEUS] role · harness (tier) · model (tier) · policy · fuel · mark`.
+pub fn render_ribbon(theme: &Theme, ribbon: &Ribbon<'_>) -> String {
+    let separator = theme.dim(" · ");
+
+    let mut tools = toolset_names(ribbon.policy.toolsets);
+    let tools_text = if tools.len() > 4 {
+        let extra = tools.len() - 4;
+        tools.truncate(4);
+        format!("{},+{extra}", tools.join(","))
+    } else {
+        tools.join(",")
+    };
+    let mut sections = prompt_section_names(ribbon.policy.prompt_sections);
+    let sections_text = if sections.len() > 3 {
+        let extra = sections.len() - 3;
+        sections.truncate(3);
+        format!("{},+{extra}", sections.join(","))
+    } else {
+        sections.join(",")
+    };
+
+    let policy = format!(
+        "{} {} {} {} {} {}",
+        theme.dim("freehand"),
+        theme.cyan(freehand_label(ribbon.policy.freehand)),
+        theme.dim("receipts"),
+        theme.cyan(receipts_label(ribbon.policy.receipts)),
+        theme.dim("edg"),
+        theme.cyan(edg_label(ribbon.policy.edg)),
+    );
+    let secondary = format!(
+        "{} {} {} {}",
+        theme.dim("meter"),
+        theme.cyan(budget_label(ribbon.policy.budget_meter)),
+        theme.dim("tools"),
+        if tools_text.is_empty() {
+            theme.dim("none")
+        } else {
+            theme.cyan(tools_text)
+        },
+    );
+    let sections = format!(
+        "{} {}",
+        theme.dim("sections"),
+        if sections_text.is_empty() {
+            theme.dim("none")
+        } else {
+            theme.cyan(sections_text)
+        },
+    );
+
+    let fuel = if ribbon.fuel == 0 {
+        theme.red("0")
+    } else {
+        theme.green(ribbon.fuel)
+    };
+
+    let adapter_tone = match ribbon.adapter_tier {
+        AdapterTier::WireOverlay => Tone::Chrome,
+        AdapterTier::NativeCli => Tone::Pending,
+    };
+    let model_tone = match ribbon.model_tier {
+        ModelTier::Frontier => Tone::Chrome,
+        ModelTier::Lower => Tone::Pending,
+    };
+
+    [
+        format!("{} {}", theme.bold(theme.teal("[MORPHEUS]")), theme.bold(ribbon.role)),
+        format!(
+            "{} ({})",
+            theme.cyan(ribbon.harness),
+            theme.tone(adapter_tone, adapter_tier_label(ribbon.adapter_tier))
+        ),
+        format!(
+            "{} ({})",
+            theme.bold(ribbon.model),
+            theme.tone(model_tone, model_tier_label(ribbon.model_tier))
+        ),
+        format!("{} {policy} {secondary} {sections}", theme.dim("policy")),
+        format!("{} {fuel}", theme.dim("fuel")),
+        format!(
+            "{} {}",
+            theme.dim("mark"),
+            theme.tone(mark_tone(ribbon.mark), mark_label(ribbon.mark))
+        ),
+        format!("{} {}", theme.dim("tab"), theme.dim(ribbon.tab)),
+    ]
+    .join(&separator)
+}
+
+// ---------------------------------------------------------------------------
+// Compact pane chrome
+// ---------------------------------------------------------------------------
+
+/// One calm status line for the interactive pane:
+/// `morpheus · implementer · reasonix · deepseek-v4.1-pro · fuel 50 · Pending`.
+pub fn render_status_line(
+    theme: &Theme,
+    role: &str,
+    harness: &str,
+    model: &str,
+    fuel: u64,
+    mark: MarkState,
+) -> String {
+    [
+        theme.teal("morpheus"),
+        role.to_string(),
+        harness.to_string(),
+        model.to_string(),
+        format!("{} {fuel}", theme.dim("fuel")),
+        theme.tone(mark_tone(mark), mark_label(mark)),
+    ]
+    .join(&theme.dim(" · "))
+}
+
+/// Compact usage/duration statistics parsed from a harness' final JSON result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunStats {
+    pub duration_ms: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+}
+
+impl RunStats {
+    pub fn is_empty(&self) -> bool {
+        self.duration_ms.is_none()
+            && self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.cache_read_input_tokens.is_none()
+    }
+
+    /// Token totals reported by a harness that does not send cache stats.
+    pub fn with_tokens(input_tokens: u64, output_tokens: u64) -> Self {
+        Self {
+            duration_ms: None,
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_tokens),
+            cache_read_input_tokens: None,
+        }
+    }
+
+    /// Share of input tokens served from the prompt cache, 0–100.
+    pub fn cached_percent(&self) -> Option<u64> {
+        let input = self.input_tokens?;
+        if input == 0 {
+            return None;
+        }
+        let cached = self.cache_read_input_tokens?;
+        let percent = ((cached as u128) * 100 + (input as u128) / 2) / (input as u128);
+        Some(percent.min(100) as u64)
+    }
+}
+
+/// Parse the final `result` document emitted by
+/// `reasonix -p --output-format json`:
+///
+/// ```json
+/// {"type":"result","result":"...","duration_ms":2213,
+///  "usage":{"input_tokens":7319,"output_tokens":3,
+///           "cache_read_input_tokens":7026}}
+/// ```
+///
+/// Compatible harnesses that emit usage in a `result` event are handled the
+/// same way. Returns only the compact numbers, never the raw JSON.
+pub fn parse_run_stats(raw: &str) -> Option<RunStats> {
+    let parsed: Vec<Map<String, Value>> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|value| value.as_object().cloned())
+        .collect();
+    parsed
+        .iter()
+        .rev()
+        .find(|object| object.get("type").and_then(Value::as_str) == Some("result"))
+        .and_then(stats_from_object)
+        .or_else(|| parsed.iter().rev().find_map(stats_from_object))
+}
+
+fn stats_from_object(object: &Map<String, Value>) -> Option<RunStats> {
+    let usage = object.get("usage").and_then(Value::as_object);
+    let stats = RunStats {
+        duration_ms: object.get("duration_ms").and_then(Value::as_u64),
+        input_tokens: usage
+            .and_then(|usage| usage.get("input_tokens"))
+            .and_then(Value::as_u64),
+        output_tokens: usage
+            .and_then(|usage| usage.get("output_tokens"))
+            .and_then(Value::as_u64),
+        cache_read_input_tokens: usage
+            .and_then(|usage| usage.get("cache_read_input_tokens"))
+            .and_then(Value::as_u64),
+    };
+    if stats.is_empty() {
+        None
+    } else {
+        Some(stats)
+    }
+}
+
+/// Inputs for the one muted footer line under a turn.
+pub struct RunFooter<'a> {
+    /// `ok` or `exit <code>`.
+    pub status: &'a str,
+    pub duration_ms: Option<u64>,
+    pub stats: Option<RunStats>,
+    /// Fuel left after the turn.
+    pub fuel: u64,
+    /// Ledger sequence of the turn's last row.
+    pub seq: Option<u64>,
+}
+
+/// `ok · 2.2s · 7,319 in (96% cached) · 3 out · fuel 49 · seq 2`.
+pub fn render_run_footer(theme: &Theme, footer: &RunFooter<'_>) -> String {
+    let status_tone = if footer.status == "ok" {
+        Tone::Verified
+    } else {
+        Tone::Refused
+    };
+    let mut parts: Vec<String> = vec![theme.tone(status_tone, footer.status)];
+    if let Some(ms) = footer.duration_ms {
+        parts.push(theme.dim(format_duration(ms)));
+    }
+    if let Some(stats) = footer.stats {
+        if let Some(input) = stats.input_tokens {
+            let mut segment = format!("{} in", format_count(input));
+            if stats.cache_read_input_tokens.unwrap_or(0) > 0 {
+                if let Some(percent) = stats.cached_percent() {
+                    segment.push_str(&format!(" ({percent}% cached)"));
+                }
+            }
+            parts.push(theme.dim(segment));
+        }
+        if let Some(output) = stats.output_tokens {
+            parts.push(theme.dim(format!("{} out", format_count(output))));
+        }
+    }
+    parts.push(theme.dim(format!("fuel {}", footer.fuel)));
+    if let Some(seq) = footer.seq {
+        parts.push(theme.dim(format!("seq {seq}")));
+    }
+    parts.join(&theme.dim(" · "))
+}
+
+/// Human exit label. Never `exit Some(0)`.
+pub fn exit_label(code: Option<i32>) -> String {
+    match code {
+        Some(0) => "ok".to_string(),
+        Some(code) => format!("exit {code}"),
+        None => "exit ?".to_string(),
+    }
+}
+
+fn format_count(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_duration(ms: u64) -> String {
+    if ms >= 10_000 {
+        format!("{:.0}s", ms as f64 / 1000.0)
+    } else if ms >= 1000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+fn freehand_label(mode: morpheus_core::FreehandMode) -> &'static str {
+    match mode {
+        morpheus_core::FreehandMode::Off => "off",
+        morpheus_core::FreehandMode::On => "on",
+    }
+}
+
+fn receipts_label(mode: morpheus_core::ReceiptsMode) -> &'static str {
+    match mode {
+        morpheus_core::ReceiptsMode::Full => "full",
+        morpheus_core::ReceiptsMode::Handle => "handle",
+    }
+}
+
+fn edg_label(mode: morpheus_core::EdgMode) -> &'static str {
+    match mode {
+        morpheus_core::EdgMode::Off => "off",
+        morpheus_core::EdgMode::GdrCcs => "gdr_ccs",
+    }
+}
+
+fn budget_label(mode: morpheus_core::BudgetMeterMode) -> &'static str {
+    match mode {
+        morpheus_core::BudgetMeterMode::Off => "off",
+        morpheus_core::BudgetMeterMode::Visible => "visible",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cards and tables
+// ---------------------------------------------------------------------------
+
+/// A bordered card with a coloured title.
+pub fn render_card(theme: &Theme, title: &str, tone: Tone, rows: &[CardRow]) -> String {
+    let title_max = CARD_WIDTH.saturating_sub(6);
+    let title = truncate_plain(title, title_max);
+    let title_width = title.chars().count();
+    let fill = CARD_WIDTH.saturating_sub(5 + title_width);
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "{}{}{}{}",
+        theme.dim("┌─ "),
+        theme.tone(tone, theme.bold(&title)),
+        theme.dim(format!(" {}", "─".repeat(fill))),
+        theme.dim("┐"),
+    ));
+
+    let label_width = rows
+        .iter()
+        .map(|row| row.label.chars().count())
+        .max()
+        .unwrap_or(0)
+        .saturating_add(2)
+        .clamp(8, 16);
+    let value_width = CARD_WIDTH.saturating_sub(4 + label_width);
+
+    for row in rows {
+        let wrapped = wrap_text(&row.value, value_width);
+        let mut first = true;
+        for chunk in wrapped {
+            let label = if first { &row.label } else { "" };
+            let label_padding = label_width.saturating_sub(label.chars().count());
+            let value_padding = value_width.saturating_sub(chunk.chars().count());
+            let painted_value = theme.tone(row.tone, &chunk);
+            let label_text = format!("{}{}", theme.dim(label), " ".repeat(label_padding));
+            lines.push(format!(
+                "{} {}{}{} {}",
+                theme.dim("│"),
+                label_text,
+                painted_value,
+                " ".repeat(value_padding),
+                theme.dim("│"),
+            ));
+            first = false;
+        }
+    }
+
+    lines.push(format!(
+        "{}{}{}",
+        theme.dim("└"),
+        theme.dim("─".repeat(CARD_WIDTH - 2)),
+        theme.dim("┘"),
+    ));
+    lines.join("\n")
+}
+
+/// A crisp typed refusal, with the exact reason and an actionable hint.
+pub fn render_refusal_card(
+    theme: &Theme,
+    reason: RefusalReason,
+    detail: &str,
+    ledger: Option<(u64, &str)>,
+) -> String {
+    let code = refusal_reason_str(reason);
+    let mut rows = vec![
+        CardRow::new("reason", code),
+        CardRow::new("detail", detail),
+        CardRow::new("why", refusal_explanation(reason)),
+        CardRow::toned("hint", refusal_hint(reason), Tone::Pending),
+    ];
+    if let Some((seq, hash)) = ledger {
+        rows.push(CardRow::toned("ledger", format!("seq {seq}"), Tone::Dim));
+        rows.push(CardRow::toned(
+            "row_sha256",
+            hash.to_string(),
+            Tone::Dim,
+        ));
+    }
+    render_card(theme, &format!("REFUSED · {code}"), Tone::Refused, &rows)
+}
+
+/// The deterministic Mark badge.
+pub struct MarkCard<'a> {
+    pub task_id: &'a str,
+    pub claim: &'a str,
+    pub verifier: &'a str,
+    pub artifact_ref: &'a str,
+    pub artifact_sha256: &'a str,
+    pub status: MarkState,
+    pub ledger: Option<(u64, &'a str)>,
+}
+
+pub fn render_mark_card(theme: &Theme, card: &MarkCard<'_>) -> String {
+    let (title, status_text, tone) = match card.status {
+        MarkState::Marked => ("MARK · Verified", "Verified", Tone::Verified),
+        MarkState::VerificationFailed => ("MARK · Failed", "Failed", Tone::Refused),
+        MarkState::Pending => ("MARK · Pending", "Pending", Tone::Pending),
+    };
+    let sha = if card.artifact_sha256.is_empty() {
+        "—".to_string()
+    } else {
+        card.artifact_sha256.to_string()
+    };
+    let mut rows = vec![
+        CardRow::new("task", card.task_id),
+        CardRow::new("claim", card.claim),
+        CardRow::new("verifier", card.verifier),
+        CardRow::new("artifact", card.artifact_ref),
+        CardRow::toned("sha256", sha, Tone::Dim),
+        CardRow::toned("status", status_text, tone),
+    ];
+    if let Some((seq, hash)) = card.ledger {
+        rows.push(CardRow::toned(
+            "ledger",
+            format!("seq {seq} · sha256:{}", short_hash(hash)),
+            Tone::Dim,
+        ));
+    }
+    render_card(theme, title, tone, &rows)
+}
+
+/// A plain, aligned table with dim headers and per-cell semantic tones.
+pub fn render_table(theme: &Theme, headers: &[&str], rows: &[Vec<Cell>]) -> String {
+    let columns = headers.len();
+    let mut widths = vec![0usize; columns];
+    for (index, header) in headers.iter().enumerate() {
+        widths[index] = header.chars().count();
+    }
+    for row in rows {
+        for (index, cell) in row.iter().take(columns).enumerate() {
+            widths[index] = widths[index].max(cell.text.chars().count());
+        }
+    }
+
+    let mut lines = Vec::new();
+    let header_line = headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| pad_plain(header, widths[index]))
+        .collect::<Vec<_>>()
+        .join("  ");
+    lines.push(theme.dim(header_line.trim_end()));
+    let separator = widths
+        .iter()
+        .map(|width| "─".repeat(*width))
+        .collect::<Vec<_>>()
+        .join("  ");
+    lines.push(theme.dim(separator.trim_end()));
+
+    for row in rows {
+        let cells = (0..columns)
+            .map(|index| {
+                let cell = row.get(index);
+                match cell {
+                    Some(cell) => {
+                        let padding = widths[index].saturating_sub(cell.text.chars().count());
+                        format!(
+                            "{}{}",
+                            theme.tone(cell.tone, &cell.text),
+                            " ".repeat(padding)
+                        )
+                    }
+                    None => " ".repeat(widths[index]),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ");
+        lines.push(cells.trim_end().to_string());
+    }
+    lines.join("\n")
+}
+
+fn pad_plain(text: &str, width: usize) -> String {
+    format!("{text}{}", " ".repeat(width.saturating_sub(text.chars().count())))
+}
+
+fn truncate_plain(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Word-wrap text to `width` columns, preserving explicit newlines.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        if paragraph.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        for word in paragraph.split_whitespace() {
+            let word_len = word.chars().count();
+            if current.is_empty() {
+                if word_len > width {
+                    let mut chunk = String::new();
+                    for ch in word.chars() {
+                        if chunk.chars().count() == width {
+                            lines.push(std::mem::take(&mut chunk));
+                        }
+                        chunk.push(ch);
+                    }
+                    current = chunk;
+                } else {
+                    current.push_str(word);
+                }
+            } else if current.chars().count() + 1 + word_len <= width {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current.push_str(word);
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// Refusal explanations (presentation only; the reason is always typed by core)
+// ---------------------------------------------------------------------------
+
+fn refusal_explanation(reason: RefusalReason) -> &'static str {
+    match reason {
+        RefusalReason::BelowTierCrossover => {
+            "freehand is only admissible above the capability crossover, and this route is lower tier."
+        }
+        RefusalReason::ToolsetNotGranted => {
+            "the request asked for a toolset that the narrowed grant withholds."
+        }
+        RefusalReason::PromptSectionNotGranted => {
+            "the request asked for a prompt section that the narrowed grant withholds."
+        }
+        RefusalReason::UnboundReceipt => {
+            "handle receipts need a bound, verifiable handle to name the elided payload."
+        }
+        RefusalReason::StalePolicy => {
+            "the policy snapshot epoch no longer matches the workspace epoch."
+        }
+        RefusalReason::UnknownHarness => "the harness is not in the Morpheus adapter registry.",
+        RefusalReason::BudgetExhausted => "no fuel remains for another shaped call.",
+        RefusalReason::UnsupportedAdapterAxis => {
+            "the bound adapter cannot enforce that axis natively without transport interception."
+        }
+        RefusalReason::MalformedBarricadeArtifact => {
+            "the barricaded role emitted prose or schema drift instead of a structured artifact."
+        }
+    }
+}
+
+pub(crate) fn refusal_hint(reason: RefusalReason) -> &'static str {
+    match reason {
+        RefusalReason::BelowTierCrossover => {
+            "route to a frontier model (--tier frontier) or set --freehand off."
+        }
+        RefusalReason::ToolsetNotGranted | RefusalReason::PromptSectionNotGranted => {
+            "drop the axis, or extend it in the role's profile."
+        }
+        RefusalReason::UnboundReceipt => {
+            "bind a handle first, or use --receipts full."
+        }
+        RefusalReason::StalePolicy => "reopen the pane, then retry.",
+        RefusalReason::UnknownHarness => {
+            "run `morpheus status` to see every known harness."
+        }
+        RefusalReason::BudgetExhausted => {
+            "raise max_fuel on the role profile or start a new tab."
+        }
+        RefusalReason::UnsupportedAdapterAxis => {
+            "drop the axis, or choose a wire_overlay harness (reasonix, pi, opencode)."
+        }
+        RefusalReason::MalformedBarricadeArtifact => {
+            "return only schema-valid JSON for the role's artifact schema."
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Harness output normalization
+// ---------------------------------------------------------------------------
+
+enum Piece {
+    Text(String),
+    Delta(String),
+    Tool(String),
+    Final(String),
+}
+
+/// Normalize streaming/JSONL/text output from any harness into one coherent
+/// Morpheus presentation: final assistant prose, with tool activity compressed
+/// to `· tool …` lines.
+pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let has_json = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .any(|line| serde_json::from_str::<Value>(line).is_ok());
+    if !has_json {
+        return raw.trim().to_string();
+    }
+
+    let mut blocks: Vec<String> = Vec::new();
+    let mut stream = String::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(value) => {
+                for piece in extract_pieces(&value) {
+                    match piece {
+                        Piece::Delta(text) => stream.push_str(&text),
+                        Piece::Text(text) => {
+                            flush_stream(&mut stream, &mut blocks);
+                            push_block(&mut blocks, text);
+                        }
+                        Piece::Tool(description) => {
+                            flush_stream(&mut stream, &mut blocks);
+                            push_block(&mut blocks, format!("· {description}"));
+                        }
+                        Piece::Final(text) => {
+                            flush_stream(&mut stream, &mut blocks);
+                            // A streaming harness often repeats the final answer
+                            // in a `result` event; never print it twice.
+                            if !blocks.iter().any(|block| !block.starts_with("· ")) {
+                                push_block(&mut blocks, text);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                flush_stream(&mut stream, &mut blocks);
+                push_block(&mut blocks, trimmed.to_string());
+            }
+        }
+    }
+    flush_stream(&mut stream, &mut blocks);
+
+    if blocks.is_empty() {
+        // Every line was structured JSON but carried no assistant text (for
+        // example Reasonix's redacted event stream). Never echo raw event
+        // lines into the human terminal; stay silent instead.
+        return String::new();
+    }
+    blocks.join("\n")
+}
+
+fn push_block(blocks: &mut Vec<String>, text: String) {
+    let text = text.trim_end();
+    if !text.trim().is_empty() {
+        blocks.push(text.to_string());
+    }
+}
+
+fn flush_stream(stream: &mut String, blocks: &mut Vec<String>) {
+    if !stream.trim().is_empty() {
+        blocks.push(stream.trim().to_string());
+    }
+    stream.clear();
+}
+
+fn extract_pieces(value: &Value) -> Vec<Piece> {
+    match value {
+        Value::String(text) => vec![Piece::Text(text.clone())],
+        Value::Array(items) => items.iter().flat_map(extract_pieces).collect(),
+        Value::Object(object) => extract_object(object),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_object(object: &Map<String, Value>) -> Vec<Piece> {
+    if let Some(method) = object.get("method").and_then(Value::as_str) {
+        if method == "session/update" {
+            if let Some(update) = object.get("params").and_then(|params| params.get("update")) {
+                return extract_acp_update(update);
+            }
+        }
+    }
+
+    let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "assistant" | "assistant_message" | "agent_message" => {
+            if let Some(message) = object.get("message") {
+                let pieces = extract_message(message);
+                if !pieces.is_empty() {
+                    return pieces;
+                }
+            }
+            if let Some(content) = object.get("content") {
+                let pieces = extract_content(content);
+                if !pieces.is_empty() {
+                    return pieces;
+                }
+            }
+            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                return vec![Piece::Text(text.to_string())];
+            }
+        }
+        "stream_event" => {
+            if let Some(event) = object.get("event") {
+                return extract_stream_event(event);
+            }
+        }
+        "content_block_delta" | "content_block_start" => {
+            return extract_stream_event(&Value::Object(object.clone()));
+        }
+        "item.completed" | "item.updated" | "item.started" => {
+            if let Some(item) = object.get("item") {
+                return extract_item(item);
+            }
+        }
+        // opencode JSON mode: `{"type":"text","part":{...}}`.
+        "text" => {
+            if let Some(part) = object.get("part") {
+                if part.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        return vec![Piece::Text(text.to_string())];
+                    }
+                }
+            }
+            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                return vec![Piece::Text(text.to_string())];
+            }
+            return extract_generic(object);
+        }
+        // opencode JSON mode: `{"type":"tool_use","part":{"type":"tool",...}}`.
+        "tool_use" => {
+            if let Some(part) = object.get("part") {
+                if let Some(piece) = tool_piece_from_part(part) {
+                    return vec![piece];
+                }
+            }
+            if let Some(piece) = tool_piece(object) {
+                return vec![piece];
+            }
+            return Vec::new();
+        }
+        // pi JSON mode streams deltas through `message_update`.
+        "message_update" => {
+            if let Some(event) = object.get("assistantMessageEvent") {
+                return extract_assistant_delta(event);
+            }
+            return Vec::new();
+        }
+        // pi JSON mode: the authoritative final assistant message.
+        "message_end" => {
+            if let Some(message) = object.get("message") {
+                if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                    if let Some(text) = message_final_text(message) {
+                        return vec![Piece::Final(text)];
+                    }
+                }
+            }
+            return Vec::new();
+        }
+        // pi JSON mode: tool execution lifecycle. Show the call once, at start.
+        "tool_execution_start" => {
+            if let Some(piece) = pi_tool_piece(object) {
+                return vec![piece];
+            }
+            return Vec::new();
+        }
+        "tool_call" => {
+            if let Some(piece) = tool_piece(object) {
+                return vec![piece];
+            }
+        }
+        "result" => {
+            if let Some(text) = object.get("result").and_then(Value::as_str) {
+                return vec![Piece::Final(text.to_string())];
+            }
+        }
+        "token" | "delta" | "assistant_delta" | "agent_message_chunk" => {
+            if let Some(text) = object_text(object) {
+                return vec![Piece::Delta(text)];
+            }
+        }
+        "user" | "system" | "init" | "usage" | "turn.completed" | "turn.started" => {
+            return Vec::new();
+        }
+        // Lifecycle and status-only records from pi and opencode.
+        "session" | "agent_start" | "agent_end" | "agent_settled" | "turn_start"
+        | "turn_end" | "message_start" | "step_start" | "step_finish"
+        | "tool_execution_update" | "tool_execution_end" | "queue_update"
+        | "session_info_changed" | "thinking_level_changed" | "entry_appended"
+        | "compaction_start" | "compaction_end" | "auto_retry_start"
+        | "auto_retry_end" | "summarization_retry_scheduled"
+        | "summarization_retry_attempt_start" | "summarization_retry_finished" => {
+            return Vec::new();
+        }
+        _ => {}
+    }
+
+    extract_generic(object)
+}
+
+fn extract_message(message: &Value) -> Vec<Piece> {
+    match message {
+        Value::String(text) => vec![Piece::Text(text.clone())],
+        Value::Object(object) => {
+            if let Some(content) = object.get("content") {
+                extract_content(content)
+            } else if let Some(text) = object.get("text").and_then(Value::as_str) {
+                vec![Piece::Text(text.to_string())]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn extract_content(content: &Value) -> Vec<Piece> {
+    match content {
+        Value::String(text) => vec![Piece::Text(text.clone())],
+        Value::Array(items) => items.iter().flat_map(extract_content).collect(),
+        Value::Object(object) => match object.get("type").and_then(Value::as_str) {
+            Some("text") => object
+                .get("text")
+                .and_then(Value::as_str)
+                .map(|text| vec![Piece::Text(text.to_string())])
+                .unwrap_or_default(),
+            Some("tool_use") => tool_piece(object).map(|piece| vec![piece]).unwrap_or_default(),
+            Some("tool_result") => Vec::new(),
+            _ => object
+                .get("text")
+                .and_then(Value::as_str)
+                .map(|text| vec![Piece::Text(text.to_string())])
+                .unwrap_or_default(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn extract_stream_event(event: &Value) -> Vec<Piece> {
+    let Some(object) = event.as_object() else {
+        return Vec::new();
+    };
+    match object.get("type").and_then(Value::as_str) {
+        Some("content_block_delta") => object
+            .get("delta")
+            .and_then(|delta| delta.get("text"))
+            .and_then(Value::as_str)
+            .map(|text| vec![Piece::Delta(text.to_string())])
+            .unwrap_or_default(),
+        Some("content_block_start") => object
+            .get("content_block")
+            .map(extract_content)
+            .unwrap_or_default(),
+        Some("message_delta") => Vec::new(),
+        _ => extract_generic(object),
+    }
+}
+
+fn extract_acp_update(update: &Value) -> Vec<Piece> {
+    let Some(object) = update.as_object() else {
+        return Vec::new();
+    };
+    match object.get("sessionUpdate").and_then(Value::as_str) {
+        Some("agent_message_chunk") => object
+            .get("content")
+            .map(|content| {
+                object_text_value(content)
+                    .map(|text| vec![Piece::Delta(text)])
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default(),
+        Some("tool_call") | Some("tool_call_update") => object
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|title| vec![Piece::Tool(title.to_string())])
+            .unwrap_or_default(),
+        Some("agent_thought_chunk") | Some("user_message_chunk") => Vec::new(),
+        _ => extract_generic(object),
+    }
+}
+
+fn extract_item(item: &Value) -> Vec<Piece> {
+    let Some(object) = item.as_object() else {
+        return extract_pieces(item);
+    };
+    match object.get("type").and_then(Value::as_str) {
+        Some("agent_message") => object
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|text| vec![Piece::Text(text.to_string())])
+            .unwrap_or_default(),
+        Some("command_execution") => object
+            .get("command")
+            .and_then(Value::as_str)
+            .map(|command| vec![Piece::Tool(format!("exec {command}"))])
+            .unwrap_or_default(),
+        Some("mcp_tool_call") | Some("tool_call") => {
+            tool_piece(object).map(|piece| vec![piece]).unwrap_or_default()
+        }
+        Some("reasoning") => Vec::new(),
+        _ => extract_generic(object),
+    }
+}
+
+fn extract_generic(object: &Map<String, Value>) -> Vec<Piece> {
+    if let Some(delta) = object.get("delta") {
+        match delta {
+            Value::String(text) if !text.is_empty() => return vec![Piece::Delta(text.clone())],
+            Value::Object(inner) => {
+                if let Some(text) = inner.get("text").and_then(Value::as_str) {
+                    return vec![Piece::Delta(text.to_string())];
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(piece) = tool_piece(object) {
+        return vec![piece];
+    }
+
+    for key in ["text", "output", "result", "content"] {
+        if let Some(text) = object.get(key).and_then(Value::as_str) {
+            if !text.trim().is_empty() {
+                return vec![Piece::Text(text.to_string())];
+            }
+        }
+    }
+
+    for key in ["message", "item", "params", "data", "update"] {
+        if let Some(nested) = object.get(key) {
+            let pieces = extract_pieces(nested);
+            if !pieces.is_empty() {
+                return pieces;
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+fn extract_assistant_delta(event: &Value) -> Vec<Piece> {
+    match event.get("type").and_then(Value::as_str) {
+        // pi streams text deltas and later sends the authoritative message in
+        // `message_end`; only the delta is needed here to avoid duplication.
+        Some("text_delta") => event
+            .get("delta")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(|text| vec![Piece::Delta(text.to_string())])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn message_final_text(message: &Value) -> Option<String> {
+    if let Some(text) = message.get("text").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    match message.get("content") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Array(items)) => {
+            let text = items
+                .iter()
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("");
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn tool_piece_from_part(part: &Value) -> Option<Piece> {
+    let object = part.as_object()?;
+    if object.get("type").and_then(Value::as_str) != Some("tool") {
+        return None;
+    }
+    let name = object
+        .get("tool")
+        .or_else(|| object.get("name"))
+        .and_then(Value::as_str)?;
+    let args = object
+        .get("state")
+        .and_then(|state| state.get("input"))
+        .or_else(|| object.get("input"))
+        .or_else(|| object.get("args"));
+    let description = match args {
+        Some(args) => format!("tool {name} {}", compact_json(args)),
+        None => format!("tool {name}"),
+    };
+    Some(Piece::Tool(description))
+}
+
+fn pi_tool_piece(object: &Map<String, Value>) -> Option<Piece> {
+    let name = object.get("toolName").and_then(Value::as_str)?;
+    let description = match object.get("args") {
+        Some(args) => format!("tool {name} {}", compact_json(args)),
+        None => format!("tool {name}"),
+    };
+    Some(Piece::Tool(description))
+}
+
+fn tool_piece(object: &Map<String, Value>) -> Option<Piece> {
+    let name = object
+        .get("name")
+        .or_else(|| object.get("tool"))
+        .or_else(|| object.get("tool_name"))
+        .and_then(Value::as_str)?;
+    let args = object
+        .get("input")
+        .or_else(|| object.get("arguments"))
+        .or_else(|| object.get("args"));
+    let description = match args {
+        Some(args) => format!("tool {name} {}", compact_json(args)),
+        None => format!("tool {name}"),
+    };
+    Some(Piece::Tool(description))
+}
+
+fn object_text(object: &Map<String, Value>) -> Option<String> {
+    object
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| object.get("content").and_then(object_text_value))
+}
+
+fn object_text_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(object) => object
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        Value::Array(items) => {
+            let text = items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(text) => Some(text.clone()),
+                    Value::Object(object) => object
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("");
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn compact_json(value: &Value) -> String {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    truncate_plain(text.trim(), 120)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morpheus_core::{BudgetMeterMode, EdgMode, FreehandMode, ReceiptsMode};
+
+    fn theme() -> Theme {
+        Theme::plain()
+    }
+
+    #[test]
+    fn ribbon_names_every_axis() {
+        let policy = PolicyAxes {
+            freehand: FreehandMode::Off,
+            toolsets: 0b111,
+            prompt_sections: 0b111,
+            receipts: ReceiptsMode::Handle,
+            edg: EdgMode::GdrCcs,
+            budget_meter: BudgetMeterMode::Visible,
+        };
+        let ribbon = render_ribbon(
+            &theme(),
+            &Ribbon {
+                role: "implementer",
+                harness: "reasonix",
+                adapter_tier: AdapterTier::WireOverlay,
+                model: "deepseek-v4.1-pro",
+                model_tier: ModelTier::Frontier,
+                policy,
+                fuel: 200,
+                mark: MarkState::Pending,
+                tab: "main",
+            },
+        );
+        assert!(ribbon.starts_with("[MORPHEUS] implementer"));
+        assert!(ribbon.contains("reasonix (wire_overlay)"));
+        assert!(ribbon.contains("deepseek-v4.1-pro (frontier)"));
+        assert!(ribbon.contains("freehand off"));
+        assert!(ribbon.contains("receipts handle"));
+        assert!(ribbon.contains("edg gdr_ccs"));
+        assert!(ribbon.contains("meter visible"));
+        assert!(ribbon.contains("sections identity,tool_contract,safety"));
+        assert!(ribbon.contains("fuel 200"));
+        assert!(ribbon.contains("mark Pending"));
+        assert!(!ribbon.contains('\x1b'));
+    }
+
+    #[test]
+    fn refusal_card_carries_reason_detail_and_ledger_point() {
+        let card = render_refusal_card(
+            &theme(),
+            RefusalReason::BelowTierCrossover,
+            "freehand=on while routed lower",
+            Some((7, &"a".repeat(64))),
+        );
+        assert!(card.contains("below_tier_crossover"));
+        assert!(card.contains("freehand is only admissible"));
+        assert!(card.contains("--tier frontier"));
+        assert!(card.contains("seq 7"));
+        assert!(!card.contains('\x1b'));
+    }
+
+    #[test]
+    fn mark_card_shows_status_and_artifact_hash() {
+        let card = render_mark_card(
+            &theme(),
+            &MarkCard {
+                task_id: "task_1",
+                claim: "tests pass",
+                verifier: "command",
+                artifact_ref: "artifact.txt",
+                artifact_sha256: &"b".repeat(64),
+                status: MarkState::Marked,
+                ledger: Some((3, &"c".repeat(64))),
+            },
+        );
+        assert!(card.contains("MARK · Verified"));
+        assert!(card.contains("task_1"));
+        assert!(card.contains("command"));
+        assert!(card.contains(&"b".repeat(64)));
+        assert!(!card.contains('\x1b'));
+    }
+
+    #[test]
+    fn table_aligns_plain_cells() {
+        let rendered = render_table(
+            &theme(),
+            &["NAME", "VALUE"],
+            &[vec![Cell::new("a"), Cell::new("1")]],
+        );
+        assert!(rendered.contains("NAME"));
+        assert!(rendered.contains("a     1"));
+    }
+
+    #[test]
+    fn claude_stream_json_is_normalized_once() {
+        let raw = [
+            r#"{"type":"system","subtype":"init","session_id":"s"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"cmd":"ls"}}]}}"#,
+            r#"{"type":"result","result":"Hello"}"#,
+        ]
+        .join("\n");
+        let normalized = normalize_harness_output("claude", &raw);
+        assert!(normalized.contains("Hello"));
+        assert_eq!(normalized.matches("Hello").count(), 1);
+        assert!(normalized.contains("· tool Bash"));
+    }
+
+    #[test]
+    fn codex_exec_items_are_normalized() {
+        let raw = [
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Implemented it."}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution","command":"cargo test"}}"#,
+            r#"{"type":"turn.completed","usage":{}}"#,
+        ]
+        .join("\n");
+        let normalized = normalize_harness_output("codex", &raw);
+        assert!(normalized.contains("Implemented it."));
+        assert!(normalized.contains("· exec cargo test"));
+    }
+
+    #[test]
+    fn agy_acp_chunks_are_joined() {
+        let raw = [
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hel"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"lo"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","title":"read src/lib.rs"}}}"#,
+        ]
+        .join("\n");
+        let normalized = normalize_harness_output("agy", &raw);
+        assert!(normalized.contains("Hello"));
+        assert!(normalized.contains("· read src/lib.rs"));
+    }
+
+    #[test]
+    fn reasonix_deltas_are_joined_and_plain_text_passes_through() {
+        let raw = [
+            r#"{"type":"token","text":"one "}"#,
+            r#"{"type":"token","text":"two"}"#,
+        ]
+        .join("\n");
+        assert_eq!(normalize_harness_output("reasonix", &raw), "one two");
+        assert_eq!(
+            normalize_harness_output("pi", "  plain output\n"),
+            "plain output"
+        );
+    }
+
+    #[test]
+    fn reasonix_json_result_yields_text_and_compact_stats() {
+        let raw = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":2213,"num_turns":1,"result":"Hello from Reasonix.","usage":{"input_tokens":7319,"output_tokens":3,"cache_read_input_tokens":7026}}"#;
+        assert_eq!(
+            normalize_harness_output("reasonix", raw),
+            "Hello from Reasonix."
+        );
+        let stats = parse_run_stats(raw).expect("reasonix stats");
+        assert_eq!(stats.duration_ms, Some(2213));
+        assert_eq!(stats.input_tokens, Some(7319));
+        assert_eq!(stats.output_tokens, Some(3));
+        assert_eq!(stats.cache_read_input_tokens, Some(7026));
+        assert_eq!(stats.cached_percent(), Some(96));
+
+        let footer = render_run_footer(
+            &theme(),
+            &RunFooter {
+                status: &exit_label(Some(0)),
+                duration_ms: stats.duration_ms,
+                stats: Some(stats),
+                fuel: 49,
+                seq: Some(2),
+            },
+        );
+        assert_eq!(footer, "ok · 2.2s · 7,319 in (96% cached) · 3 out · fuel 49 · seq 2");
+        assert!(!footer.contains('\x1b'));
+        assert!(!footer.contains("Some("));
+    }
+
+    #[test]
+    fn redacted_json_events_never_reach_the_human_terminal() {
+        let raw = [
+            r#"{"schema_version":1,"sequence":15,"kind":"text"}"#,
+            r#"{"schema_version":1,"sequence":16,"kind":"text"}"#,
+        ]
+        .join("\n");
+        assert_eq!(normalize_harness_output("reasonix", &raw), "");
+        assert!(parse_run_stats(&raw).is_none());
+    }
+
+    #[test]
+    fn status_line_is_one_calm_line() {
+        let line = render_status_line(
+            &theme(),
+            "implementer",
+            "reasonix",
+            "deepseek-v4.1-pro",
+            50,
+            MarkState::Pending,
+        );
+        assert_eq!(
+            line,
+            "morpheus · implementer · reasonix · deepseek-v4.1-pro · fuel 50 · Pending"
+        );
+        assert!(!line.contains('\x1b'));
+    }
+
+    #[test]
+    fn footer_prints_exit_codes_not_debug_formatting() {
+        assert_eq!(exit_label(Some(0)), "ok");
+        assert_eq!(exit_label(Some(2)), "exit 2");
+        assert_eq!(exit_label(None), "exit ?");
+        let footer = render_run_footer(
+            &theme(),
+            &RunFooter {
+                status: &exit_label(Some(2)),
+                duration_ms: Some(340),
+                stats: None,
+                fuel: 7,
+                seq: None,
+            },
+        );
+        assert_eq!(footer, "exit 2 · 340ms · fuel 7");
+        assert!(!footer.contains("Some("));
+    }
+
+    #[test]
+    fn pi_json_events_stream_text_and_show_tool_calls() {
+        let raw = [
+            r#"{"type":"session","version":3,"id":"s1","cwd":"/work"}"#,
+            r#"{"type":"agent_start"}"#,
+            r#"{"type":"message_start","message":{"role":"user","content":"run it"}}"#,
+            r#"{"type":"message_end","message":{"role":"user","content":"run it"}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Hel"}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"lo"}}"#,
+            r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"ls"}}"#,
+            r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","isError":false}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Hello"}]}}"#,
+            r#"{"type":"turn_end","message":{"role":"assistant"},"toolResults":[]}"#,
+            r#"{"type":"agent_end","messages":[],"willRetry":false}"#,
+            r#"{"type":"agent_settled","aborted":false}"#,
+        ]
+        .join("\n");
+        let normalized = normalize_harness_output("pi", &raw);
+        assert!(normalized.contains("Hello"));
+        assert_eq!(normalized.matches("Hello").count(), 1);
+        assert!(normalized.contains("· tool bash"));
+        assert!(normalized.contains("ls"));
+        assert!(!normalized.contains("agent_start"));
+    }
+
+    #[test]
+    fn opencode_json_events_render_text_and_tool_parts() {
+        let raw = [
+            r#"{"type":"step_start","part":{"type":"step-start"}}"#,
+            r#"{"type":"tool_use","part":{"type":"tool","tool":"shell","state":{"status":"completed","input":{"command":"echo morpheus-probe"},"output":"morpheus-probe\n"}}}"#,
+            r#"{"type":"text","part":{"type":"text","text":"Output: morpheus-probe"}}"#,
+            r#"{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}"#,
+        ]
+        .join("\n");
+        let normalized = normalize_harness_output("opencode", &raw);
+        assert!(normalized.contains("Output: morpheus-probe"));
+        assert_eq!(normalized.matches("Output: morpheus-probe").count(), 1);
+        assert!(normalized.contains("· tool shell"));
+        assert!(normalized.contains("echo morpheus-probe"));
+        assert!(!normalized.contains("step_start"));
+    }
+
+    #[test]
+    fn short_hash_keeps_both_ends() {
+        let hash = "d612e5480fb51e5a5eca131348d534b4f23320824a2a302032a322e3b1502ee0";
+        let short = short_hash(hash);
+        assert!(short.starts_with("d612e5480fb5"));
+        assert!(short.ends_with("1502ee0"));
+        assert!(short.contains('…'));
+    }
+}

@@ -1,0 +1,2731 @@
+//! Command implementations. Every decision presented here comes from a typed
+//! `morpheus-core` verdict carried by `morpheus-runtime`; this module only
+//! narrows inputs, calls the runtime, and renders the unified chrome.
+
+use crate::cli::{
+    CardsCmd, Command, HandlesCmd, LedgerCmd, ProfilesCmd, PromoteArgs, RunArgs, SwapArgs, VerifyCmd,
+};
+use crate::pane;
+use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
+use crate::App;
+use morpheus_core::{
+    AdapterTier, BudgetMeterMode, EdgMode, FreehandMode, Grant, MarkState, ModelTier, PolicyAxes,
+    ReceiptsMode, RefusalReason,
+};
+use morpheus_runtime::profiles::{
+    prompt_section_names, toolset_names, workspace_mask, workspace_names,
+};
+use morpheus_runtime::{
+    adapter_for, harness_spec, now_unix_ms, sha256_hex, CardDraft, HandoffPacket, LedgerRow,
+    MorpheusEngine, PolicySnapshot, RoleProfile, RowKind, RuntimeError, VerificationReport,
+};
+use morpheus_runtime::builtin_loop::{
+    preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
+};
+use morpheus_runtime::providers::{provider_for, ProviderConfig};
+use serde_json::{json, Value};
+use std::fmt::Display;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+/// The harnesses the pane advertises, in a stable order.
+const HARNESS_ORDER: &[&str] = &[
+    "reasonix",
+    "morpheus",
+    "claude",
+    "codex",
+    "agy",
+    "pi",
+    "opencode",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    #[error(transparent)]
+    Runtime(#[from] RuntimeError),
+    #[error("{0}")]
+    Message(String),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Run the parsed command and return the process exit code.
+pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
+    match command {
+        None => {
+            // Bare `morpheus` on an interactive terminal drops straight into
+            // the pane. Piped output (and `--json`) keeps the compact overview
+            // so scripted use and the CLI integration tests stay stable.
+            if !app.json
+                && std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+            {
+                pane::run(app, None, None, None, None)
+            } else {
+                overview(app)
+            }
+        }
+        Some(Command::Init) => cmd_init(app),
+        Some(Command::Status) => cmd_status(app),
+        Some(Command::Profiles { action }) => cmd_profiles(app, action),
+        Some(Command::Run(args)) => cmd_run(app, args),
+        Some(Command::Swap(args)) => cmd_swap(app, args),
+        Some(Command::Verify { action }) => cmd_verify(app, action),
+        Some(Command::Ledger { action }) => cmd_ledger(app, action),
+        Some(Command::Cards { action }) => cmd_cards(app, action),
+        Some(Command::Handles { action }) => cmd_handles(app, action),
+        Some(Command::Pane {
+            role,
+            harness,
+            provider,
+            base_url,
+        }) => pane::run(app, role, harness, provider, base_url),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// init
+// ---------------------------------------------------------------------------
+
+fn cmd_init(app: &App) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let workspace = display_path(engine.workspace());
+    let profiles_dir = engine.workspace().join("profiles");
+    let had_profiles = dir_has_toml(&profiles_dir);
+
+    let written: Vec<PathBuf> = if had_profiles {
+        Vec::new()
+    } else {
+        engine.write_default_profiles()?
+    };
+
+    let profile_count = if had_profiles {
+        count_toml(&profiles_dir)
+    } else {
+        written.len()
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("initialized")
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("workspace"));
+    let _ = writeln!(out, "{}", kv(&app.theme, "path", &workspace));
+    let _ = writeln!(out, "{}", kv(&app.theme, "tab", engine.tab()));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "profiles",
+            format!(
+                "{profile_count} {}",
+                if had_profiles {
+                    app.theme.dim("(existing profiles kept)")
+                } else {
+                    app.theme.green("(written)")
+                }
+            )
+        )
+    );
+    for name in ["logs", "cards", "handles", ".morpheus"] {
+        let path = engine.workspace().join(name);
+        let marker = if path.exists() {
+            app.theme.green("ready")
+        } else {
+            app.theme.red("missing")
+        };
+        let _ = writeln!(out, "{}", kv(&app.theme, name, marker));
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("next"));
+    let _ = writeln!(out, "  {} status", app.theme.cyan("morpheus"));
+    let _ = writeln!(out, "  {} profiles list", app.theme.cyan("morpheus"));
+    let _ = writeln!(
+        out,
+        "  {} run --role implementer --dry-run \"your prompt\"",
+        app.theme.cyan("morpheus")
+    );
+    let _ = writeln!(out, "  {} pane", app.theme.cyan("morpheus"));
+    if had_profiles {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            app.theme.dim(
+                "profiles/ already existed; delete it if you want the defaults regenerated."
+            )
+        );
+    }
+
+    let written_paths: Vec<String> = written.iter().map(display_path).collect();
+    let value = json!({
+        "status": "initialized",
+        "workspace": workspace,
+        "tab": engine.tab(),
+        "profiles": {
+            "count": profile_count,
+            "written": written_paths,
+            "kept_existing": had_profiles,
+        },
+        "directories": {
+            "logs": display_path(engine.workspace().join("logs")),
+            "cards": display_path(engine.workspace().join("cards")),
+            "handles": display_path(engine.workspace().join("handles")),
+            "index": display_path(engine.memory().index_path()),
+        }
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// bare invocation
+// ---------------------------------------------------------------------------
+
+fn overview(app: &App) -> Result<i32, CliError> {
+    let workspace = display_path(&app.dir);
+    let profiles_dir = app.dir.join("profiles");
+    let profile_count = count_toml(&profiles_dir);
+    let initialized = app.dir.join("logs").is_dir()
+        || app.dir.join("cards").is_dir()
+        || profiles_dir.is_dir();
+    let cards = count_files(&app.dir.join("cards"), "md");
+    let tab = crate::sanitize_segment(&app.tab, "main");
+    let ledger_path = app.dir.join("logs").join(format!(
+        "{}-{}.jsonl",
+        crate::sanitize_segment(&crate::host_name(), "local"),
+        tab
+    ));
+    let ledger_rows = std::fs::read_to_string(&ledger_path)
+        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+        .unwrap_or(0);
+
+    let harnesses = detect_harnesses();
+    let found = harnesses.iter().filter(|h| h.found).count();
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("control pane")
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        app.theme.dim("one chrome over reasonix, claude, codex, agy, pi and opencode")
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("workspace"));
+    let _ = writeln!(out, "{}", kv(&app.theme, "path", &workspace));
+    let _ = writeln!(out, "{}", kv(&app.theme, "tab", &tab));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "state",
+            if initialized {
+                app.theme.green("initialized")
+            } else {
+                app.theme.amber("not initialized — run `morpheus init`")
+            }
+        )
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "profiles",
+            if profile_count == 0 {
+                app.theme.dim("4 built in")
+            } else {
+                format!("{profile_count} on disk")
+            }
+        )
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "cards", format!("{cards}"))
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "ledger", format!("{ledger_rows} rows on tab {tab}"))
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "harnesses", format!("{found}/{} on PATH", harnesses.len()))
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("quick start"));
+    let _ = writeln!(out, "  {} init", app.theme.cyan("morpheus"));
+    let _ = writeln!(out, "  {} status", app.theme.cyan("morpheus"));
+    let _ = writeln!(
+        out,
+        "  {} run --role implementer --dry-run \"your prompt\"",
+        app.theme.cyan("morpheus")
+    );
+    let _ = writeln!(out, "  {} pane", app.theme.cyan("morpheus"));
+    let _ = writeln!(
+        out,
+        "\n  {}",
+        app.theme.dim("run `morpheus --help` for every subcommand")
+    );
+
+    let value = json!({
+        "status": "overview",
+        "workspace": workspace,
+        "tab": tab,
+        "initialized": initialized,
+        "profiles": if profile_count == 0 { 4 } else { profile_count },
+        "profiles_on_disk": profile_count,
+        "cards": cards,
+        "ledger_rows": ledger_rows,
+        "harnesses": harnesses_json(&harnesses),
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------
+
+fn cmd_status(app: &App) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let workspace = display_path(engine.workspace());
+    let rows = engine.ledger().rows()?;
+    let chain = engine.ledger().verify_chain();
+    let cards = engine.memory().list_cards()?;
+    let latest_mark = engine.latest_mark_state()?;
+    let harnesses = detect_harnesses();
+
+    let refusals = rows
+        .iter()
+        .filter(|row| row.kind == RowKind::DeliveryRefused)
+        .count();
+    let marks = rows
+        .iter()
+        .filter(|row| row.kind == RowKind::MarkRecorded)
+        .count();
+    let failures = rows
+        .iter()
+        .filter(|row| row.kind == RowKind::VerificationFailed)
+        .count();
+
+    let (chain_ok, chain_text, head) = match &chain {
+        Ok(report) => (
+            true,
+            app.theme.green(format!("ok · {} rows", report.rows)),
+            report.head_sha256.clone(),
+        ),
+        Err(err) => (false, app.theme.red(format!("BROKEN · {err}")), String::new()),
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("status")
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("workspace"));
+    let _ = writeln!(out, "{}", kv(&app.theme, "path", &workspace));
+    let _ = writeln!(out, "{}", kv(&app.theme, "tab", engine.tab()));
+    let _ = writeln!(out, "{}", kv(&app.theme, "host", engine.host()));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "profiles", format!("{} loaded", engine.profiles().len()))
+    );
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("harnesses"));
+    let mut harness_rows = Vec::new();
+    for harness in &harnesses {
+        let state = if harness.builtin {
+            Cell::toned("built-in", Tone::Verified)
+        } else if harness.found {
+            Cell::toned("found", Tone::Verified)
+        } else {
+            Cell::dim("missing")
+        };
+        let name = if harness.builtin {
+            format!("{} (built-in)", harness.name)
+        } else {
+            harness.name.to_string()
+        };
+        harness_rows.push(vec![
+            Cell::new(name),
+            state,
+            Cell::toned(
+                theme::adapter_tier_label(harness.tier),
+                harness_tier_tone(harness.tier),
+            ),
+            Cell::dim(if harness.builtin {
+                "native loop"
+            } else if harness.has_cli {
+                "official cli"
+            } else {
+                "wire only"
+            }),
+            Cell::dim(
+                harness
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| {
+                        if harness.builtin {
+                            "in-process".to_string()
+                        } else {
+                            String::new()
+                        }
+                    }),
+            ),
+        ]);
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        theme::render_table(
+            &app.theme,
+            &["NAME", "STATE", "ADAPTER", "TRANSPORT", "PATH"],
+            &harness_rows
+        )
+    );
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("profiles"));
+    let mut profile_rows = Vec::new();
+    for profile in engine.profiles() {
+        profile_rows.push(vec![
+            Cell::toned(&profile.role, Tone::Chrome),
+            Cell::new(&profile.harness),
+            Cell::new(format!(
+                "{} ({})",
+                profile.model,
+                theme::model_tier_label(profile.model_tier())
+            )),
+            Cell::dim(theme::adapter_tier_label(profile.adapter_tier())),
+        ]);
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        theme::render_table(
+            &app.theme,
+            &["ROLE", "HARNESS", "MODEL", "ADAPTER"],
+            &profile_rows
+        )
+    );
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("ledger"));
+    let _ = writeln!(out, "{}", kv(&app.theme, "file", display_path(engine.ledger().path())));
+    let _ = writeln!(out, "{}", kv(&app.theme, "rows", format!("{}", rows.len())));
+    let _ = writeln!(out, "{}", kv(&app.theme, "chain", chain_text));
+    if chain_ok {
+        let _ = writeln!(
+            out,
+            "{}",
+            kv(
+                &app.theme,
+                "head",
+                app.theme.dim(format!("sha256:{}", theme::short_hash(&head)))
+            )
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "refusals", format!("{refusals}"))
+    );
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("memory & marks"));
+    let _ = writeln!(out, "{}", kv(&app.theme, "cards", format!("{}", cards.len())));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "latest mark",
+            app.theme
+                .tone(theme::mark_tone(latest_mark), theme::mark_label(latest_mark))
+        )
+    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "marks", format!("{marks}")));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "verification failed", format!("{failures}"))
+    );
+
+    let value = json!({
+        "status": "ok",
+        "workspace": workspace,
+        "tab": engine.tab(),
+        "host": engine.host(),
+        "profiles": engine.profiles().iter().map(profile_json).collect::<Vec<_>>(),
+        "harnesses": harnesses_json(&harnesses),
+        "ledger": {
+            "path": display_path(engine.ledger().path()),
+            "rows": rows.len(),
+            "chain_ok": chain_ok,
+            "head_sha256": head,
+            "refusals": refusals,
+            "marks": marks,
+            "verification_failed": failures,
+        },
+        "cards": cards.len(),
+        "latest_mark": theme::mark_label(latest_mark),
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// profiles
+// ---------------------------------------------------------------------------
+
+fn cmd_profiles(app: &App, action: Option<ProfilesCmd>) -> Result<i32, CliError> {
+    match action.unwrap_or(ProfilesCmd::List) {
+        ProfilesCmd::List => profiles_list(app),
+        ProfilesCmd::Show { role } => profiles_show(app, &role),
+    }
+}
+
+fn profiles_list(app: &App) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let mut rows = Vec::new();
+    for profile in engine.profiles() {
+        rows.push(vec![
+            Cell::toned(&profile.role, Tone::Chrome),
+            Cell::new(&profile.harness),
+            Cell::toned(
+                theme::adapter_tier_label(profile.adapter_tier()),
+                harness_tier_tone(profile.adapter_tier()),
+            ),
+            Cell::new(&profile.model),
+            Cell::toned(
+                theme::model_tier_label(profile.model_tier()),
+                model_tier_tone(profile.model_tier()),
+            ),
+            Cell::new(format!("{:?}", profile.policy.freehand).to_lowercase()),
+            Cell::toned(
+                if profile.barricade { "yes" } else { "no" },
+                if profile.barricade {
+                    Tone::Pending
+                } else {
+                    Tone::Dim
+                },
+            ),
+            Cell::new(format!("{}", profile.max_fuel)),
+        ]);
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("profiles")
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{}",
+        theme::render_table(
+            &app.theme,
+            &[
+                "ROLE", "HARNESS", "ADAPTER", "MODEL", "TIER", "FREEHAND", "BARRICADE", "FUEL",
+            ],
+            &rows
+        )
+    );
+
+    let value = json!({
+        "status": "ok",
+        "profiles": engine.profiles().iter().map(profile_json).collect::<Vec<_>>(),
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn profiles_show(app: &App, role: &str) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let profile = engine.profile(role)?;
+    let axes = profile.policy_axes()?;
+    let grant = engine.grant_for_role(
+        engine.operator_grant(),
+        role,
+        profile.model_tier(),
+        workspace_mask(&profile.workspaces)?,
+    )?;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("profile"),
+        app.theme.cyan(role)
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("role"));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "harness",
+            format!(
+                "{} ({})",
+                profile.harness,
+                theme::adapter_tier_label(profile.adapter_tier())
+            )
+        )
+    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "provider", &profile.provider));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "model",
+            format!(
+                "{} ({})",
+                profile.model,
+                theme::model_tier_label(profile.model_tier())
+            )
+        )
+    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "fuel", profile.max_fuel));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "barricade",
+            if profile.barricade {
+                app.theme.amber(format!(
+                    "on · schema {}",
+                    profile.artifact_schema.as_deref().unwrap_or("default")
+                ))
+            } else {
+                app.theme.dim("off")
+            }
+        )
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("policy axes"));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "freehand", format!("{:?}", axes.freehand).to_lowercase())
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "toolsets", join_names(&toolset_names(axes.toolsets)))
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "sections",
+            join_names(&prompt_section_names(axes.prompt_sections))
+        )
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "receipts", format!("{:?}", axes.receipts).to_lowercase())
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "edg", format!("{:?}", axes.edg).to_lowercase())
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "budget meter",
+            format!("{:?}", axes.budget_meter).to_lowercase()
+        )
+    );
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("narrowed grant"));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "toolsets", join_names(&toolset_names(grant.toolsets)))
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "sections",
+            join_names(&prompt_section_names(grant.prompt_sections))
+        )
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "workspaces", join_names(&workspace_names(grant.workspaces)))
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "freehand",
+            yes_no(&app.theme, grant.allow_freehand)
+        )
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "handles",
+            yes_no(&app.theme, grant.allow_handle_receipts)
+        )
+    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "edg", yes_no(&app.theme, grant.allow_edg)));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "budget meter",
+            yes_no(&app.theme, grant.allow_budget_meter)
+        )
+    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "max fuel", grant.max_fuel));
+    let _ = writeln!(out, "{}", kv(&app.theme, "policy epoch", grant.policy_epoch));
+
+    let mut value = profile_json(profile);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("policy_axes".into(), policy_json(&axes));
+        object.insert("narrowed_grant".into(), grant_json(&grant));
+    }
+    app.emit(out.trim_end(), json!({"status": "ok", "profile": value}));
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// run
+// ---------------------------------------------------------------------------
+
+/// A run request independent of the command-line spelling, shared with the pane.
+pub struct RunSpec {
+    pub role: String,
+    pub harness: Option<String>,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub tier: Option<ModelTier>,
+    pub freehand: Option<FreehandMode>,
+    pub receipts: Option<ReceiptsMode>,
+    pub edg: Option<EdgMode>,
+    pub budget_meter: Option<BudgetMeterMode>,
+    pub dry_run: bool,
+    pub prompt: String,
+    /// Pane turns render quiet: assistant text plus one muted footer, with no
+    /// repeated ribbon or `── output ──` banner.
+    pub interactive: bool,
+}
+
+impl RunSpec {
+    fn from_args(args: RunArgs) -> Self {
+        Self {
+            role: args.role,
+            harness: args.harness,
+            provider: args.provider,
+            base_url: args.base_url,
+            model: args.model,
+            tier: args.tier.map(Into::into),
+            freehand: args.freehand.map(Into::into),
+            receipts: args.receipts.map(Into::into),
+            edg: args.edg.map(Into::into),
+            budget_meter: args.budget_meter.map(Into::into),
+            dry_run: args.dry_run,
+            prompt: args.prompt.join(" "),
+            interactive: false,
+        }
+    }
+}
+
+fn cmd_run(app: &App, args: RunArgs) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    execute_run(app, &engine, &RunSpec::from_args(args))
+}
+
+/// Narrow the role grant, evaluate the sight gate, then preview or dispatch.
+pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result<i32, CliError> {
+    let profile = engine.profile(&spec.role)?.clone();
+    let mut ctx = engine.context_for_role(new_request_id(), &spec.role)?;
+
+    if let Some(harness) = &spec.harness {
+        let resolved = adapter_for(harness)?;
+        // Aliases resolve to the canonical name, which is what the ledger sees.
+        ctx.harness = resolved.name.to_string();
+    }
+    if let Some(provider) = &spec.provider {
+        ctx.provider = provider.clone();
+    }
+    if let Some(model) = &spec.model {
+        ctx.model = model.clone();
+    }
+    if let Some(tier) = spec.tier {
+        ctx.tier = tier;
+    }
+    if let Some(freehand) = spec.freehand {
+        ctx.policy.freehand = freehand;
+    }
+    if let Some(receipts) = spec.receipts {
+        ctx.policy.receipts = receipts;
+    }
+    if let Some(edg) = spec.edg {
+        ctx.policy.edg = edg;
+    }
+    if let Some(budget_meter) = spec.budget_meter {
+        ctx.policy.budget_meter = budget_meter;
+    }
+    // The CLI owns the receipt store and can bind a handle for any payload the
+    // adapter elides; that is what makes handle-mode receipts attributable.
+    ctx.receipt_handle_bound = ctx.policy.receipts == ReceiptsMode::Handle;
+    ctx.input_prefix_tokens = estimate_tokens(&spec.prompt);
+    ctx.remaining_fuel = profile.max_fuel;
+
+    let grant = engine.grant_for_role(
+        engine.operator_grant(),
+        &spec.role,
+        ctx.tier,
+        workspace_mask(&profile.workspaces)?,
+    )?;
+    let harness = adapter_for(&ctx.harness)?;
+    let allowed_tools: Vec<String> = profile.effective_toolset_names().to_vec();
+    let mark = engine.latest_mark_state()?;
+    let harness_label = theme::harness_display(&ctx.harness);
+    let ribbon = theme::render_ribbon(
+        &app.theme,
+        &Ribbon {
+            role: &spec.role,
+            harness: &harness_label,
+            adapter_tier: harness.tier,
+            model: &ctx.model,
+            model_tier: ctx.tier,
+            policy: ctx.policy,
+            fuel: ctx.remaining_fuel,
+            mark,
+            tab: engine.tab(),
+        },
+    );
+
+    // The built-in loop owns its own transport, so it never goes through the
+    // wire-overlay shape-only path or the native CLI path.
+    if harness.name == "morpheus" {
+        return run_builtin(
+            app, engine, &profile, &ctx, grant, harness.tier, &ribbon, spec,
+        );
+    }
+
+    if spec.dry_run {
+        // Preview the route a live run would actually take. A harness with an
+        // official headless CLI (including wire-overlay harnesses such as
+        // reasonix, pi and opencode) previews the exact command; a pure wire
+        // harness previews the shaped request.
+        if harness.cli.is_some() {
+            run_dry_native(
+                app,
+                engine,
+                &profile,
+                &ctx,
+                grant,
+                harness.tier,
+                &ribbon,
+                &allowed_tools,
+                spec,
+            )
+        } else {
+            run_dry_wire(
+                app, engine, &profile, &ctx, grant, harness.tier, &ribbon, spec,
+            )
+        }
+    } else {
+        run_live(
+            app,
+            engine,
+            &profile,
+            &ctx,
+            grant,
+            harness.tier,
+            &ribbon,
+            &allowed_tools,
+            spec,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dry_wire(
+    app: &App,
+    engine: &MorpheusEngine,
+    profile: &RoleProfile,
+    ctx: &morpheus_runtime::CallContext,
+    grant: Grant,
+    adapter_tier: AdapterTier,
+    ribbon: &str,
+    spec: &RunSpec,
+) -> Result<i32, CliError> {
+    let body = request_body(profile, &ctx.model, &spec.prompt);
+    let shaped = match engine.shape(ctx, grant, &ctx.harness, body) {
+        Ok(shaped) => shaped,
+        Err(error) => return refuse_run(app, engine, ctx, error),
+    };
+    let row = last_ledger_row(engine)?;
+    let point = row.as_ref().map(|row| (row.seq, row.row_sha256.clone()));
+    let request_sha = row
+        .as_ref()
+        .and_then(|row| row.shape.as_ref())
+        .map(|shape| shape.request_sha256.clone())
+        .unwrap_or_default();
+    let request_text = if request_sha.is_empty() {
+        "—".to_string()
+    } else {
+        format!("sha256:{}", theme::short_hash(&request_sha))
+    };
+
+    let card = theme::render_card(
+        &app.theme,
+        "SHAPED REQUEST · wire_overlay",
+        Tone::Chrome,
+        &[
+            theme::CardRow::new("role", &spec.role),
+            theme::CardRow::new("harness", &ctx.harness),
+            theme::CardRow::new("model", format!("{} ({})", ctx.model, theme::model_tier_label(ctx.tier))),
+            theme::CardRow::new("policy", policy_text(&shaped.policy)),
+            theme::CardRow::new(
+                "fuel",
+                format!("{} → {}", ctx.remaining_fuel, shaped.metrics.next_fuel),
+            ),
+            theme::CardRow::toned(
+                "prefix",
+                format!("{} tokens", shaped.metrics.output_prefix_tokens),
+                Tone::Dim,
+            ),
+            theme::CardRow::toned("request", request_text, Tone::Dim),
+            theme::CardRow::toned(
+                "ledger",
+                ledger_point_text(point.as_ref()),
+                Tone::Dim,
+            ),
+        ],
+    );
+    let body_text = serde_json::to_string_pretty(&shaped.body)?;
+
+    let human = if spec.interactive {
+        format!(
+            "{card}\n\n{}\n{body_text}",
+            app.theme.section("shaped body")
+        )
+    } else {
+        format!(
+            "{ribbon}\n\n{card}\n\n{}\n{body_text}",
+            app.theme.section("shaped body")
+        )
+    };
+    let value = json!({
+        "status": "preview",
+        "mode": "shaped_request",
+        "role": spec.role,
+        "request_id": shaped.request_id,
+        "harness": ctx.harness,
+        "adapter_tier": theme::adapter_tier_label(adapter_tier),
+        "model": ctx.model,
+        "tier": theme::model_tier_label(ctx.tier),
+        "policy": policy_json(&shaped.policy),
+        "grant": grant_json(&shaped.grant),
+        "fuel": {"before": ctx.remaining_fuel, "after": shaped.metrics.next_fuel},
+        "metrics": {
+            "output_prefix_tokens": shaped.metrics.output_prefix_tokens,
+            "elided_tokens": shaped.metrics.elided_tokens,
+        },
+        "request_sha256": request_sha,
+        "body": shaped.body,
+        "elided": shaped.elided,
+        "ledger": ledger_point_json(point.as_ref()),
+    });
+    app.emit(&human, value);
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dry_native(
+    app: &App,
+    engine: &MorpheusEngine,
+    _profile: &RoleProfile,
+    ctx: &morpheus_runtime::CallContext,
+    grant: Grant,
+    adapter_tier: AdapterTier,
+    ribbon: &str,
+    allowed_tools: &[String],
+    spec: &RunSpec,
+) -> Result<i32, CliError> {
+    let preview = match engine.preview_native_cli(
+        ctx,
+        grant,
+        &ctx.harness,
+        &spec.prompt,
+        allowed_tools,
+        engine.workspace(),
+    ) {
+        Ok(preview) => preview,
+        Err(error) => return refuse_run(app, engine, ctx, error),
+    };
+    let point = last_row_point(engine)?;
+    let command_line = command_line(&preview.program, &preview.args);
+
+    let card = theme::render_card(
+        &app.theme,
+        "COMMAND PREVIEW · official CLI",
+        Tone::Pending,
+        &[
+            theme::CardRow::new("role", &spec.role),
+            theme::CardRow::new("harness", &ctx.harness),
+            theme::CardRow::new("model", format!("{} ({})", ctx.model, theme::model_tier_label(ctx.tier))),
+            theme::CardRow::new("policy", policy_text(&ctx.policy)),
+            theme::CardRow::new(
+                "fuel",
+                format!("{} → {}", ctx.remaining_fuel, preview.metrics.next_fuel),
+            ),
+            theme::CardRow::new("command", command_line.clone()),
+            theme::CardRow::toned("ledger", ledger_point_text(point.as_ref()), Tone::Dim),
+        ],
+    );
+
+    let human = if spec.interactive {
+        format!("{card}\n\n{} {command_line}", app.theme.dim("$"))
+    } else {
+        format!("{ribbon}\n\n{card}\n\n{} {command_line}", app.theme.dim("$"))
+    };
+    let value = json!({
+        "status": "preview",
+        "mode": "native_cli",
+        "role": spec.role,
+        "request_id": preview.request_id,
+        "harness": ctx.harness,
+        "adapter_tier": theme::adapter_tier_label(adapter_tier),
+        "model": ctx.model,
+        "tier": theme::model_tier_label(ctx.tier),
+        "policy": policy_json(&ctx.policy),
+        "grant": grant_json(&grant),
+        "fuel": {"before": ctx.remaining_fuel, "after": preview.metrics.next_fuel},
+        "command": {"program": preview.program, "args": preview.args},
+        "ledger": ledger_point_json(point.as_ref()),
+    });
+    app.emit(&human, value);
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_builtin(
+    app: &App,
+    engine: &MorpheusEngine,
+    profile: &RoleProfile,
+    ctx: &morpheus_runtime::CallContext,
+    grant: Grant,
+    adapter_tier: AdapterTier,
+    ribbon: &str,
+    spec: &RunSpec,
+) -> Result<i32, CliError> {
+    let provider_name = spec.provider.clone().unwrap_or_else(|| ctx.provider.clone());
+    let config = ProviderConfig::resolve(&provider_name, spec.base_url.as_deref())?;
+    let mut builtin_ctx = ctx.clone();
+    builtin_ctx.provider = config.name.clone();
+    builtin_ctx.harness = "morpheus".into();
+    let request = BuiltinLoopRequest::new(profile, builtin_ctx, grant, spec.prompt.clone());
+
+    if spec.dry_run {
+        let preview = match preview_builtin_turn(engine, request) {
+            Ok(preview) => preview,
+            Err(error) => return refuse_run(app, engine, ctx, error),
+        };
+        return render_builtin_preview(
+            app,
+            engine,
+            ctx,
+            &config,
+            grant,
+            adapter_tier,
+            ribbon,
+            spec,
+            &preview,
+        );
+    }
+
+    let provider = provider_for(&config)?;
+    let mut sink = BuiltinCliSink {
+        app,
+        enabled: !app.json,
+    };
+    let started = Instant::now();
+    let result = match run_builtin_loop(engine, request, provider.as_ref(), &mut sink) {
+        Ok(result) => result,
+        Err(error) => return refuse_run(app, engine, ctx, error),
+    };
+    render_builtin_result(
+        app,
+        engine,
+        ctx,
+        &config,
+        adapter_tier,
+        ribbon,
+        spec,
+        &result,
+        started.elapsed().as_millis() as u64,
+    )
+}
+
+/// Live turn renderer. In JSON mode it stays silent so stdout remains one
+/// machine-readable document.
+struct BuiltinCliSink<'a> {
+    app: &'a App,
+    enabled: bool,
+}
+
+impl EventSink for BuiltinCliSink<'_> {
+    fn emit(&mut self, event: &BuiltinEvent) {
+        if !self.enabled {
+            return;
+        }
+        let theme = &self.app.theme;
+        match event {
+            BuiltinEvent::TurnStarted {
+                turn,
+                remaining_fuel,
+            } => {
+                println!(
+                    "\n{} {}",
+                    theme.dim(format!("turn {turn}")),
+                    theme.dim(format!("fuel {remaining_fuel}")),
+                );
+            }
+            BuiltinEvent::ToolCall {
+                tool, arguments, ..
+            } => {
+                println!(
+                    "  {} {} {}",
+                    theme.teal("·"),
+                    theme.cyan(tool),
+                    theme.dim(compact_json(arguments)),
+                );
+            }
+            BuiltinEvent::ToolResult {
+                tool,
+                bytes,
+                is_error,
+                elided,
+                preview,
+                ..
+            } => match elided {
+                Some(handle) => println!(
+                    "  {} {} · {bytes} bytes {} {}",
+                    theme.dim("receipt elided"),
+                    theme.cyan(tool),
+                    theme.dim("→"),
+                    theme.dim(format!("sha256:{}", theme::short_hash(handle))),
+                ),
+                None if *is_error => println!(
+                    "  {} {} · {} · {}",
+                    theme.red("tool failed"),
+                    theme.cyan(tool),
+                    bytes,
+                    theme.dim(preview),
+                ),
+                None => println!("  {} {} · {}", theme.green("ok"), theme.cyan(tool), bytes),
+            },
+            BuiltinEvent::AssistantText { .. } | BuiltinEvent::Fuel { .. } => {}
+            BuiltinEvent::Refused { reason, detail, .. } => {
+                println!(
+                    "  {} {} {}",
+                    theme.red("refused"),
+                    theme.dim(morpheus_runtime::ledger::refusal_reason_str(*reason)),
+                    theme.dim(detail),
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_builtin_preview(
+    app: &App,
+    engine: &MorpheusEngine,
+    ctx: &morpheus_runtime::CallContext,
+    config: &ProviderConfig,
+    grant: Grant,
+    adapter_tier: AdapterTier,
+    ribbon: &str,
+    spec: &RunSpec,
+    preview: &morpheus_runtime::builtin_loop::BuiltinPreview,
+) -> Result<i32, CliError> {
+    let point = last_row_point(engine)?;
+    let request_sha = format!("sha256:{}", theme::short_hash(&preview.request_sha256));
+    let tools_text = join_names(&preview.tools);
+    let card = theme::render_card(
+        &app.theme,
+        "SHAPED REQUEST · built-in loop",
+        Tone::Chrome,
+        &[
+            theme::CardRow::new("role", &spec.role),
+            theme::CardRow::new("harness", "morpheus (built-in)"),
+            theme::CardRow::new(
+                "provider",
+                format!("{} · {}", config.name, config.base_url),
+            ),
+            theme::CardRow::new(
+                "model",
+                format!(
+                    "{} ({})",
+                    ctx.model,
+                    theme::model_tier_label(ctx.tier)
+                ),
+            ),
+            theme::CardRow::new("policy", policy_text(&ctx.policy)),
+            theme::CardRow::new(
+                "fuel",
+                format!("{} → {}", preview.fuel_before, preview.fuel_after),
+            ),
+            theme::CardRow::toned(
+                "tools",
+                format!("{tools_text} ({} tools)", preview.tools_count),
+                Tone::Chrome,
+            ),
+            theme::CardRow::toned(
+                "tools bytes",
+                format!("{}", preview.tools_bytes),
+                Tone::Dim,
+            ),
+            theme::CardRow::toned(
+                "prefix",
+                format!(
+                    "{} tokens · {} bytes",
+                    preview.prefix_tokens, preview.prefix_bytes
+                ),
+                Tone::Dim,
+            ),
+            theme::CardRow::toned("grant", grant_text(&grant), Tone::Dim),
+            theme::CardRow::toned("request", request_sha.clone(), Tone::Dim),
+            theme::CardRow::toned(
+                "ledger",
+                ledger_point_text(point.as_ref()),
+                Tone::Dim,
+            ),
+        ],
+    );
+
+    let human = if spec.interactive {
+        card
+    } else {
+        format!("{ribbon}\n\n{card}")
+    };
+    let value = json!({
+        "status": "preview",
+        "mode": "builtin_loop",
+        "role": spec.role,
+        "request_id": ctx.request_id,
+        "harness": "morpheus",
+        "adapter_tier": theme::adapter_tier_label(adapter_tier),
+        "provider": config.name,
+        "base_url": config.base_url,
+        "model": ctx.model,
+        "tier": theme::model_tier_label(ctx.tier),
+        "policy": policy_json(&ctx.policy),
+        "grant": grant_json(&grant),
+        "tools": preview.tools,
+        "tools_count": preview.tools_count,
+        "tools_bytes": preview.tools_bytes,
+        "prefix_bytes": preview.prefix_bytes,
+        "prefix_tokens": preview.prefix_tokens,
+        "input_prefix_tokens": preview.input_prefix_tokens,
+        "request_sha256": preview.request_sha256,
+        "fuel": {"before": preview.fuel_before, "after": preview.fuel_after},
+        "request": serde_json::to_value(&preview.request)?,
+        "ledger": ledger_point_json(point.as_ref()),
+    });
+    app.emit(&human, value);
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_builtin_result(
+    app: &App,
+    engine: &MorpheusEngine,
+    ctx: &morpheus_runtime::CallContext,
+    config: &ProviderConfig,
+    _adapter_tier: AdapterTier,
+    ribbon: &str,
+    spec: &RunSpec,
+    result: &morpheus_runtime::builtin_loop::BuiltinRunResult,
+    elapsed_ms: u64,
+) -> Result<i32, CliError> {
+    let point = last_row_point(engine)?;
+    let footer = theme::render_run_footer(
+        &app.theme,
+        &theme::RunFooter {
+            status: "ok",
+            duration_ms: Some(elapsed_ms),
+            stats: Some(theme::RunStats::with_tokens(
+                result.total_input_tokens,
+                result.total_output_tokens,
+            )),
+            fuel: result.remaining_fuel,
+            seq: point.as_ref().map(|(seq, _)| *seq),
+        },
+    );
+    let fuel_bar = theme::render_fuel_bar(
+        &app.theme,
+        result.remaining_fuel,
+        result.fuel_initial,
+    );
+    let mut handles: Vec<String> = Vec::new();
+    for row in &result.ledger_rows {
+        for reference in &row.elided {
+            if !handles.contains(&reference.handle) {
+                handles.push(reference.handle.clone());
+            }
+        }
+    }
+    let mut rows = vec![
+        theme::CardRow::new("role", &spec.role),
+        theme::CardRow::new("harness", "morpheus (built-in)"),
+        theme::CardRow::new(
+            "provider",
+            format!("{} · {}", config.name, config.base_url),
+        ),
+        theme::CardRow::new("model", &ctx.model),
+        theme::CardRow::new("turns", result.turns.to_string()),
+        theme::CardRow::new(
+            "tokens",
+            format!(
+                "{} in · {} out",
+                result.total_input_tokens, result.total_output_tokens
+            ),
+        ),
+        theme::CardRow::new("elided", format!("{} bytes", result.elided_bytes)),
+        theme::CardRow::new("fuel", fuel_bar.clone()),
+        theme::CardRow::new("tools", join_names(&result.tools)),
+    ];
+    if !handles.is_empty() {
+        rows.push(theme::CardRow::toned(
+            "handles",
+            handles.join(", "),
+            Tone::Dim,
+        ));
+    }
+    rows.push(theme::CardRow::toned(
+        "ledger",
+        ledger_point_text(point.as_ref()),
+        Tone::Dim,
+    ));
+    let card = theme::render_card(
+        &app.theme,
+        "BUILT-IN LOOP · complete",
+        Tone::Verified,
+        &rows,
+    );
+
+    let human = if spec.interactive {
+        let mut out = String::new();
+        let _ = writeln!(out, "{}", result.final_text.trim_end());
+        if !handles.is_empty() {
+            let _ = writeln!(out);
+            for handle in &handles {
+                let _ = writeln!(out, "  {}", app.theme.dim(handle));
+            }
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{footer}");
+        out
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "{ribbon}");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{}",
+            app.theme.section("output · morpheus (built-in)")
+        );
+        let _ = writeln!(out, "{}", result.final_text.trim_end());
+        if !handles.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "{}", app.theme.section("receipt handles"));
+            for handle in &handles {
+                let _ = writeln!(out, "  {}", app.theme.dim(handle));
+            }
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{}", footer);
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{card}");
+        out
+    };
+
+    let value = json!({
+        "status": "ok",
+        "mode": "builtin_loop",
+        "role": spec.role,
+        "request_id": result.request_id,
+        "harness": "morpheus",
+        "adapter_tier": theme::adapter_tier_label(_adapter_tier),
+        "provider": config.name,
+        "base_url": config.base_url,
+        "model": result.model,
+        "tier": theme::model_tier_label(ctx.tier),
+        "turns": result.turns,
+        "input_tokens": result.total_input_tokens,
+        "output_tokens": result.total_output_tokens,
+        "elided_bytes": result.elided_bytes,
+        "elided_handles": handles,
+        "fuel": {"initial": result.fuel_initial, "remaining": result.remaining_fuel},
+        "tools": result.tools,
+        "barricaded": result.barricaded,
+        "output": result.final_text,
+        "ledger": ledger_point_json(point.as_ref()),
+    });
+    app.emit(human.trim_end(), value);
+    Ok(0)
+}
+
+fn compact_json(value: &Value) -> String {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".into());
+    if text.chars().count() <= 120 {
+        text
+    } else {
+        let head: String = text.chars().take(119).collect();
+        format!("{head}…")
+    }
+}
+
+fn grant_text(grant: &Grant) -> String {
+    format!(
+        "toolsets={} sections={} workspaces={} freehand={} handles={} fuel={}",
+        join_names(&toolset_names(grant.toolsets)),
+        join_names(&prompt_section_names(grant.prompt_sections)),
+        join_names(&workspace_names(grant.workspaces)),
+        if grant.allow_freehand { "yes" } else { "no" },
+        if grant.allow_handle_receipts { "yes" } else { "no" },
+        grant.max_fuel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_live(
+    app: &App,
+    engine: &MorpheusEngine,
+    profile: &RoleProfile,
+    ctx: &morpheus_runtime::CallContext,
+    grant: Grant,
+    adapter_tier: AdapterTier,
+    ribbon: &str,
+    allowed_tools: &[String],
+    spec: &RunSpec,
+) -> Result<i32, CliError> {
+    let harness = adapter_for(&ctx.harness)?;
+
+    if harness.cli.is_none() {
+        // A pure wire harness has no live transport in this phase. Shape it so
+        // the gate and ledger are honest, then say exactly what happened.
+        let body = request_body(profile, &ctx.model, &spec.prompt);
+        let shaped = match engine.shape(ctx, grant, &ctx.harness, body) {
+            Ok(shaped) => shaped,
+            Err(error) => return refuse_run(app, engine, ctx, error),
+        };
+        let point = last_row_point(engine)?;
+        let body_text = serde_json::to_string_pretty(&shaped.body)?;
+        let note = format!(
+            "{} {}",
+            app.theme.amber("shape-only ·"),
+            app.theme.dim(format!(
+                "no official CLI or wire endpoint is bound for {}; the shaped request is recorded",
+                ctx.harness
+            ))
+        );
+        let human = if spec.interactive {
+            format!(
+                "{note}\n\n{}\n{body_text}",
+                app.theme.section("shaped body")
+            )
+        } else {
+            format!(
+                "{ribbon}\n\n{note}\n\n{}\n{body_text}",
+                app.theme.section("shaped body")
+            )
+        };
+        let value = json!({
+            "status": "shaped",
+            "mode": "wire_no_transport",
+            "role": spec.role,
+            "request_id": shaped.request_id,
+            "harness": ctx.harness,
+            "adapter_tier": theme::adapter_tier_label(adapter_tier),
+            "model": ctx.model,
+            "tier": theme::model_tier_label(ctx.tier),
+            "policy": policy_json(&ctx.policy),
+            "grant": grant_json(&grant),
+            "body": shaped.body,
+            "elided": shaped.elided,
+            "ledger": ledger_point_json(point.as_ref()),
+        });
+        app.emit(&human, value);
+        return Ok(0);
+    }
+
+    let started = Instant::now();
+    let result = match engine.run_native_cli(
+        ctx,
+        grant,
+        &ctx.harness,
+        &spec.prompt,
+        allowed_tools,
+        engine.workspace(),
+    ) {
+        Ok(result) => result,
+        Err(error) => return refuse_run(app, engine, ctx, error),
+    };
+    let point = last_row_point(engine)?;
+    let exit_ok = result.status_code == Some(0);
+    let stats = theme::parse_run_stats(&result.stdout);
+
+    let (mut output, barricade) = if profile.barricade {
+        match engine.check_artifact(&spec.role, &result.stdout) {
+            Ok(value) => (
+                serde_json::to_string_pretty(&value)?,
+                Some(json!({"enforced": true, "accepted": true})),
+            ),
+            Err(error) => {
+                if error.refusal_reason().is_some() {
+                    return refuse_run(app, engine, ctx, error);
+                }
+                return Err(error.into());
+            }
+        }
+    } else {
+        (
+            theme::normalize_harness_output(&ctx.harness, &result.stdout),
+            None,
+        )
+    };
+    if output.trim().is_empty() {
+        output = "(no output)".to_string();
+    }
+
+    let status = theme::exit_label(result.status_code);
+    let footer = theme::render_run_footer(
+        &app.theme,
+        &theme::RunFooter {
+            status: &status,
+            duration_ms: stats
+                .and_then(|stats| stats.duration_ms)
+                .or_else(|| Some(started.elapsed().as_millis() as u64)),
+            stats,
+            fuel: result.metrics.next_fuel,
+            seq: point.as_ref().map(|(seq, _)| *seq),
+        },
+    );
+
+    let mut human = String::new();
+    if spec.interactive {
+        // Pane turn: calm assistant text plus one muted footer. The compact
+        // status line above the prompt already carries role, harness and model.
+        let _ = writeln!(human, "{output}");
+        if !result.stderr.trim().is_empty() {
+            eprintln!("{}", app.theme.dim(result.stderr.trim()));
+        }
+        let _ = writeln!(human, "{footer}");
+    } else {
+        let _ = writeln!(human, "{ribbon}");
+        let _ = writeln!(human);
+        let _ = writeln!(
+            human,
+            "{}",
+            app.theme.section(&format!(
+                "output · {} ({})",
+                ctx.harness,
+                theme::adapter_tier_label(adapter_tier)
+            ))
+        );
+        let _ = writeln!(human, "{output}");
+        if !result.stderr.trim().is_empty() {
+            let _ = writeln!(human);
+            let _ = writeln!(human, "{}", app.theme.section("stderr"));
+            let _ = writeln!(human, "{}", app.theme.dim(result.stderr.trim()));
+        }
+        let _ = writeln!(human);
+        let mut tail = format!("request {}", result.request_id);
+        if let Some((_, hash)) = point.as_ref() {
+            tail.push_str(&format!(" · sha256:{}", theme::short_hash(hash)));
+        }
+        let _ = writeln!(human, "{} · {}", footer, app.theme.dim(tail));
+        if !exit_ok {
+            let _ = writeln!(
+                human,
+                "{}",
+                app.theme.red("the harness exited non-zero; the ledger still recorded the sighting")
+            );
+        }
+    }
+
+    let value = json!({
+        "status": if exit_ok { "ok" } else { "failed" },
+        "mode": "native_cli_output",
+        "role": spec.role,
+        "request_id": result.request_id,
+        "harness": ctx.harness,
+        "adapter_tier": theme::adapter_tier_label(adapter_tier),
+        "model": ctx.model,
+        "tier": theme::model_tier_label(ctx.tier),
+        "exit_code": result.status_code,
+        "output": output,
+        "stderr": result.stderr,
+        "barricade": barricade,
+        "metrics": {
+            "output_prefix_tokens": result.metrics.output_prefix_tokens,
+            "elided_tokens": result.metrics.elided_tokens,
+            "next_fuel": result.metrics.next_fuel,
+        },
+        "ledger": ledger_point_json(point.as_ref()),
+    });
+    app.emit(human.trim_end(), value);
+    Ok(if exit_ok { 0 } else { 1 })
+}
+
+fn refuse_run(
+    app: &App,
+    engine: &MorpheusEngine,
+    ctx: &morpheus_runtime::CallContext,
+    error: RuntimeError,
+) -> Result<i32, CliError> {
+    let Some(reason) = error.refusal_reason() else {
+        return Err(CliError::Runtime(error));
+    };
+    let detail = refusal_detail(&error);
+    let point = ensure_refusal(engine, &ctx.request_id, &ctx.harness, reason, &detail)?;
+    let pointed = point.as_ref().map(|(seq, hash)| (*seq, hash.as_str()));
+    let human = theme::render_refusal_card(&app.theme, reason, &detail, pointed);
+    let value = json!({
+        "status": "refused",
+        "reason": morpheus_runtime::ledger::refusal_reason_str(reason),
+        "detail": detail,
+        "request_id": ctx.request_id,
+        "harness": ctx.harness,
+        "ledger": ledger_point_json(point.as_ref()),
+    });
+    app.emit(human, value);
+    Ok(1)
+}
+
+// ---------------------------------------------------------------------------
+// swap
+// ---------------------------------------------------------------------------
+
+fn cmd_swap(app: &App, args: SwapArgs) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    adapter_for(&args.from)?;
+    adapter_for(&args.to)?;
+    let handles = args
+        .handles
+        .as_deref()
+        .map(parse_handles)
+        .unwrap_or_default();
+    let state = engine.latest_mark_state()?;
+    let packet = engine.handoff(args.intent, handles, state, args.from, args.to);
+    packet.verify()?;
+    display_handoff(app, &packet)
+}
+
+fn display_handoff(app: &App, packet: &HandoffPacket) -> Result<i32, CliError> {
+    let handle_text = if packet.memory_and_artifact_handles.is_empty() {
+        app.theme.dim("none")
+    } else {
+        packet.memory_and_artifact_handles.join(", ")
+    };
+    let card = theme::render_card(
+        &app.theme,
+        &format!("HANDOFF · {} → {}", packet.source_harness, packet.target_harness),
+        Tone::Chrome,
+        &[
+            theme::CardRow::new("intent", &packet.verbatim_user_intent_and_rules),
+            theme::CardRow::toned("mark", &packet.latest_mark_state, Tone::Pending),
+            theme::CardRow::new("handles", handle_text),
+            theme::CardRow::toned(
+                "sha256",
+                &packet.packet_sha256,
+                Tone::Dim,
+            ),
+        ],
+    );
+    let packet_text = packet.to_json()?;
+    let human = format!(
+        "{card}\n\n{}\n{packet_text}",
+        app.theme.section("sealed packet")
+    );
+    let value = json!({
+        "status": "sealed",
+        "verified": true,
+        "packet_sha256": packet.packet_sha256,
+        "packet": serde_json::to_value(packet)?,
+    });
+    app.emit(&human, value);
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// verify
+// ---------------------------------------------------------------------------
+
+fn cmd_verify(app: &App, action: VerifyCmd) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let request_id = new_request_id();
+    match action {
+        VerifyCmd::Edelweiss {
+            crate_dir,
+            lock,
+            task,
+            claim,
+        } => {
+            let report =
+                engine.verify_and_record_edelweiss(&request_id, &task, &claim, &crate_dir, &lock)?;
+            render_verification(app, &engine, &report, &task, &claim)
+        }
+        VerifyCmd::Cmd {
+            task,
+            claim,
+            artifact,
+            command,
+        } => {
+            let program = command
+                .first()
+                .ok_or_else(|| CliError::Message("verify cmd needs a command after `--`".into()))?;
+            let report = engine.verify_and_record_command(
+                &request_id,
+                &task,
+                &claim,
+                program,
+                &command[1..],
+                engine.workspace(),
+                &artifact,
+            )?;
+            render_verification(app, &engine, &report, &task, &claim)
+        }
+        VerifyCmd::Hash {
+            task,
+            claim,
+            artifact,
+            expected,
+        } => {
+            let report =
+                engine.verify_and_record_file_hash(&request_id, &task, &claim, &artifact, &expected)?;
+            render_verification(app, &engine, &report, &task, &claim)
+        }
+    }
+}
+
+fn render_verification(
+    app: &App,
+    engine: &MorpheusEngine,
+    report: &VerificationReport,
+    task: &str,
+    claim: &str,
+) -> Result<i32, CliError> {
+    let status = report.state;
+    let point = last_row_point(engine)?;
+    let pointed = point.as_ref().map(|(seq, hash)| (*seq, hash.as_str()));
+    let card = theme::render_mark_card(
+        &app.theme,
+        &MarkCard {
+            task_id: task,
+            claim,
+            verifier: &report.verifier,
+            artifact_ref: &report.artifact_ref,
+            artifact_sha256: &report.artifact_sha256,
+            status,
+            ledger: pointed,
+        },
+    );
+    let passed = report.passed();
+    let value = json!({
+        "status": if passed { "marked" } else { "failed" },
+        "passed": passed,
+        "task_id": task,
+        "claim": claim,
+        "verifier": report.verifier,
+        "artifact_ref": report.artifact_ref,
+        "artifact_sha256": report.artifact_sha256,
+        "mark_state": theme::mark_label(status),
+        "detail": report.detail,
+        "verifier_params": report.verifier_params,
+        "ledger": ledger_point_json(point.as_ref()),
+    });
+    app.emit(card, value);
+    Ok(if passed { 0 } else { 1 })
+}
+
+// ---------------------------------------------------------------------------
+// ledger
+// ---------------------------------------------------------------------------
+
+fn cmd_ledger(app: &App, action: Option<LedgerCmd>) -> Result<i32, CliError> {
+    match action.unwrap_or(LedgerCmd::Tail { lines: 20 }) {
+        LedgerCmd::Tail { lines } => ledger_tail(app, lines),
+        LedgerCmd::Verify => ledger_verify(app),
+        LedgerCmd::Stats => ledger_stats(app),
+    }
+}
+
+fn ledger_tail(app: &App, lines: usize) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let all = engine.ledger().rows()?;
+    let limit = lines.min(1000);
+    let rows: Vec<&LedgerRow> = all.iter().skip(all.len().saturating_sub(limit)).collect();
+
+    let mut table_rows = Vec::new();
+    for row in &rows {
+        table_rows.push(vec![
+            Cell::toned(format!("#{}", row.seq), Tone::Dim),
+            Cell::toned(format!("{:?}", row.kind), kind_tone(row.kind)),
+            Cell::new(short_request(&row.request_id)),
+            Cell::new(row.harness.clone().unwrap_or_else(|| "—".into())),
+            Cell::new(row_summary(row)),
+        ]);
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("ledger"),
+        app.theme.dim(format!("tab {}", engine.tab()))
+    );
+    let _ = writeln!(out);
+    if rows.is_empty() {
+        let _ = writeln!(out, "{}", app.theme.dim("no rows yet — this tab is clean"));
+    } else {
+        let _ = writeln!(
+            out,
+            "{}",
+            theme::render_table(
+                &app.theme,
+                &["SEQ", "KIND", "REQUEST", "HARNESS", "DETAIL"],
+                &table_rows
+            )
+        );
+    }
+
+    let value = json!({
+        "status": "ok",
+        "tab": engine.tab(),
+        "path": display_path(engine.ledger().path()),
+        "rows": rows,
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn ledger_verify(app: &App) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    match engine.ledger().verify_chain() {
+        Ok(report) => {
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{} {}",
+                app.theme.bold(app.theme.teal("[MORPHEUS]")),
+                app.theme.bold("ledger verify")
+            );
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{}",
+                app.theme.green(format!("chain ok · {} rows", report.rows))
+            );
+            let _ = writeln!(
+                out,
+                "{}",
+                kv(
+                    &app.theme,
+                    "head",
+                    app.theme.dim(format!("sha256:{}", report.head_sha256))
+                )
+            );
+            let value = json!({
+                "status": "ok",
+                "verified": true,
+                "rows": report.rows,
+                "head_sha256": report.head_sha256,
+            });
+            app.emit(out.trim_end(), value);
+            Ok(0)
+        }
+        Err(error) => {
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{} {}",
+                app.theme.bold(app.theme.teal("[MORPHEUS]")),
+                app.theme.bold("ledger verify")
+            );
+            let _ = writeln!(out);
+            let _ = writeln!(out, "{}", app.theme.red(format!("chain BROKEN · {error}")));
+            let value = json!({
+                "status": "failed",
+                "verified": false,
+                "error": error.to_string(),
+            });
+            app.emit(out.trim_end(), value);
+            Ok(1)
+        }
+    }
+}
+
+fn ledger_stats(app: &App) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let rows = engine.ledger().rows()?;
+
+    let mut responses = 0u64;
+    let mut turns = 0u64;
+    let mut prefix_tokens = 0u64;
+    let mut tools_bytes = 0u64;
+    let mut elided_count = 0u64;
+    let mut elided_bytes = 0u64;
+    let mut marks = 0u64;
+    let mut failures = 0u64;
+    let mut refusals: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+
+    for row in &rows {
+        match row.kind {
+            RowKind::RequestShaped => {
+                if let Some(shape) = &row.shape {
+                    prefix_tokens += shape.prefix_tokens;
+                    tools_bytes += shape.tools_bytes;
+                }
+            }
+            RowKind::ResponseObserved => {
+                responses += 1;
+                turns += row.turn_count.unwrap_or(0);
+            }
+            RowKind::DeliveryRefused => {
+                let reason = row.reason.clone().unwrap_or_else(|| "unknown".into());
+                *refusals.entry(reason).or_insert(0) += 1;
+            }
+            RowKind::MarkRecorded => marks += 1,
+            RowKind::VerificationFailed => failures += 1,
+        }
+        for reference in &row.elided {
+            elided_count += 1;
+            elided_bytes += reference.bytes;
+        }
+    }
+    let refusals_total: u64 = refusals.values().sum();
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("ledger stats"),
+        app.theme.dim(format!("tab {}", engine.tab()))
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("ablation accounting"));
+    let _ = writeln!(out, "{}", kv(&app.theme, "rows", rows.len()));
+    let _ = writeln!(out, "{}", kv(&app.theme, "responses", responses));
+    let _ = writeln!(out, "{}", kv(&app.theme, "turns", turns));
+    let _ = writeln!(out, "{}", kv(&app.theme, "prefix tokens", prefix_tokens));
+    let _ = writeln!(out, "{}", kv(&app.theme, "tools bytes", tools_bytes));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "elided",
+            format!("{elided_count} blob(s) · {elided_bytes} bytes")
+        )
+    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "marks", marks));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "verification failed", failures)
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "refusals", refusals_total)
+    );
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.section("refusals by reason"));
+    if refusals.is_empty() {
+        let _ = writeln!(out, "{}", app.theme.dim("none — every request was admissible"));
+    } else {
+        for (reason, count) in &refusals {
+            let _ = writeln!(
+                out,
+                "  {} {}",
+                app.theme.dim(pad(reason, 28)),
+                app.theme.red(count)
+            );
+        }
+    }
+
+    let value = json!({
+        "status": "ok",
+        "tab": engine.tab(),
+        "rows": rows.len(),
+        "responses": responses,
+        "turns": turns,
+        "prefix_tokens": prefix_tokens,
+        "tools_bytes": tools_bytes,
+        "elided": {"count": elided_count, "bytes": elided_bytes},
+        "marks": marks,
+        "verification_failed": failures,
+        "refusals": refusals_total,
+        "refusals_by_reason": refusals,
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// cards
+// ---------------------------------------------------------------------------
+
+fn cmd_cards(app: &App, action: Option<CardsCmd>) -> Result<i32, CliError> {
+    match action.unwrap_or(CardsCmd::List) {
+        CardsCmd::List => cards_list(app),
+        CardsCmd::Search { query } => cards_search(app, &query),
+        CardsCmd::Rebuild => cards_rebuild(app),
+        CardsCmd::Promote(args) => cards_promote(app, args),
+    }
+}
+
+fn cards_list(app: &App) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let cards = engine.memory().list_cards()?;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("cards")
+    );
+    let _ = writeln!(out);
+    if cards.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}",
+            app.theme.dim("no cards yet — promote one with `morpheus cards promote`")
+        );
+    } else {
+        let rows: Vec<Vec<Cell>> = cards
+            .iter()
+            .map(|card| {
+                vec![
+                    Cell::toned(&card.slug, Tone::Chrome),
+                    Cell::new(&card.scope),
+                    Cell::new(&card.summary),
+                    Cell::dim(theme::short_hash(&card.handle)),
+                ]
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "{}",
+            theme::render_table(&app.theme, &["SLUG", "SCOPE", "SUMMARY", "HANDLE"], &rows)
+        );
+    }
+    let value = json!({
+        "status": "ok",
+        "cards": serde_json::to_value(&cards)?,
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn cards_search(app: &App, query: &str) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let hits = engine.search_cards(query, 20)?;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("cards search"),
+        app.theme.dim(format!("“{query}”"))
+    );
+    let _ = writeln!(out);
+    if hits.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}",
+            app.theme.dim("no matches — run `morpheus cards rebuild` if the index is stale")
+        );
+    } else {
+        let rows: Vec<Vec<Cell>> = hits
+            .iter()
+            .map(|hit| {
+                vec![
+                    Cell::toned(&hit.slug, Tone::Chrome),
+                    Cell::new(&hit.scope),
+                    Cell::new(&hit.summary),
+                    Cell::dim(&hit.snippet),
+                ]
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "{}",
+            theme::render_table(&app.theme, &["SLUG", "SCOPE", "SUMMARY", "MATCH"], &rows)
+        );
+    }
+    let hits_json: Vec<Value> = hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "slug": hit.slug,
+                "scope": hit.scope,
+                "summary": hit.summary,
+                "snippet": hit.snippet,
+                "handle": hit.handle,
+                "sha256": hit.sha256,
+            })
+        })
+        .collect();
+    let value = json!({
+        "status": "ok",
+        "query": query,
+        "hits": hits_json,
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn cards_rebuild(app: &App) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let count = engine.rebuild_index()?;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("cards rebuild")
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{}",
+        app.theme.green(format!("indexed {count} card(s) into the disposable FTS5 index"))
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "index", display_path(engine.memory().index_path()))
+    );
+    let value = json!({
+        "status": "ok",
+        "indexed": count,
+        "index": display_path(engine.memory().index_path()),
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn cards_promote(app: &App, args: PromoteArgs) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let receipt = engine.put_receipt(args.body.as_bytes())?;
+    let draft = CardDraft {
+        slug: Some(args.slug.clone()),
+        handle: receipt.handle.clone(),
+        scope: args.scope.clone(),
+        summary: args.summary.clone(),
+        mark_ref: args.mark_ref.clone(),
+        body: args.body.clone(),
+    };
+    let mark_state: MarkState = args.mark_state.into();
+    match engine.promote_card(draft, mark_state) {
+        Ok(card) => {
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{} {}",
+                app.theme.bold(app.theme.teal("[MORPHEUS]")),
+                app.theme.bold("card promoted")
+            );
+            let _ = writeln!(out);
+            let _ = writeln!(out, "{}", kv(&app.theme, "slug", &card.slug));
+            let _ = writeln!(out, "{}", kv(&app.theme, "scope", &card.scope));
+            let _ = writeln!(out, "{}", kv(&app.theme, "summary", &card.summary));
+            let _ = writeln!(out, "{}", kv(&app.theme, "mark ref", &card.mark_ref));
+            let _ = writeln!(out, "{}", kv(&app.theme, "handle", app.theme.dim(&card.handle)));
+            let _ = writeln!(out, "{}", kv(&app.theme, "sha256", app.theme.dim(&card.sha256)));
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{}",
+                app.theme.dim("run `morpheus cards rebuild` to refresh the search index")
+            );
+            let value = json!({
+                "status": "promoted",
+                "card": serde_json::to_value(&card)?,
+            });
+            app.emit(out.trim_end(), value);
+            Ok(0)
+        }
+        Err(RuntimeError::PromotionRejected(state)) => {
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{}",
+                app.theme.amber(format!(
+                    "promotion refused · mark state {} is not Marked",
+                    theme::mark_label(state)
+                ))
+            );
+            let _ = writeln!(
+                out,
+                "{}",
+                app.theme.dim("only a passing deterministic Mark can promote a card")
+            );
+            let value = json!({
+                "status": "rejected",
+                "reason": "promotion_requires_marked",
+                "mark_state": theme::mark_label(state),
+            });
+            app.emit(out.trim_end(), value);
+            Ok(1)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// handles
+// ---------------------------------------------------------------------------
+
+fn cmd_handles(app: &App, action: Option<HandlesCmd>) -> Result<i32, CliError> {
+    match action.unwrap_or(HandlesCmd::List) {
+        HandlesCmd::List => handles_list(app),
+        HandlesCmd::Get { handle } => handles_get(app, &handle),
+    }
+}
+
+fn handles_list(app: &App) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let dir = engine.memory().handles_dir();
+    let mut entries: Vec<(String, u64, PathBuf)> = Vec::new();
+    if dir.is_dir() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("blob") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            entries.push((format!("sha256:{stem}"), size, path));
+        }
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("handles")
+    );
+    let _ = writeln!(out);
+    if entries.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}",
+            app.theme.dim("no receipt blobs yet — elided receipts appear here")
+        );
+    } else {
+        let rows: Vec<Vec<Cell>> = entries
+            .iter()
+            .map(|(handle, size, path)| {
+                vec![
+                    Cell::toned(theme::short_hash(handle), Tone::Chrome),
+                    Cell::new(format!("{size}")),
+                    Cell::dim(preview_blob(path)),
+                ]
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "{}",
+            theme::render_table(&app.theme, &["HANDLE", "BYTES", "PREVIEW"], &rows)
+        );
+    }
+
+    let value_entries: Vec<Value> = entries
+        .iter()
+        .map(|(handle, size, path)| {
+            json!({"handle": handle, "bytes": size, "preview": preview_blob(path)})
+        })
+        .collect();
+    let value = json!({
+        "status": "ok",
+        "handles": value_entries,
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn handles_get(app: &App, handle: &str) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let bytes = engine.read_handle(handle)?;
+    if app.json {
+        let text = String::from_utf8(bytes.clone()).ok();
+        let value = json!({
+            "status": "ok",
+            "handle": handle,
+            "sha256": sha256_hex(&bytes),
+            "bytes": bytes.len(),
+            "text": text,
+            "hex": if text.is_none() { Some(to_hex(&bytes)) } else { None },
+        });
+        app.emit(String::new(), value);
+    } else {
+        let mut stdout = std::io::stdout();
+        stdout.write_all(&bytes)?;
+        if !bytes.ends_with(b"\n") {
+            stdout.write_all(b"\n")?;
+        }
+        stdout.flush()?;
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// shared helpers
+// ---------------------------------------------------------------------------
+
+fn new_request_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("req_{:x}{:02x}", now_unix_ms(), counter)
+}
+
+fn estimate_tokens(text: &str) -> u64 {
+    (text.chars().count() as u64).div_ceil(4)
+}
+
+fn request_body(profile: &RoleProfile, model: &str, prompt: &str) -> Value {
+    let tools: Vec<Value> = profile
+        .effective_toolset_names()
+        .iter()
+        .map(|name| json!({"toolset": name, "name": name}))
+        .collect();
+    let mut sections = serde_json::Map::new();
+    for name in profile.effective_prompt_section_names() {
+        sections.insert(name.clone(), Value::String(String::new()));
+    }
+    json!({
+        "model": model,
+        "stream": false,
+        "prompt": prompt,
+        "tools": tools,
+        "prompt_sections": sections,
+    })
+}
+
+fn policy_json(policy: &PolicyAxes) -> Value {
+    serde_json::to_value(PolicySnapshot::from_axes(policy)).unwrap_or(Value::Null)
+}
+
+fn policy_text(policy: &PolicyAxes) -> String {
+    let snapshot = PolicySnapshot::from_axes(policy);
+    format!(
+        "freehand={} receipts={} edg={} budget_meter={} tools={} sections={}",
+        snapshot.freehand,
+        snapshot.receipts,
+        snapshot.edg,
+        snapshot.budget_meter,
+        join_names(&snapshot.toolsets),
+        join_names(&snapshot.prompt_sections),
+    )
+}
+
+fn grant_json(grant: &Grant) -> Value {
+    json!({
+        "toolsets": toolset_names(grant.toolsets),
+        "prompt_sections": prompt_section_names(grant.prompt_sections),
+        "workspaces": workspace_names(grant.workspaces),
+        "allow_freehand": grant.allow_freehand,
+        "allow_handle_receipts": grant.allow_handle_receipts,
+        "allow_edg": grant.allow_edg,
+        "allow_budget_meter": grant.allow_budget_meter,
+        "policy_epoch": grant.policy_epoch,
+        "max_fuel": grant.max_fuel,
+    })
+}
+
+fn profile_json(profile: &RoleProfile) -> Value {
+    json!({
+        "role": profile.role,
+        "harness": profile.harness,
+        "adapter_tier": theme::adapter_tier_label(profile.adapter_tier()),
+        "provider": profile.provider,
+        "model": profile.model,
+        "model_tier": theme::model_tier_label(profile.model_tier()),
+        "barricade": profile.barricade,
+        "artifact_schema": profile.artifact_schema,
+        "max_fuel": profile.max_fuel,
+        "toolsets": profile.effective_toolset_names(),
+        "prompt_sections": profile.effective_prompt_section_names(),
+        "workspaces": profile.workspaces,
+        "policy": {
+            "freehand": format!("{:?}", profile.policy.freehand).to_lowercase(),
+            "receipts": format!("{:?}", profile.policy.receipts).to_lowercase(),
+            "edg": format!("{:?}", profile.policy.edg).to_lowercase(),
+            "budget_meter": format!("{:?}", profile.policy.budget_meter).to_lowercase(),
+        },
+    })
+}
+
+fn ensure_refusal(
+    engine: &MorpheusEngine,
+    request_id: &str,
+    harness: &str,
+    reason: RefusalReason,
+    detail: &str,
+) -> Result<Option<(u64, String)>, CliError> {
+    let rows = engine.ledger().rows()?;
+    let turn_prefix = format!("{request_id}/");
+    let already = rows.last().is_some_and(|row| {
+        row.kind == RowKind::DeliveryRefused
+            && (row.request_id == request_id || row.request_id.starts_with(&turn_prefix))
+    });
+    if !already {
+        engine.record_refusal(request_id, harness, reason, detail)?;
+    }
+    last_row_point(engine)
+}
+
+fn last_ledger_row(engine: &MorpheusEngine) -> Result<Option<LedgerRow>, CliError> {
+    Ok(engine.ledger().rows()?.pop())
+}
+
+fn last_row_point(engine: &MorpheusEngine) -> Result<Option<(u64, String)>, CliError> {
+    Ok(last_ledger_row(engine)?
+        .map(|row| (row.seq, row.row_sha256.clone())))
+}
+
+fn ledger_point_text(point: Option<&(u64, String)>) -> String {
+    match point {
+        Some((seq, hash)) => format!("seq {seq} · sha256:{}", theme::short_hash(hash)),
+        None => "unavailable".to_string(),
+    }
+}
+
+fn ledger_point_json(point: Option<&(u64, String)>) -> Value {
+    match point {
+        Some((seq, hash)) => json!({"seq": seq, "row_sha256": hash}),
+        None => Value::Null,
+    }
+}
+
+fn refusal_detail(error: &RuntimeError) -> String {
+    match error {
+        RuntimeError::Refused { detail, .. } => detail.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn command_line(program: &str, args: &[String]) -> String {
+    let mut out = shell_quote(program);
+    for arg in args {
+        out.push(' ');
+        out.push_str(&shell_quote(arg));
+    }
+    out
+}
+
+fn shell_quote(value: &str) -> String {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '$' | '`' | '\\'))
+    {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn parse_handles(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|handle| !handle.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn kv(theme: &theme::Theme, label: &str, value: impl Display) -> String {
+    format!("{} {}", theme.dim(pad(label, 13)), value)
+}
+
+fn pad(text: &str, width: usize) -> String {
+    format!("{text}{}", " ".repeat(width.saturating_sub(text.chars().count())))
+}
+
+fn join_names(names: &[String]) -> String {
+    if names.is_empty() {
+        "—".to_string()
+    } else {
+        names.join(",")
+    }
+}
+
+fn yes_no(theme: &theme::Theme, value: bool) -> String {
+    if value {
+        theme.green("yes")
+    } else {
+        theme.dim("no")
+    }
+}
+
+fn kind_tone(kind: RowKind) -> Tone {
+    match kind {
+        RowKind::RequestShaped => Tone::Chrome,
+        RowKind::ResponseObserved => Tone::Dim,
+        RowKind::DeliveryRefused => Tone::Refused,
+        RowKind::MarkRecorded => Tone::Verified,
+        RowKind::VerificationFailed => Tone::Refused,
+    }
+}
+
+fn row_summary(row: &LedgerRow) -> String {
+    match row.kind {
+        RowKind::RequestShaped => {
+            let model = row
+                .route
+                .as_ref()
+                .map(|route| route.model.clone())
+                .unwrap_or_else(|| "—".into());
+            let tokens = row
+                .shape
+                .as_ref()
+                .map(|shape| shape.prefix_tokens)
+                .unwrap_or(0);
+            format!("{model} · {tokens} prefix tokens")
+        }
+        RowKind::ResponseObserved => format!("turn {}", row.turn_count.unwrap_or(0)),
+        RowKind::DeliveryRefused => row
+            .reason
+            .clone()
+            .unwrap_or_else(|| "refused".into()),
+        RowKind::MarkRecorded => format!(
+            "{} · {}",
+            row.mark_state.clone().unwrap_or_else(|| "Marked".into()),
+            row.verifier.clone().unwrap_or_else(|| "verifier".into())
+        ),
+        RowKind::VerificationFailed => row
+            .verifier
+            .clone()
+            .unwrap_or_else(|| "verification failed".into()),
+    }
+}
+
+fn short_request(request_id: &str) -> String {
+    let chars: Vec<char> = request_id.chars().collect();
+    if chars.len() <= 18 {
+        request_id.to_string()
+    } else {
+        format!("{}…", chars.iter().take(17).collect::<String>())
+    }
+}
+
+fn harness_tier_tone(tier: AdapterTier) -> Tone {
+    match tier {
+        AdapterTier::WireOverlay => Tone::Chrome,
+        AdapterTier::NativeCli => Tone::Pending,
+    }
+}
+
+fn model_tier_tone(tier: ModelTier) -> Tone {
+    match tier {
+        ModelTier::Lower => Tone::Pending,
+        ModelTier::Frontier => Tone::Chrome,
+    }
+}
+
+fn display_path(path: impl AsRef<Path>) -> String {
+    let path = path.as_ref();
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn dir_has_toml(dir: &Path) -> bool {
+    count_toml(dir) > 0
+}
+
+fn count_toml(dir: &Path) -> usize {
+    count_files(dir, "toml")
+}
+
+fn count_files(dir: &Path, extension: &str) -> usize {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry.path().extension().and_then(|ext| ext.to_str()) == Some(extension)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn preview_blob(path: &Path) -> String {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let flattened: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = flattened.trim();
+    let preview: String = trimmed.chars().take(48).collect();
+    if trimmed.chars().count() > 48 {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+struct HarnessStatus {
+    name: &'static str,
+    builtin: bool,
+    found: bool,
+    path: Option<PathBuf>,
+    tier: AdapterTier,
+    has_cli: bool,
+}
+
+fn detect_harnesses() -> Vec<HarnessStatus> {
+    HARNESS_ORDER
+        .iter()
+        .filter_map(|name| {
+            let spec = harness_spec(name)?;
+            // The built-in loop is always available; it needs no PATH entry.
+            let builtin = spec.name == "morpheus";
+            let path = if builtin { None } else { which(name) };
+            Some(HarnessStatus {
+                name: spec.name,
+                builtin,
+                found: builtin || path.is_some(),
+                path,
+                tier: spec.tier,
+                has_cli: spec.cli.is_some(),
+            })
+        })
+        .collect()
+}
+
+fn harnesses_json(harnesses: &[HarnessStatus]) -> Vec<Value> {
+    harnesses
+        .iter()
+        .map(|harness| {
+            json!({
+                "name": harness.name,
+                "builtin": harness.builtin,
+                "found": harness.found,
+                "path": harness.path.as_ref().map(display_path),
+                "adapter_tier": theme::adapter_tier_label(harness.tier),
+                "official_cli": harness.has_cli,
+            })
+        })
+        .collect()
+}
+
+fn which(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+// Re-exported to keep the pane's option mapping in one place.
+/// Expose the shared verification renderer to the interactive pane.
+pub(crate) fn verify_edelweiss_pair(
+    app: &App,
+    engine: &MorpheusEngine,
+    crate_dir: &Path,
+    lock: &Path,
+    task: &str,
+    claim: &str,
+) -> Result<i32, CliError> {
+    let report =
+        engine.verify_and_record_edelweiss(&new_request_id(), task, claim, crate_dir, lock)?;
+    render_verification(app, engine, &report, task, claim)
+}
+
+/// Expose the shared handoff renderer to the interactive pane.
+pub(crate) fn handoff_packet(
+    engine: &MorpheusEngine,
+    from: &str,
+    to: &str,
+    intent: &str,
+    handles: Vec<String>,
+) -> Result<HandoffPacket, CliError> {
+    let state = engine.latest_mark_state()?;
+    let packet = engine.handoff(intent, handles, state, from, to);
+    packet.verify()?;
+    Ok(packet)
+}
+
+pub(crate) fn render_handoff(app: &App, packet: &HandoffPacket) -> Result<i32, CliError> {
+    display_handoff(app, packet)
+}

@@ -1,0 +1,474 @@
+//! The interactive control pane: one stdin loop, one persistent ribbon, one
+//! dispatch path shared with `morpheus run`.
+
+use crate::cli::{CardsCmd, Command, LedgerCmd, ProfilesCmd};
+use crate::commands::{self, CliError, RunSpec};
+use crate::theme::{self, Cell, Tone};
+use crate::App;
+use morpheus_runtime::{adapter_for, MorpheusEngine, RowKind};
+use serde_json::json;
+use std::io::{IsTerminal, Write};
+
+struct PaneState {
+    role: String,
+    harness: String,
+    provider: Option<String>,
+    base_url: Option<String>,
+    dry_run: bool,
+    last_prompt: Option<String>,
+}
+
+/// Start the interactive pane. Interactive TTYs launch the full-screen
+/// Ratatui control pane; piped stdin stays line-oriented so scripts and tests
+/// remain deterministic.
+pub fn run(
+    app: &App,
+    role: Option<String>,
+    harness: Option<String>,
+    provider: Option<String>,
+    base_url: Option<String>,
+) -> Result<i32, CliError> {
+    if !app.json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        return crate::tui::run(app, role, harness, provider, base_url);
+    }
+
+    let engine = app.engine()?;
+    let profiles = engine.profiles();
+    let default_role = profiles
+        .first()
+        .map(|profile| profile.role.clone())
+        .unwrap_or_else(|| "orchestrator".to_string());
+    let role = role.unwrap_or(default_role);
+    let profile = engine.profile(&role)?.clone();
+    adapter_for(&profile.harness)?;
+    let harness = harness.unwrap_or_else(|| profile.harness.clone());
+    adapter_for(&harness)?;
+
+    let mut state = PaneState {
+        role,
+        harness,
+        provider,
+        base_url,
+        dry_run: false,
+        last_prompt: None,
+    };
+
+    if !app.json {
+        print_status_header(app, &engine, &state)?;
+    }
+
+    loop {
+        if !app.json && std::io::stdout().is_terminal() {
+            print!(
+                "{} {} ",
+                app.theme.teal("morpheus"),
+                app.theme.dim("›")
+            );
+            let _ = std::io::stdout().flush();
+        }
+
+        let mut line = String::new();
+        let read = std::io::stdin().read_line(&mut line)?;
+        if read == 0 {
+            if !app.json {
+                println!();
+                println!("{}", app.theme.dim("bye"));
+            }
+            break;
+        }
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+
+        if let Some(command) = input.strip_prefix('/') {
+            match handle_slash(app, &engine, &mut state, command) {
+                Ok(true) => print_status_header(app, &engine, &state)?,
+                Ok(false) => {}
+                Err(error) => report_error(app, &error),
+            }
+        } else if let Err(error) = dispatch_text(app, &engine, &mut state, input) {
+            report_error(app, &error);
+        }
+    }
+    Ok(0)
+}
+
+/// Returns `true` when the compact status header should be reprinted.
+fn handle_slash(
+    app: &App,
+    engine: &MorpheusEngine,
+    state: &mut PaneState,
+    command: &str,
+) -> Result<bool, CliError> {
+    let mut parts = command.split_whitespace();
+    let name = parts.next().unwrap_or("");
+    let rest: Vec<&str> = parts.collect();
+
+    match name {
+        "help" | "?" => help(app)?,
+        "quit" | "exit" | "q" => {
+            if app.json {
+                app.emit("", json!({"pane": "exit"}));
+                std::process::exit(0);
+            }
+            println!("{}", app.theme.dim("bye"));
+            std::process::exit(0);
+        }
+        "status" => {
+            commands::dispatch(app, Some(Command::Status))?;
+            return Ok(true);
+        }
+        "profiles" => {
+            commands::dispatch(
+                app,
+                Some(Command::Profiles {
+                    action: Some(ProfilesCmd::List),
+                }),
+            )?;
+        }
+        "role" => {
+            let Some(role) = rest.first() else {
+                return say(app, "usage: /role <role>", json!({"pane": "usage", "command": "role"}));
+            };
+            let profile = engine.profile(role)?;
+            state.role = profile.role.clone();
+            state.harness = profile.harness.clone();
+            say(
+                app,
+                &format!(
+                    "{} role {} · harness {}",
+                    app.theme.green("switched"),
+                    app.theme.cyan(&state.role),
+                    app.theme.cyan(&state.harness)
+                ),
+                json!({"pane": "role", "role": state.role, "harness": state.harness}),
+            )?;
+            return Ok(true);
+        }
+        "harness" => {
+            let Some(target) = rest.first() else {
+                return say(
+                    app,
+                    "usage: /harness <name>",
+                    json!({"pane": "usage", "command": "harness"}),
+                );
+            };
+            let resolved = adapter_for(target)?;
+            state.harness = resolved.name.to_string();
+            say(
+                app,
+                &format!(
+                    "{} harness {}",
+                    app.theme.green("switched"),
+                    app.theme.cyan(theme::harness_display(&state.harness))
+                ),
+                json!({"pane": "harness", "harness": state.harness}),
+            )?;
+            return Ok(true);
+        }
+        "swap" => {
+            let Some(target) = rest.first() else {
+                return say(app, "usage: /swap <harness>", json!({"pane": "usage", "command": "swap"}));
+            };
+            adapter_for(target)?;
+            let handles = recent_handles(engine)?;
+            let intent = state.last_prompt.clone().unwrap_or_else(|| {
+                format!("Continue role {} under Morpheus after the swap.", state.role)
+            });
+            let packet = commands::handoff_packet(engine, &state.harness, target, &intent, handles)?;
+            commands::render_handoff(app, &packet)?;
+            state.harness = (*target).to_string();
+            return Ok(true);
+        }
+        "ledger" => {
+            let lines = rest
+                .first()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(20);
+            commands::dispatch(
+                app,
+                Some(Command::Ledger {
+                    action: Some(LedgerCmd::Tail { lines }),
+                }),
+            )?;
+        }
+        "provider" => {
+            let Some(provider) = rest.first() else {
+                return say(
+                    app,
+                    "usage: /provider <name>",
+                    json!({"pane": "usage", "command": "provider"}),
+                );
+            };
+            state.provider = Some((*provider).to_string());
+            say(
+                app,
+                &format!(
+                    "{} provider {}",
+                    app.theme.green("switched"),
+                    app.theme.cyan(provider)
+                ),
+                json!({"pane": "provider", "provider": provider}),
+            )?;
+            return Ok(true);
+        }
+        "base-url" | "base_url" => {
+            let Some(base_url) = rest.first() else {
+                return say(
+                    app,
+                    "usage: /base-url <url>",
+                    json!({"pane": "usage", "command": "base-url"}),
+                );
+            };
+            state.base_url = Some((*base_url).to_string());
+            say(
+                app,
+                &format!(
+                    "{} base-url {}",
+                    app.theme.green("switched"),
+                    app.theme.cyan(base_url)
+                ),
+                json!({"pane": "base_url", "base_url": base_url}),
+            )?;
+            return Ok(true);
+        }
+        "cards" => {
+            let query = rest.join(" ");
+            let action = if query.is_empty() {
+                CardsCmd::List
+            } else {
+                CardsCmd::Search { query }
+            };
+            commands::dispatch(app, Some(Command::Cards { action: Some(action) }))?;
+        }
+        "marks" => marks(app, engine)?,
+        "verify" => {
+            if rest.len() != 2 {
+                return say(
+                    app,
+                    "usage: /verify <crate_dir> <lockfile>",
+                    json!({"pane": "usage", "command": "verify"}),
+                );
+            }
+            let crate_dir = std::path::Path::new(rest[0]);
+            let lock = std::path::Path::new(rest[1]);
+            let task = crate_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("pane")
+                .to_string();
+            commands::verify_edelweiss_pair(
+                app,
+                engine,
+                crate_dir,
+                lock,
+                &task,
+                "deterministic Edelweiss verification from the Morpheus pane",
+            )?;
+        }
+        "dry-run" | "dry" => {
+            state.dry_run = !state.dry_run;
+            say(
+                app,
+                &format!(
+                    "{} dry-run {}",
+                    app.theme.teal("toggled"),
+                    if state.dry_run {
+                        app.theme.green("on")
+                    } else {
+                        app.theme.dim("off")
+                    }
+                ),
+                json!({"pane": "dry_run", "enabled": state.dry_run}),
+            )?;
+        }
+        other => {
+            say(
+                app,
+                &format!(
+                    "{} unknown command /{} — try /help",
+                    app.theme.amber("·"),
+                    other
+                ),
+                json!({"pane": "unknown", "command": other}),
+            )?;
+        }
+    }
+    Ok(false)
+}
+
+fn dispatch_text(
+    app: &App,
+    engine: &MorpheusEngine,
+    state: &mut PaneState,
+    prompt: &str,
+) -> Result<(), CliError> {
+    state.last_prompt = Some(prompt.to_string());
+    let spec = RunSpec {
+        role: state.role.clone(),
+        harness: Some(state.harness.clone()),
+        provider: state.provider.clone(),
+        base_url: state.base_url.clone(),
+        model: None,
+        tier: None,
+        freehand: None,
+        receipts: None,
+        edg: None,
+        budget_meter: None,
+        dry_run: state.dry_run,
+        prompt: prompt.to_string(),
+        interactive: true,
+    };
+    commands::execute_run(app, engine, &spec)?;
+    Ok(())
+}
+
+/// One compact status line. It is reprinted only when `/swap`, `/role`,
+/// `/harness`, `/provider`, `/base-url` or `/status` changes what it shows —
+/// never on every turn.
+fn print_status_header(
+    app: &App,
+    engine: &MorpheusEngine,
+    state: &PaneState,
+) -> Result<(), CliError> {
+    let profile = engine.profile(&state.role)?;
+    let mark = engine.latest_mark_state()?;
+    println!(
+        "{}",
+        theme::render_status_line(
+            &app.theme,
+            &state.role,
+            &theme::harness_display(&state.harness),
+            &profile.model,
+            profile.max_fuel,
+            mark,
+        )
+    );
+    Ok(())
+}
+
+fn recent_handles(engine: &MorpheusEngine) -> Result<Vec<String>, CliError> {
+    let mut handles: Vec<String> = Vec::new();
+    for row in engine.ledger().rows()? {
+        for reference in row.elided {
+            if !handles.contains(&reference.handle) {
+                handles.push(reference.handle);
+            }
+        }
+    }
+    if handles.len() > 8 {
+        handles.drain(0..handles.len() - 8);
+    }
+    Ok(handles)
+}
+
+fn marks(app: &App, engine: &MorpheusEngine) -> Result<(), CliError> {
+    let rows: Vec<Vec<Cell>> = engine
+        .ledger()
+        .rows()?
+        .into_iter()
+        .filter(|row| {
+            matches!(
+                row.kind,
+                RowKind::MarkRecorded | RowKind::VerificationFailed
+            )
+        })
+        .rev()
+        .take(10)
+        .map(|row| {
+            let detail = match row.kind {
+                RowKind::MarkRecorded => row
+                    .mark
+                    .as_ref()
+                    .map(|mark| {
+                        format!("{} · {} · {}", mark.task_id, mark.mark_state, mark.verifier)
+                    })
+                    .unwrap_or_default(),
+                _ => row
+                    .verifier
+                    .clone()
+                    .unwrap_or_else(|| "verification failed".into()),
+            };
+            vec![
+                Cell::dim(format!("#{}", row.seq)),
+                Cell::toned(
+                    format!("{:?}", row.kind),
+                    if row.kind == RowKind::MarkRecorded {
+                        Tone::Verified
+                    } else {
+                        Tone::Refused
+                    },
+                ),
+                Cell::new(detail),
+            ]
+        })
+        .collect();
+
+    let human = if rows.is_empty() {
+        app.theme.dim("no marks or verification failures on this tab yet").to_string()
+    } else {
+        theme::render_table(&app.theme, &["SEQ", "KIND", "DETAIL"], &rows)
+    };
+    app.emit(
+        human,
+        json!({
+            "pane": "marks",
+            "marks": engine.latest_mark_state().map(theme::mark_label).unwrap_or("Pending"),
+        }),
+    );
+    Ok(())
+}
+
+fn help(app: &App) -> Result<(), CliError> {
+    let lines = [
+        ("/status", "unified dashboard"),
+        ("/profiles", "role table"),
+        ("/role <role>", "switch role and its default harness"),
+        ("/harness <name>", "switch harness (morpheus/builtin is in-process)"),
+        ("/swap <harness>", "seal a handoff packet and switch harness"),
+        ("/ledger [n]", "most recent ledger rows"),
+        ("/provider <name>", "BYOK provider for the built-in loop"),
+        ("/base-url <url>", "provider base URL override"),
+        ("/cards [query]", "list or search Mark-promoted cards"),
+        ("/marks", "recent Mark and verification rows"),
+        ("/verify <crate> <lock>", "in-process Edelweiss verification"),
+        ("/dry-run", "toggle gate-and-preview"),
+        ("/quit", "leave the pane"),
+        ("plain text", "dispatch through the active profile and adapter"),
+    ];
+    let mut out = String::new();
+    out.push_str(&app.theme.section("pane commands"));
+    for (command, description) in lines {
+        out.push('\n');
+        out.push_str(&format!(
+            "  {} {}",
+            app.theme.cyan(format!("{command:<24}")),
+            app.theme.dim(description)
+        ));
+    }
+    app.emit(
+        out,
+        json!({
+            "pane": "help",
+            "commands": lines.iter().map(|(c, d)| json!({"command": c, "description": d})).collect::<Vec<_>>(),
+        }),
+    );
+    Ok(())
+}
+
+fn say(app: &App, human: &str, value: serde_json::Value) -> Result<bool, CliError> {
+    app.emit(human, value);
+    Ok(false)
+}
+
+fn report_error(app: &App, error: &CliError) {
+    if app.json {
+        app.emit(
+            "",
+            json!({"pane": "error", "error": error.to_string()}),
+        );
+    } else {
+        eprintln!("{} {}", app.theme.red("error:"), error);
+    }
+}

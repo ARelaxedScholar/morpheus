@@ -1,0 +1,530 @@
+//! End-to-end tests for the formally-gated built-in loop.
+//!
+//! Everything here is offline: a `ScriptedProvider` replays tool calls and
+//! final answers, while the real `DefaultSightPolicy`, `DefaultGrantPolicy`
+//! and `DefaultBarricadePolicy` gates run in-process.
+
+use morpheus_core::{
+    FreehandMode, Grant, ModelTier, ReceiptsMode, RefusalReason,
+};
+use morpheus_runtime::builtin_loop::{
+    preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, CollectingSink,
+};
+use morpheus_runtime::providers::{ProviderResponse, ScriptedProvider};
+use morpheus_runtime::sha256_hex;
+use morpheus_runtime::tools::ToolCall;
+use morpheus_runtime::{CallContext, MorpheusEngine, RowKind};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let unique = format!(
+        "morpheus-builtin-{label}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn narrow_grant(
+    engine: &MorpheusEngine,
+    role: &str,
+    tier: ModelTier,
+    parent_fuel: u64,
+) -> Grant {
+    let mut parent = engine.operator_grant();
+    parent.max_fuel = parent_fuel;
+    engine
+        .grant_for_role(parent, role, tier, u64::MAX)
+        .unwrap()
+}
+
+fn context(
+    engine: &MorpheusEngine,
+    role: &str,
+    tier: ModelTier,
+    freehand: FreehandMode,
+    receipts: ReceiptsMode,
+) -> CallContext {
+    let mut ctx = engine.context_for_role("req_builtin", role).unwrap();
+    ctx.tier = tier;
+    ctx.model = match tier {
+        ModelTier::Frontier => "scripted-frontier".into(),
+        ModelTier::Lower => "scripted-lower".into(),
+    };
+    ctx.policy.freehand = freehand;
+    ctx.policy.receipts = receipts;
+    ctx.receipt_handle_bound = receipts == ReceiptsMode::Handle;
+    ctx
+}
+
+fn request<'a>(
+    engine: &MorpheusEngine,
+    role: &'a morpheus_runtime::RoleProfile,
+    ctx: CallContext,
+    grant: Grant,
+    prompt: &str,
+) -> BuiltinLoopRequest<'a> {
+    let _ = engine;
+    BuiltinLoopRequest::new(role, ctx, grant, prompt)
+}
+
+#[test]
+fn multi_turn_read_write_edit_bash_completes_and_keeps_the_ledger_valid() {
+    let dir = temp_dir("multi-turn");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "writing",
+                vec![ToolCall::new(
+                    "c1",
+                    "write",
+                    json!({"path": "notes.txt", "content": "hello morpheus\n"}),
+                )],
+                10,
+                2,
+            ),
+            ProviderResponse::tool_use(
+                "reading",
+                vec![ToolCall::new("c2", "read", json!({"path": "notes.txt"}))],
+                12,
+                2,
+            ),
+            ProviderResponse::tool_use(
+                "editing",
+                vec![ToolCall::new(
+                    "c3",
+                    "edit",
+                    json!({"path": "notes.txt", "old_string": "hello", "new_string": "HELLO"}),
+                )],
+                14,
+                2,
+            ),
+            ProviderResponse::tool_use(
+                "checking",
+                vec![ToolCall::new(
+                    "c4",
+                    "bash",
+                    json!({"command": "cat notes.txt"}),
+                )],
+                16,
+                2,
+            ),
+            ProviderResponse::final_text("done: HELLO morpheus", 18, 3),
+        ],
+    );
+    let mut sink = CollectingSink::default();
+    let result = run_builtin_loop(
+        &engine,
+        request(
+            &engine,
+            &profile,
+            ctx,
+            grant,
+            "create notes.txt, then prove its contents",
+        ),
+        &provider,
+        &mut sink,
+    )
+    .unwrap();
+
+    assert_eq!(result.turns, 5);
+    assert_eq!(result.final_text, "done: HELLO morpheus");
+    assert_eq!(result.total_input_tokens, 70);
+    assert_eq!(result.total_output_tokens, 11);
+    assert_eq!(result.remaining_fuel, 5);
+    assert_eq!(result.elided_bytes, 0);
+    assert_eq!(
+        result.tools,
+        vec!["read", "write", "edit", "bash", "edelweiss_verify"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+        "HELLO morpheus\n"
+    );
+    assert_eq!(provider.call_count(), 5);
+
+    // Every turn is gated before the provider call and observed afterwards.
+    let shaped = result
+        .ledger_rows
+        .iter()
+        .filter(|row| row.kind == RowKind::RequestShaped)
+        .count();
+    let observed = result
+        .ledger_rows
+        .iter()
+        .filter(|row| row.kind == RowKind::ResponseObserved)
+        .count();
+    assert_eq!(shaped, 5);
+    assert_eq!(observed, 5);
+    assert!(engine.ledger().verify_chain().unwrap().verified);
+
+    let tool_calls = sink
+        .events
+        .iter()
+        .filter(|event| matches!(event, BuiltinEvent::ToolCall { .. }))
+        .count();
+    assert_eq!(tool_calls, 4);
+    let fuel_events = sink
+        .events
+        .iter()
+        .filter(|event| matches!(event, BuiltinEvent::Fuel { .. }))
+        .count();
+    assert_eq!(fuel_events, 5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn freehand_off_vs_on_shrinks_tools_bytes_and_prefix_tokens() {
+    let dir = temp_dir("freehand-collapse");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+
+    let off_ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let off = preview_builtin_turn(
+        &engine,
+        request(&engine, &profile, off_ctx, grant, "inspect the tree"),
+    )
+    .unwrap();
+    assert_eq!(
+        off.tools,
+        vec!["read", "write", "edit", "bash", "edelweiss_verify"]
+    );
+    assert_eq!(off.tools_count, 5);
+
+    let mut on_ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::On,
+        ReceiptsMode::Full,
+    );
+    on_ctx.request_id = "req_builtin_on".into();
+    let on = preview_builtin_turn(
+        &engine,
+        request(&engine, &profile, on_ctx, grant, "inspect the tree"),
+    )
+    .unwrap();
+    assert_eq!(on.tools, vec!["bash", "edelweiss_verify"]);
+    assert_eq!(on.tools_count, 2);
+
+    // The Freehand A2 collapse is a real reduction, not a label change.
+    assert!(
+        on.tools_bytes < off.tools_bytes,
+        "tools_bytes {} !< {}",
+        on.tools_bytes,
+        off.tools_bytes
+    );
+    assert!(
+        on.prefix_tokens < off.prefix_tokens,
+        "prefix_tokens {} !< {}",
+        on.prefix_tokens,
+        off.prefix_tokens
+    );
+    assert!(on.prefix_bytes < off.prefix_bytes);
+    // Prefix shrink is monotone: the shaped prefix never exceeds the raw one.
+    assert!(on.prefix_tokens <= on.input_prefix_tokens);
+    assert!(off.prefix_tokens <= off.input_prefix_tokens);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn freehand_on_lower_tier_is_refused_before_any_provider_call() {
+    let dir = temp_dir("below-tier");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Lower, 10);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Lower,
+        FreehandMode::On,
+        ReceiptsMode::Full,
+    );
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text("must not happen", 1, 1)],
+    );
+    let mut sink = CollectingSink::default();
+    let error = run_builtin_loop(
+        &engine,
+        request(&engine, &profile, ctx, grant, "go fast"),
+        &provider,
+        &mut sink,
+    )
+    .unwrap_err();
+
+    assert_eq!(error.refusal_reason(), Some(RefusalReason::BelowTierCrossover));
+    assert_eq!(provider.call_count(), 0, "refusal must precede the provider");
+    let rows = engine.ledger().rows().unwrap();
+    assert!(rows
+        .iter()
+        .any(|row| row.kind == RowKind::DeliveryRefused
+            && row.reason.as_deref() == Some("below_tier_crossover")));
+    assert!(sink.events.iter().any(|event| matches!(
+        event,
+        BuiltinEvent::Refused {
+            reason: RefusalReason::BelowTierCrossover,
+            ..
+        }
+    )));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn receipts_handle_elides_large_output_and_read_handle_recovers_it() {
+    let dir = temp_dir("handle-receipts");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Handle,
+    );
+
+    let big = "x".repeat(4000);
+    let expected_handle = format!("sha256:{}", sha256_hex(big.as_bytes()));
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "",
+                vec![ToolCall::new(
+                    "c1",
+                    "bash",
+                    json!({"command": "head -c 4000 /dev/zero | tr '\\0' x"}),
+                )],
+                10,
+                2,
+            ),
+            ProviderResponse::tool_use(
+                "",
+                vec![ToolCall::new(
+                    "c2",
+                    "read_handle",
+                    json!({"handle": expected_handle}),
+                )],
+                12,
+                2,
+            ),
+            ProviderResponse::final_text("recovered the receipt", 14, 3),
+        ],
+    );
+    let mut sink = CollectingSink::default();
+    let result = run_builtin_loop(
+        &engine,
+        request(&engine, &profile, ctx, grant, "dump a large receipt, then recover it"),
+        &provider,
+        &mut sink,
+    )
+    .unwrap();
+
+    assert_eq!(result.final_text, "recovered the receipt");
+    assert_eq!(result.elided_bytes, 4000);
+    assert!(result.tools.contains(&"read_handle".to_string()));
+
+    // The first tool result was replaced by a handle stub in history.
+    let second = &provider.requests()[1];
+    let mut found_stub = false;
+    let mut found_recovered = false;
+    for message in &second.messages {
+        for block in &message.content {
+            if let morpheus_runtime::providers::ContentBlock::ToolResult { content, .. } = block {
+                if content.contains("receipt elided") && content.contains(&expected_handle) {
+                    found_stub = true;
+                }
+                if content == &big {
+                    found_recovered = true;
+                }
+            }
+        }
+    }
+    assert!(found_stub, "history must carry the handle stub");
+    assert!(
+        !found_recovered,
+        "the raw 4000-byte body must not be re-sent on the next turn"
+    );
+
+    // The recovery turn appended the full body via read_handle.
+    let third = &provider.requests()[2];
+    let recovered = third.messages.iter().flat_map(|message| &message.content).any(
+        |block| matches!(block,
+            morpheus_runtime::providers::ContentBlock::ToolResult { content, .. } if content == &big),
+    );
+    assert!(recovered, "read_handle must return the original bytes");
+
+    let elisions = sink.events.iter().filter(|event| matches!(
+        event,
+        BuiltinEvent::ToolResult { elided: Some(_), .. }
+    ));
+    assert_eq!(elisions.count(), 1);
+    assert!(engine
+        .read_handle(&expected_handle)
+        .unwrap()
+        .iter()
+        .all(|byte| *byte == b'x'));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fuel_exhaustion_stops_exactly_when_fuel_reaches_zero() {
+    let dir = temp_dir("fuel");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 1);
+    assert_eq!(grant.max_fuel, 1);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "",
+                vec![ToolCall::new("c1", "bash", json!({"command": "echo hi"}))],
+                4,
+                2,
+            ),
+            ProviderResponse::final_text("never reached", 1, 1),
+        ],
+    );
+    let mut sink = CollectingSink::default();
+    let error = run_builtin_loop(
+        &engine,
+        request(&engine, &profile, ctx, grant, "one turn only"),
+        &provider,
+        &mut sink,
+    )
+    .unwrap_err();
+
+    assert_eq!(error.refusal_reason(), Some(RefusalReason::BudgetExhausted));
+    assert_eq!(
+        provider.call_count(),
+        1,
+        "the second turn must be refused before the provider call"
+    );
+    let rows = engine.ledger().rows().unwrap();
+    let refusal = rows.last().unwrap();
+    assert_eq!(refusal.kind, RowKind::DeliveryRefused);
+    assert_eq!(refusal.reason.as_deref(), Some("budget_exhausted"));
+    assert!(sink.events.iter().any(|event| matches!(
+        event,
+        BuiltinEvent::Refused {
+            reason: RefusalReason::BudgetExhausted,
+            ..
+        }
+    )));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn barricaded_role_refuses_prose_and_accepts_a_clean_json_verdict() {
+    let dir = temp_dir("barricade");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("reviewer").unwrap().clone();
+    let grant = narrow_grant(&engine, "reviewer", ModelTier::Frontier, 10);
+
+    let prose_ctx = context(
+        &engine,
+        "reviewer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let prose = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text(
+            "I looked at the diff and it seems fine overall.",
+            10,
+            8,
+        )],
+    );
+    let mut sink = CollectingSink::default();
+    let error = run_builtin_loop(
+        &engine,
+        request(&engine, &profile, prose_ctx, grant, "review this"),
+        &prose,
+        &mut sink,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.refusal_reason(),
+        Some(RefusalReason::MalformedBarricadeArtifact)
+    );
+    assert!(engine.ledger().rows().unwrap().iter().any(|row| {
+        row.kind == RowKind::DeliveryRefused
+            && row.reason.as_deref() == Some("malformed_barricade_artifact")
+    }));
+
+    let clean = r#"{
+        "verdict": "PASS",
+        "findings": [
+            {"file": "src/lib.rs", "line": 4, "severity": "low",
+             "invariant": "narrowing only", "repro": "cargo test"}
+        ]
+    }"#;
+    let json_ctx = {
+        let mut ctx = context(
+            &engine,
+            "reviewer",
+            ModelTier::Frontier,
+            FreehandMode::Off,
+            ReceiptsMode::Full,
+        );
+        ctx.request_id = "req_builtin_json".into();
+        ctx
+    };
+    let structured = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text(clean, 10, 8)],
+    );
+    let mut sink = CollectingSink::default();
+    let result = run_builtin_loop(
+        &engine,
+        request(&engine, &profile, json_ctx, grant, "review this"),
+        &structured,
+        &mut sink,
+    )
+    .unwrap();
+    assert!(result.barricaded);
+    let value: serde_json::Value = serde_json::from_str(&result.final_text).unwrap();
+    assert_eq!(value["verdict"], json!("PASS"));
+    assert_eq!(value["findings"][0]["severity"], json!("low"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

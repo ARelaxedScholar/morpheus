@@ -1,0 +1,3 @@
+[workspace]
+members = ["morpheus-core", "morpheus-runtime", "morpheus-cli"]
+resolver = "2"

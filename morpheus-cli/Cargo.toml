@@ -1,0 +1,26 @@
+[package]
+name = "morpheus-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Morpheus terminal control pane: one coherent chrome over every AI coding agent harness, with a formally verified policy core."
+license = "MIT"
+keywords = ["ai-agents", "coding-agent", "cli", "harness", "nixos"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "morpheus"
+path = "src/main.rs"
+
+[dependencies]
+morpheus-core = { path = "../morpheus-core" }
+morpheus-runtime = { path = "../morpheus-runtime" }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "1"
+
+[dev-dependencies]
+serde_json = "1"

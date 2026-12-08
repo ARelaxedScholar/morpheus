@@ -1,0 +1,968 @@
+//! BYOK provider connectors for the built-in loop.
+//!
+//! Two wire protocols cover every preset:
+//!
+//! * OpenAI-compatible Chat Completions (OpenAI, DeepSeek, OpenRouter, xAI,
+//!   Groq, Together, Mistral, Ollama, vLLM, Gemini's OpenAI endpoint, and any
+//!   explicit custom `base_url`).
+//! * Anthropic Messages, with `x-api-key` / `anthropic-version` headers and a
+//!   prompt-cache-friendly system block.
+//!
+//! [`ScriptedProvider`] replays deterministic responses so the whole loop can
+//! be tested offline.
+//!
+//! API keys never enter the ledger or the request body. They are read from the
+//! preset's environment variable at construction time.
+
+use crate::error::{Result, RuntimeError};
+use crate::tools::{ToolCall, ToolDefinition};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Who authored a conversation message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// One content block. Text, a model tool request, or a tool result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentBlock {
+    Text {
+        text: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+impl ContentBlock {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+
+    pub fn tool_use(call: &ToolCall) -> Self {
+        Self::ToolUse {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            input: call.input.clone(),
+        }
+    }
+
+    pub fn tool_result(
+        tool_use_id: impl Into<String>,
+        content: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
+        Self::ToolResult {
+            tool_use_id: tool_use_id.into(),
+            content: content.into(),
+            is_error,
+        }
+    }
+}
+
+/// One append-only conversation message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub role: MessageRole,
+    pub content: Vec<ContentBlock>,
+}
+
+impl Message {
+    pub fn new(role: MessageRole, content: Vec<ContentBlock>) -> Self {
+        Self { role, content }
+    }
+
+    pub fn user_text(text: impl Into<String>) -> Self {
+        Self::new(MessageRole::User, vec![ContentBlock::text(text)])
+    }
+
+    pub fn assistant_text(text: impl Into<String>) -> Self {
+        Self::new(MessageRole::Assistant, vec![ContentBlock::text(text)])
+    }
+
+    pub fn assistant_turn(text: impl Into<String>, calls: &[ToolCall]) -> Self {
+        let mut content = Vec::new();
+        let text = text.into();
+        if !text.is_empty() {
+            content.push(ContentBlock::text(text));
+        }
+        content.extend(calls.iter().map(ContentBlock::tool_use));
+        Self::new(MessageRole::Assistant, content)
+    }
+
+    pub fn tool_results(results: &[(String, String, bool)]) -> Self {
+        Self::new(
+            MessageRole::Tool,
+            results
+                .iter()
+                .map(|(id, content, is_error)| ContentBlock::tool_result(id, content, *is_error))
+                .collect(),
+        )
+    }
+
+    fn text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The exact, provider-neutral request the sight gate shaped.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderRequest {
+    pub model: String,
+    pub system: String,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolDefinition>,
+    pub max_tokens: u64,
+    pub temperature: Option<f32>,
+}
+
+/// The provider's answer for one turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderResponse {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub stop_reason: Option<String>,
+}
+
+impl ProviderResponse {
+    pub fn final_text(text: impl Into<String>, input_tokens: u64, output_tokens: u64) -> Self {
+        Self {
+            text: text.into(),
+            tool_calls: Vec::new(),
+            input_tokens,
+            output_tokens,
+            stop_reason: Some("stop".into()),
+        }
+    }
+
+    pub fn tool_use(
+        text: impl Into<String>,
+        tool_calls: Vec<ToolCall>,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            tool_calls,
+            input_tokens,
+            output_tokens,
+            stop_reason: Some("tool_use".into()),
+        }
+    }
+}
+
+/// A BYOK provider connector.
+pub trait Provider: Send + Sync {
+    fn name(&self) -> &str;
+    fn complete(&self, request: &ProviderRequest) -> Result<ProviderResponse>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKind {
+    OpenAiCompatible,
+    Anthropic,
+}
+
+struct Preset {
+    name: &'static str,
+    aliases: &'static [&'static str],
+    kind: ProviderKind,
+    base_url: &'static str,
+    api_key_env: &'static str,
+}
+
+const PRESETS: &[Preset] = &[
+    Preset {
+        name: "openai",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.openai.com/v1",
+        api_key_env: "OPENAI_API_KEY",
+    },
+    Preset {
+        name: "deepseek",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.deepseek.com/v1",
+        api_key_env: "DEEPSEEK_API_KEY",
+    },
+    Preset {
+        name: "openrouter",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://openrouter.ai/api/v1",
+        api_key_env: "OPENROUTER_API_KEY",
+    },
+    Preset {
+        name: "xai",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.x.ai/v1",
+        api_key_env: "XAI_API_KEY",
+    },
+    Preset {
+        name: "groq",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.groq.com/openai/v1",
+        api_key_env: "GROQ_API_KEY",
+    },
+    Preset {
+        name: "together",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.together.xyz/v1",
+        api_key_env: "TOGETHER_API_KEY",
+    },
+    Preset {
+        name: "mistral",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.mistral.ai/v1",
+        api_key_env: "MISTRAL_API_KEY",
+    },
+    Preset {
+        name: "ollama",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "http://localhost:11434/v1",
+        api_key_env: "OLLAMA_API_KEY",
+    },
+    Preset {
+        name: "vllm",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "http://localhost:8000/v1",
+        api_key_env: "VLLM_API_KEY",
+    },
+    Preset {
+        name: "gemini-openai",
+        aliases: &["gemini"],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        api_key_env: "GEMINI_API_KEY",
+    },
+    Preset {
+        name: "anthropic",
+        aliases: &[],
+        kind: ProviderKind::Anthropic,
+        base_url: "https://api.anthropic.com/v1",
+        api_key_env: "ANTHROPIC_API_KEY",
+    },
+];
+
+/// A resolved provider route: protocol, base URL and the key variable to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderConfig {
+    pub name: String,
+    pub kind: ProviderKind,
+    pub base_url: String,
+    pub api_key_env: String,
+    /// True when the endpoint is local and therefore may run without a key.
+    pub key_optional: bool,
+}
+
+impl ProviderConfig {
+    /// Resolve a provider name (or an explicit custom base URL) into a config.
+    /// Nothing is read from the key environment here; that is
+    /// [`ProviderConfig::api_key`]'s job.
+    pub fn resolve(name: &str, base_url_override: Option<&str>) -> Result<Self> {
+        let requested = name.trim().to_ascii_lowercase();
+        if requested.is_empty() {
+            return Err(RuntimeError::Provider(
+                "provider name must not be empty".into(),
+            ));
+        }
+        let preset = PRESETS.iter().find(|preset| {
+            preset.name == requested || preset.aliases.contains(&requested.as_str())
+        });
+        match preset {
+            Some(preset) => {
+                let base_url = base_url_override
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(preset.base_url)
+                    .trim_end_matches('/')
+                    .to_string();
+                Ok(Self {
+                    name: preset.name.to_string(),
+                    kind: preset.kind,
+                    key_optional: is_local_url(&base_url)
+                        || matches!(preset.name, "ollama" | "vllm"),
+                    base_url,
+                    api_key_env: preset.api_key_env.to_string(),
+                })
+            }
+            None => {
+                let base_url = base_url_override
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        RuntimeError::Provider(format!(
+                            "unknown provider {name:?}; pass --provider custom --base-url <url> for an OpenAI-compatible endpoint"
+                        ))
+                    })?
+                    .trim_end_matches('/')
+                    .to_string();
+                Ok(Self {
+                    name: requested,
+                    kind: ProviderKind::OpenAiCompatible,
+                    key_optional: is_local_url(&base_url),
+                    base_url,
+                    api_key_env: "MORPHEUS_API_KEY".to_string(),
+                })
+            }
+        }
+    }
+
+    /// Read the API key from the configured environment variable. A missing
+    /// key is a clean error, never a silently empty Authorization header.
+    pub fn api_key(&self) -> Result<String> {
+        match std::env::var(&self.api_key_env) {
+            Ok(value) if !value.trim().is_empty() => Ok(value),
+            _ if self.key_optional => Ok(String::new()),
+            _ => Err(RuntimeError::Provider(format!(
+                "provider {} needs an API key in {}",
+                self.name, self.api_key_env
+            ))),
+        }
+    }
+
+    pub fn endpoint(&self) -> String {
+        match self.kind {
+            ProviderKind::OpenAiCompatible => {
+                format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+            }
+            ProviderKind::Anthropic => {
+                format!("{}/messages", self.base_url.trim_end_matches('/'))
+            }
+        }
+    }
+}
+
+fn is_local_url(url: &str) -> bool {
+    url.starts_with("http://localhost")
+        || url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://[::1]")
+}
+
+/// Build a live HTTP provider from a resolved config.
+pub fn provider_for(config: &ProviderConfig) -> Result<Box<dyn Provider>> {
+    Ok(Box::new(HttpProvider::new(config.clone())?))
+}
+
+/// Convenience: resolve a name/override, then build the provider.
+pub fn provider_from_name(name: &str, base_url: Option<&str>) -> Result<Box<dyn Provider>> {
+    let config = ProviderConfig::resolve(name, base_url)?;
+    provider_for(&config)
+}
+
+/// The ureq-backed live connector. Synchronous and tokio-free on purpose.
+pub struct HttpProvider {
+    config: ProviderConfig,
+    api_key: String,
+    agent: ureq::Agent,
+}
+
+impl HttpProvider {
+    pub fn new(config: ProviderConfig) -> Result<Self> {
+        let api_key = config.api_key()?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(20))
+            .timeout(Duration::from_secs(180))
+            .build();
+        Ok(Self {
+            config,
+            api_key,
+            agent,
+        })
+    }
+
+    fn post_json(&self, body: &Value) -> Result<Value> {
+        let endpoint = self.config.endpoint();
+        let mut request = self
+            .agent
+            .post(&endpoint)
+            .set("content-type", "application/json");
+        match self.config.kind {
+            ProviderKind::OpenAiCompatible => {
+                if !self.api_key.is_empty() {
+                    request = request.set("authorization", &format!("Bearer {}", self.api_key));
+                }
+            }
+            ProviderKind::Anthropic => {
+                request = request
+                    .set("x-api-key", &self.api_key)
+                    .set("anthropic-version", "2023-06-01");
+            }
+        }
+        match request.send_json(body) {
+            Ok(response) => response
+                .into_json::<Value>()
+                .map_err(|e| RuntimeError::Provider(format!("decode response: {e}"))),
+            Err(ureq::Error::Status(code, response)) => {
+                let detail = response
+                    .into_string()
+                    .unwrap_or_else(|_| "(unreadable error body)".into());
+                Err(RuntimeError::Provider(format!(
+                    "{} returned HTTP {code}: {}",
+                    self.config.name,
+                    truncate(&detail, 800)
+                )))
+            }
+            Err(ureq::Error::Transport(transport)) => Err(RuntimeError::Provider(format!(
+                "{} transport error: {transport}",
+                self.config.name
+            ))),
+        }
+    }
+}
+
+impl Provider for HttpProvider {
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    fn complete(&self, request: &ProviderRequest) -> Result<ProviderResponse> {
+        match self.config.kind {
+            ProviderKind::OpenAiCompatible => {
+                let body = openai_body(request);
+                let value = self.post_json(&body)?;
+                parse_openai_response(&value)
+            }
+            ProviderKind::Anthropic => {
+                let body = anthropic_body(request);
+                let value = self.post_json(&body)?;
+                parse_anthropic_response(&value)
+            }
+        }
+    }
+}
+
+/// Deterministic offline provider for tests. Replays scripted responses and
+/// records every request it was given, so tests can prove no call happened.
+pub struct ScriptedProvider {
+    name: String,
+    script: Mutex<VecDeque<ProviderResponse>>,
+    requests: Mutex<Vec<ProviderRequest>>,
+}
+
+impl ScriptedProvider {
+    pub fn new(name: impl Into<String>, script: Vec<ProviderResponse>) -> Self {
+        Self {
+            name: name.into(),
+            script: Mutex::new(script.into()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The requests observed so far, in order.
+    pub fn requests(&self) -> Vec<ProviderRequest> {
+        self.requests
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn call_count(&self) -> usize {
+        self.requests.lock().map(|guard| guard.len()).unwrap_or(0)
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.script.lock().map(|guard| guard.len()).unwrap_or(0)
+    }
+}
+
+impl Provider for ScriptedProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn complete(&self, request: &ProviderRequest) -> Result<ProviderResponse> {
+        if let Ok(mut requests) = self.requests.lock() {
+            requests.push(request.clone());
+        }
+        let mut script = self
+            .script
+            .lock()
+            .map_err(|_| RuntimeError::Provider("scripted provider lock poisoned".into()))?;
+        script
+            .pop_front()
+            .ok_or_else(|| RuntimeError::Provider("scripted provider has no response left".into()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-compatible wire format
+// ---------------------------------------------------------------------------
+
+fn openai_body(request: &ProviderRequest) -> Value {
+    let mut messages = Vec::new();
+    if !request.system.is_empty() {
+        messages.push(json!({"role": "system", "content": request.system}));
+    }
+    for message in &request.messages {
+        match message.role {
+            MessageRole::Assistant => {
+                let text = message.text();
+                let calls: Vec<Value> = message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolUse { id, name, input } => Some(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": serde_json::to_string(input).unwrap_or_else(|_| "{}".into())
+                            }
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                if calls.is_empty() {
+                    messages.push(json!({"role": "assistant", "content": text}));
+                } else {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": if text.is_empty() { Value::Null } else { Value::String(text) },
+                        "tool_calls": calls
+                    }));
+                }
+            }
+            MessageRole::Tool => {
+                for block in &message.content {
+                    if let ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } = block
+                    {
+                        let content = if *is_error {
+                            format!("error: {content}")
+                        } else {
+                            content.clone()
+                        };
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tool_use_id,
+                            "content": content
+                        }));
+                    }
+                }
+            }
+            MessageRole::System | MessageRole::User => {
+                messages.push(json!({"role": "user", "content": message.text()}));
+            }
+        }
+    }
+
+    let mut body = Map::new();
+    body.insert("model".into(), Value::String(request.model.clone()));
+    body.insert("messages".into(), Value::Array(messages));
+    body.insert("stream".into(), Value::Bool(false));
+    body.insert("max_tokens".into(), Value::from(request.max_tokens));
+    if !request.tools.is_empty() {
+        body.insert(
+            "tools".into(),
+            Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .map(ToolDefinition::to_openai)
+                    .collect(),
+            ),
+        );
+        body.insert("tool_choice".into(), Value::String("auto".into()));
+    }
+    if let Some(temperature) = request.temperature {
+        body.insert("temperature".into(), Value::from(f64::from(temperature)));
+    }
+    Value::Object(body)
+}
+
+fn parse_openai_response(value: &Value) -> Result<ProviderResponse> {
+    let choice = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .ok_or_else(|| RuntimeError::Provider("response has no choices".into()))?;
+    let message = choice.get("message").unwrap_or(&Value::Null);
+    let text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for (index, call) in calls.iter().enumerate() {
+            let name = call
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| RuntimeError::Provider("tool call has no name".into()))?;
+            let arguments = call
+                .get("function")
+                .and_then(|function| function.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let input = serde_json::from_str::<Value>(arguments)
+                .unwrap_or_else(|_| Value::String(arguments.to_string()));
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{index}"));
+            tool_calls.push(ToolCall::new(id, name, input));
+        }
+    }
+    let input_tokens = value
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = value
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let stop_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(ProviderResponse {
+        text,
+        tool_calls,
+        input_tokens,
+        output_tokens,
+        stop_reason,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages wire format
+// ---------------------------------------------------------------------------
+
+fn anthropic_body(request: &ProviderRequest) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+    let mut pending_tool_results: Vec<Value> = Vec::new();
+
+    let flush_tools = |messages: &mut Vec<Value>, pending: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            messages.push(json!({"role": "user", "content": std::mem::take(pending)}));
+        }
+    };
+
+    for message in &request.messages {
+        match message.role {
+            MessageRole::Tool => {
+                for block in &message.content {
+                    if let ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } = block
+                    {
+                        pending_tool_results.push(json!({
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": content,
+                            "is_error": is_error
+                        }));
+                    }
+                }
+            }
+            MessageRole::Assistant => {
+                flush_tools(&mut messages, &mut pending_tool_results);
+                let mut content = Vec::new();
+                for block in &message.content {
+                    match block {
+                        ContentBlock::Text { text } if !text.is_empty() => {
+                            content.push(json!({"type": "text", "text": text}));
+                        }
+                        ContentBlock::ToolUse { id, name, input } => {
+                            content.push(json!({
+                                "type": "tool_use",
+                                "id": id,
+                                "name": name,
+                                "input": input
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if !content.is_empty() {
+                    messages.push(json!({"role": "assistant", "content": content}));
+                }
+            }
+            MessageRole::System | MessageRole::User => {
+                flush_tools(&mut messages, &mut pending_tool_results);
+                let text = message.text();
+                if !text.is_empty() {
+                    messages.push(json!({
+                        "role": "user",
+                        "content": [{"type": "text", "text": text}]
+                    }));
+                }
+            }
+        }
+    }
+    flush_tools(&mut messages, &mut pending_tool_results);
+
+    let mut body = Map::new();
+    body.insert("model".into(), Value::String(request.model.clone()));
+    body.insert("max_tokens".into(), Value::from(request.max_tokens));
+    if !request.system.is_empty() {
+        // The system prompt is a cacheable prefix: stable text first, marked
+        // ephemeral so Anthropic's prompt cache can reuse it across turns.
+        body.insert(
+            "system".into(),
+            json!([{
+                "type": "text",
+                "text": request.system,
+                "cache_control": {"type": "ephemeral"}
+            }]),
+        );
+    }
+    body.insert("messages".into(), Value::Array(messages));
+    if !request.tools.is_empty() {
+        body.insert(
+            "tools".into(),
+            Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .map(ToolDefinition::to_anthropic)
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(temperature) = request.temperature {
+        body.insert("temperature".into(), Value::from(f64::from(temperature)));
+    }
+    Value::Object(body)
+}
+
+fn parse_anthropic_response(value: &Value) -> Result<ProviderResponse> {
+    let content = value
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RuntimeError::Provider("response has no content blocks".into()))?;
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
+    for (index, block) in content.iter().enumerate() {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(chunk) = block.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(chunk);
+                }
+            }
+            Some("tool_use") => {
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RuntimeError::Provider("tool_use block has no name".into()))?;
+                let id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("toolu_{index}"));
+                let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                tool_calls.push(ToolCall::new(id, name, input));
+            }
+            _ => {}
+        }
+    }
+    let input_tokens = value
+        .pointer("/usage/input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = value
+        .pointer("/usage/output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let stop_reason = value
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(ProviderResponse {
+        text,
+        tool_calls,
+        input_tokens,
+        output_tokens,
+        stop_reason,
+    })
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> ProviderRequest {
+        ProviderRequest {
+            model: "test-model".into(),
+            system: "be exact".into(),
+            messages: vec![
+                Message::user_text("hello"),
+                Message::assistant_turn(
+                    "",
+                    &[ToolCall::new("c1", "read", json!({"path": "a.txt"}))],
+                ),
+                Message::tool_results(&[("c1".into(), "file body".into(), false)]),
+            ],
+            tools: vec![ToolDefinition {
+                name: "read",
+                description: "read a file",
+                parameters: json!({"type": "object"}),
+            }],
+            max_tokens: 512,
+            temperature: Some(0.0),
+        }
+    }
+
+    #[test]
+    fn presets_resolve_base_urls_and_key_env() {
+        let openai = ProviderConfig::resolve("openai", None).unwrap();
+        assert_eq!(openai.kind, ProviderKind::OpenAiCompatible);
+        assert_eq!(openai.base_url, "https://api.openai.com/v1");
+        assert_eq!(openai.api_key_env, "OPENAI_API_KEY");
+
+        let anthropic = ProviderConfig::resolve("anthropic", None).unwrap();
+        assert_eq!(anthropic.kind, ProviderKind::Anthropic);
+        assert_eq!(anthropic.api_key_env, "ANTHROPIC_API_KEY");
+
+        let ollama = ProviderConfig::resolve("ollama", None).unwrap();
+        assert!(ollama.key_optional);
+
+        let custom = ProviderConfig::resolve("custom", Some("http://example.test/v1/")).unwrap();
+        assert_eq!(custom.base_url, "http://example.test/v1");
+        assert_eq!(custom.api_key_env, "MORPHEUS_API_KEY");
+
+        assert!(ProviderConfig::resolve("telepathy", None).is_err());
+        assert!(ProviderConfig::resolve("", None).is_err());
+    }
+
+    #[test]
+    fn anthropic_protocol_uses_cache_friendly_system_blocks() {
+        let body = anthropic_body(&request());
+        assert_eq!(body["system"][0]["type"], json!("text"));
+        assert_eq!(
+            body["system"][0]["cache_control"]["type"],
+            json!("ephemeral")
+        );
+        assert_eq!(body["tools"][0]["input_schema"]["type"], json!("object"));
+        // Tool results arrive as user-side tool_result blocks.
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2]["content"][0]["type"], json!("tool_result"));
+        assert_eq!(messages[1]["content"][0]["type"], json!("tool_use"));
+    }
+
+    #[test]
+    fn openai_protocol_serializes_tool_calls() {
+        let body = openai_body(&request());
+        assert_eq!(body["tools"][0]["type"], json!("function"));
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], json!("system"));
+        assert_eq!(
+            messages[2]["tool_calls"][0]["function"]["name"],
+            json!("read")
+        );
+        assert_eq!(messages[3]["role"], json!("tool"));
+        assert_eq!(messages[3]["tool_call_id"], json!("c1"));
+    }
+
+    #[test]
+    fn responses_parse_for_both_protocols() {
+        let openai = parse_openai_response(&json!({
+            "choices": [{
+                "message": {
+                    "content": "checking",
+                    "tool_calls": [{
+                        "id": "call_9",
+                        "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 7}
+        }))
+        .unwrap();
+        assert_eq!(openai.input_tokens, 11);
+        assert_eq!(openai.output_tokens, 7);
+        assert_eq!(openai.tool_calls[0].name, "bash");
+        assert_eq!(openai.tool_calls[0].input["command"], json!("ls"));
+
+        let anthropic = parse_anthropic_response(&json!({
+            "content": [
+                {"type": "text", "text": "done"},
+                {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "x"}}
+            ],
+            "usage": {"input_tokens": 3, "output_tokens": 4},
+            "stop_reason": "tool_use"
+        }))
+        .unwrap();
+        assert_eq!(anthropic.text, "done");
+        assert_eq!(anthropic.tool_calls[0].name, "read");
+        assert_eq!(anthropic.input_tokens, 3);
+    }
+
+    #[test]
+    fn scripted_provider_replays_and_records() {
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new("c1", "read", json!({"path": "a"}))],
+                    4,
+                    5,
+                ),
+                ProviderResponse::final_text("all done", 6, 7),
+            ],
+        );
+        let first = provider.complete(&request()).unwrap();
+        assert_eq!(first.tool_calls[0].name, "read");
+        let second = provider.complete(&request()).unwrap();
+        assert_eq!(second.text, "all done");
+        assert_eq!(provider.call_count(), 2);
+        assert_eq!(provider.remaining(), 0);
+        assert!(provider.complete(&request()).is_err());
+    }
+}

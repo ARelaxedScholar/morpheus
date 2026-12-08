@@ -1,0 +1,94 @@
+//! Morpheus runtime: the thin imperative shell over the formally verified
+//! `morpheus-core` gates.
+//!
+//! The runtime owns no policy logic. Every grant narrowing, sight decision,
+//! Mark transition and barricade verdict is delegated to
+//! [`morpheus_core::DefaultGrantPolicy`], [`morpheus_core::DefaultSightPolicy`],
+//! [`morpheus_core::DefaultMarkPolicy`] or
+//! [`morpheus_core::DefaultBarricadePolicy`].
+//!
+//! Content hashing is SHA-256 everywhere, fixed for v0.
+
+pub mod acp;
+pub mod adapters;
+pub mod barricade;
+pub mod builtin_loop;
+pub mod engine;
+pub mod error;
+pub mod handoff;
+pub mod hash;
+pub mod ledger;
+pub mod mark;
+pub mod memory;
+pub mod models;
+pub mod plugins;
+pub mod profiles;
+pub mod providers;
+pub mod sessions;
+pub mod tools;
+
+pub use acp::{run_acp_prompt, AcpRunResult, AcpSession};
+pub use adapters::{
+    adapter_for, harness_names, harness_spec, CallContext, HarnessSpec, NativeCli,
+    NativeCliPreview, NativeCliResult, NativeCliSpec, ObservedResponse, ShapedRequest, WireOverlay,
+    HARNESS_REGISTRY, RECEIPT_ELISION_THRESHOLD_BYTES,
+};
+pub use barricade::{BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
+pub use engine::MorpheusEngine;
+pub use error::{Result, RuntimeError};
+pub use handoff::HandoffPacket;
+pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
+pub use ledger::{
+    ChainReport, ElidedRef, LedgerRow, MarkRow, PolicySnapshot, RowKind, ShapeAccounting,
+    SightLedger,
+};
+pub use mark::{verify_command, verify_edelweiss, verify_file_hash, Mark, VerificationReport};
+pub use memory::{Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
+pub use models::{
+    default_model_for_harness, discover_models_for_harness, discover_models_for_harness_in,
+    infer_model_tier, resolve_model_tier, DiscoveredModel,
+};
+pub use plugins::{
+    active_plugin_tools, discover_plugins, invoke_plugin_json, notify_hooks, plugin_tool_active,
+    run_plugin_verifier, PluginFilterChain, PluginHookResult, PluginKind, PluginManifest,
+    DEFAULT_PLUGIN_TIMEOUT_MS, MAX_PLUGIN_TIMEOUT_MS,
+};
+pub use profiles::{
+    default_profiles, find_profile, load_profile, load_profiles, write_default_profiles,
+    PolicyConfig, RoleProfile,
+};
+pub use sessions::{
+    discover_resumable_sessions, discover_resumable_sessions_streaming, extract_verbatim_intent,
+    resume_foreign_session, ResumableSession, SessionSource,
+};
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Unix epoch milliseconds.
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// A unique directory under the process temp dir. Tests clean it up.
+    pub fn temp_dir(label: &str) -> PathBuf {
+        let unique = format!(
+            "morpheus-runtime-{label}-{}-{}-{}",
+            std::process::id(),
+            super::now_unix_ms(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}

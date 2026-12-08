@@ -1,0 +1,375 @@
+//! Command-line surface. Presentation lives in [`crate::theme`]; every actual
+//! policy decision is made farther down, by the runtime and core gates.
+
+use clap::{Parser, Subcommand, ValueEnum};
+use morpheus_core::{BudgetMeterMode, EdgMode, FreehandMode, ModelTier, ReceiptsMode};
+use std::path::PathBuf;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "morpheus",
+    version,
+    about = "One coherent control pane over every agent harness",
+    long_about = "Morpheus narrows a grant, gates what a model may see, records every \
+                  sighting on a hash-chained ledger, and issues Marks only from \
+                  deterministic verifiers. The chrome stays the same no matter which \
+                  harness runs underneath.",
+    arg_required_else_help = false
+)]
+pub struct Cli {
+    /// Workspace root.
+    #[arg(long, global = true, default_value = ".", value_name = "PATH")]
+    pub dir: PathBuf,
+
+    /// Ledger tab to read and append.
+    #[arg(long, global = true, default_value = "main", value_name = "NAME")]
+    pub tab: String,
+
+    /// Emit machine-readable JSON on every subcommand.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Disable ANSI styling (also honours NO_COLOR and non-TTY output).
+    #[arg(long, global = true)]
+    pub no_color: bool,
+
+    /// TUI color theme name (morpheus, tokyo-night, catppuccin-mocha, gruvbox, nord, transparent, or custom TOML).
+    #[arg(long, global = true, value_name = "NAME")]
+    pub theme: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Initialize the workspace layout and default role profiles.
+    Init,
+
+    /// Unified dashboard: workspace, harnesses, profiles, ledger and marks.
+    Status,
+
+    /// Inspect role profiles.
+    Profiles {
+        #[command(subcommand)]
+        action: Option<ProfilesCmd>,
+    },
+
+    /// Narrow a grant, gate the sighting, then preview or dispatch.
+    Run(RunArgs),
+
+    /// Build and seal a mid-thread HandoffPacket.
+    Swap(SwapArgs),
+
+    /// Record a deterministic Mark.
+    Verify {
+        #[command(subcommand)]
+        action: VerifyCmd,
+    },
+
+    /// Inspect the hash-chained sight ledger.
+    Ledger {
+        #[command(subcommand)]
+        action: Option<LedgerCmd>,
+    },
+
+    /// Manage Mark-promoted cards and the disposable FTS5 index.
+    Cards {
+        #[command(subcommand)]
+        action: Option<CardsCmd>,
+    },
+
+    /// Inspect elided receipt blobs by SHA-256 handle.
+    Handles {
+        #[command(subcommand)]
+        action: Option<HandlesCmd>,
+    },
+
+    /// Interactive terminal control pane.
+    Pane {
+        /// Initial role (defaults to the first loaded profile).
+        #[arg(long, value_name = "ROLE")]
+        role: Option<String>,
+
+        /// Initial harness (defaults to the role profile's harness).
+        #[arg(long, value_name = "NAME")]
+        harness: Option<String>,
+
+        /// Initial BYOK provider for the built-in loop.
+        #[arg(long, value_name = "NAME")]
+        provider: Option<String>,
+
+        /// Initial provider base URL for the built-in loop.
+        #[arg(long = "base-url", value_name = "URL")]
+        base_url: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProfilesCmd {
+    /// List every role profile.
+    List,
+    /// Show one role profile and its narrowed grant.
+    Show {
+        #[arg(value_name = "ROLE")]
+        role: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum TierArg {
+    Lower,
+    Frontier,
+}
+
+impl From<TierArg> for ModelTier {
+    fn from(value: TierArg) -> Self {
+        match value {
+            TierArg::Lower => ModelTier::Lower,
+            TierArg::Frontier => ModelTier::Frontier,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FreehandArg {
+    On,
+    Off,
+}
+
+impl From<FreehandArg> for FreehandMode {
+    fn from(value: FreehandArg) -> Self {
+        match value {
+            FreehandArg::On => FreehandMode::On,
+            FreehandArg::Off => FreehandMode::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ReceiptsArg {
+    Full,
+    Handle,
+}
+
+impl From<ReceiptsArg> for ReceiptsMode {
+    fn from(value: ReceiptsArg) -> Self {
+        match value {
+            ReceiptsArg::Full => ReceiptsMode::Full,
+            ReceiptsArg::Handle => ReceiptsMode::Handle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum EdgArg {
+    Off,
+    GdrCcs,
+}
+
+impl From<EdgArg> for EdgMode {
+    fn from(value: EdgArg) -> Self {
+        match value {
+            EdgArg::Off => EdgMode::Off,
+            EdgArg::GdrCcs => EdgMode::GdrCcs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum BudgetMeterArg {
+    Off,
+    Visible,
+}
+
+impl From<BudgetMeterArg> for BudgetMeterMode {
+    fn from(value: BudgetMeterArg) -> Self {
+        match value {
+            BudgetMeterArg::Off => BudgetMeterMode::Off,
+            BudgetMeterArg::Visible => BudgetMeterMode::Visible,
+        }
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub struct RunArgs {
+    /// Role profile to narrow from.
+    #[arg(long, value_name = "ROLE")]
+    pub role: String,
+
+    /// Override the profile's harness. `morpheus` (alias `builtin`) runs the
+    /// built-in loop.
+    #[arg(long, value_name = "NAME")]
+    pub harness: Option<String>,
+
+    /// Override the BYOK provider for the built-in loop.
+    #[arg(long, value_name = "NAME")]
+    pub provider: Option<String>,
+
+    /// Override the provider base URL (custom or proxied routes).
+    #[arg(long = "base-url", value_name = "URL")]
+    pub base_url: Option<String>,
+
+    /// Override the profile's model.
+    #[arg(long, value_name = "NAME")]
+    pub model: Option<String>,
+
+    /// Override the resolved model tier.
+    #[arg(long, value_name = "TIER")]
+    pub tier: Option<TierArg>,
+
+    /// Override the freehand axis.
+    #[arg(long, value_name = "on|off")]
+    pub freehand: Option<FreehandArg>,
+
+    /// Override the receipts axis.
+    #[arg(long, value_name = "full|handle")]
+    pub receipts: Option<ReceiptsArg>,
+
+    /// Override the EDG axis.
+    #[arg(long, value_name = "off|gdr_ccs")]
+    pub edg: Option<EdgArg>,
+
+    /// Override the budget-meter axis.
+    #[arg(long, value_name = "off|visible")]
+    pub budget_meter: Option<BudgetMeterArg>,
+
+    /// Gate and preview without spawning a harness.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// The prompt to shape or dispatch.
+    #[arg(value_name = "PROMPT", required = true, num_args = 1..)]
+    pub prompt: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SwapArgs {
+    /// Harness currently holding the thread.
+    #[arg(long, value_name = "HARNESS")]
+    pub from: String,
+
+    /// Harness taking over the thread.
+    #[arg(long, value_name = "HARNESS")]
+    pub to: String,
+
+    /// Verbatim user intent and rules that must survive the swap.
+    #[arg(long, value_name = "TEXT")]
+    pub intent: String,
+
+    /// Comma-separated memory/artifact handles to carry over.
+    #[arg(long, value_name = "h1,h2")]
+    pub handles: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VerifyCmd {
+    /// Run in-process Edelweiss verification of a crate against its lockfile.
+    Edelweiss {
+        #[arg(value_name = "CRATE_DIR")]
+        crate_dir: PathBuf,
+        #[arg(long, value_name = "LOCKFILE")]
+        lock: PathBuf,
+        #[arg(long, value_name = "ID")]
+        task: String,
+        #[arg(long, value_name = "TEXT")]
+        claim: String,
+    },
+
+    /// Run a deterministic command verifier.
+    Cmd {
+        #[arg(long, value_name = "ID")]
+        task: String,
+        #[arg(long, value_name = "TEXT")]
+        claim: String,
+        #[arg(long, value_name = "PATH")]
+        artifact: PathBuf,
+        /// The command to run, after `--`.
+        #[arg(last = true, required = true, num_args = 1.., value_name = "CMD")]
+        command: Vec<String>,
+    },
+
+    /// Compare an artifact's SHA-256 against an expected value.
+    Hash {
+        #[arg(long, value_name = "ID")]
+        task: String,
+        #[arg(long, value_name = "TEXT")]
+        claim: String,
+        #[arg(long, value_name = "PATH")]
+        artifact: PathBuf,
+        #[arg(long, value_name = "SHA256")]
+        expected: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LedgerCmd {
+    /// Show the most recent rows.
+    Tail {
+        #[arg(short = 'n', long = "lines", default_value_t = 20, value_name = "N")]
+        lines: usize,
+    },
+    /// Verify the SHA-256 hash chain.
+    Verify,
+    /// Ablation accounting and refusals by reason.
+    Stats,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CardsCmd {
+    /// List every card.
+    List,
+    /// Search the disposable FTS5 index.
+    Search {
+        #[arg(value_name = "QUERY")]
+        query: String,
+    },
+    /// Rebuild the disposable FTS5 index from cards/*.md.
+    Rebuild,
+    /// Promote a card. Only a Marked artifact may be promoted.
+    Promote(PromoteArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct PromoteArgs {
+    #[arg(long, value_name = "SLUG")]
+    pub slug: String,
+    #[arg(long, value_name = "SCOPE")]
+    pub scope: String,
+    #[arg(long = "mark-ref", value_name = "REF")]
+    pub mark_ref: String,
+    #[arg(long, value_name = "TEXT")]
+    pub summary: String,
+    #[arg(long, value_name = "TEXT")]
+    pub body: String,
+    #[arg(long = "mark-state", value_name = "marked|pending|failed")]
+    pub mark_state: MarkStateArg,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum MarkStateArg {
+    Marked,
+    Pending,
+    Failed,
+}
+
+impl From<MarkStateArg> for morpheus_core::MarkState {
+    fn from(value: MarkStateArg) -> Self {
+        match value {
+            MarkStateArg::Marked => morpheus_core::MarkState::Marked,
+            MarkStateArg::Pending => morpheus_core::MarkState::Pending,
+            MarkStateArg::Failed => morpheus_core::MarkState::VerificationFailed,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HandlesCmd {
+    /// List stored receipt blobs.
+    List,
+    /// Retrieve one blob by handle.
+    Get {
+        #[arg(value_name = "HANDLE")]
+        handle: String,
+    },
+}
