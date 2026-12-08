@@ -4,7 +4,7 @@
 //!
 //! * its own per-tab sight ledgers in `<workspace>/logs/<host>-<tab>.jsonl`;
 //! * pre-existing sessions written by foreign harnesses (`pi`, `claude`,
-//!   `codex`, `reasonix`) before Morpheus was ever installed.
+//!   `codex`, `reasonix`, `agy`) before Morpheus was ever installed.
 //!
 //! Foreign session files are opened **read-only** and are never modified. Only
 //! the text the user actually typed is carried forward, verbatim, so the real
@@ -53,6 +53,7 @@ pub enum SessionSource {
     Claude,
     Codex,
     Reasonix,
+    Agy,
 }
 
 impl SessionSource {
@@ -64,6 +65,7 @@ impl SessionSource {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Reasonix => "reasonix",
+            Self::Agy => "agy",
         }
     }
 }
@@ -217,6 +219,7 @@ fn collect_candidates(
     collect_morpheus_candidates(workspace_dir, host, &mut seen, &mut candidates);
     if let Some(home) = home {
         collect_foreign_candidates(home, &mut seen, &mut candidates);
+        collect_agy_candidates(home, &mut seen, &mut candidates);
     }
     candidates.sort_by(|a, b| {
         b.updated_unix_ms
@@ -312,6 +315,44 @@ fn collect_foreign_candidates(
                 label,
             });
         }
+    }
+}
+
+/// Antigravity (the `agy` CLI) keeps one UUID-named conversation directory
+/// per session under `~/.gemini/antigravity-cli/brain/`, each with a
+/// `.system_generated/logs/transcript.jsonl`. Only that exact child is
+/// stat'ed — no recursive walk — so discovery stays one cheap check per
+/// conversation.
+fn collect_agy_candidates(
+    home: &Path,
+    seen: &mut HashSet<PathBuf>,
+    candidates: &mut Vec<SessionCandidate>,
+) {
+    let brain = home.join(".gemini").join("antigravity-cli").join("brain");
+    let Ok(entries) = std::fs::read_dir(&brain) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            continue;
+        }
+        let Some(label) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let path = entry
+            .path()
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if !path.is_file() || !seen.insert(path.clone()) {
+            continue;
+        }
+        candidates.push(SessionCandidate {
+            updated_unix_ms: file_mtime_ms(&path),
+            path,
+            source: SessionSource::Agy,
+            label,
+        });
     }
 }
 
@@ -515,6 +556,31 @@ fn user_text(value: &Value, source: &SessionSource) -> Option<String> {
             }
             None
         }
+        SessionSource::Agy => {
+            if value.get("type").and_then(Value::as_str) != Some("USER_INPUT") {
+                return None;
+            }
+            let text = strip_user_request_wrappers(value.get("content").and_then(Value::as_str)?);
+            let text = text.trim();
+            (!text.is_empty()).then(|| text.to_string())
+        }
+    }
+}
+
+/// Antigravity wraps each prompt in `<USER_REQUEST>` tags and appends
+/// `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` blocks. Keep only the
+/// request body so titles and verbatim intent carry just what the user wrote.
+fn strip_user_request_wrappers(text: &str) -> String {
+    const OPEN: &str = "<USER_REQUEST>";
+    const CLOSE: &str = "</USER_REQUEST>";
+    match text.find(OPEN) {
+        Some(start) => {
+            let rest = &text[start + OPEN.len()..];
+            let end = rest.find(CLOSE).unwrap_or(rest.len());
+            rest[..end].to_string()
+        }
+        // A truncated head may lose the opening tag but keep the closer.
+        None => text.replace(CLOSE, ""),
     }
 }
 
@@ -930,6 +996,96 @@ mod tests {
         // Foreign session stores are strictly read-only.
         assert_eq!(std::fs::read_to_string(&pi_file).unwrap(), pi_text);
         assert_eq!(std::fs::read_to_string(&claude_file).unwrap(), claude_text);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_antigravity_sessions_extracts_user_input_and_seals_packet() {
+        let root = crate::test_support::temp_dir("sessions-agy");
+        let workspace = root.join("workspace");
+        let home = root.join("home");
+        let conversation = "1b2c3d4e-0000-4000-8000-abcdefabcdef";
+        let brain = home.join(".gemini").join("antigravity-cli").join("brain");
+        let transcript = brain
+            .join(conversation)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+
+        let transcript_text = [
+            r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nImplement Agy session resume exactly as specified.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-08T10:00:00-05:00.\n</ADDITIONAL_METADATA>"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"assistant text is not user intent"}"#,
+            r#"{"step_index":2,"type":"USER_INPUT","content":"<USER_REQUEST>Never edit morpheus-core.</USER_REQUEST>"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(&transcript, &transcript_text).unwrap();
+
+        // Only the exact `.system_generated/logs/transcript.jsonl` child of a
+        // conversation directory counts; shallower and deeper look-alikes are
+        // not sessions.
+        let shallow = brain.join("not-a-conversation").join("transcript.jsonl");
+        std::fs::create_dir_all(shallow.parent().unwrap()).unwrap();
+        std::fs::write(
+            &shallow,
+            "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>decoy</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+        let deep = brain
+            .join("nested")
+            .join("nested")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(deep.parent().unwrap()).unwrap();
+        std::fs::write(
+            &deep,
+            "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>decoy</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+
+        let engine = MorpheusEngine::open(&workspace, "host", "main").unwrap();
+        let sessions = discover_resumable_sessions_in(&workspace, "host", &home);
+
+        let agy_sessions: Vec<&ResumableSession> = sessions
+            .iter()
+            .filter(|session| session.source == SessionSource::Agy)
+            .collect();
+        assert_eq!(agy_sessions.len(), 1, "decoys are not discovered");
+        let agy = agy_sessions[0];
+        assert_eq!(agy.id, conversation);
+        assert_eq!(agy.source_label, conversation);
+        assert_eq!(agy.full_label(), format!("agy/{conversation}"));
+        assert_eq!(agy.path, transcript);
+        assert_eq!(agy.turns, 2, "only USER_INPUT rows are user turns");
+        assert!(agy.title.contains("Implement Agy session resume"));
+        assert!(agy.title.contains("Never edit morpheus-core"));
+        assert!(!agy.title.contains("USER_REQUEST"));
+        assert!(!agy.title.contains("ADDITIONAL_METADATA"));
+
+        let intent = extract_verbatim_intent(&agy.path, SessionSource::Agy).unwrap();
+        assert!(intent.contains("Implement Agy session resume exactly as specified."));
+        assert!(intent.contains("Never edit morpheus-core."));
+        assert!(!intent.contains("USER_REQUEST"));
+        assert!(!intent.contains("ADDITIONAL_METADATA"));
+        assert!(!intent.contains("assistant text is not user intent"));
+
+        let packet = resume_foreign_session(&engine, agy, "reasonix").unwrap();
+        packet.verify().expect("sealed agy packet verifies");
+        assert_eq!(packet.source_harness, conversation);
+        assert_eq!(packet.target_harness, "reasonix");
+        assert_eq!(packet.packet_sha256.len(), 64);
+        assert!(packet
+            .verbatim_user_intent_and_rules
+            .contains("Never edit morpheus-core"));
+
+        // The Antigravity store is strictly read-only.
+        assert_eq!(
+            std::fs::read_to_string(&transcript).unwrap(),
+            transcript_text
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

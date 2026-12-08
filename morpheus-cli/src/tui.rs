@@ -560,6 +560,7 @@ impl SessionIndex {
 
 const RESUME_SOURCES: &[(SessionSource, &str)] = &[
     (SessionSource::MorpheusTab, "morpheus"),
+    (SessionSource::Agy, "agy"),
     (SessionSource::Pi, "pi"),
     (SessionSource::Claude, "claude"),
     (SessionSource::Codex, "codex"),
@@ -3405,6 +3406,7 @@ fn draw_resume_picker(
             };
             let source_color = match item.source {
                 SessionSource::MorpheusTab => p.accent,
+                SessionSource::Agy => p.accent,
                 SessionSource::Claude => p.warning,
                 SessionSource::Pi => p.success,
                 SessionSource::Codex => p.accent_alt,
