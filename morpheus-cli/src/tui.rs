@@ -630,6 +630,49 @@ impl ResumePicker {
     }
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct TuiPrefs {
+    harness: Option<String>,
+    model: Option<String>,
+    model_tier: Option<String>,
+    role: Option<String>,
+    theme: Option<String>,
+    freehand: Option<bool>,
+    thinking: Option<String>,
+}
+
+impl TuiPrefs {
+    fn path() -> Option<PathBuf> {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return Some(PathBuf::from(xdg).join("morpheus").join("prefs.json"));
+            }
+        }
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .map(|h| PathBuf::from(h).join(".config").join("morpheus").join("prefs.json"))
+    }
+
+    fn load() -> Self {
+        Self::path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        if let Some(path) = Self::path() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(self) {
+                let _ = std::fs::write(path, json);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PastedBlock {
     tag: String,
@@ -686,23 +729,69 @@ impl TuiState {
     fn new(
         app: &App,
         engine: &MorpheusEngine,
-        role: String,
-        harness: String,
+        role: Option<String>,
+        harness: Option<String>,
         provider: Option<String>,
         base_url: Option<String>,
     ) -> Result<Self, CliError> {
-        let palette = TuiPalette::resolve(&app.dir, app.tui_theme_name.as_deref())
+        let prefs = TuiPrefs::load();
+
+        let requested_theme = app
+            .tui_theme_name
+            .as_deref()
+            .or(prefs.theme.as_deref());
+        let palette = TuiPalette::resolve(&app.dir, requested_theme)
             .unwrap_or_else(|_| TuiPalette::morpheus());
+
+        let default_role = engine
+            .profiles()
+            .first()
+            .map(|p| p.role.clone())
+            .unwrap_or_else(|| "orchestrator".to_string());
+        let role = role
+            .or_else(|| {
+                prefs
+                    .role
+                    .clone()
+                    .filter(|r| engine.profile(r).is_ok())
+            })
+            .unwrap_or(default_role);
         let profile = engine.profile(&role)?.clone();
-        let spec = adapter_for(&harness)?;
+
+        let resolved_harness = harness
+            .or_else(|| {
+                prefs
+                    .harness
+                    .clone()
+                    .filter(|h| adapter_for(h).is_ok())
+            })
+            .unwrap_or_else(|| profile.harness.clone());
+        let spec = adapter_for(&resolved_harness)?;
         let mark = engine.latest_mark_state()?;
 
-        let (model, model_tier) = if let Some(discovered) = default_model_for_harness(spec.name) {
+        let (model, model_tier) = if let Some(saved_model) = prefs.model.clone().filter(|_| {
+            prefs.harness.as_deref().and_then(|h| adapter_for(h).ok()).map(|s| s.name) == Some(spec.name)
+        }) {
+            let tier = match prefs.model_tier.as_deref() {
+                Some("lower") => ModelTier::Lower,
+                Some("frontier") => ModelTier::Frontier,
+                _ => morpheus_runtime::models::resolve_model_tier(&saved_model, Some(&app.dir)),
+            };
+            (saved_model, tier)
+        } else if let Some(discovered) = default_model_for_harness(spec.name) {
             (discovered.id, discovered.tier)
         } else {
             let tier = profile.model_tier();
             (profile.model, tier)
         };
+        let freehand_override = prefs.freehand.map(|on| {
+            if on {
+                FreehandMode::On
+            } else {
+                FreehandMode::Off
+            }
+        });
+        let thinking_level = prefs.thinking;
         let host = crate::sanitize_segment(&crate::host_name(), "local");
         let session_index = SessionIndex::start(&app.dir, &host);
         Ok(Self {
@@ -714,8 +803,8 @@ impl TuiState {
             harness: spec.name.to_string(),
             provider,
             base_url,
-            freehand_override: None,
-            thinking_level: None,
+            freehand_override,
+            thinking_level,
             dry_run: false,
             show_inspector: false,
             model_picker: None,
@@ -789,6 +878,7 @@ impl TuiState {
         self.role = next.role.clone();
         self.max_fuel = next.max_fuel;
         self.fuel = next.max_fuel;
+        self.save_prefs();
         let tools = next.effective_toolset_names().join(", ");
         let bar = if next.barricade { " · barricaded" } else { "" };
         self.role_toast = Some(format!(
@@ -926,6 +1016,19 @@ impl TuiState {
         self.cursor += ws_skip + word_len;
     }
 
+    fn save_prefs(&self) {
+        let prefs = TuiPrefs {
+            harness: Some(self.harness.clone()),
+            model: Some(self.model.clone()),
+            model_tier: Some(theme::model_tier_label(self.model_tier).to_string()),
+            role: Some(self.role.clone()),
+            theme: Some(self.palette.name.clone()),
+            freehand: self.freehand_override.map(|fh| fh == FreehandMode::On),
+            thinking: self.thinking_level.clone(),
+        };
+        prefs.save();
+    }
+
     fn cycle_thinking(&mut self) {
         self.thinking_level = match self.thinking_level.as_deref() {
             None => Some("low".into()),
@@ -934,6 +1037,7 @@ impl TuiState {
             Some("high") => Some("xhigh".into()),
             _ => None,
         };
+        self.save_prefs();
         let label = self.thinking_level.as_deref().unwrap_or("off");
         self.role_toast = Some(format!("thinking effort · {label}"));
     }
@@ -1207,6 +1311,7 @@ impl TuiState {
                         Ok(palette) => {
                             let loaded = palette.name.clone();
                             self.palette = palette;
+                            self.save_prefs();
                             self.push_system(
                                 "theme",
                                 format!("switched to {loaded}"),
@@ -1393,6 +1498,7 @@ impl TuiState {
                     }
                 };
                 self.thinking_level = next;
+                self.save_prefs();
                 let label = self.thinking_level.as_deref().unwrap_or("off");
                 self.role_toast = Some(format!("thinking effort · {label}"));
             }
@@ -1410,6 +1516,7 @@ impl TuiState {
                     }
                 };
                 self.freehand_override = Some(next);
+                self.save_prefs();
                 if next == FreehandMode::On {
                     if self.model_tier == ModelTier::Lower {
                         self.push_system(
@@ -1453,6 +1560,7 @@ impl TuiState {
                     }
                 };
                 self.model_tier = next;
+                self.save_prefs();
                 let tone = if next == ModelTier::Frontier {
                     SystemTone::Success
                 } else {
@@ -1755,6 +1863,7 @@ impl TuiState {
         if let Some(prov) = choice.provider {
             self.provider = Some(prov);
         }
+        self.save_prefs();
 
         let title = if harness_changed {
             if handoff_note.is_empty() {
@@ -2231,16 +2340,6 @@ pub fn run(
     base_url: Option<String>,
 ) -> Result<i32, CliError> {
     let engine = app.engine()?;
-    let default_role = engine
-        .profiles()
-        .first()
-        .map(|p| p.role.clone())
-        .unwrap_or_else(|| "orchestrator".to_string());
-    let role = role.unwrap_or(default_role);
-    let profile = engine.profile(&role)?.clone();
-    let harness = harness.unwrap_or_else(|| profile.harness.clone());
-    adapter_for(&harness)?;
-
     let mut state = TuiState::new(app, &engine, role, harness, provider, base_url)?;
 
     let _guard = TerminalGuard::enter()?;
