@@ -854,7 +854,7 @@ pub(crate) fn refusal_hint(reason: RefusalReason) -> &'static str {
             "raise max_fuel on the role profile or start a new tab."
         }
         RefusalReason::UnsupportedAdapterAxis => {
-            "drop the axis, or choose a wire_overlay harness (reasonix, pi, opencode)."
+            "drop the axis (e.g. /freehand off), or use the built-in morpheus harness."
         }
         RefusalReason::MalformedBarricadeArtifact => {
             "return only schema-valid JSON for the role's artifact schema."

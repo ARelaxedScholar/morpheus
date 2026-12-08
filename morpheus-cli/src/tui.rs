@@ -2051,27 +2051,41 @@ fn execute_worker(
     if let Some(p) = provider_override {
         ctx.provider = p.to_string();
     }
-    // For native_cli harnesses (agy, claude, codex), drop wire-only defaults
-    // inherited from the role profile so switching to a native CLI in /model
-    // works immediately; explicit `/freehand on` is still passed through to the
-    // verified core gate so unsupported axes are refused honestly.
-    if spec.tier == AdapterTier::NativeCli {
-        if !spec.capabilities.supports_handle_receipts {
+    // For any external CLI harness (opencode, pi, claude, codex, agy, reasonix)
+    // invoked via native CLI / ACP, drop wire-only defaults inherited from the
+    // role profile so switching harnesses in /model works immediately; explicit
+    // `/freehand on` is still passed through to the verified core gate so
+    // unsupported axes are refused honestly.
+    let is_native_cli_path = spec.name != "morpheus" && spec.cli.is_some();
+    if spec.tier == AdapterTier::NativeCli || is_native_cli_path {
+        let caps = if is_native_cli_path && !matches!(spec.name, "reasonix") {
+            morpheus_core::AdapterCapabilities {
+                supports_freehand: false,
+                supports_handle_receipts: false,
+                supports_edg: false,
+                supports_budget_meter: false,
+                supports_toolset_restriction: false,
+                supports_prompt_section_restriction: false,
+            }
+        } else {
+            spec.capabilities
+        };
+        if !caps.supports_handle_receipts {
             ctx.policy.receipts = ReceiptsMode::Full;
         }
-        if !spec.capabilities.supports_edg {
+        if !caps.supports_edg {
             ctx.policy.edg = EdgMode::Off;
         }
-        if !spec.capabilities.supports_budget_meter {
+        if !caps.supports_budget_meter {
             ctx.policy.budget_meter = BudgetMeterMode::Off;
         }
-        if !spec.capabilities.supports_toolset_restriction {
+        if !caps.supports_toolset_restriction {
             ctx.policy.toolsets = 0;
         }
-        if !spec.capabilities.supports_prompt_section_restriction {
+        if !caps.supports_prompt_section_restriction {
             ctx.policy.prompt_sections = 0;
         }
-        if !spec.capabilities.supports_freehand && freehand_override.is_none() {
+        if !caps.supports_freehand && freehand_override.is_none() {
             ctx.policy.freehand = FreehandMode::Off;
         }
     }
@@ -2156,7 +2170,10 @@ fn execute_worker(
         }
     }
 
-    let allowed_tools: Vec<String> = profile.effective_toolset_names().to_vec();
+    // Interactive TUI chat delegates tool availability to the external CLI's
+    // native surface instead of passing Morpheus abstract toolset names (which
+    // fail on CLIs without `--tools`, like `opencode` and `codex`).
+    let allowed_tools: Vec<String> = Vec::new();
 
     if dry_run {
         if spec.cli.is_some() {
