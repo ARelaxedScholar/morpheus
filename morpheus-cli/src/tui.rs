@@ -558,7 +558,16 @@ impl SessionIndex {
     }
 }
 
+const RESUME_SOURCES: &[(SessionSource, &str)] = &[
+    (SessionSource::MorpheusTab, "morpheus"),
+    (SessionSource::Pi, "pi"),
+    (SessionSource::Claude, "claude"),
+    (SessionSource::Codex, "codex"),
+    (SessionSource::Reasonix, "reasonix"),
+];
+
 struct ResumePicker {
+    source_filter: Option<usize>,
     query: String,
     selected: usize,
 }
@@ -566,15 +575,33 @@ struct ResumePicker {
 impl ResumePicker {
     fn open(initial_query: String) -> Self {
         Self {
+            source_filter: None,
             query: initial_query,
             selected: 0,
         }
     }
 
+    fn active_source_filter(&self) -> Option<&'static SessionSource> {
+        self.source_filter
+            .and_then(|idx| RESUME_SOURCES.get(idx))
+            .map(|(src, _)| src)
+    }
+
+    fn cycle_source_filter(&mut self) {
+        self.source_filter = match self.source_filter {
+            None => Some(0),
+            Some(i) if i + 1 < RESUME_SOURCES.len() => Some(i + 1),
+            Some(_) => None,
+        };
+        self.selected = 0;
+    }
+
     fn filtered<'a>(&self, all: &'a [ResumableSession]) -> Vec<&'a ResumableSession> {
+        let src_filter = self.active_source_filter();
         let q = self.query.trim();
         let mut scored: Vec<(i32, &'a ResumableSession)> = all
             .iter()
+            .filter(|s| src_filter.is_none_or(|f| &s.source == f))
             .filter_map(|s| {
                 if q.is_empty() {
                     Some((0, s))
@@ -3184,6 +3211,12 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
         KeyCode::Esc => {
             state.resume_picker = None;
         }
+        KeyCode::Tab => {
+            if let Some(picker) = state.resume_picker.as_mut() {
+                picker.cycle_source_filter();
+                picker.clamp_selection(&state.session_index.sessions);
+            }
+        }
         KeyCode::Up => {
             if let Some(picker) = state.resume_picker.as_mut() {
                 picker.selected = picker.selected.saturating_sub(1);
@@ -3270,36 +3303,60 @@ fn draw_resume_picker(
         .split(inner);
 
     let count_badge = if index.scanning {
-        format!("{} indexed · scanning…", index.sessions.len())
+        format!("({} · scanning…)", index.sessions.len())
     } else {
-        format!("{} sessions", index.sessions.len())
+        format!("({})", index.sessions.len())
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "◆ resume session  ",
+    let mut header_spans = vec![
+        Span::styled(
+            "◆ resume ",
+            Style::default()
+                .fg(p.accent)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{count_badge}  "),
+            Style::default().fg(p.muted).bg(p.surface),
+        ),
+        Span::styled(
+            if picker.source_filter.is_none() {
+                " ALL "
+            } else {
+                " all "
+            },
+            if picker.source_filter.is_none() {
                 Style::default()
-                    .fg(p.accent)
-                    .bg(p.surface)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                count_badge,
-                Style::default().fg(p.text_dim).bg(p.surface),
-            ),
-            Span::styled(
-                " · morpheus / pi / claude / codex / reasonix",
-                Style::default().fg(p.muted).bg(p.surface),
-            ),
-        ])),
-        chunks[0],
-    );
+                    .fg(p.bg)
+                    .bg(p.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.muted).bg(p.surface)
+            },
+        ),
+    ];
+    for (idx, (_, label)) in RESUME_SOURCES.iter().enumerate() {
+        let active = picker.source_filter == Some(idx);
+        header_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+        header_spans.push(Span::styled(
+            format!(" {label} "),
+            if active {
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.text_dim).bg(p.surface)
+            },
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(header_spans)), chunks[0]);
 
     let search_line = Line::from(vec![
         Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
         if picker.query.is_empty() {
             Span::styled(
-                "type to fuzzy-find by harness, id, or prompt preview...",
+                "type to fuzzy-find (e.g. pi/, auth, nix) · Tab filters harness",
                 Style::default().fg(p.muted).bg(p.surface_alt),
             )
         } else {
