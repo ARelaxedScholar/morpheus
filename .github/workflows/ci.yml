@@ -22,6 +22,32 @@ jobs:
       - name: Check morpheus-core compiles cleanly
         run: cargo check -p morpheus-core
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace -- --skip edelweiss_verifies_morpheus_core_in_process --skip verify_edelweiss_passes_and_records_marked_row
+        run: cargo test --workspace -- --skip edelweiss_verifies_morpheus_core_in_process --skip edelweiss_verify_is_exposed_in_both_freehand_modes_and_runs_cleanly --skip edelweiss_verifier_marks_the_frozen_core
       - name: Run clippy on runtime and CLI
         run: cargo clippy -p morpheus-runtime -p morpheus-cli --all-targets --no-deps -- -D warnings
+
+  verus-verify:
+    name: Verus & Edelweiss Proof Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Verus 0.2026.12.06.d8ac11a
+        run: |
+          mkdir -p "$HOME/.verus"
+          curl -fsSL -o /tmp/verus.zip \
+            "https://github.com/verus-lang/verus/releases/download/release%2F0.2026.12.06.d8ac11a/verus-0.2026.12.06.d8ac11a-x86-linux.zip"
+          unzip -q /tmp/verus.zip -d "$HOME/.verus"
+          VERUS_BIN_DIR="$(dirname "$(find "$HOME/.verus" -name verus -type f | head -n 1)")"
+          chmod +x "$VERUS_BIN_DIR"/*
+          echo "$VERUS_BIN_DIR" >> "$GITHUB_PATH"
+      - name: Check Verus toolchain
+        run: verus --version
+      - name: Run Verus + Edelweiss lockfile verification tests
+        run: |
+          cargo test -p morpheus-runtime --lib edelweiss_verifies_morpheus_core_in_process
+          cargo test -p morpheus-runtime --lib edelweiss_verify_is_exposed_in_both_freehand_modes_and_runs_cleanly
+          cargo test -p morpheus-cli --test cli edelweiss_verifier_marks_the_frozen_core
