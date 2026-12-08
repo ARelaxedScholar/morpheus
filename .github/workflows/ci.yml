@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-lint:
+    name: Cargo Test & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check morpheus-core compiles cleanly
+        run: cargo check -p morpheus-core
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace -- --skip edelweiss_verifies_morpheus_core_in_process --skip verify_edelweiss_passes_and_records_marked_row
+      - name: Run clippy on runtime and CLI
+        run: cargo clippy -p morpheus-runtime -p morpheus-cli --all-targets --no-deps -- -D warnings

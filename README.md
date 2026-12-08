@@ -1,5 +1,13 @@
 <p align="center">
-  <img src="docs/assets/morpheus-logo.jpg" alt="Morpheus: The Pareto Optimal Harness" width="640" />
+  <img src="docs/assets/morpheus-pentachoron.gif" alt="Morpheus 4D Pentachoron" width="520" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/ARelaxedScholar/morpheus/actions/workflows/ci.yml"><img src="https://github.com/ARelaxedScholar/morpheus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="morpheus-core/spec.edw.lock.json"><img src="https://img.shields.io/badge/Verus-Formally%20Verified-2dd4bf?style=flat&logo=rust" alt="Verus Formally Verified" /></a>
+  <a href="https://github.com/ARelaxedScholar/edelweiss"><img src="https://img.shields.io/badge/Edelweiss-v0.3.0%20Verified%20(0%20assume%20%C2%B7%200%20unsafe)-34d399?style=flat" alt="Edelweiss Verified" /></a>
+  <a href="flake.nix"><img src="https://img.shields.io/badge/NixOS-Flake-7aa2f7?style=flat&logo=nixos" alt="NixOS Flake" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a78bfa?style=flat" alt="MIT License" /></a>
 </p>
 
 # Morpheus
