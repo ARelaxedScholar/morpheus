@@ -10,7 +10,8 @@ use crate::theme::{self, RunStats};
 use crate::tui_theme::{available_themes, TuiPalette};
 use crate::App;
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -351,7 +352,7 @@ impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
         Ok(Self)
     }
 }
@@ -359,7 +360,7 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste);
     }
 }
 
@@ -629,6 +630,12 @@ impl ResumePicker {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PastedBlock {
+    tag: String,
+    content: String,
+}
+
 struct TuiState {
     dir: PathBuf,
     host: String,
@@ -660,6 +667,8 @@ struct TuiState {
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     input: String,
     cursor: usize,
+    pasted_blocks: Vec<PastedBlock>,
+    next_paste_id: usize,
     history: Vec<String>,
     history_idx: Option<usize>,
     last_prompt: Option<String>,
@@ -727,6 +736,8 @@ impl TuiState {
             warm_acp: Arc::new(Mutex::new(None)),
             input: String::new(),
             cursor: 0,
+            pasted_blocks: Vec::new(),
+            next_paste_id: 1,
             history: Vec::new(),
             history_idx: None,
             last_prompt: None,
@@ -820,6 +831,111 @@ impl TuiState {
             body: body.into(),
             tone,
         });
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        self.role_toast = None;
+        self.input.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+
+    fn handle_paste(&mut self, raw: String) {
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let line_count = normalized.lines().count();
+        if line_count > 10 || normalized.chars().count() > 600 {
+            let id = self.next_paste_id;
+            self.next_paste_id += 1;
+            let tag = format!("[pasted text #{id} · {line_count} lines]");
+            self.pasted_blocks.push(PastedBlock {
+                tag: tag.clone(),
+                content: normalized,
+            });
+            self.insert_str(&tag);
+        } else {
+            self.insert_str(&normalized);
+        }
+    }
+
+    fn expand_pasted_blocks(&mut self, mut text: String) -> String {
+        for block in self.pasted_blocks.drain(..) {
+            if text.contains(&block.tag) {
+                text = text.replacen(&block.tag, &block.content, 1);
+            }
+        }
+        text
+    }
+
+    fn delete_forward(&mut self) {
+        if self.cursor >= self.input.len() {
+            return;
+        }
+        if let Some(ch) = self.input[self.cursor..].chars().next() {
+            self.input.drain(self.cursor..self.cursor + ch.len_utf8());
+        }
+    }
+
+    fn kill_to_end(&mut self) {
+        if self.cursor >= self.input.len() {
+            return;
+        }
+        let end = self.input[self.cursor..]
+            .find('\n')
+            .map(|offset| self.cursor + offset)
+            .unwrap_or(self.input.len());
+        if end == self.cursor {
+            self.delete_forward();
+        } else {
+            self.input.drain(self.cursor..end);
+        }
+    }
+
+    fn kill_to_start(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let start = self.input[..self.cursor]
+            .rfind('\n')
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        self.input.drain(start..self.cursor);
+        self.cursor = start;
+    }
+
+    fn move_word_left(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let before = &self.input[..self.cursor];
+        let trimmed = before.trim_end();
+        self.cursor = trimmed
+            .rfind(char::is_whitespace)
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+    }
+
+    fn move_word_right(&mut self) {
+        if self.cursor >= self.input.len() {
+            return;
+        }
+        let after = &self.input[self.cursor..];
+        let ws_skip = after
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(after.len());
+        let rest = &after[ws_skip..];
+        let word_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        self.cursor += ws_skip + word_len;
+    }
+
+    fn cycle_thinking(&mut self) {
+        self.thinking_level = match self.thinking_level.as_deref() {
+            None => Some("low".into()),
+            Some("low") => Some("medium".into()),
+            Some("medium") => Some("high".into()),
+            Some("high") => Some("xhigh".into()),
+            _ => None,
+        };
+        let label = self.thinking_level.as_deref().unwrap_or("off");
+        self.role_toast = Some(format!("thinking effort · {label}"));
     }
 
     fn insert_char(&mut self, c: char) {
@@ -1023,11 +1139,12 @@ impl TuiState {
     }
 
     fn submit(&mut self) {
-        let raw = self.input.trim().to_string();
-        if raw.is_empty() {
+        let raw_display = self.input.trim().to_string();
+        if raw_display.is_empty() {
             return;
         }
-        self.history.push(raw.clone());
+        let raw = self.expand_pasted_blocks(raw_display.clone());
+        self.history.push(raw_display);
         self.history_idx = None;
         self.input.clear();
         self.cursor = 0;
@@ -2147,9 +2264,30 @@ pub fn run(
         terminal.draw(|frame| draw(frame, &mut state))?;
 
         if event::poll(Duration::from_millis(33))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    handle_key(&mut state, key);
+            // Drain all pending input/paste events in one batch so fast typing
+            // and large pastes never lag behind the 30fps render timer.
+            loop {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        handle_key(&mut state, key);
+                    }
+                    Event::Paste(text) => {
+                        if let Some(picker) = state.model_picker.as_mut() {
+                            picker.query.push_str(text.trim());
+                            picker.selected = 0;
+                            picker.clamp_selection();
+                        } else if let Some(picker) = state.resume_picker.as_mut() {
+                            picker.query.push_str(text.trim());
+                            picker.selected = 0;
+                            picker.clamp_selection(&state.session_index.sessions);
+                        } else {
+                            state.handle_paste(text);
+                        }
+                    }
+                    _ => {}
+                }
+                if state.should_quit || state.should_suspend || !event::poll(Duration::ZERO)? {
+                    break;
                 }
             }
         }
@@ -2213,12 +2351,46 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.cursor = state.input.len();
                 return;
             }
+            KeyCode::Char('k') => {
+                state.kill_to_end();
+                return;
+            }
             KeyCode::Char('u') => {
-                state.auto_scroll = false;
-                state.scroll = state.scroll.saturating_sub(8);
+                if state.input.is_empty() {
+                    state.auto_scroll = false;
+                    state.scroll = state.scroll.saturating_sub(8);
+                } else {
+                    state.kill_to_start();
+                }
                 return;
             }
             KeyCode::Char('w') => {
+                state.delete_word_back();
+                return;
+            }
+            KeyCode::Left => {
+                state.move_word_left();
+                return;
+            }
+            KeyCode::Right => {
+                state.move_word_right();
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    if alt {
+        match key.code {
+            KeyCode::Char('b') | KeyCode::Left => {
+                state.move_word_left();
+                return;
+            }
+            KeyCode::Char('f') | KeyCode::Right => {
+                state.move_word_right();
+                return;
+            }
+            KeyCode::Backspace => {
                 state.delete_word_back();
                 return;
             }
@@ -2227,6 +2399,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
     }
 
     match key.code {
+        KeyCode::BackTab => {
+            state.cycle_thinking();
+        }
+        KeyCode::Delete => state.delete_forward(),
         KeyCode::Esc => {
             if state.is_busy() {
                 state.worker_rx = None;
@@ -2322,7 +2498,8 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     };
     let avail_w = (area.width.saturating_sub(4).max(1)) as usize;
     let wrapped_input_rows = wrap_input_lines(&state.input, avail_w).len().max(1);
-    let input_lines = (wrapped_input_rows as u16).min(8);
+    let max_composer_rows = (area.height / 2).max(6);
+    let input_lines = (wrapped_input_rows as u16).min(max_composer_rows);
     let composer_height = input_lines + 2;
 
     let chunks = Layout::default()
@@ -3245,13 +3422,13 @@ fn last_seq(engine: &MorpheusEngine) -> u64 {
 
 fn suspend_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
     disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen)?;
+    execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste)?;
     let pid = std::process::id().to_string();
     let _ = std::process::Command::new("kill")
         .args(["-TSTP", &pid])
         .status();
     enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen)?;
+    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
     terminal.clear()?;
     Ok(())
 }
