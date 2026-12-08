@@ -60,10 +60,13 @@ mod model_tier_serde {
 /// small or fast is `Lower`; everything else is `Frontier`.
 pub fn infer_model_tier(model_id: &str) -> ModelTier {
     const LOWER_MARKERS: &[&str] = &[
-        "flash", "mini", "haiku", "nano", "lite", "small", "-3b", "-7b", "-8b", "fast",
+        "flash", "mini", "haiku", "nano", "lite", "small", "3b", "7b", "8b", "fast",
     ];
     let id = model_id.to_ascii_lowercase();
-    if LOWER_MARKERS.iter().any(|marker| id.contains(marker)) {
+    if id
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| LOWER_MARKERS.contains(&token))
+    {
         ModelTier::Lower
     } else {
         ModelTier::Frontier
@@ -456,10 +459,9 @@ mod tests {
             "llama-3b",
             "mistral-7b",
             "qwen-8b",
-            "auto-fastest",
+            "auto-fast",
             "deepseek-v4-flash-vision-exp",
-            // Literal substring rule: "gemini" contains "mini".
-            "gemini-2.5-pro",
+            "o4-mini",
         ] {
             assert_eq!(infer_model_tier(id), ModelTier::Lower, "{id}");
         }
@@ -469,9 +471,17 @@ mod tests {
             "gpt-5.4",
             "o3",
             "deepseek-reasoner",
+            "gemini-2.5-pro",
+            "gemini-4-neon",
         ] {
             assert_eq!(infer_model_tier(id), ModelTier::Frontier, "{id}");
         }
+    }
+
+    #[test]
+    fn tier_inference_matches_exact_tokens_not_substrings() {
+        assert_eq!(infer_model_tier("gemini-4-neon"), ModelTier::Frontier);
+        assert_eq!(infer_model_tier("o4-mini"), ModelTier::Lower);
     }
 
     #[test]

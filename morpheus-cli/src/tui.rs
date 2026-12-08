@@ -49,7 +49,8 @@ const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦
 
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "[name|#]  fuzzy-find models across all harnesses"),
-    ("/resume", "[query]  resume a Morpheus tab or foreign session (pi/claude/codex/reasonix)"),
+    ("/resume", "[query]  resume a Morpheus tab or foreign session (agy/pi/claude/codex/reasonix)"),
+    ("/thinking", "[off|low|medium|high|xhigh]  cycle or set reasoning effort"),
     ("/role", "<role>  switch role profile (or press Tab when empty)"),
     ("/freehand", "[on|off]  toggle Freehand A2 bash-only collapse"),
     ("/tier", "frontier|lower  override active model tier"),
@@ -638,6 +639,7 @@ struct TuiState {
     provider: Option<String>,
     base_url: Option<String>,
     freehand_override: Option<FreehandMode>,
+    thinking_level: Option<String>,
     dry_run: bool,
     show_inspector: bool,
     model_picker: Option<ModelPicker>,
@@ -704,6 +706,7 @@ impl TuiState {
             provider,
             base_url,
             freehand_override: None,
+            thinking_level: None,
             dry_run: false,
             show_inspector: false,
             model_picker: None,
@@ -1251,6 +1254,31 @@ impl TuiState {
                     SystemTone::Success,
                 );
             }
+            "thinking" | "think" | "effort" => {
+                const LEVELS: &[&str] = &["off", "low", "medium", "high", "xhigh"];
+                let next = match rest.first().copied() {
+                    Some("off" | "none") => None,
+                    Some(lvl @ ("low" | "medium" | "high" | "xhigh")) => Some(lvl.to_string()),
+                    None => match self.thinking_level.as_deref() {
+                        None => Some("low".into()),
+                        Some("low") => Some("medium".into()),
+                        Some("medium") => Some("high".into()),
+                        Some("high") => Some("xhigh".into()),
+                        _ => None,
+                    },
+                    _ => {
+                        self.push_system(
+                            "usage",
+                            format!("/thinking [{}] (or bare /thinking to cycle)", LEVELS.join("|")),
+                            SystemTone::Warning,
+                        );
+                        return;
+                    }
+                };
+                self.thinking_level = next;
+                let label = self.thinking_level.as_deref().unwrap_or("off");
+                self.role_toast = Some(format!("thinking effort · {label}"));
+            }
             "freehand" => {
                 let next = match rest.first().copied() {
                     Some("on") => FreehandMode::On,
@@ -1733,6 +1761,7 @@ impl TuiState {
         let provider = self.provider.clone();
         let base_url = self.base_url.clone();
         let freehand_override = self.freehand_override;
+        let thinking_level = self.thinking_level.clone();
         let dry_run = self.dry_run;
         let fuel = self.fuel;
         let warm_acp = Arc::clone(&self.warm_acp);
@@ -1749,6 +1778,7 @@ impl TuiState {
                 provider.as_deref(),
                 base_url.as_deref(),
                 freehand_override,
+                thinking_level,
                 dry_run,
                 fuel,
                 &effective_prompt,
@@ -1772,6 +1802,7 @@ fn execute_worker(
     provider_override: Option<&str>,
     base_url_override: Option<&str>,
     freehand_override: Option<FreehandMode>,
+    thinking_level: Option<String>,
     dry_run: bool,
     current_fuel: u64,
     prompt: &str,
@@ -1800,9 +1831,34 @@ fn execute_worker(
     if let Some(p) = provider_override {
         ctx.provider = p.to_string();
     }
+    // For native_cli harnesses (agy, claude, codex), drop wire-only defaults
+    // inherited from the role profile so switching to a native CLI in /model
+    // works immediately; explicit `/freehand on` is still passed through to the
+    // verified core gate so unsupported axes are refused honestly.
+    if spec.tier == AdapterTier::NativeCli {
+        if !spec.capabilities.supports_handle_receipts {
+            ctx.policy.receipts = ReceiptsMode::Full;
+        }
+        if !spec.capabilities.supports_edg {
+            ctx.policy.edg = EdgMode::Off;
+        }
+        if !spec.capabilities.supports_budget_meter {
+            ctx.policy.budget_meter = BudgetMeterMode::Off;
+        }
+        if !spec.capabilities.supports_toolset_restriction {
+            ctx.policy.toolsets = 0;
+        }
+        if !spec.capabilities.supports_prompt_section_restriction {
+            ctx.policy.prompt_sections = 0;
+        }
+        if !spec.capabilities.supports_freehand && freehand_override.is_none() {
+            ctx.policy.freehand = FreehandMode::Off;
+        }
+    }
     if let Some(fh) = freehand_override {
         ctx.policy.freehand = fh;
     }
+    ctx.thinking_effort = thinking_level;
     ctx.receipt_handle_bound = ctx.policy.receipts == ReceiptsMode::Handle;
     ctx.input_prefix_tokens = ((prompt.len() as u64).saturating_add(3)) / 4;
     ctx.remaining_fuel = current_fuel;
@@ -2264,7 +2320,9 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     } else {
         0
     };
-    let input_lines = (state.input.lines().count().max(1) as u16).min(5);
+    let avail_w = (area.width.saturating_sub(4).max(1)) as usize;
+    let wrapped_input_rows = wrap_input_lines(&state.input, avail_w).len().max(1);
+    let input_lines = (wrapped_input_rows as u16).min(8);
     let composer_height = input_lines + 2;
 
     let chunks = Layout::default()
@@ -2362,6 +2420,16 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
             Style::default().fg(p.text_dim).bg(p.surface),
         ),
     ];
+    if let Some(lvl) = &state.thinking_level {
+        left.push(Span::styled(
+            format!(" think:{lvl} "),
+            Style::default()
+                .fg(p.bg)
+                .bg(p.accent_alt)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+    }
     if freehand_on {
         left.push(Span::styled(
             " ✋ freehand ",
@@ -2983,43 +3051,50 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette
         height: area.height.saturating_sub(2).max(1),
     };
 
-    let text_lines: Vec<Line<'static>> = if state.input.is_empty() {
-        vec![Line::from(vec![
-            Span::styled("▎ ", Style::default().fg(bar_color).bg(p.surface)),
-            Span::styled(
-                if state.dry_run {
-                    "ask (dry-run preview) or type / for commands..."
-                } else {
-                    "ask anything, or type / for commands..."
-                },
-                Style::default().fg(p.muted).bg(p.surface),
-            ),
-        ])]
+    let avail_w = (inner.width.saturating_sub(2).max(1)) as usize;
+
+    let (text_lines, cursor_row, cursor_col) = if state.input.is_empty() {
+        (
+            vec![Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(bar_color).bg(p.surface)),
+                Span::styled(
+                    if state.dry_run {
+                        "ask (dry-run preview) or type / for commands..."
+                    } else {
+                        "ask anything, or type / for commands..."
+                    },
+                    Style::default().fg(p.muted).bg(p.surface),
+                ),
+            ])],
+            0usize,
+            0usize,
+        )
     } else {
-        state
-            .input
-            .split('\n')
+        let wrapped = wrap_input_lines(&state.input, avail_w);
+        let (cr, cc) = wrapped_cursor_pos(&state.input, state.cursor, avail_w);
+        let lines: Vec<Line<'static>> = wrapped
+            .into_iter()
             .map(|l| {
                 Line::from(vec![
                     Span::styled("▎ ", Style::default().fg(bar_color).bg(p.surface)),
-                    Span::styled(l.to_string(), Style::default().fg(p.text).bg(p.surface)),
+                    Span::styled(l, Style::default().fg(p.text).bg(p.surface)),
                 ])
             })
-            .collect()
+            .collect();
+        (lines, cr, cc)
     };
 
-    frame.render_widget(Paragraph::new(text_lines), inner);
+    let visible_h = inner.height as usize;
+    let scroll_y = if cursor_row >= visible_h {
+        (cursor_row + 1 - visible_h) as u16
+    } else {
+        0
+    };
+    frame.render_widget(Paragraph::new(text_lines).scroll((scroll_y, 0)), inner);
 
-    // Compute cursor (row, col) inside composer
-    let before = &state.input[..state.cursor.min(state.input.len())];
-    let row = before.matches('\n').count() as u16;
-    let col = before
-        .rsplit('\n')
-        .next()
-        .map(|s| s.chars().count())
-        .unwrap_or(0) as u16;
-    let cx = inner.x.saturating_add(2).saturating_add(col);
-    let cy = inner.y.saturating_add(row.min(inner.height.saturating_sub(1)));
+    let vis_row = cursor_row.saturating_sub(scroll_y as usize) as u16;
+    let cx = inner.x.saturating_add(2).saturating_add(cursor_col as u16);
+    let cy = inner.y.saturating_add(vis_row.min(inner.height.saturating_sub(1)));
     frame.set_cursor_position((cx.min(inner.x + inner.width.saturating_sub(1)), cy));
 }
 
@@ -3187,6 +3262,57 @@ fn new_req_id() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("req_{:x}", (nanos as u64) & 0x00ff_ffff_ffff)
+}
+
+fn wrap_input_lines(input: &str, width: usize) -> Vec<String> {
+    let w = width.max(1);
+    let mut out = Vec::new();
+    for hard_line in input.split('\n') {
+        if hard_line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut count = 0usize;
+        for ch in hard_line.chars() {
+            if count >= w {
+                out.push(std::mem::take(&mut cur));
+                count = 0;
+            }
+            cur.push(ch);
+            count += 1;
+        }
+        out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+fn wrapped_cursor_pos(input: &str, cursor_byte: usize, width: usize) -> (usize, usize) {
+    let w = width.max(1);
+    let safe_byte = cursor_byte.min(input.len());
+    let before = &input[..safe_byte];
+    let mut row = 0usize;
+    let mut col = 0usize;
+    for ch in before.chars() {
+        if ch == '\n' {
+            row += 1;
+            col = 0;
+        } else {
+            if col >= w {
+                row += 1;
+                col = 0;
+            }
+            col += 1;
+        }
+    }
+    if col >= w {
+        row += 1;
+        col = 0;
+    }
+    (row, col)
 }
 
 fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> u16 {

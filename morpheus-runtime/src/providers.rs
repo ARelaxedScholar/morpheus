@@ -138,6 +138,8 @@ pub struct ProviderRequest {
     pub tools: Vec<ToolDefinition>,
     pub max_tokens: u64,
     pub temperature: Option<f32>,
+    /// Optional thinking/reasoning effort level for providers that accept one.
+    pub thinking_effort: Option<String>,
 }
 
 /// The provider's answer for one turn.
@@ -604,6 +606,14 @@ fn openai_body(request: &ProviderRequest) -> Value {
     if let Some(temperature) = request.temperature {
         body.insert("temperature".into(), Value::from(f64::from(temperature)));
     }
+    if let Some(effort) = request
+        .thinking_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+    {
+        body.insert("reasoning_effort".into(), Value::String(effort.to_string()));
+    }
     Value::Object(body)
 }
 
@@ -853,6 +863,7 @@ mod tests {
             }],
             max_tokens: 512,
             temperature: Some(0.0),
+            thinking_effort: None,
         }
     }
 
@@ -906,6 +917,18 @@ mod tests {
         );
         assert_eq!(messages[3]["role"], json!("tool"));
         assert_eq!(messages[3]["tool_call_id"], json!("c1"));
+    }
+
+    #[test]
+    fn openai_protocol_passes_reasoning_effort_when_requested() {
+        let mut req = request();
+        req.thinking_effort = Some("high".into());
+        assert_eq!(openai_body(&req)["reasoning_effort"], json!("high"));
+
+        // An absent (or blank) effort leaves the wire payload untouched.
+        assert!(openai_body(&request()).get("reasoning_effort").is_none());
+        req.thinking_effort = Some("  ".into());
+        assert!(openai_body(&req).get("reasoning_effort").is_none());
     }
 
     #[test]

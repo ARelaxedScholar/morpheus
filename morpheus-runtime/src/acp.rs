@@ -1208,6 +1208,7 @@ for raw in sys.stdin:
                 suffix_args: &[],
                 allowed_tools_flag: None,
                 model_flag: None,
+                thinking_flag: None,
             }),
         }));
 
@@ -1259,6 +1260,7 @@ for raw in sys.stdin:
                 suffix_args: &[],
                 allowed_tools_flag: None,
                 model_flag: None,
+                thinking_flag: None,
             }),
         }));
 

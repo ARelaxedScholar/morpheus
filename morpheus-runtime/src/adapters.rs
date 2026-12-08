@@ -49,6 +49,9 @@ pub struct NativeCliSpec {
     /// Documented flag for selecting a model, when the CLI exposes one.
     /// Morpheus only passes it through; it never rewrites the interface.
     pub model_flag: Option<&'static str>,
+    /// Documented flag for selecting a thinking/reasoning effort level, when
+    /// the CLI exposes one. Passed through verbatim.
+    pub thinking_flag: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +127,7 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
             suffix_args: &[],
             allowed_tools_flag: Some("--allowed-tools"),
             model_flag: Some("--model"),
+            thinking_flag: Some("--effort"),
         }),
     },
     HarnessSpec {
@@ -142,6 +146,7 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
             suffix_args: &[],
             allowed_tools_flag: Some("--tools"),
             model_flag: Some("--model"),
+            thinking_flag: Some("--thinking"),
         }),
     },
     HarnessSpec {
@@ -156,6 +161,7 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
             suffix_args: &["--output-format", "stream-json"],
             allowed_tools_flag: Some("--allowedTools"),
             model_flag: Some("--model"),
+            thinking_flag: None,
         }),
     },
     HarnessSpec {
@@ -170,6 +176,7 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
             suffix_args: &[],
             allowed_tools_flag: None,
             model_flag: Some("-m"),
+            thinking_flag: None,
         }),
     },
     HarnessSpec {
@@ -188,6 +195,7 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
             suffix_args: &[],
             allowed_tools_flag: None,
             model_flag: None,
+            thinking_flag: None,
         }),
     },
     HarnessSpec {
@@ -208,6 +216,7 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
             suffix_args: &[],
             allowed_tools_flag: None,
             model_flag: Some("-m"),
+            thinking_flag: None,
         }),
     },
     HarnessSpec {
@@ -260,6 +269,8 @@ pub struct CallContext {
     pub elidable_tokens: u64,
     pub tool_strip_tokens: u64,
     pub prompt_strip_tokens: u64,
+    /// Optional thinking/reasoning effort level passed through to the adapter.
+    pub thinking_effort: Option<String>,
 }
 
 impl CallContext {
@@ -286,6 +297,7 @@ impl CallContext {
             elidable_tokens: 0,
             tool_strip_tokens: 0,
             prompt_strip_tokens: 0,
+            thinking_effort: None,
         }
     }
 
@@ -506,6 +518,7 @@ impl<'a> WireOverlay<'a> {
             elidable_tokens: shaped.sight.elidable_tokens,
             tool_strip_tokens: shaped.sight.tool_strip_tokens,
             prompt_strip_tokens: shaped.sight.prompt_strip_tokens,
+            thinking_effort: None,
         };
         if let Err(reason) = evaluate(&ctx, shaped.grant, shaped.spec, shaped.current_epoch)? {
             let detail = format!(
@@ -686,6 +699,19 @@ impl<'a> NativeCli<'a> {
         cwd: &Path,
         model: Option<&str>,
     ) -> Result<Command> {
+        Self::build_command_with_effort(spec, prompt, allowed_tools, cwd, model, None)
+    }
+
+    /// Like [`Self::build_command`], but also passes a thinking/reasoning
+    /// effort level through the CLI's documented flag when it has one.
+    pub fn build_command_with_effort(
+        spec: &HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        model: Option<&str>,
+        thinking_effort: Option<&str>,
+    ) -> Result<Command> {
         // A harness may expose an official CLI even when its primary adapter
         // tier is `wire_overlay` (e.g. `reasonix -p --output-format json`). Using
         // that documented interface is not transport interception.
@@ -709,6 +735,17 @@ impl<'a> NativeCli<'a> {
         if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
             if let Some(flag) = cli.model_flag {
                 command.arg(flag).arg(model);
+            }
+        }
+
+        // Pass a requested thinking effort through the CLI's documented flag.
+        // An empty level is treated exactly like an omitted one.
+        if let Some(effort) = thinking_effort
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+        {
+            if let Some(flag) = cli.thinking_flag {
+                command.arg(flag).arg(effort);
             }
         }
 
@@ -753,8 +790,14 @@ impl<'a> NativeCli<'a> {
             }
         };
 
-        let command =
-            Self::build_command(spec, prompt, allowed_tools, cwd, Some(ctx.model.as_str()))?;
+        let command = Self::build_command_with_effort(
+            spec,
+            prompt,
+            allowed_tools,
+            cwd,
+            Some(ctx.model.as_str()),
+            ctx.thinking_effort.as_deref(),
+        )?;
         let shape = ShapeAccounting {
             prefix_bytes: prompt.len() as u64,
             prefix_tokens: metrics.output_prefix_tokens,
@@ -810,8 +853,14 @@ impl<'a> NativeCli<'a> {
             }
         };
 
-        let mut command =
-            Self::build_command(spec, prompt, allowed_tools, cwd, Some(ctx.model.as_str()))?;
+        let mut command = Self::build_command_with_effort(
+            spec,
+            prompt,
+            allowed_tools,
+            cwd,
+            Some(ctx.model.as_str()),
+            ctx.thinking_effort.as_deref(),
+        )?;
         let stdin_piped = spec
             .cli
             .map(|cli| cli.prompt_mode == CliPrompt::Stdin)
@@ -1201,6 +1250,43 @@ mod tests {
         assert_eq!(row.kind, crate::ledger::RowKind::RequestShaped);
         assert_eq!(row.shape.as_ref().unwrap().tools_count, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_cli_passes_thinking_effort_through_documented_flag() {
+        let cwd = PathBuf::from("/tmp");
+        let reasonix = NativeCli::build_command_with_effort(
+            harness_spec("reasonix").unwrap(),
+            "prompt",
+            &[],
+            &cwd,
+            None,
+            Some("high"),
+        )
+        .unwrap();
+        let args: Vec<String> = reasonix
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let position = args.iter().position(|arg| arg == "--effort").unwrap();
+        assert_eq!(args[position + 1], "high");
+
+        // A harness without a documented thinking flag ignores the level
+        // instead of inventing an interface.
+        let claude = NativeCli::build_command_with_effort(
+            harness_spec("claude").unwrap(),
+            "prompt",
+            &[],
+            &cwd,
+            None,
+            Some("high"),
+        )
+        .unwrap();
+        let args: Vec<String> = claude
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|arg| arg == "--thinking"));
     }
 
     #[test]

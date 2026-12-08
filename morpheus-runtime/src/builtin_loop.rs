@@ -292,6 +292,7 @@ struct LoopState<'a> {
     request_id: String,
     max_output_tokens: u64,
     temperature: Option<f32>,
+    thinking_effort: Option<String>,
     full_system: String,
     shaped_system: String,
     active_tools: Vec<ToolDefinition>,
@@ -343,6 +344,7 @@ impl<'a> LoopState<'a> {
             request_id: request.ctx.request_id.clone(),
             max_output_tokens: request.max_output_tokens,
             temperature: request.temperature,
+            thinking_effort: request.ctx.thinking_effort.clone(),
             full_system,
             shaped_system,
             active_tools: active,
@@ -369,6 +371,7 @@ impl<'a> LoopState<'a> {
             tools: self.active_tools.clone(),
             max_tokens: self.max_output_tokens,
             temperature: self.temperature,
+            thinking_effort: self.thinking_effort.clone(),
         };
         let shaped_bytes = request_bytes(&request)?;
         let prefix_bytes = shaped_bytes.len() as u64;
@@ -436,6 +439,7 @@ impl<'a> LoopState<'a> {
         ctx.elidable_tokens = plan.elidable_tokens;
         ctx.tool_strip_tokens = plan.tool_strip_tokens;
         ctx.prompt_strip_tokens = plan.prompt_strip_tokens;
+        ctx.thinking_effort = self.thinking_effort.clone();
         ctx
     }
 
