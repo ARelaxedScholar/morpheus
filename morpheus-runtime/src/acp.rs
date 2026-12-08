@@ -355,6 +355,51 @@ impl AcpSession {
         }
     }
 
+    /// Best-effort model switch for the live session.
+    ///
+    /// Sends the standard ACP `session/set_model` request and reads until its
+    /// response arrives. Returns `true` when the agent acknowledged the switch,
+    /// and `false` when it returned a JSON-RPC error (for example
+    /// method-not-found). A failure is never fatal: the session stays warm and
+    /// subsequent [`Self::prompt_streaming`] turns keep working.
+    pub fn set_model(&mut self, model: &str) -> bool {
+        let id = self.next_id;
+        self.next_id += 1;
+        let session_id = self.session_id.clone();
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/set_model",
+            "params": {
+                "sessionId": session_id,
+                "modelId": model,
+            },
+        });
+        if self.send(&message).is_err() {
+            return false;
+        }
+
+        loop {
+            match self.next_event() {
+                Ok(Some(event)) => {
+                    if response_id(&event) == Some(id) {
+                        return event.get("result").is_some() && event.get("error").is_none();
+                    }
+                    // Answer any server-to-client request so the agent cannot
+                    // stall waiting on us.
+                    if let Some(method_name) = event.get("method").and_then(Value::as_str) {
+                        if event.get("id").is_some()
+                            && self.answer_server_request(&event, method_name).is_err()
+                        {
+                            return false;
+                        }
+                    }
+                }
+                Ok(None) | Err(_) => return false,
+            }
+        }
+    }
+
     /// The ACP session id established by `session/new`.
     pub fn session_id(&self) -> &str {
         &self.session_id
@@ -1030,6 +1075,73 @@ for raw in sys.stdin:
         script
     }
 
+    /// A mock that accepts `session/set_model` for `good-model` and answers
+    /// every other model with JSON-RPC method-not-found.
+    fn write_set_model_mock(dir: &Path) -> PathBuf {
+        let script = dir.join("mock_set_model_acp.py");
+        let source = r#"#!/usr/bin/env python3
+import json
+import sys
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def session_update(text):
+    emit({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess_model",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+            },
+        },
+    })
+
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        message = json.loads(raw)
+    except ValueError:
+        continue
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}},
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": "sess_model"}})
+    elif method == "session/set_model":
+        model = message.get("params", {}).get("modelId")
+        if model == "good-model":
+            emit({"jsonrpc": "2.0", "id": request_id, "result": {}})
+        else:
+            emit({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": "method not found"},
+            })
+    elif method == "session/prompt":
+        session_update("still here")
+        emit({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script, source).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        script
+    }
+
     fn reported_pid(text: &str) -> u32 {
         text.split("pid=")
             .nth(1)
@@ -1187,6 +1299,33 @@ for raw in sys.stdin:
             !pid_path.exists(),
             "dropping AcpSession must terminate and reap the child process"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_set_model_is_best_effort_and_keeps_the_session_alive() {
+        let dir = crate::test_support::temp_dir("acp-set-model");
+        let script = write_set_model_mock(&dir);
+
+        let mut session = AcpSession::spawn(script.to_str().unwrap(), &[], &dir).unwrap();
+        assert!(session.set_model("good-model"), "acknowledged switch is true");
+        assert!(
+            !session.set_model("bad-model"),
+            "a JSON-RPC error is reported as false, not a fatal error"
+        );
+        assert!(session.is_alive(), "a rejected switch must not break the session");
+
+        // The session must still serve a prompt turn after the failed switch.
+        let mut chunks: Vec<String> = Vec::new();
+        let text = session
+            .prompt_streaming("after the switch", |chunk| {
+                chunks.push(chunk.to_string())
+            })
+            .unwrap();
+        assert_eq!(text, "still here");
+        assert_eq!(chunks, vec!["still here".to_string()]);
+
+        drop(session);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

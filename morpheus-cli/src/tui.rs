@@ -635,6 +635,8 @@ struct TuiPrefs {
     harness: Option<String>,
     model: Option<String>,
     model_tier: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
     role: Option<String>,
     theme: Option<String>,
     freehand: Option<bool>,
@@ -708,6 +710,7 @@ struct TuiState {
     live_text: String,
     live_status: Option<String>,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
+    cli_session: Arc<Mutex<Option<(String, String)>>>,
     input: String,
     cursor: usize,
     pasted_blocks: Vec<PastedBlock>,
@@ -769,9 +772,20 @@ impl TuiState {
         let spec = adapter_for(&resolved_harness)?;
         let mark = engine.latest_mark_state()?;
 
-        let (model, model_tier) = if let Some(saved_model) = prefs.model.clone().filter(|_| {
-            prefs.harness.as_deref().and_then(|h| adapter_for(h).ok()).map(|s| s.name) == Some(spec.name)
-        }) {
+        let same_saved_harness = prefs
+            .harness
+            .as_deref()
+            .and_then(|h| adapter_for(h).ok())
+            .map(|s| s.name)
+            == Some(spec.name);
+        let provider = provider.or_else(|| {
+            if same_saved_harness {
+                prefs.provider.clone()
+            } else {
+                None
+            }
+        });
+        let (model, model_tier) = if let Some(saved_model) = prefs.model.clone().filter(|_| same_saved_harness) {
             let tier = match prefs.model_tier.as_deref() {
                 Some("lower") => ModelTier::Lower,
                 Some("frontier") => ModelTier::Frontier,
@@ -823,6 +837,7 @@ impl TuiState {
             live_text: String::new(),
             live_status: None,
             warm_acp: Arc::new(Mutex::new(None)),
+            cli_session: Arc::new(Mutex::new(None)),
             input: String::new(),
             cursor: 0,
             pasted_blocks: Vec::new(),
@@ -1021,12 +1036,19 @@ impl TuiState {
             harness: Some(self.harness.clone()),
             model: Some(self.model.clone()),
             model_tier: Some(theme::model_tier_label(self.model_tier).to_string()),
+            provider: self.provider.clone(),
             role: Some(self.role.clone()),
             theme: Some(self.palette.name.clone()),
             freehand: self.freehand_override.map(|fh| fh == FreehandMode::On),
             thinking: self.thinking_level.clone(),
         };
         prefs.save();
+    }
+
+    fn reset_cli_session(&self) {
+        if let Ok(mut guard) = self.cli_session.lock() {
+            *guard = None;
+        }
     }
 
     fn cycle_thinking(&mut self) {
@@ -1281,6 +1303,7 @@ impl TuiState {
                 self.entries.clear();
                 self.scroll = 0;
                 self.auto_scroll = true;
+                self.reset_cli_session();
             }
             "inspect" | "inspector" => {
                 self.show_inspector = match rest.first().copied() {
@@ -1402,6 +1425,7 @@ impl TuiState {
                 let Some(target) = rest.first() else {
                     let list = HARNESS_REGISTRY
                         .iter()
+                        .filter(|h| h.name != "hashmal-py")
                         .map(|h| h.name)
                         .collect::<Vec<_>>()
                         .join(" · ");
@@ -1451,6 +1475,7 @@ impl TuiState {
                         self.provider = Some(prov);
                     }
                 }
+                self.reset_cli_session();
                 self.save_prefs();
                 self.push_system(
                     if handoff_note.is_empty() {
@@ -1462,7 +1487,7 @@ impl TuiState {
                         "{} -> {} ({})\nmodel   {} ({}) · {} models available via /model{handoff_note}",
                         from,
                         theme::harness_display(&self.harness),
-                        adapter_tier_label(self.adapter_tier),
+                        execution_mode_label(&self.harness),
                         self.model,
                         theme::model_tier_label(self.model_tier),
                         models.len(),
@@ -1512,7 +1537,17 @@ impl TuiState {
                 self.freehand_override = Some(next);
                 self.save_prefs();
                 if next == FreehandMode::On {
-                    if self.model_tier == ModelTier::Lower {
+                    if !harness_supports_freehand_in_tui(&self.harness) {
+                        self.push_system(
+                            "freehand on (harness warning)",
+                            format!(
+                                "✋ freehand requires wire-level tool collapse (built-in morpheus harness).\nCurrent harness {} ({}) does not support freehand and will refuse turns until you /freehand off or switch to morpheus.",
+                                theme::harness_display(&self.harness),
+                                execution_mode_label(&self.harness),
+                            ),
+                            SystemTone::Warning,
+                        );
+                    } else if self.model_tier == ModelTier::Lower {
                         self.push_system(
                             "freehand on (tier warning)",
                             format!(
@@ -1601,7 +1636,7 @@ impl TuiState {
                             self.dir.display(),
                             self.role,
                             theme::harness_display(&self.harness),
-                            adapter_tier_label(self.adapter_tier),
+                            execution_mode_label(&self.harness),
                             self.model,
                             theme::model_tier_label(self.model_tier),
                             self.fuel,
@@ -1857,6 +1892,7 @@ impl TuiState {
         if let Some(prov) = choice.provider {
             self.provider = Some(prov);
         }
+        self.reset_cli_session();
         self.save_prefs();
 
         let title = if harness_changed {
@@ -1875,7 +1911,7 @@ impl TuiState {
                 self.harness,
                 self.model,
                 theme::model_tier_label(self.model_tier),
-                adapter_tier_label(self.adapter_tier),
+                execution_mode_label(&self.harness),
                 choice.source
             ),
             SystemTone::Success,
@@ -1885,6 +1921,10 @@ impl TuiState {
     fn apply_resume_session(&mut self, session: ResumableSession) {
         if session.source == SessionSource::MorpheusTab {
             self.tab = session.id.clone();
+            self.entries.clear();
+            self.scroll = 0;
+            self.auto_scroll = true;
+            self.reset_cli_session();
             self.refresh_meta();
             let summary = if let Ok(engine) = self.open_engine() {
                 let rows = engine.ledger().rows().unwrap_or_default();
@@ -1985,6 +2025,7 @@ impl TuiState {
         let dry_run = self.dry_run;
         let fuel = self.fuel;
         let warm_acp = Arc::clone(&self.warm_acp);
+        let cli_session = Arc::clone(&self.cli_session);
 
         std::thread::spawn(move || {
             let result = execute_worker(
@@ -2003,6 +2044,7 @@ impl TuiState {
                 fuel,
                 &effective_prompt,
                 warm_acp,
+                cli_session,
                 tx.clone(),
             );
             let _ = tx.send(WorkerMsg::Finished(Box::new(result)));
@@ -2027,6 +2069,7 @@ fn execute_worker(
     current_fuel: u64,
     prompt: &str,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
+    cli_session: Arc<Mutex<Option<(String, String)>>>,
     tx: Sender<WorkerMsg>,
 ) -> WorkerResult {
     let engine = match MorpheusEngine::open(dir, host, tab) {
@@ -2058,7 +2101,7 @@ fn execute_worker(
     // unsupported axes are refused honestly.
     let is_native_cli_path = spec.name != "morpheus" && spec.cli.is_some();
     if spec.tier == AdapterTier::NativeCli || is_native_cli_path {
-        let caps = if is_native_cli_path && !matches!(spec.name, "reasonix") {
+        let caps = if is_native_cli_path && (dry_run || !matches!(spec.name, "reasonix")) {
             morpheus_core::AdapterCapabilities {
                 supports_freehand: false,
                 supports_handle_receipts: false,
@@ -2262,6 +2305,14 @@ fn execute_worker(
         let Some(warm) = guard.as_mut() else {
             return WorkerResult::Error("warm acp session unavailable".into());
         };
+        let mut agy_model_note: Option<&'static str> = None;
+        if spec.name == "agy"
+            && needs_spawn
+            && !ctx.model.is_empty()
+            && !warm.session.set_model(&ctx.model)
+        {
+            agy_model_note = Some("model:agy-default");
+        }
         let stream_tx = tx.clone();
         match warm.session.prompt_streaming(prompt, |chunk| {
             let _ = stream_tx.send(WorkerMsg::TextChunk(chunk.to_string()));
@@ -2269,13 +2320,17 @@ fn execute_worker(
             Ok(text) => {
                 let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
                 let seq = last_seq(&engine);
-                let footer = format!(
+                let mut footer = format!(
                     "ok · {} · {:.1}s · fuel {} · seq {}",
                     warm_label,
                     started.elapsed().as_secs_f64(),
                     metrics.next_fuel,
                     seq,
                 );
+                if let Some(note) = agy_model_note {
+                    footer.push_str(" · ");
+                    footer.push_str(note);
+                }
                 let final_text = if text.trim().is_empty() {
                     "(no output)".to_string()
                 } else {
@@ -2297,8 +2352,34 @@ fn execute_worker(
         }
     }
 
+    let existing_sid = cli_session
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|(h, _)| h == spec.name).map(|(_, id)| id.clone()));
     let started = Instant::now();
-    match engine.run_native_cli(&ctx, grant, spec.name, prompt, &allowed_tools, dir) {
+    let stream_tx = tx.clone();
+    let sid_store = Arc::clone(&cli_session);
+    let harness_owned = spec.name.to_string();
+    match engine.run_native_cli_streaming(
+        &ctx,
+        grant,
+        spec.name,
+        prompt,
+        &allowed_tools,
+        dir,
+        existing_sid.as_deref(),
+        |line| {
+            if let Some(sid) = extract_cli_session_id(line) {
+                if let Ok(mut g) = sid_store.lock() {
+                    *g = Some((harness_owned.clone(), sid));
+                }
+            }
+            let piece = theme::normalize_harness_output(&harness_owned, line);
+            if !piece.is_empty() {
+                let _ = stream_tx.send(WorkerMsg::TextChunk(piece));
+            }
+        },
+    ) {
         Ok(res) => {
             let stats = theme::parse_run_stats(&res.stdout);
             let normalized = theme::normalize_harness_output(spec.name, &res.stdout);
@@ -2698,7 +2779,7 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("({}) ", adapter_tier_label(state.adapter_tier)),
+            format!("({}) ", execution_mode_label(&state.harness)),
             Style::default().fg(p.muted).bg(p.surface),
         ),
         Span::styled("· ", Style::default().fg(p.muted).bg(p.surface)),
@@ -2708,25 +2789,32 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
         ),
     ];
     if let Some(lvl) = &state.thinking_level {
+        let supported = harness_supports_thinking_in_tui(&state.harness);
         left.push(Span::styled(
-            format!(" think:{lvl} "),
-            Style::default()
-                .fg(p.bg)
-                .bg(p.accent_alt)
-                .add_modifier(Modifier::BOLD),
+            if supported {
+                format!(" think:{lvl} ")
+            } else {
+                format!(" think:{lvl} (n/a) ")
+            },
+            if supported {
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.accent_alt)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.muted).bg(p.surface_alt)
+            },
         ));
         left.push(Span::styled(" ", Style::default().bg(p.surface)));
     }
     if freehand_on {
+        let freehand_warn = state.model_tier == ModelTier::Lower
+            || !harness_supports_freehand_in_tui(&state.harness);
         left.push(Span::styled(
             " ✋ freehand ",
             Style::default()
                 .fg(p.bg)
-                .bg(if state.model_tier == ModelTier::Lower {
-                    p.warning
-                } else {
-                    p.accent
-                })
+                .bg(if freehand_warn { p.warning } else { p.accent })
                 .add_modifier(Modifier::BOLD),
         ));
         left.push(Span::styled(" ", Style::default().bg(p.surface)));
@@ -3278,7 +3366,7 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
                         .add_modifier(if active { Modifier::BOLD } else { Modifier::empty() }),
                 ),
                 Span::styled(
-                    format!(" · {}", adapter_tier_label(h.tier)),
+                    format!(" · {}", execution_mode_label(h.name)),
                     Style::default().fg(p.muted),
                 ),
             ]));
@@ -3483,11 +3571,34 @@ fn role_description(role: &str) -> &'static str {
     }
 }
 
-fn adapter_tier_label(tier: AdapterTier) -> &'static str {
-    match tier {
-        AdapterTier::WireOverlay => "wire",
-        AdapterTier::NativeCli => "native",
+fn execution_mode_label(harness: &str) -> &'static str {
+    match harness {
+        "morpheus" | "builtin" => "wire",
+        "reasonix" | "agy" => "acp",
+        _ => "cli",
     }
+}
+
+fn harness_supports_freehand_in_tui(harness: &str) -> bool {
+    matches!(harness, "morpheus" | "builtin")
+}
+
+fn harness_supports_thinking_in_tui(harness: &str) -> bool {
+    matches!(harness, "morpheus" | "builtin" | "pi" | "claude" | "codex" | "opencode")
+}
+
+fn extract_cli_session_id(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    for key in ["session_id", "sessionID", "thread_id"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            return Some(s.to_string());
+        }
+    }
+    None
 }
 
 fn refusal_code(reason: RefusalReason) -> &'static str {
@@ -4095,7 +4206,7 @@ fn draw_model_picker(
                     Style::default().fg(tier_color).bg(row_bg),
                 ),
                 Span::styled(
-                    format!("  {}", adapter_tier_label(item.adapter_tier)),
+                    format!("  {}", execution_mode_label(&item.harness)),
                     Style::default().fg(p.muted).bg(row_bg),
                 ),
             ]));

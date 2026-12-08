@@ -20,7 +20,7 @@ use morpheus_core::{
     ReceiptsMode, RefusalReason, ShapedMetrics, SightPolicy, SightRequest,
 };
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -154,14 +154,16 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
         aliases: &[],
         tier: AdapterTier::NativeCli,
         capabilities: CLAUDE_CAPS,
+        // `claude -p --output-format stream-json` refuses to run without
+        // `--verbose`, and `--effort` is the documented reasoning level flag.
         cli: Some(NativeCliSpec {
             program: "claude",
             prefix_args: &["-p"],
             prompt_mode: CliPrompt::Positional,
-            suffix_args: &["--output-format", "stream-json"],
+            suffix_args: &["--output-format", "stream-json", "--verbose"],
             allowed_tools_flag: Some("--allowedTools"),
             model_flag: Some("--model"),
-            thinking_flag: None,
+            thinking_flag: Some("--effort"),
         }),
     },
     HarnessSpec {
@@ -169,9 +171,11 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
         aliases: &[],
         tier: AdapterTier::NativeCli,
         capabilities: CODEX_CAPS,
+        // `--json` makes `codex exec` emit the JSONL stream that
+        // `theme::normalize_harness_output` understands.
         cli: Some(NativeCliSpec {
             program: "codex",
-            prefix_args: &["exec"],
+            prefix_args: &["exec", "--json"],
             prompt_mode: CliPrompt::Positional,
             suffix_args: &[],
             allowed_tools_flag: None,
@@ -712,6 +716,38 @@ impl<'a> NativeCli<'a> {
         model: Option<&str>,
         thinking_effort: Option<&str>,
     ) -> Result<Command> {
+        Self::build_command_with_options(
+            spec,
+            prompt,
+            allowed_tools,
+            cwd,
+            model,
+            thinking_effort,
+            None,
+        )
+    }
+
+    /// The full command builder: model, thinking effort and optional continued
+    /// session all pass through the CLI's documented flags.
+    ///
+    /// `session_id` is deliberately opt-in: [`Self::build_command`] and
+    /// [`Self::build_command_with_effort`] pass `None`, so one-shot callers are
+    /// unaffected. When present, the documented continuation flag for the
+    /// harness is used:
+    ///
+    /// - `opencode`: `--session <sid>`
+    /// - `pi`: drops `--no-session` and passes `--session-id <sid>`
+    /// - `claude`: `--resume <sid>`
+    /// - `codex`: `exec resume --json ... <sid> <prompt>`
+    pub fn build_command_with_options(
+        spec: &HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        model: Option<&str>,
+        thinking_effort: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Command> {
         // A harness may expose an official CLI even when its primary adapter
         // tier is `wire_overlay` (e.g. `reasonix -p --output-format json`). Using
         // that documented interface is not transport interception.
@@ -719,33 +755,94 @@ impl<'a> NativeCli<'a> {
             .cli
             .ok_or_else(|| RuntimeError::Adapter(format!("{} has no official CLI", spec.name)))?;
 
-        let mut command = Command::new(cli.program);
-        command.args(cli.prefix_args);
-        command.current_dir(cwd);
-        match cli.prompt_mode {
-            CliPrompt::Positional => {
-                command.arg(prompt);
-            }
-            CliPrompt::Stdin | CliPrompt::None | CliPrompt::Acp => {}
-        }
-        command.args(cli.suffix_args);
-
-        // Pass a requested model through the CLI's documented flag. An empty
-        // model is treated exactly like an omitted one.
-        if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
-            if let Some(flag) = cli.model_flag {
-                command.arg(flag).arg(model);
-            }
-        }
-
-        // Pass a requested thinking effort through the CLI's documented flag.
-        // An empty level is treated exactly like an omitted one.
-        if let Some(effort) = thinking_effort
+        let model = model.map(str::trim).filter(|model| !model.is_empty());
+        let effort = thinking_effort
             .map(str::trim)
-            .filter(|effort| !effort.is_empty())
-        {
-            if let Some(flag) = cli.thinking_flag {
-                command.arg(flag).arg(effort);
+            .filter(|effort| !effort.is_empty());
+        let session_id = session_id
+            .map(str::trim)
+            .filter(|session_id| !session_id.is_empty());
+
+        // Start from the documented prefix, then let session continuation
+        // rewrite only the shapes the CLI documents for resuming.
+        let mut prefix: Vec<String> = cli
+            .prefix_args
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect();
+        let mut session_args: Vec<String> = Vec::new();
+        match session_id {
+            None => {}
+            Some(sid) => match spec.name {
+                "opencode" => session_args.extend(["--session".to_string(), sid.to_string()]),
+                "pi" => {
+                    prefix.retain(|arg| arg != "--no-session");
+                    session_args.extend(["--session-id".to_string(), sid.to_string()]);
+                }
+                "claude" => session_args.extend(["--resume".to_string(), sid.to_string()]),
+                "codex" => {
+                    if let Some(position) = prefix.iter().position(|arg| arg == "exec") {
+                        prefix.insert(position + 1, "resume".to_string());
+                    }
+                }
+                // No documented continuation flag: behave like a fresh run.
+                _ => {}
+            },
+        }
+
+        // `opencode run --model` accepts `provider/model#variant`; fold a
+        // requested effort into the variant when the caller did not already
+        // choose one.
+        let model_arg = match (model, effort) {
+            (Some(model), Some(effort))
+                if spec.name == "opencode" && !model.contains('#') =>
+            {
+                Some(format!("{model}#{effort}"))
+            }
+            (Some(model), _) => Some(model.to_string()),
+            (None, _) => None,
+        };
+
+        let mut args: Vec<String> = Vec::new();
+        args.extend(prefix);
+
+        // `codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]` wants the session
+        // id and prompt as trailing positionals, after options.
+        let codex_resume = spec.name == "codex" && session_id.is_some();
+        if codex_resume {
+            if let (Some(flag), Some(model)) = (cli.model_flag, model_arg.as_deref()) {
+                args.extend([flag.to_string(), model.to_string()]);
+            }
+            if let Some(effort) = effort {
+                args.extend(["-c".to_string(), format!("model_reasoning_effort={effort}")]);
+            }
+            if let Some(sid) = session_id {
+                args.push(sid.to_string());
+            }
+            if cli.prompt_mode == CliPrompt::Positional {
+                args.push(prompt.to_string());
+            }
+            args.extend(cli.suffix_args.iter().map(|arg| (*arg).to_string()));
+        } else {
+            args.extend(session_args);
+            if cli.prompt_mode == CliPrompt::Positional {
+                args.push(prompt.to_string());
+            }
+            args.extend(cli.suffix_args.iter().map(|arg| (*arg).to_string()));
+
+            // Pass a requested model through the CLI's documented flag.
+            if let (Some(flag), Some(model)) = (cli.model_flag, model_arg.as_deref()) {
+                args.extend([flag.to_string(), model.to_string()]);
+            }
+
+            // Pass a requested thinking effort through the documented flag.
+            // codex has no thinking flag; it takes a config override instead.
+            if let Some(effort) = effort {
+                if spec.name == "codex" {
+                    args.extend(["-c".to_string(), format!("model_reasoning_effort={effort}")]);
+                } else if let Some(flag) = cli.thinking_flag {
+                    args.extend([flag.to_string(), effort.to_string()]);
+                }
             }
         }
 
@@ -759,8 +856,12 @@ impl<'a> NativeCli<'a> {
                     ),
                 )
             })?;
-            command.arg(flag).arg(allowed_tools.join(","));
+            args.extend([flag.to_string(), allowed_tools.join(",")]);
         }
+
+        let mut command = Command::new(cli.program);
+        command.args(args);
+        command.current_dir(cwd);
         Ok(command)
     }
 
@@ -937,6 +1038,166 @@ impl<'a> NativeCli<'a> {
             status_code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            metrics,
+        })
+    }
+
+    /// Gate, then run the official CLI while streaming every stdout line to
+    /// `on_stdout_line` as it arrives.
+    ///
+    /// This mirrors [`Self::run`] exactly — same sight gate, same ledger rows,
+    /// same result — but reads stdout line by line instead of buffering it
+    /// until the child exits. stderr is still drained on a background thread so
+    /// a chatty harness can never fill the pipe and deadlock.
+    ///
+    /// `session_id` (when present) continues a documented external CLI session
+    /// through the harness's own resume flag; see
+    /// [`Self::build_command_with_options`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streaming<F>(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        spec: &'static HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        current_epoch: u64,
+        session_id: Option<&str>,
+        mut on_stdout_line: F,
+    ) -> Result<NativeCliResult>
+    where
+        F: FnMut(&str),
+    {
+        let metrics = match evaluate(ctx, grant, spec, current_epoch)? {
+            Ok(metrics) => metrics,
+            Err(reason) => {
+                let detail = format!(
+                    "{reason:?} while invoking native CLI {} for {}",
+                    spec.name, ctx.request_id
+                );
+                record_refusal(self.ledger, ctx, reason, &detail)?;
+                return Err(RuntimeError::refusal(reason, detail));
+            }
+        };
+
+        let mut command = Self::build_command_with_options(
+            spec,
+            prompt,
+            allowed_tools,
+            cwd,
+            Some(ctx.model.as_str()),
+            ctx.thinking_effort.as_deref(),
+            session_id,
+        )?;
+        let stdin_piped = spec
+            .cli
+            .map(|cli| cli.prompt_mode == CliPrompt::Stdin)
+            .unwrap_or(false);
+        command
+            .stdin(if stdin_piped {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let shape = ShapeAccounting {
+            prefix_bytes: prompt.len() as u64,
+            prefix_tokens: metrics.output_prefix_tokens,
+            tools_count: allowed_tools.len() as u64,
+            tools_bytes: allowed_tools.iter().map(|t| t.len() as u64).sum(),
+            request_sha256: sha256_hex(prompt.as_bytes()),
+        };
+        self.ledger.append(LedgerRow::request_shaped(
+            ctx.request_id.clone(),
+            ctx.harness.clone(),
+            ctx.route(),
+            PolicySnapshot::from_axes(&ctx.policy),
+            shape,
+        ))?;
+
+        // ACP is a JSON-RPC conversation, not a line stream of assistant text.
+        // Run the normal ACP turn, then replay its text line by line so callers
+        // get the callback without a second code path.
+        if spec.cli.map(|cli| cli.prompt_mode) == Some(CliPrompt::Acp) {
+            let program = command.get_program().to_string_lossy().into_owned();
+            let args: Vec<String> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let acp =
+                crate::acp::run_acp_prompt(&program, &args, cwd, prompt, &ctx.request_id, metrics)?;
+            for line in acp.text.lines() {
+                on_stdout_line(line);
+            }
+            self.ledger.append(LedgerRow::response_observed(
+                ctx.request_id.clone(),
+                ctx.harness.clone(),
+                1,
+            ))?;
+            return Ok(NativeCliResult {
+                request_id: ctx.request_id.clone(),
+                status_code: acp.status_code,
+                stdout: acp.text,
+                stderr: acp.stderr,
+                metrics,
+            });
+        }
+
+        let mut child = command
+            .spawn()
+            .map_err(|e| RuntimeError::Adapter(format!("spawn {}: {e}", spec.name)))?;
+        if stdin_piped {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(prompt.as_bytes())?;
+            }
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RuntimeError::Adapter(format!("{} has no stdout pipe", spec.name)))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| RuntimeError::Adapter(format!("{} has no stderr pipe", spec.name)))?;
+
+        // Drain stderr concurrently so a chatty harness can never fill the pipe
+        // and deadlock the turn.
+        let stderr_handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut text = String::new();
+            let _ = reader.read_to_string(&mut text);
+            text
+        });
+
+        let mut collected = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line =
+                line.map_err(|e| RuntimeError::Adapter(format!("read {} stdout: {e}", spec.name)))?;
+            on_stdout_line(&line);
+            collected.push_str(&line);
+            collected.push('\n');
+        }
+
+        let status = child
+            .wait()
+            .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?;
+        let stderr = stderr_handle.join().unwrap_or_default();
+
+        self.ledger.append(LedgerRow::response_observed(
+            ctx.request_id.clone(),
+            ctx.harness.clone(),
+            1,
+        ))?;
+
+        Ok(NativeCliResult {
+            request_id: ctx.request_id.clone(),
+            status_code: status.code(),
+            stdout: collected,
+            stderr,
             metrics,
         })
     }
@@ -1271,8 +1532,7 @@ mod tests {
         let position = args.iter().position(|arg| arg == "--effort").unwrap();
         assert_eq!(args[position + 1], "high");
 
-        // A harness without a documented thinking flag ignores the level
-        // instead of inventing an interface.
+        // claude documents `--effort` for the same purpose.
         let claude = NativeCli::build_command_with_effort(
             harness_spec("claude").unwrap(),
             "prompt",
@@ -1286,7 +1546,233 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
+        let position = args.iter().position(|arg| arg == "--effort").unwrap();
+        assert_eq!(args[position + 1], "high");
         assert!(!args.iter().any(|arg| arg == "--thinking"));
+        assert!(args.iter().any(|arg| arg == "--verbose"));
+    }
+
+    fn args_of(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn claude_command_uses_verbose_stream_json_and_effort() {
+        let cwd = PathBuf::from("/tmp");
+        let command = NativeCli::build_command_with_effort(
+            harness_spec("claude").unwrap(),
+            "do the thing",
+            &[],
+            &cwd,
+            Some("claude-opus"),
+            Some("high"),
+        )
+        .unwrap();
+        let args = args_of(&command);
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "do the thing",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--model",
+                "claude-opus",
+                "--effort",
+                "high"
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_command_uses_json_and_reasoning_config() {
+        let cwd = PathBuf::from("/tmp");
+        let command = NativeCli::build_command_with_effort(
+            harness_spec("codex").unwrap(),
+            "do the thing",
+            &[],
+            &cwd,
+            Some("gpt-5.4"),
+            Some("high"),
+        )
+        .unwrap();
+        let args = args_of(&command);
+        assert_eq!(
+            args,
+            vec![
+                "exec",
+                "--json",
+                "do the thing",
+                "-m",
+                "gpt-5.4",
+                "-c",
+                "model_reasoning_effort=high"
+            ]
+        );
+
+        // Continuation uses `codex exec resume --json ... <sid> <prompt>`.
+        let resumed = NativeCli::build_command_with_options(
+            harness_spec("codex").unwrap(),
+            "next turn",
+            &[],
+            &cwd,
+            Some("gpt-5.4"),
+            Some("high"),
+            Some("sess_123"),
+        )
+        .unwrap();
+        let args = args_of(&resumed);
+        assert_eq!(
+            args,
+            vec![
+                "exec",
+                "resume",
+                "--json",
+                "-m",
+                "gpt-5.4",
+                "-c",
+                "model_reasoning_effort=high",
+                "sess_123",
+                "next turn"
+            ]
+        );
+    }
+
+    #[test]
+    fn opencode_folds_effort_into_model_variant_and_continues_session() {
+        let cwd = PathBuf::from("/tmp");
+        let command = NativeCli::build_command_with_options(
+            harness_spec("opencode").unwrap(),
+            "next turn",
+            &[],
+            &cwd,
+            Some("provider/model"),
+            Some("high"),
+            Some("sess_abc"),
+        )
+        .unwrap();
+        let args = args_of(&command);
+        assert_eq!(
+            args,
+            vec![
+                "run",
+                "--format",
+                "json",
+                "--auto",
+                "--archived",
+                "--session",
+                "sess_abc",
+                "next turn",
+                "-m",
+                "provider/model#high"
+            ]
+        );
+
+        // An explicit variant is never overwritten.
+        let explicit = NativeCli::build_command_with_options(
+            harness_spec("opencode").unwrap(),
+            "prompt",
+            &[],
+            &cwd,
+            Some("provider/model#low"),
+            Some("high"),
+            None,
+        )
+        .unwrap();
+        let args = args_of(&explicit);
+        let position = args.iter().position(|arg| arg == "-m").unwrap();
+        assert_eq!(args[position + 1], "provider/model#low");
+    }
+
+    #[test]
+    fn pi_session_continuation_drops_no_session() {
+        let cwd = PathBuf::from("/tmp");
+        let command = NativeCli::build_command_with_options(
+            harness_spec("pi").unwrap(),
+            "next turn",
+            &[],
+            &cwd,
+            None,
+            None,
+            Some("sess_pi"),
+        )
+        .unwrap();
+        let args = args_of(&command);
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "--mode",
+                "json",
+                "--session-id",
+                "sess_pi",
+                "next turn"
+            ]
+        );
+        assert!(!args.iter().any(|arg| arg == "--no-session"));
+    }
+
+    #[test]
+    fn run_streaming_invokes_callback_per_stdout_line() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("adapter-streaming");
+        let script = dir.join("fake_stream.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'a\\nb\\n'\n").unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let program: &'static str =
+            Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+        let spec: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+            name: "fake",
+            aliases: &[],
+            tier: AdapterTier::NativeCli,
+            capabilities: CODEX_CAPS,
+            cli: Some(NativeCliSpec {
+                program,
+                prefix_args: &[],
+                prompt_mode: CliPrompt::Positional,
+                suffix_args: &[],
+                allowed_tools_flag: None,
+                model_flag: None,
+                thinking_flag: None,
+            }),
+        }));
+
+        let ledger = SightLedger::open(dir.join("logs"), "h", "t").unwrap();
+        let cli = NativeCli::new(&ledger);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        ctx.harness = "fake".into();
+
+        let mut lines: Vec<String> = Vec::new();
+        let result = cli
+            .run_streaming(
+                &ctx,
+                full_grant(7),
+                spec,
+                "ignored",
+                &[],
+                &dir,
+                7u64,
+                None,
+                |line| lines.push(line.to_string()),
+            )
+            .unwrap();
+
+        assert_eq!(lines, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(result.stdout, "a\nb\n");
+        assert_eq!(result.status_code, Some(0));
+        let rows = ledger.rows().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, crate::ledger::RowKind::RequestShaped);
+        assert_eq!(rows[1].kind, crate::ledger::RowKind::ResponseObserved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1314,6 +1800,7 @@ mod tests {
                 "do the thing",
                 "--output-format",
                 "stream-json",
+                "--verbose",
                 "--allowedTools",
                 "Bash,Read"
             ]
@@ -1324,7 +1811,7 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args, vec!["exec", "prompt"]);
+        assert_eq!(args, vec!["exec", "--json", "prompt"]);
 
         let agy = NativeCli::build_command(spec("agy"), "prompt", &[], &cwd, None).unwrap();
         let args: Vec<String> = agy

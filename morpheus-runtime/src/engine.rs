@@ -317,6 +317,41 @@ impl MorpheusEngine {
         )
     }
 
+    /// Gate and run an official native CLI while streaming each stdout line to
+    /// `on_stdout_line` as it arrives.
+    ///
+    /// `session_id` continues a documented external CLI session through the
+    /// harness's own resume flag; pass `None` for a fresh run. Ledger rows and
+    /// the sight gate are identical to [`Self::run_native_cli`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_native_cli_streaming<F>(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        harness: &str,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: impl AsRef<Path>,
+        session_id: Option<&str>,
+        on_stdout_line: F,
+    ) -> Result<NativeCliResult>
+    where
+        F: FnMut(&str),
+    {
+        let spec = adapter_for(harness)?;
+        NativeCli::new(&self.ledger).run_streaming(
+            ctx,
+            grant,
+            spec,
+            prompt,
+            allowed_tools,
+            cwd.as_ref(),
+            self.policy_epoch,
+            session_id,
+            on_stdout_line,
+        )
+    }
+
     /// Gate and build the official native CLI command without spawning it.
     #[allow(clippy::too_many_arguments)]
     pub fn preview_native_cli(
