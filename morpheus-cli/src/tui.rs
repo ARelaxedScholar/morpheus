@@ -1379,17 +1379,10 @@ impl TuiState {
                 match self.open_engine().and_then(|e| Ok(e.profile(role)?.clone())) {
                     Ok(profile) => {
                         self.role = profile.role.clone();
-                        self.harness = profile.harness.clone();
                         self.fuel = profile.max_fuel;
                         self.max_fuel = profile.max_fuel;
-                        if let Some(m) = default_model_for_harness(&self.harness) {
-                            self.model = m.id;
-                            self.model_tier = m.tier;
-                        } else {
-                            self.model_tier = profile.model_tier();
-                            self.model = profile.model;
-                        }
                         self.refresh_meta();
+                        self.save_prefs();
                         self.push_system(
                             "role switched",
                             format!(
@@ -1458,6 +1451,7 @@ impl TuiState {
                         self.provider = Some(prov);
                     }
                 }
+                self.save_prefs();
                 self.push_system(
                     if handoff_note.is_empty() {
                         "harness switched"
