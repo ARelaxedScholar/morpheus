@@ -255,6 +255,8 @@ fn fs_texture(in: TexturedOut) -> @location(0) vec4f {
 struct GlowOut {
   @builtin(position) pos: vec4f,
   @location(0) local: vec2f,
+  @location(1) kind: f32,
+  @location(2) pupil: vec2f,
 };
 
 @vertex
@@ -262,20 +264,66 @@ fn vs_eye_glow(
   @builtin(vertex_index) vi: u32,
   @builtin(instance_index) ii: u32,
 ) -> GlowOut {
+  let c = quad_corner(vi);
+  var o: GlowOut;
+  if (ii == 2u) {
+    // Chest eye concentric iris + pentachoron-tracking pupil clipped to almond socket
+    let gx = EU.origin.x + EU.origin.z;
+    let gy = EU.origin.y + EU.origin.w + 0.525 * EU.res.z;
+    let halfW = 0.088 * EU.res.z;
+    let halfH = 0.162 * EU.res.z;
+    let px = vec2f(gx + c.x * halfW, gy + c.y * halfH);
+    o.pos = vec4f(to_ndc(px), 0.0, 1.0);
+    o.local = c;
+    o.kind = 1.0;
+    o.pupil = vec2f(EU.extra.y / max(halfW, 1.0), EU.extra.z / max(halfH, 1.0));
+    return o;
+  }
   let fx = EU.origin.x + EU.face.x;
   let fy = EU.origin.y + EU.face.y + 0.222 * EU.res.z;
   let sep = 0.039 * EU.res.z;
   let radius = 0.026 * EU.res.z * 2.35;
-  let c = quad_corner(vi);
   let px = vec2f(fx + select(-sep, sep, ii == 1u), fy) + c * radius;
-  var o: GlowOut;
   o.pos = vec4f(to_ndc(px), 0.0, 1.0);
   o.local = c;
+  o.kind = 0.0;
+  o.pupil = vec2f(0.0);
   return o;
 }
 
 @fragment
 fn fs_eye_glow(in: GlowOut) -> @location(0) vec4f {
+  if (in.kind > 0.5) {
+    // Vertical almond mask matching quadraticCurveTo(+-0.088*S, gy) -> (0, +-0.162*S)
+    let ax = abs(in.local.x);
+    let ay = abs(in.local.y);
+    let maxX = max(0.0, (1.0 - ay * ay) * 0.50);
+    if (ax > maxX) {
+      discard;
+    }
+    let pulse = 0.88 + 0.12 * sin(EU.res.w * 1.8);
+    // Aspect-corrected offset from tracking pupil in units of S
+    let dp = vec2f((in.local.x - in.pupil.x) * 0.088, (in.local.y - in.pupil.y) * 0.162);
+    let r = length(dp);
+    let glow = exp(-r * r / (0.032 * 0.032)) * 0.42 * pulse;
+    var ring = 0.0;
+    for (var i: i32 = 1; i <= 4; i++) {
+      let ri = f32(i) * 0.0155;
+      let d = abs(r - ri);
+      let w = smoothstep(0.0026, 0.0004, d);
+      ring += w * select(0.28 - f32(i) * 0.045, 0.56, i == 1);
+    }
+    // Dark slit pupil cutout + bright glint
+    let slit = length(vec2f(dp.x / 0.0068, dp.y / 0.0145));
+    let slitMask = smoothstep(0.75, 1.15, slit);
+    let glint = smoothstep(0.0040, 0.0008, length(dp - vec2f(0.0022, -0.0038))) * 0.88 * pulse;
+    let acid = vec3f(231.0, 246.0, 59.0) / 255.0;
+    let lav = vec3f(196.0, 181.0, 253.0) / 255.0;
+    let col = mix(lav, acid, smoothstep(0.034, 0.008, r)) * (glow + ring * pulse) * slitMask
+            + vec3f(0.97, 1.0, 0.74) * glint;
+    let a = clamp((glow + ring * pulse) * slitMask + glint, 0.0, 1.0);
+    return vec4f(col, a);
+  }
   let d2 = dot(in.local, in.local);
   let mask = exp(-d2 * 4.0);
   let pulse = 0.5 + 0.5 * sin(EU.res.w * 2.1);
@@ -1286,8 +1334,8 @@ export async function createGpuScene(config) {
       entityUniform[14] = f.glowX;
       entityUniform[15] = f.glowY;
       entityUniform[16] = 0;
-      entityUniform[17] = 0;
-      entityUniform[18] = 0;
+      entityUniform[17] = f.chestPupilDx || 0;
+      entityUniform[18] = f.chestPupilDy || 0;
       entityUniform[19] = 0;
       device.queue.writeBuffer(entityUniformVeil, 0, entityUniform);
       entityUniform[16] = 1;
@@ -1365,7 +1413,7 @@ export async function createGpuScene(config) {
       entityPass.draw(6);
 
       entityPass.setPipeline(eyeGlowPipe);
-      entityPass.draw(6, 2);
+      entityPass.draw(6, 3);
 
       entityPass.setPipeline(entityParticlePipe);
       entityPass.setVertexBuffer(0, particleBuf);

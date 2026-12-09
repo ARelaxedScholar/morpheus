@@ -244,20 +244,20 @@
   // ---- Pre-seeded Cosmic Entity (FMAB Truth + Orb Framing) Geometry ----
   // 12 graceful, asymmetrical rising ink-wash wisps radiating behind the entity
   const TENDRILS = [
-    // Left plumes (softer organic upward/outward drift, varied lengths & widths)
-    { side: -1, ox: -0.052, oy: 0.36, ang: -2.28, len: 0.34, w: 0.020, amp: 0.058, freq: 1.15, spd: 0.28, ph: 0.4, curl: 0.72 },
-    { side: -1, ox: -0.092, oy: 0.42, ang: -2.62, len: 0.44, w: 0.026, amp: 0.068, freq: 1.00, spd: 0.24, ph: 1.8, curl: -0.58 },
-    { side: -1, ox: -0.135, oy: 0.49, ang: -2.92, len: 0.48, w: 0.028, amp: 0.072, freq: 0.92, spd: 0.21, ph: 3.1, curl: 0.65 },
-    { side: -1, ox: -0.170, oy: 0.57, ang: 2.94,  len: 0.39, w: 0.021, amp: 0.052, freq: 1.10, spd: 0.26, ph: 4.5, curl: -0.52 },
-    { side: -1, ox: -0.080, oy: 0.31, ang: -1.96, len: 0.28, w: 0.013, amp: 0.044, freq: 1.30, spd: 0.32, ph: 2.3, curl: 0.78 },
-    { side: -1, ox: -0.195, oy: 0.64, ang: 2.66,  len: 0.30, w: 0.015, amp: 0.042, freq: 1.05, spd: 0.23, ph: 5.4, curl: -0.46 },
+    // Left plumes (commanding organic upward/outward reach, varied lengths & lush tapered widths)
+    { side: -1, ox: -0.052, oy: 0.36, ang: -2.28, len: 0.43, w: 0.027, amp: 0.068, freq: 1.15, spd: 0.28, ph: 0.4, curl: 0.72 },
+    { side: -1, ox: -0.092, oy: 0.42, ang: -2.62, len: 0.55, w: 0.035, amp: 0.080, freq: 1.00, spd: 0.24, ph: 1.8, curl: -0.58 },
+    { side: -1, ox: -0.135, oy: 0.49, ang: -2.92, len: 0.60, w: 0.038, amp: 0.085, freq: 0.92, spd: 0.21, ph: 3.1, curl: 0.65 },
+    { side: -1, ox: -0.170, oy: 0.57, ang: 2.94,  len: 0.49, w: 0.028, amp: 0.062, freq: 1.10, spd: 0.26, ph: 4.5, curl: -0.52 },
+    { side: -1, ox: -0.080, oy: 0.31, ang: -1.96, len: 0.36, w: 0.019, amp: 0.052, freq: 1.30, spd: 0.32, ph: 2.3, curl: 0.78 },
+    { side: -1, ox: -0.195, oy: 0.64, ang: 2.66,  len: 0.38, w: 0.021, amp: 0.050, freq: 1.05, spd: 0.23, ph: 5.4, curl: -0.46 },
     // Right plumes (asymmetric counterpoint)
-    { side: 1, ox: 0.052, oy: 0.36, ang: -0.86, len: 0.33, w: 0.020, amp: 0.056, freq: 1.12, spd: 0.27, ph: 1.1, curl: -0.70 },
-    { side: 1, ox: 0.092, oy: 0.42, ang: -0.52, len: 0.45, w: 0.026, amp: 0.066, freq: 0.98, spd: 0.23, ph: 2.7, curl: 0.60 },
-    { side: 1, ox: 0.135, oy: 0.49, ang: -0.22, len: 0.49, w: 0.028, amp: 0.070, freq: 0.95, spd: 0.20, ph: 4.0, curl: -0.64 },
-    { side: 1, ox: 0.170, oy: 0.57, ang: 0.20,  len: 0.38, w: 0.021, amp: 0.050, freq: 1.14, spd: 0.25, ph: 5.2, curl: 0.50 },
-    { side: 1, ox: 0.080, oy: 0.30, ang: -1.18, len: 0.27, w: 0.013, amp: 0.042, freq: 1.28, spd: 0.31, ph: 0.8, curl: -0.76 },
-    { side: 1, ox: 0.195, oy: 0.64, ang: 0.48,  len: 0.29, w: 0.015, amp: 0.040, freq: 1.08, spd: 0.22, ph: 3.6, curl: 0.48 },
+    { side: 1, ox: 0.052, oy: 0.36, ang: -0.86, len: 0.42, w: 0.027, amp: 0.066, freq: 1.12, spd: 0.27, ph: 1.1, curl: -0.70 },
+    { side: 1, ox: 0.092, oy: 0.42, ang: -0.52, len: 0.56, w: 0.035, amp: 0.078, freq: 0.98, spd: 0.23, ph: 2.7, curl: 0.60 },
+    { side: 1, ox: 0.135, oy: 0.49, ang: -0.22, len: 0.61, w: 0.038, amp: 0.082, freq: 0.95, spd: 0.20, ph: 4.0, curl: -0.64 },
+    { side: 1, ox: 0.170, oy: 0.57, ang: 0.20,  len: 0.48, w: 0.028, amp: 0.060, freq: 1.14, spd: 0.25, ph: 5.2, curl: 0.50 },
+    { side: 1, ox: 0.080, oy: 0.30, ang: -1.18, len: 0.35, w: 0.019, amp: 0.050, freq: 1.28, spd: 0.31, ph: 0.8, curl: -0.76 },
+    { side: 1, ox: 0.195, oy: 0.64, ang: 0.48,  len: 0.37, w: 0.021, amp: 0.048, freq: 1.08, spd: 0.22, ph: 3.6, curl: 0.48 },
   ];
 
   // Fine sculptural point-cloud rim & shoulder mist particles (matching the 3D hand's exact particle language!)
@@ -329,21 +329,57 @@
     const baseCy = isPortrait ? h * 0.045 : h * 0.015;
     const scrollShift = scroll * h * 0.08;
 
-    const yawS = Math.sin(camYaw + Math.sin(t * 0.30) * 0.022);
-    const pitchS = Math.sin(camPitch + scroll * 0.08);
+    const yawTotal = camYaw + Math.sin(t * 0.30) * 0.022;
+    const pitchTotal = camPitch + scroll * 0.08;
+    const yawS = Math.sin(yawTotal);
+    const pitchS = Math.sin(pitchTotal);
     const breathY = Math.sin(t * 0.65) * S * 0.0055;
+
+    const bodyDx = -yawS * S * 0.060;
+    const bodyDy = -pitchS * S * 0.044 - scrollShift * 0.85 + breathY;
+
+    // Project exact 3D pentachoron center onto screen space so the chest eye pupil
+    // stays hypnotically locked onto the floating 4D pentachoron at every orbit angle.
+    const px0 = -0.02;
+    const py0 = -0.17 + Math.sin(t * 1.25) * 0.020 + scroll * 0.04;
+    const pz0 = 0.50;
+    const rX = px0;
+    const rY = py0 + 0.22;
+    const rZ = pz0 + 0.68;
+    const cy = Math.cos(yawTotal), sy = yawS;
+    const cp = Math.cos(pitchTotal), sp = pitchS;
+    const prX = rX * cy + rZ * sy;
+    const prZ = -rX * sy + rZ * cy;
+    const p2Y = rY * cp - prZ * sp - 0.22;
+    const p2Z = rY * sp + prZ * cp - 0.68;
+    const zView = Math.max(0.4, 2.94 - p2Z);
+    const portraitZoom = Math.max(0.52, Math.min(1.0, aspect * 1.12));
+    const fovScale = 1.48 * portraitZoom;
+    const ndcX = (prX / (zView * aspect)) * fovScale;
+    const aspT = Math.max(0, Math.min(1, (aspect - 0.55) / 0.45));
+    const aspS = aspT * aspT * (3 - 2 * aspT);
+    const ndcY = (p2Y / zView) * fovScale + (0.20 + (0.04 - 0.20) * aspS);
+    const pentaScreenX = (ndcX * 0.5 + 0.5) * w;
+    const pentaScreenY = (0.5 - ndcY * 0.5) * h;
+
+    const gateScreenX = baseCx + bodyDx;
+    const gateScreenY = baseCy + bodyDy + 0.525 * S;
+    const chestPupilDx = Math.tanh((pentaScreenX - gateScreenX) / (0.14 * S)) * 0.036 * S;
+    const chestPupilDy = Math.tanh((pentaScreenY - gateScreenY) / (0.19 * S)) * 0.068 * S;
 
     return {
       w, h, aspect, isPortrait, S, baseCx, baseCy, scrollShift, yawS, pitchS,
       camYaw, dpr: 1,
       tendrilDx: -yawS * S * 0.128,
       tendrilDy: -pitchS * S * 0.082 - scrollShift * 0.65 + breathY,
-      bodyDx: -yawS * S * 0.060,
-      bodyDy: -pitchS * S * 0.044 - scrollShift * 0.85 + breathY,
+      bodyDx,
+      bodyDy,
       faceDx: yawS * S * 0.002,
       faceDy: -pitchS * S * 0.018 - scrollShift * 0.88 + breathY,
       glowX: baseCx + yawS * S * 0.055,
       glowY: baseCy + S * (isPortrait ? 0.50 : 0.53) + pitchS * S * 0.04 - scrollShift + breathY,
+      chestPupilDx,
+      chestPupilDy,
     };
   }
 
@@ -586,8 +622,8 @@
     ctx.fillStyle = chestLight;
     ctx.fillRect(bx - 0.44 * S, by + 0.28 * S, 0.88 * S, 0.78 * S);
 
-    // Recessed FMAB Truth concentric Gate / Eye sigil dead-centered on the obsidian chest
-    // so it stays locked to the torso across every orbit angle (WebGL + WebGPU).
+    // Recessed FMAB Truth chest eye socket dead-centered on the obsidian torso
+    // (static socket baked here; live pentachoron-tracking iris/pupil drawn per frame).
     const gateX = bx;
     const gateY = by + 0.525 * S;
     ctx.save();
@@ -597,24 +633,14 @@
     ctx.quadraticCurveTo(gateX - 0.088 * S, gateY, gateX, gateY - 0.162 * S);
     ctx.closePath();
     const gateFill = ctx.createRadialGradient(gateX, gateY, S * 0.006, gateX, gateY, S * 0.145);
-    gateFill.addColorStop(0.0, "rgba(18, 15, 32, 0.90)");
-    gateFill.addColorStop(0.45, "rgba(6, 5, 14, 0.88)");
-    gateFill.addColorStop(1.0, "rgba(2, 2, 5, 0.84)");
+    gateFill.addColorStop(0.0, "rgba(14, 11, 26, 0.94)");
+    gateFill.addColorStop(0.55, "rgba(5, 4, 12, 0.92)");
+    gateFill.addColorStop(1.0, "rgba(2, 2, 5, 0.88)");
     ctx.fillStyle = gateFill;
     ctx.fill();
-    ctx.strokeStyle = "rgba(196, 181, 253, 0.24)";
+    ctx.strokeStyle = "rgba(196, 181, 253, 0.26)";
     ctx.lineWidth = Math.max(1.1, 1.25 * f.dpr);
     ctx.stroke();
-    ctx.clip();
-    for (let ri = 1; ri <= 5; ri++) {
-      ctx.beginPath();
-      ctx.arc(gateX, gateY, ri * 0.0175 * S, 0, Math.PI * 2);
-      ctx.strokeStyle = ri === 1
-        ? "rgba(231, 246, 59, 0.34)"
-        : `rgba(196, 181, 253, ${(0.24 - ri * 0.032).toFixed(3)})`;
-      ctx.lineWidth = Math.max(0.9, 1.05 * f.dpr);
-      ctx.stroke();
-    }
     ctx.restore();
 
     // Seamless bottom & side dissolution into pure #000000 (eliminates any bottom cutoff seam!)
@@ -839,6 +865,57 @@
     ctx.restore();
   }
 
+  function drawChestEyePupil2D(ctx, f, t) {
+    const { S, baseCx, baseCy, bodyDx, bodyDy, chestPupilDx, chestPupilDy } = f;
+    const gx = baseCx + bodyDx;
+    const gy = baseCy + bodyDy + 0.525 * S;
+    const px = gx + chestPupilDx;
+    const py = gy + chestPupilDy;
+    const pulse = 0.88 + 0.12 * Math.sin(t * 1.8);
+
+    ctx.save();
+    // Clip cleanly inside the recessed vertical almond chest socket
+    ctx.beginPath();
+    ctx.moveTo(gx, gy - 0.160 * S);
+    ctx.quadraticCurveTo(gx + 0.086 * S, gy, gx, gy + 0.160 * S);
+    ctx.quadraticCurveTo(gx - 0.086 * S, gy, gx, gy - 0.160 * S);
+    ctx.closePath();
+    ctx.clip();
+
+    // Soft hypnotic iris aura following the 4D pentachoron
+    const irisGlow = ctx.createRadialGradient(px, py, 0, px, py, 0.072 * S);
+    irisGlow.addColorStop(0.0, `rgba(231, 246, 59, ${(0.44 * pulse).toFixed(3)})`);
+    irisGlow.addColorStop(0.32, `rgba(196, 181, 253, ${(0.28 * pulse).toFixed(3)})`);
+    irisGlow.addColorStop(0.75, "rgba(116, 94, 210, 0.08)");
+    irisGlow.addColorStop(1.0, "rgba(0, 0, 0, 0.0)");
+    ctx.fillStyle = irisGlow;
+    ctx.beginPath();
+    ctx.arc(px, py, 0.072 * S, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Concentric Truth-Gate iris rings locked to the tracking gaze
+    for (let ri = 1; ri <= 4; ri++) {
+      ctx.beginPath();
+      ctx.arc(px, py, ri * 0.0155 * S, 0, Math.PI * 2);
+      ctx.strokeStyle = ri === 1
+        ? `rgba(238, 250, 108, ${(0.58 * pulse).toFixed(3)})`
+        : `rgba(196, 181, 253, ${((0.32 - ri * 0.05) * pulse).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.95, 1.15 * f.dpr);
+      ctx.stroke();
+    }
+
+    // Crisp dark dilated pupil core + tiny bright pentachoron reflection glint
+    ctx.beginPath();
+    ctx.ellipse(px, py, 0.0068 * S, 0.0145 * S, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(4, 3, 10, 0.94)";
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(px + 0.0022 * S, py - 0.0038 * S, 0.0026 * S, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(248, 255, 188, ${(0.90 * pulse).toFixed(3)})`;
+    ctx.fill();
+    ctx.restore();
+  }
+
   function renderCosmicEntity(t, camYaw, camPitch, scroll) {
     const ctx = ensureEntity2D();
     if (!ctx || !entityCanvas) return;
@@ -851,6 +928,7 @@
     const f = computeEntityFrame(w, h, camYaw, camPitch, scroll, t);
     drawEntityTendrils2D(ctx, f, t);
     ctx.drawImage(bakedBodyCanvas, f.bodyDx, f.bodyDy);
+    drawChestEyePupil2D(ctx, f, t);
     // Project front-surface eyes & chest Gate with subtle cylindrical foreshortening
     const fxPivot = f.baseCx + f.faceDx;
     const cosFace = Math.cos(camYaw * 0.68);
@@ -2167,7 +2245,7 @@
       .requestAdapter({ powerPreference: "high-performance" })
       .then((adapter) => {
         if (!adapter) throw new Error("No suitable WebGPU adapter");
-        return import("./gpu-scene.js?v=11");
+        return import("./gpu-scene.js?v=13");
       })
       .then(({ createGpuScene }) =>
         createGpuScene({
