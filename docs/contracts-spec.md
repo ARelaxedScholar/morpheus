@@ -175,7 +175,7 @@ roles:
 
 | Role | Boundary & responsibility |
 |---|---|
-| `orchestrator` | Read-only planning and dispatch over handles and Marks (prevents context rot). |
+| `orchestrator` | Read-only planning and dispatch over handles and Marks (prevents context rot). Delegates implementation and review through the bounded `dispatch` tool, which runs the configured implementer/reviewer as child `morpheus run` processes under their own grants. |
 | `implementer` | Scoped write and test grant, bounded by spec, verifier, and reviewer. |
 | `reviewer` | Read-only adversarial audit on the diff/artifact edge (`PASS` / `NEEDS_FIX`); cannot edit files or emit Marks. |
 | `verifier` | Deterministic non-LLM checks only; sole issuer of Marks. |

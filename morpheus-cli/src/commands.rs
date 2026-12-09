@@ -18,8 +18,8 @@ use morpheus_runtime::profiles::{
 };
 use morpheus_runtime::{
     adapter_for, all_harness_specs, discover_models_for_harness_in, harness_spec, now_unix_ms,
-    sha256_hex, CardDraft, HandoffPacket, LedgerRow,
-    MorpheusEngine, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
+    sha256_hex, CardDraft, DispatchConfig, DispatchTarget, HandoffPacket, LedgerRow,
+    MorpheusEngine, PermissionPosture, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
     VerificationReport,
 };
 use morpheus_runtime::builtin_loop::{
@@ -1062,7 +1062,14 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
         workspace_mask(&profile.workspaces)?,
     )?;
     let harness = adapter_for(&ctx.harness)?;
-    let allowed_tools: Vec<String> = profile.effective_toolset_names().to_vec();
+    // `dispatch` is a Morpheus-internal tool (it runs a child `morpheus run`);
+    // never leak it into an external harness's `--allowed-tools` list.
+    let allowed_tools: Vec<String> = profile
+        .effective_toolset_names()
+        .iter()
+        .filter(|tool| tool.as_str() != "dispatch")
+        .cloned()
+        .collect();
     let mark = engine.latest_mark_state()?;
     let harness_label = theme::harness_display(&ctx.harness);
     let ribbon = theme::render_ribbon(
@@ -1286,6 +1293,45 @@ fn run_dry_native(
     Ok(0)
 }
 
+/// Default delegation targets for a CLI orchestrator run. The TUI supplies its
+/// user-configured /team bindings instead; the CLI falls back to the role
+/// profiles so `morpheus run --role orchestrator` still has a working team.
+fn dispatch_config_for(
+    engine: &MorpheusEngine,
+    tab: &str,
+    permission: PermissionPosture,
+) -> DispatchConfig {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let target = |role: &str| {
+        let profile = engine.profile(role).ok()?;
+        let picked = morpheus_runtime::models::default_model_with(
+            &profile.harness,
+            Some(engine.workspace()),
+            home.as_deref(),
+            false,
+        );
+        let model = picked
+            .as_ref()
+            .map(|model| model.id.clone())
+            .unwrap_or_else(|| profile.model.clone());
+        let provider = picked
+            .and_then(|model| model.provider)
+            .or_else(|| (!profile.provider.trim().is_empty()).then(|| profile.provider.clone()));
+        Some(DispatchTarget {
+            harness: profile.harness.clone(),
+            model,
+            provider,
+        })
+    };
+    DispatchConfig {
+        implementer: target("implementer"),
+        reviewer: target("reviewer"),
+        tab: tab.to_string(),
+        permission: Some(permission),
+        ..DispatchConfig::default()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_builtin(
     app: &App,
@@ -1302,7 +1348,11 @@ fn run_builtin(
     let mut builtin_ctx = ctx.clone();
     builtin_ctx.provider = config.name.clone();
     builtin_ctx.harness = "morpheus".into();
-    let request = BuiltinLoopRequest::new(profile, builtin_ctx, grant, spec.prompt.clone());
+    let mut request = BuiltinLoopRequest::new(profile, builtin_ctx, grant, spec.prompt.clone())
+        .with_dispatch(Some(dispatch_config_for(engine, &app.tab, ctx.permission)));
+    if let Some(max_tokens) = spec.max_output_tokens {
+        request = request.with_max_output_tokens(max_tokens);
+    }
 
     if spec.dry_run {
         let preview = match preview_builtin_turn(engine, request) {

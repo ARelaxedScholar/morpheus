@@ -105,7 +105,7 @@ impl MorpheusEngine {
         let ledger = SightLedger::open(state_dir.join("logs"), host, tab)?;
         let memory = MemoryStore::open(&state_dir)?;
         let profiles_dir = workspace.join("profiles");
-        let profiles = if profiles_dir.is_dir() {
+        let mut profiles = if profiles_dir.is_dir() {
             let loaded = profiles::load_profiles(&profiles_dir)?;
             if loaded.is_empty() {
                 profiles::default_profiles()
@@ -115,6 +115,26 @@ impl MorpheusEngine {
         } else {
             profiles::default_profiles()
         };
+        // Overlay role profiles from `<workspace>/.morpheus/profiles/*.toml`
+        // and `<state_dir>/.morpheus/profiles/*.toml` without replacing the
+        // built-in roles. This lets projects define a dedicated role (such as
+        // a plugin-only role without bash/read clutter) right alongside
+        // `.morpheus/plugins/`.
+        let mut overlay_dirs = vec![workspace.join(".morpheus").join("profiles")];
+        if state_dir != workspace {
+            overlay_dirs.push(state_dir.join(".morpheus").join("profiles"));
+        }
+        for overlay_dir in overlay_dirs {
+            if overlay_dir.is_dir() {
+                for extra in profiles::load_profiles(&overlay_dir)? {
+                    if let Some(existing) = profiles.iter_mut().find(|p| p.role == extra.role) {
+                        *existing = extra;
+                    } else {
+                        profiles.push(extra);
+                    }
+                }
+            }
+        }
         let plugins =
             discover_plugins_for_profile(&workspace, &state_dir, profile_name.as_deref());
         Ok(Self {
@@ -647,6 +667,108 @@ mod tests {
         assert!(state.join("cards").join("isolated-card.md").is_file());
         assert!(!workspace.join("cards").exists());
         assert_eq!(engine.read_card(&card.slug).unwrap().handle, receipt.handle);
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn dot_morpheus_profiles_overlay_adds_dedicated_plugin_only_role() {
+        use crate::tools::active_tools_with_plugins;
+        use morpheus_core::ModelTier;
+
+        let workspace = crate::test_support::temp_dir("engine-overlay-ws");
+        let state = crate::test_support::temp_dir("engine-overlay-state");
+        let prof_dir = workspace.join(".morpheus").join("profiles");
+        let plug_dir = workspace.join(".morpheus").join("plugins");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::create_dir_all(&plug_dir).unwrap();
+
+        std::fs::write(
+            prof_dir.join("hashmal.toml"),
+            r#"
+role = "hashmal"
+harness = "morpheus"
+adapter_tier = "wire_overlay"
+provider = "deepseek"
+model = "deepseek-flash"
+model_tier = "frontier"
+toolsets = ["mcp", "memory"]
+prompt_sections = ["identity", "tool_contract", "safety", "memory"]
+workspaces = ["repo_read", "repo_write"]
+allow_freehand = false
+allow_handle_receipts = true
+allow_edg = false
+allow_budget_meter = true
+max_fuel = 100
+max_output_tokens = 24576
+barricade = false
+
+[policy]
+freehand = "off"
+receipts = "handle"
+edg = "off"
+budget_meter = "visible"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            plug_dir.join("assert_node.toml"),
+            r#"
+name = "assert_node"
+kind = "tool"
+command = "true"
+toolset = "mcp"
+description = "Assert a node in the SLD graph"
+profiles = ["hashmal"]
+
+[parameters]
+type = "object"
+required = ["node_id", "kind"]
+additionalProperties = false
+
+[parameters.properties.node_id]
+type = "string"
+
+[parameters.properties.kind]
+type = "string"
+enum = ["bus", "transformer", "breaker"]
+"#,
+        )
+        .unwrap();
+
+        let engine =
+            MorpheusEngine::open_with_profile(&workspace, &state, "hashmal", "host", "tab")
+                .unwrap();
+        // Default roles remain intact alongside the overlaid role.
+        assert!(engine.profile("implementer").is_ok());
+        let hashmal = engine.profile("hashmal").unwrap();
+        assert_eq!(hashmal.max_output_tokens, Some(24_576));
+
+        let ctx = engine.context_for_role("req_h", "hashmal").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "hashmal", ModelTier::Frontier, 0b111)
+            .unwrap();
+        let tools = active_tools_with_plugins(grant, ctx.policy, engine.plugins());
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        assert!(names.contains(&"assert_node"), "expected plugin tool: {names:?}");
+        assert!(names.contains(&"read_handle"), "expected read_handle: {names:?}");
+        assert!(!names.contains(&"bash"), "hashmal role must not expose bash: {names:?}");
+        assert!(!names.contains(&"read"), "hashmal role must not expose read: {names:?}");
+        assert!(!names.contains(&"write"), "hashmal role must not expose write: {names:?}");
+        assert!(!names.contains(&"edit"), "hashmal role must not expose edit: {names:?}");
+
+        let assert_node = tools.iter().find(|t| t.name == "assert_node").unwrap();
+        let oa = assert_node.to_openai();
+        assert_eq!(
+            oa["function"]["parameters"]["required"],
+            serde_json::json!(["node_id", "kind"])
+        );
+        assert_eq!(
+            oa["function"]["parameters"]["properties"]["kind"]["enum"],
+            serde_json::json!(["bus", "transformer", "breaker"])
+        );
 
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&state);

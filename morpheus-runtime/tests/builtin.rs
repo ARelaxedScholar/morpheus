@@ -12,7 +12,7 @@ use morpheus_runtime::builtin_loop::{
 };
 use morpheus_runtime::providers::{ProviderResponse, ScriptedProvider};
 use morpheus_runtime::sha256_hex;
-use morpheus_runtime::tools::ToolCall;
+use morpheus_runtime::tools::{DispatchConfig, DispatchTarget, ToolCall};
 use morpheus_runtime::{CallContext, MorpheusEngine, RowKind};
 use serde_json::json;
 use std::path::PathBuf;
@@ -551,6 +551,79 @@ fn barricaded_role_refuses_prose_and_accepts_a_clean_json_verdict() {
     let value: serde_json::Value = serde_json::from_str(&result.final_text).unwrap();
     assert_eq!(value["verdict"], json!("PASS"));
     assert_eq!(value["findings"][0]["severity"], json!("low"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn orchestrator_dispatch_runs_a_child_and_returns_its_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("orchestrator-dispatch");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("orchestrator").unwrap().clone();
+    let grant = narrow_grant(&engine, "orchestrator", ModelTier::Frontier, 10);
+    let ctx = context(
+        &engine,
+        "orchestrator",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Handle,
+    );
+
+    let script = dir.join("fake-dispatch.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s' '{\"status\":\"ok\",\"output\":\"implemented the change\"}'\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+
+    let dispatch = DispatchConfig {
+        implementer: Some(DispatchTarget {
+            harness: "morpheus".into(),
+            model: "fake-model".into(),
+            provider: None,
+        }),
+        tab: "main".into(),
+        binary: Some(script),
+        ..DispatchConfig::default()
+    };
+
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "delegating",
+                vec![ToolCall::new(
+                    "d1",
+                    "dispatch",
+                    json!({"role": "implementer", "task": "implement the change"}),
+                )],
+                10,
+                2,
+            ),
+            ProviderResponse::final_text("synthesized: implemented the change", 12, 3),
+        ],
+    );
+    let req = request(&engine, &profile, ctx, grant, "implement the change")
+        .with_dispatch(Some(dispatch));
+    let mut sink = CollectingSink::default();
+    let result = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+
+    assert!(result.final_text.contains("implemented the change"));
+    assert!(!result.barricaded);
+    assert!(sink.events.iter().any(|event| matches!(
+        event,
+        BuiltinEvent::ToolCall { tool, .. } if tool == "dispatch"
+    )));
+    assert!(sink.events.iter().any(|event| matches!(
+        event,
+        BuiltinEvent::ToolResult { tool, is_error, .. } if tool == "dispatch" && !*is_error
+    )));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

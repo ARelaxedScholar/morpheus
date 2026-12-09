@@ -321,12 +321,18 @@ pub fn default_profiles() -> Vec<RoleProfile> {
     vec![
         RoleProfile {
             role: "orchestrator".into(),
-            harness: "reasonix".into(),
+            harness: "morpheus".into(),
             adapter_tier: ProfileAdapterTier::WireOverlay,
             provider: "deepseek".into(),
             model: "deepseek-v4.1-pro".into(),
             model_tier: ProfileModelTier::Frontier,
-            toolsets: vec!["search".into(), "memory".into(), "marks".into()],
+            toolsets: vec![
+                "search".into(),
+                "memory".into(),
+                "marks".into(),
+                "file".into(),
+                "dispatch".into(),
+            ],
             prompt_sections: vec![
                 "identity".into(),
                 "tool_contract".into(),
@@ -554,6 +560,16 @@ mod tests {
         let implementer = find_profile(&loaded, "implementer").unwrap();
         assert_eq!(implementer.model_tier(), ModelTier::Frontier);
         assert!(implementer.allow_freehand);
+        let orchestrator = find_profile(&loaded, "orchestrator").unwrap();
+        assert_eq!(orchestrator.harness, "morpheus");
+        assert!(orchestrator
+            .effective_toolset_names()
+            .iter()
+            .any(|tool| tool == "dispatch"));
+        assert!(!orchestrator
+            .effective_toolset_names()
+            .iter()
+            .any(|tool| tool == "terminal" || tool == "file"));
         let reviewer = find_profile(&loaded, "reviewer").unwrap();
         assert!(reviewer.barricade);
         assert_eq!(

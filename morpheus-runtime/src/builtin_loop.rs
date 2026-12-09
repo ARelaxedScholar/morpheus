@@ -24,7 +24,8 @@ use crate::providers::{
     decode_base64, ContentBlock, ImagePart, Message, MessageRole, Provider, ProviderRequest,
 };
 use crate::tools::{
-    active_tools_with_plugins, tool_names, ToolCall, ToolDefinition, ToolExecutor, ToolOutcome,
+    active_tools_with_plugins, tool_names, DispatchConfig, ToolCall, ToolDefinition, ToolExecutor,
+    ToolOutcome,
 };
 use morpheus_core::{
     FreehandMode, Grant, ModelTier, PolicyAxes, ReceiptsMode, RefusalReason, ShapedMetrics,
@@ -138,6 +139,8 @@ pub struct BuiltinLoopRequest<'a> {
     pub images: Vec<ImagePart>,
     pub max_output_tokens: u64,
     pub temperature: Option<f32>,
+    /// Bounded orchestrator delegation targets. Empty for every other role.
+    pub dispatch: Option<DispatchConfig>,
 }
 
 impl<'a> BuiltinLoopRequest<'a> {
@@ -159,6 +162,7 @@ impl<'a> BuiltinLoopRequest<'a> {
             images: Vec::new(),
             max_output_tokens,
             temperature: None,
+            dispatch: None,
         }
     }
 
@@ -173,6 +177,12 @@ impl<'a> BuiltinLoopRequest<'a> {
     /// Attach images to the user's initial turn.
     pub fn with_images(mut self, images: Vec<ImagePart>) -> Self {
         self.images = images;
+        self
+    }
+
+    /// Give the orchestrator a bounded set of team roles it may dispatch.
+    pub fn with_dispatch(mut self, dispatch: Option<DispatchConfig>) -> Self {
+        self.dispatch = dispatch;
         self
     }
 }
@@ -452,6 +462,33 @@ pub fn evict_stale_images_with_accounting(
     report
 }
 
+/// Role-specific operating instructions. These are part of the `identity`
+/// section: they make the authority boundary and the expected hand-off
+/// explicit instead of relying on the model to infer it from the tool list.
+fn role_guidance(role: &str, has_dispatch: bool) -> Option<&'static str> {
+    match role {
+        "orchestrator" if has_dispatch => Some(
+            "You are the supervisor, and you are read-only: never write or edit files, never run shell commands, and never claim you changed code yourself.\n\
+             Workflow: (1) plan the work precisely; (2) call `dispatch` with role=\"implementer\" and a self-contained task that includes the plan and constraints; (3) call `dispatch` with role=\"reviewer\" and the implementer result, diff, and test evidence that need auditing; (4) compare the implementer report with the reviewer verdict and synthesize only from those returned results.\n\
+             If the reviewer returns NEEDS_FIX, dispatch the implementer again with the findings and re-review. If the reports conflict, the reviewer is blocked, or the requirements are ambiguous, ask the user a concrete question or dispatch a focused follow-up. Do not claim completion without a PASS verdict, and do not stop at a plan when implementation was requested.\n",
+        ),
+        "orchestrator" => Some(
+            "You are the supervisor, and you are read-only: never write or edit files, never run shell commands, and never claim you changed code yourself.\n\
+             Delegation is unavailable in this configuration. Tell the user to enable the `dispatch` toolset and configure the implementer/reviewer slots with /team before implementation can proceed.\n",
+        ),
+        "implementer" => Some(
+            "You are the implementation role. Make scoped changes, run the relevant tests, and report exactly what changed, what passed or failed, and the evidence the reviewer needs. Do not claim a test passed unless you ran it.\n",
+        ),
+        "reviewer" => Some(
+            "You are the review role, and you are read-only: never edit files. Review the full work — the implementation report, the actual diff/files, and the test evidence — synthesize the findings, and red-team it adversarially. Reproduce failures when possible. Return only the required structured verdict: {\"verdict\":\"PASS\"|\"NEEDS_FIX\",\"findings\":[{\"file\":string,\"line\":integer,\"severity\":string,\"invariant\":string,\"repro\":string}]}.\n",
+        ),
+        "verifier" => Some(
+            "You are the deterministic verifier. Run only the declared checks, and issue a Mark only when the check passes.\n",
+        ),
+        _ => None,
+    }
+}
+
 /// Build the full (uncollapsed) system prompt from the granted sections.
 fn full_system_prompt(
     role: &RoleProfile,
@@ -466,6 +503,10 @@ fn full_system_prompt(
             "You are {}, the {} role in Morpheus. Answer concisely and use tools when they help.\n",
             role.role, role.model
         ));
+        let has_dispatch = tools.iter().any(|tool| tool.name == "dispatch");
+        if let Some(guidance) = role_guidance(&role.role, has_dispatch) {
+            out.push_str(guidance);
+        }
     }
     if section_granted(grant.prompt_sections, "tool_contract") {
         out.push_str("Tool contract:\n");
@@ -575,7 +616,8 @@ impl<'a> LoopState<'a> {
         };
         let has_filters = plugins.iter().any(|m| m.kind == PluginKind::Filter);
         let mut executor = ToolExecutor::new(engine.workspace(), engine.memory(), active.clone())
-            .with_plugin_tools(plugins.clone());
+            .with_plugin_tools(plugins.clone())
+            .with_dispatch(request.dispatch.clone());
         if has_filters {
             executor = executor.with_filter(PluginFilterChain::from_manifests(
                 plugins,
@@ -1112,6 +1154,23 @@ mod tests {
     use super::*;
     use crate::hash::sha256_hex;
     use crate::providers::{ContentBlock, ImagePart};
+
+    #[test]
+    fn orchestrator_prompt_states_read_only_workflow_and_dispatch_roles() {
+        let guidance = role_guidance("orchestrator", true).expect("orchestrator guidance");
+        assert!(guidance.contains("read-only"));
+        assert!(guidance.contains("dispatch"));
+        assert!(guidance.contains("implementer"));
+        assert!(guidance.contains("reviewer"));
+        assert!(guidance.contains("needs_fix") || guidance.contains("NEEDS_FIX"));
+
+        let unavailable = role_guidance("orchestrator", false).expect("solo guidance");
+        assert!(unavailable.contains("read-only"));
+        assert!(unavailable.contains("Delegation is unavailable"));
+
+        let reviewer = role_guidance("reviewer", false).expect("reviewer guidance");
+        assert!(reviewer.contains("read-only"));
+    }
 
     fn image_message(text: &str, base64_data: &str) -> Message {
         Message::user_text(text).with_images(vec![ImagePart::new("image/png", base64_data)])

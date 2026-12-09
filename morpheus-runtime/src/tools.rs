@@ -17,11 +17,12 @@
 //! arguments: mistakes become a normal `is_error` tool result that the model
 //! can read and correct.
 
+use crate::adapters::PermissionPosture;
 use crate::error::{Result, RuntimeError};
 use crate::hash::sha256_hex;
 use crate::memory::MemoryStore;
 use crate::plugins::{active_plugin_tools, invoke_plugin_json, PluginManifest};
-use crate::profiles::TOOLSETS;
+use crate::profiles::{TOOLSETS, WORKSPACES};
 use crate::providers::{detect_image_media_type, ImagePart, MAX_IMAGE_ATTACHMENT_BYTES};
 use morpheus_core::{FreehandMode, Grant, MarkState, PolicyAxes, ReceiptsMode};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,10 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000;
 /// Hard cap on an explicit `bash` timeout.
 pub const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
+/// A `dispatch` call with no explicit timeout uses this value.
+pub const DEFAULT_DISPATCH_TIMEOUT_MS: u64 = 300_000;
+/// Hard cap on an explicit `dispatch` timeout.
+pub const MAX_DISPATCH_TIMEOUT_MS: u64 = 600_000;
 /// Cap on a single tool result kept in the conversation. Larger results are
 /// either elided to a handle by the loop or truncated here.
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
@@ -171,6 +176,15 @@ pub fn toolset_granted(mask: u64, name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True when the named workspace bit is set in `mask`.
+fn workspace_granted(mask: u64, name: &str) -> bool {
+    WORKSPACES
+        .iter()
+        .position(|candidate| *candidate == name)
+        .map(|idx| (mask & (1u64 << idx)) != 0)
+        .unwrap_or(false)
+}
+
 fn read_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "read",
@@ -238,6 +252,35 @@ fn bash_tool() -> ToolDefinition {
     )
 }
 
+fn dispatch_tool() -> ToolDefinition {
+    ToolDefinition::builtin(
+        "dispatch",
+        "Delegate a self-contained task to the configured implementer or reviewer role. The child run uses that role's own grant and workspace boundary; this role remains read-only. Use role=implementer for the change, then role=reviewer for the audit.",
+        json!({
+            "type": "object",
+            "properties": {
+                "role": {
+                    "type": "string",
+                    "enum": ["implementer", "reviewer"],
+                    "description": "Team role to run."
+                },
+                "task": {
+                    "type": "string",
+                    "description": "Self-contained instruction for the target role. Include the plan, constraints, and exactly what result you need back."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_DISPATCH_TIMEOUT_MS,
+                    "description": "Optional wall-clock timeout; defaults to 300000 ms."
+                }
+            },
+            "required": ["role", "task"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 fn edelweiss_verify_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "edelweiss_verify",
@@ -300,14 +343,25 @@ pub fn active_tools_with_plugins(
     } else {
         if toolset_granted(grant.toolsets, "file") {
             tools.push(read_tool());
-            tools.push(write_tool());
-            tools.push(edit_tool());
+            // Read authority follows the file toolset; write/edit additionally
+            // require the `repo_write` workspace bit. This keeps read-only
+            // roles (orchestrator, reviewer, verifier) genuinely read-only
+            // without inventing a separate file toolset.
+            if workspace_granted(grant.workspaces, "repo_write") {
+                tools.push(write_tool());
+                tools.push(edit_tool());
+            }
         }
         if toolset_granted(grant.toolsets, "terminal") {
             tools.push(bash_tool());
         }
     }
     tools.push(edelweiss_verify_tool());
+    // Dispatch is a supervisor-only surface. Keep it out of the Freehand
+    // collapse so the "bash + read_handle" promise stays exact.
+    if policy.freehand == FreehandMode::Off && toolset_granted(grant.toolsets, "dispatch") {
+        tools.push(dispatch_tool());
+    }
     if handle {
         tools.push(read_handle_tool());
     }
@@ -324,12 +378,65 @@ pub fn tool_names(tools: &[ToolDefinition]) -> Vec<String> {
     tools.iter().map(|tool| tool.name.to_string()).collect()
 }
 
+/// One allowed delegation target for the orchestrator's `dispatch` tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchTarget {
+    pub harness: String,
+    pub model: String,
+    pub provider: Option<String>,
+}
+
+/// Bounded delegation policy for the built-in loop.
+///
+/// The orchestrator never receives a shell. It can only ask Morpheus to run
+/// one of the explicitly configured team roles as a child `morpheus run`
+/// process, under that role's own grant and workspace boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchConfig {
+    pub implementer: Option<DispatchTarget>,
+    pub reviewer: Option<DispatchTarget>,
+    pub tab: String,
+    pub permission: Option<PermissionPosture>,
+    pub timeout_ms: u64,
+    /// Override the child binary. `None` uses the running `morpheus` binary;
+    /// tests and embedders can point at a wrapper.
+    pub binary: Option<PathBuf>,
+}
+
+impl Default for DispatchConfig {
+    fn default() -> Self {
+        Self {
+            implementer: None,
+            reviewer: None,
+            tab: "main".into(),
+            permission: None,
+            timeout_ms: DEFAULT_DISPATCH_TIMEOUT_MS,
+            binary: None,
+        }
+    }
+}
+
+impl DispatchConfig {
+    pub fn target(&self, role: &str) -> Option<&DispatchTarget> {
+        match role {
+            "implementer" => self.implementer.as_ref(),
+            "reviewer" => self.reviewer.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn has_any_target(&self) -> bool {
+        self.implementer.is_some() || self.reviewer.is_some()
+    }
+}
+
 /// Executes tool calls against one workspace root and one memory store.
 pub struct ToolExecutor<'a> {
     root: PathBuf,
     memory: &'a MemoryStore,
     tools: Vec<ToolDefinition>,
     plugin_tools: Vec<PluginManifest>,
+    dispatch: Option<DispatchConfig>,
     filter: Box<dyn OutputFilter + 'a>,
 }
 
@@ -346,6 +453,7 @@ impl<'a> ToolExecutor<'a> {
             memory,
             tools,
             plugin_tools: Vec::new(),
+            dispatch: None,
             filter: Box::new(PassThroughFilter),
         }
     }
@@ -354,6 +462,12 @@ impl<'a> ToolExecutor<'a> {
     /// the active shaped tool surface.
     pub fn with_plugin_tools(mut self, plugins: Vec<PluginManifest>) -> Self {
         self.plugin_tools = plugins;
+        self
+    }
+
+    /// Configure the bounded `dispatch` tool surface for an orchestrator.
+    pub fn with_dispatch(mut self, dispatch: Option<DispatchConfig>) -> Self {
+        self.dispatch = dispatch;
         self
     }
 
@@ -394,6 +508,7 @@ impl<'a> ToolExecutor<'a> {
             "write" => self.write(&call.input).map(|(c, e)| (c, e, Vec::new())),
             "edit" => self.edit(&call.input).map(|(c, e)| (c, e, Vec::new())),
             "bash" => self.bash(&call.input).map(|(c, e)| (c, e, Vec::new())),
+            "dispatch" => self.dispatch(&call.input),
             "edelweiss_verify" => self
                 .edelweiss_verify(&call.input)
                 .map(|(c, e)| (c, e, Vec::new())),
@@ -710,6 +825,177 @@ impl<'a> ToolExecutor<'a> {
         Ok((truncate_output(output), timed_out || !exit_ok))
     }
 
+    /// Run one configured team role as a bounded child `morpheus run` process.
+    ///
+    /// The orchestrator never gets a shell: the role, harness, model, provider,
+    /// permission posture, and timeout are fixed by [`DispatchConfig`]. The task
+    /// is passed as a single argv element, and the child receives its own role
+    /// grant, workspace mask, ledger tab, and barricade.
+    fn dispatch(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
+        if std::env::var("MORPHEUS_DISPATCH_DEPTH")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .is_some_and(|depth| depth > 0)
+        {
+            return Err(RuntimeError::Tool(
+                "nested dispatch is not allowed; only the orchestrator may delegate".into(),
+            ));
+        }
+
+        let config = self
+            .dispatch
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Tool("dispatch is not configured for this role".into()))?;
+        let role = required_str(input, "role")?;
+        let target = config.target(role).ok_or_else(|| {
+            RuntimeError::Tool(format!(
+                "no {role} target configured; set the /team {role} slot before dispatching"
+            ))
+        })?;
+        let task = required_str(input, "task")?;
+        if task.trim().is_empty() {
+            return Err(RuntimeError::Tool("dispatch task must not be empty".into()));
+        }
+        if task.len() > 128 * 1024 {
+            return Err(RuntimeError::Tool(
+                "dispatch task is too large; keep it under 128 KiB".into(),
+            ));
+        }
+        let timeout_ms = optional_u64(input, "timeout_ms")?
+            .unwrap_or(config.timeout_ms)
+            .clamp(1, MAX_DISPATCH_TIMEOUT_MS);
+
+        let role_brief = match role {
+            "implementer" => {
+                "You are the Morpheus implementer. You have write and test authority for this task. Keep the change scoped, run the relevant tests, and report exactly what changed, what passed or failed, and the evidence the reviewer needs."
+            }
+            "reviewer" => {
+                "You are the Morpheus reviewer. You are read-only: never edit files. Review the full work — the implementation report, the actual diff/files, and the test evidence — synthesize the findings, and red-team it adversarially. Reproduce failures when possible. Return only one JSON object: {\"verdict\":\"PASS\"|\"NEEDS_FIX\",\"findings\":[{\"file\":string,\"line\":integer,\"severity\":string,\"invariant\":string,\"repro\":string}]}."
+            }
+            _ => "",
+        };
+        let delegated_task = format!(
+            "[MORPHEUS {}]\n{}\n\n{}",
+            role.to_ascii_uppercase(),
+            role_brief,
+            task
+        );
+
+        let exe = match config.binary.as_ref() {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()
+                .map_err(|e| RuntimeError::Tool(format!("locate current morpheus binary: {e}")))?,
+        };
+        let args = dispatch_args(&self.root, config, role, target, &delegated_task);
+        let mut child = Command::new(&exe)
+            .args(&args)
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("MORPHEUS_DISPATCH_DEPTH", "1")
+            .spawn()
+            .map_err(|e| RuntimeError::Tool(format!("spawn dispatch {role}: {e}")))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RuntimeError::Tool("dispatch stdout unavailable".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| RuntimeError::Tool("dispatch stderr unavailable".into()))?;
+        let stdout_reader = std::thread::spawn(move || drain(stdout));
+        let stderr_reader = std::thread::spawn(move || drain(stderr));
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut timed_out = false;
+        let mut poll_ms = 1u64;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        break child.wait().ok();
+                    }
+                    std::thread::sleep(Duration::from_millis(poll_ms));
+                    poll_ms = (poll_ms * 2).min(10);
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(RuntimeError::Tool(format!(
+                        "wait for dispatch {role}: {error}"
+                    )));
+                }
+            }
+        };
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+        let stdout_text = String::from_utf8_lossy(&stdout);
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        let exit_ok = status.map(|status| status.success()).unwrap_or(false);
+
+        let parsed = serde_json::from_str::<Value>(stdout_text.trim()).ok();
+        let mut output = String::new();
+        let mut child_status = if exit_ok {
+            "ok".to_string()
+        } else {
+            "failed".to_string()
+        };
+        if let Some(value) = parsed {
+            child_status = value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or(&child_status)
+                .to_string();
+            if let Some(error) = value.get("error").and_then(Value::as_str) {
+                output.push_str(error);
+            } else if let Some(text) = value.get("output").and_then(Value::as_str) {
+                output.push_str(text);
+            } else {
+                output.push_str(&value.to_string());
+            }
+        } else {
+            output.push_str(&stdout_text);
+        }
+        if !stderr_text.trim().is_empty() {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str("[stderr]\n");
+            output.push_str(&stderr_text);
+        }
+        if timed_out {
+            output.push_str(&format!("\n[dispatch timed out after {timeout_ms} ms]"));
+        } else if !exit_ok {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            match status.and_then(|status| status.code()) {
+                Some(code) => output.push_str(&format!("[exit {code}]")),
+                None => output.push_str("[terminated by signal]"),
+            }
+        }
+        if output.trim().is_empty() {
+            output = "(no output)".to_string();
+        }
+
+        let ok = exit_ok && !timed_out && child_status == "ok";
+        let header = format!(
+            "[dispatch {role} · {} / {} · {child_status}]\n",
+            target.harness, target.model
+        );
+        Ok((
+            truncate_output(format!("{header}{output}")),
+            !ok,
+            Vec::new(),
+        ))
+    }
+
     /// Verify a pure-Verus crate against a frozen Edelweiss lockfile.
     ///
     /// The path is resolved against the workspace root (or used as-is when
@@ -777,6 +1063,46 @@ fn optional_u64(input: &Value, key: &str) -> Result<Option<u64>> {
     }
 }
 
+/// Build the argv for one delegated child run. Pure and testable; the task is
+/// always a single argument after `--`, never interpolated into a shell.
+fn dispatch_args(
+    root: &Path,
+    config: &DispatchConfig,
+    role: &str,
+    target: &DispatchTarget,
+    task: &str,
+) -> Vec<String> {
+    let tab = config.tab.trim();
+    let tab = if tab.is_empty() { "main" } else { tab };
+    let mut args = vec![
+        "run".to_string(),
+        "--role".to_string(),
+        role.to_string(),
+        "--dir".to_string(),
+        root.display().to_string(),
+        "--tab".to_string(),
+        format!("{tab}-{role}"),
+        "--json".to_string(),
+        "--harness".to_string(),
+        target.harness.clone(),
+        "--model".to_string(),
+        target.model.clone(),
+    ];
+    if let Some(provider) = target.provider.as_deref() {
+        if !provider.trim().is_empty() {
+            args.push("--provider".to_string());
+            args.push(provider.to_string());
+        }
+    }
+    if let Some(permission) = config.permission {
+        args.push("--permission".to_string());
+        args.push(permission.label().to_string());
+    }
+    args.push("--".to_string());
+    args.push(task.to_string());
+    args
+}
+
 /// Drain a child stream while capping buffered bytes slightly above
 /// `MAX_TOOL_OUTPUT_BYTES` so a runaway command (e.g. `yes`) can never OOM
 /// Morpheus while still draining the pipe so the child never stalls.
@@ -837,6 +1163,7 @@ fn display_relative(root: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profiles::toolset_mask;
     use morpheus_core::BudgetMeterMode;
     use morpheus_core::EdgMode;
 
@@ -896,6 +1223,147 @@ mod tests {
     fn missing_toolsets_still_expose_native_verification() {
         let tools = active_tools(grant(0, 10), axes(FreehandMode::Off, 0, ReceiptsMode::Full));
         assert_eq!(tool_names(&tools), vec!["edelweiss_verify"]);
+    }
+
+    #[test]
+    fn dispatch_tool_ships_only_with_the_dispatch_toolset() {
+        let dispatch = toolset_mask(&["dispatch".into()]).unwrap();
+        let with = active_tools(
+            grant(dispatch, 10),
+            axes(FreehandMode::Off, dispatch, ReceiptsMode::Full),
+        );
+        assert!(with.iter().any(|tool| tool.name == "dispatch"));
+
+        let file = toolset_mask(&["file".into()]).unwrap();
+        let without = active_tools(
+            grant(file, 10),
+            axes(FreehandMode::Off, file, ReceiptsMode::Full),
+        );
+        assert!(!without.iter().any(|tool| tool.name == "dispatch"));
+    }
+
+    #[test]
+    fn dispatch_args_use_the_configured_target_and_never_a_shell() {
+        let config = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "reasonix".into(),
+                model: "deepseek-v4.1-pro".into(),
+                provider: Some("deepseek".into()),
+            }),
+            reviewer: None,
+            tab: "main".into(),
+            permission: Some(PermissionPosture::Ask),
+            timeout_ms: 1_000,
+            binary: None,
+        };
+        let target = config.implementer.as_ref().unwrap();
+        let args = dispatch_args(
+            Path::new("/work"),
+            &config,
+            "implementer",
+            target,
+            "do the thing",
+        );
+
+        assert_eq!(args.first().map(String::as_str), Some("run"));
+        assert!(args.contains(&"--json".to_string()));
+        assert_eq!(
+            args.iter()
+                .position(|arg| arg == "--tab")
+                .map(|index| args[index + 1].as_str()),
+            Some("main-implementer")
+        );
+        assert_eq!(
+            args.iter()
+                .position(|arg| arg == "--harness")
+                .map(|index| args[index + 1].as_str()),
+            Some("reasonix")
+        );
+        assert_eq!(
+            args.iter()
+                .position(|arg| arg == "--model")
+                .map(|index| args[index + 1].as_str()),
+            Some("deepseek-v4.1-pro")
+        );
+        assert_eq!(
+            args.iter()
+                .position(|arg| arg == "--permission")
+                .map(|index| args[index + 1].as_str()),
+            Some("ask")
+        );
+        assert_eq!(args.last().map(String::as_str), Some("do the thing"));
+    }
+
+    #[test]
+    fn dispatch_rejects_unconfigured_or_unknown_roles() {
+        let dir = crate::test_support::temp_dir("dispatch-roles");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let tools = active_tools(
+            grant(toolset_mask(&["dispatch".into()]).unwrap(), 10),
+            axes(FreehandMode::Off, 0, ReceiptsMode::Full),
+        );
+        let executor =
+            ToolExecutor::new(&dir, &memory, tools).with_dispatch(Some(DispatchConfig::default()));
+
+        let unconfigured = executor.execute(&ToolCall::new(
+            "d1",
+            "dispatch",
+            json!({"role": "implementer", "task": "write it"}),
+        ));
+        assert!(unconfigured.is_error);
+        assert!(unconfigured.content.contains("no implementer target"));
+
+        let unknown = executor.execute(&ToolCall::new(
+            "d2",
+            "dispatch",
+            json!({"role": "orchestrator", "task": "loop"}),
+        ));
+        assert!(unknown.is_error);
+        assert!(unknown.content.contains("no orchestrator target"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_runs_the_configured_binary_and_parses_child_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("dispatch-exec");
+        let script = dir.join("fake-dispatch.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"status\":\"ok\",\"output\":\"delegated\",\"turns\":2}'\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let memory = MemoryStore::open(&dir).unwrap();
+        let tools = active_tools(
+            grant(toolset_mask(&["dispatch".into()]).unwrap(), 10),
+            axes(FreehandMode::Off, 0, ReceiptsMode::Full),
+        );
+        let executor =
+            ToolExecutor::new(&dir, &memory, tools).with_dispatch(Some(DispatchConfig {
+                implementer: Some(DispatchTarget {
+                    harness: "morpheus".into(),
+                    model: "fake-model".into(),
+                    provider: None,
+                }),
+                tab: "main".into(),
+                timeout_ms: 5_000,
+                binary: Some(script),
+                ..DispatchConfig::default()
+            }));
+
+        let outcome = executor.execute(&ToolCall::new(
+            "d3",
+            "dispatch",
+            json!({"role": "implementer", "task": "write it"}),
+        ));
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("[dispatch implementer"));
+        assert!(outcome.content.contains("delegated"));
     }
 
     #[test]

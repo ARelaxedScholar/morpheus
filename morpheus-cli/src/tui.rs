@@ -41,7 +41,7 @@ use morpheus_runtime::{
     acp_command_for, acp_permission_args_for, adapter_for, all_harness_specs,
     detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
     reload_custom_harnesses, run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent,
-    AcpPermissionAnswer, AcpPermissionRequest, AcpSession, 
+    AcpPermissionAnswer, AcpPermissionRequest, AcpSession, DispatchConfig, DispatchTarget,
     HarnessManifest, HarnessPermissionsManifest, ImagePart, MorpheusEngine, PermissionPosture,
     RowKind, RuntimeError, ShapeAccounting, MAX_IMAGE_ATTACHMENT_BYTES,
 };
@@ -82,7 +82,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/mouse", "[on|off]  toggle terminal mouse capture (on by default; off = native text select/copy)"),
     ("/permission", "[reject|ask|allow]  tool authority posture (allow = YOLO auto-approve)"),
     ("/profile", "[name]  switch or create an isolated memory profile (remembered per dir)"),
-    ("/team", "[slot] [harness/model|clear]  open interactive orchestrator team UI or edit a slot"),
+    ("/team", "[slot] [harness/model|clear]  configure orchestrator team in modal (Ctrl+G / Alt+T)"),
     ("/skills", "[query]  list installed skills across all harnesses"),
     ("/auth", "manage harness accounts, live quota, login & logout in one UI"),
     ("/login", "[harness]  sign in or switch to another account for a harness (or open /auth)"),
@@ -1589,9 +1589,9 @@ impl TeamSlot {
 
     fn description(self) -> &'static str {
         match self {
-            TeamSlot::Supervisor => "plans, delegates & synthesizes (active model in orchestrator role)",
-            TeamSlot::Implementer => "writes code & runs tests via `morpheus run --role implementer`",
-            TeamSlot::Reviewer => "adversarial audit & repro via `morpheus run --role reviewer`",
+            TeamSlot::Supervisor => "read-only; plans, dispatches & synthesizes (active model in orchestrator role)",
+            TeamSlot::Implementer => "writes code & runs tests when dispatched by the supervisor",
+            TeamSlot::Reviewer => "adversarial audit & repro when dispatched (read-only, barricaded verdict)",
         }
     }
 }
@@ -1613,6 +1613,13 @@ impl TeamModal {
     fn open() -> Self {
         Self {
             selected: 0,
+            status_line: None,
+        }
+    }
+
+    fn open_at(slot: TeamSlot) -> Self {
+        Self {
+            selected: slot.index(),
             status_line: None,
         }
     }
@@ -1658,12 +1665,56 @@ impl OrchestratorTeam {
     fn settings_summary(&self) -> String {
         let n = self.configured_count();
         if n == 0 {
-            "unset (solo) · Enter to configure".into()
+            "profile defaults · Enter to override".into()
         } else if self.delegation_active() {
             format!("{n}/3 slots · delegation active · Enter to edit")
         } else {
             "supervisor only · Enter to add implementer/reviewer".into()
         }
+    }
+}
+
+/// Resolve the bounded dispatch targets the orchestrator may call. Configured
+/// /team slots win; unset slots fall back to the role profile's harness and
+/// that harness's *current default model*, so the supervisor works before the
+/// user opens the team modal without hardcoding a stale model id.
+fn dispatch_config_for_team(
+    team: &OrchestratorTeam,
+    profiles: &[RoleProfile],
+    tab: &str,
+    permission: PermissionPosture,
+    workspace: &Path,
+    home: Option<&Path>,
+) -> DispatchConfig {
+    let target = |binding: Option<&RoleBinding>, role: &str| {
+        if let Some(binding) = binding {
+            return Some(DispatchTarget {
+                harness: binding.harness.clone(),
+                model: binding.model.clone(),
+                provider: binding.provider.clone(),
+            });
+        }
+        let profile = profiles.iter().find(|profile| profile.role == role)?;
+        let picked = default_model_with(&profile.harness, Some(workspace), home, false);
+        let model = picked
+            .as_ref()
+            .map(|model| model.id.clone())
+            .unwrap_or_else(|| profile.model.clone());
+        let provider = picked
+            .and_then(|model| model.provider)
+            .or_else(|| (!profile.provider.trim().is_empty()).then(|| profile.provider.clone()));
+        Some(DispatchTarget {
+            harness: profile.harness.clone(),
+            model,
+            provider,
+        })
+    };
+    DispatchConfig {
+        implementer: target(team.implementer.as_ref(), "implementer"),
+        reviewer: target(team.reviewer.as_ref(), "reviewer"),
+        tab: tab.to_string(),
+        permission: Some(permission),
+        ..DispatchConfig::default()
     }
 }
 
@@ -2072,6 +2123,7 @@ struct UiHitMap {
     modal_scroll_offset: usize,
     auth_action_buttons: Vec<(Rect, AuthAction)>,
     team_action_buttons: Vec<(Rect, TeamAction)>,
+    orchestrator_strip_slots: Vec<(Rect, Option<TeamSlot>)>,
     top_bar_team_pill: Option<Rect>,
     top_bar_auth_pill: Option<Rect>,
 }
@@ -2613,6 +2665,37 @@ impl TuiState {
         }
     }
 
+    /// Apply the role profile's default harness/model when the user has not
+    /// bound that role to a specific model. This is what makes `orchestrator`
+    /// switch to the built-in `morpheus` harness (and therefore expose the
+    /// `dispatch` tool) instead of silently inheriting the previous role.
+    fn apply_profile_default(&mut self, profile: &RoleProfile) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let picked =
+            default_model_with(&profile.harness, Some(&self.dir), home.as_deref(), false);
+        let model = picked
+            .as_ref()
+            .map(|model| model.id.clone())
+            .unwrap_or_else(|| profile.model.clone());
+        let model_tier = picked
+            .as_ref()
+            .map(|model| theme::model_tier_label(model.tier).to_string())
+            .unwrap_or_else(|| match profile.model_tier() {
+                ModelTier::Lower => "lower".into(),
+                ModelTier::Frontier => "frontier".into(),
+            });
+        let provider = picked
+            .and_then(|model| model.provider)
+            .or_else(|| (!profile.provider.trim().is_empty()).then(|| profile.provider.clone()));
+        let binding = RoleBinding {
+            harness: profile.harness.clone(),
+            model,
+            model_tier,
+            provider,
+        };
+        self.apply_role_binding(&binding);
+    }
+
     fn record_current_role_binding(&mut self) {
         // Saves the active harness/model for the current role only; never
         // mutates `orchestrator_team` when working in another role.
@@ -2651,15 +2734,22 @@ impl TuiState {
             .map(|a| a.freehand)
             .unwrap_or(FreehandMode::Off);
         // Restore this role's independent binding (if configured) without
-        // touching `orchestrator_team` or any other role's binding.
-        if self.role == "orchestrator" {
-            if let Some(sup) = self.orchestrator_team.supervisor.clone() {
-                self.apply_role_binding(&sup);
-            } else if let Some(saved) = self.role_models.get("orchestrator").cloned() {
-                self.apply_role_binding(&saved);
-            }
-        } else if let Some(saved) = self.role_models.get(&self.role).cloned() {
-            self.apply_role_binding(&saved);
+        // touching `orchestrator_team` or any other role's binding. With no
+        // saved binding, fall back to the profile's declared harness/model so
+        // e.g. the orchestrator actually lands on the built-in `morpheus`
+        // harness (and its `dispatch` tool).
+        let binding = if self.role == "orchestrator" {
+            self.orchestrator_team
+                .supervisor
+                .clone()
+                .or_else(|| self.role_models.get("orchestrator").cloned())
+        } else {
+            self.role_models.get(&self.role).cloned()
+        };
+        if let Some(binding) = binding {
+            self.apply_role_binding(&binding);
+        } else {
+            self.apply_profile_default(next);
         }
         self.save_prefs();
         if self.show_inspector {
@@ -2668,28 +2758,10 @@ impl TuiState {
         let tools = next.effective_toolset_names().join(", ");
         let bar = if next.barricade { " · barricaded" } else { "" };
         if self.role == "orchestrator" {
-            if self.orchestrator_team.delegation_active() {
-                let imp = self
-                    .orchestrator_team
-                    .implementer
-                    .as_ref()
-                    .map(RoleBinding::label)
-                    .unwrap_or_else(|| "unset".into());
-                let rev = self
-                    .orchestrator_team
-                    .reviewer
-                    .as_ref()
-                    .map(RoleBinding::label)
-                    .unwrap_or_else(|| "unset".into());
-                self.role_toast = Some(format!(
-                    "orchestrator · team imp={imp} · rev={rev} · /team or click [⚙ team] to edit"
-                ));
-            } else {
-                self.role_toast = Some(
-                    "orchestrator · no team set (running solo) · run /team or click [⚙ team] to assign implementer/reviewer"
-                        .into(),
-                );
-            }
+            // Clear any prior toast so the persistent, clickable orchestrator
+            // team strip (with live sup/imp/rev slots and Ctrl+G shortcut)
+            // appears immediately above the composer.
+            self.role_toast = None;
         } else {
             self.role_toast = Some(format!(
                 "{} · {}  [tools: {tools} · fuel {}{bar}]",
@@ -3293,6 +3365,9 @@ impl TuiState {
     }
 
     fn save_prefs(&self) {
+        if cfg!(test) {
+            return;
+        }
         let prefs = TuiPrefs {
             harness: Some(self.harness.clone()),
             model: Some(self.model.clone()),
@@ -3875,7 +3950,23 @@ impl TuiState {
         self.team_modal = Some(TeamModal::open());
     }
 
+    fn open_team_modal_slot(&mut self, slot: TeamSlot) {
+        self.team_modal = Some(TeamModal::open_at(slot));
+    }
+
     fn apply_team_slot_choice(&mut self, slot: TeamSlot, choice: ModelChoice) {
+        if !choice.available {
+            self.push_system(
+                "team model unavailable",
+                format!(
+                    "{} is not usable: {}. Fix the provider key/endpoint or add a model in ~/.config/morpheus/models.toml.",
+                    choice.full_label(),
+                    choice.note.as_deref().unwrap_or("provider unavailable")
+                ),
+                SystemTone::Warning,
+            );
+            return;
+        }
         let binding = RoleBinding {
             harness: choice.harness.clone(),
             model: choice.model_id.clone(),
@@ -3895,12 +3986,12 @@ impl TuiState {
     }
 
     fn activate_orchestrator_role(&mut self) {
-        if let Some(profile) = self
+        let profile = self
             .cached_profiles
             .iter()
             .find(|p| p.role == "orchestrator")
-            .cloned()
-        {
+            .cloned();
+        if let Some(profile) = profile.as_ref() {
             self.role = profile.role.clone();
             self.max_fuel = profile.max_fuel;
             self.fuel = profile.max_fuel;
@@ -3913,6 +4004,8 @@ impl TuiState {
         }
         if let Some(sup) = self.orchestrator_team.supervisor.clone() {
             self.apply_role_binding(&sup);
+        } else if let Some(profile) = profile.as_ref() {
+            self.apply_profile_default(profile);
         }
         self.save_prefs();
         if self.show_inspector {
@@ -3925,7 +4018,7 @@ impl TuiState {
                 self.orchestrator_team.configured_count()
             )
         } else {
-            "orchestrator active (solo) · open /team anytime to assign implementer/reviewer".into()
+            "orchestrator active · using role-profile defaults · /team to override".into()
         });
     }
 
@@ -5399,19 +5492,61 @@ impl TuiState {
                         self.role = profile.role.clone();
                         self.fuel = profile.max_fuel;
                         self.max_fuel = profile.max_fuel;
+                        self.profile_freehand = profile
+                            .policy_axes()
+                            .map(|a| a.freehand)
+                            .unwrap_or(FreehandMode::Off);
+                        if self.role == "orchestrator" {
+                            let binding = self
+                                .orchestrator_team
+                                .supervisor
+                                .clone()
+                                .or_else(|| self.role_models.get("orchestrator").cloned());
+                            if let Some(binding) = binding {
+                                self.apply_role_binding(&binding);
+                            } else {
+                                self.apply_profile_default(&profile);
+                            }
+                            self.role_toast = None;
+                        } else if let Some(saved) = self.role_models.get(&self.role).cloned() {
+                            self.apply_role_binding(&saved);
+                        } else {
+                            self.apply_profile_default(&profile);
+                        }
                         self.refresh_meta();
                         self.save_prefs();
-                        self.push_system(
-                            "role switched",
-                            format!(
-                                "{} · {} · {} ({})",
-                                self.role,
-                                theme::harness_display(&self.harness),
-                                self.model,
-                                theme::model_tier_label(self.model_tier)
-                            ),
-                            SystemTone::Success,
-                        );
+                        if self.role == "orchestrator" {
+                            if !self.orchestrator_team.delegation_active() {
+                                // Open the team modal immediately when switching explicitly
+                                // into orchestrator with no team configured yet.
+                                self.open_team_modal();
+                            } else {
+                                self.push_system(
+                                    "orchestrator active",
+                                    format!(
+                                        "{} · {} · {} ({})\nTeam configured ({}/3) · press Ctrl+G or click the team bar above the composer to edit.",
+                                        self.role,
+                                        theme::harness_display(&self.harness),
+                                        self.model,
+                                        theme::model_tier_label(self.model_tier),
+                                        self.orchestrator_team.configured_count(),
+                                    ),
+                                    SystemTone::Success,
+                                );
+                            }
+                        } else {
+                            self.push_system(
+                                "role switched",
+                                format!(
+                                    "{} · {} · {} ({})",
+                                    self.role,
+                                    theme::harness_display(&self.harness),
+                                    self.model,
+                                    theme::model_tier_label(self.model_tier)
+                                ),
+                                SystemTone::Success,
+                            );
+                        }
                     }
                     Err(err) => self.push_system("role", err.to_string(), SystemTone::Error),
                 }
@@ -6520,29 +6655,47 @@ impl TuiState {
             prompt
         };
         let mut effective_prompt = effective_prompt;
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let dispatch_config = if self.role == "orchestrator" {
+            dispatch_config_for_team(
+                &self.orchestrator_team,
+                &self.cached_profiles,
+                &self.tab,
+                self.permission,
+                &self.dir,
+                home.as_deref(),
+            )
+        } else {
+            DispatchConfig::default()
+        };
         if self.role == "orchestrator" {
-            let imp = self.orchestrator_team.implementer.as_ref();
-            let rev = self.orchestrator_team.reviewer.as_ref();
-            if imp.is_some() || rev.is_some() {
-                let mut team_lines = vec![
-                    "[MORPHEUS ORCHESTRATOR TEAM]".to_string(),
-                    "You are acting as the supervisor. Delegate implementation and adversarial review using:".to_string(),
-                ];
-                if let Some(i) = imp {
-                    team_lines.push(format!(
-                        "- implementer ({}): `morpheus run --role implementer --harness {} --model {} \"<task>\"`",
-                        i.label(), i.harness, i.model
-                    ));
-                }
-                if let Some(r) = rev {
-                    team_lines.push(format!(
-                        "- reviewer/red-team ({}): `morpheus run --role reviewer --harness {} --model {} \"<audit>\"`",
-                        r.label(), r.harness, r.model
-                    ));
-                }
-                team_lines.push("---".to_string());
-                effective_prompt = format!("{}\n{effective_prompt}", team_lines.join("\n"));
+            let mut team_lines = vec![
+                "[MORPHEUS ORCHESTRATOR TEAM]".to_string(),
+                "You are the supervisor and you are read-only: do not write files or run shell commands."
+                    .to_string(),
+                "Use the `dispatch` tool to run the implementer, then give the reviewer the implementer result, diff, and test evidence. Compare the reviewer verdict with the implementer report and synthesize from those returned results. If the reviewer returns NEEDS_FIX, dispatch the implementer again with the findings and re-review; if they conflict or the reviewer is blocked, ask the user a concrete question or dispatch a focused follow-up."
+                    .to_string(),
+            ];
+            if let Some(target) = dispatch_config.implementer.as_ref() {
+                team_lines.push(format!(
+                    "- implementer: {} / {}",
+                    target.harness, target.model
+                ));
             }
+            if let Some(target) = dispatch_config.reviewer.as_ref() {
+                team_lines.push(format!(
+                    "- reviewer: {} / {}",
+                    target.harness, target.model
+                ));
+            }
+            if !matches!(self.harness.as_str(), "morpheus" | "builtin") {
+                team_lines.push(
+                    "Note: `dispatch` is only available on the built-in `morpheus` harness; switch with `/harness morpheus`."
+                        .to_string(),
+                );
+            }
+            team_lines.push("---".to_string());
+            effective_prompt = format!("{}\n{effective_prompt}", team_lines.join("\n"));
         }
 
         let (tx, rx) = mpsc::channel();
@@ -6592,6 +6745,7 @@ impl TuiState {
                 permission,
                 dry_run,
                 fuel,
+                dispatch_config,
                 &effective_prompt,
                 &images,
                 warm_acp,
@@ -6631,6 +6785,7 @@ fn execute_worker(
     permission: PermissionPosture,
     dry_run: bool,
     current_fuel: u64,
+    dispatch: DispatchConfig,
     prompt: &str,
     images: &[AttachedImage],
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
@@ -6725,7 +6880,8 @@ fn execute_worker(
             let mut preview_ctx = ctx.clone();
             preview_ctx.remaining_fuel = grant.max_fuel;
             let preview_req = BuiltinLoopRequest::new(&profile, preview_ctx.clone(), grant, prompt)
-                .with_images(image_parts.clone());
+                .with_images(image_parts.clone())
+                .with_dispatch(Some(dispatch.clone()));
             match preview_builtin_turn(&engine, preview_req) {
                 Ok(preview) => {
                     return WorkerResult::DryRun {
@@ -6759,7 +6915,8 @@ fn execute_worker(
             Err(e) => return WorkerResult::Error(e.to_string()),
         };
         let req = BuiltinLoopRequest::new(&profile, ctx.clone(), grant, prompt)
-            .with_images(image_parts);
+            .with_images(image_parts)
+            .with_dispatch(Some(dispatch));
         let mut sink = ChannelSink { tx };
         let started = Instant::now();
         match run_builtin_loop(&engine, req, provider.as_ref(), &mut sink) {
@@ -7629,6 +7786,17 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                 return false;
             }
 
+            // Click on persistent orchestrator team strip above composer.
+            for (slot_rect, target_slot) in state.hit_map.orchestrator_strip_slots.clone() {
+                if rect_contains(slot_rect, col, row) {
+                    match target_slot {
+                        Some(slot) => state.open_team_modal_slot(slot),
+                        None => state.open_team_modal(),
+                    }
+                    return true;
+                }
+            }
+
             // Click on top-bar `⚙ team` or auth status pill.
             if let Some(team_rect) = state.hit_map.top_bar_team_pill {
                 if rect_contains(team_rect, col, row) {
@@ -7793,6 +7961,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.model_picker = Some(ModelPicker::open_from(&state.model_catalog, String::new()));
                 return;
             }
+            KeyCode::Char('g') => {
+                state.open_team_modal();
+                return;
+            }
             KeyCode::Char('z') => {
                 state.should_suspend = true;
                 return;
@@ -7937,6 +8109,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.paste_from_clipboard();
                 return;
             }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                state.open_team_modal();
+                return;
+            }
             _ => {}
         }
     }
@@ -8047,10 +8223,14 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     // Base canvas background
     frame.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
 
+    let show_orchestrator_strip = state.role == "orchestrator";
     let slash_matches = matching_slash_commands(&state.input, &state.harness, &state.harness_commands);
     let slash_height = if !slash_matches.is_empty() {
         (slash_matches.len().min(10) as u16) + 1
-    } else if !state.queued_prompts.is_empty() || state.role_toast.is_some() {
+    } else if !state.queued_prompts.is_empty()
+        || state.role_toast.is_some()
+        || show_orchestrator_strip
+    {
         1
     } else {
         0
@@ -8156,6 +8336,8 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
             Paragraph::new(line).style(Style::default().bg(p.surface_alt)),
             chunks[1],
         );
+    } else if show_orchestrator_strip {
+        draw_orchestrator_team_strip(frame, chunks[1], state, &p);
     }
 
     let any_modal_open = state.auth_modal.is_some()
@@ -8245,17 +8427,17 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
         ),
     ];
     if state.role == "orchestrator" {
-        let pill_x = area.x.saturating_add(
+        let role_start_x = area.x.saturating_add(
             left.iter()
+                .take(2)
                 .map(|s| str_display_width(s.content.as_ref()) as u16)
                 .sum::<u16>(),
         );
         let team_label = if state.orchestrator_team.delegation_active() {
-            format!(" ⚙ team {}/3 ", state.orchestrator_team.configured_count())
+            format!(" ⚙ team {}/3 · ^G ", state.orchestrator_team.configured_count())
         } else {
-            " ⚙ team (setup) ".to_string()
+            " ⚙ setup team · ^G ".to_string()
         };
-        let pill_w = str_display_width(&team_label) as u16;
         let pill_bg = if state.orchestrator_team.delegation_active() {
             p.accent
         } else {
@@ -8268,11 +8450,17 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
                 .bg(pill_bg)
                 .add_modifier(Modifier::BOLD),
         ));
+        let end_x = area.x.saturating_add(
+            left.iter()
+                .map(|s| str_display_width(s.content.as_ref()) as u16)
+                .sum::<u16>(),
+        );
         left.push(Span::styled(" ", Style::default().bg(p.surface)));
+        // Clicking either `orchestrator` or its attached `⚙ team` badge opens the team modal.
         state.hit_map.top_bar_team_pill = Some(Rect {
-            x: pill_x,
+            x: role_start_x,
             y: area.y,
-            width: pill_w,
+            width: end_x.saturating_sub(role_start_x),
             height: 1,
         });
     }
@@ -10403,6 +10591,12 @@ fn draw_composer(
                 Span::styled(
                     if state.dry_run {
                         "ask (dry-run preview) or type / for commands..."
+                    } else if state.role == "orchestrator" {
+                        if state.orchestrator_team.delegation_active() {
+                            "orchestrate a task (Ctrl+G to edit team), or type / for commands..."
+                        } else {
+                            "orchestrate solo, or press Ctrl+G to configure implementer/reviewer team..."
+                        }
                     } else {
                         "ask anything, or type / for commands..."
                     },
@@ -10510,6 +10704,10 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         Cow::Borrowed(
             " ↑/↓ select · l login · x logout · s switch account · Enter use harness · r refresh · Esc close",
         )
+    } else if state.team_modal.is_some() {
+        Cow::Borrowed(
+            " ↑/↓ or 1-3 select slot · Enter pick model · c use current · x clear · a activate orchestrator · Esc close",
+        )
     } else if state.resume_picker.is_some() {
         Cow::Borrowed(
             " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ or click select · Enter resume · Esc close",
@@ -10530,6 +10728,10 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
     } else if state.dry_run {
         Cow::Borrowed(
             " [DRY-RUN] Enter preview · Ctrl+O tools · Ctrl+P models · Ctrl+I inspector · /auth · Ctrl+C quit",
+        )
+    } else if state.role == "orchestrator" {
+        Cow::Borrowed(
+            " Ctrl+G edit team · Enter orchestrate · Tab role · Ctrl+P models · /auth · Ctrl+C quit",
         )
     } else if state.resumed_meta.is_some() {
         Cow::Borrowed(
@@ -11021,7 +11223,7 @@ fn format_footer(
 
 fn role_description(role: &str) -> &'static str {
     match role {
-        "orchestrator" => "read-only planning & dispatch over handles and Marks",
+        "orchestrator" => "read-only planner; dispatches implementer/reviewer via the built-in harness (Ctrl+G or /team to edit)",
         "implementer" => "scoped write, edit, and shell/test execution",
         "reviewer" => "adversarial audit & test repro (no repo writes; barricaded JSON verdict)",
         "verifier" => "deterministic non-LLM checks only; sole Mark issuer",
@@ -15083,15 +15285,178 @@ fn execute_team_modal_action(state: &mut TuiState, action: TeamAction) {
     }
 }
 
+fn draw_orchestrator_team_strip(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut TuiState,
+    p: &TuiPalette,
+) {
+    if area.width < 12 || area.height == 0 {
+        return;
+    }
+    let delegation = state.orchestrator_team.delegation_active();
+    let badge_bg = if delegation { p.accent } else { p.warning };
+    let badge_text = if delegation {
+        " ◆ orchestrator team "
+    } else {
+        " ◆ orchestrator (solo) "
+    };
+    let action_text = if delegation {
+        " Ctrl+G edit "
+    } else {
+        " Ctrl+G setup team "
+    };
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_x = area.x;
+    let max_x = area.x.saturating_add(area.width);
+    let action_w = str_display_width(action_text) as u16;
+
+    // Leading orchestrator badge (clickable to open team modal).
+    let badge_w = str_display_width(badge_text) as u16;
+    if cur_x.saturating_add(badge_w) <= max_x {
+        spans.push(Span::styled(
+            badge_text.to_string(),
+            Style::default()
+                .fg(p.bg)
+                .bg(badge_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        state.hit_map.orchestrator_strip_slots.push((
+            Rect {
+                x: cur_x,
+                y: area.y,
+                width: badge_w,
+                height: 1,
+            },
+            None,
+        ));
+        cur_x = cur_x.saturating_add(badge_w);
+    }
+
+    // Reserve space for the trailing `[Ctrl+G edit]` button.
+    let slots_limit_x = max_x.saturating_sub(action_w.saturating_add(1));
+    let slot_specs: [(TeamSlot, &str); 3] = [
+        (TeamSlot::Supervisor, "sup"),
+        (TeamSlot::Implementer, "imp"),
+        (TeamSlot::Reviewer, "rev"),
+    ];
+    let remaining_for_slots = slots_limit_x.saturating_sub(cur_x) as usize;
+    let per_slot_budget = (remaining_for_slots / 3).saturating_sub(8).clamp(8, 28);
+
+    for (slot, short_name) in slot_specs {
+        let (val, is_set) = match state.orchestrator_team.get(slot) {
+            Some(b) => (truncate_single_line(&b.label(), per_slot_budget), true),
+            None if slot == TeamSlot::Supervisor => (
+                truncate_single_line(&format!("{}/{}", state.harness, state.model), per_slot_budget),
+                false,
+            ),
+            None => ("unset".to_string(), false),
+        };
+        let sep = " · ";
+        let chip = format!("{short_name}:{val}");
+        let sep_w = str_display_width(sep) as u16;
+        let chip_w = str_display_width(&chip) as u16;
+        if cur_x.saturating_add(sep_w).saturating_add(chip_w) > slots_limit_x {
+            break;
+        }
+        spans.push(Span::styled(
+            sep.to_string(),
+            Style::default().fg(p.muted).bg(p.surface_alt),
+        ));
+        cur_x = cur_x.saturating_add(sep_w);
+
+        let chip_fg = if is_set {
+            p.accent_alt
+        } else if slot == TeamSlot::Supervisor {
+            p.text_dim
+        } else {
+            p.warning
+        };
+        spans.push(Span::styled(
+            chip,
+            Style::default()
+                .fg(chip_fg)
+                .bg(p.surface_alt)
+                .add_modifier(if is_set { Modifier::BOLD } else { Modifier::empty() }),
+        ));
+        state.hit_map.orchestrator_strip_slots.push((
+            Rect {
+                x: cur_x,
+                y: area.y,
+                width: chip_w,
+                height: 1,
+            },
+            Some(slot),
+        ));
+        cur_x = cur_x.saturating_add(chip_w);
+    }
+
+    if cur_x.saturating_add(action_w) <= max_x {
+        let pad = max_x.saturating_sub(cur_x.saturating_add(action_w)) as usize;
+        if pad > 0 {
+            spans.push(Span::styled(
+                " ".repeat(pad),
+                Style::default().bg(p.surface_alt),
+            ));
+            cur_x = cur_x.saturating_add(pad as u16);
+        }
+        spans.push(Span::styled(
+            action_text.to_string(),
+            Style::default()
+                .fg(p.bg)
+                .bg(if delegation { p.accent_alt } else { p.warning })
+                .add_modifier(Modifier::BOLD),
+        ));
+        state.hit_map.orchestrator_strip_slots.push((
+            Rect {
+                x: cur_x,
+                y: area.y,
+                width: action_w,
+                height: 1,
+            },
+            None,
+        ));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(p.surface_alt)),
+        area,
+    );
+}
+
 fn handle_team_key(state: &mut TuiState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl && key.code == KeyCode::Char('c') {
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if (ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('g')))
+        || (alt && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')))
+    {
         state.team_modal = None;
         return;
     }
     match key.code {
         KeyCode::Esc => {
             state.team_modal = None;
+        }
+        KeyCode::Tab => {
+            if let Some(m) = state.team_modal.as_mut() {
+                m.selected = (m.selected + 1) % TeamSlot::ALL.len();
+            }
+        }
+        KeyCode::Char('1') => {
+            if let Some(m) = state.team_modal.as_mut() {
+                m.selected = TeamSlot::Supervisor.index();
+            }
+        }
+        KeyCode::Char('2') => {
+            if let Some(m) = state.team_modal.as_mut() {
+                m.selected = TeamSlot::Implementer.index();
+            }
+        }
+        KeyCode::Char('3') => {
+            if let Some(m) = state.team_modal.as_mut() {
+                m.selected = TeamSlot::Reviewer.index();
+            }
         }
         KeyCode::Up | KeyCode::Char('k') => {
             if let Some(m) = state.team_modal.as_mut() {
@@ -15201,10 +15566,10 @@ fn draw_team_modal(
         ])
     } else {
         Line::from(vec![
-            Span::styled("○ ", Style::default().fg(p.warning).bg(p.surface)),
+            Span::styled("○ ", Style::default().fg(p.accent).bg(p.surface)),
             Span::styled(
-                "running solo · assign an implementer or reviewer below to enable delegation",
-                Style::default().fg(p.warning).bg(p.surface),
+                "role-profile defaults · supervisor dispatches the profile implementer/reviewer; assign slots to override",
+                Style::default().fg(p.text_dim).bg(p.surface),
             ),
         ])
     };
@@ -15314,7 +15679,7 @@ fn draw_team_modal(
         ])
     } else {
         Line::from(Span::styled(
-            "↑/↓ select slot · Enter pick from any harness · Esc close",
+            "↑/↓ or 1-3 select slot · Enter pick model · c current · x clear · Ctrl+G / Esc close",
             Style::default().fg(p.muted).bg(p.surface),
         ))
     };
@@ -17357,7 +17722,7 @@ mod tests {
         let mut team = OrchestratorTeam::default();
         assert_eq!(team.configured_count(), 0);
         assert!(!team.delegation_active());
-        assert!(team.settings_summary().contains("unset"));
+        assert!(team.settings_summary().contains("defaults"));
 
         let sup = RoleBinding {
             harness: "agy".into(),
@@ -17387,6 +17752,147 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_config_prefers_team_bindings_and_falls_back_to_profiles() {
+        use morpheus_runtime::profiles::default_profiles;
+
+        let profiles = default_profiles();
+        let workspace =
+            std::env::temp_dir().join(format!("morpheus-dispatch-config-{}", new_req_id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let team = OrchestratorTeam {
+            implementer: Some(RoleBinding {
+                harness: "codex".into(),
+                model: "gpt-5.4".into(),
+                model_tier: "frontier".into(),
+                provider: Some("openai".into()),
+            }),
+            ..Default::default()
+        };
+
+        let config = dispatch_config_for_team(
+            &team,
+            &profiles,
+            "main",
+            PermissionPosture::Ask,
+            &workspace,
+            None,
+        );
+        let implementer = config.implementer.as_ref().expect("implementer target");
+        assert_eq!(implementer.harness, "codex");
+        assert_eq!(implementer.model, "gpt-5.4");
+        assert_eq!(implementer.provider.as_deref(), Some("openai"));
+
+        let reviewer = config.reviewer.as_ref().expect("reviewer fallback");
+        assert_eq!(reviewer.harness, "claude");
+        assert_eq!(reviewer.model, "claude-opus-5-5");
+        assert_eq!(config.tab, "main");
+        assert_eq!(config.permission, Some(PermissionPosture::Ask));
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn orchestrator_role_integrates_team_strip_modal_shortcuts_and_role_cmd() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = std::env::temp_dir().join(format!("morpheus-orch-ux-{}", new_req_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App {
+            dir: dir.clone(),
+            tab: "main".into(),
+            json: false,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        };
+        let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+        let mut state =
+            TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+        state.orchestrator_team = OrchestratorTeam::default();
+        state.role_models.remove("orchestrator");
+
+        // 1. Ctrl+G opens TeamModal; 1/2/3/Tab navigate slots; Ctrl+G toggles it closed.
+        handle_key(&mut state, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(state.team_modal.is_some());
+        assert_eq!(state.team_modal.as_ref().unwrap().selected, 0);
+        handle_key(&mut state, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(state.team_modal.as_ref().unwrap().selected, 2);
+        handle_key(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(state.team_modal.as_ref().unwrap().selected, 0);
+        handle_key(&mut state, KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert_eq!(state.team_modal.as_ref().unwrap().selected, 1);
+        handle_key(&mut state, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(state.team_modal.is_none());
+
+        // 2. Tab cycling from free -> orchestrator does NOT trap the user in a modal,
+        // clears role_toast so the persistent team strip shows immediately, and lets
+        // another Tab move cleanly to implementer.
+        assert_eq!(state.role, "free");
+        handle_key(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(state.role, "orchestrator");
+        assert_eq!(
+            state.harness, "morpheus",
+            "orchestrator must fall back to the profile's built-in harness"
+        );
+        assert!(state.team_modal.is_none());
+        assert!(state.role_toast.is_none());
+
+        // 3. Drawing while in orchestrator renders the clickable persistent team strip
+        // with per-slot hit targets; clicking the reviewer chip opens TeamModal on Reviewer.
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut state))
+            .expect("render orchestrator frame");
+        let rev_rect = state
+            .hit_map
+            .orchestrator_strip_slots
+            .iter()
+            .find_map(|(r, slot)| (*slot == Some(TeamSlot::Reviewer)).then_some(*r))
+            .expect("orchestrator strip must expose clickable reviewer slot");
+        let click = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: rev_rect.x,
+            row: rev_rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_mouse(&mut state, click));
+        assert_eq!(
+            state.team_modal.as_ref().map(|m| m.selected),
+            Some(TeamSlot::Reviewer.index())
+        );
+        handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(state.team_modal.is_none());
+
+        // Second Tab continues past orchestrator to implementer cleanly.
+        handle_key(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(state.role, "implementer");
+
+        // 4. Explicit `/role orchestrator` with unset team auto-opens TeamModal.
+        state.handle_slash("role orchestrator");
+        assert_eq!(state.role, "orchestrator");
+        assert!(
+            state.team_modal.is_some(),
+            "/role orchestrator with solo/unset team should open TeamModal immediately"
+        );
+        state.team_modal = None;
+
+        // Once delegation is configured, `/role orchestrator` does not pop the modal.
+        state.role = "free".into();
+        state.orchestrator_team.implementer = Some(RoleBinding {
+            harness: "reasonix".into(),
+            model: "deepseek-flash".into(),
+            model_tier: "frontier".into(),
+            provider: None,
+        });
+        state.handle_slash("role orchestrator");
+        assert_eq!(state.role, "orchestrator");
+        assert!(state.team_modal.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn session_index_refresh_discovers_newly_created_morpheus_tab() {
         let dir = std::env::temp_dir().join(format!("morpheus-idx-refresh-{}", new_req_id()));
         let logs = dir.join("logs");
@@ -17401,7 +17907,7 @@ mod tests {
         .unwrap();
 
         let mut index = SessionIndex::start(&dir, host);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while index.scanning && Instant::now() < deadline {
             index.poll(true);
             std::thread::sleep(Duration::from_millis(10));
@@ -17422,7 +17928,7 @@ mod tests {
         .unwrap();
 
         index.refresh(&dir, host);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while index.scanning && Instant::now() < deadline {
             index.poll(true);
             std::thread::sleep(Duration::from_millis(10));

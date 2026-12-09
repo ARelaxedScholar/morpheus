@@ -65,6 +65,7 @@ pub use profiles::{
     default_profiles, find_profile, load_profile, load_profiles, write_default_profiles,
     PolicyConfig, RoleProfile,
 };
+pub use tools::{DispatchConfig, DispatchTarget};
 pub use providers::{
     decode_base64, detect_image_media_type, encode_base64, image_extension_for_mime, ContentBlock,
     ImagePart, Message, MessageRole, MAX_IMAGE_ATTACHMENT_BYTES,
