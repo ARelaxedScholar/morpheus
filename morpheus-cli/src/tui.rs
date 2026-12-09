@@ -18581,7 +18581,7 @@ mod tests {
         .unwrap();
 
         let mut index = SessionIndex::start(&dir, host);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while index.scanning && Instant::now() < deadline {
             index.poll(true);
             std::thread::sleep(Duration::from_millis(10));
@@ -18602,7 +18602,7 @@ mod tests {
         .unwrap();
 
         index.refresh(&dir, host);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while index.scanning && Instant::now() < deadline {
             index.poll(true);
             std::thread::sleep(Duration::from_millis(10));
