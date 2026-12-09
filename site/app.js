@@ -878,9 +878,37 @@
     const qpos = new Uint16Array(buf, 28, surfCount * 3);
     const qnrm = new Int8Array(buf, 28 + surfCount * 6, surfCount * 3);
 
-    // Sculpted 3D right arm (shoulder -> elbow -> wrist cuff) directly in the
-    // same 3D point cloud so the arm foreshortens and orbits truthfully at every angle.
-    const armCount = 5200;
+    // Anatomical 2-segment straight 3D right arm (straight upper arm -> rounded elbow
+    // -> straight forearm collinear with the +24 deg posed wrist cuff) in the same point cloud.
+    const HAND_YAW = (24.0 * Math.PI) / 180.0;
+    const ch = Math.cos(HAND_YAW), sh = Math.sin(HAND_YAW);
+    const wristLocal = [0.036, -0.957, -0.07];
+    const handShift = [-0.08, 0.01, 0.03];
+    const wristPos = [
+      wristLocal[0] + handShift[0],
+      wristLocal[1] + handShift[1],
+      wristLocal[2] + handShift[2],
+    ];
+    // Wrist cuff backward axis in hand-local space is (0, -0.18, -0.984), rotated by HAND_YAW
+    const blx = 0.0, bly = -0.18, blz = -0.984;
+    let bax = blx * ch + blz * sh;
+    let bay = bly;
+    let baz = -blx * sh + blz * ch;
+    const baLen = Math.hypot(bax, bay, baz) || 1;
+    bax /= baLen; bay /= baLen; baz /= baLen;
+
+    const forearmLen = 1.18;
+    const elbowPos = [
+      wristPos[0] + bax * forearmLen,
+      wristPos[1] + bay * forearmLen,
+      wristPos[2] + baz * forearmLen,
+    ];
+    const shoulderPos = [-1.14, -0.14, -1.12];
+
+    const forearmCount = 4200;
+    const elbowCount = 600;
+    const upperCount = 2000;
+    const armCount = forearmCount + elbowCount + upperCount;
     const totalSurf = surfCount + armCount;
     const total = totalSurf + auraCount;
     const pos = new Float32Array(total * 3);
@@ -890,13 +918,23 @@
 
     for (let i = 0; i < surfCount; i++) {
       const i3 = i * 3;
-      const px = minX + (qpos[i3] / 65535) * rx;
-      const py = minY + (qpos[i3 + 1] / 65535) * ry;
-      const pz = minZ + (qpos[i3 + 2] / 65535) * rz;
+      const lx = minX + (qpos[i3] / 65535) * rx;
+      const ly = minY + (qpos[i3 + 1] / 65535) * ry;
+      const lz = minZ + (qpos[i3 + 2] / 65535) * rz;
 
-      const nx = qnrm[i3] / 127;
-      const ny = qnrm[i3 + 1] / 127;
-      const nz = qnrm[i3 + 2] / 127;
+      const lnx = qnrm[i3] / 127;
+      const lny = qnrm[i3 + 1] / 127;
+      const lnz = qnrm[i3 + 2] / 127;
+
+      // Rotate hand into natural right-hand rest angle (+18 deg collinear with straight forearm)
+      const dx = lx - wristLocal[0], dy = ly - wristLocal[1], dz = lz - wristLocal[2];
+      const px = dx * ch + dz * sh + wristPos[0];
+      const py = dy + wristPos[1];
+      const pz = -dx * sh + dz * ch + wristPos[2];
+
+      const nx = lnx * ch + lnz * sh;
+      const ny = lny;
+      const nz = -lnx * sh + lnz * ch;
 
       const micro = (rand() - 0.5) * 0.005;
       pos[i3] = px + nx * micro;
@@ -912,94 +950,118 @@
       meta[i3 + 2] = 0.62 + rand() * 0.88;
     }
 
-    // Generate 3D right forearm & upper arm smoothly joining shoulder (-1.32,-0.25,-0.98)
-    // into the exact wrist cuff (0.036,-0.957,-0.05) of hand-cloud.bin.
-    const P0 = [-1.32, -0.25, -0.98];
-    const P1 = [-1.28, -1.08, -0.82];
-    const P2 = [-0.34, -1.16, -0.56];
-    const P3 = [ 0.036, -0.957, -0.05];
     const sstep = (e0, e1, x) => {
       const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
       return t * t * (3 - 2 * t);
     };
-    for (let i = 0; i < armCount; i++) {
-      const u = Math.pow(rand(), 0.85);
-      const theta = rand() * Math.PI * 2;
-      const t1 = 1 - u;
-      const b0 = t1 * t1 * t1;
-      const b1 = 3 * t1 * t1 * u;
-      const b2 = 3 * t1 * u * u;
-      const b3 = u * u * u;
-      const cx = b0 * P0[0] + b1 * P1[0] + b2 * P2[0] + b3 * P3[0];
-      const cy = b0 * P0[1] + b1 * P1[1] + b2 * P2[1] + b3 * P3[1];
-      const cz = b0 * P0[2] + b1 * P1[2] + b2 * P2[2] + b3 * P3[2];
+    let armOut = surfCount;
 
-      let tx = 3 * t1 * t1 * (P1[0] - P0[0]) + 6 * t1 * u * (P2[0] - P1[0]) + 3 * u * u * (P3[0] - P2[0]);
-      let ty = 3 * t1 * t1 * (P1[1] - P0[1]) + 6 * t1 * u * (P2[1] - P1[1]) + 3 * u * u * (P3[1] - P2[1]);
-      let tz = 3 * t1 * t1 * (P1[2] - P0[2]) + 6 * t1 * u * (P2[2] - P1[2]) + 3 * u * u * (P3[2] - P2[2]);
+    const emitStraightSegment = (A, B, rAx, rAy, rBx, rBy, bulge, count, fadeFn) => {
+      let tx = B[0] - A[0], ty = B[1] - A[1], tz = B[2] - A[2];
       const tLen = Math.hypot(tx, ty, tz) || 1;
       tx /= tLen; ty /= tLen; tz /= tLen;
-
-      // Cross(tang, worldUp=(0,1,0)) = (-tz, 0, tx)
-      let sx = -tz, sy = 0, sz = tx;
+      // Orthonormal frame perpendicular to straight bone axis
+      let sx, sy, sz;
+      if (Math.abs(ty) < 0.92) {
+        sx = -tz; sy = 0; sz = tx;
+      } else {
+        sx = 0; sy = tz; sz = -ty;
+      }
       const sLen = Math.hypot(sx, sy, sz) || 1;
-      sx /= sLen; sz /= sLen;
-      // up2 = Cross(side, tang)
-      const ux = -sz * ty;
+      sx /= sLen; sy /= sLen; sz /= sLen;
+      const ux = sy * tz - sz * ty;
       const uy = sz * tx - sx * tz;
-      const uz = sx * ty;
+      const uz = sx * ty - sy * tx;
 
-      const radX = 0.27 * (1 - u) + 0.165 * u + 0.024 * Math.sin(u * Math.PI);
-      const radY = 0.26 * (1 - u) + 0.125 * u + 0.018 * Math.sin(u * Math.PI);
-      const ct = Math.cos(theta), st = Math.sin(theta);
+      for (let i = 0; i < count; i++) {
+        const u = rand();
+        const theta = rand() * Math.PI * 2;
+        const cx = A[0] + (B[0] - A[0]) * u;
+        const cy = A[1] + (B[1] - A[1]) * u;
+        const cz = A[2] + (B[2] - A[2]) * u;
+        const radX = rAx * (1 - u) + rBx * u + bulge * Math.sin(u * Math.PI);
+        const radY = rAy * (1 - u) + rBy * u + bulge * 0.85 * Math.sin(u * Math.PI);
+        const ct = Math.cos(theta), st = Math.sin(theta);
 
-      let nx = ct * sx + st * ux;
-      let ny = ct * sy + st * uy;
-      let nz = ct * sz + st * uz;
-      const nLen = Math.hypot(nx, ny, nz) || 1;
-      nx /= nLen; ny /= nLen; nz /= nLen;
+        let nx = ct * sx + st * ux;
+        let ny = ct * sy + st * uy;
+        let nz = ct * sz + st * uz;
+        const nLen = Math.hypot(nx, ny, nz) || 1;
+        nx /= nLen; ny /= nLen; nz /= nLen;
 
-      const micro = (rand() - 0.5) * 0.010;
-      const o3 = (surfCount + i) * 3;
-      pos[o3] = cx + ct * radX * sx + st * radY * ux + nx * micro;
-      pos[o3 + 1] = cy + ct * radX * sy + st * radY * uy + ny * micro;
-      pos[o3 + 2] = cz + ct * radX * sz + st * radY * uz + nz * micro;
+        const micro = (rand() - 0.5) * 0.008;
+        const o3 = armOut * 3;
+        pos[o3] = cx + ct * radX * sx + st * radY * ux + nx * micro;
+        pos[o3 + 1] = cy + ct * radX * sy + st * radY * uy + ny * micro;
+        pos[o3 + 2] = cz + ct * radX * sz + st * radY * uz + nz * micro;
+        norm[o3] = nx;
+        norm[o3 + 1] = ny;
+        norm[o3 + 2] = nz;
+        meta[o3] = -Math.max(0.004, fadeFn(u));
+        meta[o3 + 1] = rand() * Math.PI * 2;
+        meta[o3 + 2] = 0.60 + rand() * 0.85;
+        armOut++;
+      }
+    };
 
-      norm[o3] = nx;
-      norm[o3 + 1] = ny;
-      norm[o3 + 2] = nz;
+    // 1. Straight forearm (elbow -> wrist cuff, zero wrist bend!)
+    emitStraightSegment(
+      elbowPos, wristPos,
+      0.215, 0.205,
+      0.165, 0.128,
+      0.024, forearmCount,
+      (u) => (0.72 + 0.28 * sstep(0.0, 0.40, u)) * (1.0 - 0.52 * sstep(0.88, 1.0, u))
+    );
 
-      // Smooth fade from obsidian shoulder -> luminous forearm -> soft overlap into wrist cuff
-      const shFade = Math.pow(sstep(0.06, 0.58, u), 1.35);
-      const wrFade = 1.0 - 0.62 * sstep(0.86, 1.0, u);
-      const armFade = Math.max(0.004, shFade * wrFade);
-      meta[o3] = -armFade;
+    // 2. Smooth rounded elbow joint cap
+    for (let i = 0; i < elbowCount; i++) {
+      const th = rand() * Math.PI * 2;
+      const v = rand() * 2 - 1;
+      const sr = Math.sqrt(Math.max(0, 1 - v * v));
+      const nx = sr * Math.cos(th), ny = v, nz = sr * Math.sin(th);
+      const rad = 0.212 + (rand() - 0.5) * 0.012;
+      const o3 = armOut * 3;
+      pos[o3] = elbowPos[0] + nx * rad;
+      pos[o3 + 1] = elbowPos[1] + ny * rad;
+      pos[o3 + 2] = elbowPos[2] + nz * rad;
+      norm[o3] = nx; norm[o3 + 1] = ny; norm[o3 + 2] = nz;
+      meta[o3] = -0.68;
       meta[o3 + 1] = rand() * Math.PI * 2;
-      meta[o3 + 2] = 0.58 + rand() * 0.85;
+      meta[o3 + 2] = 0.58 + rand() * 0.80;
+      armOut++;
     }
+
+    // 3. Straight upper arm (shoulder -> elbow, dissolving cleanly into obsidian shoulder)
+    emitStraightSegment(
+      shoulderPos, elbowPos,
+      0.285, 0.275,
+      0.215, 0.210,
+      0.022, upperCount,
+      (u) => 0.68 * Math.pow(sstep(0.06, 0.80, u), 1.20)
+    );
 
     // Soft chartreuse-lavender bokeh halo drifting gently around the cupped palm, wrist & forearm
     let out = totalSurf;
     for (let i = 0; i < auraCount; i++) {
-      const fromArm = rand() < 0.18;
+      const fromArm = rand() < 0.22;
       const srcIdx = fromArm
-        ? surfCount + Math.floor(rand() * armCount)
+        ? surfCount + Math.floor(rand() * forearmCount)
         : Math.floor(rand() * surfCount);
       const src = srcIdx * 3;
       const sx = pos[src], sy = pos[src + 1], sz = pos[src + 2];
       const nx = norm[src], ny = norm[src + 1], nz = norm[src + 2];
       const wristBoost = Math.max(0, Math.min(1, (0.28 - sz) / 0.50));
-      const spread = 0.018 + wristBoost * 0.095;
+      const spread = 0.018 + wristBoost * 0.085;
       const o3 = out * 3;
-      pos[o3] = sx + nx * spread * rand() + (rand() - 0.5) * spread * 1.4;
-      pos[o3 + 1] = sy + ny * spread * rand() + (rand() - 0.5) * spread * 1.1;
+      pos[o3] = sx + nx * spread * rand() + (rand() - 0.5) * spread * 1.3;
+      pos[o3 + 1] = sy + ny * spread * rand() + (rand() - 0.5) * spread * 1.05;
       pos[o3 + 2] = sz + nz * spread * rand() + (rand() - 0.5) * spread;
       norm[o3] = nx;
       norm[o3 + 1] = ny;
       norm[o3 + 2] = nz;
       meta[o3] = 1.0;
       meta[o3 + 1] = rand() * Math.PI * 2;
-      meta[o3 + 2] = 1.5 + wristBoost * 2.2 + rand() * 1.2;
+      meta[o3 + 2] = 1.5 + wristBoost * 2.0 + rand() * 1.2;
       out++;
     }
 
@@ -1115,9 +1177,9 @@
     const cZW = Math.cos(aZW), sZW = Math.sin(aZW);
     const cT = Math.cos(0.42), sT = Math.sin(0.42);
 
-    const cx = 0.0;
-    const cy = -0.18 + Math.sin(t * 1.25) * 0.020 + scrollNorm * 0.14;
-    const cz = 0.48;
+    const cx = -0.02;
+    const cy = -0.17 + Math.sin(t * 1.25) * 0.020 + scrollNorm * 0.14;
+    const cz = 0.50;
     const scale = 0.44;
 
     const verts3D = new Array(5);
@@ -1454,7 +1516,7 @@
         vec3 toPenta = uPentaPos - aPos;
         float pentaDist = length(toPenta);
         float pentaLit = clamp(dot(aNorm, normalize(toPenta)), 0.0, 1.0)
-                       * exp(-pentaDist * 0.72);
+                       * exp(-pentaDist * mix(0.72, 0.44, isArm));
         float fresnel = pow(1.0 - clamp(abs(n2.z), 0.0, 1.0), 1.50);
         float frontFill = clamp(dot(n2, normalize(vec3(0.0, 0.25, 0.97))), 0.0, 1.0);
         float frontFace = smoothstep(-0.35, 0.25, n2.z);
@@ -1464,14 +1526,14 @@
         vec3 shadowViolet = vec3(0.30, 0.24, 0.56);
         vec3 acidGold = vec3(0.92, 0.97, 0.30);
 
-        float wristFade = smoothstep(-0.22, 0.02, aPos.z);
-        float surfFade = mix(wristFade, armFade * 0.74, isArm);
-        float auraFade = smoothstep(-0.92, 0.10, aPos.z);
+        float wristFade = smoothstep(-0.20, 0.04, aPos.z);
+        float surfFade = mix(wristFade, armFade * 0.90, isArm);
+        float auraFade = smoothstep(-1.18, 0.08, aPos.z);
 
         vec3 baseCol = mix(shadowViolet, lavender, clamp(frontFill * 0.48 + pentaLit * 0.85, 0.0, 1.0));
         baseCol = mix(baseCol, iceWhite, clamp(pentaLit * 0.88 + fresnel * 0.44, 0.0, 1.0));
         baseCol = mix(baseCol, mix(iceWhite, acidGold, 0.44), pentaLit * pentaLit * 0.66);
-        baseCol = mix(baseCol, mix(shadowViolet, lavender, 0.72), isArm * 0.38);
+        baseCol = mix(baseCol, mix(shadowViolet, lavender, 0.80), isArm * 0.26);
 
         float handAlpha = (0.068 + frontFill * 0.095 + fresnel * 0.245 + pentaLit * 0.305)
                         * (0.48 + 0.52 * frontFace) * surfFade * 1.65;
@@ -2131,7 +2193,7 @@
       .requestAdapter({ powerPreference: "high-performance" })
       .then((adapter) => {
         if (!adapter) throw new Error("No suitable WebGPU adapter");
-        return import("./gpu-scene.js?v=8");
+        return import("./gpu-scene.js?v=10");
       })
       .then(({ createGpuScene }) =>
         createGpuScene({

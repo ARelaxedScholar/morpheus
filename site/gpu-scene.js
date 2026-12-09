@@ -506,7 +506,7 @@ fn vs_hand(
 
   let toPenta = DU.penta.xyz - aPos;
   let pentaDist = length(toPenta);
-  let pentaLit = clamp(dot(aNorm, normalize(toPenta)), 0.0, 1.0) * exp(-pentaDist * 0.72);
+  let pentaLit = clamp(dot(aNorm, normalize(toPenta)), 0.0, 1.0) * exp(-pentaDist * mix(0.72, 0.44, isArm));
   let fresnel = pow(1.0 - clamp(abs(n2.z), 0.0, 1.0), 1.50);
   let frontFill = clamp(dot(n2, normalize(vec3f(0.0, 0.25, 0.97))), 0.0, 1.0);
   let frontFace = smoothstep(-0.35, 0.25, n2.z);
@@ -516,14 +516,14 @@ fn vs_hand(
   let shadowViolet = vec3f(0.30, 0.24, 0.56);
   let acidGold = vec3f(0.92, 0.97, 0.30);
 
-  let wristFade = smoothstep(-0.22, 0.02, aPos.z);
-  let surfFade = mix(wristFade, armFade * 0.74, isArm);
-  let auraFade = smoothstep(-0.92, 0.10, aPos.z);
+  let wristFade = smoothstep(-0.20, 0.04, aPos.z);
+  let surfFade = mix(wristFade, armFade * 0.90, isArm);
+  let auraFade = smoothstep(-1.18, 0.08, aPos.z);
 
   var baseCol = mix(shadowViolet, lavender, clamp(frontFill * 0.48 + pentaLit * 0.85, 0.0, 1.0));
   baseCol = mix(baseCol, iceWhite, clamp(pentaLit * 0.88 + fresnel * 0.44, 0.0, 1.0));
   baseCol = mix(baseCol, mix(iceWhite, acidGold, 0.44), pentaLit * pentaLit * 0.66);
-  baseCol = mix(baseCol, mix(shadowViolet, lavender, 0.72), isArm * 0.38);
+  baseCol = mix(baseCol, mix(shadowViolet, lavender, 0.80), isArm * 0.26);
 
   let handAlpha = (0.068 + frontFill * 0.095 + fresnel * 0.245 + pentaLit * 0.305)
                 * (0.48 + 0.52 * frontFace) * surfFade * 1.75;
