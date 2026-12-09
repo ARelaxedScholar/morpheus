@@ -54,6 +54,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/thinking", "[off|low|medium|high|xhigh]  cycle or set reasoning effort"),
     ("/role", "<role>  switch role profile (or press Tab when empty)"),
     ("/freehand", "[on|off]  toggle Freehand A2 bash-only collapse"),
+    ("/naked", "[on|off]  full-context hotswap dump + direct native session reuse"),
     ("/tier", "frontier|lower  override active model tier"),
     ("/theme", "[name]  list or hot-swap color theme"),
     ("/swap", "<harness>  switch harness (seals HandoffPacket mid-thread)"),
@@ -640,6 +641,8 @@ struct TuiPrefs {
     role: Option<String>,
     theme: Option<String>,
     freehand: Option<bool>,
+    #[serde(default)]
+    naked: Option<bool>,
     thinking: Option<String>,
 }
 
@@ -691,6 +694,7 @@ struct TuiState {
     provider: Option<String>,
     base_url: Option<String>,
     freehand_override: Option<FreehandMode>,
+    naked_mode: bool,
     thinking_level: Option<String>,
     dry_run: bool,
     show_inspector: bool,
@@ -805,6 +809,7 @@ impl TuiState {
                 FreehandMode::Off
             }
         });
+        let naked_mode = prefs.naked.unwrap_or(false);
         let thinking_level = prefs.thinking;
         let host = crate::sanitize_segment(&crate::host_name(), "local");
         let session_index = SessionIndex::start(&app.dir, &host);
@@ -818,6 +823,7 @@ impl TuiState {
             provider,
             base_url,
             freehand_override,
+            naked_mode,
             thinking_level,
             dry_run: false,
             show_inspector: false,
@@ -1040,6 +1046,7 @@ impl TuiState {
             role: Some(self.role.clone()),
             theme: Some(self.palette.name.clone()),
             freehand: self.freehand_override.map(|fh| fh == FreehandMode::On),
+            naked: Some(self.naked_mode),
             thinking: self.thinking_level.clone(),
         };
         prefs.save();
@@ -1049,6 +1056,16 @@ impl TuiState {
         if let Ok(mut guard) = self.cli_session.lock() {
             *guard = None;
         }
+    }
+
+    fn set_cli_session(&self, harness: &str, session_id: &str) {
+        if let Ok(mut guard) = self.cli_session.lock() {
+            *guard = Some((harness.to_string(), session_id.to_string()));
+        }
+    }
+
+    fn build_full_context_dump(&self, from_harness: &str, to_harness: &str) -> Option<(String, usize)> {
+        build_full_context_dump_from_entries(&self.entries, from_harness, to_harness)
     }
 
     fn cycle_thinking(&mut self) {
@@ -1466,8 +1483,22 @@ impl TuiState {
                     String::new()
                 };
 
+                let naked_note = if self.naked_mode && from != spec.name {
+                    if let Some((dump, turns)) = self.build_full_context_dump(&from, spec.name) {
+                        self.resumed_context = Some(dump);
+                        format!("\nnaked   full context queued ({turns} turns verbatim)")
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+
                 self.harness = spec.name.to_string();
                 self.adapter_tier = spec.tier;
+                if self.naked_mode && !harness_supports_freehand_in_tui(&self.harness) {
+                    self.freehand_override = None;
+                }
                 if let Some(m) = next_model {
                     self.model = m.id;
                     self.model_tier = m.tier;
@@ -1478,13 +1509,13 @@ impl TuiState {
                 self.reset_cli_session();
                 self.save_prefs();
                 self.push_system(
-                    if handoff_note.is_empty() {
+                    if handoff_note.is_empty() && naked_note.is_empty() {
                         "harness switched"
                     } else {
                         "hotswap sealed"
                     },
                     format!(
-                        "{} -> {} ({})\nmodel   {} ({}) · {} models available via /model{handoff_note}",
+                        "{} -> {} ({})\nmodel   {} ({}) · {} models available via /model{handoff_note}{naked_note}",
                         from,
                         theme::harness_display(&self.harness),
                         execution_mode_label(&self.harness),
@@ -1570,6 +1601,31 @@ impl TuiState {
                         SystemTone::Accent,
                     );
                 }
+            }
+            "naked" => {
+                let next = match rest.first().copied() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    None => !self.naked_mode,
+                    _ => {
+                        self.push_system("usage", "/naked [on|off]", SystemTone::Warning);
+                        return;
+                    }
+                };
+                self.naked_mode = next;
+                if self.naked_mode && !harness_supports_freehand_in_tui(&self.harness) {
+                    self.freehand_override = None;
+                }
+                self.save_prefs();
+                self.push_system(
+                    if self.naked_mode { "naked mode on" } else { "naked mode off" },
+                    if self.naked_mode {
+                        "⚡ full-context verbatim dump on harness hotswap + direct native session reuse on /resume (ledger still active)"
+                    } else {
+                        "standard lean SHA-256 HandoffPacket mode active"
+                    },
+                    if self.naked_mode { SystemTone::Success } else { SystemTone::Accent },
+                );
             }
             "tier" => {
                 let next = match rest.first().copied() {
@@ -1885,8 +1941,22 @@ impl TuiState {
             String::new()
         };
 
+        let naked_note = if self.naked_mode && harness_changed {
+            if let Some((dump, turns)) = self.build_full_context_dump(&from_harness, &choice.harness) {
+                self.resumed_context = Some(dump);
+                format!("\nnaked   full context queued ({turns} turns verbatim)")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
         self.harness = choice.harness.clone();
         self.adapter_tier = choice.adapter_tier;
+        if self.naked_mode && !harness_supports_freehand_in_tui(&self.harness) {
+            self.freehand_override = None;
+        }
         self.model = choice.model_id.clone();
         self.model_tier = choice.tier;
         if let Some(prov) = choice.provider {
@@ -1896,7 +1966,7 @@ impl TuiState {
         self.save_prefs();
 
         let title = if harness_changed {
-            if handoff_note.is_empty() {
+            if handoff_note.is_empty() && naked_note.is_empty() {
                 "switched harness & model"
             } else {
                 "hotswap sealed"
@@ -1907,7 +1977,7 @@ impl TuiState {
         self.push_system(
             title,
             format!(
-                "{}/{} ({} · {})\nsource  {}{handoff_note}",
+                "{}/{} ({} · {})\nsource  {}{handoff_note}{naked_note}",
                 self.harness,
                 self.model,
                 theme::model_tier_label(self.model_tier),
@@ -1959,6 +2029,43 @@ impl TuiState {
                 SystemTone::Success,
             );
             return;
+        }
+
+        // Direct native session reuse when resuming a CLI harness that supports
+        // `--session-id` / `--resume` / `exec resume` (always when already on
+        // that harness, or automatically switching harness in `/naked` mode).
+        if let Some(native_harness) = native_session_harness(&session.source) {
+            if self.naked_mode || self.harness == native_harness {
+                if self.harness != native_harness {
+                    if let Ok(spec) = adapter_for(native_harness) {
+                        self.harness = spec.name.to_string();
+                        self.adapter_tier = spec.tier;
+                        if let Some(m) = default_model_for_harness(spec.name) {
+                            self.model = m.id;
+                            self.model_tier = m.tier;
+                        }
+                        if self.naked_mode && !harness_supports_freehand_in_tui(&self.harness) {
+                            self.freehand_override = None;
+                        }
+                        self.save_prefs();
+                    }
+                }
+                self.set_cli_session(native_harness, &session.id);
+                self.resumed_context = None;
+                self.push_system(
+                    format!("native session attached · {}", session.full_label()),
+                    format!(
+                        "harness {} ({}) · {}\nsession {}\nfile    {}\n\nYour next message will continue this native session directly.",
+                        theme::harness_display(&self.harness),
+                        execution_mode_label(&self.harness),
+                        self.model,
+                        session.id,
+                        session.path.display(),
+                    ),
+                    SystemTone::Success,
+                );
+                return;
+            }
         }
 
         match self.open_engine().and_then(|engine| {
@@ -2807,6 +2914,16 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
         ));
         left.push(Span::styled(" ", Style::default().bg(p.surface)));
     }
+    if state.naked_mode {
+        left.push(Span::styled(
+            " ⚡ naked ",
+            Style::default()
+                .fg(p.bg)
+                .bg(p.success)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+    }
     if freehand_on {
         let freehand_warn = state.model_tier == ModelTier::Lower
             || !harness_supports_freehand_in_tui(&state.harness);
@@ -3571,6 +3688,46 @@ fn role_description(role: &str) -> &'static str {
     }
 }
 
+fn native_session_harness(source: &SessionSource) -> Option<&'static str> {
+    match source {
+        SessionSource::Pi => Some("pi"),
+        SessionSource::Claude => Some("claude"),
+        SessionSource::Codex => Some("codex"),
+        SessionSource::MorpheusTab | SessionSource::Agy | SessionSource::Reasonix => None,
+    }
+}
+
+fn build_full_context_dump_from_entries(
+    entries: &[EntryKind],
+    from_harness: &str,
+    to_harness: &str,
+) -> Option<(String, usize)> {
+    let mut blocks = Vec::new();
+    for entry in entries {
+        match entry {
+            EntryKind::User { text } => {
+                blocks.push(format!("USER:\n{}", text.trim()));
+            }
+            EntryKind::Assistant { harness, text, .. } => {
+                blocks.push(format!("ASSISTANT ({harness}):\n{}", text.trim()));
+            }
+            _ => {}
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let turns = blocks.len();
+    let dump = format!(
+        "[MORPHEUS NAKED CONTEXT DUMP · from {} -> {} · {} turns]\n{}\n---\n",
+        from_harness,
+        to_harness,
+        turns,
+        blocks.join("\n\n"),
+    );
+    Some((dump, turns))
+}
+
 fn execution_mode_label(harness: &str) -> &'static str {
     match harness {
         "morpheus" | "builtin" => "wire",
@@ -4304,5 +4461,58 @@ mod tests {
         let exact_prefix = fuzzy_score("opus", "claude/claude-opus-4-6").unwrap();
         let scattered = fuzzy_score("opus", "opencode/google/user-test").unwrap();
         assert!(exact_prefix > scattered);
+    }
+
+    #[test]
+    fn naked_context_dump_preserves_every_turn_verbatim() {
+        let entries = vec![
+            EntryKind::System {
+                title: "banner".into(),
+                body: "ignored".into(),
+                tone: SystemTone::Accent,
+            },
+            EntryKind::User {
+                text: "first question".into(),
+            },
+            EntryKind::Assistant {
+                harness: "opencode".into(),
+                text: "first answer".into(),
+                tools: Vec::new(),
+                footer: "ok".into(),
+            },
+            EntryKind::User {
+                text: "second question".into(),
+            },
+        ];
+        let (dump, turns) =
+            build_full_context_dump_from_entries(&entries, "opencode", "claude").unwrap();
+        assert_eq!(turns, 3);
+        assert!(dump.contains("from opencode -> claude · 3 turns"));
+        assert!(dump.contains("USER:\nfirst question"));
+        assert!(dump.contains("ASSISTANT (opencode):\nfirst answer"));
+        assert!(dump.contains("USER:\nsecond question"));
+        assert!(!dump.contains("ignored"));
+    }
+
+    #[test]
+    fn native_session_and_cli_session_id_extraction_work() {
+        assert_eq!(native_session_harness(&SessionSource::Pi), Some("pi"));
+        assert_eq!(native_session_harness(&SessionSource::Claude), Some("claude"));
+        assert_eq!(native_session_harness(&SessionSource::Codex), Some("codex"));
+        assert_eq!(native_session_harness(&SessionSource::Agy), None);
+
+        assert_eq!(
+            extract_cli_session_id(r#"{"type":"system","session_id":"abc-123"}"#).as_deref(),
+            Some("abc-123")
+        );
+        assert_eq!(
+            extract_cli_session_id(r#"{"type":"thread.started","thread_id":"thr-9"}"#).as_deref(),
+            Some("thr-9")
+        );
+        assert_eq!(
+            extract_cli_session_id(r#"{"type":"step","sessionID":"ses_42"}"#).as_deref(),
+            Some("ses_42")
+        );
+        assert_eq!(extract_cli_session_id("plain text"), None);
     }
 }
