@@ -526,6 +526,7 @@ fn full_system_prompt(
     role: &RoleProfile,
     grant: Grant,
     workspace: &str,
+    project_instructions: Option<&str>,
     tools: &[ToolDefinition],
     fuel: u64,
 ) -> String {
@@ -554,6 +555,10 @@ fn full_system_prompt(
     }
     if section_granted(grant.prompt_sections, "workspace") {
         out.push_str(&format!("Workspace root: {workspace}\n"));
+        if let Some(instructions) = project_instructions {
+            out.push_str(instructions);
+            out.push('\n');
+        }
     }
     if section_granted(grant.prompt_sections, "budget") {
         out.push_str(&format!(
@@ -656,10 +661,14 @@ impl<'a> LoopState<'a> {
             &mcp_tools,
         );
         let workspace = engine.workspace().display().to_string();
+        let trusted = crate::trust::is_workspace_trusted(engine.workspace());
+        let project_instructions =
+            crate::instructions::render_project_instructions_block(engine.workspace(), trusted);
         let full_system = full_system_prompt(
             request.role,
             request.grant,
             &workspace,
+            project_instructions.as_deref(),
             &expanded_tools,
             request.grant.max_fuel,
         );

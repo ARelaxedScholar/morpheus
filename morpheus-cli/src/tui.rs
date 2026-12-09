@@ -94,6 +94,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/profile", "[name]  switch or create an isolated memory profile (remembered per dir)"),
     ("/team", "[slot] [harness/model|clear]  configure orchestrator team in modal (Ctrl+G / Alt+T)"),
     ("/skills", "[query] · show <name> · use <name> · clear  list/borrow harness skills"),
+    ("/rules", "show absorbed project instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, ...)"),
     ("/mcp", "[list|tools|show|add|remove|import|enable|disable|reload]  MCP servers from every harness"),
     ("/diff", "[staged|stat|checkpoint [id]|<ref>]  colorized git diff in-pane"),
     ("/undo", "[list|<id|n>]  restore working tree to a per-turn git checkpoint (reversible)"),
@@ -1000,6 +1001,9 @@ struct InspectorSnapshot {
     row_count: usize,
     recent_rows: Vec<(u64, RowKind)>,
     models: Vec<String>,
+    instructions: Vec<String>,
+    git_branch: Option<String>,
+    workspace_trusted: bool,
 }
 
 type ModelFilterCache = std::cell::RefCell<Option<(String, Option<String>, Vec<usize>)>>;
@@ -2941,6 +2945,12 @@ impl TuiState {
                     }
                 }
                 snap.models = model_catalog.models_for_harness(&harness);
+                snap.workspace_trusted = morpheus_runtime::is_workspace_trusted(&dir);
+                snap.git_branch = morpheus_runtime::git_branch_label(&dir);
+                snap.instructions = morpheus_runtime::discover_project_instructions(&dir)
+                    .into_iter()
+                    .map(|f| format!("{} ({} B)", f.relative_path, f.bytes))
+                    .collect();
                 Some(snap)
             } else {
                 None
@@ -6263,6 +6273,46 @@ impl TuiState {
             }
             "mcp" => {
                 self.handle_mcp(&rest);
+            }
+            "rules" => {
+                let files = morpheus_runtime::discover_project_instructions(&self.dir);
+                let trusted = morpheus_runtime::is_workspace_trusted(&self.dir);
+                if files.is_empty() {
+                    self.push_system(
+                        "project rules (0)",
+                        "No AGENTS.md, CLAUDE.md, GEMINI.md, .cursorrules, or .github/copilot-instructions.md found in this workspace.",
+                        SystemTone::Accent,
+                    );
+                } else {
+                    let mut lines: Vec<String> = files
+                        .iter()
+                        .map(|f| {
+                            let short = &f.sha256[..10.min(f.sha256.len())];
+                            let trunc = if f.truncated { " (truncated)" } else { "" };
+                            format!(
+                                "{:<32} [{:<12}]  {:>6} B  sha256:{short}{trunc}",
+                                f.relative_path, f.source, f.bytes
+                            )
+                        })
+                        .collect();
+                    lines.push(String::new());
+                    if trusted {
+                        lines.push(
+                            "active: injected into the built-in `morpheus` system prompt (skipped under /freehand)."
+                                .into(),
+                        );
+                    } else {
+                        lines.push(
+                            "workspace is untrusted: rules are listed only and NOT injected until you run `morpheus trust`."
+                                .into(),
+                        );
+                    }
+                    self.push_system(
+                        format!("project rules ({})", files.len()),
+                        lines.join("\n"),
+                        if trusted { SystemTone::Success } else { SystemTone::Warning },
+                    );
+                }
             }
             "diff" => {
                 self.handle_diff(&rest);
@@ -11667,6 +11717,31 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
             Span::styled(format!("#{:<2} ", seq), Style::default().fg(p.muted)),
             Span::styled(format!("{:?}", kind), Style::default().fg(color)),
         ]));
+    }
+    if let Some(branch) = &snap.git_branch {
+        lines.push(Line::from(vec![
+            Span::styled("git      ", Style::default().fg(p.muted)),
+            Span::styled(branch.clone(), Style::default().fg(p.accent)),
+        ]));
+    }
+    if !snap.instructions.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            if snap.workspace_trusted {
+                "RULES (ACTIVE)"
+            } else {
+                "RULES (UNTRUSTED)"
+            },
+            Style::default()
+                .fg(if snap.workspace_trusted { p.muted } else { p.warning })
+                .add_modifier(Modifier::BOLD),
+        )));
+        for item in snap.instructions.iter().take(5) {
+            lines.push(Line::from(vec![
+                Span::styled("  ", Style::default()),
+                Span::styled(item.clone(), Style::default().fg(p.text_dim)),
+            ]));
+        }
     }
     lines.push(Line::default());
 

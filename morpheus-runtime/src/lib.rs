@@ -18,6 +18,7 @@ pub mod error;
 pub mod git_safety;
 pub mod handoff;
 pub mod hash;
+pub mod instructions;
 pub mod ledger;
 pub mod mark;
 pub mod mcp;
@@ -57,6 +58,10 @@ pub use handoff::{HandoffMessage, HandoffPacket};
 pub use skills::{Skill, SkillRegistry};
 pub use trust::{is_workspace_trusted, trust_workspace, trusted_workspaces, untrust_workspace};
 pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
+pub use instructions::{
+    discover_project_instructions, render_project_instructions_block, ProjectInstruction,
+    MAX_INSTRUCTION_FILE_BYTES, MAX_TOTAL_INSTRUCTIONS_BYTES,
+};
 pub use ledger::{
     ChainReport, ElidedRef, LedgerRow, MarkRow, PolicySnapshot, RowKind, ShapeAccounting,
     SightLedger,
