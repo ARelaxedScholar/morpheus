@@ -880,15 +880,8 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
-    let has_json = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .any(|line| serde_json::from_str::<Value>(line).is_ok());
-    if !has_json {
-        return raw.trim().to_string();
-    }
 
+    let mut saw_json = false;
     let mut blocks: Vec<String> = Vec::new();
     let mut stream = String::new();
     let mut last_streamed: Option<String> = None;
@@ -898,8 +891,14 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<Value>(trimmed) {
-            Ok(value) => {
+        let parsed = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            serde_json::from_str::<Value>(trimmed).ok()
+        } else {
+            None
+        };
+        match parsed {
+            Some(value) => {
+                saw_json = true;
                 for piece in extract_pieces(&value) {
                     match piece {
                         Piece::Delta(text) => stream.push_str(&text),
@@ -933,12 +932,15 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
                     }
                 }
             }
-            Err(_) => {
+            None => {
                 let _ = flush_stream(&mut stream, &mut blocks);
                 last_streamed = None;
                 push_block(&mut blocks, trimmed.to_string());
             }
         }
+    }
+    if !saw_json {
+        return raw.trim().to_string();
     }
     let _ = flush_stream(&mut stream, &mut blocks);
 
@@ -971,90 +973,102 @@ impl StreamNormalizer {
         Self::default()
     }
 
+    #[allow(dead_code)]
     pub fn push_line(&mut self, line: &str) -> Option<String> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return None;
         }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                return self.push_value(&value);
+            }
+        }
+        self.push_plain_line(line)
+    }
+
+    pub fn push_value(&mut self, value: &Value) -> Option<String> {
         let mut out = String::new();
-        match serde_json::from_str::<Value>(trimmed) {
-            Ok(value) => {
-                for piece in extract_pieces(&value) {
-                    match piece {
-                        Piece::Delta(text) => {
-                            if !text.is_empty() {
-                                self.stream_buf.push_str(&text);
-                                out.push_str(&text);
-                                self.emitted_prose = true;
-                                self.ends_with_newline = text.ends_with('\n');
-                            }
+        for piece in extract_pieces(value) {
+            match piece {
+                Piece::Delta(text) => {
+                    if !text.is_empty() {
+                        self.stream_buf.push_str(&text);
+                        out.push_str(&text);
+                        self.emitted_prose = true;
+                        self.ends_with_newline = text.ends_with('\n');
+                    }
+                }
+                Piece::Text(text) => {
+                    if !self.stream_buf.is_empty() {
+                        let flushed = self.stream_buf.trim().to_string();
+                        if !flushed.is_empty() {
+                            self.last_streamed = Some(flushed);
                         }
-                        Piece::Text(text) => {
-                            if !self.stream_buf.is_empty() {
-                                let flushed = self.stream_buf.trim().to_string();
-                                if !flushed.is_empty() {
-                                    self.last_streamed = Some(flushed);
-                                }
-                                self.stream_buf.clear();
-                            }
-                            let clean = text.trim();
-                            if clean.is_empty() {
-                                continue;
-                            }
-                            if self.last_streamed.as_deref() == Some(clean) {
-                                self.last_streamed = None;
-                                continue;
-                            }
-                            self.last_streamed = None;
-                            if self.emitted_prose && !self.ends_with_newline {
-                                out.push('\n');
-                            }
-                            out.push_str(text.trim_end());
-                            out.push('\n');
-                            self.emitted_prose = true;
-                            self.ends_with_newline = true;
+                        self.stream_buf.clear();
+                    }
+                    let clean = text.trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    if self.last_streamed.as_deref() == Some(clean) {
+                        self.last_streamed = None;
+                        continue;
+                    }
+                    self.last_streamed = None;
+                    if self.emitted_prose && !self.ends_with_newline {
+                        out.push('\n');
+                    }
+                    out.push_str(text.trim_end());
+                    out.push('\n');
+                    self.emitted_prose = true;
+                    self.ends_with_newline = true;
+                }
+                Piece::Tool(_) => {
+                    if !self.stream_buf.is_empty() {
+                        let flushed = self.stream_buf.trim().to_string();
+                        if !flushed.is_empty() {
+                            self.last_streamed = Some(flushed);
                         }
-                        Piece::Tool(_) => {
-                            if !self.stream_buf.is_empty() {
-                                let flushed = self.stream_buf.trim().to_string();
-                                if !flushed.is_empty() {
-                                    self.last_streamed = Some(flushed);
-                                }
-                                self.stream_buf.clear();
-                            }
+                        self.stream_buf.clear();
+                    }
+                }
+                Piece::Final(text) => {
+                    if !self.stream_buf.is_empty() {
+                        let flushed = self.stream_buf.trim().to_string();
+                        if !flushed.is_empty() {
+                            self.last_streamed = Some(flushed);
                         }
-                        Piece::Final(text) => {
-                            if !self.stream_buf.is_empty() {
-                                let flushed = self.stream_buf.trim().to_string();
-                                if !flushed.is_empty() {
-                                    self.last_streamed = Some(flushed);
-                                }
-                                self.stream_buf.clear();
-                            }
-                            if !self.emitted_prose && !text.trim().is_empty() {
-                                out.push_str(text.trim_end());
-                                self.emitted_prose = true;
-                                self.ends_with_newline = false;
-                            }
-                        }
+                        self.stream_buf.clear();
+                    }
+                    if !self.emitted_prose && !text.trim().is_empty() {
+                        out.push_str(text.trim_end());
+                        self.emitted_prose = true;
+                        self.ends_with_newline = false;
                     }
                 }
             }
-            Err(_) => {
-                if !self.stream_buf.is_empty() {
-                    self.stream_buf.clear();
-                }
-                self.last_streamed = None;
-                if self.emitted_prose && !self.ends_with_newline {
-                    out.push('\n');
-                }
-                out.push_str(line);
-                out.push('\n');
-                self.emitted_prose = true;
-                self.ends_with_newline = true;
-            }
         }
         (!out.is_empty()).then_some(out)
+    }
+
+    pub fn push_plain_line(&mut self, line: &str) -> Option<String> {
+        if line.trim().is_empty() {
+            return None;
+        }
+        if !self.stream_buf.is_empty() {
+            self.stream_buf.clear();
+        }
+        self.last_streamed = None;
+        let mut out = String::with_capacity(line.len() + 2);
+        if self.emitted_prose && !self.ends_with_newline {
+            out.push('\n');
+        }
+        out.push_str(line);
+        out.push('\n');
+        self.emitted_prose = true;
+        self.ends_with_newline = true;
+        Some(out)
     }
 }
 
