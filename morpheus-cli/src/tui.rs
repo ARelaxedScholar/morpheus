@@ -2305,7 +2305,10 @@ struct TuiState {
     adapter_tier: AdapterTier,
     mark: MarkState,
     entries: Vec<EntryKind>,
-    rendered_entries: Vec<Vec<Line<'static>>>,
+    /// Rendered transcript lines. `None` means the entry was evicted from the
+    /// cache and will be re-rendered on demand; `Some(vec![])` means it renders
+    /// to nothing in the active view.
+    rendered_entries: Vec<Option<Vec<Line<'static>>>>,
     /// Per-entry `(width, wrapped_rows_including_separator)` height cache for
     /// O(1) scroll height summation and viewport culling.
     rendered_entry_heights: Vec<(u16, usize)>,
@@ -2962,24 +2965,63 @@ impl TuiState {
         // tool results, and system notices must never steal the viewport while
         // the user is reading earlier turns during a running turn.
         let is_user_prompt = matches!(&entry, EntryKind::User { .. });
-        self.rendered_entries.push(rendered);
+        self.rendered_entries.push(Some(rendered));
         self.rendered_entry_heights.push((0, 0));
         self.entries.push(entry);
+        self.trim_render_cache(None);
         self.auto_scroll = follows_new_entry(self.auto_scroll, is_user_prompt);
+    }
+
+    /// Drop rendered lines for entries far from the viewport (and older than
+    /// the tail window). Heights stay cached, so scrolling math is unchanged;
+    /// an evicted entry is re-rendered only if it re-enters the viewport.
+    fn trim_render_cache(&mut self, focus: Option<(usize, usize)>) {
+        const KEEP_RECENT_ENTRIES: usize = 200;
+        const KEEP_AROUND_VIEWPORT: usize = 40;
+        let len = self.rendered_entries.len();
+        if len == 0 {
+            return;
+        }
+        let recent_from = len.saturating_sub(KEEP_RECENT_ENTRIES);
+        let focus_range = focus.map(|(first, last)| {
+            (
+                first.saturating_sub(KEEP_AROUND_VIEWPORT),
+                last.saturating_add(KEEP_AROUND_VIEWPORT).min(len),
+            )
+        });
+        for (index, rendered) in self.rendered_entries.iter_mut().enumerate() {
+            let keep = index >= recent_from
+                || focus_range
+                    .as_ref()
+                    .is_some_and(|(from, to)| *from <= index && index < *to);
+            if !keep {
+                *rendered = None;
+            }
+        }
     }
 
     fn rebuild_rendered_entries(&mut self) {
         self.rendered_entries.clear();
         self.rendered_entry_heights.clear();
-        for entry in &self.entries {
-            let mut rendered = Vec::new();
-            render_entry(
-                &mut rendered,
-                entry,
-                &self.palette,
-                self.expand_tools,
-                self.history_view,
-            );
+        const KEEP_RECENT_ENTRIES: usize = 200;
+        let recent_from = self.entries.len().saturating_sub(KEEP_RECENT_ENTRIES);
+        for (index, entry) in self.entries.iter().enumerate() {
+            // Only the tail is eager-rendered. Older entries keep a `None`
+            // slot and are rendered on demand (or measured once for scroll
+            // height) instead of duplicating the whole transcript in RAM.
+            let rendered = if index >= recent_from {
+                let mut lines = Vec::new();
+                render_entry(
+                    &mut lines,
+                    entry,
+                    &self.palette,
+                    self.expand_tools,
+                    self.history_view,
+                );
+                Some(lines)
+            } else {
+                None
+            };
             self.rendered_entries.push(rendered);
             self.rendered_entry_heights.push((0, 0));
         }
@@ -9160,20 +9202,32 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             .resize(state.rendered_entries.len(), (0, 0));
     }
     let mut history_rows = 0usize;
-    for (rendered, cached) in state
-        .rendered_entries
-        .iter()
-        .zip(state.rendered_entry_heights.iter_mut())
-    {
-        if rendered.is_empty() {
-            *cached = (inner.width, 0);
-            continue;
+    for index in 0..state.entries.len() {
+        if state.rendered_entry_heights[index].0 != inner.width {
+            let mut temp = Vec::new();
+            let height = {
+                let lines: &[Line<'static>] = match state.rendered_entries[index].as_ref() {
+                    Some(lines) => lines,
+                    None => {
+                        render_entry(
+                            &mut temp,
+                            &state.entries[index],
+                            &state.palette,
+                            state.expand_tools,
+                            state.history_view,
+                        );
+                        &temp
+                    }
+                };
+                if lines.is_empty() {
+                    0
+                } else {
+                    wrapped_line_count(lines, inner.width).saturating_add(1)
+                }
+            };
+            state.rendered_entry_heights[index] = (inner.width, height);
         }
-        if cached.0 != inner.width {
-            let h = wrapped_line_count(rendered, inner.width).saturating_add(1);
-            *cached = (inner.width, h);
-        }
-        history_rows = history_rows.saturating_add(cached.1);
+        history_rows = history_rows.saturating_add(state.rendered_entry_heights[index].1);
     }
 
     // Wall-clock animation phases stay constant regardless of whether the
@@ -9401,10 +9455,58 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         Vec::new()
     };
 
+    // Find the entries intersecting the viewport, then trim the render cache
+    // to that window (plus a tail) before borrowing lines for Ratatui.
+    let viewport_focus = if centered || viewport_h == 0 {
+        None
+    } else {
+        let view_start = state.scroll;
+        let view_end = view_start.saturating_add(viewport_h);
+        let mut row_cursor = hero_rows;
+        let mut first = None;
+        let mut last = 0usize;
+        for (index, &(_, entry_h)) in state
+            .rendered_entry_heights
+            .iter()
+            .enumerate()
+            .take(state.entries.len())
+        {
+            if entry_h == 0 {
+                continue;
+            }
+            let entry_end = row_cursor.saturating_add(entry_h);
+            if entry_end > view_start && row_cursor < view_end {
+                first.get_or_insert(index);
+                last = index;
+            }
+            row_cursor = entry_end;
+            if row_cursor >= view_end {
+                break;
+            }
+        }
+        first.map(|first| (first, last))
+    };
+    state.trim_render_cache(viewport_focus);
+
     if centered {
+        // The centered title page only exists while the whole transcript fits;
+        // ensure any evicted entries are ready before borrowing them.
+        for index in 0..state.entries.len() {
+            if state.rendered_entries[index].is_none() {
+                let mut lines = Vec::new();
+                render_entry(
+                    &mut lines,
+                    &state.entries[index],
+                    &state.palette,
+                    state.expand_tools,
+                    state.history_view,
+                );
+                state.rendered_entries[index] = Some(lines);
+            }
+        }
         let mut borrowed: Vec<Line<'_>> = Vec::with_capacity(total_lines + 4);
         borrowed.extend(hero.iter().map(borrow_line));
-        for rendered in &state.rendered_entries {
+        for rendered in state.rendered_entries.iter().flatten() {
             if rendered.is_empty() {
                 continue;
             }
@@ -9439,6 +9541,21 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         // `[view_start, view_start + viewport_h)` are handed to Ratatui.
         let view_start = state.scroll;
         let view_end = view_start.saturating_add(viewport_h);
+        if let Some((first, last)) = viewport_focus {
+            for index in first..=last {
+                if state.rendered_entries[index].is_none() {
+                    let mut lines = Vec::new();
+                    render_entry(
+                        &mut lines,
+                        &state.entries[index],
+                        &state.palette,
+                        state.expand_tools,
+                        state.history_view,
+                    );
+                    state.rendered_entries[index] = Some(lines);
+                }
+            }
+        }
         let mut borrowed: Vec<Line<'_>> = Vec::with_capacity(viewport_h + 16);
         let mut row_cursor = 0usize;
         let mut skipped_rows = 0usize;
@@ -9454,12 +9571,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             row_cursor = hero_rows;
         }
 
-        for (rendered, &(_, entry_h)) in state
-            .rendered_entries
-            .iter()
-            .zip(state.rendered_entry_heights.iter())
-        {
-            if entry_h == 0 || rendered.is_empty() {
+        for (index, &(_, entry_h)) in state.rendered_entry_heights.iter().enumerate() {
+            if entry_h == 0 {
                 continue;
             }
             let entry_end = row_cursor.saturating_add(entry_h);
@@ -9470,6 +9583,14 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             }
             if row_cursor >= view_end {
                 break;
+            }
+            let Some(rendered) = state.rendered_entries[index].as_ref() else {
+                row_cursor = entry_end;
+                continue;
+            };
+            if rendered.is_empty() {
+                row_cursor = entry_end;
+                continue;
             }
             started_collecting = true;
             borrowed.extend(rendered.iter().map(borrow_line));
@@ -17986,6 +18107,57 @@ mod tests {
 
 
 
+
+    #[test]
+    fn render_cache_keeps_the_tail_and_measures_evicted_entries() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = std::env::temp_dir().join(format!("morpheus-render-cache-{}", new_req_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App {
+            dir: dir.clone(),
+            tab: "main".into(),
+            json: false,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        };
+        let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+        let mut state =
+            TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+        for index in 0..260 {
+            state.push_entry(EntryKind::System {
+                title: format!("note {index}"),
+                body: "body text".into(),
+                tone: SystemTone::Accent,
+            });
+        }
+        assert!(
+            state.rendered_entries[0].is_none(),
+            "old rendered lines are evicted from RAM"
+        );
+        assert!(
+            state.rendered_entries[259].is_some(),
+            "the recent tail stays rendered"
+        );
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        let measured_width = state.rendered_entry_heights[0].0;
+        assert!(measured_width > 0);
+        assert!(state
+            .rendered_entry_heights
+            .iter()
+            .all(|(w, _)| *w == measured_width));
+        assert!(
+            state.rendered_entry_heights[0].1 > 0,
+            "evicted entries keep a measured scroll height"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn switch_handoff_queues_recent_turns_and_survives_a_retry() {
         let dir = std::env::temp_dir().join(format!("morpheus-switch-handoff-{}", new_req_id()));
