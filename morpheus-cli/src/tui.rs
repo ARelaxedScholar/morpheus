@@ -3675,6 +3675,40 @@ impl TuiState {
         self.cursor = cut;
     }
 
+    fn delete_word_forward(&mut self) {
+        self.desired_col = None;
+        self.history_idx = None;
+        self.history_nav_pure = false;
+        self.slash_selection = 0;
+        if self.cursor >= self.input.len() {
+            return;
+        }
+        let rest = &self.input[self.cursor..];
+        let leading = rest.len() - rest.trim_start().len();
+        let word = rest.trim_start();
+        let word_len = word
+            .find(char::is_whitespace)
+            .unwrap_or(word.len());
+        let mut cut = self.cursor + leading + word_len;
+        // Collapse the separator so word-forward leaves no double space.
+        if self.input[cut..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+        {
+            cut += self.input[cut..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(0);
+        }
+        if cut > self.cursor {
+            self.input.drain(self.cursor..cut);
+        } else {
+            self.delete_forward();
+        }
+    }
+
     fn move_left(&mut self) {
         self.desired_col = None;
         self.history_nav_pure = false;
@@ -7493,6 +7527,14 @@ pub fn run(
                             picker.insert_str(text.trim());
                         } else if let Some(picker) = state.resume_picker.as_mut() {
                             picker.insert_str(text.trim(), &state.session_index.sessions);
+                        } else if state.team_modal.is_some()
+                            || state.tree_modal.is_some()
+                            || state.settings_modal.is_some()
+                            || state.approval_modal.is_some()
+                        {
+                            // These modals own the keyboard and do not accept
+                            // pasted text; never leak the payload into the
+                            // hidden composer behind them.
                         } else {
                             state.handle_paste(text);
                         }
@@ -8055,6 +8097,14 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.delete_word_back();
                 return;
             }
+            KeyCode::Backspace => {
+                state.delete_word_back();
+                return;
+            }
+            KeyCode::Delete => {
+                state.delete_word_forward();
+                return;
+            }
             KeyCode::Char('v') | KeyCode::Char('V') => {
                 state.paste_from_clipboard();
                 return;
@@ -8127,7 +8177,9 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.push_system("cancelled", "cancelled active request", SystemTone::Warning);
             } else if state.role_toast.is_some() {
                 state.role_toast = None;
-            } else if !state.input.is_empty() || !state.attached_images.is_empty() {
+            } else if state.input.starts_with('/') {
+                // Esc dismisses the slash-command palette. A normal draft is
+                // preserved so an accidental Esc never throws away the prompt.
                 state.input.clear();
                 state.cursor = 0;
                 state.composer_scroll = 0;
@@ -8136,7 +8188,6 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.history_idx = None;
                 state.history_draft = None;
                 state.history_nav_pure = false;
-                state.attached_images.clear();
                 state.pasted_blocks.clear();
             }
         }
@@ -8196,7 +8247,7 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         KeyCode::PageDown => {
             state.scroll = state.scroll.saturating_add(10);
         }
-        KeyCode::Char(c) => {
+        KeyCode::Char(c) if !ctrl && !alt => {
             state.insert_char(c);
             if state.input == "/model" {
                 state.input.clear();
@@ -10698,7 +10749,23 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
                 || (state.harness == "agy"
                     && agy_model_bucket_exhausted(&e.quota_buckets, &state.model).is_some())
         });
-    let hints: Cow<'static, str> = if state.auth_modal.is_some() {
+    let auth_login_open = state
+        .auth_modal
+        .as_ref()
+        .is_some_and(|modal| modal.active_login.is_some());
+    let auth_key_open = state
+        .auth_modal
+        .as_ref()
+        .is_some_and(|modal| modal.api_key_prompt.is_some());
+    let hints: Cow<'static, str> = if auth_login_open {
+        Cow::Borrowed(
+            " Type to answer the login prompt · Ctrl+O URL · Ctrl+Y copy URL · Ctrl+K copy code · Ctrl+V paste · Esc cancel",
+        )
+    } else if auth_key_open {
+        Cow::Borrowed(
+            " Type API key · Tab/←/→ provider · Ctrl+V paste · Enter save · Esc cancel",
+        )
+    } else if state.auth_modal.is_some() {
         Cow::Borrowed(
             " ↑/↓ select · l login · x logout · s switch account · Enter use harness · r refresh · Esc close",
         )
@@ -10713,6 +10780,12 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
     } else if state.model_picker.is_some() {
         Cow::Borrowed(
             " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ or click select · Enter apply · Esc close",
+        )
+    } else if state.settings_modal.is_some() {
+        Cow::Borrowed(" ↑/↓ select · Enter/Space/←/→ change · Esc close")
+    } else if state.tree_modal.is_some() {
+        Cow::Borrowed(
+            " Type to filter · ↑/↓ select · Enter rewind or branch · Ctrl+U clear filter · Esc close",
         )
     } else if state.is_busy() {
         Cow::Borrowed(
@@ -17817,6 +17890,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
+    fn composer_ignores_unbound_chords_and_preserves_a_normal_draft_on_esc() {
+        let dir = std::env::temp_dir().join(format!("morpheus-input-{}", new_req_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App {
+            dir: dir.clone(),
+            tab: "main".into(),
+            json: false,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        };
+        let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+        let mut state =
+            TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+
+        // Unbound Ctrl/Alt chords must not type their letter into the composer.
+        state.input.clear();
+        state.cursor = 0;
+        handle_key(&mut state, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        handle_key(&mut state, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+        assert_eq!(state.input, "");
+        handle_key(&mut state, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(state.input, "x");
+
+        // Ctrl+Backspace / Ctrl+Delete remove words.
+        state.input = "alpha beta gamma".into();
+        state.cursor = 6;
+        handle_key(&mut state, KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        assert_eq!(state.input, "alpha gamma");
+        state.cursor = 6;
+        handle_key(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(state.input, "gamma");
+
+        // Esc preserves a real draft but still dismisses a slash palette.
+        state.input = "please refactor the parser".into();
+        state.cursor = state.input.len();
+        state.role_toast = None;
+        handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(state.input, "please refactor the parser");
+        state.input = "/mod".into();
+        state.cursor = 4;
+        handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(state.input.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn orchestrator_role_integrates_team_strip_modal_shortcuts_and_role_cmd() {
         use ratatui::backend::TestBackend;
