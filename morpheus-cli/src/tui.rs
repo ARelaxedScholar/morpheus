@@ -15,7 +15,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
     MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use crossterm::execute;
+use crossterm::{execute, queue};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, BeginSynchronizedUpdate,
     EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
@@ -31,7 +31,7 @@ use morpheus_runtime::models::{default_model_for_harness, discover_models_for_ha
 use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::sessions::{
-    append_morpheus_transcript_turn_rich, discover_resumable_sessions_streaming,
+    append_morpheus_transcript_turn_rich, discover_resumable_sessions_streaming_with_cache,
     extract_conversation_replay, resume_foreign_session, PreviewRole, ReplayToolCall,
     ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
@@ -47,13 +47,14 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -77,10 +78,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/mouse", "[on|off]  toggle terminal mouse capture (on by default; off = native text select/copy)"),
     ("/permission", "[reject|ask|allow]  tool authority posture (allow = YOLO auto-approve)"),
     ("/profile", "[name]  switch or create an isolated memory profile (remembered per dir)"),
-    ("/team", "[supervisor|implementer|reviewer] [harness/model]  configure orchestrator team"),
+    ("/team", "[slot] [harness/model|clear]  open interactive orchestrator team UI or edit a slot"),
     ("/skills", "[query]  list installed skills across all harnesses"),
     ("/auth", "manage harness accounts, live quota, login & logout in one UI"),
-    ("/login", "[harness]  sign in to a harness (or open /auth hub)"),
+    ("/login", "[harness]  sign in or switch to another account for a harness (or open /auth)"),
     ("/logout", "[harness]  sign out of a harness without leaving Morpheus"),
     ("/switch-account", "[harness]  sign out & sign into another account in one step"),
     ("/reload", "hot-reload profiles, tiers, themes, and model catalog"),
@@ -133,6 +134,62 @@ fn advance_anim_clock(last: Instant, interval: Duration, now: Instant) -> Instan
     }
 }
 
+/// Buffered stdout wrapper that collects each complete Ratatui frame into a
+/// contiguous byte buffer, automatically brackets it inside DEC 2026
+/// synchronized update (`BeginSynchronizedUpdate` .. `EndSynchronizedUpdate`),
+/// and flushes the entire frame in ONE single atomic `write_all` syscall
+/// instead of 10-30 fragmented `LineWriter` writes per frame.
+struct SyncFrameWriter<W: Write> {
+    inner: W,
+    frame_buf: Vec<u8>,
+}
+
+impl<W: Write> SyncFrameWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            inner: writer,
+            frame_buf: Vec::with_capacity(64 * 1024),
+        }
+    }
+}
+
+impl<W: Write> Write for SyncFrameWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.frame_buf.is_empty() && !buf.is_empty() {
+            queue!(&mut self.frame_buf, BeginSynchronizedUpdate)?;
+        }
+        self.frame_buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.frame_buf.is_empty() {
+            return self.inner.flush();
+        }
+        queue!(&mut self.frame_buf, EndSynchronizedUpdate)?;
+        let res = self.inner.write_all(&self.frame_buf);
+        self.frame_buf.clear();
+        res?;
+        self.inner.flush()
+    }
+}
+
+// Pre-normalized unit 4-sphere vertices of the regular 5-cell (pentachoron).
+// Raw vertices: (±1, ±1, ±1, -1/√5) with norm √(16/5) = 4/√5, and (0, 0, 0, 4/√5).
+// Dividing by 4/√5 gives exact coordinates (±√5/4, ±√5/4, ±√5/4, -1/4) and (0, 0, 0, 1).
+const PENTACHORON_S: f64 = 0.559_016_994_374_947_5; // sqrt(5) / 4
+const PENTACHORON_VERTS: [[f64; 4]; 5] = [
+    [PENTACHORON_S, PENTACHORON_S, PENTACHORON_S, -0.25],
+    [PENTACHORON_S, -PENTACHORON_S, -PENTACHORON_S, -0.25],
+    [-PENTACHORON_S, PENTACHORON_S, -PENTACHORON_S, -0.25],
+    [-PENTACHORON_S, -PENTACHORON_S, PENTACHORON_S, -0.25],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+const EMBLEM_MAX_COLS: usize = 76;
+const EMBLEM_MAX_ROWS: usize = 28;
+const EMBLEM_MAX_CELLS: usize = EMBLEM_MAX_COLS * EMBLEM_MAX_ROWS;
+
 fn render_3d_morpheus_emblem(
     elapsed_secs: f64,
     max_width: u16,
@@ -142,65 +199,53 @@ fn render_3d_morpheus_emblem(
     // Never grow past the viewport: a narrow terminal must not make the
     // emblem wider than the frame it is drawn into.
     let cols = (max_width.saturating_sub(6) as usize)
-        .clamp(36, 76)
+        .clamp(36, EMBLEM_MAX_COLS)
         .min(max_width as usize);
     let rows = (max_height.saturating_sub(11) as usize)
-        .clamp(14, 28)
+        .clamp(14, EMBLEM_MAX_ROWS)
         .min(max_height as usize);
+    if cols == 0 || rows == 0 {
+        return Vec::new();
+    }
     let w = cols * 2;
     let h = rows * 4;
+    let total_cells = rows * cols;
 
-    // 4 depth layers per cell: far (muted), mid-violet (accent_alt), near (text), hyper-near (accent)
-    let mut layer_far = vec![vec![0u8; cols]; rows];
-    let mut layer_mid = vec![vec![0u8; cols]; rows];
-    let mut layer_near = vec![vec![0u8; cols]; rows];
-    let mut layer_glow = vec![vec![0u8; cols]; rows];
+    // 4 flat stack-allocated depth layers (zero heap allocations per frame).
+    let mut layer_far = [0u8; EMBLEM_MAX_CELLS];
+    let mut layer_mid = [0u8; EMBLEM_MAX_CELLS];
+    let mut layer_near = [0u8; EMBLEM_MAX_CELLS];
+    let mut layer_glow = [0u8; EMBLEM_MAX_CELLS];
 
-    // Smooth continuous 4D rotation angles + gentle vertical bobbing
-    let a_xw = elapsed_secs * 0.62;
-    let a_yw = elapsed_secs * 0.39;
-    let a_xz = elapsed_secs * 0.47;
+    // Smooth continuous 4D rotation angles + gentle vertical bobbing (trig hoisted once).
+    let (s_xw, c_xw) = (elapsed_secs * 0.62).sin_cos();
+    let (s_yw, c_yw) = (elapsed_secs * 0.39).sin_cos();
+    let (s_xz, c_xz) = (elapsed_secs * 0.47).sin_cos();
     let bob_y = (h as f64) * 0.032 * (elapsed_secs * 1.5).sin();
     // 0.42 (rather than 0.45) leaves room for the 4D/3D perspective
     // magnification and the vertical bob, so no vertex or edge is clipped by
     // the braille field at the extremes of the tumble.
     let scale = ((w.min(h) as f64) * 0.42).max(18.0);
+    let half_w = (w as f64) * 0.5;
+    let half_h = (h as f64) * 0.5 + bob_y;
 
-    // Regular 5-cell (pentachoron) vertices in R^4, normalized to unit 4-sphere.
-    let inv_sqrt5 = 1.0_f64 / 5.0_f64.sqrt();
-    let raw_verts: [[f64; 4]; 5] = [
-        [1.0, 1.0, 1.0, -inv_sqrt5],
-        [1.0, -1.0, -1.0, -inv_sqrt5],
-        [-1.0, 1.0, -1.0, -inv_sqrt5],
-        [-1.0, -1.0, 1.0, -inv_sqrt5],
-        [0.0, 0.0, 0.0, 4.0 * inv_sqrt5],
-    ];
-    let verts: [[f64; 4]; 5] = raw_verts.map(|v| {
-        let norm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]).sqrt();
-        [v[0] / norm, v[1] / norm, v[2] / norm, v[3] / norm]
-    });
-
-    let project_4d = |v: [f64; 4]| -> (i32, i32, f64) {
-        let [mut x, mut y, mut z, mut ww] = v;
-
+    let mut pts = [(0i32, 0i32, 0.0f64); 5];
+    for (idx, &[mut x, mut y, mut z, mut ww]) in PENTACHORON_VERTS.iter().enumerate() {
         // 1. Rotate in XW plane (4D inside-out morph)
-        let (s, c) = a_xw.sin_cos();
-        let nx = x * c - ww * s;
-        let nw = x * s + ww * c;
+        let nx = x * c_xw - ww * s_xw;
+        let nw = x * s_xw + ww * c_xw;
         x = nx;
         ww = nw;
 
         // 2. Rotate in YW plane (secondary 4D tumble)
-        let (s, c) = a_yw.sin_cos();
-        let ny = y * c - ww * s;
-        let nw = y * s + ww * c;
+        let ny = y * c_yw - ww * s_yw;
+        let nw = y * s_yw + ww * c_yw;
         y = ny;
         ww = nw;
 
         // 3. Rotate in XZ plane (classic 3D turntable)
-        let (s, c) = a_xz.sin_cos();
-        let nx = x * c - z * s;
-        let nz = x * s + z * c;
+        let nx = x * c_xz - z * s_xz;
+        let nz = x * s_xz + z * c_xz;
         x = nx;
         z = nz;
 
@@ -214,37 +259,30 @@ fn render_3d_morpheus_emblem(
         // 3D -> 2D perspective projection
         let d3 = 4.2;
         let p3 = d3 / (d3 - z3 * 0.55);
-        let px = (w as f64) * 0.5 + x3 * scale * p3;
-        let py = (h as f64) * 0.5 - y3 * scale * p3 + bob_y;
+        let px = half_w + x3 * scale * p3;
+        let py = half_h - y3 * scale * p3;
 
         // Combined 4D+3D depth score for lush color shading
         let depth = ww * 0.7 + z * 0.3;
-        (px.round() as i32, py.round() as i32, depth)
-    };
+        pts[idx] = (px.round() as i32, py.round() as i32, depth);
+    }
 
-    let plot_dot = |buf: &mut Vec<Vec<u8>>, x: i32, y: i32| {
-        if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+    const BRAILLE_BITS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+    let w_i32 = w as i32;
+    let h_i32 = h as i32;
+
+    let plot_dot = |buf: &mut [u8], x: i32, y: i32| {
+        if x < 0 || y < 0 || x >= w_i32 || y >= h_i32 {
             return;
         }
         let ux = x as usize;
         let uy = y as usize;
-        let col = ux / 2;
-        let row = uy / 4;
-        let bit = match (ux % 2, uy % 4) {
-            (0, 0) => 0x01,
-            (0, 1) => 0x02,
-            (0, 2) => 0x04,
-            (1, 0) => 0x08,
-            (1, 1) => 0x10,
-            (1, 2) => 0x20,
-            (0, 3) => 0x40,
-            (1, 3) => 0x80,
-            _ => 0,
-        };
-        buf[row][col] |= bit;
+        let col = ux >> 1;
+        let row = uy >> 2;
+        buf[row * cols + col] |= BRAILLE_BITS[ux & 1][uy & 3];
     };
 
-    let draw_line = |buf: &mut Vec<Vec<u8>>, mut x0: i32, mut y0: i32, x1: i32, y1: i32, thick: bool| {
+    let draw_line = |buf: &mut [u8], mut x0: i32, mut y0: i32, x1: i32, y1: i32, thick: bool| {
         let dx = (x1 - x0).abs();
         let sx = if x0 < x1 { 1 } else { -1 };
         let dy = -(y1 - y0).abs();
@@ -270,20 +308,18 @@ fn render_3d_morpheus_emblem(
         }
     };
 
-    let pts: Vec<(i32, i32, f64)> = verts.iter().map(|&v| project_4d(v)).collect();
-
     // All 10 edges of the complete graph K_5 (the 5-cell hyperpyramid)
     for i in 0..5 {
         for j in (i + 1)..5 {
             let avg_depth = (pts[i].2 + pts[j].2) * 0.5;
             if avg_depth > 0.22 {
-                draw_line(&mut layer_glow, pts[i].0, pts[i].1, pts[j].0, pts[j].1, true);
+                draw_line(&mut layer_glow[..total_cells], pts[i].0, pts[i].1, pts[j].0, pts[j].1, true);
             } else if avg_depth > -0.05 {
-                draw_line(&mut layer_near, pts[i].0, pts[i].1, pts[j].0, pts[j].1, true);
+                draw_line(&mut layer_near[..total_cells], pts[i].0, pts[i].1, pts[j].0, pts[j].1, true);
             } else if avg_depth > -0.30 {
-                draw_line(&mut layer_mid, pts[i].0, pts[i].1, pts[j].0, pts[j].1, false);
+                draw_line(&mut layer_mid[..total_cells], pts[i].0, pts[i].1, pts[j].0, pts[j].1, false);
             } else {
-                draw_line(&mut layer_far, pts[i].0, pts[i].1, pts[j].0, pts[j].1, false);
+                draw_line(&mut layer_far[..total_cells], pts[i].0, pts[i].1, pts[j].0, pts[j].1, false);
             }
         }
     }
@@ -291,10 +327,10 @@ fn render_3d_morpheus_emblem(
     // Crisp glowing 3x3 vertex nodes so your eye tracks all 5 vertices in 4D.
     let node_radius = 1;
     for &(vx, vy, depth) in &pts {
-        let target = if depth > 0.1 {
-            &mut layer_glow
+        let target: &mut [u8] = if depth > 0.1 {
+            &mut layer_glow[..total_cells]
         } else {
-            &mut layer_near
+            &mut layer_near[..total_cells]
         };
         for dy in -node_radius..=node_radius {
             for dx in -node_radius..=node_radius {
@@ -303,28 +339,69 @@ fn render_3d_morpheus_emblem(
         }
     }
 
+    let styles = [
+        Style::default(),
+        Style::default().fg(p.muted),
+        Style::default().fg(p.accent_alt),
+        Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+    ];
+
+    // Run-length coalesce consecutive cells sharing the same style tier into
+    // one Span, reducing ~2,128 String+Span heap allocations per frame to ~30.
+    // Empty cells emit ASCII space ' ' (1 byte instead of 3-byte U+2800) while
+    // keeping exact `cols` display width so centering stays pixel-identical.
     let mut lines = Vec::with_capacity(rows);
     for r_idx in 0..rows {
-        let mut spans = Vec::with_capacity(cols);
+        let base = r_idx * cols;
+        // Completely empty rows emit `Line::default()` (0 spans, 0 allocs) —
+        // also avoids Ratatui 0.29 WordWrapper doubling all-space lines!
+        let row_has_dots = (0..cols).any(|c| {
+            let i = base + c;
+            (layer_far[i] | layer_mid[i] | layer_near[i] | layer_glow[i]) != 0
+        });
+        if !row_has_dots {
+            lines.push(Line::default());
+            continue;
+        }
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(8);
+        let mut run_tier: u8 = u8::MAX;
+        let mut run_buf = String::with_capacity(cols);
         for c_idx in 0..cols {
-            let f = layer_far[r_idx][c_idx];
-            let m = layer_mid[r_idx][c_idx];
-            let n = layer_near[r_idx][c_idx];
-            let g = layer_glow[r_idx][c_idx];
+            let i = base + c_idx;
+            let f = layer_far[i];
+            let m = layer_mid[i];
+            let n = layer_near[i];
+            let g = layer_glow[i];
             let combined = f | m | n | g;
-            let ch = char::from_u32(0x2800 + combined as u32).unwrap_or(' ');
-            let style = if g != 0 {
-                Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
-            } else if n != 0 {
-                Style::default().fg(p.text).add_modifier(Modifier::BOLD)
-            } else if m != 0 {
-                Style::default().fg(p.accent_alt)
-            } else if f != 0 {
-                Style::default().fg(p.muted)
+            let (ch, tier) = if combined == 0 {
+                (' ', 0u8)
             } else {
-                Style::default()
+                let ch = char::from_u32(0x2800 + combined as u32).unwrap_or(' ');
+                let tier = if g != 0 {
+                    4
+                } else if n != 0 {
+                    3
+                } else if m != 0 {
+                    2
+                } else {
+                    1
+                };
+                (ch, tier)
             };
-            spans.push(Span::styled(ch.to_string(), style));
+            if tier != run_tier {
+                if !run_buf.is_empty() {
+                    spans.push(Span::styled(
+                        std::mem::take(&mut run_buf),
+                        styles[run_tier as usize],
+                    ));
+                }
+                run_tier = tier;
+            }
+            run_buf.push(ch);
+        }
+        if !run_buf.is_empty() {
+            spans.push(Span::styled(run_buf, styles[run_tier as usize]));
         }
         lines.push(Line::from(spans));
     }
@@ -699,6 +776,10 @@ struct TreeModal {
     /// Jump-point filter. Every row's visible text is matched, so a phrase you
     /// remember saying (or a tool name, or a branch tab) finds its turn.
     query: String,
+    /// Snapshot of rows when the modal opened (avoids rebuilding on every frame/key).
+    rows: Vec<TreeRow>,
+    /// Cached filtered row indexes for `query`.
+    cached_visible: Vec<usize>,
 }
 
 /// Rows a single PgUp/PgDn covers in the tree modal.
@@ -710,29 +791,48 @@ impl TreeModal {
     /// bottom (like the transcript) and `↑` walks back through history instead
     /// of `↓` starting from the first turn ever recorded.
     fn open(rows: &[TreeRow], query: &str) -> Self {
+        let owned = rows.to_vec();
+        let cached_visible = filter_tree_rows(&owned, query);
         let mut modal = Self {
             selected: 0,
             query: query.to_string(),
+            rows: owned,
+            cached_visible,
         };
         modal.reanchor(rows);
         modal
     }
 
+    fn cached_rows(&self) -> &[TreeRow] {
+        &self.rows
+    }
+
+    fn cached_visible(&self) -> &[usize] {
+        &self.cached_visible
+    }
+
     /// Row indexes to show, best fuzzy match first. An empty query keeps tree
     /// order (oldest → newest) so the modal still opens at the bottom.
+    #[cfg(test)]
     fn visible(&self, rows: &[TreeRow]) -> Vec<usize> {
-        filter_tree_rows(rows, &self.query)
+        if rows.len() == self.rows.len() {
+            self.cached_visible.clone()
+        } else {
+            filter_tree_rows(rows, &self.query)
+        }
     }
 
     /// Typing re-anchors on the best match, so the row you were hunting for
     /// rises to the cursor as soon as the letters are unambiguous.
     fn push_char(&mut self, rows: &[TreeRow], c: char) {
         self.query.push(c);
+        self.cached_visible = filter_tree_rows(rows, &self.query);
         self.reanchor(rows);
     }
 
     fn backspace(&mut self, rows: &[TreeRow]) {
         if self.query.pop().is_some() {
+            self.cached_visible = filter_tree_rows(rows, &self.query);
             self.reanchor(rows);
         }
     }
@@ -740,6 +840,7 @@ impl TreeModal {
     /// Drop the filter and return the cursor to the bottom of the full tree.
     fn clear_query(&mut self, rows: &[TreeRow]) {
         self.query.clear();
+        self.cached_visible = filter_tree_rows(rows, &self.query);
         self.reanchor(rows);
     }
 
@@ -756,7 +857,11 @@ impl TreeModal {
     }
 
     fn clamp(&mut self, rows: &[TreeRow]) {
-        let len = self.visible(rows).len();
+        let len = if rows.len() == self.rows.len() {
+            self.cached_visible.len()
+        } else {
+            filter_tree_rows(rows, &self.query).len()
+        };
         self.selected = self.selected.min(len.saturating_sub(1));
     }
 }
@@ -791,6 +896,9 @@ struct ModelPicker {
     query: String,
     cursor: usize,
     selected: usize,
+    /// When `Some`, selecting a model binds that orchestrator team slot
+    /// instead of switching the active chat model.
+    target_slot: Option<TeamSlot>,
 }
 
 impl ModelPicker {
@@ -804,7 +912,14 @@ impl ModelPicker {
             query: initial_query,
             cursor,
             selected: 0,
+            target_slot: None,
         }
+    }
+
+    fn open_for_team_slot(catalog: &ModelCatalog, slot: TeamSlot) -> Self {
+        let mut picker = Self::open_from(catalog, String::new());
+        picker.target_slot = Some(slot);
+        picker
     }
 
     fn insert_char(&mut self, c: char) {
@@ -856,10 +971,7 @@ impl ModelPicker {
         }
         let before = &self.query[..self.cursor];
         let trimmed_len = before.trim_end().len();
-        let cut = before[..trimmed_len]
-            .rfind(char::is_whitespace)
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
+        let cut = prev_word_boundary(&before[..trimmed_len]);
         self.query.drain(cut..self.cursor);
         self.cursor = cut;
         self.clamp_selection();
@@ -960,6 +1072,7 @@ impl ModelPicker {
 }
 
 enum SessionIndexMsg {
+    Seed(Vec<ResumableSession>),
     Item(ResumableSession),
     Done(Vec<ResumableSession>),
 }
@@ -968,53 +1081,99 @@ struct SessionIndex {
     sessions: Vec<ResumableSession>,
     by_path: HashMap<PathBuf, usize>,
     scanning: bool,
+    pending_refresh: bool,
     dirty_sort: bool,
+    version: u64,
     rx: Option<Receiver<SessionIndexMsg>>,
 }
 
 impl SessionIndex {
     fn start(workspace_dir: &std::path::Path, host: &str) -> Self {
-        let cache_path = workspace_dir.join(".morpheus").join("sessions_cache.json");
-        // Load cached index directly in memory without running thousands of
-        // synchronous `stat()` calls on the startup UI thread; the background
-        // scan immediately refreshes and prunes stale entries.
-        let cached: Vec<ResumableSession> = std::fs::read_to_string(&cache_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<ResumableSession>>(&raw).ok())
-            .unwrap_or_default();
-        let by_path: HashMap<PathBuf, usize> = cached
-            .iter()
-            .enumerate()
-            .map(|(idx, s)| (s.path.clone(), idx))
-            .collect();
+        let mut idx = Self {
+            sessions: Vec::new(),
+            by_path: HashMap::new(),
+            scanning: false,
+            pending_refresh: false,
+            dirty_sort: false,
+            version: 0,
+            rx: None,
+        };
+        idx.spawn_scan(workspace_dir, host, true);
+        idx
+    }
 
+    /// Incrementally rescan Morpheus tabs and foreign sessions without
+    /// clearing the currently visible session list. Safe to call whenever
+    /// a tab is created, a turn completes, or `/resume` opens.
+    fn refresh(&mut self, workspace_dir: &std::path::Path, host: &str) {
+        if self.scanning {
+            self.pending_refresh = true;
+            return;
+        }
+        self.pending_refresh = false;
+        self.spawn_scan(workspace_dir, host, false);
+    }
+
+    fn spawn_scan(&mut self, workspace_dir: &std::path::Path, host: &str, seed_from_disk: bool) {
+        let cache_path = workspace_dir.join(".morpheus").join("sessions_cache.json");
         let (tx, rx) = mpsc::channel();
         let dir = workspace_dir.to_path_buf();
         let host = host.to_string();
+        let existing = if seed_from_disk {
+            None
+        } else {
+            Some(self.sessions.clone())
+        };
         std::thread::spawn(move || {
-            let mut collected = Vec::new();
-            discover_resumable_sessions_streaming(&dir, &host, |session| {
+            // Load the cached index off the UI thread so startup never stalls
+            // parsing hundreds of KB of cached JSON before the first frame.
+            let cached: Vec<ResumableSession> = match existing {
+                Some(prev) => prev,
+                None => std::fs::read_to_string(&cache_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Vec<ResumableSession>>(&raw).ok())
+                    .unwrap_or_default(),
+            };
+            let cached_map: HashMap<PathBuf, ResumableSession> = cached
+                .iter()
+                .map(|s| (s.path.clone(), s.clone()))
+                .collect();
+            if seed_from_disk
+                && !cached.is_empty()
+                && tx.send(SessionIndexMsg::Seed(cached)).is_err()
+            {
+                return;
+            }
+            let mut collected = Vec::with_capacity(cached_map.len());
+            discover_resumable_sessions_streaming_with_cache(&dir, &host, &cached_map, |session| {
+                let unchanged = cached_map
+                    .get(&session.path)
+                    .is_some_and(|prev| prev == &session);
                 collected.push(session.clone());
-                tx.send(SessionIndexMsg::Item(session)).is_ok()
+                if unchanged {
+                    true
+                } else {
+                    tx.send(SessionIndexMsg::Item(session)).is_ok()
+                }
             });
-            // Persist the cache on the background thread so the TUI thread
-            // never stalls serializing or writing hundreds of KB of JSON.
+            collected.sort_by_key(|a| std::cmp::Reverse(a.updated_unix_ms));
+            // Persist the cache on the background thread (atomic rename) so the
+            // TUI thread never stalls writing JSON and readers never see a
+            // half-written cache file.
             if let Some(parent) = cache_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Ok(json) = serde_json::to_string(&collected) {
-                let _ = std::fs::write(&cache_path, json);
+                let tmp = cache_path.with_extension(format!("json.tmp.{}", std::process::id()));
+                if std::fs::write(&tmp, json).is_ok() {
+                    let _ = std::fs::rename(&tmp, &cache_path);
+                }
             }
             let _ = tx.send(SessionIndexMsg::Done(collected));
         });
 
-        Self {
-            sessions: cached,
-            by_path,
-            scanning: true,
-            dirty_sort: false,
-            rx: Some(rx),
-        }
+        self.scanning = true;
+        self.rx = Some(rx);
     }
 
     fn poll(&mut self, sort_now: bool) -> bool {
@@ -1025,6 +1184,17 @@ impl SessionIndex {
             // Drain newly discovered sessions in O(1) per item via `by_path`.
             for _ in 0..256 {
                 match rx.try_recv() {
+                    Ok(SessionIndexMsg::Seed(seeded)) => {
+                        self.by_path = seeded
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, s)| (s.path.clone(), idx))
+                            .collect();
+                        self.sessions = seeded;
+                        self.dirty_sort = false;
+                        self.version = self.version.wrapping_add(1);
+                        changed = true;
+                    }
                     Ok(SessionIndexMsg::Item(item)) => {
                         if let Some(&idx) = self.by_path.get(&item.path) {
                             self.sessions[idx] = item;
@@ -1034,6 +1204,7 @@ impl SessionIndex {
                             self.sessions.push(item);
                         }
                         self.dirty_sort = true;
+                        self.version = self.version.wrapping_add(1);
                         changed = true;
                     }
                     Ok(SessionIndexMsg::Done(full)) => {
@@ -1051,12 +1222,15 @@ impl SessionIndex {
         }
 
         if let Some(full) = finished {
-            self.by_path = full
-                .iter()
-                .enumerate()
-                .map(|(idx, s)| (s.path.clone(), idx))
-                .collect();
-            self.sessions = full;
+            if self.sessions != full {
+                self.by_path = full
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| (s.path.clone(), idx))
+                    .collect();
+                self.sessions = full;
+                self.version = self.version.wrapping_add(1);
+            }
             self.scanning = false;
             self.dirty_sort = false;
             self.rx = None;
@@ -1075,6 +1249,7 @@ impl SessionIndex {
                 .map(|(idx, s)| (s.path.clone(), idx))
                 .collect();
             self.dirty_sort = false;
+            self.version = self.version.wrapping_add(1);
         }
         changed
     }
@@ -1094,6 +1269,8 @@ struct ResumePicker {
     query: String,
     cursor: usize,
     selected: usize,
+    cached_key: Option<(u64, Option<usize>, String)>,
+    cached_indices: Vec<usize>,
 }
 
 impl ResumePicker {
@@ -1104,7 +1281,47 @@ impl ResumePicker {
             query: initial_query,
             cursor,
             selected: 0,
+            cached_key: None,
+            cached_indices: Vec::new(),
         }
+    }
+
+    /// Return cached filtered session indexes, recomputing only when the
+    /// session index version, source filter, or query string changes.
+    fn filtered_indices_cached<'a>(
+        &'a mut self,
+        all: &[ResumableSession],
+        index_version: u64,
+    ) -> &'a [usize] {
+        let cache_hit = self.cached_key.as_ref().is_some_and(|(v, f, q)| {
+            *v == index_version && *f == self.source_filter && q == &self.query
+        });
+        if !cache_hit {
+            let src_filter = self.active_source_filter();
+            let q = self.query.trim();
+            if q.is_empty() {
+                self.cached_indices = all
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| src_filter.is_none_or(|f| &s.source == f))
+                    .map(|(i, _)| i)
+                    .collect();
+            } else {
+                let mut scored: Vec<(i32, usize)> = all
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| src_filter.is_none_or(|f| &s.source == f))
+                    .filter_map(|(i, s)| {
+                        let hay = format!("{} {}", s.full_label(), s.title);
+                        fuzzy_score(q, &hay).map(|score| (score, i))
+                    })
+                    .collect();
+                scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+                self.cached_indices = scored.into_iter().map(|(_, i)| i).collect();
+            }
+            self.cached_key = Some((index_version, self.source_filter, self.query.clone()));
+        }
+        &self.cached_indices
     }
 
     fn insert_char(&mut self, c: char, all: &[ResumableSession]) {
@@ -1156,10 +1373,7 @@ impl ResumePicker {
         }
         let before = &self.query[..self.cursor];
         let trimmed_len = before.trim_end().len();
-        let cut = before[..trimmed_len]
-            .rfind(char::is_whitespace)
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
+        let cut = prev_word_boundary(&before[..trimmed_len]);
         self.query.drain(cut..self.cursor);
         self.cursor = cut;
         self.clamp_selection(all);
@@ -1270,6 +1484,71 @@ impl RoleBinding {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeamSlot {
+    Supervisor,
+    Implementer,
+    Reviewer,
+}
+
+impl TeamSlot {
+    const ALL: [TeamSlot; 3] = [
+        TeamSlot::Supervisor,
+        TeamSlot::Implementer,
+        TeamSlot::Reviewer,
+    ];
+
+    fn from_index(idx: usize) -> Self {
+        Self::ALL[idx % Self::ALL.len()]
+    }
+
+    fn index(self) -> usize {
+        match self {
+            TeamSlot::Supervisor => 0,
+            TeamSlot::Implementer => 1,
+            TeamSlot::Reviewer => 2,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            TeamSlot::Supervisor => "supervisor",
+            TeamSlot::Implementer => "implementer",
+            TeamSlot::Reviewer => "reviewer",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            TeamSlot::Supervisor => "plans, delegates & synthesizes (active model in orchestrator role)",
+            TeamSlot::Implementer => "writes code & runs tests via `morpheus run --role implementer`",
+            TeamSlot::Reviewer => "adversarial audit & repro via `morpheus run --role reviewer`",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeamAction {
+    PickModel,
+    UseCurrent,
+    ClearSlot,
+    ActivateOrchestrator,
+}
+
+struct TeamModal {
+    selected: usize,
+    status_line: Option<(String, bool)>,
+}
+
+impl TeamModal {
+    fn open() -> Self {
+        Self {
+            selected: 0,
+            status_line: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct OrchestratorTeam {
     #[serde(default)]
@@ -1278,6 +1557,45 @@ struct OrchestratorTeam {
     implementer: Option<RoleBinding>,
     #[serde(default)]
     reviewer: Option<RoleBinding>,
+}
+
+impl OrchestratorTeam {
+    fn get(&self, slot: TeamSlot) -> Option<&RoleBinding> {
+        match slot {
+            TeamSlot::Supervisor => self.supervisor.as_ref(),
+            TeamSlot::Implementer => self.implementer.as_ref(),
+            TeamSlot::Reviewer => self.reviewer.as_ref(),
+        }
+    }
+
+    fn set(&mut self, slot: TeamSlot, binding: Option<RoleBinding>) {
+        match slot {
+            TeamSlot::Supervisor => self.supervisor = binding,
+            TeamSlot::Implementer => self.implementer = binding,
+            TeamSlot::Reviewer => self.reviewer = binding,
+        }
+    }
+
+    fn configured_count(&self) -> usize {
+        usize::from(self.supervisor.is_some())
+            + usize::from(self.implementer.is_some())
+            + usize::from(self.reviewer.is_some())
+    }
+
+    fn delegation_active(&self) -> bool {
+        self.implementer.is_some() || self.reviewer.is_some()
+    }
+
+    fn settings_summary(&self) -> String {
+        let n = self.configured_count();
+        if n == 0 {
+            "unset (solo) · Enter to configure".into()
+        } else if self.delegation_active() {
+            format!("{n}/3 slots · delegation active · Enter to edit")
+        } else {
+            "supervisor only · Enter to add implementer/reviewer".into()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -1318,6 +1636,50 @@ struct TuiPrefs {
     thinking: Option<String>,
 }
 
+enum PersistTask {
+    SavePrefs(PathBuf, String),
+    AppendHistory(PathBuf, String),
+}
+
+fn persist_sender() -> &'static Sender<PersistTask> {
+    static TX: OnceLock<Sender<PersistTask>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PersistTask>();
+        std::thread::spawn(move || {
+            let pid = std::process::id();
+            while let Ok(task) = rx.recv() {
+                match task {
+                    PersistTask::SavePrefs(path, json) => {
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let tmp = path.with_extension(format!("json.tmp.{pid}"));
+                        if std::fs::write(&tmp, json).is_ok() {
+                            let _ = std::fs::rename(&tmp, &path);
+                        }
+                    }
+                    PersistTask::AppendHistory(path, entry) => {
+                        append_prompt_history_to(&path, &entry);
+                    }
+                }
+            }
+        });
+        tx
+    })
+}
+
+/// UTF-8-safe byte offset right after the last whitespace character in `trimmed`.
+/// Avoids the classic `idx + 1` panic when `trimmed` contains multi-byte Unicode
+/// whitespace (e.g. U+00A0 NBSP or U+3000 ideographic space).
+fn prev_word_boundary(trimmed: &str) -> usize {
+    trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map(|(idx, c)| idx + c.len_utf8())
+        .unwrap_or(0)
+}
+
 impl TuiPrefs {
     fn path() -> Option<PathBuf> {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
@@ -1356,11 +1718,8 @@ impl TuiPrefs {
 
     fn save(&self) {
         if let Some(path) = Self::path() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
             if let Ok(json) = serde_json::to_string_pretty(self) {
-                let _ = std::fs::write(path, json);
+                let _ = persist_sender().send(PersistTask::SavePrefs(path, json));
             }
         }
     }
@@ -1447,6 +1806,7 @@ impl HarnessAuthEntry {
             "agy" | "claude" | "codex" | "pi" | "opencode" | "reasonix" => {
                 (installed, installed, installed)
             }
+            "morpheus" => (true, false, false),
             _ => (false, false, false),
         };
         Self {
@@ -1480,6 +1840,33 @@ enum AuthAction {
     SwitchAccount,
     UseHarness,
     Refresh,
+    CancelLogin,
+    OpenLoginUrl,
+    CopyLoginUrl,
+    CopyDeviceCode,
+}
+
+const MORPHEUS_API_KEY_ENVS: &[(&str, &str)] = &[
+    ("ANTHROPIC_API_KEY", "Anthropic"),
+    ("OPENAI_API_KEY", "OpenAI"),
+    ("DEEPSEEK_API_KEY", "DeepSeek"),
+    ("GEMINI_API_KEY", "Gemini"),
+    ("OPENROUTER_API_KEY", "OpenRouter"),
+];
+
+struct ApiKeyPrompt {
+    env_idx: usize,
+    value: String,
+}
+
+struct ActiveAuthLogin {
+    harness: String,
+    title: String,
+    command_label: String,
+    session: crate::pty_login::PtyLoginSession,
+    reopen_auth_modal: bool,
+    last_url: Option<String>,
+    last_device_code: Option<String>,
 }
 
 struct AuthModal {
@@ -1487,6 +1874,8 @@ struct AuthModal {
     pi_provider_idx: usize,
     busy_label: Option<String>,
     status_line: Option<(String, bool)>,
+    active_login: Option<ActiveAuthLogin>,
+    api_key_prompt: Option<ApiKeyPrompt>,
 }
 
 impl AuthModal {
@@ -1500,6 +1889,8 @@ impl AuthModal {
             pi_provider_idx: 0,
             busy_label: None,
             status_line: None,
+            active_login: None,
+            api_key_prompt: None,
         }
     }
 }
@@ -1611,6 +2002,9 @@ struct UiHitMap {
     modal_list_area: Option<Rect>,
     modal_scroll_offset: usize,
     auth_action_buttons: Vec<(Rect, AuthAction)>,
+    team_action_buttons: Vec<(Rect, TeamAction)>,
+    top_bar_team_pill: Option<Rect>,
+    top_bar_auth_pill: Option<Rect>,
 }
 
 const MAX_PROMPT_HISTORY: usize = 500;
@@ -1649,8 +2043,11 @@ fn load_prompt_history_from(path: &std::path::Path) -> Vec<String> {
 }
 
 fn append_prompt_history(entry: &str) {
+    if entry.trim().is_empty() {
+        return;
+    }
     if let Some(path) = prompt_history_path() {
-        append_prompt_history_to(&path, entry);
+        let _ = persist_sender().send(PersistTask::AppendHistory(path, entry.to_string()));
     }
 }
 
@@ -1674,6 +2071,16 @@ fn append_prompt_history_to(path: &std::path::Path, entry: &str) {
     }
 }
 
+struct MetaRefreshResult {
+    gen: u64,
+    profiles: Vec<RoleProfile>,
+    max_fuel: Option<u64>,
+    profile_freehand: Option<FreehandMode>,
+    adapter_tier: Option<AdapterTier>,
+    mark: Option<MarkState>,
+    inspector: Option<InspectorSnapshot>,
+}
+
 struct TuiState {
     dir: PathBuf,
     state_dir: PathBuf,
@@ -1693,6 +2100,9 @@ struct TuiState {
     cached_profiles: Vec<RoleProfile>,
     model_catalog: ModelCatalog,
     inspector: InspectorSnapshot,
+    meta_tx: Sender<MetaRefreshResult>,
+    meta_rx: Receiver<MetaRefreshResult>,
+    meta_gen: u64,
     naked_mode: bool,
     naked_archive: bool,
     show_hints: bool,
@@ -1714,6 +2124,7 @@ struct TuiState {
     settings_modal: Option<SettingsModal>,
     approval_modal: Option<ApprovalModal>,
     auth_modal: Option<AuthModal>,
+    team_modal: Option<TeamModal>,
     auth_hub: AuthHub,
     branches: Vec<SavedBranch>,
     pending_foreground: Option<PendingForegroundAction>,
@@ -1746,8 +2157,21 @@ struct TuiState {
     live_text: String,
     live_text_version: u64,
     cached_live_version: u64,
-    cached_live_lines: Vec<Line<'static>>,
+    /// Bytes of `live_text` (always ending at a `\n` boundary) already parsed
+    /// into `cached_live_complete_lines`, plus the fenced-code state at that point.
+    cached_live_bytes: usize,
+    cached_live_in_code: bool,
+    cached_live_complete_lines: Vec<Line<'static>>,
+    /// Per-line wrapped heights of `cached_live_complete_lines` for `cached_live_width`.
+    cached_live_complete_heights: Vec<usize>,
+    cached_live_complete_rows: usize,
+    cached_live_width: u16,
+    /// Rendered trailing incomplete line (after the last `\n`), if any.
+    cached_live_tail_line: Option<Line<'static>>,
     live_thought: String,
+    live_thought_version: u64,
+    cached_thought_key: (u64, usize),
+    cached_thought_tail: Vec<String>,
     live_thought_chars: usize,
     live_stream_chars: usize,
     live_steps: usize,
@@ -1755,6 +2179,7 @@ struct TuiState {
     live_phase_thought: bool,
     live_status: Option<String>,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
+    warm_acp_gen: Arc<AtomicU64>,
     active_cancel: Arc<Mutex<Option<ActiveCancel>>>,
     cli_session: Arc<Mutex<Option<(String, String)>>>,
     next_turn_id: u64,
@@ -1938,6 +2363,7 @@ impl TuiState {
             .unwrap_or(FreehandMode::Off);
         let role_models = prefs.role_models.clone();
         let orchestrator_team = prefs.orchestrator_team.clone();
+        let (meta_tx, meta_rx) = mpsc::channel();
         let mut state = Self {
             dir: app.dir.clone(),
             state_dir,
@@ -1957,6 +2383,9 @@ impl TuiState {
             cached_profiles,
             model_catalog,
             inspector: InspectorSnapshot::default(),
+            meta_tx,
+            meta_rx,
+            meta_gen: 0,
             naked_mode,
             naked_archive,
             show_hints,
@@ -1978,6 +2407,7 @@ impl TuiState {
             settings_modal: None,
             approval_modal: None,
             auth_modal: None,
+            team_modal: None,
             auth_hub: AuthHub::new(),
             branches: Vec::new(),
             pending_foreground: None,
@@ -2002,8 +2432,17 @@ impl TuiState {
             live_text: String::new(),
             live_text_version: 0,
             cached_live_version: 0,
-            cached_live_lines: Vec::new(),
+            cached_live_bytes: 0,
+            cached_live_in_code: false,
+            cached_live_complete_lines: Vec::new(),
+            cached_live_complete_heights: Vec::new(),
+            cached_live_complete_rows: 0,
+            cached_live_width: 0,
+            cached_live_tail_line: None,
             live_thought: String::new(),
+            live_thought_version: 0,
+            cached_thought_key: (0, 0),
+            cached_thought_tail: Vec::new(),
             live_thought_chars: 0,
             live_stream_chars: 0,
             live_steps: 0,
@@ -2011,6 +2450,7 @@ impl TuiState {
             live_phase_thought: false,
             live_status: None,
             warm_acp: Arc::new(Mutex::new(None)),
+            warm_acp_gen: Arc::new(AtomicU64::new(0)),
             active_cancel: Arc::new(Mutex::new(None)),
             cli_session: Arc::new(Mutex::new(None)),
             next_turn_id: 0,
@@ -2153,56 +2593,165 @@ impl TuiState {
         }
         let tools = next.effective_toolset_names().join(", ");
         let bar = if next.barricade { " · barricaded" } else { "" };
-        self.role_toast = Some(format!(
-            "{} · {}  [tools: {tools} · fuel {}{bar}]",
-            self.role,
-            role_description(&self.role),
-            self.max_fuel
-        ));
+        if self.role == "orchestrator" {
+            if self.orchestrator_team.delegation_active() {
+                let imp = self
+                    .orchestrator_team
+                    .implementer
+                    .as_ref()
+                    .map(RoleBinding::label)
+                    .unwrap_or_else(|| "unset".into());
+                let rev = self
+                    .orchestrator_team
+                    .reviewer
+                    .as_ref()
+                    .map(RoleBinding::label)
+                    .unwrap_or_else(|| "unset".into());
+                self.role_toast = Some(format!(
+                    "orchestrator · team imp={imp} · rev={rev} · /team or click [⚙ team] to edit"
+                ));
+            } else {
+                self.role_toast = Some(
+                    "orchestrator · no team set (running solo) · run /team or click [⚙ team] to assign implementer/reviewer"
+                        .into(),
+                );
+            }
+        } else {
+            self.role_toast = Some(format!(
+                "{} · {}  [tools: {tools} · fuel {}{bar}]",
+                self.role,
+                role_description(&self.role),
+                self.max_fuel
+            ));
+        }
     }
 
     fn refresh_meta(&mut self) {
-        if let Ok(engine) = self.open_engine() {
-            self.cached_profiles = engine.profiles().to_vec();
+        self.meta_gen = self.meta_gen.wrapping_add(1);
+        let gen = self.meta_gen;
+        let tx = self.meta_tx.clone();
+        let dir = self.dir.clone();
+        let state_dir = self.state_dir.clone();
+        let memory_profile = self.memory_profile.clone();
+        let host = self.host.clone();
+        let tab = self.tab.clone();
+        let role = self.role.clone();
+        let harness = self.harness.clone();
+        let model_tier = self.model_tier;
+        let show_inspector = self.show_inspector;
+        let model_catalog = self.model_catalog.clone();
+        std::thread::spawn(move || {
+            let Ok(engine) =
+                MorpheusEngine::open_with_profile(&dir, &state_dir, &memory_profile, &host, &tab)
+            else {
+                return;
+            };
+            let profiles = engine.profiles().to_vec();
+            let mut max_fuel = None;
+            let mut profile_freehand = None;
             let mut snap = InspectorSnapshot::default();
-            if let Ok(profile) = engine.profile(&self.role) {
-                self.max_fuel = profile.max_fuel;
-                if self.fuel > self.max_fuel {
-                    self.fuel = self.max_fuel;
-                }
+            if let Ok(profile) = engine.profile(&role) {
+                max_fuel = Some(profile.max_fuel);
                 let axes = profile.policy_axes().ok();
-                self.profile_freehand = axes
-                    .as_ref()
-                    .map(|a| a.freehand)
-                    .unwrap_or(FreehandMode::Off);
+                profile_freehand = axes.as_ref().map(|a| a.freehand);
                 snap.axes = axes;
                 snap.barricade = profile.barricade;
                 snap.grant = workspace_mask(&profile.workspaces).ok().and_then(|wm| {
                     engine
-                        .grant_for_role(engine.operator_grant(), &self.role, self.model_tier, wm)
+                        .grant_for_role(engine.operator_grant(), &role, model_tier, wm)
                         .ok()
                 });
             }
-            if let Ok(spec) = adapter_for(&self.harness) {
-                self.adapter_tier = spec.tier;
-            }
-            if let Ok(mark) = engine.latest_mark_state() {
-                self.mark = mark;
-            }
-            if self.show_inspector {
-                snap.chain_ok = engine.ledger().verify_chain().is_ok();
-                let rows = engine.ledger().rows().unwrap_or_default();
-                snap.row_count = rows.len();
-                snap.recent_rows = rows
-                    .iter()
-                    .rev()
-                    .take(6)
-                    .map(|r| (r.seq, r.kind))
-                    .collect();
-                snap.models = self.model_catalog.models_for_harness(&self.harness);
-                self.inspector = snap;
+            let adapter_tier = adapter_for(&harness).ok().map(|spec| spec.tier);
+            let mark = engine.latest_mark_state().ok();
+            let inspector = if show_inspector {
+                match engine.ledger().verify_chain_with_recent(6) {
+                    Ok((report, recent)) => {
+                        snap.chain_ok = report.verified;
+                        snap.row_count = report.rows as usize;
+                        snap.recent_rows = recent;
+                    }
+                    Err(_) => {
+                        snap.chain_ok = false;
+                        let rows = engine.ledger().rows().unwrap_or_default();
+                        snap.row_count = rows.len();
+                        snap.recent_rows = rows
+                            .iter()
+                            .rev()
+                            .take(6)
+                            .map(|r| (r.seq, r.kind))
+                            .collect();
+                    }
+                }
+                snap.models = model_catalog.models_for_harness(&harness);
+                Some(snap)
+            } else {
+                None
+            };
+            let _ = tx.send(MetaRefreshResult {
+                gen,
+                profiles,
+                max_fuel,
+                profile_freehand,
+                adapter_tier,
+                mark,
+                inspector,
+            });
+        });
+    }
+
+    fn poll_meta(&mut self) -> bool {
+        let mut latest: Option<MetaRefreshResult> = None;
+        while let Ok(res) = self.meta_rx.try_recv() {
+            if res.gen == self.meta_gen {
+                latest = Some(res);
             }
         }
+        let Some(res) = latest else {
+            return false;
+        };
+        self.cached_profiles = res.profiles;
+        if let Some(max_fuel) = res.max_fuel {
+            self.max_fuel = max_fuel;
+            if self.fuel > self.max_fuel {
+                self.fuel = self.max_fuel;
+            }
+        }
+        if let Some(fh) = res.profile_freehand {
+            self.profile_freehand = fh;
+        }
+        if let Some(tier) = res.adapter_tier {
+            self.adapter_tier = tier;
+        }
+        if let Some(mark) = res.mark {
+            self.mark = mark;
+        }
+        if let Some(inspector) = res.inspector {
+            self.inspector = inspector;
+        }
+        true
+    }
+
+    /// Clear any warm ACP session without ever blocking the UI thread on
+    /// `warm_acp.lock()` or `AcpSession::drop` (`child.kill()` + `wait()`).
+    fn reset_warm_acp(&self) {
+        self.warm_acp_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.warm_acp.try_lock() {
+            if let Some(old) = guard.take() {
+                std::thread::spawn(move || drop(old));
+            }
+            return;
+        }
+        let warm_acp = Arc::clone(&self.warm_acp);
+        let gen_ref = Arc::clone(&self.warm_acp_gen);
+        let expected_gen = gen_ref.load(Ordering::Acquire);
+        std::thread::spawn(move || {
+            if let Ok(mut guard) = warm_acp.lock() {
+                if gen_ref.load(Ordering::Acquire) == expected_gen {
+                    guard.take();
+                }
+            }
+        });
     }
 
     fn is_busy(&self) -> bool {
@@ -2243,7 +2792,18 @@ impl TuiState {
             self.rendered_entries.push(rendered);
             self.rendered_entry_heights.push((0, 0));
         }
+        self.invalidate_live_cache();
         self.live_text_version = self.live_text_version.wrapping_add(1);
+    }
+
+    fn invalidate_live_cache(&mut self) {
+        self.cached_live_bytes = 0;
+        self.cached_live_in_code = false;
+        self.cached_live_complete_lines.clear();
+        self.cached_live_complete_heights.clear();
+        self.cached_live_complete_rows = 0;
+        self.cached_live_width = 0;
+        self.cached_live_tail_line = None;
     }
 
     fn toggle_history_view(&mut self, target: Option<HistoryViewMode>) {
@@ -2307,9 +2867,12 @@ impl TuiState {
     fn reset_live_stream(&mut self) {
         self.live_text.clear();
         self.live_text_version = self.live_text_version.wrapping_add(1);
-        self.cached_live_lines.clear();
+        self.invalidate_live_cache();
         self.cached_live_version = self.live_text_version;
         self.live_thought.clear();
+        self.live_thought_version = self.live_thought_version.wrapping_add(1);
+        self.cached_thought_key = (self.live_thought_version, 0);
+        self.cached_thought_tail.clear();
         self.live_thought_chars = 0;
         self.live_stream_chars = 0;
         self.live_steps = 0;
@@ -2637,10 +3200,7 @@ impl TuiState {
         }
         let before = &self.input[..self.cursor];
         let trimmed = before.trim_end();
-        self.cursor = trimmed
-            .rfind(char::is_whitespace)
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
+        self.cursor = prev_word_boundary(trimmed);
     }
 
     fn move_word_right(&mut self) {
@@ -2690,9 +3250,7 @@ impl TuiState {
         }
         self.permission = next;
         self.save_prefs();
-        if let Ok(mut guard) = self.warm_acp.try_lock() {
-            *guard = None;
-        }
+        self.reset_warm_acp();
         self.prewarm_acp();
         self.role_toast = Some(match next {
             PermissionPosture::Reject => {
@@ -2782,10 +3340,15 @@ impl TuiState {
         self.record_current_role_binding();
         self.save_prefs();
         self.prewarm_acp();
+        let switch_note = if login_command_for_harness(failed_harness, self.provider.as_deref()).is_some() {
+            format!(" · or run /login {failed_harness} if you have another account to switch to")
+        } else {
+            String::new()
+        };
         self.push_system(
             "⚡ quota failover",
             format!(
-                "{failed_harness} -> {} ({}) · retrying automatically",
+                "{failed_harness} -> {} ({}) · retrying automatically{switch_note}",
                 theme::harness_display(&self.harness),
                 self.model
             ),
@@ -2803,15 +3366,7 @@ impl TuiState {
         match kind {
             HarnessFailure::Auth => {
                 if self.show_hints {
-                    let hint = if login_command_for_harness(harness, self.provider.as_deref()).is_some() {
-                        format!(
-                            "auth issue on {harness} · run /auth (or /login {harness}) to sign in or switch account without leaving Morpheus"
-                        )
-                    } else {
-                        format!(
-                            "auth issue on {harness} · run /auth to inspect credentials, or set API key / run /provider"
-                        )
-                    };
+                    let hint = format_harness_failure_hint(harness, self.provider.as_deref(), kind);
                     self.push_system("hint", hint, SystemTone::Warning);
                 }
                 false
@@ -2826,13 +3381,7 @@ impl TuiState {
                     return true;
                 }
                 if self.show_hints {
-                    let msg = if harness == "agy" {
-                        "quota/rate-limit on agy · run /auth (press s to switch Google account without leaving Morpheus), or press Ctrl+P to switch model/harness".to_string()
-                    } else {
-                        format!(
-                            "quota/rate-limit on {harness} · run /auth to switch account, press Ctrl+P to switch harness, or enable Auto-failover in /settings"
-                        )
-                    };
+                    let msg = format_harness_failure_hint(harness, self.provider.as_deref(), kind);
                     self.push_system("hint", msg, SystemTone::Warning);
                 }
                 false
@@ -2845,23 +3394,26 @@ impl TuiState {
             return;
         }
         let warm_acp = Arc::clone(&self.warm_acp);
+        let warm_acp_gen = Arc::clone(&self.warm_acp_gen);
+        let my_gen = warm_acp_gen.load(Ordering::Acquire);
         let harness = self.harness.clone();
         let model = self.model.clone();
         let effort = self.thinking_level.clone();
         let dir = self.dir.clone();
         let permission = self.permission;
         std::thread::spawn(move || {
-            let Ok(mut guard) = warm_acp.lock() else {
-                return;
-            };
-            let already_warm = guard.as_mut().is_some_and(|w| {
-                w.harness == harness
-                    && w.model == model
-                    && w.permission == permission
-                    && w.session.is_alive()
-            });
-            if already_warm {
-                return;
+            // Brief check without holding the mutex across `AcpSession::spawn()`,
+            // so the UI thread and replacement turns never stall on cold spawn.
+            if let Ok(mut guard) = warm_acp.try_lock() {
+                let already_warm = guard.as_mut().is_some_and(|w| {
+                    w.harness == harness
+                        && w.model == model
+                        && w.permission == permission
+                        && w.session.is_alive()
+                });
+                if already_warm {
+                    return;
+                }
             }
             let (program, args): (&str, Vec<String>) = if harness == "reasonix" {
                 let mut a = acp_command_args("reasonix", permission);
@@ -2873,22 +3425,41 @@ impl TuiState {
             } else {
                 ("agy", acp_command_args("agy", permission))
             };
-            if let Ok(mut session) = AcpSession::spawn(program, &args, &dir) {
-                if harness == "agy" && !model.is_empty() {
-                    if let Some(lvl) = effort.as_deref() {
-                        let _ = session.set_model(&format!("{model}-{lvl}"))
-                            || session.set_model(&model);
-                    } else {
-                        let _ = session.set_model(&model);
-                    }
+            let Ok(mut session) = AcpSession::spawn(program, &args, &dir) else {
+                return;
+            };
+            if warm_acp_gen.load(Ordering::Acquire) != my_gen {
+                drop(session);
+                return;
+            }
+            if harness == "agy" && !model.is_empty() {
+                if let Some(lvl) = effort.as_deref() {
+                    let _ = session.set_model(&format!("{model}-{lvl}"))
+                        || session.set_model(&model);
+                } else {
+                    let _ = session.set_model(&model);
                 }
-                *guard = Some(WarmAcp {
-                    harness,
-                    model,
-                    effort,
-                    permission,
-                    session,
+            }
+            if warm_acp_gen.load(Ordering::Acquire) != my_gen {
+                drop(session);
+                return;
+            }
+            if let Ok(mut guard) = warm_acp.lock() {
+                let already_warm = guard.as_mut().is_some_and(|w| {
+                    w.harness == harness
+                        && w.model == model
+                        && w.permission == permission
+                        && w.session.is_alive()
                 });
+                if !already_warm && warm_acp_gen.load(Ordering::Acquire) == my_gen {
+                    *guard = Some(WarmAcp {
+                        harness,
+                        model,
+                        effort,
+                        permission,
+                        session,
+                    });
+                }
             }
         });
     }
@@ -2947,10 +3518,7 @@ impl TuiState {
         }
         let before = &self.input[..self.cursor];
         let trimmed_len = before.trim_end().len();
-        let cut = before[..trimmed_len]
-            .rfind(char::is_whitespace)
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
+        let cut = prev_word_boundary(&before[..trimmed_len]);
         self.input.drain(cut..self.cursor);
         self.cursor = cut;
     }
@@ -3127,13 +3695,19 @@ impl TuiState {
                 self.input.clear();
                 self.cursor = 0;
                 self.composer_scroll = 0;
-                self.resume_picker = Some(ResumePicker::open(String::new()));
+                self.open_resume_picker(String::new());
             }
             "/auth" => {
                 self.input.clear();
                 self.cursor = 0;
                 self.composer_scroll = 0;
                 self.open_auth_modal();
+            }
+            "/team" => {
+                self.input.clear();
+                self.cursor = 0;
+                self.composer_scroll = 0;
+                self.open_team_modal();
             }
             _ => {
                 self.input = format!("{cmd} ");
@@ -3211,9 +3785,72 @@ impl TuiState {
         }
     }
 
+    fn open_resume_picker(&mut self, query: String) {
+        self.session_index.refresh(&self.state_dir, &self.host);
+        self.resume_picker = Some(ResumePicker::open(query));
+    }
+
     fn open_auth_modal(&mut self) {
         self.auth_modal = Some(AuthModal::open_for(&self.harness));
         self.auth_hub.probe_all(self.provider.clone(), self.dir.clone());
+    }
+
+    fn open_team_modal(&mut self) {
+        self.team_modal = Some(TeamModal::open());
+    }
+
+    fn apply_team_slot_choice(&mut self, slot: TeamSlot, choice: ModelChoice) {
+        let binding = RoleBinding {
+            harness: choice.harness.clone(),
+            model: choice.model_id.clone(),
+            model_tier: theme::model_tier_label(choice.tier).to_string(),
+            provider: choice.provider.clone(),
+        };
+        let label = binding.label();
+        self.orchestrator_team.set(slot, Some(binding.clone()));
+        if slot == TeamSlot::Supervisor && self.role == "orchestrator" {
+            self.apply_role_binding(&binding);
+        }
+        self.save_prefs();
+        let mut modal = self.team_modal.take().unwrap_or_else(TeamModal::open);
+        modal.selected = slot.index();
+        modal.status_line = Some((format!("{} -> {label}", slot.name()), true));
+        self.team_modal = Some(modal);
+    }
+
+    fn activate_orchestrator_role(&mut self) {
+        if let Some(profile) = self
+            .cached_profiles
+            .iter()
+            .find(|p| p.role == "orchestrator")
+            .cloned()
+        {
+            self.role = profile.role.clone();
+            self.max_fuel = profile.max_fuel;
+            self.fuel = profile.max_fuel;
+            self.profile_freehand = profile
+                .policy_axes()
+                .map(|a| a.freehand)
+                .unwrap_or(FreehandMode::Off);
+        } else {
+            self.role = "orchestrator".into();
+        }
+        if let Some(sup) = self.orchestrator_team.supervisor.clone() {
+            self.apply_role_binding(&sup);
+        }
+        self.save_prefs();
+        if self.show_inspector {
+            self.refresh_meta();
+        }
+        self.team_modal = None;
+        self.role_toast = Some(if self.orchestrator_team.delegation_active() {
+            format!(
+                "orchestrator active · {} team slot(s) configured",
+                self.orchestrator_team.configured_count()
+            )
+        } else {
+            "orchestrator active (solo) · open /team anytime to assign implementer/reviewer".into()
+        });
     }
 
     fn poll_auth_hub(&mut self) -> bool {
@@ -3238,13 +3875,11 @@ impl TuiState {
                         if harness_name == "agy" {
                             match status {
                                 AuthStatusKind::SignedOut => {
-                                    if let Ok(mut guard) = self.warm_acp.lock() {
-                                        *guard = None;
-                                    }
+                                    self.reset_warm_acp();
                                     if !self.auth_hub.startup_notified {
                                         self.auth_hub.startup_notified = true;
                                         self.role_toast = Some(
-                                            "agy is signed out · run /auth to sign in, or Ctrl+P to switch harness".into(),
+                                            "agy is signed out · run /login agy or /auth to sign in, or Ctrl+P to switch harness".into(),
                                         );
                                     }
                                 }
@@ -3263,7 +3898,7 @@ impl TuiState {
                                                 })
                                                 .unwrap_or_default();
                                             self.role_toast = Some(format!(
-                                                "agy {} quota 0%{alt} · run /auth (press s to switch account) or Ctrl+P",
+                                                "agy {} quota 0%{alt} · run /login agy or /auth (press s) if you have another account to switch to, or Ctrl+P",
                                                 exhausted.group
                                             ));
                                         }
@@ -3274,9 +3909,21 @@ impl TuiState {
                         } else if !self.auth_hub.startup_notified {
                             self.auth_hub.startup_notified = true;
                             if status == AuthStatusKind::SignedOut {
-                                self.role_toast = Some(format!(
-                                    "{harness_name} is signed out · run /auth to sign in, or Ctrl+P to switch harness"
-                                ));
+                                let msg = if login_command_for_harness(
+                                    &harness_name,
+                                    self.provider.as_deref(),
+                                )
+                                .is_some()
+                                {
+                                    format!(
+                                        "{harness_name} is signed out · run /login {harness_name} or /auth to sign in, or Ctrl+P to switch harness"
+                                    )
+                                } else {
+                                    format!(
+                                        "{harness_name} is signed out · run /auth to sign in, or Ctrl+P to switch harness"
+                                    )
+                                };
+                                self.role_toast = Some(msg);
                             }
                         }
                     }
@@ -3296,9 +3943,7 @@ impl TuiState {
                         && harness == self.harness
                     {
                         self.reset_cli_session();
-                        if let Ok(mut guard) = self.warm_acp.lock() {
-                            *guard = None;
-                        }
+                        self.reset_warm_acp();
                     }
                     if let Some(next) = follow_up_login {
                         follow_ups.push(next);
@@ -3318,7 +3963,14 @@ impl TuiState {
             self.auth_hub.probing = false;
         }
         if let Some(next) = follow_ups.into_iter().next() {
-            self.pending_foreground = Some(next);
+            self.start_in_modal_login(
+                &next.harness,
+                next.title,
+                next.banner,
+                next.program,
+                next.args,
+                next.reopen_auth_modal,
+            );
         }
         changed
     }
@@ -3355,6 +4007,23 @@ impl TuiState {
         pi_provider: Option<&str>,
         reopen_modal: bool,
     ) {
+        if harness == "morpheus" {
+            let mut modal = self
+                .auth_modal
+                .take()
+                .unwrap_or_else(|| AuthModal::open_for("morpheus"));
+            if let Some(idx) = AUTH_HARNESSES.iter().position(|&h| h == "morpheus") {
+                modal.selected = idx;
+            }
+            modal.active_login = None;
+            modal.api_key_prompt = Some(ApiKeyPrompt {
+                env_idx: 0,
+                value: String::new(),
+            });
+            modal.status_line = None;
+            self.auth_modal = Some(modal);
+            return;
+        }
         let resolved_prov = if harness == "pi" {
             Some(self.selected_pi_provider(pi_provider))
         } else {
@@ -3372,19 +4041,153 @@ impl TuiState {
             return;
         };
         let banner = format!(
-            "signing into {} (`{} {}`) — you will return to Morpheus automatically",
+            "signing into {} (`{} {}`) — returning to Morpheus automatically",
             theme::harness_display(harness),
             program,
             args.join(" ")
         );
-        self.pending_foreground = Some(PendingForegroundAction {
-            harness: harness.to_string(),
-            title: format!("login · {harness}"),
+        self.start_in_modal_login(
+            harness,
+            format!("login · {harness}"),
             banner,
             program,
             args,
-            reopen_auth_modal: reopen_modal,
-        });
+            reopen_modal,
+        );
+    }
+
+    fn start_in_modal_login(
+        &mut self,
+        harness: &str,
+        title: String,
+        banner: String,
+        program: String,
+        args: Vec<String>,
+        reopen_auth_modal: bool,
+    ) {
+        let command_label = format!("{program} {}", args.join(" "));
+        match crate::pty_login::PtyLoginSession::spawn(&program, &args, &self.dir, 12, 76) {
+            Ok(session) => {
+                let mut modal = self
+                    .auth_modal
+                    .take()
+                    .unwrap_or_else(|| AuthModal::open_for(harness));
+                if let Some(idx) = AUTH_HARNESSES.iter().position(|&h| h == harness) {
+                    modal.selected = idx;
+                }
+                modal.busy_label = None;
+                modal.api_key_prompt = None;
+                modal.status_line = None;
+                modal.active_login = Some(ActiveAuthLogin {
+                    harness: harness.to_string(),
+                    title,
+                    command_label,
+                    session,
+                    reopen_auth_modal,
+                    last_url: None,
+                    last_device_code: None,
+                });
+                self.auth_modal = Some(modal);
+            }
+            Err(_) => {
+                // Fallback for platforms without POSIX PTY support.
+                self.pending_foreground = Some(PendingForegroundAction {
+                    harness: harness.to_string(),
+                    title,
+                    banner,
+                    program,
+                    args,
+                    reopen_auth_modal,
+                });
+            }
+        }
+    }
+
+    fn poll_active_auth_login(&mut self) -> bool {
+        let (dirty, exited) = {
+            let Some(modal) = self.auth_modal.as_mut() else {
+                return false;
+            };
+            let Some(login) = modal.active_login.as_mut() else {
+                return false;
+            };
+            let outcome = login.session.poll();
+            (outcome.dirty, outcome.exited)
+        };
+
+        let Some(exit_code) = exited else {
+            return dirty;
+        };
+
+        let Some(login) = self
+            .auth_modal
+            .as_mut()
+            .and_then(|m| m.active_login.take())
+        else {
+            return dirty;
+        };
+        let snap = login.session.snapshot(self.palette.text, self.palette.surface_alt);
+        let ok = exit_code == Some(0);
+        let msg = if ok {
+            format!("signed into {} (`{}`)", login.harness, login.command_label)
+        } else {
+            let code_str = exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into());
+            let tail = truncate_single_line(&snap.plain_tail, 60);
+            if tail.is_empty() {
+                format!("`{}` exited with code {code_str}", login.command_label)
+            } else {
+                format!("`{}` exited ({code_str}): {tail}", login.command_label)
+            }
+        };
+
+        if login.harness == self.harness {
+            self.reset_cli_session();
+            self.reset_warm_acp();
+        }
+        self.model_catalog.refresh();
+        self.auth_hub.startup_notified = false;
+        self.auth_hub.probe_one(
+            &login.harness,
+            self.provider.clone(),
+            self.dir.clone(),
+        );
+        if login.harness == self.harness && ok {
+            self.prewarm_acp();
+        }
+
+        if login.reopen_auth_modal || !ok {
+            if let Some(m) = self.auth_modal.as_mut() {
+                m.busy_label = None;
+                m.status_line = Some((msg.clone(), ok));
+            }
+        } else {
+            self.auth_modal = None;
+            self.push_system(login.title, msg.clone(), SystemTone::Success);
+            self.role_toast = Some(msg);
+        }
+        true
+    }
+
+    fn cancel_active_auth_login(&mut self) {
+        let Some(mut login) = self
+            .auth_modal
+            .as_mut()
+            .and_then(|m| m.active_login.take())
+        else {
+            return;
+        };
+        login.session.cancel();
+        let msg = format!("cancelled {} login", login.harness);
+        if login.reopen_auth_modal {
+            if let Some(m) = self.auth_modal.as_mut() {
+                m.status_line = Some((msg, false));
+            }
+        } else {
+            self.auth_modal = None;
+            self.role_toast = Some(msg);
+        }
     }
 
     fn trigger_auth_logout(
@@ -3405,17 +4208,17 @@ impl TuiState {
             } else {
                 "logout · opencode".to_string()
             };
-            self.pending_foreground = Some(PendingForegroundAction {
-                harness: harness.to_string(),
+            self.start_in_modal_login(
+                harness,
                 title,
-                banner: format!(
-                    "managing opencode accounts (`opencode {}`) — you will return to Morpheus automatically",
+                format!(
+                    "managing opencode accounts (`opencode {}`) — returning to Morpheus automatically",
                     args.join(" ")
                 ),
-                program: "opencode".into(),
+                "opencode".into(),
                 args,
-                reopen_auth_modal: reopen_modal,
-            });
+                reopen_modal,
+            );
             return;
         }
 
@@ -3438,9 +4241,7 @@ impl TuiState {
         // Immediately drop any warm ACP / CLI session for this harness.
         if harness == self.harness {
             self.reset_cli_session();
-            if let Ok(mut guard) = self.warm_acp.lock() {
-                *guard = None;
-            }
+            self.reset_warm_acp();
         }
 
         let follow_up = if follow_up_login {
@@ -3619,6 +4420,7 @@ impl TuiState {
                         self.live_thought_chars = self.live_thought_chars.saturating_add(added);
                         self.live_stream_chars = self.live_stream_chars.saturating_add(added);
                         self.live_thought.push_str(&chunk);
+                        self.live_thought_version = self.live_thought_version.wrapping_add(1);
                         self.live_phase_thought = true;
                         self.live_last_event_at = Some(Instant::now());
                         // Keep live_thought bounded to the trailing 3 KB for fast rendering.
@@ -3791,6 +4593,7 @@ impl TuiState {
                 }
             }
             self.refresh_meta();
+            self.session_index.refresh(&self.state_dir, &self.host);
             if !failovered {
                 if let Some(next_prompt) = self.queued_prompts.pop_front() {
                     self.role_toast = None;
@@ -3892,11 +4695,10 @@ impl TuiState {
                 self.attached_images.clear();
                 self.queued_prompts.clear();
                 self.reset_cli_session();
-                if let Ok(mut guard) = self.warm_acp.lock() {
-                    *guard = None;
-                }
+                self.reset_warm_acp();
                 self.fuel = self.max_fuel;
                 self.refresh_meta();
+                self.session_index.refresh(&self.state_dir, &self.host);
                 self.prewarm_acp();
                 self.role_toast = Some(format!("new session · tab {}", self.tab));
             }
@@ -3926,9 +4728,7 @@ impl TuiState {
                     String::new()
                 };
                 self.reset_cli_session();
-                if let Ok(mut guard) = self.warm_acp.lock() {
-                    *guard = None;
-                }
+                self.reset_warm_acp();
                 self.refresh_meta();
                 self.prewarm_acp();
                 self.push_system(
@@ -4043,7 +4843,11 @@ impl TuiState {
                 );
             }
             "team" => {
-                let Some(slot) = rest.first().copied() else {
+                let Some(slot_arg) = rest.first().copied() else {
+                    self.open_team_modal();
+                    return;
+                };
+                if matches!(slot_arg, "status" | "show" | "list") {
                     let sup = self
                         .orchestrator_team
                         .supervisor
@@ -4065,17 +4869,65 @@ impl TuiState {
                     self.push_system(
                         "orchestrator team",
                         format!(
-                            "supervisor   {sup}\nimplementer  {imp}\nreviewer     {rev}\n\nSet a slot to your current model:  /team <supervisor|implementer|reviewer>\nOr set explicitly:                 /team implementer reasonix/deepseek-flash\nSwitching roles (free/implementer/reviewer) never changes this team config."
+                            "supervisor   {sup}\nimplementer  {imp}\nreviewer     {rev}\n\nOpen interactive UI:               /team\nSet a slot to your current model:  /team <supervisor|implementer|reviewer>\nOr set explicitly:                 /team implementer reasonix/deepseek-flash\nClear a slot:                      /team <slot> clear"
                         ),
                         SystemTone::Accent,
                     );
                     return;
+                }
+                if slot_arg == "clear" {
+                    let target = rest.get(1).copied();
+                    match target {
+                        Some("supervisor" | "orchestrator") => {
+                            self.orchestrator_team.supervisor = None;
+                            self.save_prefs();
+                            self.push_system("orchestrator team", "cleared supervisor slot", SystemTone::Success);
+                        }
+                        Some("implementer") => {
+                            self.orchestrator_team.implementer = None;
+                            self.save_prefs();
+                            self.push_system("orchestrator team", "cleared implementer slot", SystemTone::Success);
+                        }
+                        Some("reviewer") => {
+                            self.orchestrator_team.reviewer = None;
+                            self.save_prefs();
+                            self.push_system("orchestrator team", "cleared reviewer slot", SystemTone::Success);
+                        }
+                        None | Some("all") => {
+                            self.orchestrator_team = OrchestratorTeam::default();
+                            self.save_prefs();
+                            self.push_system("orchestrator team", "cleared all team slots", SystemTone::Success);
+                        }
+                        Some(other) => {
+                            self.push_system(
+                                "usage",
+                                format!("unknown slot '{other}' · expected supervisor, implementer, reviewer, or all"),
+                                SystemTone::Warning,
+                            );
+                        }
+                    }
+                    return;
+                }
+                let slot_enum = match slot_arg {
+                    "supervisor" | "orchestrator" => TeamSlot::Supervisor,
+                    "implementer" => TeamSlot::Implementer,
+                    "reviewer" => TeamSlot::Reviewer,
+                    _ => {
+                        self.push_system(
+                            "usage",
+                            "/team [supervisor|implementer|reviewer] [harness/model|clear] (or /team for UI)",
+                            SystemTone::Warning,
+                        );
+                        return;
+                    }
                 };
-                if !matches!(slot, "supervisor" | "orchestrator" | "implementer" | "reviewer") {
+                if matches!(rest.get(1).copied(), Some("clear" | "unset" | "none")) {
+                    self.orchestrator_team.set(slot_enum, None);
+                    self.save_prefs();
                     self.push_system(
-                        "usage",
-                        "/team [supervisor|implementer|reviewer] [harness/model]",
-                        SystemTone::Warning,
+                        "orchestrator team updated",
+                        format!("{} -> (unset)", slot_enum.name()),
+                        SystemTone::Success,
                     );
                     return;
                 }
@@ -4103,16 +4955,14 @@ impl TuiState {
                     self.current_binding()
                 };
                 let label = binding.label();
-                match slot {
-                    "supervisor" | "orchestrator" => self.orchestrator_team.supervisor = Some(binding),
-                    "implementer" => self.orchestrator_team.implementer = Some(binding),
-                    "reviewer" => self.orchestrator_team.reviewer = Some(binding),
-                    _ => {}
+                self.orchestrator_team.set(slot_enum, Some(binding.clone()));
+                if slot_enum == TeamSlot::Supervisor && self.role == "orchestrator" {
+                    self.apply_role_binding(&binding);
                 }
                 self.save_prefs();
                 self.push_system(
                     "orchestrator team updated",
-                    format!("{slot} -> {label}"),
+                    format!("{} -> {label}", slot_enum.name()),
                     SystemTone::Success,
                 );
             }
@@ -4255,9 +5105,7 @@ impl TuiState {
                 let after_chars = compacted.len();
                 self.resumed_context = Some(compacted);
                 self.reset_cli_session();
-                if let Ok(mut guard) = self.warm_acp.lock() {
-                    *guard = None;
-                }
+                self.reset_warm_acp();
                 self.prewarm_acp();
                 self.push_system(
                     "context compacted",
@@ -4403,7 +5251,7 @@ impl TuiState {
             }
             "resume" => {
                 let query = rest.join(" ");
-                self.resume_picker = Some(ResumePicker::open(query));
+                self.open_resume_picker(query);
             }
             "model" | "models" => {
                 let query = rest.join(" ");
@@ -6037,15 +6885,27 @@ fn execute_worker(
         dir,
         existing_sid.as_deref(),
         |line| {
-            if let Some(sid) = extract_cli_session_id(line) {
-                if let Ok(mut g) = sid_store.lock() {
-                    *g = Some((harness_owned.clone(), sid));
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if let Some(sid) = extract_cli_session_id_val(&val) {
+                        if let Ok(mut g) = sid_store.lock() {
+                            *g = Some((harness_owned.clone(), sid));
+                        }
+                    }
+                    for ev in extract_cli_live_events_val(&val) {
+                        let _ = stream_tx.send(ev);
+                    }
+                    if let Some(piece) = stream_norm.push_value(&val) {
+                        let _ = stream_tx.send(WorkerMsg::TextChunk(piece));
+                    }
+                    return;
                 }
             }
-            for ev in extract_cli_live_events(line) {
-                let _ = stream_tx.send(ev);
-            }
-            if let Some(piece) = stream_norm.push_line(line) {
+            if let Some(piece) = stream_norm.push_plain_line(line) {
                 let _ = stream_tx.send(WorkerMsg::TextChunk(piece));
             }
         },
@@ -6079,9 +6939,9 @@ fn map_runtime_error(engine: &MorpheusEngine, error: RuntimeError) -> WorkerResu
         RuntimeError::Refused { reason, detail } => {
             let ledger = engine
                 .ledger()
-                .rows()
+                .last_row()
                 .ok()
-                .and_then(|rows| rows.last().cloned())
+                .flatten()
                 .map(|r| format!("seq {} · sha256:{}", r.seq, theme::short_hash(&r.row_sha256)));
             WorkerResult::Refused {
                 reason,
@@ -6111,12 +6971,18 @@ pub fn run(
     let mut active_mouse_capture = state.mouse_capture;
     let guard = TerminalGuard::enter(active_mouse_capture)?;
     let enhanced_keys = guard.enhanced_keys;
-    let backend = CrosstermBackend::new(io::stdout());
+    let backend = CrosstermBackend::new(SyncFrameWriter::new(io::stdout()));
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
     let mut dirty = true;
+    let mut stream_dirty = false;
+    let mut last_draw = Instant::now() - EMBLEM_FRAME_INTERVAL;
     let mut last_anim_tick = Instant::now();
+    // Account for POSIX `poll(2)` integer-millisecond truncation so a 16.667ms
+    // target waking at 16.0-16.3ms fires cleanly instead of sleeping another 1-2ms.
+    const POLL_JITTER_ALLOWANCE: Duration = Duration::from_micros(750);
+
     while !state.should_quit {
         if state.mouse_capture != active_mouse_capture {
             active_mouse_capture = state.mouse_capture;
@@ -6143,9 +7009,7 @@ pub fn run(
             )?;
             if action.harness == state.harness {
                 state.reset_cli_session();
-                if let Ok(mut guard) = state.warm_acp.lock() {
-                    *guard = None;
-                }
+                state.reset_warm_acp();
             }
             state.model_catalog.refresh();
             state.auth_hub.startup_notified = false;
@@ -6175,25 +7039,46 @@ pub fn run(
             dirty = true;
         }
 
+        let was_busy = state.is_busy();
         if state.poll_worker() {
+            // Turn completion or approval card renders immediately; burst
+            // streaming chunks coalesce to the 60Hz frame cadence.
+            if !state.is_busy() || !was_busy || state.approval_modal.is_some() {
+                dirty = true;
+            } else {
+                stream_dirty = true;
+            }
+        }
+        if state.poll_meta() {
             dirty = true;
         }
         if state.poll_auth_hub() {
+            dirty = true;
+        }
+        if state.poll_active_auth_login() {
             dirty = true;
         }
         if state.poll_toast_expiry() {
             dirty = true;
         }
         let picker_open = state.resume_picker.is_some();
-        if state.session_index.poll(picker_open) && picker_open {
+        let index_changed = state.session_index.poll(picker_open);
+        if !state.session_index.scanning && state.session_index.pending_refresh {
+            state.session_index.refresh(&state.state_dir, &state.host);
+        }
+        if index_changed && picker_open {
             if let Some(picker) = state.resume_picker.as_mut() {
                 picker.clamp_selection(&state.session_index.sessions);
             }
             dirty = true;
         }
 
+        let auth_login_active = state
+            .auth_modal
+            .as_ref()
+            .is_some_and(|m| m.active_login.is_some());
         let auth_busy = state.auth_modal.as_ref().is_some_and(|m| {
-            m.busy_label.is_some() || state.auth_hub.probing
+            m.busy_label.is_some() || m.active_login.is_some() || state.auth_hub.probing
         });
         let welcome_anim = state.entries.is_empty() && !state.is_busy();
         let busy_anim =
@@ -6205,6 +7090,7 @@ pub fn run(
         // projection nor a tick.
         let emblem_anim = !welcome_anim && state.emblem_visible;
         let mut anim_interval = None;
+        let now = Instant::now();
         if welcome_anim || busy_anim || emblem_anim {
             let tick_interval = if welcome_anim || emblem_anim {
                 EMBLEM_FRAME_INTERVAL
@@ -6212,40 +7098,59 @@ pub fn run(
                 BUSY_FRAME_INTERVAL
             };
             anim_interval = Some(tick_interval);
-            if last_anim_tick.elapsed() >= tick_interval {
+            if now.saturating_duration_since(last_anim_tick) + POLL_JITTER_ALLOWANCE
+                >= tick_interval
+            {
                 state.tick = state.tick.wrapping_add(1);
                 // Advance on a fixed grid rather than resetting to "now":
                 // poll oversleep no longer stretches each frame, so the
                 // rotation keeps a steady cadence instead of sawtoothing.
                 // A stall big enough to miss a whole frame resyncs instead of
                 // replaying the backlog as a burst (see `advance_anim_clock`).
-                last_anim_tick =
-                    advance_anim_clock(last_anim_tick, tick_interval, Instant::now());
+                last_anim_tick = advance_anim_clock(last_anim_tick, tick_interval, now);
                 dirty = true;
             }
         }
 
-        if dirty {
-            // Bracket each frame in DEC 2026 synchronized update so Kitty and
-            // modern terminals swap the entire screen atomically with zero tearing.
-            let _ = execute!(io::stdout(), BeginSynchronizedUpdate);
-            let draw_res = terminal.draw(|frame| draw(frame, &mut state));
-            let _ = execute!(io::stdout(), EndSynchronizedUpdate);
-            draw_res?;
-            dirty = false;
+        if stream_dirty
+            && now.saturating_duration_since(last_draw) + POLL_JITTER_ALLOWANCE
+                >= EMBLEM_FRAME_INTERVAL
+        {
+            dirty = true;
         }
 
-        // Poll at 8ms while streaming/busy so arriving chunks hit the screen
-        // almost instantly. Otherwise sleep exactly until the next 60Hz frame
-        // deadline, so the emblem does not jitter behind a coarse timer.
-        let poll = if state.is_busy() {
-            Duration::from_millis(8)
-        } else if let Some(interval) = anim_interval {
-            interval
-                .saturating_sub(last_anim_tick.elapsed())
-                .max(Duration::from_millis(1))
-        } else {
-            Duration::from_millis(250)
+        if dirty {
+            // `SyncFrameWriter` brackets the entire frame in DEC 2026
+            // synchronized update and flushes it in one single syscall so
+            // modern terminals swap the screen atomically with zero tearing.
+            terminal.draw(|frame| draw(frame, &mut state))?;
+            last_draw = Instant::now();
+            dirty = false;
+            stream_dirty = false;
+        }
+
+        // Compute the exact sleep budget until the next frame or chunk poll.
+        let poll = {
+            let now = Instant::now();
+            let mut budget = if state.is_busy() || auth_login_active {
+                Duration::from_millis(8)
+            } else {
+                Duration::from_millis(250)
+            };
+            if stream_dirty {
+                let rem = EMBLEM_FRAME_INTERVAL
+                    .saturating_sub(now.saturating_duration_since(last_draw));
+                budget = budget.min(rem);
+            }
+            if let Some(interval) = anim_interval {
+                let rem = interval.saturating_sub(now.saturating_duration_since(last_anim_tick));
+                budget = budget.min(rem);
+            }
+            if budget <= POLL_JITTER_ALLOWANCE {
+                Duration::ZERO
+            } else {
+                budget.max(Duration::from_millis(1))
+            }
         };
         if event::poll(poll)? {
             // Drain all pending input/paste events in one batch so fast typing
@@ -6259,7 +7164,13 @@ pub fn run(
                         dirty = true;
                     }
                     Event::Paste(text) => {
-                        if let Some(picker) = state.model_picker.as_mut() {
+                        if let Some(modal) = state.auth_modal.as_mut() {
+                            if let Some(login) = modal.active_login.as_mut() {
+                                login.session.write_bytes(text.as_bytes());
+                            } else if let Some(prompt) = modal.api_key_prompt.as_mut() {
+                                prompt.value.push_str(text.trim());
+                            }
+                        } else if let Some(picker) = state.model_picker.as_mut() {
                             picker.insert_str(text.trim());
                         } else if let Some(picker) = state.resume_picker.as_mut() {
                             picker.insert_str(text.trim(), &state.session_index.sessions);
@@ -6304,10 +7215,15 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
         MouseEventKind::Down(MouseButton::Left) => {
             // Active floating modals receive clicks first; clicking outside closes them.
             if state.auth_modal.is_some() {
-                if let Some(modal_rect) = state.hit_map.modal_rect {
-                    if !rect_contains(modal_rect, col, row) {
-                        state.auth_modal = None;
-                        return true;
+                let in_subflow = state.auth_modal.as_ref().is_some_and(|m| {
+                    m.active_login.is_some() || m.api_key_prompt.is_some()
+                });
+                if !in_subflow {
+                    if let Some(modal_rect) = state.hit_map.modal_rect {
+                        if !rect_contains(modal_rect, col, row) {
+                            state.auth_modal = None;
+                            return true;
+                        }
                     }
                 }
                 for (btn_rect, action) in state.hit_map.auth_action_buttons.clone() {
@@ -6316,12 +7232,49 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                         return true;
                     }
                 }
+                if !in_subflow {
+                    if let Some(list_rect) = state.hit_map.modal_list_area {
+                        if rect_contains(list_rect, col, row) {
+                            let clicked = (row - list_rect.y) as usize;
+                            if clicked < state.auth_hub.entries.len() {
+                                if let Some(m) = state.auth_modal.as_mut() {
+                                    m.selected = clicked;
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+
+            if state.team_modal.is_some() {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.team_modal = None;
+                        return true;
+                    }
+                }
+                for (btn_rect, action) in state.hit_map.team_action_buttons.clone() {
+                    if rect_contains(btn_rect, col, row) {
+                        execute_team_modal_action(state, action);
+                        return true;
+                    }
+                }
                 if let Some(list_rect) = state.hit_map.modal_list_area {
                     if rect_contains(list_rect, col, row) {
-                        let clicked = (row - list_rect.y) as usize;
-                        if clicked < state.auth_hub.entries.len() {
-                            if let Some(m) = state.auth_modal.as_mut() {
+                        // Each slot row occupies 2 lines (slot header + description).
+                        let clicked = ((row - list_rect.y) / 2) as usize;
+                        if clicked < TeamSlot::ALL.len() {
+                            let was_sel = state
+                                .team_modal
+                                .as_ref()
+                                .is_some_and(|m| m.selected == clicked);
+                            if let Some(m) = state.team_modal.as_mut() {
                                 m.selected = clicked;
+                            }
+                            if was_sel {
+                                execute_team_modal_action(state, TeamAction::PickModel);
                             }
                             return true;
                         }
@@ -6385,7 +7338,13 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             if state.model_picker.is_some() {
                 if let Some(modal_rect) = state.hit_map.modal_rect {
                     if !rect_contains(modal_rect, col, row) {
+                        let return_slot = state.model_picker.as_ref().and_then(|p| p.target_slot);
                         state.model_picker = None;
+                        if let Some(slot) = return_slot {
+                            let mut modal = TeamModal::open();
+                            modal.selected = slot.index();
+                            state.team_modal = Some(modal);
+                        }
                         return true;
                     }
                 }
@@ -6423,8 +7382,14 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                             (picker.selected == clicked_idx, items[clicked_idx].clone())
                         };
                         if was_selected {
+                            let target_slot =
+                                state.model_picker.as_ref().and_then(|p| p.target_slot);
                             state.model_picker = None;
-                            state.apply_model_choice(chosen);
+                            if let Some(slot) = target_slot {
+                                state.apply_team_slot_choice(slot, chosen);
+                            } else {
+                                state.apply_model_choice(chosen);
+                            }
                         } else if let Some(picker) = state.model_picker.as_mut() {
                             picker.selected = clicked_idx;
                         }
@@ -6445,13 +7410,10 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                     if rect_contains(list_rect, col, row) {
                         let clicked_idx =
                             state.hit_map.modal_scroll_offset + (row - list_rect.y) as usize;
-                        // `selected` indexes the fuzzy-filtered list, so clicks
-                        // resolve against matches, not the raw tree.
-                        let rows = build_tree_rows(state);
                         let matches = state
                             .tree_modal
                             .as_ref()
-                            .map(|m| m.visible(&rows).len())
+                            .map(|m| m.cached_visible().len())
                             .unwrap_or(0);
                         if clicked_idx < matches {
                             let was_sel =
@@ -6503,6 +7465,20 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                 return false;
             }
 
+            // Click on top-bar `⚙ team` or auth status pill.
+            if let Some(team_rect) = state.hit_map.top_bar_team_pill {
+                if rect_contains(team_rect, col, row) {
+                    state.open_team_modal();
+                    return true;
+                }
+            }
+            if let Some(auth_rect) = state.hit_map.top_bar_auth_pill {
+                if rect_contains(auth_rect, col, row) {
+                    state.open_auth_modal();
+                    return true;
+                }
+            }
+
             // Click on a slash-command hint row to select/complete it.
             if let Some(slash_rect) = state.hit_map.slash_hints_area {
                 if rect_contains(slash_rect, col, row) {
@@ -6549,6 +7525,15 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
         return true;
     }
 
+    if let Some(modal) = state.team_modal.as_mut() {
+        if delta_up {
+            modal.selected = modal.selected.saturating_sub(1);
+        } else if modal.selected + 1 < TeamSlot::ALL.len() {
+            modal.selected += 1;
+        }
+        return true;
+    }
+
     if let Some(picker) = state.model_picker.as_mut() {
         if delta_up {
             picker.selected = picker.selected.saturating_sub(1);
@@ -6565,7 +7550,9 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
         if delta_up {
             picker.selected = picker.selected.saturating_sub(1);
         } else {
-            let len = picker.filtered(&state.session_index.sessions).len();
+            let len = picker
+                .filtered_indices_cached(&state.session_index.sessions, state.session_index.version)
+                .len();
             if len > 0 && picker.selected + 1 < len {
                 picker.selected += 1;
             }
@@ -6573,19 +7560,12 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
         return true;
     }
 
-    if state.tree_modal.is_some() {
-        let rows = build_tree_rows(state);
-        let rows_len = state
-            .tree_modal
-            .as_ref()
-            .map(|m| m.visible(&rows).len())
-            .unwrap_or(0);
-        if let Some(modal) = state.tree_modal.as_mut() {
-            if delta_up {
-                modal.selected = modal.selected.saturating_sub(1);
-            } else if rows_len > 0 && modal.selected + 1 < rows_len {
-                modal.selected += 1;
-            }
+    if let Some(modal) = state.tree_modal.as_mut() {
+        let rows_len = modal.cached_visible().len();
+        if delta_up {
+            modal.selected = modal.selected.saturating_sub(1);
+        } else if rows_len > 0 && modal.selected + 1 < rows_len {
+            modal.selected += 1;
         }
         return true;
     }
@@ -6624,6 +7604,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
     }
     if state.model_picker.is_some() {
         handle_picker_key(state, key);
+        return;
+    }
+    if state.team_modal.is_some() {
+        handle_team_key(state, key);
         return;
     }
     if state.resume_picker.is_some() {
@@ -6884,7 +7868,7 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
             } else if state.input == "/resume" {
                 state.input.clear();
                 state.cursor = 0;
-                state.resume_picker = Some(ResumePicker::open(String::new()));
+                state.open_resume_picker(String::new());
             }
         }
         _ => {}
@@ -6910,7 +7894,12 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     // Reserve 1 col left pad + 2 cols accent bar + 1 col cursor headroom + 1 col right pad = 5.
     let composer_wrap_w = (area.width.saturating_sub(5).max(1)) as usize;
     state.composer_wrap_width = composer_wrap_w;
-    let wrapped_input_rows = layout_input(&state.input, composer_wrap_w).len().max(1);
+    let composer_visual = if state.input.is_empty() {
+        Vec::new()
+    } else {
+        layout_input(&state.input, composer_wrap_w)
+    };
+    let wrapped_input_rows = composer_visual.len().max(1);
     let max_composer_rows = area
         .height
         .saturating_sub(slash_height.saturating_add(9))
@@ -7006,12 +7995,13 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     }
 
     let any_modal_open = state.auth_modal.is_some()
+        || state.team_modal.is_some()
         || state.approval_modal.is_some()
         || state.model_picker.is_some()
         || state.resume_picker.is_some()
         || state.tree_modal.is_some()
         || state.settings_modal.is_some();
-    draw_composer(frame, chunks[2], state, &p, !any_modal_open);
+    draw_composer(frame, chunks[2], state, &p, !any_modal_open, composer_visual);
     draw_top_bar(frame, chunks[3], state, &p);
     draw_bottom_bar(frame, chunks[4], state, &p);
 
@@ -7027,9 +8017,21 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         state.hit_map.modal_filter_pills = hit.modal_filter_pills;
         state.hit_map.modal_list_area = hit.modal_list_area;
         state.hit_map.modal_scroll_offset = hit.modal_scroll_offset;
-    } else if let Some(picker) = &state.resume_picker {
+    } else if state.team_modal.is_some() {
+        draw_team_modal(frame, area, state, &p);
+    } else if let Some(picker) = state.resume_picker.as_mut() {
         let mut hit = UiHitMap::default();
-        draw_resume_picker(frame, area, picker, &state.session_index, &state.tab, &p, &mut hit);
+        let spin_tick = (state.started_at.elapsed().as_millis() / 80) as usize;
+        draw_resume_picker(
+            frame,
+            area,
+            picker,
+            &state.session_index,
+            &state.tab,
+            spin_tick,
+            &p,
+            &mut hit,
+        );
         state.hit_map.modal_rect = hit.modal_rect;
         state.hit_map.modal_search_inner = hit.modal_search_inner;
         state.hit_map.modal_filter_pills = hit.modal_filter_pills;
@@ -7049,7 +8051,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     }
 }
 
-fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette) {
+fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
     let mark_color = match state.mark {
         MarkState::Marked => p.success,
         MarkState::Pending => p.warning,
@@ -7061,7 +8063,7 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
         MarkState::VerificationFailed => "✗",
     };
 
-    let emblem = ["◇", "◈", "◆", "❖"][(state.tick / 4) % 4];
+    let emblem = ["◇", "◈", "◆", "❖"][((state.started_at.elapsed().as_millis() / 240) as usize) % 4];
     let freehand_on = state.effective_freehand() == FreehandMode::On;
 
     let mut left = vec![
@@ -7077,6 +8079,40 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
             format!("{} ", state.role),
             Style::default().fg(p.accent_alt).bg(p.surface),
         ),
+    ];
+    if state.role == "orchestrator" {
+        let pill_x = area.x.saturating_add(
+            left.iter()
+                .map(|s| str_display_width(s.content.as_ref()) as u16)
+                .sum::<u16>(),
+        );
+        let team_label = if state.orchestrator_team.delegation_active() {
+            format!(" ⚙ team {}/3 ", state.orchestrator_team.configured_count())
+        } else {
+            " ⚙ team (setup) ".to_string()
+        };
+        let pill_w = str_display_width(&team_label) as u16;
+        let pill_bg = if state.orchestrator_team.delegation_active() {
+            p.accent
+        } else {
+            p.warning
+        };
+        left.push(Span::styled(
+            team_label,
+            Style::default()
+                .fg(p.bg)
+                .bg(pill_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+        state.hit_map.top_bar_team_pill = Some(Rect {
+            x: pill_x,
+            y: area.y,
+            width: pill_w,
+            height: 1,
+        });
+    }
+    left.extend([
         Span::styled("· ", Style::default().fg(p.muted).bg(p.surface)),
         Span::styled(
             format!("{} ", theme::harness_display(&state.harness)),
@@ -7094,28 +8130,54 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
             format!("{} ", state.model),
             Style::default().fg(p.text_dim).bg(p.surface),
         ),
-    ];
+    ]);
     if let Some(auth_entry) = state.auth_hub.entry(&state.harness) {
         if auth_entry.status == AuthStatusKind::SignedOut {
+            let pill_x = area.x.saturating_add(
+                left.iter()
+                    .map(|s| str_display_width(s.content.as_ref()) as u16)
+                    .sum::<u16>(),
+            );
+            let label = " ○ signed out ";
+            let pill_w = str_display_width(label) as u16;
             left.push(Span::styled(
-                " ○ signed out ",
+                label,
                 Style::default()
                     .fg(p.bg)
                     .bg(p.warning)
                     .add_modifier(Modifier::BOLD),
             ));
             left.push(Span::styled(" ", Style::default().bg(p.surface)));
+            state.hit_map.top_bar_auth_pill = Some(Rect {
+                x: pill_x,
+                y: area.y,
+                width: pill_w,
+                height: 1,
+            });
         } else if state.harness == "agy"
             && agy_model_bucket_exhausted(&auth_entry.quota_buckets, &state.model).is_some()
         {
+            let pill_x = area.x.saturating_add(
+                left.iter()
+                    .map(|s| str_display_width(s.content.as_ref()) as u16)
+                    .sum::<u16>(),
+            );
+            let label = " ⚠ quota 0% ";
+            let pill_w = str_display_width(label) as u16;
             left.push(Span::styled(
-                " ⚠ quota 0% ",
+                label,
                 Style::default()
                     .fg(p.bg)
                     .bg(p.error)
                     .add_modifier(Modifier::BOLD),
             ));
             left.push(Span::styled(" ", Style::default().bg(p.surface)));
+            state.hit_map.top_bar_auth_pill = Some(Rect {
+                x: pill_x,
+                y: area.y,
+                width: pill_w,
+                height: 1,
+            });
         }
     }
     if let Some(lvl) = &state.thinking_level {
@@ -7354,6 +8416,7 @@ fn welcome_block_rows(role: &str, width: u16, height: u16, p: &TuiPalette) -> us
 /// it is included exactly when the viewport intersects it and skipped like any
 /// other turn once it has scrolled above the fold. Returns the lines to render
 /// and the number of content rows skipped above the first rendered line.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compose_transcript_view(
     hero: &[Line<'static>],
@@ -7428,6 +8491,123 @@ fn resolve_transcript_scroll(
     (scroll, false)
 }
 
+/// Borrow a `Line` without cloning any of its `Span` strings.
+fn borrow_line<'a>(line: &'a Line<'_>) -> Line<'a> {
+    Line {
+        spans: line
+            .spans
+            .iter()
+            .map(|s| Span::styled(Cow::Borrowed(s.content.as_ref()), s.style))
+            .collect(),
+        style: line.style,
+        alignment: line.alignment,
+    }
+}
+
+/// Exact wrapped row count for a single `Line` matching
+/// `Paragraph::wrap(Wrap { trim: false }).line_count(width)`.
+///
+/// Fast-paths pure printable ASCII lines whose total byte length fits inside
+/// `width` (guaranteed 1 row, zero allocations, zero `WordWrapper` work), and
+/// falls back to Ratatui's `Paragraph::line_count` on a borrowed `Line` (zero
+/// `String` clones) for wrapped or non-ASCII lines.
+fn wrapped_single_line_count(line: &Line<'_>, width: u16) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let w = width as usize;
+    let mut ascii_bytes = 0usize;
+    let mut has_non_space = false;
+    let mut pure_ascii = true;
+    for span in &line.spans {
+        let s = span.content.as_ref();
+        ascii_bytes = ascii_bytes.saturating_add(s.len());
+        if ascii_bytes > w {
+            pure_ascii = false;
+            break;
+        }
+        for &b in s.as_bytes() {
+            if !(0x20..=0x7e).contains(&b) {
+                pure_ascii = false;
+                break;
+            }
+            if b != b' ' {
+                has_non_space = true;
+            }
+        }
+        if !pure_ascii {
+            break;
+        }
+    }
+    if pure_ascii && (ascii_bytes == 0 || has_non_space) {
+        return 1;
+    }
+    Paragraph::new(vec![borrow_line(line)])
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+}
+
+/// Incrementally parse newly appended bytes of `state.live_text` into
+/// `cached_live_complete_lines` (with per-line wrapped heights) and
+/// `cached_live_tail_line`, turning O(N^2) per-chunk streaming markdown into
+/// O(chunk_len).
+fn update_live_markdown_cache(state: &mut TuiState, width: u16, p: &TuiPalette) {
+    if state.cached_live_version != state.live_text_version {
+        if state.live_text.len() < state.cached_live_bytes {
+            state.invalidate_live_cache();
+        }
+        let remainder = &state.live_text[state.cached_live_bytes..];
+        let mut cursor = 0usize;
+        while let Some(nl_rel) = remainder[cursor..].find('\n') {
+            let line_end = cursor + nl_rel;
+            let raw = remainder[cursor..line_end].trim_end_matches('\r');
+            let before = state.cached_live_complete_lines.len();
+            render_markdown_line(
+                &mut state.cached_live_complete_lines,
+                &mut state.cached_live_in_code,
+                raw,
+                p,
+            );
+            if state.cached_live_width == width {
+                for line in &state.cached_live_complete_lines[before..] {
+                    let h = wrapped_single_line_count(line, width);
+                    state.cached_live_complete_heights.push(h);
+                    state.cached_live_complete_rows =
+                        state.cached_live_complete_rows.saturating_add(h);
+                }
+            }
+            cursor = line_end + 1;
+        }
+        state.cached_live_bytes += cursor;
+
+        let tail = remainder[cursor..].trim_end_matches('\r');
+        if tail.is_empty() {
+            state.cached_live_tail_line = None;
+        } else {
+            let mut tmp_in_code = state.cached_live_in_code;
+            let mut tmp_lines = Vec::with_capacity(1);
+            render_markdown_line(&mut tmp_lines, &mut tmp_in_code, tail, p);
+            state.cached_live_tail_line = tmp_lines.into_iter().next();
+        }
+        state.cached_live_version = state.live_text_version;
+    }
+
+    if state.cached_live_width != width {
+        state.cached_live_complete_heights.clear();
+        state
+            .cached_live_complete_heights
+            .reserve(state.cached_live_complete_lines.len());
+        let mut total = 0usize;
+        for line in &state.cached_live_complete_lines {
+            let h = wrapped_single_line_count(line, width);
+            state.cached_live_complete_heights.push(h);
+            total = total.saturating_add(h);
+        }
+        state.cached_live_complete_rows = total;
+        state.cached_live_width = width;
+    }
+}
+
 fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
     let inner = Rect {
         x: area.x.saturating_add(2),
@@ -7438,8 +8618,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
 
     if state.entries.is_empty() && !state.is_busy() {
         state.emblem_visible = true;
@@ -7458,7 +8636,14 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             width: inner.width,
             height: inner.height.saturating_sub(top_pad),
         };
-        let para = Paragraph::new(welcome).wrap(Wrap { trim: false });
+        // Avoid running WordWrapper over the emblem on wide terminals where
+        // every welcome line already fits in `inner.width`.
+        let needs_wrap = inner.width < 76;
+        let para = if needs_wrap {
+            Paragraph::new(welcome).wrap(Wrap { trim: false })
+        } else {
+            Paragraph::new(welcome)
+        };
         frame.render_widget(para, centered_area);
         return;
     }
@@ -7509,41 +8694,47 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         history_rows = history_rows.saturating_add(cached.1);
     }
 
-    // Bounded live tool window, rolling thinking ticker, cached streaming text,
-    // + braille spinner while busy.
-    let mut live_lines: Vec<Line<'static>> = Vec::new();
+    // Wall-clock animation phases stay constant regardless of whether the
+    // 60Hz pentachoron is in frame.
+    let elapsed_ms = state.started_at.elapsed().as_millis() as usize;
+    let spin_tick = elapsed_ms / 80;
+    let wave_tick = elapsed_ms / 90;
+    let cursor_on = (elapsed_ms / 400).is_multiple_of(2);
+
+    // Bounded live tool window, incrementally-cached streaming markdown,
+    // cached rolling thinking ticker, and activity wave while busy.
+    let mut live_pre_lines: Vec<Line<'static>> = Vec::new();
+    let mut live_post_lines: Vec<Line<'static>> = Vec::new();
+    let mut has_cached_live_text = false;
+    let mut cursor_on_last_complete = false;
     if state.is_busy() {
         let max_w = inner.width.max(20) as usize;
         if !state.live_tools.is_empty() {
             if state.expand_tools {
                 if state.live_tools.len() > LIVE_TOOL_WINDOW {
                     let all_refs: Vec<&ToolPill> = state.live_tools.iter().collect();
-                    live_lines.push(render_expanded_tools_header(&all_refs, p));
+                    live_pre_lines.push(render_expanded_tools_header(&all_refs, p));
                 }
                 for tool in &state.live_tools {
-                    live_lines.push(render_tool_pill(tool, p, state.tick, None));
+                    live_pre_lines.push(render_tool_pill(tool, p, spin_tick, None));
                 }
             } else {
                 let (hidden, visible) = select_live_tools(&state.live_tools, LIVE_TOOL_WINDOW);
                 if !hidden.is_empty() {
-                    live_lines.push(render_collapsed_tools_header(&hidden, p, true, max_w));
+                    live_pre_lines.push(render_collapsed_tools_header(&hidden, p, true, max_w));
                 }
                 for tool in visible {
-                    live_lines.push(render_tool_pill(tool, p, state.tick, Some(max_w)));
+                    live_pre_lines.push(render_tool_pill(tool, p, spin_tick, Some(max_w)));
                 }
             }
         }
-        let cursor_on = (state.tick / 3).is_multiple_of(2);
         let recently_active = state
             .live_last_event_at
             .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
         if !state.live_text.is_empty() {
-            if state.cached_live_version != state.live_text_version {
-                state.cached_live_lines.clear();
-                render_markdown(&mut state.cached_live_lines, &state.live_text, p);
-                state.cached_live_version = state.live_text_version;
-            }
-            live_lines.push(Line::from(vec![
+            update_live_markdown_cache(state, inner.width, p);
+            has_cached_live_text = true;
+            live_pre_lines.push(Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(p.accent_alt)),
                 Span::styled(
                     theme::harness_display(&state.harness),
@@ -7552,20 +8743,29 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
-            let start_idx = live_lines.len();
-            live_lines.extend(state.cached_live_lines.iter().cloned());
-            if cursor_on && !state.live_phase_thought && live_lines.len() > start_idx {
-                if let Some(last_line) = live_lines.last_mut() {
-                    last_line
+            if let Some(tail) = &state.cached_live_tail_line {
+                let mut tail_line = tail.clone();
+                if cursor_on && !state.live_phase_thought {
+                    tail_line
                         .spans
                         .push(Span::styled("▍", Style::default().fg(p.accent)));
                 }
+                live_post_lines.push(tail_line);
+            } else if cursor_on
+                && !state.live_phase_thought
+                && !state.cached_live_complete_lines.is_empty()
+            {
+                cursor_on_last_complete = true;
             }
         }
         if !state.live_thought.is_empty() && (state.live_text.is_empty() || state.live_phase_thought) {
             let thought_w = max_w.saturating_sub(4).max(16);
-            let tail_lines = wrap_thought_tail(&state.live_thought, thought_w, 4);
-            if !tail_lines.is_empty() {
+            let cache_key = (state.live_thought_version, thought_w);
+            if state.cached_thought_key != cache_key {
+                state.cached_thought_tail = wrap_thought_tail(&state.live_thought, thought_w, 4);
+                state.cached_thought_key = cache_key;
+            }
+            if !state.cached_thought_tail.is_empty() {
                 let mut hdr = vec![
                     Span::styled("▎ ", Style::default().fg(p.accent_alt)),
                     Span::styled(
@@ -7587,13 +8787,13 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                         Style::default().fg(p.muted),
                     ));
                 }
-                live_lines.push(Line::from(hdr));
-                let last_idx = tail_lines.len() - 1;
-                for (idx, line_text) in tail_lines.into_iter().enumerate() {
+                live_post_lines.push(Line::from(hdr));
+                let last_idx = state.cached_thought_tail.len() - 1;
+                for (idx, line_text) in state.cached_thought_tail.iter().enumerate() {
                     let mut spans = vec![
                         Span::styled("  ", Style::default().fg(p.muted)),
                         Span::styled(
-                            line_text,
+                            line_text.clone(),
                             Style::default()
                                 .fg(if idx == last_idx { p.text_dim } else { p.muted })
                                 .add_modifier(Modifier::ITALIC),
@@ -7602,11 +8802,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                     if idx == last_idx && cursor_on && state.live_phase_thought {
                         spans.push(Span::styled("▍", Style::default().fg(p.accent)));
                     }
-                    live_lines.push(Line::from(spans));
+                    live_post_lines.push(Line::from(spans));
                 }
             }
         }
-        let wave = render_activity_wave(state.tick);
+        let wave = render_activity_wave(wave_tick);
         let elapsed = state
             .busy_since
             .map(|t| format!("{:.1}s", t.elapsed().as_secs_f64()))
@@ -7655,10 +8855,19 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             "  · Ctrl+S / Alt+Enter force-send · Esc cancel",
             Style::default().fg(p.muted),
         ));
-        live_lines.push(Line::from(status_spans));
+        live_post_lines.push(Line::from(status_spans));
     }
 
-    let live_rows = wrapped_line_count(&live_lines, inner.width);
+    let live_pre_rows = wrapped_line_count(&live_pre_lines, inner.width);
+    let live_complete_rows = if has_cached_live_text {
+        state.cached_live_complete_rows
+    } else {
+        0
+    };
+    let live_post_rows = wrapped_line_count(&live_post_lines, inner.width);
+    let live_rows = live_pre_rows
+        .saturating_add(live_complete_rows)
+        .saturating_add(live_post_rows);
     let total_lines = hero_rows
         .saturating_add(history_rows)
         .saturating_add(live_rows);
@@ -7711,17 +8920,29 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
     };
 
     if centered {
-        lines.extend(hero.iter().cloned());
+        let mut borrowed: Vec<Line<'_>> = Vec::with_capacity(total_lines + 4);
+        borrowed.extend(hero.iter().map(borrow_line));
         for rendered in &state.rendered_entries {
             if rendered.is_empty() {
                 continue;
             }
-            lines.extend(rendered.iter().cloned());
-            lines.push(Line::default());
+            borrowed.extend(rendered.iter().map(borrow_line));
+            borrowed.push(Line::default());
         }
-        lines.extend(live_lines);
-        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let actual_rows = para.line_count(inner.width).min(viewport_h) as u16;
+        borrowed.extend(live_pre_lines.iter().map(borrow_line));
+        if has_cached_live_text {
+            let last_idx = state.cached_live_complete_lines.len().saturating_sub(1);
+            for (idx, line) in state.cached_live_complete_lines.iter().enumerate() {
+                let mut b = borrow_line(line);
+                if cursor_on_last_complete && idx == last_idx {
+                    b.spans.push(Span::styled("▍", Style::default().fg(p.accent)));
+                }
+                borrowed.push(b);
+            }
+        }
+        borrowed.extend(live_post_lines.iter().map(borrow_line));
+        let para = Paragraph::new(borrowed).wrap(Wrap { trim: false });
+        let actual_rows = total_lines.min(viewport_h) as u16;
         let top_pad = inner.height.saturating_sub(actual_rows) / 2;
         let anchored = Rect {
             x: inner.x,
@@ -7731,30 +8952,99 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         };
         frame.render_widget(para, anchored);
     } else {
-        // Viewport culling: only clone content intersecting
-        // `[scroll, scroll + inner.height)`, title page included.
-        let (lines, skipped_rows) = compose_transcript_view(
-            &hero,
-            hero_rows,
-            &state.rendered_entries,
-            &state.rendered_entry_heights,
-            history_rows,
-            live_lines,
-            state.scroll,
-            viewport_h,
-        );
+        // Zero-String-clone viewport culling across hero, history entries, AND
+        // long streaming live responses: only lines intersecting
+        // `[view_start, view_start + viewport_h)` are handed to Ratatui.
+        let view_start = state.scroll;
+        let view_end = view_start.saturating_add(viewport_h);
+        let mut borrowed: Vec<Line<'_>> = Vec::with_capacity(viewport_h + 16);
+        let mut row_cursor = 0usize;
+        let mut skipped_rows = 0usize;
+        let mut started_collecting = false;
 
-        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let local_scroll = if state.auto_scroll {
-            para.line_count(inner.width)
-                .saturating_sub(viewport_h)
-                .min(u16::MAX as usize) as u16
-        } else {
-            state
-                .scroll
-                .saturating_sub(skipped_rows)
-                .min(u16::MAX as usize) as u16
-        };
+        if hero_rows > 0 {
+            if view_start < hero_rows {
+                borrowed.extend(hero.iter().map(borrow_line));
+                started_collecting = true;
+            } else {
+                skipped_rows = hero_rows;
+            }
+            row_cursor = hero_rows;
+        }
+
+        for (rendered, &(_, entry_h)) in state
+            .rendered_entries
+            .iter()
+            .zip(state.rendered_entry_heights.iter())
+        {
+            if entry_h == 0 || rendered.is_empty() {
+                continue;
+            }
+            let entry_end = row_cursor.saturating_add(entry_h);
+            if !started_collecting && entry_end <= view_start {
+                skipped_rows = entry_end;
+                row_cursor = entry_end;
+                continue;
+            }
+            if row_cursor >= view_end {
+                break;
+            }
+            started_collecting = true;
+            borrowed.extend(rendered.iter().map(borrow_line));
+            borrowed.push(Line::default());
+            row_cursor = entry_end;
+        }
+
+        let live_start = hero_rows.saturating_add(history_rows);
+        if live_start < view_end {
+            row_cursor = live_start;
+            let pre_end = row_cursor.saturating_add(live_pre_rows);
+            if live_pre_rows > 0 {
+                if !started_collecting && pre_end <= view_start {
+                    skipped_rows = pre_end;
+                } else if row_cursor < view_end {
+                    started_collecting = true;
+                    borrowed.extend(live_pre_lines.iter().map(borrow_line));
+                }
+                row_cursor = pre_end;
+            }
+
+            if has_cached_live_text {
+                let last_idx = state.cached_live_complete_lines.len().saturating_sub(1);
+                for (idx, (line, &h)) in state
+                    .cached_live_complete_lines
+                    .iter()
+                    .zip(state.cached_live_complete_heights.iter())
+                    .enumerate()
+                {
+                    let line_end = row_cursor.saturating_add(h);
+                    if !started_collecting && line_end <= view_start {
+                        skipped_rows = line_end;
+                        row_cursor = line_end;
+                        continue;
+                    }
+                    if row_cursor >= view_end {
+                        break;
+                    }
+                    started_collecting = true;
+                    let mut b = borrow_line(line);
+                    if cursor_on_last_complete && idx == last_idx {
+                        b.spans.push(Span::styled("▍", Style::default().fg(p.accent)));
+                    }
+                    borrowed.push(b);
+                    row_cursor = line_end;
+                }
+            }
+
+            if live_post_rows > 0 && row_cursor < view_end {
+                borrowed.extend(live_post_lines.iter().map(borrow_line));
+            }
+        }
+
+        let para = Paragraph::new(borrowed).wrap(Wrap { trim: false });
+        let local_scroll = view_start
+            .saturating_sub(skipped_rows)
+            .min(u16::MAX as usize) as u16;
         frame.render_widget(para.scroll((local_scroll, 0)), inner);
     }
 }
@@ -8240,22 +9530,41 @@ fn render_activity_wave(tick: usize) -> &'static str {
 }
 
 fn truncate_single_line(raw: &str, max_chars: usize) -> String {
-    let single: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
     if max_chars == 0 {
         return String::new();
     }
-    let count = single.chars().count();
-    if count <= max_chars {
-        return single;
+    let mut out = String::with_capacity(max_chars.min(raw.len()));
+    let mut count = 0usize;
+    let mut in_space = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            in_space = true;
+            continue;
+        }
+        if in_space && count > 0 {
+            if count == max_chars {
+                if max_chars == 1 {
+                    return "…".to_string();
+                }
+                out.pop();
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        in_space = false;
+        if count == max_chars {
+            if max_chars == 1 {
+                return "…".to_string();
+            }
+            out.pop();
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+        count += 1;
     }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut out: String = single.chars().take(max_chars - 1).collect();
-    out.push('…');
     out
 }
 
@@ -8486,51 +9795,64 @@ fn render_tool_pill(
     Line::from(spans)
 }
 
+fn render_markdown_line(
+    lines: &mut Vec<Line<'static>>,
+    in_code: &mut bool,
+    raw: &str,
+    p: &TuiPalette,
+) {
+    if let Some(rest) = raw.trim_start().strip_prefix("```") {
+        *in_code = !*in_code;
+        if *in_code {
+            let lang = rest.trim();
+            let label = if lang.is_empty() { "code" } else { lang };
+            lines.push(Line::from(vec![
+                Span::styled("  ▎ ", Style::default().fg(p.muted).bg(p.surface_alt)),
+                Span::styled(
+                    format!("{label} "),
+                    Style::default().fg(p.muted).bg(p.surface_alt),
+                ),
+            ]));
+        }
+        return;
+    }
+    if *in_code {
+        lines.push(Line::from(vec![
+            Span::styled("  ▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
+            Span::styled(
+                format!("{raw} "),
+                Style::default().fg(p.code_fg).bg(p.surface_alt),
+            ),
+        ]));
+        return;
+    }
+
+    if let Some(heading) = raw
+        .strip_prefix("### ")
+        .or_else(|| raw.strip_prefix("## "))
+        .or_else(|| raw.strip_prefix("# "))
+    {
+        lines.push(Line::from(vec![
+            Span::styled("  ", Style::default()),
+            Span::styled(
+                heading.to_string(),
+                Style::default()
+                    .fg(p.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        return;
+    }
+
+    let mut spans = vec![Span::styled("  ", Style::default())];
+    spans.extend(parse_inline_markdown(raw, p));
+    lines.push(Line::from(spans));
+}
+
 fn render_markdown(lines: &mut Vec<Line<'static>>, text: &str, p: &TuiPalette) {
     let mut in_code = false;
     for raw in text.lines() {
-        if let Some(rest) = raw.trim_start().strip_prefix("```") {
-            in_code = !in_code;
-            if in_code {
-                let lang = rest.trim();
-                let label = if lang.is_empty() { "code" } else { lang };
-                lines.push(Line::from(vec![
-                    Span::styled("  ▎ ", Style::default().fg(p.muted).bg(p.surface_alt)),
-                    Span::styled(
-                        format!("{label} "),
-                        Style::default().fg(p.muted).bg(p.surface_alt),
-                    ),
-                ]));
-            }
-            continue;
-        }
-        if in_code {
-            lines.push(Line::from(vec![
-                Span::styled("  ▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
-                Span::styled(
-                    format!("{raw} "),
-                    Style::default().fg(p.code_fg).bg(p.surface_alt),
-                ),
-            ]));
-            continue;
-        }
-
-        if let Some(heading) = raw.strip_prefix("### ").or_else(|| raw.strip_prefix("## ")).or_else(|| raw.strip_prefix("# ")) {
-            lines.push(Line::from(vec![
-                Span::styled("  ", Style::default()),
-                Span::styled(
-                    heading.to_string(),
-                    Style::default()
-                        .fg(p.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            continue;
-        }
-
-        let mut spans = vec![Span::styled("  ", Style::default())];
-        spans.extend(parse_inline_markdown(raw, p));
-        lines.push(Line::from(spans));
+        render_markdown_line(lines, &mut in_code, raw, p);
     }
 }
 
@@ -8879,6 +10201,7 @@ fn draw_composer(
     state: &mut TuiState,
     p: &TuiPalette,
     show_cursor: bool,
+    precomputed_visual: Vec<VisualLine>,
 ) {
     let bar_color = if state.is_busy() {
         p.muted
@@ -8899,6 +10222,13 @@ fn draw_composer(
     state.hit_map.composer_inner = Some(inner);
 
     let wrap_w = (inner.width.saturating_sub(3).max(1)) as usize;
+    let visual = if state.input.is_empty() {
+        Vec::new()
+    } else if wrap_w == state.composer_wrap_width && !precomputed_visual.is_empty() {
+        precomputed_visual
+    } else {
+        layout_input(&state.input, wrap_w)
+    };
     state.composer_wrap_width = wrap_w;
 
     let (text_lines, total_rows, cursor_row, cursor_col) = if state.input.is_empty() {
@@ -8920,7 +10250,6 @@ fn draw_composer(
             0usize,
         )
     } else {
-        let visual = layout_input(&state.input, wrap_w);
         let total = visual.len().max(1);
         let (cr, cc) = cursor_to_visual(&visual, &state.input, state.cursor);
         let lines: Vec<Line<'static>> = visual
@@ -9002,20 +10331,50 @@ fn draw_composer(
 }
 
 fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette) {
-    let hints = if state.auth_modal.is_some() {
-        " ↑/↓ select · l login · x logout · s switch account · Enter use harness · r refresh · Esc close"
+    let active_needs_account_hint = !state.is_busy()
+        && state.auth_modal.is_none()
+        && state.resume_picker.is_none()
+        && state.model_picker.is_none()
+        && login_command_for_harness(&state.harness, state.provider.as_deref()).is_some()
+        && state.auth_hub.entry(&state.harness).is_some_and(|e| {
+            e.status == AuthStatusKind::SignedOut
+                || e.status == AuthStatusKind::QuotaExhausted
+                || (state.harness == "agy"
+                    && agy_model_bucket_exhausted(&e.quota_buckets, &state.model).is_some())
+        });
+    let hints: Cow<'static, str> = if state.auth_modal.is_some() {
+        Cow::Borrowed(
+            " ↑/↓ select · l login · x logout · s switch account · Enter use harness · r refresh · Esc close",
+        )
     } else if state.resume_picker.is_some() {
-        " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ or click select · Enter resume · Esc close"
+        Cow::Borrowed(
+            " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ or click select · Enter resume · Esc close",
+        )
     } else if state.model_picker.is_some() {
-        " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ or click select · Enter apply · Esc close"
+        Cow::Borrowed(
+            " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ or click select · Enter apply · Esc close",
+        )
     } else if state.is_busy() {
-        " Ctrl+S / Alt+Enter force-send · Esc cancel · Ctrl+O tools · Ctrl+P models · Ctrl+I xray · PgUp/Dn scroll"
+        Cow::Borrowed(
+            " Ctrl+S / Alt+Enter force-send · Esc cancel · Ctrl+O tools · Ctrl+P models · Ctrl+I xray · PgUp/Dn scroll",
+        )
+    } else if active_needs_account_hint {
+        Cow::Owned(format!(
+            " /login {} to switch account · /auth accounts · Ctrl+P models · Enter send · Ctrl+C quit",
+            state.harness
+        ))
     } else if state.dry_run {
-        " [DRY-RUN] Enter preview · Ctrl+O tools · Ctrl+P models · Ctrl+I inspector · /auth · Ctrl+C quit"
+        Cow::Borrowed(
+            " [DRY-RUN] Enter preview · Ctrl+O tools · Ctrl+P models · Ctrl+I inspector · /auth · Ctrl+C quit",
+        )
     } else if state.resumed_meta.is_some() {
-        " Enter send · ↑/↓ history · Ctrl+T full/agent view · Ctrl+O tools · /auth · Ctrl+P models"
+        Cow::Borrowed(
+            " Enter send · ↑/↓ history · Ctrl+T full/agent view · Ctrl+O tools · /auth · Ctrl+P models",
+        )
     } else {
-        " Enter send · ↑/↓ history · /auth accounts · Ctrl+V image · Tab role · Ctrl+P models · Ctrl+C quit"
+        Cow::Borrowed(
+            " Enter send · ↑/↓ history · /auth accounts · Ctrl+V image · Tab role · Ctrl+P models · Ctrl+C quit",
+        )
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -9373,6 +10732,40 @@ enum HarnessFailure {
     Quota,
 }
 
+fn format_harness_failure_hint(
+    harness: &str,
+    provider: Option<&str>,
+    kind: HarnessFailure,
+) -> String {
+    let has_login = login_command_for_harness(harness, provider).is_some();
+    match kind {
+        HarnessFailure::Auth => {
+            if has_login {
+                format!(
+                    "auth issue on {harness} · run /login {harness} (or /auth) to sign in or switch to another account without leaving Morpheus"
+                )
+            } else {
+                format!(
+                    "auth issue on {harness} · run /auth to inspect credentials, or set API key / run /provider"
+                )
+            }
+        }
+        HarnessFailure::Quota => {
+            if harness == "agy" {
+                "quota/rate-limit on agy · run /login agy or /auth (press s) if you have another Google account to switch to, or press Ctrl+P to switch model/harness".to_string()
+            } else if has_login {
+                format!(
+                    "quota/rate-limit on {harness} · run /login {harness} or /auth if you have another account to switch to, press Ctrl+P to switch harness, or enable Auto-failover in /settings"
+                )
+            } else {
+                format!(
+                    "quota/rate-limit on {harness} · run /auth or /provider to switch credentials, press Ctrl+P to switch harness, or enable Auto-failover in /settings"
+                )
+            }
+        }
+    }
+}
+
 fn classify_harness_failure(text: &str, footer_failed: bool) -> Option<HarnessFailure> {
     let lower = text.to_lowercase();
     let is_quota = lower.contains("resource_exhausted")
@@ -9381,6 +10774,11 @@ fn classify_harness_failure(text: &str, footer_failed: bool) -> Option<HarnessFa
         || lower.contains("out of quota")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
+        || lower.contains("usage limit")
+        || lower.contains("hit your limit")
+        || lower.contains("limit reached")
+        || lower.contains("exhausted your capacity")
+        || lower.contains("too many requests")
         || (footer_failed && (lower.contains("429") || lower.contains("quota") || lower.contains("overloaded")));
     if is_quota {
         return Some(HarnessFailure::Quota);
@@ -9524,12 +10922,17 @@ fn harness_supports_thinking_in_tui(harness: &str) -> bool {
     matches!(harness, "morpheus" | "builtin" | "pi" | "claude" | "codex" | "opencode" | "agy")
 }
 
+#[cfg(test)]
 fn extract_cli_session_id(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
         return None;
     }
     let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    extract_cli_session_id_val(&val)
+}
+
+fn extract_cli_session_id_val(val: &serde_json::Value) -> Option<String> {
     for key in ["session_id", "sessionID", "thread_id"] {
         if let Some(s) = val.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
             return Some(s.to_string());
@@ -9538,6 +10941,7 @@ fn extract_cli_session_id(line: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn extract_cli_live_events(line: &str) -> Vec<WorkerMsg> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
@@ -9546,6 +10950,10 @@ fn extract_cli_live_events(line: &str) -> Vec<WorkerMsg> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
         return Vec::new();
     };
+    extract_cli_live_events_val(&val)
+}
+
+fn extract_cli_live_events_val(val: &serde_json::Value) -> Vec<WorkerMsg> {
     let mut out = Vec::new();
     let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match kind {
@@ -9744,8 +11152,8 @@ fn last_seq(engine: &MorpheusEngine) -> u64 {
         .unwrap_or(0)
 }
 
-fn suspend_terminal(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+fn suspend_terminal<W: Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
     enhanced_keys: bool,
     mouse_capture: bool,
 ) -> io::Result<()> {
@@ -9793,8 +11201,8 @@ fn suspend_terminal(
     Ok(())
 }
 
-fn run_foreground_command(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+fn run_foreground_command<W: Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
     program: &str,
     args: &[String],
     dir: &PathBuf,
@@ -9818,7 +11226,46 @@ fn run_foreground_command(
         let _ = writeln!(io::stdout(), "\n◆ Morpheus · {msg}\n");
     }
     let _ = io::stdout().flush();
-    let result = Command::new(program).args(args).current_dir(dir).status();
+    // Ignore SIGINT in Morpheus while the child owns the terminal so pressing
+    // Ctrl+C cancels only the child command and never terminates Morpheus.
+    #[cfg(unix)]
+    struct SigintIgnoreGuard(libc::sighandler_t);
+    #[cfg(unix)]
+    impl SigintIgnoreGuard {
+        fn install() -> Self {
+            // SAFETY: setting SIGINT to SIG_IGN around a synchronous child wait
+            // is standard POSIX job control; previous handler is restored on Drop.
+            let prev = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+            Self(prev)
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for SigintIgnoreGuard {
+        fn drop(&mut self) {
+            // SAFETY: restoring the exact handler returned by `signal`.
+            unsafe {
+                libc::signal(libc::SIGINT, self.0);
+            }
+        }
+    }
+    #[cfg(unix)]
+    let _sigint_guard = SigintIgnoreGuard::install();
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `signal(SIGINT, SIG_DFL)` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+    }
+    let result = cmd.status();
+    #[cfg(unix)]
+    drop(_sigint_guard);
     enable_raw_mode()?;
     execute!(
         io::stdout(),
@@ -10012,8 +11459,8 @@ fn parse_agy_usage_json(
                 .iter()
                 .find(|b| b.remaining_pct == 0)
                 .and_then(|b| b.reset_hint.as_ref())
-                .map(|r| format!("resets {r} UTC · press s to switch account"))
-                .unwrap_or_else(|| "Google account · press s to switch".into());
+                .map(|r| format!("resets {r} UTC · /login agy or press s to switch account"))
+                .unwrap_or_else(|| "Google account · /login agy or press s to switch".into());
             return (
                 if any_zero {
                     AuthStatusKind::QuotaExhausted
@@ -10933,12 +12380,32 @@ fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<usize> {
 }
 
 fn tree_preview(text: &str, max_chars: usize) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(max_chars)
-        .collect()
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(max_chars.min(text.len()));
+    let mut count = 0usize;
+    let mut in_space = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            in_space = true;
+            continue;
+        }
+        if in_space && count > 0 {
+            if count >= max_chars {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        in_space = false;
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
 }
 
 /// Characters of a turn kept for the tree's one-line preview. The modal clips
@@ -11079,18 +12546,17 @@ fn handle_tree_key(state: &mut TuiState, key: KeyEvent) {
         state.tree_modal = None;
         return;
     }
-    let rows = build_tree_rows(state);
     if ctrl && key.code == KeyCode::Char('u') {
         if let Some(m) = state.tree_modal.as_mut() {
+            let rows = m.rows.clone();
             m.clear_query(&rows);
         }
         return;
     }
-    let visible = match state.tree_modal.as_ref() {
-        Some(m) => m.visible(&rows),
+    let visible_len = match state.tree_modal.as_ref() {
+        Some(m) => m.cached_visible().len(),
         None => return,
     };
-    let visible_len = visible.len();
     match key.code {
         KeyCode::Esc => {
             state.tree_modal = None;
@@ -11129,24 +12595,25 @@ fn handle_tree_key(state: &mut TuiState, key: KeyEvent) {
         }
         KeyCode::Backspace => {
             if let Some(m) = state.tree_modal.as_mut() {
+                let rows = m.rows.clone();
                 m.backspace(&rows);
             }
         }
         // Any other printable key narrows the tree to matching jump points.
         KeyCode::Char(c) if !ctrl => {
             if let Some(m) = state.tree_modal.as_mut() {
+                let rows = m.rows.clone();
                 m.push_char(&rows, c);
             }
         }
         KeyCode::Enter => {
-            let selected = state.tree_modal.as_ref().map(|m| m.selected).unwrap_or(0);
-            state.tree_modal = None;
-            // `selected` indexes the filtered list, so resolve through it back
-            // to the underlying row before rewinding or switching.
-            let Some(&row_idx) = visible.get(selected) else {
+            let Some(modal) = state.tree_modal.take() else {
                 return;
             };
-            let Some(row) = rows.get(row_idx) else {
+            let Some(&row_idx) = modal.cached_visible().get(modal.selected) else {
+                return;
+            };
+            let Some(row) = modal.cached_rows().get(row_idx) else {
                 return;
             };
             match row {
@@ -11182,9 +12649,7 @@ fn branch_tree_at(state: &mut TuiState, entry_idx: usize) {
         state.resumed_context = Some(dump);
     }
     state.reset_cli_session();
-    if let Ok(mut guard) = state.warm_acp.lock() {
-        *guard = None;
-    }
+    state.reset_warm_acp();
     state.refresh_meta();
     state.prewarm_acp();
     state.role_toast = Some(format!(
@@ -11211,9 +12676,7 @@ fn switch_tree_branch(state: &mut TuiState, branch_idx: usize) {
         state.resumed_context = Some(dump);
     }
     state.reset_cli_session();
-    if let Ok(mut guard) = state.warm_acp.lock() {
-        *guard = None;
-    }
+    state.reset_warm_acp();
     state.refresh_meta();
     state.prewarm_acp();
     state.role_toast = Some(format!("switched to branch {}", state.tab));
@@ -11227,8 +12690,8 @@ fn draw_tree_modal(
     p: &TuiPalette,
     hit: &mut UiHitMap,
 ) {
-    let rows = build_tree_rows(state);
-    let visible = modal.visible(&rows);
+    let rows = modal.cached_rows();
+    let visible = modal.cached_visible();
     let modal_w = ((area.width as f32 * 0.72) as u16).clamp(48, 92).min(area.width);
     let modal_h = ((area.height as f32 * 0.68) as u16).clamp(12, 26).min(area.height);
     let rect = Rect {
@@ -11427,7 +12890,7 @@ fn draw_tree_modal(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-const SETTINGS_COUNT: usize = 13;
+const SETTINGS_COUNT: usize = 14;
 
 fn handle_approval_key(state: &mut TuiState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -11558,8 +13021,12 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                     }
                 }
                 1 => state.cycle_role(),
-                2 => state.cycle_thinking(),
-                3 => {
+                2 => {
+                    state.settings_modal = None;
+                    state.open_team_modal();
+                }
+                3 => state.cycle_thinking(),
+                4 => {
                     if !state.naked_mode {
                         state.naked_mode = true;
                         state.naked_archive = false;
@@ -11571,7 +13038,7 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                     }
                     state.save_prefs();
                 }
-                4 => {
+                5 => {
                     let next = match state.effective_freehand() {
                         FreehandMode::On => FreehandMode::Off,
                         FreehandMode::Off => FreehandMode::On,
@@ -11579,14 +13046,14 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                     state.freehand_override = Some(next);
                     state.save_prefs();
                 }
-                5 => {
+                6 => {
                     state.model_tier = match state.model_tier {
                         ModelTier::Frontier => ModelTier::Lower,
                         ModelTier::Lower => ModelTier::Frontier,
                     };
                     state.save_prefs();
                 }
-                6 => {
+                7 => {
                     let themes = available_themes(&state.dir);
                     if !themes.is_empty() {
                         let pos = themes.iter().position(|t| t == &state.palette.name).unwrap_or(0);
@@ -11598,29 +13065,29 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                         }
                     }
                 }
-                7 => {
+                8 => {
                     state.dry_run = !state.dry_run;
                 }
-                8 => {
+                9 => {
                     state.show_inspector = !state.show_inspector;
                     if state.show_inspector {
                         state.refresh_meta();
                     }
                 }
-                9 => {
+                10 => {
                     state.show_hints = !state.show_hints;
                     state.save_prefs();
                 }
-                10 => {
+                11 => {
                     state.auto_failover = !state.auto_failover;
                     state.save_prefs();
                 }
-                11 => {
+                12 => {
                     state.mouse_capture = !state.mouse_capture;
                     state.mouse_capture_explicit = true;
                     state.save_prefs();
                 }
-                12 => {
+                13 => {
                     state.set_permission(next_permission(state.permission));
                 }
                 _ => {}
@@ -11730,7 +13197,7 @@ fn draw_settings_modal(
     hit: &mut UiHitMap,
 ) {
     let modal_w = ((area.width as f32 * 0.62) as u16).clamp(48, 76).min(area.width);
-    let modal_h = 18u16.min(area.height);
+    let modal_h = 19u16.min(area.height);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(modal_w) / 2,
         y: area.y + area.height.saturating_sub(modal_h) / 2,
@@ -11767,6 +13234,7 @@ fn draw_settings_modal(
     let items: [(&str, String); SETTINGS_COUNT] = [
         ("Harness", format!("{} ({})", state.harness, execution_mode_label(&state.harness))),
         ("Role", state.role.clone()),
+        ("Orchestrator team", state.orchestrator_team.settings_summary()),
         ("Thinking effort", state.thinking_level.clone().unwrap_or_else(|| "off".into())),
         ("Naked mode", naked_val.into()),
         ("Freehand mode", if state.effective_freehand() == FreehandMode::On { "on (bash-only)".into() } else { "off".into() }),
@@ -12068,12 +13536,9 @@ fn visual_to_cursor(
     }
 }
 
-/// Zero-allocation, word-wrap-aware line count matching
-/// `Paragraph::wrap(Wrap { trim: false })` so transcript auto-scroll never
-/// under-scrolls and never allocates per-frame during streaming.
-/// Measure the exact wrapped row count using Ratatui's own `Paragraph`
-/// word-wrapper so cached heights and scroll bounds can never drift from
-/// what `frame.render_widget(Paragraph::wrap(...))` actually draws.
+/// Measure the exact wrapped row count matching
+/// `Paragraph::wrap(Wrap { trim: false }).line_count(width)` with zero `String`
+/// allocations and an O(1) ASCII fast path for non-wrapping lines.
 fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
     if lines.is_empty() {
         return 0;
@@ -12081,18 +13546,87 @@ fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
     if width == 0 {
         return lines.len();
     }
-    Paragraph::new(lines.to_vec())
-        .wrap(Wrap { trim: false })
-        .line_count(width)
+    lines
+        .iter()
+        .map(|line| wrapped_single_line_count(line, width))
+        .sum()
 }
 
 fn execute_auth_modal_action(state: &mut TuiState, action: AuthAction) {
-    if action == AuthAction::Refresh {
-        if let Some(m) = state.auth_modal.as_mut() {
-            m.status_line = Some(("refreshing harness auth & quota…".into(), true));
+    match action {
+        AuthAction::CancelLogin => {
+            if state
+                .auth_modal
+                .as_ref()
+                .is_some_and(|m| m.active_login.is_some())
+            {
+                state.cancel_active_auth_login();
+            } else if let Some(m) = state.auth_modal.as_mut() {
+                m.api_key_prompt = None;
+            }
+            return;
         }
-        state.auth_hub.probe_all(state.provider.clone(), state.dir.clone());
-        return;
+        AuthAction::OpenLoginUrl => {
+            let url = state
+                .auth_modal
+                .as_ref()
+                .and_then(|m| m.active_login.as_ref())
+                .and_then(|l| l.last_url.clone());
+            if let Some(url) = url {
+                let res = crate::pty_login::open_url_in_browser(&url);
+                if let Some(m) = state.auth_modal.as_mut() {
+                    m.status_line = Some(match res {
+                        Ok(prog) => (format!("opened sign-in URL via {prog}"), true),
+                        Err(err) => (err, false),
+                    });
+                }
+            }
+            return;
+        }
+        AuthAction::CopyLoginUrl => {
+            let url = state
+                .auth_modal
+                .as_ref()
+                .and_then(|m| m.active_login.as_ref())
+                .and_then(|l| l.last_url.clone());
+            if let Some(url) = url {
+                let res = copy_to_clipboard(&url);
+                if let Some(m) = state.auth_modal.as_mut() {
+                    m.status_line = Some(match res {
+                        Ok(tool) => (format!("copied sign-in URL ({tool})"), true),
+                        Err(err) => (err, false),
+                    });
+                }
+            }
+            return;
+        }
+        AuthAction::CopyDeviceCode => {
+            let code = state
+                .auth_modal
+                .as_ref()
+                .and_then(|m| m.active_login.as_ref())
+                .and_then(|l| l.last_device_code.clone());
+            if let Some(code) = code {
+                let res = copy_to_clipboard(&code);
+                if let Some(m) = state.auth_modal.as_mut() {
+                    m.status_line = Some(match res {
+                        Ok(tool) => (format!("copied device code {code} ({tool})"), true),
+                        Err(err) => (err, false),
+                    });
+                }
+            }
+            return;
+        }
+        AuthAction::Refresh => {
+            if let Some(m) = state.auth_modal.as_mut() {
+                m.status_line = Some(("refreshing harness auth & quota…".into(), true));
+            }
+            state
+                .auth_hub
+                .probe_all(state.provider.clone(), state.dir.clone());
+            return;
+        }
+        _ => {}
     }
     let idx = state
         .auth_modal
@@ -12102,7 +13636,7 @@ fn execute_auth_modal_action(state: &mut TuiState, action: AuthAction) {
     let Some(entry) = state.auth_hub.entries.get(idx).cloned() else {
         return;
     };
-    if !entry.installed {
+    if !entry.installed && entry.harness != "morpheus" {
         if let Some(m) = state.auth_modal.as_mut() {
             m.status_line = Some((
                 format!("{} is not installed in PATH", entry.harness),
@@ -12125,12 +13659,160 @@ fn execute_auth_modal_action(state: &mut TuiState, action: AuthAction) {
             state.auth_modal = None;
             state.switch_harness_from_auth(&entry.harness);
         }
-        AuthAction::Refresh => {}
+        _ => {}
     }
 }
 
 fn handle_auth_key(state: &mut TuiState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    // 1. Embedded walled-garden PTY login session owns keys while running.
+    if state
+        .auth_modal
+        .as_ref()
+        .is_some_and(|m| m.active_login.is_some())
+    {
+        if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
+            state.cancel_active_auth_login();
+            return;
+        }
+        if ctrl {
+            match key.code {
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    execute_auth_modal_action(state, AuthAction::OpenLoginUrl);
+                    return;
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    execute_auth_modal_action(state, AuthAction::CopyLoginUrl);
+                    return;
+                }
+                KeyCode::Char('k') | KeyCode::Char('K') => {
+                    execute_auth_modal_action(state, AuthAction::CopyDeviceCode);
+                    return;
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') => {
+                    if let Some(text) = read_clipboard_text() {
+                        if let Some(login) = state
+                            .auth_modal
+                            .as_mut()
+                            .and_then(|m| m.active_login.as_mut())
+                        {
+                            login.session.write_bytes(text.as_bytes());
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some(login) = state
+            .auth_modal
+            .as_mut()
+            .and_then(|m| m.active_login.as_mut())
+        {
+            login.session.write_key(key);
+        }
+        return;
+    }
+
+    // 2. Masked API-key entry prompt for built-in Morpheus providers.
+    if state
+        .auth_modal
+        .as_ref()
+        .is_some_and(|m| m.api_key_prompt.is_some())
+    {
+        if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
+            if let Some(m) = state.auth_modal.as_mut() {
+                m.api_key_prompt = None;
+                m.status_line = Some(("cancelled API key entry".into(), false));
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Tab | KeyCode::Right => {
+                if let Some(p) = state
+                    .auth_modal
+                    .as_mut()
+                    .and_then(|m| m.api_key_prompt.as_mut())
+                {
+                    p.env_idx = (p.env_idx + 1) % MORPHEUS_API_KEY_ENVS.len();
+                }
+            }
+            KeyCode::BackTab | KeyCode::Left => {
+                if let Some(p) = state
+                    .auth_modal
+                    .as_mut()
+                    .and_then(|m| m.api_key_prompt.as_mut())
+                {
+                    p.env_idx = (p.env_idx + MORPHEUS_API_KEY_ENVS.len() - 1)
+                        % MORPHEUS_API_KEY_ENVS.len();
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(p) = state
+                    .auth_modal
+                    .as_mut()
+                    .and_then(|m| m.api_key_prompt.as_mut())
+                {
+                    p.value.pop();
+                }
+            }
+            KeyCode::Char('v') | KeyCode::Char('V') if ctrl => {
+                if let Some(text) = read_clipboard_text() {
+                    if let Some(p) = state
+                        .auth_modal
+                        .as_mut()
+                        .and_then(|m| m.api_key_prompt.as_mut())
+                    {
+                        p.value.push_str(text.trim());
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                let submitted = state
+                    .auth_modal
+                    .as_mut()
+                    .and_then(|m| m.api_key_prompt.take());
+                if let Some(prompt) = submitted {
+                    let (env_key, label) = MORPHEUS_API_KEY_ENVS[prompt.env_idx];
+                    let trimmed = prompt.value.trim();
+                    if trimmed.is_empty() {
+                        if let Some(m) = state.auth_modal.as_mut() {
+                            m.status_line =
+                                Some((format!("{env_key} unchanged (empty input)"), false));
+                        }
+                    } else {
+                        std::env::set_var(env_key, trimmed);
+                        state
+                            .auth_hub
+                            .probe_one("morpheus", state.provider.clone(), state.dir.clone());
+                        state.model_catalog.refresh();
+                        if let Some(m) = state.auth_modal.as_mut() {
+                            m.status_line = Some((
+                                format!(
+                                    "saved {label} key ({env_key}) for this session · export in shell rc to persist"
+                                ),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if let Some(p) = state
+                    .auth_modal
+                    .as_mut()
+                    .and_then(|m| m.api_key_prompt.as_mut())
+                {
+                    p.value.push(c);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // 3. Standard `/auth` hub list navigation.
     if ctrl && key.code == KeyCode::Char('c') {
         state.auth_modal = None;
         return;
@@ -12176,12 +13858,364 @@ fn handle_auth_key(state: &mut TuiState, key: KeyEvent) {
     }
 }
 
+fn draw_auth_login_subview(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut TuiState,
+    p: &TuiPalette,
+) {
+    let modal_w = area.width.saturating_sub(4).clamp(62, 108).min(area.width);
+    let modal_h = area.height.saturating_sub(4).clamp(16, 28).min(area.height);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width: modal_w,
+        height: modal_h,
+    };
+    state.hit_map.modal_rect = Some(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), rect);
+
+    let inner = Rect {
+        x: rect.x.saturating_add(2),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(2),
+    };
+    if inner.width < 24 || inner.height < 10 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // header
+            Constraint::Length(1), // detected OAuth URL / device code banner
+            Constraint::Length(1), // clickable action bar
+            Constraint::Length(1), // spacer
+            Constraint::Min(6),    // embedded PTY viewport
+            Constraint::Length(1), // footer hint / status
+        ])
+        .split(inner);
+
+    // Resize PTY to match embedded pane (minus 2 cols for left accent gutter).
+    let pty_rows = chunks[4].height.max(6);
+    let pty_cols = chunks[4].width.saturating_sub(2).max(24);
+    let (title, cmd_label, elapsed, snap, status_line) = {
+        let Some(modal) = state.auth_modal.as_mut() else {
+            return;
+        };
+        let status_line = modal.status_line.clone();
+        let Some(login) = modal.active_login.as_mut() else {
+            return;
+        };
+        login.session.resize(pty_rows, pty_cols);
+        let snap = login.session.snapshot(p.text, p.surface_alt);
+        if let Some(url) = snap.urls.last() {
+            login.last_url = Some(url.clone());
+        }
+        if let Some(code) = &snap.device_code {
+            login.last_device_code = Some(code.clone());
+        }
+        (
+            login.title.clone(),
+            login.command_label.clone(),
+            login.session.elapsed_secs(),
+            snap,
+            status_line,
+        )
+    };
+
+    let last_url = state
+        .auth_modal
+        .as_ref()
+        .and_then(|m| m.active_login.as_ref())
+        .and_then(|l| l.last_url.clone());
+    let last_code = state
+        .auth_modal
+        .as_ref()
+        .and_then(|m| m.active_login.as_ref())
+        .and_then(|l| l.last_device_code.clone());
+
+    let spin = SPINNER_FRAMES
+        [((state.started_at.elapsed().as_millis() / 80) as usize) % SPINNER_FRAMES.len()];
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!("◆ {title} "),
+                Style::default()
+                    .fg(p.accent)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("· `{cmd_label}` · {spin} {elapsed}s"),
+                Style::default().fg(p.muted).bg(p.surface),
+            ),
+        ])),
+        chunks[0],
+    );
+
+    // Smart URL / device-code banner
+    let banner_line = if let Some(code) = &last_code {
+        let url_part = last_url
+            .as_deref()
+            .map(|u| format!(" · {}", truncate_single_line(u, chunks[1].width.saturating_sub(28) as usize)))
+            .unwrap_or_default();
+        Line::from(vec![
+            Span::styled("  code ", Style::default().fg(p.muted).bg(p.surface)),
+            Span::styled(
+                format!(" {code} "),
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.accent_alt)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(url_part, Style::default().fg(p.accent).bg(p.surface)),
+        ])
+    } else if let Some(url) = &last_url {
+        let budget = chunks[1].width.saturating_sub(8) as usize;
+        Line::from(vec![
+            Span::styled("  url ", Style::default().fg(p.muted).bg(p.surface)),
+            Span::styled(
+                truncate_single_line(url, budget),
+                Style::default()
+                    .fg(p.accent)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::UNDERLINED),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "  running inside Morpheus · complete sign-in below or in your browser",
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ))
+    };
+    frame.render_widget(Paragraph::new(banner_line), chunks[1]);
+
+    // Clickable actions bar
+    let mut actions: Vec<(&str, AuthAction, bool, ratatui::style::Color)> = Vec::new();
+    if last_url.is_some() {
+        actions.push((" [Ctrl+O] Open Browser ", AuthAction::OpenLoginUrl, true, p.accent));
+        actions.push((" [Ctrl+Y] Copy URL ", AuthAction::CopyLoginUrl, true, p.accent_alt));
+    }
+    if last_code.is_some() {
+        actions.push((" [Ctrl+K] Copy Code ", AuthAction::CopyDeviceCode, true, p.success));
+    }
+    actions.push((" [Esc] Cancel Login ", AuthAction::CancelLogin, true, p.warning));
+
+    let mut btn_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_x = chunks[2].x;
+    for (idx, (label, action, enabled, color)) in actions.iter().enumerate() {
+        if idx > 0 {
+            btn_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+            cur_x = cur_x.saturating_add(1);
+        }
+        let w = str_display_width(label) as u16;
+        btn_spans.push(Span::styled(
+            (*label).to_string(),
+            Style::default()
+                .fg(p.bg)
+                .bg(*color)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if *enabled {
+            state.hit_map.auth_action_buttons.push((
+                Rect {
+                    x: cur_x,
+                    y: chunks[2].y,
+                    width: w,
+                    height: 1,
+                },
+                *action,
+            ));
+        }
+        cur_x = cur_x.saturating_add(w);
+    }
+    frame.render_widget(Paragraph::new(Line::from(btn_spans)), chunks[2]);
+
+    // Embedded themed PTY viewport
+    let pty_area = chunks[4];
+    frame.render_widget(
+        Block::default().style(Style::default().bg(p.surface_alt)),
+        pty_area,
+    );
+    let mut rendered: Vec<Line<'static>> = Vec::with_capacity(pty_area.height as usize);
+    for line in snap.lines.into_iter().take(pty_area.height as usize) {
+        let mut spans = vec![Span::styled(
+            "▎ ",
+            Style::default().fg(p.accent).bg(p.surface_alt),
+        )];
+        spans.extend(line.spans);
+        rendered.push(Line::from(spans));
+    }
+    frame.render_widget(
+        Paragraph::new(rendered).style(Style::default().bg(p.surface_alt)),
+        pty_area,
+    );
+
+    if snap.cursor.2 {
+        let cx = pty_area
+            .x
+            .saturating_add(2)
+            .saturating_add(snap.cursor.1)
+            .min(pty_area.x.saturating_add(pty_area.width.saturating_sub(1)));
+        let cy = pty_area
+            .y
+            .saturating_add(snap.cursor.0)
+            .min(pty_area.y.saturating_add(pty_area.height.saturating_sub(1)));
+        frame.set_cursor_position((cx, cy));
+    }
+
+    let footer = if let Some((msg, ok)) = status_line {
+        Line::from(vec![
+            Span::styled(
+                if ok { "✓ " } else { "⚠ " },
+                Style::default()
+                    .fg(if ok { p.success } else { p.warning })
+                    .bg(p.surface),
+            ),
+            Span::styled(
+                truncate_single_line(&msg, chunks[5].width.saturating_sub(3) as usize),
+                Style::default().fg(p.text_dim).bg(p.surface),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "Type or paste directly into the prompt · Ctrl+V paste · Esc or Ctrl+C cancels login only",
+            Style::default().fg(p.muted).bg(p.surface),
+        ))
+    };
+    frame.render_widget(Paragraph::new(footer), chunks[5]);
+}
+
+fn draw_api_key_subview(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut TuiState,
+    p: &TuiPalette,
+) {
+    let Some(prompt) = state
+        .auth_modal
+        .as_ref()
+        .and_then(|m| m.api_key_prompt.as_ref())
+    else {
+        return;
+    };
+    let modal_w = area.width.saturating_sub(6).clamp(56, 82).min(area.width);
+    let modal_h = 11u16.min(area.height);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    state.hit_map.modal_rect = Some(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), rect);
+    let inner = Rect {
+        x: rect.x.saturating_add(2),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(2),
+    };
+    let (env_key, label) = MORPHEUS_API_KEY_ENVS[prompt.env_idx];
+    let already_set = std::env::var(env_key).is_ok_and(|v| !v.trim().is_empty());
+    let masked = if prompt.value.is_empty() {
+        "paste or type API key…".to_string()
+    } else {
+        let dots = "•".repeat(prompt.value.chars().count().min(48));
+        dots
+    };
+    let mut prov_spans = vec![Span::styled(
+        "  provider: ",
+        Style::default().fg(p.muted).bg(p.surface),
+    )];
+    for (idx, (_, name)) in MORPHEUS_API_KEY_ENVS.iter().enumerate() {
+        if idx > 0 {
+            prov_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+        }
+        let sel = idx == prompt.env_idx;
+        prov_spans.push(Span::styled(
+            format!(" {name} "),
+            if sel {
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.text_dim).bg(p.surface_alt)
+            },
+        ));
+    }
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "◆ built-in morpheus · API key ",
+                Style::default()
+                    .fg(p.accent)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("· Tab cycles provider", Style::default().fg(p.muted).bg(p.surface)),
+        ]),
+        Line::default(),
+        Line::from(prov_spans),
+        Line::from(vec![
+            Span::styled(
+                format!("  env var:  {env_key} "),
+                Style::default().fg(p.text_dim).bg(p.surface),
+            ),
+            Span::styled(
+                if already_set { "(currently set)" } else { "(not set)" },
+                Style::default()
+                    .fg(if already_set { p.success } else { p.warning })
+                    .bg(p.surface),
+            ),
+        ]),
+        Line::default(),
+        Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
+            Span::styled(
+                masked,
+                Style::default()
+                    .fg(if prompt.value.is_empty() { p.muted } else { p.text })
+                    .bg(p.surface_alt),
+            ),
+        ]),
+        Line::default(),
+        Line::from(Span::styled(
+            format!("Enter save {label} key for this session · Ctrl+V paste · Esc cancel"),
+            Style::default().fg(p.muted).bg(p.surface),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_auth_modal(
     frame: &mut Frame,
     area: Rect,
     state: &mut TuiState,
     p: &TuiPalette,
 ) {
+    if state
+        .auth_modal
+        .as_ref()
+        .is_some_and(|m| m.active_login.is_some())
+    {
+        draw_auth_login_subview(frame, area, state, p);
+        return;
+    }
+    if state
+        .auth_modal
+        .as_ref()
+        .is_some_and(|m| m.api_key_prompt.is_some())
+    {
+        draw_api_key_subview(frame, area, state, p);
+        return;
+    }
     let Some(modal) = state.auth_modal.as_ref() else {
         return;
     };
@@ -12223,7 +14257,7 @@ fn draw_auth_modal(
         ])
         .split(inner);
 
-    let spin = SPINNER_FRAMES[state.tick % SPINNER_FRAMES.len()];
+    let spin = SPINNER_FRAMES[((state.started_at.elapsed().as_millis() / 80) as usize) % SPINNER_FRAMES.len()];
     let mut header_spans = vec![
         Span::styled(
             "◆ harness auth & accounts ",
@@ -12381,7 +14415,15 @@ fn draw_auth_modal(
             detail_lines.push(Line::from(qspans));
         } else if entry.harness == "morpheus" {
             detail_lines.push(Line::from(Span::styled(
-                "  use /provider <name> or export API key env vars (ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, etc.)",
+                "  press l to enter a provider API key inside Morpheus, or run /provider <name>",
+                Style::default().fg(p.muted).bg(p.surface),
+            )));
+        } else if entry.can_login {
+            detail_lines.push(Line::from(Span::styled(
+                format!(
+                    "  run /login {} if you have another account to switch to, or use the actions below",
+                    entry.harness
+                ),
                 Style::default().fg(p.muted).bg(p.surface),
             )));
         } else {
@@ -12399,8 +14441,13 @@ fn draw_auth_modal(
     let can_switch = sel_entry.is_some_and(|e| e.can_switch);
     let can_use = sel_entry.is_some_and(|e| e.installed);
 
+    let login_btn_label = if sel_entry.is_some_and(|e| e.harness == "morpheus") {
+        " [l] Set API Key "
+    } else {
+        " [l] Login "
+    };
     let buttons: [(&str, AuthAction, bool, ratatui::style::Color); 5] = [
-        (" [l] Login ", AuthAction::Login, can_login, p.success),
+        (login_btn_label, AuthAction::Login, can_login, p.success),
         (" [x] Logout ", AuthAction::Logout, can_logout, p.warning),
         (" [s] Switch Account ", AuthAction::SwitchAccount, can_switch, p.accent),
         (" [Enter] Use ", AuthAction::UseHarness, can_use, p.accent_alt),
@@ -12541,7 +14588,12 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
         }
         KeyCode::Down => {
             if let Some(picker) = state.resume_picker.as_mut() {
-                let len = picker.filtered(&state.session_index.sessions).len();
+                let len = picker
+                    .filtered_indices_cached(
+                        &state.session_index.sessions,
+                        state.session_index.version,
+                    )
+                    .len();
                 if len > 0 && picker.selected + 1 < len {
                     picker.selected += 1;
                 }
@@ -12579,12 +14631,14 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_resume_picker(
     frame: &mut Frame,
     area: Rect,
-    picker: &ResumePicker,
+    picker: &mut ResumePicker,
     index: &SessionIndex,
     current_tab: &str,
+    spin_tick: usize,
     p: &TuiPalette,
     hit: &mut UiHitMap,
 ) {
@@ -12722,31 +14776,41 @@ fn draw_resume_picker(
         chunks[1],
     );
 
-    let items = picker.filtered(&index.sessions);
+    let selected = picker.selected;
     let max_rows = chunks[3].height as usize;
-    let scroll_offset = if picker.selected >= max_rows {
-        picker.selected + 1 - max_rows
+    let scroll_offset = if selected >= max_rows {
+        selected + 1 - max_rows
     } else {
         0
     };
     hit.modal_list_area = Some(chunks[3]);
     hit.modal_scroll_offset = scroll_offset;
 
+    let item_indices = picker.filtered_indices_cached(&index.sessions, index.version);
     let mut rows: Vec<Line<'static>> = Vec::new();
-    if items.is_empty() && index.scanning {
+    if item_indices.is_empty() && index.scanning {
+        let spin = SPINNER_FRAMES[spin_tick % SPINNER_FRAMES.len()];
         rows.push(Line::from(Span::styled(
-            "  ⠋ scanning Morpheus tabs & foreign sessions...",
+            format!("  {spin} scanning Morpheus tabs & foreign sessions..."),
             Style::default().fg(p.accent).bg(p.surface),
         )));
-    } else if items.is_empty() {
+    } else if item_indices.is_empty() {
         rows.push(Line::from(Span::styled(
             "  no matching sessions found",
             Style::default().fg(p.muted).bg(p.surface),
         )));
     } else {
-        for (rel_idx, item) in items.iter().skip(scroll_offset).take(max_rows).enumerate() {
+        for (rel_idx, &sess_idx) in item_indices
+            .iter()
+            .skip(scroll_offset)
+            .take(max_rows)
+            .enumerate()
+        {
+            let Some(item) = index.sessions.get(sess_idx) else {
+                continue;
+            };
             let abs_idx = scroll_offset + rel_idx;
-            let is_sel = abs_idx == picker.selected;
+            let is_sel = abs_idx == selected;
             let is_cur = item.source == SessionSource::MorpheusTab && item.id == current_tab;
             let row_bg = if is_sel { p.surface_alt } else { p.surface };
             let prefix = if is_sel {
@@ -12812,12 +14876,288 @@ fn draw_resume_picker(
     frame.set_cursor_position((cx.min(chunks[1].x + chunks[1].width.saturating_sub(1)), chunks[1].y));
 }
 
+fn execute_team_modal_action(state: &mut TuiState, action: TeamAction) {
+    let slot_idx = state.team_modal.as_ref().map(|m| m.selected).unwrap_or(0);
+    let slot = TeamSlot::from_index(slot_idx);
+    match action {
+        TeamAction::PickModel => {
+            state.model_picker = Some(ModelPicker::open_for_team_slot(&state.model_catalog, slot));
+        }
+        TeamAction::UseCurrent => {
+            let binding = state.current_binding();
+            let label = binding.label();
+            state.orchestrator_team.set(slot, Some(binding.clone()));
+            if slot == TeamSlot::Supervisor && state.role == "orchestrator" {
+                state.apply_role_binding(&binding);
+            }
+            state.save_prefs();
+            if let Some(m) = state.team_modal.as_mut() {
+                m.status_line = Some((format!("{} -> {label} (current)", slot.name()), true));
+            }
+        }
+        TeamAction::ClearSlot => {
+            state.orchestrator_team.set(slot, None);
+            state.save_prefs();
+            if let Some(m) = state.team_modal.as_mut() {
+                m.status_line = Some((format!("cleared {} slot", slot.name()), true));
+            }
+        }
+        TeamAction::ActivateOrchestrator => {
+            state.activate_orchestrator_role();
+        }
+    }
+}
+
+fn handle_team_key(state: &mut TuiState, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && key.code == KeyCode::Char('c') {
+        state.team_modal = None;
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            state.team_modal = None;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(m) = state.team_modal.as_mut() {
+                m.selected = m.selected.saturating_sub(1);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(m) = state.team_modal.as_mut() {
+                if m.selected + 1 < TeamSlot::ALL.len() {
+                    m.selected += 1;
+                }
+            }
+        }
+        KeyCode::Enter | KeyCode::Char('p') | KeyCode::Char('P') => {
+            execute_team_modal_action(state, TeamAction::PickModel);
+        }
+        KeyCode::Char('c') | KeyCode::Char('C') => {
+            execute_team_modal_action(state, TeamAction::UseCurrent);
+        }
+        KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Backspace | KeyCode::Delete => {
+            execute_team_modal_action(state, TeamAction::ClearSlot);
+        }
+        KeyCode::Char('a') | KeyCode::Char('A') => {
+            execute_team_modal_action(state, TeamAction::ActivateOrchestrator);
+        }
+        _ => {}
+    }
+}
+
+fn draw_team_modal(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut TuiState,
+    p: &TuiPalette,
+) {
+    let Some(modal) = state.team_modal.as_ref() else {
+        return;
+    };
+    let modal_w = area.width.saturating_sub(6).clamp(60, 94).min(area.width);
+    let modal_h = 16u16.min(area.height);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    state.hit_map.modal_rect = Some(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), rect);
+
+    let inner = Rect {
+        x: rect.x.saturating_add(2),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(2),
+    };
+    if inner.width < 24 || inner.height < 10 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // header
+            Constraint::Length(1), // delegation status banner
+            Constraint::Length(1), // spacer
+            Constraint::Length(6), // 3 slots x 2 lines
+            Constraint::Length(1), // spacer
+            Constraint::Length(1), // clickable action bar
+            Constraint::Min(1),    // footer / status
+        ])
+        .split(inner);
+
+    let role_badge = if state.role == "orchestrator" {
+        (" active role ", p.success)
+    } else {
+        (" inactive role (Tab or press a) ", p.muted)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "◆ orchestrator team ",
+                Style::default()
+                    .fg(p.accent)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("· ", Style::default().fg(p.muted).bg(p.surface)),
+            Span::styled(
+                role_badge.0,
+                Style::default()
+                    .fg(if state.role == "orchestrator" { p.bg } else { p.text_dim })
+                    .bg(if state.role == "orchestrator" { role_badge.1 } else { p.surface_alt })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        chunks[0],
+    );
+
+    let delegation_line = if state.orchestrator_team.delegation_active() {
+        Line::from(vec![
+            Span::styled("● ", Style::default().fg(p.success).bg(p.surface)),
+            Span::styled(
+                "delegation active · supervisor dispatches sub-runs to assigned implementer/reviewer",
+                Style::default().fg(p.text_dim).bg(p.surface),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("○ ", Style::default().fg(p.warning).bg(p.surface)),
+            Span::styled(
+                "running solo · assign an implementer or reviewer below to enable delegation",
+                Style::default().fg(p.warning).bg(p.surface),
+            ),
+        ])
+    };
+    frame.render_widget(Paragraph::new(delegation_line), chunks[1]);
+
+    state.hit_map.modal_list_area = Some(chunks[3]);
+    let mut rows: Vec<Line<'static>> = Vec::with_capacity(6);
+    for (idx, slot) in TeamSlot::ALL.iter().enumerate() {
+        let is_sel = idx == modal.selected;
+        let row_bg = if is_sel { p.surface_alt } else { p.surface };
+        let binding = state.orchestrator_team.get(*slot);
+        let (val_text, val_color) = match binding {
+            Some(b) => (b.label(), p.accent_alt),
+            None if *slot == TeamSlot::Supervisor => (
+                format!("(inherits active: {}/{})", state.harness, state.model),
+                p.muted,
+            ),
+            None => ("(unset · click or press Enter to pick)".to_string(), p.muted),
+        };
+        rows.push(Line::from(vec![
+            Span::styled(
+                if is_sel { "▸ " } else { "  " },
+                Style::default().fg(p.accent).bg(row_bg),
+            ),
+            Span::styled(
+                format!("{:<13}", slot.name()),
+                Style::default()
+                    .fg(if is_sel { p.text } else { p.text_dim })
+                    .bg(row_bg)
+                    .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled(
+                truncate_single_line(&val_text, chunks[3].width.saturating_sub(17) as usize),
+                Style::default()
+                    .fg(val_color)
+                    .bg(row_bg)
+                    .add_modifier(if binding.is_some() { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+        ]));
+        rows.push(Line::from(vec![
+            Span::styled("  ", Style::default().bg(row_bg)),
+            Span::styled(
+                truncate_single_line(slot.description(), chunks[3].width.saturating_sub(3) as usize),
+                Style::default().fg(p.muted).bg(row_bg),
+            ),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(rows), chunks[3]);
+
+    let sel_slot = TeamSlot::from_index(modal.selected);
+    let can_clear = state.orchestrator_team.get(sel_slot).is_some();
+    let activate_label = if state.role == "orchestrator" {
+        " [a] Orchestrator Active "
+    } else {
+        " [a] Switch to Orchestrator "
+    };
+    let buttons: [(&str, TeamAction, bool, ratatui::style::Color); 4] = [
+        (" [Enter] Pick Model ", TeamAction::PickModel, true, p.accent),
+        (" [c] Use Current ", TeamAction::UseCurrent, true, p.accent_alt),
+        (" [x] Clear ", TeamAction::ClearSlot, can_clear, p.warning),
+        (activate_label, TeamAction::ActivateOrchestrator, true, p.success),
+    ];
+    let mut btn_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_x = chunks[5].x;
+    for (idx, (label, action, enabled, color)) in buttons.iter().enumerate() {
+        if idx > 0 {
+            btn_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+            cur_x = cur_x.saturating_add(1);
+        }
+        let w = str_display_width(label) as u16;
+        let style = if *enabled {
+            Style::default()
+                .fg(p.bg)
+                .bg(*color)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.muted).bg(p.surface_alt)
+        };
+        btn_spans.push(Span::styled((*label).to_string(), style));
+        if *enabled {
+            state.hit_map.team_action_buttons.push((
+                Rect {
+                    x: cur_x,
+                    y: chunks[5].y,
+                    width: w,
+                    height: 1,
+                },
+                *action,
+            ));
+        }
+        cur_x = cur_x.saturating_add(w);
+    }
+    frame.render_widget(Paragraph::new(Line::from(btn_spans)), chunks[5]);
+
+    let footer = if let Some((msg, ok)) = &modal.status_line {
+        Line::from(vec![
+            Span::styled(
+                if *ok { "✓ " } else { "⚠ " },
+                Style::default()
+                    .fg(if *ok { p.success } else { p.warning })
+                    .bg(p.surface),
+            ),
+            Span::styled(
+                truncate_single_line(msg, chunks[6].width.saturating_sub(3) as usize),
+                Style::default().fg(p.text).bg(p.surface),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "↑/↓ select slot · Enter pick from any harness · Esc close",
+            Style::default().fg(p.muted).bg(p.surface),
+        ))
+    };
+    frame.render_widget(Paragraph::new(footer), chunks[6]);
+}
+
 fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if ctrl {
         match key.code {
             KeyCode::Char('c') | KeyCode::Char('p') => {
+                let return_slot = state.model_picker.as_ref().and_then(|p| p.target_slot);
                 state.model_picker = None;
+                if let Some(slot) = return_slot {
+                    let mut modal = TeamModal::open();
+                    modal.selected = slot.index();
+                    state.team_modal = Some(modal);
+                }
                 return;
             }
             KeyCode::Char('a') => {
@@ -12850,7 +15190,13 @@ fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
 
     match key.code {
         KeyCode::Esc => {
+            let return_slot = state.model_picker.as_ref().and_then(|p| p.target_slot);
             state.model_picker = None;
+            if let Some(slot) = return_slot {
+                let mut modal = TeamModal::open();
+                modal.selected = slot.index();
+                state.team_modal = Some(modal);
+            }
         }
         KeyCode::Tab => {
             if let Some(picker) = state.model_picker.as_mut() {
@@ -12901,6 +15247,7 @@ fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
             }
         }
         KeyCode::Enter => {
+            let target_slot = state.model_picker.as_ref().and_then(|p| p.target_slot);
             let chosen = state.model_picker.as_ref().and_then(|picker| {
                 let items = picker.filtered();
                 items.get(picker.selected).map(|m| ModelChoice {
@@ -12914,7 +15261,15 @@ fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
             });
             state.model_picker = None;
             if let Some(choice) = chosen {
-                state.apply_model_choice(choice);
+                if let Some(slot) = target_slot {
+                    state.apply_team_slot_choice(slot, choice);
+                } else {
+                    state.apply_model_choice(choice);
+                }
+            } else if let Some(slot) = target_slot {
+                let mut modal = TeamModal::open();
+                modal.selected = slot.index();
+                state.team_modal = Some(modal);
             }
         }
         KeyCode::Char(c) if !ctrl => {
@@ -12971,7 +15326,11 @@ fn draw_model_picker(
         .split(inner);
 
     // Header + harness filter pills
-    let title_str = "◆ models  ";
+    let title_owned = match picker.target_slot {
+        Some(slot) => format!("◆ team {}  ", slot.name()),
+        None => "◆ models  ".to_string(),
+    };
+    let title_str = title_owned.as_str();
     let all_str = if picker.harness_filter.is_none() {
         " ALL "
     } else {
@@ -13153,7 +15512,7 @@ fn harness_is_available(name: &str) -> bool {
 /// Space-separated multi-token fuzzy subsequence matcher. Higher score = better match.
 fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     let cand_lower = candidate.to_ascii_lowercase();
-    let cand_chars: Vec<char> = cand_lower.chars().collect();
+    let mut cand_chars_cache: Option<Vec<char>> = None;
     let mut total_score = 0i32;
 
     for token in query.split_whitespace() {
@@ -13172,7 +15531,8 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
             continue;
         }
 
-        // Fall back to ordered subsequence match.
+        // Fall back to ordered subsequence match (lazily allocate char vec only if needed).
+        let cand_chars = cand_chars_cache.get_or_insert_with(|| cand_lower.chars().collect());
         let mut ci = 0usize;
         let mut prev_match: Option<usize> = None;
         let mut sub_score = 0i32;
@@ -13738,8 +16098,30 @@ mod tests {
             Some(HarnessFailure::Quota)
         );
         assert_eq!(
+            classify_harness_failure("You've hit your usage limit for now.", false),
+            Some(HarnessFailure::Quota)
+        );
+        assert_eq!(
             classify_harness_failure("Here is your refactored Rust function.", false),
             None
+        );
+
+        for harness in ["agy", "claude", "codex", "opencode", "pi", "reasonix"] {
+            let quota_hint = format_harness_failure_hint(harness, None, HarnessFailure::Quota);
+            let auth_hint = format_harness_failure_hint(harness, None, HarnessFailure::Auth);
+            assert!(
+                quota_hint.contains(&format!("/login {harness}")),
+                "quota hint for {harness} must mention /login {harness}: {quota_hint}"
+            );
+            assert!(
+                auth_hint.contains(&format!("/login {harness}")),
+                "auth hint for {harness} must mention /login {harness}: {auth_hint}"
+            );
+        }
+        let morpheus_hint = format_harness_failure_hint("morpheus", None, HarnessFailure::Quota);
+        assert!(
+            !morpheus_hint.contains("/login morpheus"),
+            "API-key-only morpheus should not suggest /login morpheus: {morpheus_hint}"
         );
     }
 
@@ -14444,6 +16826,7 @@ mod tests {
             query: "gemini".into(),
             cursor: 6,
             selected: 0,
+            target_slot: None,
         };
         mp.set_cursor_col(3);
         mp.insert_char('-');
@@ -14595,5 +16978,213 @@ mod tests {
             advance_anim_clock(t0, interval, stalled_until),
             stalled_until
         );
+    }
+
+    #[test]
+    fn sync_frame_writer_flushes_entire_frame_in_one_atomic_write() {
+        struct CountingWriter {
+            writes: usize,
+            bytes: Vec<u8>,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = SyncFrameWriter::new(CountingWriter {
+            writes: 0,
+            bytes: Vec::new(),
+        });
+        for _ in 0..50 {
+            writer.write_all(b"cell-escape-seq").unwrap();
+        }
+        assert_eq!(writer.inner.writes, 0, "writes must stay buffered until flush");
+        writer.flush().unwrap();
+        assert_eq!(
+            writer.inner.writes, 1,
+            "entire synchronized frame must emit in one single write()"
+        );
+        let out = String::from_utf8_lossy(&writer.inner.bytes);
+        assert!(out.starts_with("\x1b[?2026h"), "must start with BeginSynchronizedUpdate");
+        assert!(out.ends_with("\x1b[?2026l"), "must end with EndSynchronizedUpdate");
+    }
+
+    #[test]
+    fn pentachoron_emblem_coalesces_spans_and_elides_blank_rows() {
+        let p = TuiPalette::morpheus();
+        let emblem = render_3d_morpheus_emblem(1.25, 80, 40, &p);
+        assert_eq!(emblem.len(), welcome_emblem_rows(40));
+        let total_spans: usize = emblem.iter().map(|l| l.spans.len()).sum();
+        assert!(
+            total_spans < 350,
+            "coalesced emblem must emit far fewer spans than 76*28=2128, got {total_spans}"
+        );
+        assert!(
+            emblem.iter().any(|l| l.spans.is_empty()),
+            "completely blank rows should emit zero-span Line::default()"
+        );
+    }
+
+    #[test]
+    fn prev_word_boundary_is_utf8_safe_on_multibyte_whitespace() {
+        let s = "hello\u{00a0}world";
+        let cut = prev_word_boundary(s);
+        assert!(s.is_char_boundary(cut));
+        assert_eq!(&s[cut..], "world");
+
+        let s2 = "alpha\u{3000}beta";
+        let cut2 = prev_word_boundary(s2);
+        assert!(s2.is_char_boundary(cut2));
+        assert_eq!(&s2[cut2..], "beta");
+    }
+
+    #[test]
+    fn wrapped_line_count_matches_ratatui_for_whitespace_only_lines() {
+        for raw in ["", "   ", "          ", "  hello  ", "a\tb"] {
+            let line = vec![Line::from(raw)];
+            let expected = Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(10);
+            assert_eq!(
+                wrapped_line_count(&line, 10),
+                expected,
+                "mismatch for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_live_markdown_matches_full_render() {
+        let p = TuiPalette::morpheus();
+        let full = "# Heading\n\nSome **bold** and `code` text.\n- item 1\n- item 2\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n> quote line\ntrailing partial";
+
+        let mut complete_lines = Vec::new();
+        let mut parsed_bytes = 0usize;
+        let mut in_code = false;
+        let mut tail_line: Option<Line<'static>> = None;
+
+        // Feed in small irregular chunks (including mid-line and multi-line chunks),
+        // mirroring `update_live_markdown_cache`.
+        let mut acc = String::new();
+        for chunk in full.as_bytes().chunks(7) {
+            acc.push_str(std::str::from_utf8(chunk).unwrap());
+            let remainder = &acc[parsed_bytes..];
+            let mut cursor = 0usize;
+            while let Some(nl_rel) = remainder[cursor..].find('\n') {
+                let line_end = cursor + nl_rel;
+                let raw = remainder[cursor..line_end].trim_end_matches('\r');
+                render_markdown_line(&mut complete_lines, &mut in_code, raw, &p);
+                cursor = line_end + 1;
+            }
+            parsed_bytes += cursor;
+            let tail = remainder[cursor..].trim_end_matches('\r');
+            if tail.is_empty() {
+                tail_line = None;
+            } else {
+                let mut tmp_in_code = in_code;
+                let mut tmp_lines = Vec::with_capacity(1);
+                render_markdown_line(&mut tmp_lines, &mut tmp_in_code, tail, &p);
+                tail_line = tmp_lines.into_iter().next();
+            }
+        }
+        if let Some(tail) = tail_line {
+            complete_lines.push(tail);
+        }
+
+        let mut expected = Vec::new();
+        render_markdown(&mut expected, full, &p);
+        assert_eq!(complete_lines, expected);
+    }
+
+    #[test]
+    fn orchestrator_team_slots_and_delegation_state_update_cleanly() {
+        let mut team = OrchestratorTeam::default();
+        assert_eq!(team.configured_count(), 0);
+        assert!(!team.delegation_active());
+        assert!(team.settings_summary().contains("unset"));
+
+        let sup = RoleBinding {
+            harness: "agy".into(),
+            model: "gemini-4-neon".into(),
+            model_tier: "frontier".into(),
+            provider: None,
+        };
+        team.set(TeamSlot::Supervisor, Some(sup));
+        assert_eq!(team.configured_count(), 1);
+        assert!(!team.delegation_active());
+        assert!(team.settings_summary().contains("supervisor only"));
+
+        let imp = RoleBinding {
+            harness: "codex".into(),
+            model: "gpt-5.4".into(),
+            model_tier: "frontier".into(),
+            provider: None,
+        };
+        team.set(TeamSlot::Implementer, Some(imp));
+        assert_eq!(team.configured_count(), 2);
+        assert!(team.delegation_active());
+        assert!(team.settings_summary().contains("2/3"));
+
+        team.set(TeamSlot::Implementer, None);
+        assert_eq!(team.configured_count(), 1);
+        assert!(!team.delegation_active());
+    }
+
+    #[test]
+    fn session_index_refresh_discovers_newly_created_morpheus_tab() {
+        let dir = std::env::temp_dir().join(format!("morpheus-idx-refresh-{}", new_req_id()));
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let host = "testhost";
+
+        let main_ledger = logs.join(format!("{host}-main.jsonl"));
+        std::fs::write(
+            &main_ledger,
+            "{\"seq\":1,\"recorded_at_unix_ms\":1000,\"kind\":\"RequestShaped\",\"request_id\":\"req_1\",\"harness\":\"agy\"}\n",
+        )
+        .unwrap();
+
+        let mut index = SessionIndex::start(&dir, host);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while index.scanning && Instant::now() < deadline {
+            index.poll(true);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            index
+                .sessions
+                .iter()
+                .any(|s| s.source == SessionSource::MorpheusTab && s.id == "main"),
+            "initial scan should discover main tab"
+        );
+
+        let new_ledger = logs.join(format!("{host}-tab-fresh.jsonl"));
+        std::fs::write(
+            &new_ledger,
+            "{\"seq\":1,\"recorded_at_unix_ms\":2000,\"kind\":\"RequestShaped\",\"request_id\":\"req_2\",\"harness\":\"agy\"}\n",
+        )
+        .unwrap();
+
+        index.refresh(&dir, host);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while index.scanning && Instant::now() < deadline {
+            index.poll(true);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            index
+                .sessions
+                .iter()
+                .any(|s| s.source == SessionSource::MorpheusTab && s.id == "tab-fresh"),
+            "refresh() must discover tabs created after startup without restarting Morpheus"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

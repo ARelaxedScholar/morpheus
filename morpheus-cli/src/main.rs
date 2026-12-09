@@ -7,6 +7,7 @@
 mod cli;
 mod commands;
 mod pane;
+mod pty_login;
 mod theme;
 mod tui;
 mod tui_theme;
