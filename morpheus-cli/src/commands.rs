@@ -1189,7 +1189,7 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     let allowed_tools: Vec<String> = profile
         .effective_toolset_names()
         .iter()
-        .filter(|tool| tool.as_str() != "dispatch")
+        .filter(|tool| !matches!(tool.as_str(), "dispatch" | "skills"))
         .filter(|tool| {
             builtin_harness
                 || role_may_write

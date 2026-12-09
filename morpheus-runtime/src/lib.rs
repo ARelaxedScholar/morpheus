@@ -25,6 +25,7 @@ pub mod plugins;
 pub mod profiles;
 pub mod providers;
 pub mod sessions;
+pub mod skills;
 pub mod trust;
 pub mod tools;
 
@@ -46,6 +47,7 @@ pub use barricade::{BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
 pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
 pub use handoff::{HandoffMessage, HandoffPacket};
+pub use skills::{Skill, SkillRegistry};
 pub use trust::{is_workspace_trusted, trust_workspace, trusted_workspaces, untrust_workspace};
 pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
 pub use ledger::{

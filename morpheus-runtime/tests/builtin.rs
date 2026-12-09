@@ -152,7 +152,15 @@ fn multi_turn_read_write_edit_bash_completes_and_keeps_the_ledger_valid() {
     assert_eq!(result.elided_bytes, 0);
     assert_eq!(
         result.tools,
-        vec!["read", "write", "edit", "bash", "edelweiss_verify"]
+        vec![
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "list_skills",
+            "load_skill",
+            "edelweiss_verify",
+        ]
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
@@ -212,9 +220,17 @@ fn freehand_off_vs_on_shrinks_tools_bytes_and_prefix_tokens() {
     .unwrap();
     assert_eq!(
         off.tools,
-        vec!["read", "write", "edit", "bash", "edelweiss_verify"]
+        vec![
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "list_skills",
+            "load_skill",
+            "edelweiss_verify",
+        ]
     );
-    assert_eq!(off.tools_count, 5);
+    assert_eq!(off.tools_count, 7);
 
     let mut on_ctx = context(
         &engine,

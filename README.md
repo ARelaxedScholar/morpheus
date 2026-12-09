@@ -51,6 +51,25 @@ Morpheus auto-discovers models from your local configs (`reasonix`, `pi`, `openc
 
 ---
 
+## Cross-harness skills
+
+Morpheus discovers Agent Skills from every harness root — `~/.agents/skills`,
+`~/.claude/skills`, `~/.pi/agent/skills` (including flat `*.md` skills),
+`~/.gemini/antigravity-cli/skills`, plugin skill dirs, and the workspace's
+`.agents/skills` / `.claude/skills`. `/skills [query]` lists them by name,
+source harness, and description.
+
+The built-in `morpheus` harness can use a skill that belongs to another
+harness: `list_skills` returns the catalog and `load_skill(name)` returns the
+`SKILL.md` body (frontmatter parsed, block descriptions included). The `skills`
+toolset is enabled for the default orchestrator, implementer, reviewer, and
+free roles; it is read-only and collapses away under Freehand.
+
+Native harnesses still see only their own skills; injecting a foreign skill
+into a native CLI/ACP prompt is the next phase.
+
+---
+
 ## Workspace trust
 
 A cloned repository is untrusted input. Repo-scoped configuration that can

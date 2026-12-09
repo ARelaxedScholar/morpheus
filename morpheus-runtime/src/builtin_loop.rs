@@ -19,6 +19,7 @@ use crate::ledger::{ElidedRef, LedgerRow, ShapeAccounting};
 use crate::memory::MemoryStore;
 use crate::plugins::{PluginFilterChain, PluginKind};
 use crate::profiles::{RoleProfile, PROMPT_SECTIONS};
+use crate::skills::SkillRegistry;
 use crate::providers::{
     decode_base64, ContentBlock, ImagePart, Message, MessageRole, Provider, ProviderRequest,
 };
@@ -648,7 +649,8 @@ impl<'a> LoopState<'a> {
         let has_filters = plugins.iter().any(|m| m.kind == PluginKind::Filter);
         let mut executor = ToolExecutor::new(engine.workspace(), engine.memory(), active.clone())
             .with_plugin_tools(plugins.clone())
-            .with_dispatch(request.dispatch.clone());
+            .with_dispatch(request.dispatch.clone())
+            .with_skills(SkillRegistry::discover_for(Some(engine.workspace())));
         if has_filters {
             executor = executor.with_filter(PluginFilterChain::from_manifests(
                 plugins,

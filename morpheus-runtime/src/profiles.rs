@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 /// Fixed toolset catalogue. Bit `i` is the `i`-th entry.
 pub const TOOLSETS: &[&str] = &[
-    "terminal", "file", "web", "search", "memory", "marks", "dispatch", "mcp",
+    "terminal", "file", "web", "search", "memory", "marks", "dispatch", "mcp", "skills",
 ];
 
 /// Fixed prompt-section catalogue. Bit `i` is the `i`-th entry.
@@ -332,6 +332,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
                 "marks".into(),
                 "file".into(),
                 "dispatch".into(),
+                "skills".into(),
             ],
             prompt_sections: vec![
                 "identity".into(),
@@ -364,7 +365,12 @@ pub fn default_profiles() -> Vec<RoleProfile> {
             provider: "deepseek".into(),
             model: "deepseek-v4.1-pro".into(),
             model_tier: ProfileModelTier::Frontier,
-            toolsets: vec!["terminal".into(), "file".into(), "memory".into()],
+            toolsets: vec![
+                "terminal".into(),
+                "file".into(),
+                "memory".into(),
+                "skills".into(),
+            ],
             prompt_sections: vec![
                 "identity".into(),
                 "tool_contract".into(),
@@ -398,7 +404,12 @@ pub fn default_profiles() -> Vec<RoleProfile> {
             provider: "anthropic".into(),
             model: "claude-opus".into(),
             model_tier: ProfileModelTier::Frontier,
-            toolsets: vec!["file".into(), "search".into(), "terminal".into()],
+            toolsets: vec![
+                "file".into(),
+                "search".into(),
+                "terminal".into(),
+                "skills".into(),
+            ],
             prompt_sections: vec![
                 "identity".into(),
                 "tool_contract".into(),
@@ -414,7 +425,12 @@ pub fn default_profiles() -> Vec<RoleProfile> {
             max_output_tokens: None,
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
-                toolsets: vec!["file".into(), "search".into(), "terminal".into()],
+                toolsets: vec![
+                "file".into(),
+                "search".into(),
+                "terminal".into(),
+                "skills".into(),
+            ],
                 prompt_sections: Vec::new(),
                 receipts: ReceiptsCfg::Full,
                 edg: EdgCfg::Off,
@@ -463,6 +479,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
                 "terminal".into(),
                 "memory".into(),
                 "marks".into(),
+                "skills".into(),
             ],
             prompt_sections: vec![
                 "identity".into(),
@@ -589,7 +606,8 @@ mod tests {
             &[
                 "file".to_string(),
                 "search".to_string(),
-                "terminal".to_string()
+                "terminal".to_string(),
+                "skills".to_string()
             ]
         );
         assert_eq!(
@@ -616,6 +634,7 @@ mod tests {
                 "terminal".to_string(),
                 "memory".to_string(),
                 "marks".to_string(),
+                "skills".to_string(),
             ]
         );
         assert_eq!(

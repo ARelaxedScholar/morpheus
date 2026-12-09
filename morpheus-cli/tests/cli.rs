@@ -208,10 +208,18 @@ fn builtin_dry_run_shows_four_tools_when_freehand_is_off() {
     assert!(value["base_url"].as_str().unwrap().contains("deepseek.com"));
     assert_eq!(
         value["tools"],
-        serde_json::json!(["read", "write", "edit", "bash", "edelweiss_verify"])
+        serde_json::json!([
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "list_skills",
+            "load_skill",
+            "edelweiss_verify"
+        ])
     );
-    assert_eq!(value["tools_count"], 5);
-    assert_eq!(value["request"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(value["tools_count"], 7);
+    assert_eq!(value["request"]["tools"].as_array().unwrap().len(), 7);
     assert_eq!(value["fuel"]["before"], 200);
     assert_eq!(value["fuel"]["after"], 199);
     assert!(value["prefix_tokens"].as_u64().unwrap() > 0);
@@ -398,7 +406,16 @@ fn builtin_handle_receipts_add_read_handle_to_the_shaped_surface() {
     let off = json_of(&off);
     assert_eq!(
         off["tools"],
-        serde_json::json!(["read", "write", "edit", "bash", "edelweiss_verify", "read_handle"])
+        serde_json::json!([
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "list_skills",
+            "load_skill",
+            "edelweiss_verify",
+            "read_handle"
+        ])
     );
 
     let on = run_json(

@@ -23,6 +23,7 @@ use crate::hash::sha256_hex;
 use crate::memory::MemoryStore;
 use crate::plugins::{active_plugin_tools, invoke_plugin_json, PluginManifest};
 use crate::profiles::{TOOLSETS, WORKSPACES};
+use crate::skills::SkillRegistry;
 use crate::providers::{detect_image_media_type, ImagePart, MAX_IMAGE_ATTACHMENT_BYTES};
 use morpheus_core::{FreehandMode, Grant, MarkState, PolicyAxes, ReceiptsMode};
 use serde::{Deserialize, Serialize};
@@ -284,6 +285,41 @@ fn dispatch_tool() -> ToolDefinition {
     )
 }
 
+fn list_skills_tool() -> ToolDefinition {
+    ToolDefinition::builtin(
+        "list_skills",
+        "List skills installed for any harness (name, source, description). Use load_skill(name) to read one.",
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Optional case-insensitive filter over name, description, or source harness."
+                }
+            },
+            "additionalProperties": false
+        }),
+    )
+}
+
+fn load_skill_tool() -> ToolDefinition {
+    ToolDefinition::builtin(
+        "load_skill",
+        "Load the full SKILL.md body for a skill discovered by list_skills, including skills installed for a different harness.",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Skill name exactly as reported by list_skills."
+                }
+            },
+            "required": ["name"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 fn edelweiss_verify_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "edelweiss_verify",
@@ -358,6 +394,11 @@ pub fn active_tools_with_plugins(
         if toolset_granted(grant.toolsets, "terminal") {
             tools.push(bash_tool());
         }
+    }
+    // Skills are read-only and stay out of the Freehand collapse.
+    if policy.freehand == FreehandMode::Off && toolset_granted(grant.toolsets, "skills") {
+        tools.push(list_skills_tool());
+        tools.push(load_skill_tool());
     }
     tools.push(edelweiss_verify_tool());
     // Dispatch is a supervisor-only surface. Keep it out of the Freehand
@@ -440,6 +481,7 @@ pub struct ToolExecutor<'a> {
     tools: Vec<ToolDefinition>,
     plugin_tools: Vec<PluginManifest>,
     dispatch: Option<DispatchConfig>,
+    skills: Option<SkillRegistry>,
     filter: Box<dyn OutputFilter + 'a>,
 }
 
@@ -457,6 +499,7 @@ impl<'a> ToolExecutor<'a> {
             tools,
             plugin_tools: Vec::new(),
             dispatch: None,
+            skills: None,
             filter: Box::new(PassThroughFilter),
         }
     }
@@ -471,6 +514,12 @@ impl<'a> ToolExecutor<'a> {
     /// Configure the bounded `dispatch` tool surface for an orchestrator.
     pub fn with_dispatch(mut self, dispatch: Option<DispatchConfig>) -> Self {
         self.dispatch = dispatch;
+        self
+    }
+
+    /// Attach the discovered cross-harness skill catalog.
+    pub fn with_skills(mut self, skills: SkillRegistry) -> Self {
+        self.skills = Some(skills);
         self
     }
 
@@ -512,6 +561,8 @@ impl<'a> ToolExecutor<'a> {
             "edit" => self.edit(&call.input).map(|(c, e)| (c, e, Vec::new())),
             "bash" => self.bash(&call.input).map(|(c, e)| (c, e, Vec::new())),
             "dispatch" => self.dispatch(&call.input),
+            "list_skills" => self.list_skills(&call.input),
+            "load_skill" => self.load_skill(&call.input),
             "edelweiss_verify" => self
                 .edelweiss_verify(&call.input)
                 .map(|(c, e)| (c, e, Vec::new())),
@@ -853,6 +904,55 @@ impl<'a> ToolExecutor<'a> {
             };
         }
         Ok((truncate_output(output), timed_out || !exit_ok))
+    }
+
+    fn list_skills(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
+        let registry = self.skills.as_ref().ok_or_else(|| {
+            RuntimeError::Tool("skills are not configured for this run".into())
+        })?;
+        let query = input.get("query").and_then(Value::as_str).unwrap_or("");
+        let lines = registry.catalog(query);
+        if lines.is_empty() {
+            let message = if query.trim().is_empty() {
+                "no skills discovered across the installed harnesses".to_string()
+            } else {
+                format!("no skills matched {:?}", query.trim())
+            };
+            return Ok((message, false, Vec::new()));
+        }
+        Ok((
+            format!(
+                "{}\n\n{} skills · load one with load_skill(name)",
+                lines.join("\n"),
+                lines.len()
+            ),
+            false,
+            Vec::new(),
+        ))
+    }
+
+    fn load_skill(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
+        let registry = self.skills.as_ref().ok_or_else(|| {
+            RuntimeError::Tool("skills are not configured for this run".into())
+        })?;
+        let name = required_str(input, "name")?;
+        let skill = registry.get(name).ok_or_else(|| {
+            RuntimeError::Tool(format!(
+                "unknown skill {name:?}; call list_skills to see the {} discovered skills",
+                registry.len()
+            ))
+        })?;
+        Ok((
+            format!(
+                "[SKILL {} · {} · sha256:{}]\n{}",
+                skill.name,
+                skill.source,
+                skill.sha256,
+                skill.body.trim_end()
+            ),
+            false,
+            Vec::new(),
+        ))
     }
 
     /// Run one configured team role as a bounded child `morpheus run` process.
@@ -1255,6 +1355,58 @@ mod tests {
         assert_eq!(tool_names(&tools), vec!["edelweiss_verify"]);
     }
 
+
+    #[test]
+    fn skills_tools_list_and_load_a_foreign_harness_skill() {
+        let root = crate::test_support::temp_dir("tools-skills");
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let skill_dir = home.join(".claude/skills/foreign-kit");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: foreign-kit\ndescription: Borrowed from claude\n---\nUse the foreign kit.\n",
+        )
+        .unwrap();
+
+        let memory = MemoryStore::open(&workspace).unwrap();
+        let tools = active_tools(
+            grant(crate::profiles::toolset_mask(&["skills".into()]).unwrap(), 10),
+            axes(FreehandMode::Off, 0, ReceiptsMode::Full),
+        );
+        assert!(tool_names(&tools).contains(&"list_skills".to_string()));
+        assert!(tool_names(&tools).contains(&"load_skill".to_string()));
+        let executor = ToolExecutor::new(&workspace, &memory, tools).with_skills(
+            SkillRegistry::discover(Some(&workspace), Some(&home)),
+        );
+
+        let listed = executor.execute(&ToolCall::new(
+            "s1",
+            "list_skills",
+            json!({"query": "claude"}),
+        ));
+        assert!(!listed.is_error, "{}", listed.content);
+        assert!(listed.content.contains("foreign-kit [claude]"));
+
+        let loaded = executor.execute(&ToolCall::new(
+            "s2",
+            "load_skill",
+            json!({"name": "foreign-kit"}),
+        ));
+        assert!(!loaded.is_error, "{}", loaded.content);
+        assert!(loaded.content.contains("Use the foreign kit."));
+
+        let missing = executor.execute(&ToolCall::new(
+            "s3",
+            "load_skill",
+            json!({"name": "nope"}),
+        ));
+        assert!(missing.is_error);
+        assert!(missing.content.contains("unknown skill"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn dispatch_tool_ships_only_with_the_dispatch_toolset() {
         let dispatch = toolset_mask(&["dispatch".into()]).unwrap();

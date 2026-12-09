@@ -11429,62 +11429,17 @@ fn discover_harness_commands(dir: &std::path::Path, harness: &str) -> Vec<(Strin
 }
 
 fn discover_installed_skills(dir: &std::path::Path) -> Vec<(String, String, String)> {
-    let mut roots: Vec<(PathBuf, &'static str)> = vec![
-        (dir.join(".agents").join("skills"), "workspace"),
-        (dir.join(".claude").join("skills"), "workspace"),
-    ];
-    if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(home);
-        roots.push((h.join(".agents").join("skills"), "agents"));
-        roots.push((h.join(".claude").join("skills"), "claude"));
-        roots.push((h.join(".pi").join("agent").join("skills"), "pi"));
-        roots.push((h.join(".gemini").join("antigravity-cli").join("skills"), "agy"));
-        roots.push((h.join(".gemini").join("antigravity-cli").join("builtin").join("skills"), "agy"));
-        let plugins_dir = h.join(".gemini").join("config").join("plugins");
-        if let Ok(plugins) = std::fs::read_dir(&plugins_dir) {
-            for p in plugins.flatten() {
-                let sdir = p.path().join("skills");
-                if sdir.is_dir() {
-                    roots.push((sdir, "agy-plugin"));
-                }
-            }
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for (root, src) in roots {
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let skill_md = path.join("SKILL.md");
-            if !skill_md.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
-                continue;
-            };
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            let desc = std::fs::read_to_string(&skill_md)
-                .ok()
-                .and_then(|raw| {
-                    raw.lines()
-                        .take(30)
-                        .find_map(|l| l.trim().strip_prefix("description:"))
-                        .map(|d| d.trim().trim_matches('"').trim_matches('\'').chars().take(72).collect::<String>())
-                })
-                .unwrap_or_default();
-            out.push((name, desc, src.to_string()));
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    morpheus_runtime::SkillRegistry::discover_for(Some(dir))
+        .skills()
+        .iter()
+        .map(|skill| {
+            (
+                skill.name.clone(),
+                skill.description.clone(),
+                skill.source.clone(),
+            )
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
