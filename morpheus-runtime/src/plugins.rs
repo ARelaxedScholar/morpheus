@@ -78,6 +78,10 @@ pub struct PluginManifest {
     /// JSON Schema for the tool's arguments, when it is a tool plugin.
     #[serde(default)]
     pub parameters: Option<Value>,
+    /// Optional list of `/profile` names where this plugin is active.
+    /// Empty means active in every profile.
+    #[serde(default)]
+    pub profiles: Vec<String>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
 }
@@ -91,6 +95,15 @@ impl PluginManifest {
     pub fn effective_timeout_ms(&self) -> u64 {
         self.timeout_ms.clamp(1, MAX_PLUGIN_TIMEOUT_MS)
     }
+
+    /// True when this plugin applies to `profile_name` (empty `profiles`
+    /// matches every profile).
+    pub fn matches_profile(&self, profile_name: Option<&str>) -> bool {
+        if self.profiles.is_empty() {
+            return true;
+        }
+        profile_name.is_some_and(|active| self.profiles.iter().any(|p| p == active))
+    }
 }
 
 /// Discover manifests for a workspace.
@@ -102,19 +115,55 @@ impl PluginManifest {
 /// invalid TOML are ignored.
 pub fn discover_plugins(workspace_dir: &Path) -> Vec<PluginManifest> {
     let user_dir = user_plugin_dir();
-    discover_plugins_in(workspace_dir, user_dir.as_deref())
+    discover_plugins_in(workspace_dir, workspace_dir, user_dir.as_deref(), None)
 }
 
-fn discover_plugins_in(workspace_dir: &Path, user_dir: Option<&Path>) -> Vec<PluginManifest> {
+/// Discover manifests scoped to a specific workspace, profile `state_dir`, and
+/// optional `/profile` name.
+///
+/// Precedence (highest wins on `name` collision):
+/// 1. `<state_dir>/.morpheus/plugins/*.toml` (when isolated from workspace)
+/// 2. `<workspace_dir>/.morpheus/plugins/*.toml`
+/// 3. `~/.config/morpheus/plugins/*.toml`
+///
+/// Any manifest declaring a non-empty `profiles = [...]` list is included only
+/// when `profile_name` matches.
+pub fn discover_plugins_for_profile(
+    workspace_dir: &Path,
+    state_dir: &Path,
+    profile_name: Option<&str>,
+) -> Vec<PluginManifest> {
+    let user_dir = user_plugin_dir();
+    discover_plugins_in(workspace_dir, state_dir, user_dir.as_deref(), profile_name)
+}
+
+fn discover_plugins_in(
+    workspace_dir: &Path,
+    state_dir: &Path,
+    user_dir: Option<&Path>,
+    profile_name: Option<&str>,
+) -> Vec<PluginManifest> {
     let mut by_name: BTreeMap<String, PluginManifest> = BTreeMap::new();
     if let Some(user_dir) = user_dir {
         for manifest in manifests_in_dir(user_dir) {
-            by_name.insert(manifest.name.clone(), manifest);
+            if manifest.matches_profile(profile_name) {
+                by_name.insert(manifest.name.clone(), manifest);
+            }
         }
     }
     let workspace_plugins = workspace_dir.join(".morpheus").join("plugins");
     for manifest in manifests_in_dir(&workspace_plugins) {
-        by_name.insert(manifest.name.clone(), manifest);
+        if manifest.matches_profile(profile_name) {
+            by_name.insert(manifest.name.clone(), manifest);
+        }
+    }
+    if state_dir != workspace_dir {
+        let profile_plugins = state_dir.join(".morpheus").join("plugins");
+        for manifest in manifests_in_dir(&profile_plugins) {
+            if manifest.matches_profile(profile_name) {
+                by_name.insert(manifest.name.clone(), manifest);
+            }
+        }
     }
     by_name.into_values().collect()
 }
@@ -582,6 +631,7 @@ mod tests {
             description: String::new(),
             toolset: toolset.map(str::to_string),
             parameters: None,
+            profiles: Vec::new(),
             timeout_ms: DEFAULT_PLUGIN_TIMEOUT_MS,
         }
     }
@@ -871,7 +921,7 @@ printf '{"output":"%s!!!"}\n' "$upper"
         )
         .unwrap();
 
-        let discovered = discover_plugins_in(&workspace, Some(&user));
+        let discovered = discover_plugins_in(&workspace, &workspace, Some(&user), None);
         assert_eq!(discovered.len(), 2);
         let shout = discovered
             .iter()
@@ -885,6 +935,31 @@ printf '{"output":"%s!!!"}\n' "$upper"
         assert_eq!(defaults.timeout_ms, DEFAULT_PLUGIN_TIMEOUT_MS);
         assert_eq!(defaults.parameters, Some(json!({ "type": "object" })));
         assert!(discovered.iter().all(|manifest| manifest.name != "broken"));
+
+        // Profile-scoped manifests activate only for matching profiles and
+        // profile state_dir plugins override workspace plugins.
+        let profile_state = root.join("profile-hashmal");
+        let profile_plugins = profile_state.join(".morpheus").join("plugins");
+        std::fs::create_dir_all(&profile_plugins).unwrap();
+        std::fs::write(
+            workspace_plugins.join("hashmal_rpc.toml"),
+            "name = \"hashmal_rpc\"\nkind = \"tool\"\ncommand = \"hashmal\"\ntoolset = \"terminal\"\nprofiles = [\"hashmal\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            profile_plugins.join("only_in_profile.toml"),
+            "name = \"only_in_profile\"\nkind = \"filter\"\ncommand = \"cat\"\n",
+        )
+        .unwrap();
+
+        let for_default = discover_plugins_in(&workspace, &workspace, Some(&user), Some("default"));
+        assert!(for_default.iter().all(|m| m.name != "hashmal_rpc"));
+        assert!(for_default.iter().all(|m| m.name != "only_in_profile"));
+
+        let for_hashmal =
+            discover_plugins_in(&workspace, &profile_state, Some(&user), Some("hashmal"));
+        assert!(for_hashmal.iter().any(|m| m.name == "hashmal_rpc"));
+        assert!(for_hashmal.iter().any(|m| m.name == "only_in_profile"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
