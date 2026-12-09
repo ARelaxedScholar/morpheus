@@ -12100,8 +12100,7 @@ fn discover_harness_commands(dir: &std::path::Path, harness: &str) -> Vec<(Strin
                 continue;
             }
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                let first_line = std::fs::read_to_string(&path)
-                    .ok()
+                let first_line = read_file_head_utf8(&path, 4096)
                     .and_then(|s| {
                         s.lines()
                             .find(|l| !l.trim().is_empty() && !l.trim().starts_with("---"))
@@ -12113,6 +12112,14 @@ fn discover_harness_commands(dir: &std::path::Path, harness: &str) -> Vec<(Strin
         }
     }
     cmds
+}
+
+fn read_file_head_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn discover_installed_skills(dir: &std::path::Path) -> Vec<(String, String, String)> {

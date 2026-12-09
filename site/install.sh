@@ -90,7 +90,7 @@ main() {
       ;;
   esac
 
-  printf '\nRun \033[1;36mmorpheus\033[0m to launch the control pane, or \033[1;36mmorpheus /auth\033[0m to manage harness accounts.\n'
+  printf '\nRun \033[1;36mmorpheus\033[0m to launch the control pane (use \033[1;36m/auth\033[0m inside to manage accounts), or \033[1;36mmorpheus status\033[0m to inspect your setup.\n'
 }
 
 main "$@"
