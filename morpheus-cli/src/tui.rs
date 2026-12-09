@@ -2425,13 +2425,14 @@ fn execute_worker(
         let warm_label = if needs_spawn { "cold->warm" } else { "warm" };
         if needs_spawn {
             let (program, args): (&str, Vec<String>) = if spec.name == "reasonix" {
-                if ctx.model.is_empty() {
-                    ("reasonix", vec!["acp".into()])
-                } else {
-                    ("reasonix", vec!["acp".into(), "--model".into(), ctx.model.clone()])
+                let mut a = vec!["acp".into(), "-permission-mode".into(), "auto".into()];
+                if !ctx.model.is_empty() {
+                    a.push("-model".into());
+                    a.push(ctx.model.clone());
                 }
+                ("reasonix", a)
             } else {
-                ("agy", vec!["acp".into()])
+                ("agy", vec!["acp".into(), "--dangerously-skip-permissions".into()])
             };
             match AcpSession::spawn(program, &args, dir) {
                 Ok(session) => {
@@ -2449,12 +2450,18 @@ fn execute_worker(
             return WorkerResult::Error("warm acp session unavailable".into());
         };
         let mut agy_model_note: Option<&'static str> = None;
-        if spec.name == "agy"
-            && needs_spawn
-            && !ctx.model.is_empty()
-            && !warm.session.set_model(&ctx.model)
-        {
-            agy_model_note = Some("model:agy-default");
+        if spec.name == "agy" && !ctx.model.is_empty() {
+            let switched = if let Some(lvl) = ctx.thinking_effort.as_deref() {
+                let with_effort = format!("{}-{lvl}", ctx.model);
+                warm.session.set_model(&with_effort) || warm.session.set_model(&ctx.model)
+            } else if needs_spawn {
+                warm.session.set_model(&ctx.model)
+            } else {
+                true
+            };
+            if !switched {
+                agy_model_note = Some("model:agy-default");
+            }
         }
         let stream_tx = tx.clone();
         match warm.session.prompt_streaming(prompt, |chunk| {
@@ -3777,7 +3784,7 @@ fn harness_supports_freehand_in_tui(harness: &str) -> bool {
 }
 
 fn harness_supports_thinking_in_tui(harness: &str) -> bool {
-    matches!(harness, "morpheus" | "builtin" | "pi" | "claude" | "codex" | "opencode")
+    matches!(harness, "morpheus" | "builtin" | "pi" | "claude" | "codex" | "opencode" | "agy")
 }
 
 fn extract_cli_session_id(line: &str) -> Option<String> {
