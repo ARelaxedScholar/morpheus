@@ -18,14 +18,14 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use morpheus_core::{
-    AdapterTier, BudgetMeterMode, EdgMode, FreehandMode, Grant, MarkState, ModelTier,
+    AdapterTier, BudgetMeterMode, EdgMode, FreehandMode, Grant, MarkState, ModelTier, PolicyAxes,
     ReceiptsMode, RefusalReason,
 };
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
 };
 use morpheus_runtime::models::{default_model_for_harness, discover_models_for_harness};
-use morpheus_runtime::profiles::workspace_mask;
+use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::sessions::{
     discover_resumable_sessions_streaming, resume_foreign_session, ResumableSession, SessionSource,
@@ -40,8 +40,10 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use std::io;
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -307,6 +309,7 @@ struct ToolPill {
 
 enum WorkerMsg {
     BuiltinEvent(BuiltinEvent),
+    Status(String),
     TextChunk(String),
     ThoughtChunk(String),
     ToolStart { tool: String, summary: String },
@@ -369,6 +372,7 @@ impl Drop for TerminalGuard {
     }
 }
 
+#[derive(Clone)]
 struct ModelChoice {
     harness: String,
     adapter_tier: AdapterTier,
@@ -384,16 +388,27 @@ impl ModelChoice {
     }
 }
 
-struct ModelPicker {
-    all: Vec<ModelChoice>,
-    harnesses: Vec<String>,
-    harness_filter: Option<usize>,
-    query: String,
-    selected: usize,
+type ModelCatalogData = (Vec<ModelChoice>, Vec<String>);
+
+#[derive(Clone)]
+struct ModelCatalog {
+    cache: Arc<Mutex<Option<ModelCatalogData>>>,
 }
 
-impl ModelPicker {
-    fn open(initial_query: String) -> Self {
+impl ModelCatalog {
+    fn start() -> Self {
+        let cache = Arc::new(Mutex::new(None));
+        let bg = Arc::clone(&cache);
+        std::thread::spawn(move || {
+            let built = Self::discover_sync();
+            if let Ok(mut g) = bg.lock() {
+                *g = Some(built);
+            }
+        });
+        Self { cache }
+    }
+
+    fn discover_sync() -> (Vec<ModelChoice>, Vec<String>) {
         let mut all = Vec::new();
         let mut harnesses = Vec::new();
         for spec in HARNESS_REGISTRY {
@@ -416,6 +431,61 @@ impl ModelPicker {
                 });
             }
         }
+        (all, harnesses)
+    }
+
+    fn snapshot(&self) -> (Vec<ModelChoice>, Vec<String>) {
+        if let Ok(g) = self.cache.lock() {
+            if let Some(cached) = g.as_ref() {
+                return cached.clone();
+            }
+        }
+        let built = Self::discover_sync();
+        if let Ok(mut g) = self.cache.lock() {
+            *g = Some(built.clone());
+        }
+        built
+    }
+
+    fn models_for_harness(&self, harness: &str) -> Vec<String> {
+        if let Ok(g) = self.cache.lock() {
+            if let Some((all, _)) = g.as_ref() {
+                return all
+                    .iter()
+                    .filter(|c| c.harness == harness)
+                    .map(|c| c.model_id.clone())
+                    .collect();
+            }
+        }
+        discover_models_for_harness(harness)
+            .into_iter()
+            .map(|m| m.id)
+            .collect()
+    }
+}
+
+#[derive(Clone, Default)]
+struct InspectorSnapshot {
+    axes: Option<PolicyAxes>,
+    grant: Option<Grant>,
+    barricade: bool,
+    chain_ok: bool,
+    row_count: usize,
+    recent_rows: Vec<(u64, RowKind)>,
+    models: Vec<String>,
+}
+
+struct ModelPicker {
+    all: Vec<ModelChoice>,
+    harnesses: Vec<String>,
+    harness_filter: Option<usize>,
+    query: String,
+    selected: usize,
+}
+
+impl ModelPicker {
+    fn open_from(catalog: &ModelCatalog, initial_query: String) -> Self {
+        let (all, harnesses) = catalog.snapshot();
         Self {
             all,
             harnesses,
@@ -700,6 +770,10 @@ struct TuiState {
     provider: Option<String>,
     base_url: Option<String>,
     freehand_override: Option<FreehandMode>,
+    profile_freehand: FreehandMode,
+    cached_profiles: Vec<RoleProfile>,
+    model_catalog: ModelCatalog,
+    inspector: InspectorSnapshot,
     naked_mode: bool,
     naked_archive: bool,
     thinking_level: Option<String>,
@@ -717,6 +791,8 @@ struct TuiState {
     adapter_tier: AdapterTier,
     mark: MarkState,
     entries: Vec<EntryKind>,
+    rendered_entries: Vec<Vec<Line<'static>>>,
+    queued_prompts: VecDeque<String>,
     live_tools: Vec<ToolPill>,
     live_text: String,
     live_thought: String,
@@ -808,7 +884,7 @@ impl TuiState {
             (discovered.id, discovered.tier)
         } else {
             let tier = profile.model_tier();
-            (profile.model, tier)
+            (profile.model.clone(), tier)
         };
         let freehand_override = prefs.freehand.map(|on| {
             if on {
@@ -822,6 +898,12 @@ impl TuiState {
         let thinking_level = prefs.thinking;
         let host = crate::sanitize_segment(&crate::host_name(), "local");
         let session_index = SessionIndex::start(&app.dir, &host);
+        let model_catalog = ModelCatalog::start();
+        let cached_profiles = engine.profiles().to_vec();
+        let profile_freehand = profile
+            .policy_axes()
+            .map(|a| a.freehand)
+            .unwrap_or(FreehandMode::Off);
         let mut state = Self {
             dir: app.dir.clone(),
             host,
@@ -832,6 +914,10 @@ impl TuiState {
             provider,
             base_url,
             freehand_override,
+            profile_freehand,
+            cached_profiles,
+            model_catalog,
+            inspector: InspectorSnapshot::default(),
             naked_mode,
             naked_archive,
             thinking_level,
@@ -849,6 +935,8 @@ impl TuiState {
             adapter_tier: spec.tier,
             mark,
             entries: Vec::new(),
+            rendered_entries: Vec::new(),
+            queued_prompts: VecDeque::new(),
             live_tools: Vec::new(),
             live_text: String::new(),
             live_thought: String::new(),
@@ -880,26 +968,17 @@ impl TuiState {
     }
 
     fn effective_freehand(&self) -> FreehandMode {
-        if let Some(fh) = self.freehand_override {
-            return fh;
-        }
-        self.open_engine()
-            .ok()
-            .and_then(|e| e.profile(&self.role).ok().and_then(|p| p.policy_axes().ok()))
-            .map(|a| a.freehand)
-            .unwrap_or(FreehandMode::Off)
+        self.freehand_override.unwrap_or(self.profile_freehand)
     }
 
     fn cycle_role(&mut self) {
-        let Ok(engine) = self.open_engine() else {
-            return;
-        };
         // Only cycle interactive LLM roles; `verifier` is a non-LLM
         // deterministic Mark runner invoked via `/verify`.
-        let profiles: Vec<_> = engine
-            .profiles()
+        let profiles: Vec<_> = self
+            .cached_profiles
             .iter()
             .filter(|p| p.role != "verifier")
+            .cloned()
             .collect();
         if profiles.is_empty() {
             return;
@@ -908,11 +987,18 @@ impl TuiState {
             .iter()
             .position(|p| p.role == self.role)
             .unwrap_or(0);
-        let next = profiles[(cur_idx + 1) % profiles.len()];
+        let next = &profiles[(cur_idx + 1) % profiles.len()];
         self.role = next.role.clone();
         self.max_fuel = next.max_fuel;
         self.fuel = next.max_fuel;
+        self.profile_freehand = next
+            .policy_axes()
+            .map(|a| a.freehand)
+            .unwrap_or(FreehandMode::Off);
         self.save_prefs();
+        if self.show_inspector {
+            self.refresh_meta();
+        }
         let tools = next.effective_toolset_names().join(", ");
         let bar = if next.barricade { " · barricaded" } else { "" };
         self.role_toast = Some(format!(
@@ -925,17 +1011,44 @@ impl TuiState {
 
     fn refresh_meta(&mut self) {
         if let Ok(engine) = self.open_engine() {
+            self.cached_profiles = engine.profiles().to_vec();
+            let mut snap = InspectorSnapshot::default();
             if let Ok(profile) = engine.profile(&self.role) {
                 self.max_fuel = profile.max_fuel;
                 if self.fuel > self.max_fuel {
                     self.fuel = self.max_fuel;
                 }
+                let axes = profile.policy_axes().ok();
+                self.profile_freehand = axes
+                    .as_ref()
+                    .map(|a| a.freehand)
+                    .unwrap_or(FreehandMode::Off);
+                snap.axes = axes;
+                snap.barricade = profile.barricade;
+                snap.grant = workspace_mask(&profile.workspaces).ok().and_then(|wm| {
+                    engine
+                        .grant_for_role(engine.operator_grant(), &self.role, self.model_tier, wm)
+                        .ok()
+                });
             }
             if let Ok(spec) = adapter_for(&self.harness) {
                 self.adapter_tier = spec.tier;
             }
             if let Ok(mark) = engine.latest_mark_state() {
                 self.mark = mark;
+            }
+            if self.show_inspector {
+                snap.chain_ok = engine.ledger().verify_chain().is_ok();
+                let rows = engine.ledger().rows().unwrap_or_default();
+                snap.row_count = rows.len();
+                snap.recent_rows = rows
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .map(|r| (r.seq, r.kind))
+                    .collect();
+                snap.models = self.model_catalog.models_for_harness(&self.harness);
+                self.inspector = snap;
             }
         }
     }
@@ -945,7 +1058,26 @@ impl TuiState {
     }
 
     fn push_entry(&mut self, entry: EntryKind) {
+        let mut rendered = Vec::new();
+        render_entry(&mut rendered, &entry, &self.palette);
+        self.rendered_entries.push(rendered);
         self.entries.push(entry);
+        self.auto_scroll = true;
+    }
+
+    fn rebuild_rendered_entries(&mut self) {
+        self.rendered_entries.clear();
+        for entry in &self.entries {
+            let mut rendered = Vec::new();
+            render_entry(&mut rendered, entry, &self.palette);
+            self.rendered_entries.push(rendered);
+        }
+    }
+
+    fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.rendered_entries.clear();
+        self.scroll = 0;
         self.auto_scroll = true;
     }
 
@@ -1270,6 +1402,9 @@ impl TuiState {
                         }
                         BuiltinEvent::AssistantText { .. } | BuiltinEvent::Refused { .. } => {}
                     },
+                    Ok(WorkerMsg::Status(status)) => {
+                        self.live_status = Some(status);
+                    }
                     Ok(WorkerMsg::TextChunk(chunk)) => {
                         self.live_text.push_str(&chunk);
                         self.live_status = Some("streaming".into());
@@ -1365,6 +1500,9 @@ impl TuiState {
                 }
             }
             self.refresh_meta();
+            if let Some(next_prompt) = self.queued_prompts.pop_front() {
+                self.dispatch_prompt(next_prompt);
+            }
         } else if disconnected {
             self.worker_rx = None;
             self.busy_since = None;
@@ -1392,11 +1530,11 @@ impl TuiState {
         } else if let Some(shell_cmd) = raw.strip_prefix('!') {
             self.run_shell_passthrough(shell_cmd.trim());
         } else if self.is_busy() {
-            self.push_system(
-                "busy",
-                "a request is already running; press Esc to cancel it first",
-                SystemTone::Warning,
-            );
+            self.queued_prompts.push_back(raw);
+            self.role_toast = Some(format!(
+                "queued ({}) · will dispatch automatically when current turn finishes",
+                self.queued_prompts.len()
+            ));
         } else {
             self.dispatch_prompt(raw);
         }
@@ -1412,9 +1550,7 @@ impl TuiState {
                 self.should_quit = true;
             }
             "clear" => {
-                self.entries.clear();
-                self.scroll = 0;
-                self.auto_scroll = true;
+                self.clear_entries();
                 self.reset_cli_session();
             }
             "inspect" | "inspector" => {
@@ -1423,6 +1559,9 @@ impl TuiState {
                     Some("off") => false,
                     _ => !self.show_inspector,
                 };
+                if self.show_inspector {
+                    self.refresh_meta();
+                }
             }
             "dry-run" | "dry" => {
                 self.dry_run = match rest.first().copied() {
@@ -1446,6 +1585,7 @@ impl TuiState {
                         Ok(palette) => {
                             let loaded = palette.name.clone();
                             self.palette = palette;
+                            self.rebuild_rendered_entries();
                             self.save_prefs();
                             self.push_system(
                                 "theme",
@@ -1472,7 +1612,7 @@ impl TuiState {
             }
             "model" | "models" => {
                 let query = rest.join(" ");
-                let picker = ModelPicker::open(query.clone());
+                let picker = ModelPicker::open_from(&self.model_catalog, query.clone());
                 if !query.is_empty() {
                     let matches = picker.filtered();
                     if let Some(exact) = matches
@@ -1996,47 +2136,99 @@ impl TuiState {
 
     fn run_shell_passthrough(&mut self, cmd: &str) {
         if cmd.is_empty() {
-            self.push_system("usage", "!<shell command>  run a command directly in the workspace", SystemTone::Warning);
+            self.push_system(
+                "usage",
+                "!<shell command>  run a command directly in the workspace",
+                SystemTone::Warning,
+            );
             return;
         }
-        let started = Instant::now();
-        match std::process::Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(&self.dir)
-            .output()
-        {
-            Ok(out) => {
-                let elapsed = started.elapsed().as_secs_f64();
-                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if !stderr.trim().is_empty() {
-                    if !combined.is_empty() && !combined.ends_with('\n') {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&stderr);
-                }
-                let body = if combined.trim().is_empty() {
-                    "(no output)".to_string()
-                } else {
-                    combined.trim_end().to_string()
-                };
-                let ok = out.status.success();
-                let status = match out.status.code() {
-                    Some(0) => format!("ok · {elapsed:.2}s"),
-                    Some(code) => format!("exit {code} · {elapsed:.2}s"),
-                    None => format!("terminated · {elapsed:.2}s"),
-                };
-                self.push_system(
-                    format!("$ {cmd}  ({status})"),
-                    body,
-                    if ok { SystemTone::Accent } else { SystemTone::Error },
-                );
-            }
-            Err(err) => {
-                self.push_system(format!("$ {cmd}"), err.to_string(), SystemTone::Error);
-            }
+        if self.is_busy() {
+            self.push_system(
+                "busy",
+                "a request is already running; press Esc to cancel it first",
+                SystemTone::Warning,
+            );
+            return;
         }
+        let (tx, rx) = mpsc::channel();
+        self.worker_rx = Some(rx);
+        self.busy_since = Some(Instant::now());
+        self.live_tools.clear();
+        self.live_text.clear();
+        self.live_thought.clear();
+        self.live_status = Some(format!("$ {cmd}"));
+
+        let dir = self.dir.clone();
+        let cmd_owned = cmd.to_string();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut child = match Command::new("sh")
+                .arg("-c")
+                .arg(&cmd_owned)
+                .current_dir(&dir)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Error(
+                        format!("$ {cmd_owned}: {err}"),
+                    ))));
+                    return;
+                }
+            };
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let err_tx = tx.clone();
+            let err_thread = std::thread::spawn(move || {
+                let mut err_buf = String::new();
+                if let Some(s) = stderr {
+                    for line in BufReader::new(s).lines().map_while(Result::ok) {
+                        err_buf.push_str(&line);
+                        err_buf.push('\n');
+                        let _ = err_tx.send(WorkerMsg::TextChunk(format!("{line}\n")));
+                    }
+                }
+                err_buf
+            });
+            let mut out_buf = String::new();
+            if let Some(s) = stdout {
+                for line in BufReader::new(s).lines().map_while(Result::ok) {
+                    out_buf.push_str(&line);
+                    out_buf.push('\n');
+                    let _ = tx.send(WorkerMsg::TextChunk(format!("{line}\n")));
+                }
+            }
+            let status_code = child.wait().ok().and_then(|s| s.code());
+            let err_buf = err_thread.join().unwrap_or_default();
+            let elapsed = started.elapsed().as_secs_f64();
+            let mut combined = out_buf;
+            if !err_buf.trim().is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&err_buf);
+            }
+            let body = if combined.trim().is_empty() {
+                "(no output)".to_string()
+            } else {
+                combined.trim_end().to_string()
+            };
+            let footer = match status_code {
+                Some(0) => format!("ok · {elapsed:.2}s"),
+                Some(code) => format!("exit {code} · {elapsed:.2}s"),
+                None => format!("terminated · {elapsed:.2}s"),
+            };
+            let _ = tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+                harness: format!("$ {cmd_owned}"),
+                text: body,
+                tools: Vec::new(),
+                footer,
+                next_fuel: None,
+            })));
+        });
     }
 
     fn apply_model_choice(&mut self, choice: ModelChoice) {
@@ -2121,9 +2313,7 @@ impl TuiState {
     fn apply_resume_session(&mut self, session: ResumableSession) {
         if session.source == SessionSource::MorpheusTab {
             self.tab = session.id.clone();
-            self.entries.clear();
-            self.scroll = 0;
-            self.auto_scroll = true;
+            self.clear_entries();
             self.reset_cli_session();
             self.refresh_meta();
             let summary = if let Ok(engine) = self.open_engine() {
@@ -2516,6 +2706,7 @@ fn execute_worker(
         };
         let warm_label = if needs_spawn { "cold->warm" } else { "warm" };
         if needs_spawn {
+            let _ = tx.send(WorkerMsg::Status(format!("warming {} acp…", spec.name)));
             let (program, args): (&str, Vec<String>) = if spec.name == "reasonix" {
                 let mut a = vec!["acp".into(), "-permission-mode".into(), "auto".into()];
                 if !ctx.model.is_empty() {
@@ -2559,6 +2750,7 @@ fn execute_worker(
             }
         }
         let stream_tx = tx.clone();
+        let _ = tx.send(WorkerMsg::Status(format!("{} thinking…", spec.name)));
         match warm.session.prompt_events(prompt, |ev| match ev {
             AcpEvent::Text(chunk) => {
                 let _ = stream_tx.send(WorkerMsg::TextChunk(chunk));
@@ -2622,6 +2814,7 @@ fn execute_worker(
     let stream_tx = tx.clone();
     let sid_store = Arc::clone(&cli_session);
     let harness_owned = spec.name.to_string();
+    let _ = tx.send(WorkerMsg::Status(format!("running {}…", spec.name)));
     match engine.run_native_cli_streaming(
         &ctx,
         grant,
@@ -2635,6 +2828,9 @@ fn execute_worker(
                 if let Ok(mut g) = sid_store.lock() {
                     *g = Some((harness_owned.clone(), sid));
                 }
+            }
+            for ev in extract_cli_live_events(line) {
+                let _ = stream_tx.send(ev);
             }
             let piece = theme::normalize_harness_output(&harness_owned, line);
             if !piece.is_empty() {
@@ -2701,28 +2897,53 @@ pub fn run(
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
+    let mut dirty = true;
     while !state.should_quit {
         if state.should_suspend {
             state.should_suspend = false;
             suspend_terminal(&mut terminal)?;
+            dirty = true;
         }
 
+        let prev_busy = state.is_busy();
+        let prev_len = state.entries.len();
+        let prev_live_len = state.live_text.len() + state.live_thought.len() + state.live_tools.len();
         state.poll_worker();
+        let prev_sessions = state.session_index.sessions.len();
         state.session_index.poll();
         if let Some(picker) = state.resume_picker.as_mut() {
             picker.clamp_selection(&state.session_index.sessions);
         }
-        state.tick = state.tick.wrapping_add(1);
+        if state.is_busy() != prev_busy
+            || state.entries.len() != prev_len
+            || (state.live_text.len() + state.live_thought.len() + state.live_tools.len()) != prev_live_len
+            || state.session_index.sessions.len() != prev_sessions
+        {
+            dirty = true;
+        }
 
-        terminal.draw(|frame| draw(frame, &mut state))?;
+        let animating = state.entries.is_empty()
+            || state.is_busy()
+            || (state.resume_picker.is_some() && state.session_index.scanning);
+        if animating {
+            state.tick = state.tick.wrapping_add(1);
+            dirty = true;
+        }
 
-        if event::poll(Duration::from_millis(33))? {
+        if dirty {
+            terminal.draw(|frame| draw(frame, &mut state))?;
+            dirty = false;
+        }
+
+        let poll_ms = if animating { 33 } else { 250 };
+        if event::poll(Duration::from_millis(poll_ms))? {
             // Drain all pending input/paste events in one batch so fast typing
-            // and large pastes never lag behind the 30fps render timer.
+            // and large pastes never lag behind the render timer.
             loop {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         handle_key(&mut state, key);
+                        dirty = true;
                     }
                     Event::Paste(text) => {
                         if let Some(picker) = state.model_picker.as_mut() {
@@ -2736,6 +2957,10 @@ pub fn run(
                         } else {
                             state.handle_paste(text);
                         }
+                        dirty = true;
+                    }
+                    Event::Resize(_, _) => {
+                        dirty = true;
                     }
                     _ => {}
                 }
@@ -2767,7 +2992,7 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
     if ctrl {
         match key.code {
             KeyCode::Char('p') => {
-                state.model_picker = Some(ModelPicker::open(String::new()));
+                state.model_picker = Some(ModelPicker::open_from(&state.model_catalog, String::new()));
                 return;
             }
             KeyCode::Char('z') => {
@@ -2782,6 +3007,7 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                     state.live_text.clear();
                     state.live_thought.clear();
                     state.live_tools.clear();
+                    state.queued_prompts.clear();
                     state.push_system("cancelled", "detached active request", SystemTone::Warning);
                 } else {
                     state.should_quit = true;
@@ -2790,6 +3016,9 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
             }
             KeyCode::Char('i') => {
                 state.show_inspector = !state.show_inspector;
+                if state.show_inspector {
+                    state.refresh_meta();
+                }
                 return;
             }
             KeyCode::Char('l') => {
@@ -2866,6 +3095,7 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.live_text.clear();
                 state.live_thought.clear();
                 state.live_tools.clear();
+                state.queued_prompts.clear();
                 state.push_system("cancelled", "detached active request", SystemTone::Warning);
             } else if state.role_toast.is_some() {
                 state.role_toast = None;
@@ -2893,7 +3123,8 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                         if *cmd == "/model" {
                             state.input.clear();
                             state.cursor = 0;
-                            state.model_picker = Some(ModelPicker::open(String::new()));
+                            state.model_picker =
+                                Some(ModelPicker::open_from(&state.model_catalog, String::new()));
                             return;
                         }
                         if *cmd == "/resume" {
@@ -2927,7 +3158,8 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
             if state.input == "/model" {
                 state.input.clear();
                 state.cursor = 0;
-                state.model_picker = Some(ModelPicker::open(String::new()));
+                state.model_picker =
+                    Some(ModelPicker::open_from(&state.model_catalog, String::new()));
             } else if state.input == "/resume" {
                 state.input.clear();
                 state.cursor = 0;
@@ -3073,6 +3305,16 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
         ));
         left.push(Span::styled(" ", Style::default().bg(p.surface)));
     }
+    if !state.queued_prompts.is_empty() {
+        left.push(Span::styled(
+            format!(" queued ({}) ", state.queued_prompts.len()),
+            Style::default()
+                .fg(p.bg)
+                .bg(p.accent_alt)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+    }
     if state.naked_mode {
         left.push(Span::styled(
             " ⚡ naked ",
@@ -3212,8 +3454,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         return;
     }
 
-    for entry in &state.entries {
-        render_entry(&mut lines, entry, p);
+    for rendered in &state.rendered_entries {
+        lines.extend(rendered.iter().cloned());
         lines.push(Line::default());
     }
 
@@ -3574,110 +3816,115 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
         Line::default(),
     ];
 
-    if let Ok(engine) = state.open_engine() {
-        if let Ok(profile) = engine.profile(&state.role) {
-            let axes = profile.policy_axes().ok();
-            let grant: Option<Grant> = workspace_mask(&profile.workspaces)
-                .ok()
-                .and_then(|wm| {
-                    engine
-                        .grant_for_role(engine.operator_grant(), &state.role, state.model_tier, wm)
-                        .ok()
-                });
+    let snap = &state.inspector;
+    lines.push(Line::from(Span::styled(
+        "POLICY & GRANT",
+        Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
+    )));
+    if let Some(a) = snap.axes {
+        let fh = state.freehand_override.unwrap_or(a.freehand);
+        lines.push(kv_line(
+            "freehand",
+            if fh == FreehandMode::On { "on (bash)" } else { "off" },
+            p,
+        ));
+        lines.push(kv_line(
+            "receipts",
+            if a.receipts == ReceiptsMode::Handle { "handle" } else { "full" },
+            p,
+        ));
+        lines.push(kv_line(
+            "edg",
+            if a.edg == EdgMode::GdrCcs { "gdr_ccs" } else { "off" },
+            p,
+        ));
+        lines.push(kv_line(
+            "meter",
+            if a.budget_meter == BudgetMeterMode::Visible { "visible" } else { "off" },
+            p,
+        ));
+    }
+    if let Some(g) = snap.grant {
+        lines.push(kv_line("fuel cap", &format!("{}/{}", state.fuel, g.max_fuel), p));
+        lines.push(kv_line("epoch", &g.policy_epoch.to_string(), p));
+    }
+    lines.push(kv_line("barricade", if snap.barricade { "on" } else { "off" }, p));
+    lines.push(Line::default());
 
-            lines.push(Line::from(Span::styled(
-                "POLICY & GRANT",
-                Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
-            )));
-            if let Some(a) = axes {
-                let fh = state.freehand_override.unwrap_or(a.freehand);
-                lines.push(kv_line("freehand", if fh == FreehandMode::On { "on (bash)" } else { "off" }, p));
-                lines.push(kv_line("receipts", if a.receipts == ReceiptsMode::Handle { "handle" } else { "full" }, p));
-                lines.push(kv_line("edg", if a.edg == EdgMode::GdrCcs { "gdr_ccs" } else { "off" }, p));
-                lines.push(kv_line("meter", if a.budget_meter == BudgetMeterMode::Visible { "visible" } else { "off" }, p));
-            }
-            if let Some(g) = grant {
-                lines.push(kv_line("fuel cap", &format!("{}/{}", state.fuel, g.max_fuel), p));
-                lines.push(kv_line("epoch", &g.policy_epoch.to_string(), p));
-            }
-            lines.push(kv_line("barricade", if profile.barricade { "on" } else { "off" }, p));
-            lines.push(Line::default());
-        }
-
-        lines.push(Line::from(Span::styled(
-            "SIGHT LEDGER",
-            Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
-        )));
-        let chain_ok = engine.ledger().verify_chain().is_ok();
-        let rows = engine.ledger().rows().unwrap_or_default();
+    lines.push(Line::from(Span::styled(
+        "SIGHT LEDGER",
+        Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled("chain    ", Style::default().fg(p.muted)),
+        Span::styled(
+            if snap.chain_ok {
+                format!("✓ ok ({} rows)", snap.row_count)
+            } else {
+                "✗ BROKEN".into()
+            },
+            Style::default().fg(if snap.chain_ok { p.success } else { p.error }),
+        ),
+    ]));
+    for (seq, kind) in &snap.recent_rows {
+        let color = match kind {
+            RowKind::DeliveryRefused | RowKind::VerificationFailed => p.error,
+            RowKind::MarkRecorded => p.success,
+            _ => p.text_dim,
+        };
         lines.push(Line::from(vec![
-            Span::styled("chain    ", Style::default().fg(p.muted)),
+            Span::styled(format!("#{:<2} ", seq), Style::default().fg(p.muted)),
+            Span::styled(format!("{:?}", kind), Style::default().fg(color)),
+        ]));
+    }
+    lines.push(Line::default());
+
+    lines.push(Line::from(Span::styled(
+        "MODELS",
+        Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
+    )));
+    for m in snap.models.iter().take(6) {
+        let active = m == &state.model;
+        lines.push(Line::from(vec![
             Span::styled(
-                if chain_ok {
-                    format!("✓ ok ({} rows)", rows.len())
-                } else {
-                    "✗ BROKEN".into()
-                },
-                Style::default().fg(if chain_ok { p.success } else { p.error }),
+                if active { "● " } else { "  " },
+                Style::default().fg(p.accent),
+            ),
+            Span::styled(
+                m.clone(),
+                Style::default()
+                    .fg(if active { p.accent } else { p.text_dim })
+                    .add_modifier(if active { Modifier::BOLD } else { Modifier::empty() }),
             ),
         ]));
-        for row in rows.iter().rev().take(6) {
-            let color = match row.kind {
-                RowKind::DeliveryRefused | RowKind::VerificationFailed => p.error,
-                RowKind::MarkRecorded => p.success,
-                _ => p.text_dim,
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!("#{:<2} ", row.seq), Style::default().fg(p.muted)),
-                Span::styled(format!("{:?}", row.kind), Style::default().fg(color)),
-            ]));
-        }
-        lines.push(Line::default());
+    }
+    lines.push(Line::default());
 
-        lines.push(Line::from(Span::styled(
-            "MODELS",
-            Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
-        )));
-        for m in discover_models_for_harness(&state.harness).iter().take(6) {
-            let active = m.id == state.model;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if active { "● " } else { "  " },
-                    Style::default().fg(p.accent),
-                ),
-                Span::styled(
-                    m.id.clone(),
-                    Style::default()
-                        .fg(if active { p.accent } else { p.text_dim })
-                        .add_modifier(if active { Modifier::BOLD } else { Modifier::empty() }),
-                ),
-            ]));
+    lines.push(Line::from(Span::styled(
+        "HARNESSES",
+        Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
+    )));
+    for h in HARNESS_REGISTRY {
+        if h.name == "hashmal-py" {
+            continue;
         }
-        lines.push(Line::default());
-
-        lines.push(Line::from(Span::styled(
-            "HARNESSES",
-            Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
-        )));
-        for h in HARNESS_REGISTRY {
-            let active = h.name == state.harness;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if active { "▸ " } else { "  " },
-                    Style::default().fg(p.accent),
-                ),
-                Span::styled(
-                    h.name,
-                    Style::default()
-                        .fg(if active { p.accent } else { p.text_dim })
-                        .add_modifier(if active { Modifier::BOLD } else { Modifier::empty() }),
-                ),
-                Span::styled(
-                    format!(" · {}", execution_mode_label(h.name)),
-                    Style::default().fg(p.muted),
-                ),
-            ]));
-        }
+        let active = h.name == state.harness;
+        lines.push(Line::from(vec![
+            Span::styled(
+                if active { "▸ " } else { "  " },
+                Style::default().fg(p.accent),
+            ),
+            Span::styled(
+                h.name,
+                Style::default()
+                    .fg(if active { p.accent } else { p.text_dim })
+                    .add_modifier(if active { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled(
+                format!(" · {}", execution_mode_label(h.name)),
+                Style::default().fg(p.muted),
+            ),
+        ]));
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
@@ -3946,6 +4193,128 @@ fn extract_cli_session_id(line: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_cli_live_events(line: &str) -> Vec<WorkerMsg> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "thinking" | "reasoning" => {
+            if let Some(t) = val.get("text").or_else(|| val.get("delta")).and_then(|v| v.as_str()) {
+                if !t.is_empty() {
+                    out.push(WorkerMsg::ThoughtChunk(t.to_string()));
+                }
+            }
+        }
+        "tool_use" | "tool_call" | "tool_execution_start" => {
+            let tool = val
+                .get("toolName")
+                .or_else(|| val.get("name"))
+                .or_else(|| val.get("tool"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let summary = val
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            out.push(WorkerMsg::ToolStart { tool, summary });
+        }
+        "tool_execution_end" | "tool_result" => {
+            let tool = val
+                .get("toolName")
+                .or_else(|| val.get("name"))
+                .or_else(|| val.get("tool"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let is_error = val
+                .get("isError")
+                .or_else(|| val.get("is_error"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            out.push(WorkerMsg::ToolEnd { tool, is_error });
+        }
+        "item.started" => {
+            if let Some(item) = val.get("item") {
+                let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if itype == "command_execution" {
+                    let cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    out.push(WorkerMsg::ToolStart {
+                        tool: "bash".into(),
+                        summary: cmd,
+                    });
+                } else if itype == "reasoning" {
+                    if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                        if !t.is_empty() {
+                            out.push(WorkerMsg::ThoughtChunk(t.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        "item.completed" => {
+            if let Some(item) = val.get("item") {
+                let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if itype == "command_execution" {
+                    let exit = item.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);
+                    out.push(WorkerMsg::ToolEnd {
+                        tool: "bash".into(),
+                        is_error: exit != 0,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(part) = val.get("part") {
+        match part.get("type").and_then(|v| v.as_str()) {
+            Some("reasoning") => {
+                if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                    if !t.is_empty() {
+                        out.push(WorkerMsg::ThoughtChunk(t.to_string()));
+                    }
+                }
+            }
+            Some("tool") => {
+                let tool = part
+                    .get("tool")
+                    .or_else(|| part.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool")
+                    .to_string();
+                let status = part
+                    .get("state")
+                    .and_then(|s| s.get("status"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if status == "completed" || status == "error" {
+                    out.push(WorkerMsg::ToolEnd {
+                        tool,
+                        is_error: status == "error",
+                    });
+                } else {
+                    let summary = part
+                        .get("state")
+                        .and_then(|s| s.get("title"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    out.push(WorkerMsg::ToolStart { tool, summary });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn refusal_code(reason: RefusalReason) -> &'static str {

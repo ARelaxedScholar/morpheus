@@ -11,12 +11,16 @@ use morpheus_core::{
     BudgetMeterMode, EdgMode, FreehandMode, PolicyAxes, ReceiptsMode, RefusalReason,
 };
 use serde::{Deserialize, Serialize};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Previous-hash value for the first row of a log.
 pub const GENESIS_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Initial tail window used by [`SightLedger::last_row`]. Doubles until it
+/// covers the last non-empty line, so rows of any size are read faithfully.
+const TAIL_WINDOW_BYTES: u64 = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RowKind {
@@ -340,9 +344,8 @@ impl SightLedger {
 
     /// Append one row, assigning `seq` and the hash-chain link.
     pub fn append(&self, row: LedgerRow) -> Result<LedgerRow> {
-        let rows = self.rows()?;
-        let (seq, prev) = match rows.last() {
-            Some(last) => (last.seq + 1, last.row_sha256.clone()),
+        let (seq, prev) = match self.last_row()? {
+            Some(last) => (last.seq + 1, last.row_sha256),
             None => (1, GENESIS_SHA256.to_string()),
         };
         let sealed = row.seal(seq, prev);
@@ -355,6 +358,62 @@ impl SightLedger {
         file.write_all(b"\n")?;
         file.sync_all()?;
         Ok(sealed)
+    }
+
+    /// Read only the last non-empty row by seeking to a growing tail window.
+    ///
+    /// The window starts at [`TAIL_WINDOW_BYTES`] and doubles until it reaches
+    /// a newline boundary preceding the final row (or covers the whole file),
+    /// so a single row larger than the window is still parsed faithfully.
+    pub fn last_row(&self) -> Result<Option<LedgerRow>> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let mut file = File::open(&self.path)?;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(None);
+        }
+
+        let mut window = TAIL_WINDOW_BYTES.min(len);
+        loop {
+            let start = len - window;
+            file.seek(SeekFrom::Start(start))?;
+            let mut buf = Vec::with_capacity(window as usize);
+            file.read_to_end(&mut buf)?;
+
+            // The last non-empty segment is the final row, unless the window
+            // starts mid-line and that segment is the window's first one: then
+            // it may be truncated, so grow the window instead of parsing it.
+            let mut last_non_empty: Option<(usize, &[u8])> = None;
+            for (idx, line) in buf.split(|&b| b == b'\n').enumerate() {
+                if !line.trim_ascii().is_empty() {
+                    last_non_empty = Some((idx, line));
+                }
+            }
+
+            match last_non_empty {
+                // A non-empty first segment while the window starts mid-file
+                // may be truncated: grow the window instead of parsing it.
+                Some((0, _)) if start > 0 => {
+                    window = window.saturating_mul(2).min(len);
+                }
+                Some((_, line)) => {
+                    let line = std::str::from_utf8(line)
+                        .map_err(|e| RuntimeError::Ledger(format!("invalid utf-8: {e}")))?;
+                    let row = serde_json::from_str::<LedgerRow>(line)
+                        .map_err(|e| RuntimeError::Ledger(format!("invalid final row: {e}")))?;
+                    return Ok(Some(row));
+                }
+                None => {
+                    if start == 0 {
+                        // File is non-empty but holds no rows (whitespace only).
+                        return Ok(None);
+                    }
+                    window = window.saturating_mul(2).min(len);
+                }
+            }
+        }
     }
 
     /// Read every row in order.
@@ -513,6 +572,70 @@ mod tests {
 
         let err = ledger.verify_chain().unwrap_err();
         assert!(matches!(err, RuntimeError::ChainBroken { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_row_reads_tail_and_handles_large_rows() {
+        let dir = crate::test_support::temp_dir("ledger-last-row");
+        let ledger = SightLedger::open(&dir, "host-d", "tab-4").unwrap();
+
+        // Missing/empty file: no last row.
+        assert_eq!(ledger.last_row().unwrap(), None);
+
+        let first = ledger.append(sample_request_row("req_1")).unwrap();
+        assert_eq!(ledger.last_row().unwrap(), Some(first));
+
+        let second = ledger
+            .append(LedgerRow::response_observed("req_1", "reasonix", 1))
+            .unwrap();
+        assert_eq!(ledger.last_row().unwrap(), Some(second));
+
+        // A row larger than the initial 8 KiB window (and > 16 KiB total)
+        // forces the window-doubling path.
+        let big = ledger
+            .append(LedgerRow::verification_failed(
+                "req_2",
+                "checker",
+                "x".repeat(20_000),
+            ))
+            .unwrap();
+        assert!(serde_json::to_string(&big).unwrap().len() > 16 * 1024);
+        assert_eq!(ledger.last_row().unwrap(), Some(big));
+
+        // The same applies when the large row is the only row in the file.
+        let lone = SightLedger::open(&dir, "host-d", "tab-5").unwrap();
+        let only = lone
+            .append(LedgerRow::verification_failed(
+                "req_3",
+                "checker",
+                "y".repeat(20_000),
+            ))
+            .unwrap();
+        assert!(serde_json::to_string(&only).unwrap().len() > 16 * 1024);
+        assert_eq!(lone.last_row().unwrap(), Some(only));
+
+        // Sequential appends stay cheap and the full chain still verifies.
+        let chain = SightLedger::open(&dir, "host-e", "tab-6").unwrap();
+        for i in 1..=200u64 {
+            let row = chain
+                .append(LedgerRow::response_observed(
+                    format!("req_{i}"),
+                    "reasonix",
+                    i,
+                ))
+                .unwrap();
+            assert_eq!(row.seq, i);
+            assert_eq!(chain.last_row().unwrap().map(|r| r.seq), Some(i));
+        }
+        let report = chain.verify_chain().unwrap();
+        assert!(report.verified);
+        assert_eq!(report.rows, 200);
+        assert_eq!(
+            report.head_sha256,
+            chain.last_row().unwrap().unwrap().row_sha256
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
