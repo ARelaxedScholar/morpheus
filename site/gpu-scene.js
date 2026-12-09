@@ -267,10 +267,10 @@ fn vs_eye_glow(
   let c = quad_corner(vi);
   var o: GlowOut;
   if (ii == 2u) {
-    // Chest eye concentric iris + pentachoron-tracking pupil clipped to almond socket
-    let gx = EU.origin.x + EU.origin.z;
+    // 2.5D chest eye layer sitting in front of obsidian body mass & underneath head/title
+    let gx = EU.origin.x + EU.origin.z + EU.extra.w;
     let gy = EU.origin.y + EU.origin.w + 0.525 * EU.res.z;
-    let halfW = 0.088 * EU.res.z;
+    let halfW = 0.088 * EU.res.z * cos(EU.tendril.w * 0.45);
     let halfH = 0.162 * EU.res.z;
     let px = vec2f(gx + c.x * halfW, gy + c.y * halfH);
     o.pos = vec4f(to_ndc(px), 0.0, 1.0);
@@ -302,13 +302,15 @@ fn fs_eye_glow(in: GlowOut) -> @location(0) vec4f {
       discard;
     }
     let pulse = 0.88 + 0.12 * sin(EU.res.w * 1.6);
-    // Aspect-corrected offset from subtle tracking center in units of S
+    // Recessed socket rim + concentric Truth Gate rings
+    let rimDist = abs(ax - maxX);
+    let rimA = smoothstep(0.032, 0.004, rimDist) * 0.26;
     let dp = vec2f((in.local.x - in.pupil.x) * 0.088, (in.local.y - in.pupil.y) * 0.162);
     let r = length(dp);
     let acid = vec3f(231.0, 246.0, 59.0) / 255.0;
     let lav = vec3f(196.0, 181.0, 253.0) / 255.0;
-    var col = vec3f(0.0);
-    var a = 0.0;
+    var col = lav * rimA;
+    var a = rimA;
     for (var i: i32 = 1; i <= 5; i++) {
       let ri = f32(i) * 0.0175;
       let d = abs(r - ri);
@@ -1323,7 +1325,7 @@ export async function createGpuScene(config) {
       entityUniform[8] = f.tendrilDx;
       entityUniform[9] = f.tendrilDy;
       entityUniform[10] = f.dpr;
-      entityUniform[11] = 0;
+      entityUniform[11] = f.camYaw || 0;
       entityUniform[12] = f.faceDx;
       entityUniform[13] = f.faceDy;
       entityUniform[14] = f.glowX;
@@ -1331,7 +1333,7 @@ export async function createGpuScene(config) {
       entityUniform[16] = 0;
       entityUniform[17] = f.chestPupilDx || 0;
       entityUniform[18] = f.chestPupilDy || 0;
-      entityUniform[19] = 0;
+      entityUniform[19] = (f.chestEyeDx || f.bodyDx) - f.bodyDx;
       device.queue.writeBuffer(entityUniformVeil, 0, entityUniform);
       entityUniform[16] = 1;
       device.queue.writeBuffer(entityUniformBody, 0, entityUniform);

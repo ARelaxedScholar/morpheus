@@ -1,0 +1,7 @@
+name = "getmorpheus-sh"
+main = "worker-getmorpheus-sh.js"
+compatibility_date = "2026-01-01"
+
+[[routes]]
+pattern = "getmorpheus.sh/*"
+zone_name = "getmorpheus.sh"

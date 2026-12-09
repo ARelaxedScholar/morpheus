@@ -362,8 +362,10 @@
     const pentaScreenX = (ndcX * 0.5 + 0.5) * w;
     const pentaScreenY = (0.5 - ndcY * 0.5) * h;
 
-    const gateScreenX = baseCx + bodyDx;
-    const gateScreenY = baseCy + bodyDy + 0.525 * S;
+    const chestEyeDx = bodyDx + yawS * S * 0.022;
+    const chestEyeDy = bodyDy + pitchS * S * 0.012;
+    const gateScreenX = baseCx + chestEyeDx;
+    const gateScreenY = baseCy + chestEyeDy + 0.525 * S;
     // Subtle micro-gaze: the pentachoron floats right in front of the chest, so the
     // recessed concentric gate rings only need a gentle hypnotic drift to stay locked on it.
     const chestPupilDx = Math.tanh((pentaScreenX - gateScreenX) / (0.28 * S)) * 0.012 * S;
@@ -376,6 +378,8 @@
       tendrilDy: -pitchS * S * 0.082 - scrollShift * 0.65 + breathY,
       bodyDx,
       bodyDy,
+      chestEyeDx,
+      chestEyeDy,
       faceDx: yawS * S * 0.002,
       faceDy: -pitchS * S * 0.018 - scrollShift * 0.88 + breathY,
       glowX: baseCx + yawS * S * 0.055,
@@ -624,27 +628,6 @@
     ctx.fillStyle = chestLight;
     ctx.fillRect(bx - 0.44 * S, by + 0.28 * S, 0.88 * S, 0.78 * S);
 
-    // Recessed FMAB Truth chest eye socket dead-centered on the obsidian torso
-    // (static socket baked here; live pentachoron-tracking iris/pupil drawn per frame).
-    const gateX = bx;
-    const gateY = by + 0.525 * S;
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(gateX, gateY - 0.162 * S);
-    ctx.quadraticCurveTo(gateX + 0.088 * S, gateY, gateX, gateY + 0.162 * S);
-    ctx.quadraticCurveTo(gateX - 0.088 * S, gateY, gateX, gateY - 0.162 * S);
-    ctx.closePath();
-    const gateFill = ctx.createRadialGradient(gateX, gateY, S * 0.006, gateX, gateY, S * 0.145);
-    gateFill.addColorStop(0.0, "rgba(14, 11, 26, 0.94)");
-    gateFill.addColorStop(0.55, "rgba(5, 4, 12, 0.92)");
-    gateFill.addColorStop(1.0, "rgba(2, 2, 5, 0.88)");
-    ctx.fillStyle = gateFill;
-    ctx.fill();
-    ctx.strokeStyle = "rgba(196, 181, 253, 0.26)";
-    ctx.lineWidth = Math.max(1.1, 1.25 * f.dpr);
-    ctx.stroke();
-    ctx.restore();
-
     // Seamless bottom & side dissolution into pure #000000 (eliminates any bottom cutoff seam!)
     const bottomMelt = ctx.createLinearGradient(bx, by + 0.52 * S, bx, by + 0.80 * S);
     bottomMelt.addColorStop(0.0, "rgba(0, 0, 0, 0.0)");
@@ -868,24 +851,33 @@
   }
 
   function drawChestEyePupil2D(ctx, f, t) {
-    const { S, baseCx, baseCy, bodyDx, bodyDy, chestPupilDx, chestPupilDy } = f;
-    const gx = baseCx + bodyDx;
-    const gy = baseCy + bodyDy + 0.525 * S;
-    const px = gx + chestPupilDx;
-    const py = gy + chestPupilDy;
+    const { S, baseCx, baseCy, chestEyeDx, chestEyeDy, chestPupilDx, chestPupilDy, camYaw } = f;
+    const gx = baseCx + chestEyeDx;
+    const gy = baseCy + chestEyeDy + 0.525 * S;
+    const scaleX = Math.cos(camYaw * 0.45);
     const pulse = 0.88 + 0.12 * Math.sin(t * 1.6);
 
     ctx.save();
-    // Clip cleanly inside the recessed vertical almond chest socket
+    // 2.5D chest-surface layer: sits cleanly in front of the obsidian torso mass
+    // and underneath the head/chin & MORPHEUS wordmark with subtle chest foreshortening.
+    ctx.translate(gx, gy);
+    ctx.scale(scaleX, 1);
+
     ctx.beginPath();
-    ctx.moveTo(gx, gy - 0.160 * S);
-    ctx.quadraticCurveTo(gx + 0.086 * S, gy, gx, gy + 0.160 * S);
-    ctx.quadraticCurveTo(gx - 0.086 * S, gy, gx, gy - 0.160 * S);
+    ctx.moveTo(0, -0.162 * S);
+    ctx.quadraticCurveTo(0.088 * S, 0, 0, 0.162 * S);
+    ctx.quadraticCurveTo(-0.088 * S, 0, 0, -0.162 * S);
     ctx.closePath();
+    ctx.fillStyle = "rgba(4, 3, 10, 0.92)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(196, 181, 253, 0.26)";
+    ctx.lineWidth = Math.max(1.1, 1.25 * f.dpr);
+    ctx.stroke();
     ctx.clip();
 
-    // Subtle recessed concentric Truth Gate rings (no obvious cartoon iris/glint)
-    // drifting gently to stay focused on the floating 4D pentachoron.
+    // Subtle recessed concentric Truth Gate rings drifting gently toward the pentachoron
+    const px = chestPupilDx / Math.max(0.5, scaleX);
+    const py = chestPupilDy;
     for (let ri = 1; ri <= 5; ri++) {
       ctx.beginPath();
       ctx.arc(px, py, ri * 0.0175 * S, 0, Math.PI * 2);
@@ -2227,7 +2219,7 @@
       .requestAdapter({ powerPreference: "high-performance" })
       .then((adapter) => {
         if (!adapter) throw new Error("No suitable WebGPU adapter");
-        return import("./gpu-scene.js?v=14");
+        return import("./gpu-scene.js?v=15");
       })
       .then(({ createGpuScene }) =>
         createGpuScene({
