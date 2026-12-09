@@ -15,7 +15,6 @@
 use crate::adapters::{CallContext, RECEIPT_ELISION_THRESHOLD_BYTES};
 use crate::engine::MorpheusEngine;
 use crate::error::{Result, RuntimeError};
-use crate::hash::sha256_hex;
 use crate::ledger::{ElidedRef, LedgerRow, ShapeAccounting};
 use crate::memory::MemoryStore;
 use crate::plugins::{PluginFilterChain, PluginKind};
@@ -31,6 +30,8 @@ use morpheus_core::{
     FreehandMode, Grant, ModelTier, PolicyAxes, ReceiptsMode, RefusalReason, ShapedMetrics,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 /// Default cap on provider output tokens per turn.
 ///
@@ -271,8 +272,33 @@ fn section_granted(mask: u64, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn request_bytes(request: &ProviderRequest) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(request)?)
+/// Serialize the shaped request straight into a SHA-256 hasher, so a turn
+/// never allocates a second full copy of the conversation just to measure it.
+struct DigestWriter {
+    hasher: Sha256,
+    len: u64,
+}
+
+impl std::io::Write for DigestWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(buf);
+        self.len = self.len.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn request_digest(request: &ProviderRequest) -> Result<(u64, String)> {
+    let mut writer = DigestWriter {
+        hasher: Sha256::new(),
+        len: 0,
+    };
+    serde_json::to_writer(&mut writer, request)?;
+    let len = writer.len;
+    let digest = writer.hasher.finalize();
+    Ok((len, format!("{digest:x}")))
 }
 
 /// How many trailing logical turns keep their images inline. Everything older
@@ -576,7 +602,7 @@ struct LoopState<'a> {
     thinking_effort: Option<String>,
     full_system: String,
     shaped_system: String,
-    active_tools: Vec<ToolDefinition>,
+    active_tools: Arc<Vec<ToolDefinition>>,
     active_tools_bytes: u64,
     active_tools_tokens: u64,
     expanded_tools_bytes: u64,
@@ -584,7 +610,7 @@ struct LoopState<'a> {
     shaped_system_json_bytes: u64,
     full_system_json_bytes: u64,
     executor: ToolExecutor<'a>,
-    messages: Vec<Message>,
+    messages: Arc<Vec<Message>>,
     pending: PendingElision,
     elided_bytes: u64,
     turns: u64,
@@ -657,7 +683,7 @@ impl<'a> LoopState<'a> {
             thinking_effort: request.ctx.thinking_effort.clone(),
             full_system,
             shaped_system,
-            active_tools: active,
+            active_tools: Arc::new(active),
             active_tools_bytes,
             active_tools_tokens,
             expanded_tools_bytes,
@@ -665,7 +691,9 @@ impl<'a> LoopState<'a> {
             shaped_system_json_bytes,
             full_system_json_bytes,
             executor,
-            messages: vec![Message::user_text(request.user_prompt).with_images(request.images)],
+            messages: Arc::new(vec![
+                Message::user_text(request.user_prompt).with_images(request.images),
+            ]),
             pending: PendingElision::empty(),
             elided_bytes: 0,
             turns: 0,
@@ -682,15 +710,13 @@ impl<'a> LoopState<'a> {
         let request = ProviderRequest {
             model: self.model.clone(),
             system: self.shaped_system.clone(),
-            messages: self.messages.clone(),
-            tools: self.active_tools.clone(),
+            messages: Arc::clone(&self.messages),
+            tools: Arc::clone(&self.active_tools),
             max_tokens: self.max_output_tokens,
             temperature: self.temperature,
             thinking_effort: self.thinking_effort.clone(),
         };
-        let shaped_bytes = request_bytes(&request)?;
-        let prefix_bytes = shaped_bytes.len() as u64;
-        let request_sha256 = sha256_hex(&shaped_bytes);
+        let (prefix_bytes, request_sha256) = request_digest(&request)?;
         let tools_bytes = self.active_tools_bytes;
 
         // `full_request` differs from `request` solely in `system` and `tools`,
@@ -822,7 +848,7 @@ pub fn run_builtin_loop(
         // available to recover them); the newest logical turns stay inline.
         if state.policy.receipts == ReceiptsMode::Handle {
             let img_eviction = evict_stale_images_with_accounting(
-                &mut state.messages,
+                Arc::make_mut(&mut state.messages).as_mut_slice(),
                 state.engine.memory(),
                 IMAGE_EVICTION_KEEP_RECENT_TURNS,
                 turn,
@@ -838,7 +864,7 @@ pub fn run_builtin_loop(
                     .saturating_add(img_eviction.elided_bytes);
             }
             let receipt_elision = elide_stale_receipts_with_accounting(
-                &mut state.messages,
+                Arc::make_mut(&mut state.messages).as_mut_slice(),
                 state.engine.memory(),
                 RECEIPT_ELISION_KEEP_RECENT_TURNS,
                 RECEIPT_ELISION_THRESHOLD_BYTES,
@@ -893,6 +919,10 @@ pub fn run_builtin_loop(
                 text: delta.to_string(),
             });
         })?;
+        // The request's Arc references are the only thing keeping the history
+        // shared; release them before appending tool results so the next turn
+        // can mutate uniquely instead of deep-cloning.
+        drop(plan);
         let turn_request_id = format!("{}/t{turn}", state.request_id);
         state
             .engine
@@ -942,7 +972,7 @@ pub fn run_builtin_loop(
                 } else {
                     response.text.as_str()
                 };
-                state.messages.push(Message::assistant_text(assistant_stub));
+                Arc::make_mut(&mut state.messages).push(Message::assistant_text(assistant_stub));
                 let nudge = if state.role.barricade {
                     format!(
                         "Your previous response was truncated at the output token limit (stop_reason={stop_reason}). Keep reasoning concise and either call your next tool or emit the complete, schema-valid JSON artifact now."
@@ -956,7 +986,7 @@ pub fn run_builtin_loop(
                         "Your previous response was truncated at the output token limit (stop_reason={stop_reason}). Continue by invoking your next tool call, or provide your complete final answer concisely."
                     )
                 };
-                state.messages.push(Message::user_text(nudge));
+                Arc::make_mut(&mut state.messages).push(Message::user_text(nudge));
                 continue;
             }
             let final_text = finalize(&mut state, turn, &turn_request_id, response.text, sink)?;
@@ -996,7 +1026,7 @@ pub fn run_builtin_loop(
             ));
         }
 
-        state.messages.push(Message::assistant_turn(
+        Arc::make_mut(&mut state.messages).push(Message::assistant_turn(
             &response.text,
             &response.tool_calls,
         ));
@@ -1040,8 +1070,7 @@ pub fn run_builtin_loop(
             tool_images.extend(outcome.images);
             results.push((call.id.clone(), content, outcome.is_error));
         }
-        state
-            .messages
+        Arc::make_mut(&mut state.messages)
             .push(Message::tool_results(&results).with_images(tool_images));
     }
 }
@@ -1064,7 +1093,7 @@ pub fn preview_builtin_turn(
     )?;
     Ok(BuiltinPreview {
         request: plan.request,
-        tools: tool_names(&state.active_tools),
+        tools: tool_names(state.active_tools.as_slice()),
         tools_count: plan.shape.tools_count,
         tools_bytes: plan.shape.tools_bytes,
         prefix_bytes: plan.shape.prefix_bytes,
@@ -1163,7 +1192,7 @@ fn preview_text(content: &str) -> String {
 mod tests {
     use super::*;
     use crate::hash::sha256_hex;
-    use crate::providers::{ContentBlock, ImagePart};
+        use crate::providers::{ContentBlock, ImagePart};
 
     #[test]
     fn orchestrator_prompt_states_read_only_workflow_and_dispatch_roles() {

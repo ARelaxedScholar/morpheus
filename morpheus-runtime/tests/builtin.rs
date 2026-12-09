@@ -381,7 +381,7 @@ fn receipts_handle_elides_large_output_and_read_handle_recovers_it() {
     let fourth = &provider.requests()[3];
     let mut found_stub = false;
     let mut found_raw = false;
-    for message in &fourth.messages {
+    for message in fourth.messages.iter() {
         for block in &message.content {
             if let morpheus_runtime::providers::ContentBlock::ToolResult { content, .. } = block {
                 if content.contains("receipt elided") && content.contains(&expected_handle) {

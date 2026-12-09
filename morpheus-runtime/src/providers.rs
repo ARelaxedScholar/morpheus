@@ -342,8 +342,8 @@ impl Message {
 pub struct ProviderRequest {
     pub model: String,
     pub system: String,
-    pub messages: Vec<Message>,
-    pub tools: Vec<ToolDefinition>,
+    pub messages: std::sync::Arc<Vec<Message>>,
+    pub tools: std::sync::Arc<Vec<ToolDefinition>>,
     pub max_tokens: u64,
     pub temperature: Option<f32>,
     /// Optional thinking/reasoning effort level for providers that accept one.
@@ -951,7 +951,7 @@ fn openai_body(request: &ProviderRequest) -> Value {
     if !request.system.is_empty() {
         messages.push(json!({"role": "system", "content": request.system}));
     }
-    for message in &request.messages {
+    for message in request.messages.iter() {
         match message.role {
             MessageRole::Assistant => {
                 let text = message.text();
@@ -1427,7 +1427,7 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
         }
     };
 
-    for message in &request.messages {
+    for message in request.messages.iter() {
         match message.role {
             MessageRole::Tool => {
                 let extra_text = message.text();
@@ -1623,24 +1623,25 @@ fn truncate(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn request() -> ProviderRequest {
         ProviderRequest {
             model: "test-model".into(),
             system: "be exact".into(),
-            messages: vec![
+            messages: std::sync::Arc::new(vec![
                 Message::user_text("hello"),
                 Message::assistant_turn(
                     "",
                     &[ToolCall::new("c1", "read", json!({"path": "a.txt"}))],
                 ),
                 Message::tool_results(&[("c1".into(), "file body".into(), false)]),
-            ],
-            tools: vec![ToolDefinition::builtin(
+            ]),
+            tools: std::sync::Arc::new(vec![ToolDefinition::builtin(
                 "read",
                 "read a file",
                 json!({"type": "object"}),
-            )],
+            )]),
             max_tokens: 512,
             temperature: Some(0.0),
             thinking_effort: None,
@@ -1702,7 +1703,7 @@ mod tests {
     #[test]
     fn openai_protocol_serializes_images_as_multimodal_parts() {
         let mut req = request();
-        req.messages[0] = Message::user_text("what is in this screenshot?")
+        Arc::make_mut(&mut req.messages)[0] = Message::user_text("what is in this screenshot?")
             .with_images(vec![ImagePart::new("image/png", "iVBORw0KGgo=")]);
         let body = openai_body(&req);
         let content = &body["messages"][1]["content"];
@@ -1726,7 +1727,7 @@ mod tests {
     #[test]
     fn anthropic_protocol_serializes_images_as_base64_source_blocks() {
         let mut req = request();
-        req.messages[0] = Message::user_text("what is in this screenshot?")
+        Arc::make_mut(&mut req.messages)[0] = Message::user_text("what is in this screenshot?")
             .with_images(vec![ImagePart::new("image/webp", "UklGRg==")]);
         let body = anthropic_body(&req);
         let content = &body["messages"][0]["content"];
@@ -1854,11 +1855,11 @@ mod tests {
         tool_msg.append_text("[evicted image · image/png · handle sha256:abcd]");
 
         let mut req = request();
-        req.messages = vec![
+        req.messages = Arc::new(vec![
             Message::user_text("inspect"),
             Message::assistant_turn("", &[ToolCall::new("c1", "crop", json!({}))]),
             tool_msg,
-        ];
+        ]);
 
         let oa = openai_body(&req);
         let oa_tool = oa["messages"]
@@ -1891,11 +1892,11 @@ mod tests {
         let tool_msg = Message::tool_results(&[("c1".into(), "ok".into(), false)])
             .with_images(vec![ImagePart::new("image/png", "Zm9v")]);
         let mut req = request();
-        req.messages = vec![
+        req.messages = Arc::new(vec![
             Message::user_text("look"),
             Message::assistant_turn("", &[ToolCall::new("c1", "read_handle", json!({}))]),
             tool_msg,
-        ];
+        ]);
         let body = anthropic_body(&req);
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 3, "tool_result + image must merge into one user turn: {body}");
