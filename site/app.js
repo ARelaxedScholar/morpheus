@@ -1,14 +1,37 @@
-/* Morpheus Landing Page Scripts
- * 1. Interactive 4D Pentachoron (regular 5-cell in R^4) ported from morpheus-cli/src/tui.rs
- * 2. Accessible WAI-ARIA tabs with keyboard navigation + hidden="until-found" beforematch sync
- * 3. Copy-to-clipboard buttons, TUI live theme switcher, and Ctrl+T resume-view toggle
+/* Morpheus Landing Page Runtime
+ * 1. Live HUD clock, accessible WAI-ARIA install tabs, clipboard copy
+ * 2. Real Morpheus TUI screencast chapter navigation, progress bar & pause control
+ * 3. Layered 4-plane 3D Hero Diorama:
+ *    - Layer 1 (#morpheus-entity-canvas): Truth-inspired cosmic entity silhouette,
+ *      writhing tendrils, concentric chest gate & serene downward-gazing glowing eyes
+ *    - Layer 2 (#hero-wordmark): 3D parallax-coupled MORPHEUS mixed display title
+ *    - Layer 3 (#morpheus-canvas): WebGPU-accelerated 3D cupped particle hand (hand-cloud.bin)
+ *      with a depth-defined front pass plus an additive x-ray pass, cradling a giant
+ *      floating 4D Pentachoron (regular 5-cell) with orbital ribbons.
  */
 
 (() => {
   "use strict";
 
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
   // ---------------------------------------------------------------------------
-  // 1. Accessible Tabs (install methods + interactive TUI simulator)
+  // 1. Live HUD Clock
+  // ---------------------------------------------------------------------------
+  const clockEl = document.getElementById("hud-clock");
+  function updateClock() {
+    if (!clockEl) return;
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    const ss = String(now.getSeconds()).padStart(2, "0");
+    clockEl.textContent = `${hh}:${mm}:${ss}`;
+  }
+  updateClock();
+  setInterval(updateClock, 1000);
+
+  // ---------------------------------------------------------------------------
+  // 2. Accessible WAI-ARIA Tabs (install console)
   // ---------------------------------------------------------------------------
   document.querySelectorAll("[data-tabs]").forEach((root) => {
     const tablist = root.querySelector('[role="tablist"]');
@@ -25,11 +48,8 @@
         tab.tabIndex = selected ? 0 : -1;
         const panel = panels[i];
         if (panel) {
-          if (selected) {
-            panel.removeAttribute("hidden");
-          } else {
-            panel.setAttribute("hidden", "until-found");
-          }
+          if (selected) panel.removeAttribute("hidden");
+          else panel.setAttribute("hidden", "until-found");
         }
       });
       if (focusTab && tabs[index]) {
@@ -60,7 +80,7 @@
   });
 
   // ---------------------------------------------------------------------------
-  // 2. Copy Buttons
+  // 3. Copy-to-Clipboard Buttons
   // ---------------------------------------------------------------------------
   document.querySelectorAll("[data-copy]").forEach((btn) => {
     let resetTimer = null;
@@ -89,49 +109,731 @@
   });
 
   // ---------------------------------------------------------------------------
-  // 3. TUI Live Theme Switcher & Ctrl+T Resume View Toggle
+  // 4. Real Morpheus TUI Screencast Player & Chapter Navigation
   // ---------------------------------------------------------------------------
-  const tuiShell = document.getElementById("tui-shell");
-  if (tuiShell) {
-    const swatches = Array.from(tuiShell.querySelectorAll(".swatch-btn"));
-    swatches.forEach((btn) => {
+  const demoVideo = document.getElementById("tui-demo-video");
+  const demoToggle = document.getElementById("tui-video-toggle");
+  const demoTime = document.getElementById("tui-demo-time");
+  const demoBar = document.getElementById("tui-demo-bar");
+  const chapterBtns = Array.from(document.querySelectorAll(".chapter-btn[data-seek]"));
+  const chaptersEl = document.querySelector(".pane-chapters");
+
+  if (demoVideo) {
+    let userPaused = reducedMotion.matches;
+    if (reducedMotion.matches) {
+      demoVideo.pause();
+      if (demoToggle) demoToggle.textContent = "Play";
+    }
+
+    const chapterTimes = chapterBtns.map((b) => parseFloat(b.getAttribute("data-seek") || "0"));
+    let lastActiveIdx = 0;
+
+    function syncVideoUi() {
+      const t = demoVideo.currentTime || 0;
+      const dur = demoVideo.duration || 0;
+      if (demoTime) {
+        const mins = Math.floor(t / 60);
+        const secs = Math.floor(t % 60);
+        demoTime.textContent = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+      }
+      if (demoBar && dur > 0) {
+        demoBar.style.inlineSize = `${Math.min(100, (t / dur) * 100).toFixed(2)}%`;
+      }
+      let activeIdx = 0;
+      for (let i = 0; i < chapterTimes.length; i++) {
+        if (t + 0.15 >= chapterTimes[i]) activeIdx = i;
+      }
+      chapterBtns.forEach((btn, i) => {
+        const active = i === activeIdx;
+        btn.classList.toggle("is-active", active);
+        if (active) btn.setAttribute("aria-current", "true");
+        else btn.removeAttribute("aria-current");
+      });
+      if (activeIdx !== lastActiveIdx) {
+        lastActiveIdx = activeIdx;
+        const activeBtn = chapterBtns[activeIdx];
+        if (activeBtn && chaptersEl && chaptersEl.scrollWidth > chaptersEl.clientWidth + 1) {
+          const target =
+            activeBtn.offsetLeft - (chaptersEl.clientWidth - activeBtn.offsetWidth) / 2;
+          chaptersEl.scrollTo({
+            left: Math.max(0, target),
+            behavior: reducedMotion.matches ? "auto" : "smooth",
+          });
+        }
+      }
+      if (demoToggle) {
+        demoToggle.textContent = demoVideo.paused ? "Play" : "Pause";
+      }
+    }
+
+    demoVideo.addEventListener("timeupdate", syncVideoUi);
+    demoVideo.addEventListener("play", syncVideoUi);
+    demoVideo.addEventListener("pause", syncVideoUi);
+
+    chapterBtns.forEach((btn) => {
       btn.addEventListener("click", () => {
-        const theme = btn.getAttribute("data-theme") || "morpheus";
-        tuiShell.setAttribute("data-tui-theme", theme);
-        swatches.forEach((b) =>
-          b.setAttribute("aria-pressed", String(b === btn))
-        );
+        const target = parseFloat(btn.getAttribute("data-seek") || "0");
+        demoVideo.currentTime = target;
+        userPaused = false;
+        const p = demoVideo.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+        syncVideoUi();
       });
     });
+
+    if (demoToggle) {
+      demoToggle.addEventListener("click", () => {
+        if (demoVideo.paused) {
+          userPaused = false;
+          const p = demoVideo.play();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        } else {
+          userPaused = true;
+          demoVideo.pause();
+        }
+        syncVideoUi();
+      });
+    }
+
+    if ("IntersectionObserver" in window) {
+      new IntersectionObserver(
+        ([entry]) => {
+          if (entry.isIntersecting) {
+            if (!userPaused) {
+              const p = demoVideo.play();
+              if (p && typeof p.catch === "function") p.catch(() => {});
+            }
+          } else {
+            demoVideo.pause();
+          }
+        },
+        { threshold: 0.15 }
+      ).observe(demoVideo);
+    }
+
+    syncVideoUi();
   }
 
-  const resumeToggle = document.getElementById("resume-view-toggle");
-  const resumeFull = document.getElementById("resume-full-view");
-  const resumeAgent = document.getElementById("resume-agent-view");
-  if (resumeToggle && resumeFull && resumeAgent) {
-    let showingAgent = false;
-    resumeToggle.addEventListener("click", () => {
-      showingAgent = !showingAgent;
-      resumeFull.hidden = showingAgent;
-      resumeAgent.hidden = !showingAgent;
-      resumeToggle.textContent = showingAgent
-        ? "Toggle Ctrl+T: Agent Context"
-        : "Toggle Ctrl+T: Full View";
+  // ---------------------------------------------------------------------------
+  // 5. Layered 3D Diorama: Cosmic Entity + Parallax Title + 3D Hand + 4D Pentachoron
+  // ---------------------------------------------------------------------------
+  const canvas = document.getElementById("morpheus-canvas");
+  const entityCanvas = document.getElementById("morpheus-entity-canvas");
+  const wordmarkEl = document.getElementById("hero-wordmark");
+  const toggleBtn = document.getElementById("sculpture-toggle");
+  if (!canvas) return;
+
+  // The entity canvas is claimed by WebGPU when available. Only fall back to a
+  // 2D context (which would permanently lock the canvas) if WebGPU cannot init.
+  let entityCtx = null;
+  function ensureEntity2D() {
+    if (!entityCanvas) return null;
+    if (!entityCtx) entityCtx = entityCanvas.getContext("2d");
+    return entityCtx;
+  }
+
+  // Deterministic PRNG for aura mist, cosmic entity particles & 4D pentachoron distribution
+  let seed = 0x51f29a3b;
+  function rand() {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  // ---- Pre-seeded Cosmic Entity (FMAB Truth + Orb Framing) Geometry ----
+  // 12 organic calligraphic shadow-ink tendrils radiating behind the entity (devoured harnesses)
+  const TENDRILS = [
+    // Left side (6 tendrils: upper halo -> wide sweeping Void ribbons)
+    { side: -1, ox: -0.045, oy: 0.34, ang: -2.38, len: 0.36, w: 0.024, amp: 0.042, freq: 1.55, spd: 0.42, ph: 0.4, curl: 0.55 },
+    { side: -1, ox: -0.088, oy: 0.39, ang: -2.74, len: 0.46, w: 0.030, amp: 0.052, freq: 1.35, spd: 0.36, ph: 1.8, curl: -0.45 },
+    { side: -1, ox: -0.130, oy: 0.47, ang: -3.00, len: 0.50, w: 0.032, amp: 0.056, freq: 1.20, spd: 0.31, ph: 3.1, curl: 0.48 },
+    { side: -1, ox: -0.165, oy: 0.56, ang: 2.86,  len: 0.44, w: 0.027, amp: 0.044, freq: 1.40, spd: 0.38, ph: 4.5, curl: -0.40 },
+    { side: -1, ox: -0.105, oy: 0.28, ang: -2.06, len: 0.31, w: 0.018, amp: 0.032, freq: 1.75, spd: 0.48, ph: 2.3, curl: 0.62 },
+    { side: -1, ox: -0.185, oy: 0.65, ang: 2.58,  len: 0.36, w: 0.022, amp: 0.036, freq: 1.30, spd: 0.33, ph: 5.4, curl: -0.35 },
+    // Right side (6 tendrils: asymmetric organic sweep)
+    { side: 1, ox: 0.045, oy: 0.34, ang: -0.76, len: 0.35, w: 0.024, amp: 0.041, freq: 1.50, spd: 0.40, ph: 1.1, curl: -0.52 },
+    { side: 1, ox: 0.088, oy: 0.39, ang: -0.40, len: 0.47, w: 0.030, amp: 0.053, freq: 1.30, spd: 0.34, ph: 2.7, curl: 0.46 },
+    { side: 1, ox: 0.130, oy: 0.47, ang: -0.14, len: 0.51, w: 0.032, amp: 0.054, freq: 1.25, spd: 0.29, ph: 4.0, curl: -0.50 },
+    { side: 1, ox: 0.165, oy: 0.56, ang: 0.28,  len: 0.43, w: 0.027, amp: 0.043, freq: 1.45, spd: 0.37, ph: 5.2, curl: 0.38 },
+    { side: 1, ox: 0.105, oy: 0.27, ang: -1.08, len: 0.30, w: 0.018, amp: 0.030, freq: 1.70, spd: 0.46, ph: 0.8, curl: -0.60 },
+    { side: 1, ox: 0.185, oy: 0.65, ang: 0.56,  len: 0.36, w: 0.022, amp: 0.037, freq: 1.35, spd: 0.32, ph: 3.6, curl: 0.36 },
+  ];
+
+  // Fine sculptural point-cloud rim & shoulder mist particles (matching the 3D hand's exact particle language!)
+  const ENTITY_RIM_PTS = [];
+  for (let i = 0; i < 950; i++) {
+    // Head silhouette mist: ultra-fine luminous dust hugging temples, crown & jawline (NO heavy chin beard!)
+    const a = rand() * Math.PI * 2;
+    const radial = 0.90 + Math.pow(rand(), 0.55) * 0.13;
+    ENTITY_RIM_PTS.push({
+      zone: 0,
+      u: a,
+      v: radial,
+      jitterX: (rand() - 0.5) * 0.009,
+      jitterY: (rand() - 0.5) * 0.009,
+      size: 0.52 + rand() * 0.85,
+      phase: rand() * Math.PI * 2,
+      warm: rand(),
+    });
+  }
+  for (let i = 0; i < 1100; i++) {
+    // Sweeping cosmic shoulders & upper mantle dissolving into fine lavender/chartreuse mist
+    const u = rand() * 2 - 1;
+    const v = Math.pow(rand(), 1.45); // concentrated cleanly near the upper shoulder ridge
+    ENTITY_RIM_PTS.push({
+      zone: 1,
+      u,
+      v,
+      jitterX: (rand() - 0.5) * 0.014,
+      jitterY: (rand() - 0.5) * 0.014,
+      size: 0.58 + rand() * 1.05,
+      phase: rand() * Math.PI * 2,
+      warm: rand(),
+    });
+  }
+  for (let i = 0; i < 420; i++) {
+    // Fine ink-and-starlight sparks drifting off curling tendril tips
+    ENTITY_RIM_PTS.push({
+      zone: 2,
+      u: Math.floor(rand() * TENDRILS.length),
+      v: 0.25 + rand() * 0.88,
+      jitterX: (rand() - 0.5) * 0.038,
+      jitterY: (rand() - 0.5) * 0.038,
+      size: 0.55 + rand() * 1.15,
+      phase: rand() * Math.PI * 2,
+      warm: rand(),
     });
   }
 
-  // ---------------------------------------------------------------------------
-  // 4. Real-Time 4D Pentachoron (Regular 5-Cell) Canvas
-  //    Exact regular simplex vertices in R^4 (normalized to unit 4-sphere)
-  //    rotating in XW, YW, and XZ planes with 4D -> 3D -> 2D perspective.
-  // ---------------------------------------------------------------------------
-  const canvas = document.getElementById("pentachoron-canvas");
-  const toggleBtn = document.getElementById("polytope-toggle");
-  if (!canvas || !canvas.getContext) return;
+  function evalTendrilSpine(tr, f, ox, oy, len, t, S) {
+    const dx = Math.cos(tr.ang), dy = Math.sin(tr.ang);
+    const nx = -dy, ny = dx;
+    const wave =
+      Math.sin(f * Math.PI * tr.freq - t * tr.spd * 2.0 + tr.ph) * tr.amp * S * Math.pow(f, 1.2) +
+      Math.cos(f * Math.PI * (tr.freq * 1.65) + t * tr.spd * 1.3 + tr.ph) * tr.amp * S * 0.26 * f * f;
+    // Graceful calligraphic tip curl (like flowing ink tendrils, never straight sticks!)
+    const tipCurl = Math.pow(Math.max(0, (f - 0.55) / 0.45), 2.1) * tr.curl * 0.055 * S;
+    const arch = -Math.sin(f * Math.PI) * 0.024 * S;
+    return [
+      ox + dx * len * f + nx * (wave + tipCurl),
+      oy + dy * len * f + ny * (wave + tipCurl) + arch,
+    ];
+  }
 
-  const ctx = canvas.getContext("2d");
+  function computeEntityFrame(w, h, camYaw, camPitch, scroll, t) {
+    const aspect = w / h;
+    const isPortrait = aspect < 0.78;
+    const S = isPortrait ? Math.min(w * 1.16, h * 0.76) : Math.min(h * 0.96, w * 0.72);
+    const baseCx = w * 0.5;
+    const baseCy = isPortrait ? h * 0.045 : h * 0.015;
+    const scrollShift = scroll * h * 0.08;
+
+    const yawS = Math.sin(camYaw + Math.sin(t * 0.30) * 0.022);
+    const pitchS = Math.sin(camPitch + scroll * 0.08);
+
+    return {
+      w, h, aspect, isPortrait, S, baseCx, baseCy, scrollShift, yawS, pitchS,
+      camYaw, dpr,
+      tendrilDx: -yawS * S * 0.145,
+      tendrilDy: -pitchS * S * 0.085 - scrollShift * 0.65,
+      bodyDx: -yawS * S * 0.082,
+      bodyDy: -pitchS * S * 0.052 - scrollShift * 0.85,
+      faceDx: -yawS * S * 0.030,
+      faceDy: -pitchS * S * 0.022 - scrollShift * 0.88,
+      glowX: baseCx + yawS * S * 0.045,
+      glowY: baseCy + S * (isPortrait ? 0.50 : 0.53) + pitchS * S * 0.04 - scrollShift,
+    };
+  }
+
+  // -----------------------------------------------------------------------
+  // 1A. Calligraphic Tapered Cosmic Tendrils (FMAB Truth ink-wash tendrils)
+  //     Smooth tapered ribbons + smoky violet aura + curling tips (zero stick forks!)
+  // -----------------------------------------------------------------------
+  function drawEntityTendrils2D(ctx, f, t) {
+    const { S, baseCx, baseCy, tendrilDx, tendrilDy } = f;
+    ctx.save();
+    for (let ti = 0; ti < TENDRILS.length; ti++) {
+      const tr = TENDRILS[ti];
+      const ox = baseCx + tendrilDx + tr.ox * S;
+      const oy = baseCy + tendrilDy + tr.oy * S;
+      const len = tr.len * S;
+
+      const steps = 22;
+      const spine = new Array(steps + 1);
+      for (let s = 0; s <= steps; s++) {
+        spine[s] = evalTendrilSpine(tr, s / steps, ox, oy, len, t, S);
+      }
+
+      // Build smoothly tapered calligraphic polygon (wide smoky root -> razor wisp tip)
+      const leftEdge = new Array(steps + 1);
+      const rightEdge = new Array(steps + 1);
+      for (let s = 0; s <= steps; s++) {
+        const f = s / steps;
+        const pPrev = spine[Math.max(0, s - 1)];
+        const pNext = spine[Math.min(steps, s + 1)];
+        const tx = pNext[0] - pPrev[0];
+        const ty = pNext[1] - pPrev[1];
+        const tLen = Math.hypot(tx, ty) || 1;
+        const nx = -ty / tLen;
+        const ny = tx / tLen;
+        // Organic taper with subtle calligraphic swell before fading to a fine tip
+        const halfW = tr.w * S * 0.58 * Math.pow(1.0 - f, 0.85) * (0.85 + 0.25 * Math.sin(f * Math.PI * 1.4));
+        leftEdge[s] = [spine[s][0] + nx * halfW, spine[s][1] + ny * halfW];
+        rightEdge[s] = [spine[s][0] - nx * halfW, spine[s][1] - ny * halfW];
+      }
+
+      // Soft atmospheric smoky outer veil
+      ctx.beginPath();
+      ctx.moveTo(spine[0][0], spine[0][1]);
+      for (let s = 1; s <= steps; s++) ctx.lineTo(spine[s][0], spine[s][1]);
+      const veilGrad = ctx.createLinearGradient(ox, oy, spine[steps][0], spine[steps][1]);
+      veilGrad.addColorStop(0.0, "rgba(116, 98, 200, 0.14)");
+      veilGrad.addColorStop(0.55, "rgba(155, 138, 236, 0.11)");
+      veilGrad.addColorStop(0.85, "rgba(231, 246, 59, 0.06)");
+      veilGrad.addColorStop(1.0, "rgba(231, 246, 59, 0.0)");
+      ctx.strokeStyle = veilGrad;
+      ctx.lineWidth = tr.w * S * 1.55;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.stroke();
+
+      // Tapered ink-obsidian ribbon body
+      ctx.beginPath();
+      ctx.moveTo(leftEdge[0][0], leftEdge[0][1]);
+      for (let s = 1; s <= steps; s++) ctx.lineTo(leftEdge[s][0], leftEdge[s][1]);
+      for (let s = steps; s >= 0; s--) ctx.lineTo(rightEdge[s][0], rightEdge[s][1]);
+      ctx.closePath();
+      const bodyGrad = ctx.createLinearGradient(ox, oy, spine[steps][0], spine[steps][1]);
+      bodyGrad.addColorStop(0.0, "rgba(6, 5, 11, 0.95)");
+      bodyGrad.addColorStop(0.72, "rgba(14, 12, 24, 0.84)");
+      bodyGrad.addColorStop(1.0, "rgba(196, 181, 253, 0.0)");
+      ctx.fillStyle = bodyGrad;
+      ctx.fill();
+
+      // Whisper-thin luminous rim catchlight along upper/inner edge
+      const litEdge = tr.side > 0 ? leftEdge : rightEdge;
+      ctx.beginPath();
+      ctx.moveTo(litEdge[0][0], litEdge[0][1]);
+      for (let s = 1; s <= steps; s++) ctx.lineTo(litEdge[s][0], litEdge[s][1]);
+      const rimGrad = ctx.createLinearGradient(ox, oy, spine[steps][0], spine[steps][1]);
+      rimGrad.addColorStop(0.0, "rgba(196, 181, 253, 0.0)");
+      rimGrad.addColorStop(0.32, "rgba(196, 181, 253, 0.24)");
+      rimGrad.addColorStop(0.75, "rgba(231, 246, 59, 0.16)");
+      rimGrad.addColorStop(1.0, "rgba(231, 246, 59, 0.0)");
+      ctx.strokeStyle = rimGrad;
+      ctx.lineWidth = Math.max(0.8, 0.95 * f.dpr);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // -----------------------------------------------------------------------
+  // 1B. Soft Celestial Aura Halo Behind Entity & Pentachoron
+  // -----------------------------------------------------------------------
+  function drawEntityHalo2D(ctx, f) {
+    const { w, h, S, glowX, glowY } = f;
+
+    const halo = ctx.createRadialGradient(glowX, glowY, S * 0.03, glowX, glowY, S * 0.56);
+    halo.addColorStop(0.0, "rgba(231, 246, 59, 0.16)");
+    halo.addColorStop(0.32, "rgba(196, 181, 253, 0.13)");
+    halo.addColorStop(0.68, "rgba(92, 74, 168, 0.045)");
+    halo.addColorStop(1.0, "rgba(0, 0, 0, 0.0)");
+    ctx.fillStyle = halo;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  // -----------------------------------------------------------------------
+  // 1C. Sculpted Obsidian Cosmic Entity Silhouette (Zero Vector Outlines!)
+  //     Refined Orb/Truth proportions: tapered anime jawline, slender neck,
+  //     broad stately shoulders melting invisibly into pitch-black void.
+  // -----------------------------------------------------------------------
+  function drawEntityBase2D(ctx, f, t) {
+    const { S, baseCx, baseCy, bodyDx, bodyDy, glowX, glowY, faceDx, faceDy, yawS, camYaw } = f;
+    const bx = baseCx + bodyDx;
+    const by = baseCy + bodyDy;
+
+    const drawShouldersPath = () => {
+      ctx.beginPath();
+      ctx.moveTo(bx - 0.044 * S, by + 0.300 * S);
+      ctx.bezierCurveTo(
+        bx - 0.085 * S, by + 0.352 * S,
+        bx - 0.235 * S, by + 0.382 * S,
+        bx - 0.320 * S, by + 0.468 * S
+      );
+      ctx.bezierCurveTo(
+        bx - 0.372 * S, by + 0.555 * S,
+        bx - 0.395 * S, by + 0.740 * S,
+        bx - 0.380 * S, by + 1.050 * S
+      );
+      ctx.lineTo(bx + 0.380 * S, by + 1.050 * S);
+      ctx.bezierCurveTo(
+        bx + 0.395 * S, by + 0.740 * S,
+        bx + 0.372 * S, by + 0.555 * S,
+        bx + 0.320 * S, by + 0.468 * S
+      );
+      ctx.bezierCurveTo(
+        bx + 0.235 * S, by + 0.382 * S,
+        bx + 0.085 * S, by + 0.352 * S,
+        bx + 0.044 * S, by + 0.300 * S
+      );
+      ctx.closePath();
+    };
+
+    const drawHeadPath = () => {
+      // Refined sleek anime-sculptural cranium + tapered regal cheekbones & chin (inspired by Orb + Truth)
+      ctx.beginPath();
+      ctx.moveTo(bx, by + 0.094 * S);
+      ctx.bezierCurveTo(
+        bx + 0.074 * S, by + 0.094 * S,
+        bx + 0.104 * S, by + 0.148 * S,
+        bx + 0.096 * S, by + 0.218 * S
+      );
+      ctx.bezierCurveTo(
+        bx + 0.088 * S, by + 0.270 * S,
+        bx + 0.052 * S, by + 0.318 * S,
+        bx,             by + 0.342 * S
+      );
+      ctx.bezierCurveTo(
+        bx - 0.052 * S, by + 0.318 * S,
+        bx - 0.088 * S, by + 0.270 * S,
+        bx - 0.096 * S, by + 0.218 * S
+      );
+      ctx.bezierCurveTo(
+        bx - 0.104 * S, by + 0.148 * S,
+        bx - 0.074 * S, by + 0.094 * S,
+        bx,             by + 0.094 * S
+      );
+      ctx.closePath();
+    };
+
+    // Soft backlit glow hugging the entity's shoulders & cranium from behind (replaces harsh stroke!)
+    ctx.save();
+    ctx.filter = `blur(${Math.round(10 * f.dpr)}px)`;
+    drawShouldersPath();
+    const shAuraGrad = ctx.createLinearGradient(bx, by + 0.31 * S, bx, by + 0.68 * S);
+    shAuraGrad.addColorStop(0.0, "rgba(214, 202, 255, 0.26)");
+    shAuraGrad.addColorStop(0.55, "rgba(165, 146, 240, 0.10)");
+    shAuraGrad.addColorStop(1.0, "rgba(0, 0, 0, 0.0)");
+    ctx.strokeStyle = shAuraGrad;
+    ctx.lineWidth = 4.5 * f.dpr;
+    ctx.stroke();
+
+    drawHeadPath();
+    const headAuraGrad = ctx.createLinearGradient(bx, by + 0.10 * S, bx, by + 0.34 * S);
+    headAuraGrad.addColorStop(0.0, "rgba(182, 168, 248, 0.18)");
+    headAuraGrad.addColorStop(0.65, "rgba(218, 208, 255, 0.28)");
+    headAuraGrad.addColorStop(1.0, "rgba(231, 246, 59, 0.38)");
+    ctx.strokeStyle = headAuraGrad;
+    ctx.lineWidth = 4.0 * f.dpr;
+    ctx.stroke();
+    ctx.restore();
+
+    // Fill shoulders/torso with pure obsidian core + lush upward Orb illumination + seamless bottom fade
+    ctx.save();
+    drawShouldersPath();
+    ctx.fillStyle = "#030306";
+    ctx.fill();
+    ctx.clip();
+
+    // Upward chiaroscuro illumination from the giant glowing 4D pentachoron onto chest, collar & shoulders
+    const chestLight = ctx.createRadialGradient(glowX, glowY, S * 0.02, glowX, glowY - S * 0.05, S * 0.42);
+    chestLight.addColorStop(0.0, "rgba(231, 246, 59, 0.19)");
+    chestLight.addColorStop(0.28, "rgba(196, 181, 253, 0.18)");
+    chestLight.addColorStop(0.62, "rgba(105, 86, 185, 0.06)");
+    chestLight.addColorStop(1.0, "rgba(0, 0, 0, 0.0)");
+    ctx.fillStyle = chestLight;
+    ctx.fillRect(bx - 0.44 * S, by + 0.28 * S, 0.88 * S, 0.78 * S);
+
+    // Subtle FMAB Truth concentric Gate / Eye sigil recessed deep in the obsidian chest void
+    const gateX = bx + (faceDx - bodyDx) * 0.35;
+    const gateY = by + 0.485 * S;
+    const gatePulse = 0.86 + 0.14 * Math.sin(t * 1.6);
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(gateX, gateY - 0.115 * S);
+    ctx.quadraticCurveTo(gateX + 0.060 * S, gateY, gateX, gateY + 0.115 * S);
+    ctx.quadraticCurveTo(gateX - 0.060 * S, gateY, gateX, gateY - 0.115 * S);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(2, 2, 5, 0.78)";
+    ctx.fill();
+    ctx.strokeStyle = `rgba(196, 181, 253, ${(0.18 * gatePulse).toFixed(3)})`;
+    ctx.lineWidth = Math.max(0.9, 1.0 * f.dpr);
+    ctx.stroke();
+    ctx.clip();
+    for (let ri = 1; ri <= 4; ri++) {
+      ctx.beginPath();
+      ctx.arc(gateX, gateY, ri * 0.0135 * S, 0, Math.PI * 2);
+      ctx.strokeStyle = ri === 1
+        ? `rgba(231, 246, 59, ${(0.26 * gatePulse).toFixed(3)})`
+        : `rgba(196, 181, 253, ${((0.20 - ri * 0.03) * gatePulse).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.8, 0.95 * f.dpr);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Seamless bottom & side dissolution into pure #000000 (eliminates any bottom cutoff seam!)
+    const bottomMelt = ctx.createLinearGradient(bx, by + 0.52 * S, bx, by + 0.78 * S);
+    bottomMelt.addColorStop(0.0, "rgba(0, 0, 0, 0.0)");
+    bottomMelt.addColorStop(0.65, "rgba(0, 0, 0, 0.76)");
+    bottomMelt.addColorStop(1.0, "rgba(0, 0, 0, 1.0)");
+    ctx.fillStyle = bottomMelt;
+    ctx.fillRect(bx - 0.45 * S, by + 0.50 * S, 0.90 * S, 0.56 * S);
+    ctx.restore();
+
+    // Fill Head with pure obsidian core + directional Orb under-chin chiaroscuro shading (NO vector outline!)
+    ctx.save();
+    drawHeadPath();
+    ctx.fillStyle = "#030307";
+    ctx.fill();
+    ctx.clip();
+
+    // Soft upward light wash cast from the 4D pentachoron onto the lower chin & cheekbones
+    const chinLight = ctx.createRadialGradient(
+      bx + (faceDx - bodyDx) * 0.5, by + 0.365 * S, S * 0.008,
+      bx, by + 0.285 * S, S * 0.19
+    );
+    chinLight.addColorStop(0.0, "rgba(240, 246, 145, 0.38)");
+    chinLight.addColorStop(0.30, "rgba(202, 188, 255, 0.22)");
+    chinLight.addColorStop(0.66, "rgba(104, 86, 182, 0.08)");
+    chinLight.addColorStop(1.0, "rgba(0, 0, 0, 0.0)");
+    ctx.fillStyle = chinLight;
+    ctx.fillRect(bx - 0.14 * S, by + 0.08 * S, 0.28 * S, 0.29 * S);
+
+    // Subtle temple celestial rim light responsive to camera yaw
+    const rimBias = Math.max(-1, Math.min(1, camYaw * 1.6));
+    const headGrad = ctx.createLinearGradient(bx - 0.105 * S, by + 0.19 * S, bx + 0.105 * S, by + 0.19 * S);
+    headGrad.addColorStop(0.0, `rgba(196, 181, 253, ${(0.24 + Math.max(0, -rimBias) * 0.18).toFixed(3)})`);
+    headGrad.addColorStop(0.22, "rgba(8, 7, 15, 0.0)");
+    headGrad.addColorStop(0.78, "rgba(8, 7, 15, 0.0)");
+    headGrad.addColorStop(1.0, `rgba(196, 181, 253, ${(0.24 + Math.max(0, rimBias) * 0.18).toFixed(3)})`);
+    ctx.fillStyle = headGrad;
+    ctx.fillRect(bx - 0.12 * S, by + 0.08 * S, 0.24 * S, 0.28 * S);
+
+    // Deep cosmic shadow across upper brow so the glowing eyes burn with eerie contrast
+    const browShadow = ctx.createRadialGradient(bx, by + 0.175 * S, S * 0.01, bx, by + 0.18 * S, S * 0.11);
+    browShadow.addColorStop(0.0, "rgba(2, 2, 5, 0.72)");
+    browShadow.addColorStop(1.0, "rgba(2, 2, 5, 0.0)");
+    ctx.fillStyle = browShadow;
+    ctx.fillRect(bx - 0.12 * S, by + 0.08 * S, 0.24 * S, 0.18 * S);
+    ctx.restore();
+  }
+
+  // -----------------------------------------------------------------------
+  // 1D. Piercing, Serene Featureless Cosmic Eyes Looking Down at the 5-Cell
+  //     Pure Truth divinity + Orb downward gaze (zero cartoon nose/mouth lines!)
+  // -----------------------------------------------------------------------
+  function drawEntityEyes2D(ctx, f, t) {
+    const { S, baseCx, baseCy, faceDx, faceDy, yawS } = f;
+    const fx = baseCx + faceDx;
+    const fy = baseCy + faceDy;
+    const eyeY = fy + 0.222 * S;
+    const eyeSep = 0.039 * S;
+    const eyeW = 0.026 * S;
+    const eyeH = 0.0095 * S;
+    const eyePulse = 0.90 + 0.10 * Math.sin(t * 2.1);
+
+    for (const side of [-1, 1]) {
+      const ex = fx + side * eyeSep;
+      ctx.save();
+
+      // Luminous chartreuse-white ethereal eye bloom
+      const eGlow = ctx.createRadialGradient(ex, eyeY + eyeH * 0.2, 0, ex, eyeY + eyeH * 0.2, eyeW * 2.35);
+      eGlow.addColorStop(0.0, `rgba(250, 255, 206, ${(0.56 * eyePulse).toFixed(3)})`);
+      eGlow.addColorStop(0.32, `rgba(231, 246, 59, ${(0.22 * eyePulse).toFixed(3)})`);
+      eGlow.addColorStop(0.72, "rgba(196, 181, 253, 0.06)");
+      eGlow.addColorStop(1.0, "rgba(0, 0, 0, 0.0)");
+      ctx.fillStyle = eGlow;
+      ctx.beginPath();
+      ctx.arc(ex, eyeY + eyeH * 0.2, eyeW * 2.35, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Razor-sleek celestial almond eye (subtle inner tilt + lowered upper lid for calm downward gaze!)
+      const innerX = ex - side * eyeW;
+      const outerX = ex + side * eyeW;
+      const innerY = eyeY + eyeH * 0.34;
+      const outerY = eyeY - eyeH * 0.28;
+      ctx.beginPath();
+      ctx.moveTo(innerX, innerY);
+      ctx.quadraticCurveTo(ex + side * eyeW * 0.12, eyeY - eyeH * 0.82, outerX, outerY);
+      ctx.quadraticCurveTo(ex - side * eyeW * 0.06, eyeY + eyeH * 1.18, innerX, innerY);
+      ctx.closePath();
+      const eyeFill = ctx.createRadialGradient(ex, eyeY + eyeH * 0.22, 0, ex, eyeY, eyeW * 1.05);
+      eyeFill.addColorStop(0.0, "#ffffff");
+      eyeFill.addColorStop(0.52, "#f4ff9c");
+      eyeFill.addColorStop(1.0, "rgba(218, 210, 255, 0.80)");
+      ctx.fillStyle = eyeFill;
+      ctx.fill();
+
+      // Intense downward-focused white core glint locked onto the floating 4D pentachoron
+      const gazeShiftX = -side * eyeW * 0.10 + yawS * eyeW * 0.16;
+      const gazeShiftY = eyeH * 0.26;
+      ctx.beginPath();
+      ctx.arc(ex + gazeShiftX, eyeY + gazeShiftY, eyeH * 0.52, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.99)";
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // 1E. Ultra-Fine Sculptural Particle Rim & Shoulder Mist
+  //     Replaces vector outlines with fine cosmic dust matching the 3D hand!
+  // -----------------------------------------------------------------------
+  function drawEntityParticles2D(ctx, f, t) {
+    const { S, baseCx, baseCy, bodyDx, bodyDy, tendrilDx, tendrilDy } = f;
+    const bx = baseCx + bodyDx;
+    const by = baseCy + bodyDy;
+
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    for (let i = 0; i < ENTITY_RIM_PTS.length; i++) {
+      const p = ENTITY_RIM_PTS[i];
+      const shimmer = 0.62 + 0.38 * Math.sin(t * 1.45 + p.phase);
+      let px, py, alpha, r, g, b, sz;
+
+      if (p.zone === 0) {
+        // Fine mist tracing cranium, temples & sleek tapered jawline (smooth, even, never clumpy!)
+        const ca = Math.cos(p.u), sa = Math.sin(p.u);
+        const rx = (sa > 0 ? 0.095 * (1 - sa * 0.32) : 0.098) * S * p.v;
+        const ry = 0.123 * S * p.v;
+        px = bx + ca * rx + p.jitterX * S;
+        py = by + 0.218 * S + sa * ry + p.jitterY * S;
+        const chinProx = Math.max(0, sa);
+        const rimSharp = Math.pow(Math.max(0, (p.v - 0.88) / 0.15), 1.4);
+        alpha = (0.05 + rimSharp * 0.20 + chinProx * rimSharp * 0.22) * shimmer;
+        r = Math.round(186 + chinProx * 48);
+        g = Math.round(176 + chinProx * 68);
+        b = Math.round(255 - chinProx * 115);
+        sz = p.size * f.dpr;
+      } else if (p.zone === 1) {
+        // Fine cosmic dust hugging shoulder silhouette & dissolving warmly into the dark void
+        const ax = Math.abs(p.u);
+        const topY = 0.332 + Math.pow(ax, 1.38) * 0.175;
+        const yNorm = topY + p.v * (0.34 - ax * 0.06);
+        px = bx + p.u * (0.345 + p.v * 0.035) * S + p.jitterX * S;
+        py = by + yNorm * S + p.jitterY * S;
+        const edgeBoost = Math.exp(-p.v * 6.5);
+        const fadeOut = Math.max(0, 1.0 - Math.max(0, (yNorm - 0.52) / 0.22));
+        const warmMix = Math.min(1, p.v * 1.15 + ax * 0.35);
+        alpha = (0.025 + edgeBoost * 0.24 + (1 - edgeBoost) * 0.065 * warmMix) * fadeOut * shimmer;
+        if (alpha < 0.015) continue;
+        r = Math.round(186 + warmMix * 46);
+        g = Math.round(176 + warmMix * 70);
+        b = Math.round(255 - warmMix * 192);
+        sz = p.size * f.dpr * (0.75 + warmMix * 0.55);
+      } else {
+        // Starlight embers & ink sparks drifting smoothly off the curling tendril ribbons
+        const tr = TENDRILS[p.u];
+        const ox = baseCx + tendrilDx + tr.ox * S;
+        const oy = baseCy + tendrilDy + tr.oy * S;
+        const sp = evalTendrilSpine(tr, Math.min(1.08, p.v), ox, oy, tr.len * S, t, S);
+        px = sp[0] + p.jitterX * S;
+        py = sp[1] + p.jitterY * S;
+        alpha = (0.08 + 0.20 * Math.pow(Math.min(1, p.v), 1.4)) * shimmer;
+        const wGold = p.warm > 0.65 ? 1 : 0;
+        r = wGold ? 231 : 198;
+        g = wGold ? 246 : 186;
+        b = wGold ? 59 : 255;
+        sz = p.size * f.dpr;
+      }
+
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(px, py, sz, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function renderCosmicEntity(t, camYaw, camPitch, scroll) {
+    const ctx = ensureEntity2D();
+    if (!ctx || !entityCanvas) return;
+    const w = entityCanvas.width;
+    const h = entityCanvas.height;
+    if (!w || !h) return;
+
+    ctx.clearRect(0, 0, w, h);
+    const f = computeEntityFrame(w, h, camYaw, camPitch, scroll, t);
+    drawEntityTendrils2D(ctx, f, t);
+    drawEntityHalo2D(ctx, f);
+    drawEntityBase2D(ctx, f, t);
+    drawEntityEyes2D(ctx, f, t);
+    drawEntityParticles2D(ctx, f, t);
+  }
+
+  // Decode clean sculpted 3D cupped right hand point cloud (hand-cloud.bin)
+  async function loadHandCloud(auraCount) {
+    const resp = await fetch("./hand-cloud.bin");
+    if (!resp.ok) throw new Error(`hand-cloud.bin HTTP ${resp.status}`);
+    const buf = await resp.arrayBuffer();
+    const dv = new DataView(buf);
+    const surfCount = dv.getUint32(0, true);
+    const minX = dv.getFloat32(4, true), minY = dv.getFloat32(8, true), minZ = dv.getFloat32(12, true);
+    const maxX = dv.getFloat32(16, true), maxY = dv.getFloat32(20, true), maxZ = dv.getFloat32(24, true);
+    const rx = maxX - minX, ry = maxY - minY, rz = maxZ - minZ;
+
+    const qpos = new Uint16Array(buf, 28, surfCount * 3);
+    const qnrm = new Int8Array(buf, 28 + surfCount * 6, surfCount * 3);
+
+    const total = surfCount + auraCount;
+    const pos = new Float32Array(total * 3);
+    const norm = new Float32Array(total * 3);
+    // aMeta: x=layer (0=hand surface, 1=soft aura), y=phase, z=sizeJitter
+    const meta = new Float32Array(total * 3);
+
+    for (let i = 0; i < surfCount; i++) {
+      const i3 = i * 3;
+      const px = minX + (qpos[i3] / 65535) * rx;
+      const py = minY + (qpos[i3 + 1] / 65535) * ry;
+      const pz = minZ + (qpos[i3 + 2] / 65535) * rz;
+
+      const nx = qnrm[i3] / 127;
+      const ny = qnrm[i3 + 1] / 127;
+      const nz = qnrm[i3 + 2] / 127;
+
+      const micro = (rand() - 0.5) * 0.005;
+      pos[i3] = px + nx * micro;
+      pos[i3 + 1] = py + ny * micro;
+      pos[i3 + 2] = pz + nz * micro;
+
+      norm[i3] = nx;
+      norm[i3 + 1] = ny;
+      norm[i3 + 2] = nz;
+
+      meta[i3] = 0.0;
+      meta[i3 + 1] = rand() * Math.PI * 2;
+      meta[i3 + 2] = 0.62 + rand() * 0.88;
+    }
+
+    // Soft chartreuse-lavender bokeh halo drifting gently around the cupped palm & wrist
+    let out = surfCount;
+    for (let i = 0; i < auraCount; i++) {
+      const srcIdx = Math.floor(rand() * surfCount);
+      const src = srcIdx * 3;
+      const sx = pos[src], sy = pos[src + 1], sz = pos[src + 2];
+      const nx = norm[src], ny = norm[src + 1], nz = norm[src + 2];
+      const wristBoost = Math.max(0, Math.min(1, (0.28 - sz) / 0.50));
+      const spread = 0.018 + wristBoost * 0.095;
+      const o3 = out * 3;
+      pos[o3] = sx + nx * spread * rand() + (rand() - 0.5) * spread * 1.4;
+      pos[o3 + 1] = sy + ny * spread * rand() + (rand() - 0.5) * spread * 1.1;
+      pos[o3 + 2] = sz + nz * spread * rand() + (rand() - 0.5) * spread;
+      norm[o3] = nx;
+      norm[o3 + 1] = ny;
+      norm[o3 + 2] = nz;
+      meta[o3] = 1.0;
+      meta[o3 + 1] = rand() * Math.PI * 2;
+      meta[o3 + 2] = 1.5 + wristBoost * 2.2 + rand() * 1.2;
+      out++;
+    }
+
+    return { pos, norm, meta, count: total, surfCount };
+  }
+
+  // ---- 4D Pentachoron (Regular 5-Cell in R^4) Particle & Filament Geometry ----
   const invSqrt5 = 1 / Math.sqrt(5);
-  const baseVerts = [
+  const PENTA_VERTS_4D = [
     [1, 1, 1, -invSqrt5],
     [1, -1, -1, -invSqrt5],
     [-1, 1, -1, -invSqrt5],
@@ -142,46 +844,1002 @@
     return [x / len, y / len, z / len, w / len];
   });
 
-  // All 10 edges of the complete graph K_5 (the 5-cell wireframe)
-  const edges = [];
+  const PENTA_EDGES = [];
+  for (let i = 0; i < 5; i++) {
+    for (let j = i + 1; j < 5; j++) PENTA_EDGES.push([i, j]);
+  }
+  const PENTA_FACES = [];
   for (let i = 0; i < 5; i++) {
     for (let j = i + 1; j < 5; j++) {
-      edges.push([i, j]);
+      for (let k = j + 1; k < 5; k++) PENTA_FACES.push([i, j, k]);
     }
   }
 
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const PENTA_SAMPLES = [];
+  // 10 edges x 200 shimmering filament particles
+  for (let e = 0; e < PENTA_EDGES.length; e++) {
+    const [a, b] = PENTA_EDGES[e];
+    for (let k = 0; k < 200; k++) {
+      const t = (k + rand()) / 200;
+      PENTA_SAMPLES.push({
+        kind: 0, a, b, c: 0, u: 1 - t, v: t, w: 0,
+        jitter: [(rand() - 0.5) * 0.014, (rand() - 0.5) * 0.014, (rand() - 0.5) * 0.014],
+        size: 1.05 + rand() * 0.85,
+        phase: rand() * Math.PI * 2,
+      });
+    }
+  }
+  // 10 triangular 2-faces x 220 luminous volumetric face dust particles
+  for (let f = 0; f < PENTA_FACES.length; f++) {
+    const [a, b, c] = PENTA_FACES[f];
+    for (let k = 0; k < 220; k++) {
+      let r1 = rand(), r2 = rand();
+      if (r1 + r2 > 1) { r1 = 1 - r1; r2 = 1 - r2; }
+      PENTA_SAMPLES.push({
+        kind: 1, a, b, c, u: 1 - r1 - r2, v: r1, w: r2,
+        jitter: [(rand() - 0.5) * 0.013, (rand() - 0.5) * 0.013, (rand() - 0.5) * 0.013],
+        size: 0.85 + rand() * 0.72,
+        phase: rand() * Math.PI * 2,
+      });
+    }
+  }
+  // 5 vertices x 85 radiant core flare cluster particles
+  for (let vIdx = 0; vIdx < 5; vIdx++) {
+    for (let k = 0; k < 85; k++) {
+      const rr = Math.pow(rand(), 1.8) * 0.08;
+      const u = rand() * 2 - 1;
+      const phi = rand() * Math.PI * 2;
+      const sr = Math.sqrt(Math.max(0, 1 - u * u));
+      PENTA_SAMPLES.push({
+        kind: 2, a: vIdx, b: vIdx, c: vIdx, u: 1, v: 0, w: 0,
+        jitter: [sr * Math.cos(phi) * rr, u * rr, sr * Math.sin(phi) * rr],
+        size: 1.45 + rand() * 1.55,
+        phase: rand() * Math.PI * 2,
+      });
+    }
+  }
+
+  // Swirling orbital energy ribbons wrapping around the giant floating 4D Pentachoron
+  const RIBBON_COUNT = 2100;
+  const RIBBONS = [];
+  for (let i = 0; i < RIBBON_COUNT; i++) {
+    const band = i % 3;
+    RIBBONS.push({
+      band,
+      theta: rand() * Math.PI * 2,
+      speed: (band === 0 ? 0.58 : band === 1 ? -0.44 : 0.34) * (0.9 + rand() * 0.2),
+      radius: (band === 0 ? 0.49 : band === 1 ? 0.43 : 0.55) + (rand() - 0.5) * 0.026,
+      spreadY: (rand() - 0.5) * 0.024,
+      size: 1.0 + rand() * 1.35,
+      phase: rand() * Math.PI * 2,
+    });
+  }
+
+  // Rising levitation motes from the sculpted palm cup up to the 5-cell
+  const MOTE_COUNT = 420;
+  const MOTES = [];
+  for (let i = 0; i < MOTE_COUNT; i++) {
+    MOTES.push({
+      angle: rand() * Math.PI * 2,
+      radius: 0.05 + Math.pow(rand(), 0.72) * 0.48,
+      speed: 0.14 + rand() * 0.24,
+      offset: rand(),
+      size: 0.75 + rand() * 1.15,
+    });
+  }
+
+  function computePentachoron3D(t, dragX, dragY, scrollNorm) {
+    const aXW = t * 0.42 + 0.92 + dragX + scrollNorm * 1.4;
+    const aYW = t * 0.28 + 0.68 + dragY;
+    const aXZ = t * 0.35 + 0.52;
+    const aZW = t * 0.18 + 0.36;
+
+    const cXW = Math.cos(aXW), sXW = Math.sin(aXW);
+    const cYW = Math.cos(aYW), sYW = Math.sin(aYW);
+    const cXZ = Math.cos(aXZ), sXZ = Math.sin(aXZ);
+    const cZW = Math.cos(aZW), sZW = Math.sin(aZW);
+    const cT = Math.cos(0.42), sT = Math.sin(0.42);
+
+    const cx = 0.0;
+    const cy = -0.18 + Math.sin(t * 1.25) * 0.020 + scrollNorm * 0.14;
+    const cz = 0.48;
+    const scale = 0.44;
+
+    const verts3D = new Array(5);
+    for (let i = 0; i < 5; i++) {
+      const [vx, vy, vz, vw] = PENTA_VERTS_4D[i];
+      const x1 = vx * cXW - vw * sXW;
+      const w1 = vx * sXW + vw * cXW;
+      const y1 = vy * cYW - w1 * sYW;
+      const w2 = vy * sYW + w1 * cYW;
+      const x2 = x1 * cXZ - vz * sXZ;
+      const z1 = x1 * sXZ + vz * cXZ;
+      const z2 = z1 * cZW - w2 * sZW;
+      const w3 = z1 * sZW + w2 * cZW;
+
+      const p4 = 2.15 / (2.15 - w3);
+      const x3 = x2 * p4;
+      const y3 = y1 * p4 * cT - z2 * p4 * sT;
+      const z3 = y1 * p4 * sT + z2 * p4 * cT;
+      verts3D[i] = [cx + x3 * scale, cy + y3 * scale, cz + z3 * scale, w3];
+    }
+    return { verts3D, center: [cx, cy, cz] };
+  }
+
+  // ---- Shared Animation & Interaction State ----
   let running = !reducedMotion.matches;
-  let elapsed = 1.25;
+  let elapsed = 0.48;
   let lastTs = 0;
   let rafId = 0;
-  let dpr = Math.min(window.devicePixelRatio || 1, 2);
   let onScreen = true;
   let pageVisible = !document.hidden;
-  let dragOffsetX = 0;
-  let dragOffsetY = 0;
-  let dragging = false;
-  let lastPtrX = 0;
-  let lastPtrY = 0;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
 
-  // Only animate while the canvas is actually visible: a 4D projection at
-  // 60fps is pointless work once the hero has scrolled out of view or the tab
-  // is hidden. `scheduleFrame` restarts the loop when either becomes true again
-  // and resets `lastTs` so the rotation does not jump forward.
+  let ptrNdcX = 9.0, ptrNdcY = 9.0;
+  let smoothPtrX = 9.0, smoothPtrY = 9.0;
+  let ptrActive = 0.0;
+  let targetPtrActive = 0.0;
+  // Interactive 3D camera orbit (click-and-drag with inertia) + gentle pointer parallax
+  let orbitYaw = 0.0, orbitPitch = 0.0;
+  let targetOrbitYaw = 0.0, targetOrbitPitch = 0.0;
+  let velYaw = 0.0, velPitch = 0.0;
+  let hoverTiltX = 0.0, hoverTiltY = 0.0;
+  let targetHoverX = 0.0, targetHoverY = 0.0;
+  let dragX = 0, dragY = 0;
+  let dragging = false;
+  let lastClientX = 0, lastClientY = 0;
+  let scrollNorm = 0;
+
+  // Constrained diorama vantage cone so all 4 depth layers stay seamlessly coupled
+  const YAW_MIN = -0.56;
+  const YAW_MAX = 0.56;
+  const PITCH_MIN = -0.28;
+  const PITCH_MAX = 0.34;
+  const clampYaw = (v) => Math.max(YAW_MIN, Math.min(YAW_MAX, v));
+  const clampPitch = (v) => Math.max(PITCH_MIN, Math.min(PITCH_MAX, v));
+
   const shouldAnimate = () => running && onScreen && pageVisible;
 
   function syncToggleLabel() {
-    if (toggleBtn) {
-      toggleBtn.textContent = running ? "Pause" : "Play";
-    }
+    if (toggleBtn) toggleBtn.textContent = running ? "Pause" : "Play";
   }
   syncToggleLabel();
+
+  function updateViewState() {
+    smoothPtrX += (ptrNdcX - smoothPtrX) * 0.16;
+    smoothPtrY += (ptrNdcY - smoothPtrY) * 0.16;
+    ptrActive += (targetPtrActive - ptrActive) * 0.12;
+    hoverTiltX += (targetHoverX - hoverTiltX) * 0.08;
+    hoverTiltY += (targetHoverY - hoverTiltY) * 0.08;
+    if (!dragging) {
+      if (Math.abs(velYaw) > 0.0001 || Math.abs(velPitch) > 0.0001) {
+        targetOrbitYaw = clampYaw(targetOrbitYaw + velYaw);
+        targetOrbitPitch = clampPitch(targetOrbitPitch + velPitch);
+        velYaw *= 0.88;
+        velPitch *= 0.86;
+      }
+    }
+    orbitYaw += (targetOrbitYaw - orbitYaw) * 0.14;
+    orbitPitch += (targetOrbitPitch - orbitPitch) * 0.14;
+    return {
+      camYaw: clampYaw(orbitYaw + hoverTiltX),
+      camPitch: clampPitch(orbitPitch + hoverTiltY),
+    };
+  }
+
+  function updateWordmark(t, camYaw, camPitch, w, h) {
+    if (!wordmarkEl) return;
+    const cssW = w / dpr;
+    const cssH = h / dpr;
+    const yawTotal = camYaw + Math.sin(t * 0.30) * 0.022;
+    const pitchTotal = camPitch + scrollNorm * 0.08;
+    const wx = -Math.sin(yawTotal) * cssW * 0.032;
+    const wy = -Math.sin(pitchTotal) * cssH * 0.030 - scrollNorm * cssH * 0.09;
+    const rotY = (yawTotal * 180 / Math.PI) * 0.58;
+    const rotX = -(pitchTotal * 180 / Math.PI) * 0.55;
+    wordmarkEl.style.transform =
+      `perspective(1100px) translate3d(${wx.toFixed(2)}px, ${wy.toFixed(2)}px, 0) rotateY(${rotY.toFixed(2)}deg) rotateX(${rotX.toFixed(2)}deg)`;
+  }
+
+  function updateScrollNorm() {
+    const h = Math.max(1, window.innerHeight);
+    scrollNorm = Math.max(0, Math.min(1.2, window.scrollY / h));
+  }
+  updateScrollNorm();
+  window.addEventListener("scroll", updateScrollNorm, { passive: true });
+
+  canvas.addEventListener("pointermove", (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const nx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    const ny = -(((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 - 1);
+    ptrNdcX = nx;
+    ptrNdcY = ny;
+    targetPtrActive = dragging ? 0.0 : 1.0;
+    targetHoverX = nx * 0.12;
+    targetHoverY = -ny * 0.08;
+
+    if (dragging) {
+      const dx = e.clientX - lastClientX;
+      const dy = e.clientY - lastClientY;
+      lastClientX = e.clientX;
+      lastClientY = e.clientY;
+      const dYaw = dx * 0.0058;
+      const dPitch = dy * 0.0052;
+      targetOrbitYaw = clampYaw(targetOrbitYaw + dYaw);
+      targetOrbitPitch = clampPitch(targetOrbitPitch + dPitch);
+      velYaw = dYaw * 0.72;
+      velPitch = dPitch * 0.72;
+      // Also subtly turn the 4D pentachoron as you orbit around it
+      dragX += dx * 0.0025;
+      dragY += dy * 0.0020;
+      if (!running) {
+        orbitYaw = targetOrbitYaw;
+        orbitPitch = targetOrbitPitch;
+        renderScene(elapsed);
+      }
+    }
+  });
+
+  canvas.addEventListener("pointerleave", () => {
+    targetPtrActive = 0.0;
+    targetHoverX = 0.0;
+    targetHoverY = 0.0;
+  });
+
+  canvas.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    velYaw = 0;
+    velPitch = 0;
+    targetPtrActive = 0.0;
+    lastClientX = e.clientX;
+    lastClientY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+  });
+
+  const endDrag = () => { dragging = false; };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+
+  canvas.addEventListener("dblclick", () => {
+    targetOrbitYaw = 0.0;
+    targetOrbitPitch = 0.0;
+    velYaw = 0.0;
+    velPitch = 0.0;
+    if (!running) {
+      orbitYaw = 0.0;
+      orbitPitch = 0.0;
+      renderScene(elapsed);
+    }
+  });
+
+  function syncCanvasSize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    if (entityCanvas && (entityCanvas.width !== w || entityCanvas.height !== h)) {
+      entityCanvas.width = w;
+      entityCanvas.height = h;
+    }
+  }
+
+  // ---- Renderer initialization: WebGPU first, WebGL/2D fallback ----
+  let renderScene = () => {};
+  let handCount = 0;
+  let handSurfCount = 0;
+  let gpuScene = null;
+  let fallbackStarted = false;
+
+  function startFallback() {
+    if (fallbackStarted) return;
+    fallbackStarted = true;
+    const gl = canvas.getContext("webgl", {
+      alpha: true,
+      antialias: true,
+      depth: true,
+      powerPreference: "high-performance",
+    });
+
+    if (gl) {
+    function compileShader(type, src) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        console.error(gl.getShaderInfoLog(sh));
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    }
+
+    function createProgram(vsSrc, fsSrc) {
+      const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+      const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+      if (!vs || !fs) return null;
+      const prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        console.error(gl.getProgramInfoLog(prog));
+        return null;
+      }
+      return prog;
+    }
+
+    // ---- Shader 1: Foreground Sculpted 3D Cupped Particle Hand ----
+    const handVS = `
+      precision highp float;
+      attribute vec3 aPos;
+      attribute vec3 aNorm;
+      attribute vec3 aMeta; // x=layer(0 hand surface, 1 soft aura), y=phase, z=size
+
+      uniform float uTime;
+      uniform float uAspect;
+      uniform float uDpr;
+      uniform vec2 uTilt;
+      uniform vec2 uPtr;
+      uniform float uPtrActive;
+      uniform float uScroll;
+      uniform vec3 uPentaPos;
+
+      varying vec3 vColor;
+      varying float vAlpha;
+      varying float vSoft;
+
+      void main() {
+        float isAura = aMeta.x;
+        vec3 p = aPos;
+        vec3 n = aNorm;
+
+        // Subtle living shimmer
+        float breathe = sin(uTime * 0.92 + aMeta.y) * 0.0034;
+        p += n * breathe;
+        p.y += sin(uTime * 0.70) * 0.010 - uScroll * 0.18;
+
+        // Unified 3D vantage rotation synced with Cosmic Entity & MORPHEUS wordmark
+        vec3 pivot = vec3(0.0, -0.22, 0.08);
+        vec3 rel = p - pivot;
+        float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
+        float pitch = uTilt.y + uScroll * 0.08;
+        float cy = cos(yaw), sy = sin(yaw);
+        float cp = cos(pitch), sp = sin(pitch);
+
+        vec3 pr = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
+        vec3 p2 = vec3(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
+
+        vec3 nr = vec3(n.x * cy + n.z * sy, n.y, -n.x * sy + n.z * cy);
+        vec3 n2 = normalize(vec3(nr.x, nr.y * cp - nr.z * sp, nr.y * sp + nr.z * cp));
+
+        // Perspective projection with portrait-safe framing
+        float camDist = 2.94;
+        float zView = camDist - p2.z;
+        float portraitZoom = clamp(uAspect * 1.12, 0.52, 1.0);
+        float fovScale = 1.48 * portraitZoom;
+        vec2 ndc = vec2(p2.x / (zView * uAspect), p2.y / zView) * fovScale;
+        ndc.y += mix(0.20, 0.04, smoothstep(0.55, 1.0, uAspect));
+
+        // Interactive cursor particle parting
+        vec2 toPtr = ndc - uPtr;
+        vec2 toPtrScaled = vec2(toPtr.x * uAspect, toPtr.y);
+        float ptrDist = length(toPtrScaled);
+        float repel = smoothstep(0.20, 0.0, ptrDist) * uPtrActive;
+        if (ptrDist > 0.0005 && repel > 0.0) {
+          vec2 dir = toPtrScaled / ptrDist;
+          ndc += vec2(dir.x / uAspect, dir.y) * (repel * repel * 0.15);
+        }
+
+        // Real-time upward/downward illumination from the giant floating 4D Pentachoron
+        vec3 toPenta = uPentaPos - aPos;
+        float pentaDist = length(toPenta);
+        float pentaLit = clamp(dot(aNorm, normalize(toPenta)), 0.0, 1.0)
+                       * exp(-pentaDist * 0.72);
+        float fresnel = pow(1.0 - clamp(abs(n2.z), 0.0, 1.0), 1.50);
+        float frontFill = clamp(dot(n2, normalize(vec3(0.0, 0.25, 0.97))), 0.0, 1.0);
+        float frontFace = smoothstep(-0.35, 0.25, n2.z);
+
+        vec3 iceWhite = vec3(0.99, 0.98, 1.00);
+        vec3 lavender = vec3(0.76, 0.68, 1.00);
+        vec3 shadowViolet = vec3(0.30, 0.24, 0.56);
+        vec3 acidGold = vec3(0.92, 0.97, 0.30);
+
+        float wristFade = smoothstep(-0.18, 0.18, aPos.z);
+
+        vec3 baseCol = mix(shadowViolet, lavender, clamp(frontFill * 0.48 + pentaLit * 0.85, 0.0, 1.0));
+        baseCol = mix(baseCol, iceWhite, clamp(pentaLit * 0.88 + fresnel * 0.44, 0.0, 1.0));
+        baseCol = mix(baseCol, mix(iceWhite, acidGold, 0.44), pentaLit * pentaLit * 0.66);
+
+        float handAlpha = (0.068 + frontFill * 0.095 + fresnel * 0.245 + pentaLit * 0.305)
+                        * (0.48 + 0.52 * frontFace) * wristFade;
+        float auraAlpha = (0.028 + pentaLit * 0.065) * wristFade;
+
+        float ptSize = (0.90 + aMeta.z * 0.72 + fresnel * 0.34) * uDpr * (2.55 / zView) * portraitZoom;
+        if (isAura > 0.5) {
+          ptSize = (3.2 + aMeta.z * 3.4) * uDpr * (2.55 / zView) * portraitZoom;
+        }
+
+        vColor = baseCol;
+        vSoft = isAura;
+        vAlpha = mix(handAlpha, auraAlpha, isAura) * (1.0 - repel * 0.28);
+
+        gl_Position = vec4(ndc, 0.0, 1.0);
+        gl_PointSize = clamp(ptSize, 1.0, 22.0 * uDpr);
+      }
+    `;
+
+    const handFS = `
+      precision highp float;
+      varying vec3 vColor;
+      varying float vAlpha;
+      varying float vSoft;
+
+      void main() {
+        vec2 uv = gl_PointCoord - 0.5;
+        float r2 = dot(uv, uv);
+        if (r2 > 0.25) discard;
+        float mask = vSoft > 0.5 ? exp(-r2 * 14.0) : smoothstep(0.25, 0.03, r2);
+        float alpha = mask * vAlpha;
+        gl_FragColor = vec4(vColor * alpha, alpha);
+      }
+    `;
+
+    // ---- Shader 2: Floating 4D Pentachoron Particles, Ribbons & Palm Motes ----
+    const pentaVS = `
+      precision highp float;
+      attribute vec3 aPos;
+      attribute vec4 aCol;
+      attribute float aSize;
+
+      uniform float uAspect;
+      uniform float uDpr;
+      uniform vec2 uTilt;
+      uniform vec2 uPtr;
+      uniform float uPtrActive;
+      uniform float uScroll;
+      uniform float uTime;
+
+      varying vec4 vCol;
+
+      void main() {
+        vec3 p = aPos;
+        p.y -= uScroll * 0.10;
+
+        vec3 pivot = vec3(0.0, -0.22, 0.08);
+        vec3 rel = p - pivot;
+        float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
+        float pitch = uTilt.y + uScroll * 0.08;
+        float cy = cos(yaw), sy = sin(yaw);
+        float cp = cos(pitch), sp = sin(pitch);
+
+        vec3 pr = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
+        vec3 p2 = vec3(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
+
+        float camDist = 2.94;
+        float zView = camDist - p2.z;
+        float portraitZoom = clamp(uAspect * 1.12, 0.52, 1.0);
+        float fovScale = 1.48 * portraitZoom;
+        vec2 ndc = vec2(p2.x / (zView * uAspect), p2.y / zView) * fovScale;
+        ndc.y += mix(0.20, 0.04, smoothstep(0.55, 1.0, uAspect));
+
+        vec2 toPtr = ndc - uPtr;
+        vec2 toPtrScaled = vec2(toPtr.x * uAspect, toPtr.y);
+        float ptrDist = length(toPtrScaled);
+        float repel = smoothstep(0.18, 0.0, ptrDist) * uPtrActive;
+        if (ptrDist > 0.0005 && repel > 0.0) {
+          vec2 dir = toPtrScaled / ptrDist;
+          ndc += vec2(dir.x / uAspect, dir.y) * (repel * repel * 0.08);
+        }
+
+        vCol = aCol;
+        gl_Position = vec4(ndc, 0.0, 1.0);
+        gl_PointSize = clamp(aSize * uDpr * (2.5 / zView), 1.2, 22.0 * uDpr);
+      }
+    `;
+
+    const pentaFS = `
+      precision highp float;
+      varying vec4 vCol;
+      void main() {
+        vec2 uv = gl_PointCoord - 0.5;
+        float r2 = dot(uv, uv);
+        if (r2 > 0.25) discard;
+        float core = exp(-r2 * 18.0);
+        float halo = smoothstep(0.25, 0.0, r2) * 0.45;
+        float a = (core + halo) * vCol.a;
+        gl_FragColor = vec4(vCol.rgb * a, a);
+      }
+    `;
+
+    // ---- Shader 3: Crisp Pentachoron 4D Wireframe Filaments ----
+    const lineVS = `
+      precision highp float;
+      attribute vec3 aPos;
+      attribute vec4 aCol;
+      uniform float uAspect;
+      uniform vec2 uTilt;
+      uniform float uScroll;
+      uniform float uTime;
+      varying vec4 vCol;
+
+      void main() {
+        vec3 p = aPos;
+        p.y -= uScroll * 0.10;
+        vec3 pivot = vec3(0.0, -0.22, 0.08);
+        vec3 rel = p - pivot;
+        float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
+        float pitch = uTilt.y + uScroll * 0.08;
+        float cy = cos(yaw), sy = sin(yaw);
+        float cp = cos(pitch), sp = sin(pitch);
+        vec3 pr = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
+        vec3 p2 = vec3(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
+        float zView = 2.94 - p2.z;
+        float portraitZoom = clamp(uAspect * 1.12, 0.52, 1.0);
+        vec2 ndc = vec2(p2.x / (zView * uAspect), p2.y / zView) * (1.48 * portraitZoom);
+        ndc.y += mix(0.20, 0.04, smoothstep(0.55, 1.0, uAspect));
+        vCol = aCol;
+        gl_Position = vec4(ndc, 0.0, 1.0);
+      }
+    `;
+
+    const lineFS = `
+      precision highp float;
+      varying vec4 vCol;
+      void main() {
+        gl_FragColor = vec4(vCol.rgb * vCol.a, vCol.a);
+      }
+    `;
+
+    const handProg = createProgram(handVS, handFS);
+    const pentaProg = createProgram(pentaVS, pentaFS);
+    const lineProg = createProgram(lineVS, lineFS);
+
+    const handPosBuf = gl.createBuffer();
+    const handNormBuf = gl.createBuffer();
+    const handMetaBuf = gl.createBuffer();
+
+    const totalPentaPts = PENTA_SAMPLES.length + RIBBON_COUNT + MOTE_COUNT;
+    const pentaPosArr = new Float32Array(totalPentaPts * 3);
+    const pentaColArr = new Float32Array(totalPentaPts * 4);
+    const pentaSizeArr = new Float32Array(totalPentaPts);
+
+    const pentaPosBuf = gl.createBuffer();
+    const pentaColBuf = gl.createBuffer();
+    const pentaSizeBuf = gl.createBuffer();
+
+    const linePosArr = new Float32Array(PENTA_EDGES.length * 2 * 3);
+    const lineColArr = new Float32Array(PENTA_EDGES.length * 2 * 4);
+    const linePosBuf = gl.createBuffer();
+    const lineColBuf = gl.createBuffer();
+
+    const hLoc = {
+      aPos: gl.getAttribLocation(handProg, "aPos"),
+      aNorm: gl.getAttribLocation(handProg, "aNorm"),
+      aMeta: gl.getAttribLocation(handProg, "aMeta"),
+      uTime: gl.getUniformLocation(handProg, "uTime"),
+      uAspect: gl.getUniformLocation(handProg, "uAspect"),
+      uDpr: gl.getUniformLocation(handProg, "uDpr"),
+      uTilt: gl.getUniformLocation(handProg, "uTilt"),
+      uPtr: gl.getUniformLocation(handProg, "uPtr"),
+      uPtrActive: gl.getUniformLocation(handProg, "uPtrActive"),
+      uScroll: gl.getUniformLocation(handProg, "uScroll"),
+      uPentaPos: gl.getUniformLocation(handProg, "uPentaPos"),
+    };
+
+    const pLoc = {
+      aPos: gl.getAttribLocation(pentaProg, "aPos"),
+      aCol: gl.getAttribLocation(pentaProg, "aCol"),
+      aSize: gl.getAttribLocation(pentaProg, "aSize"),
+      uAspect: gl.getUniformLocation(pentaProg, "uAspect"),
+      uDpr: gl.getUniformLocation(pentaProg, "uDpr"),
+      uTilt: gl.getUniformLocation(pentaProg, "uTilt"),
+      uPtr: gl.getUniformLocation(pentaProg, "uPtr"),
+      uPtrActive: gl.getUniformLocation(pentaProg, "uPtrActive"),
+      uScroll: gl.getUniformLocation(pentaProg, "uScroll"),
+      uTime: gl.getUniformLocation(pentaProg, "uTime"),
+    };
+
+    const lLoc = {
+      aPos: gl.getAttribLocation(lineProg, "aPos"),
+      aCol: gl.getAttribLocation(lineProg, "aCol"),
+      uAspect: gl.getUniformLocation(lineProg, "uAspect"),
+      uTilt: gl.getUniformLocation(lineProg, "uTilt"),
+      uScroll: gl.getUniformLocation(lineProg, "uScroll"),
+      uTime: gl.getUniformLocation(lineProg, "uTime"),
+    };
+
+    // Load clean sculpted 3D cupped hand cloud asynchronously
+    loadHandCloud(1600)
+      .then((cloud) => {
+        gl.bindBuffer(gl.ARRAY_BUFFER, handPosBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, cloud.pos, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, handNormBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, cloud.norm, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, handMetaBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, cloud.meta, gl.STATIC_DRAW);
+        handCount = cloud.count;
+        handSurfCount = cloud.surfCount;
+        renderScene(elapsed);
+      })
+      .catch((err) => {
+        console.error("Failed to load hand-cloud.bin:", err);
+      });
+
+    renderScene = function renderWebGL(t) {
+      const w = canvas.width;
+      const h = canvas.height;
+      if (!w || !h) return;
+
+      const { camYaw, camPitch } = updateViewState();
+
+      // Layer 1: Cosmic Entity backdrop (locked to shared vantage angle)
+      renderCosmicEntity(t, camYaw, camPitch, scrollNorm);
+
+      // Layer 2: Midground MORPHEUS wordmark coupled in 3D perspective parallax
+      updateWordmark(t, camYaw, camPitch, w, h);
+
+      const aspect = w / h;
+      const { verts3D, center } = computePentachoron3D(t, dragX, dragY, scrollNorm);
+
+      gl.viewport(0, 0, w, h);
+      gl.clearColor(0, 0, 0, 0);
+      gl.depthMask(true);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+
+      // 1. Draw Real Sculpted 3D Particle Hand
+      if (handCount > 0) {
+        gl.useProgram(handProg);
+        gl.uniform1f(hLoc.uTime, t);
+        gl.uniform1f(hLoc.uAspect, aspect);
+        gl.uniform1f(hLoc.uDpr, dpr);
+        gl.uniform2f(hLoc.uTilt, camYaw, camPitch);
+        gl.uniform2f(hLoc.uPtr, smoothPtrX, smoothPtrY);
+        gl.uniform1f(hLoc.uPtrActive, ptrActive);
+        gl.uniform1f(hLoc.uScroll, scrollNorm);
+        gl.uniform3f(hLoc.uPentaPos, center[0], center[1], center[2]);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, handPosBuf);
+        gl.enableVertexAttribArray(hLoc.aPos);
+        gl.vertexAttribPointer(hLoc.aPos, 3, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, handNormBuf);
+        gl.enableVertexAttribArray(hLoc.aNorm);
+        gl.vertexAttribPointer(hLoc.aNorm, 3, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, handMetaBuf);
+        gl.enableVertexAttribArray(hLoc.aMeta);
+        gl.vertexAttribPointer(hLoc.aMeta, 3, gl.FLOAT, false, 0, 0);
+
+        // Depth-defined front pass: the near surface stays solid instead of
+        // letting the far wall of the palm bleed through it.
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(true);
+        gl.drawArrays(gl.POINTS, 0, handSurfCount);
+
+        // Additive x-ray pass: redraw the cloud without depth so fingertips and
+        // the far side still glow through the cup, preserving the spectral look.
+        gl.disable(gl.DEPTH_TEST);
+        gl.depthMask(false);
+        gl.drawArrays(gl.POINTS, 0, handSurfCount);
+
+        // Soft bokeh aura stays untouched by depth; it is additive halo, not skin.
+        if (handCount > handSurfCount) {
+          gl.drawArrays(gl.POINTS, handSurfCount, handCount - handSurfCount);
+        }
+
+        gl.disableVertexAttribArray(hLoc.aNorm);
+        gl.disableVertexAttribArray(hLoc.aMeta);
+      }
+
+      // 2. Draw 4D Pentachoron Wireframe Filaments
+      let li = 0;
+      for (let e = 0; e < PENTA_EDGES.length; e++) {
+        const va = verts3D[PENTA_EDGES[e][0]];
+        const vb = verts3D[PENTA_EDGES[e][1]];
+        const wa = Math.max(0, Math.min(1, (va[3] + 1) * 0.5));
+        const wb = Math.max(0, Math.min(1, (vb[3] + 1) * 0.5));
+
+        linePosArr[li * 3] = va[0];
+        linePosArr[li * 3 + 1] = va[1];
+        linePosArr[li * 3 + 2] = va[2];
+        lineColArr[li * 4] = 0.78 + wa * 0.16;
+        lineColArr[li * 4 + 1] = 0.72 + wa * 0.25;
+        lineColArr[li * 4 + 2] = 0.99 - wa * 0.52;
+        lineColArr[li * 4 + 3] = 0.24 + wa * 0.54;
+        li++;
+
+        linePosArr[li * 3] = vb[0];
+        linePosArr[li * 3 + 1] = vb[1];
+        linePosArr[li * 3 + 2] = vb[2];
+        lineColArr[li * 4] = 0.78 + wb * 0.16;
+        lineColArr[li * 4 + 1] = 0.72 + wb * 0.25;
+        lineColArr[li * 4 + 2] = 0.99 - wb * 0.52;
+        lineColArr[li * 4 + 3] = 0.24 + wb * 0.54;
+        li++;
+      }
+
+      gl.useProgram(lineProg);
+      gl.uniform1f(lLoc.uAspect, aspect);
+      gl.uniform2f(lLoc.uTilt, camYaw, camPitch);
+      gl.uniform1f(lLoc.uScroll, scrollNorm);
+      gl.uniform1f(lLoc.uTime, t);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, linePosBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, linePosArr, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(lLoc.aPos);
+      gl.vertexAttribPointer(lLoc.aPos, 3, gl.FLOAT, false, 0, 0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, lineColBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, lineColArr, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(lLoc.aCol);
+      gl.vertexAttribPointer(lLoc.aCol, 4, gl.FLOAT, false, 0, 0);
+
+      gl.drawArrays(gl.LINES, 0, PENTA_EDGES.length * 2);
+      gl.disableVertexAttribArray(lLoc.aCol);
+
+      // 3. Update & Draw 4D Pentachoron Particles + Swirling Orbital Ribbons + Palm Motes
+      let pi = 0;
+      for (let i = 0; i < PENTA_SAMPLES.length; i++) {
+        const s = PENTA_SAMPLES[i];
+        const va = verts3D[s.a], vb = verts3D[s.b], vc = verts3D[s.c];
+        const px = va[0] * s.u + vb[0] * s.v + vc[0] * s.w + s.jitter[0];
+        const py = va[1] * s.u + vb[1] * s.v + vc[1] * s.w + s.jitter[1];
+        const pz = va[2] * s.u + vb[2] * s.v + vc[2] * s.w + s.jitter[2];
+        const w4 = va[3] * s.u + vb[3] * s.v + vc[3] * s.w;
+        const wn = Math.max(0, Math.min(1, (w4 + 1) * 0.5));
+        const shimmer = 0.8 + 0.2 * Math.sin(t * 2.6 + s.phase);
+
+        pentaPosArr[pi * 3] = px;
+        pentaPosArr[pi * 3 + 1] = py;
+        pentaPosArr[pi * 3 + 2] = pz;
+
+        if (s.kind === 2) {
+          pentaColArr[pi * 4] = 0.94;
+          pentaColArr[pi * 4 + 1] = 0.98;
+          pentaColArr[pi * 4 + 2] = 0.36 + (1 - wn) * 0.58;
+          pentaColArr[pi * 4 + 3] = (0.48 + wn * 0.46) * shimmer;
+          pentaSizeArr[pi] = s.size * (2.6 + wn * 2.2);
+        } else if (s.kind === 0) {
+          pentaColArr[pi * 4] = 0.82 + wn * 0.14;
+          pentaColArr[pi * 4 + 1] = 0.78 + wn * 0.19;
+          pentaColArr[pi * 4 + 2] = 1.0 - wn * 0.54;
+          pentaColArr[pi * 4 + 3] = (0.34 + wn * 0.54) * shimmer;
+          pentaSizeArr[pi] = s.size * (1.8 + wn * 1.1);
+        } else {
+          pentaColArr[pi * 4] = 0.78 + wn * 0.14;
+          pentaColArr[pi * 4 + 1] = 0.72 + wn * 0.22;
+          pentaColArr[pi * 4 + 2] = 1.0 - wn * 0.28;
+          pentaColArr[pi * 4 + 3] = (0.14 + wn * 0.20) * shimmer;
+          pentaSizeArr[pi] = s.size * 1.65;
+        }
+        pi++;
+      }
+
+      for (let i = 0; i < RIBBON_COUNT; i++) {
+        const r = RIBBONS[i];
+        const ang = r.theta + t * r.speed;
+        const rad = r.radius + Math.sin(ang * 3.0 + t * 1.4) * 0.024;
+        const lx = Math.cos(ang) * rad;
+        const lz = Math.sin(ang) * rad;
+        const ly = r.spreadY + Math.sin(ang * 2.0 + r.phase) * 0.03;
+
+        let rx, ry, rz;
+        if (r.band === 0) {
+          rx = lx;
+          ry = ly * 0.94 - lz * 0.34 - 0.05;
+          rz = ly * 0.34 + lz * 0.94;
+        } else if (r.band === 1) {
+          rx = lx * 0.92 + ly * 0.2;
+          ry = ly * 0.86 + lz * 0.51;
+          rz = -ly * 0.51 + lz * 0.86;
+        } else {
+          rx = lx * 0.72 - ly * 0.69;
+          ry = lx * 0.69 + ly * 0.72;
+          rz = lz;
+        }
+
+        const pulse = 0.65 + 0.35 * Math.sin(ang * 2.0 - t * 2.2 + r.phase);
+        const frontBoost = Math.max(0.25, Math.min(1.0, (rz + 0.65) / 1.15));
+
+        pentaPosArr[pi * 3] = center[0] + rx;
+        pentaPosArr[pi * 3 + 1] = center[1] + ry;
+        pentaPosArr[pi * 3 + 2] = center[2] + rz;
+
+        if (r.band === 0) {
+          pentaColArr[pi * 4] = 0.87;
+          pentaColArr[pi * 4 + 1] = 0.80;
+          pentaColArr[pi * 4 + 2] = 1.00;
+          pentaColArr[pi * 4 + 3] = 0.56 * pulse * frontBoost;
+        } else if (r.band === 1) {
+          pentaColArr[pi * 4] = 0.91;
+          pentaColArr[pi * 4 + 1] = 0.96;
+          pentaColArr[pi * 4 + 2] = 0.38;
+          pentaColArr[pi * 4 + 3] = 0.46 * pulse * frontBoost;
+        } else {
+          pentaColArr[pi * 4] = 0.94;
+          pentaColArr[pi * 4 + 1] = 0.93;
+          pentaColArr[pi * 4 + 2] = 1.00;
+          pentaColArr[pi * 4 + 3] = 0.34 * pulse * frontBoost;
+        }
+        pentaSizeArr[pi] = r.size * (1.25 + frontBoost * 0.9);
+        pi++;
+      }
+
+      for (let i = 0; i < MOTE_COUNT; i++) {
+        const m = MOTES[i];
+        const prog = (t * m.speed + m.offset) % 1.0;
+        const ang = m.angle + prog * 1.9 + t * 0.18;
+        const rad = m.radius * (1.0 - prog * 0.45);
+        const mx = center[0] + Math.cos(ang) * rad * 0.72;
+        const mz = center[2] + Math.sin(ang) * rad * 0.60;
+        const my = -0.68 + prog * (center[1] + 0.68 + 0.34);
+        const fade = Math.sin(prog * Math.PI);
+
+        pentaPosArr[pi * 3] = mx;
+        pentaPosArr[pi * 3 + 1] = my;
+        pentaPosArr[pi * 3 + 2] = mz;
+
+        pentaColArr[pi * 4] = 0.88;
+        pentaColArr[pi * 4 + 1] = 0.92;
+        pentaColArr[pi * 4 + 2] = 0.56 + (1 - prog) * 0.40;
+        pentaColArr[pi * 4 + 3] = fade * 0.34;
+        pentaSizeArr[pi] = m.size * 1.65;
+        pi++;
+      }
+
+      gl.useProgram(pentaProg);
+      gl.uniform1f(pLoc.uAspect, aspect);
+      gl.uniform1f(pLoc.uDpr, dpr);
+      gl.uniform2f(pLoc.uTilt, camYaw, camPitch);
+      gl.uniform2f(pLoc.uPtr, smoothPtrX, smoothPtrY);
+      gl.uniform1f(pLoc.uPtrActive, ptrActive);
+      gl.uniform1f(pLoc.uScroll, scrollNorm);
+      gl.uniform1f(pLoc.uTime, t);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, pentaPosBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, pentaPosArr, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(pLoc.aPos);
+      gl.vertexAttribPointer(pLoc.aPos, 3, gl.FLOAT, false, 0, 0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, pentaColBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, pentaColArr, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(pLoc.aCol);
+      gl.vertexAttribPointer(pLoc.aCol, 4, gl.FLOAT, false, 0, 0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, pentaSizeBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, pentaSizeArr, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(pLoc.aSize);
+      gl.vertexAttribPointer(pLoc.aSize, 1, gl.FLOAT, false, 0, 0);
+
+      gl.drawArrays(gl.POINTS, 0, totalPentaPts);
+      gl.disableVertexAttribArray(pLoc.aCol);
+      gl.disableVertexAttribArray(pLoc.aSize);
+    };
+  } else {
+    // 2D Canvas fallback if WebGL is disabled
+    const ctx2d = canvas.getContext("2d");
+    let fallbackPts = null;
+    loadHandCloud(0)
+      .then((cloud) => {
+        fallbackPts = cloud;
+        renderScene(elapsed);
+      })
+      .catch(() => {});
+
+    renderScene = function render2DFallback(t) {
+      if (!ctx2d) return;
+      const w = canvas.width;
+      const h = canvas.height;
+      if (!w || !h) return;
+      ctx2d.clearRect(0, 0, w, h);
+
+      orbitYaw += (targetOrbitYaw - orbitYaw) * 0.14;
+      orbitPitch += (targetOrbitPitch - orbitPitch) * 0.14;
+      renderCosmicEntity(t, orbitYaw, orbitPitch, scrollNorm);
+      const scale = h * 0.78;
+      const cx = w * 0.5;
+      const cy = h * 0.5;
+      const cyw = Math.cos(orbitYaw), syw = Math.sin(orbitYaw);
+      const cpi = Math.cos(orbitPitch), spi = Math.sin(orbitPitch);
+      const project2d = (x, y, z) => {
+        const rx = x, ry = y + 0.22, rz = z - 0.08;
+        const x1 = rx * cyw + rz * syw;
+        const z1 = -rx * syw + rz * cyw;
+        const y2 = ry * cpi - z1 * spi - 0.22;
+        const z2 = ry * spi + z1 * cpi + 0.08;
+        const zView = 2.94 - z2;
+        return { x: cx + (x1 / zView) * scale, y: cy - (y2 / zView) * scale };
+      };
+
+      if (fallbackPts) {
+        const stride = 6;
+        for (let i = 0; i < fallbackPts.surfCount; i += stride) {
+          const px = fallbackPts.pos[i * 3];
+          const py = fallbackPts.pos[i * 3 + 1];
+          const pz = fallbackPts.pos[i * 3 + 2];
+          const pt = project2d(px, py, pz);
+          ctx2d.fillStyle = px > 0.55 ? "rgba(231, 246, 59, 0.55)" : "rgba(218, 206, 255, 0.75)";
+          ctx2d.fillRect(pt.x, pt.y, 1.8 * dpr, 1.8 * dpr);
+        }
+      }
+
+      const { verts3D } = computePentachoron3D(t, dragX, dragY, scrollNorm);
+      const pts2d = verts3D.map(([x, y, z]) => project2d(x, y, z));
+      ctx2d.lineWidth = 1.6 * dpr;
+      for (const [a, b] of PENTA_EDGES) {
+        ctx2d.strokeStyle = "rgba(231, 246, 59, 0.8)";
+        ctx2d.beginPath();
+        ctx2d.moveTo(pts2d[a].x, pts2d[a].y);
+        ctx2d.lineTo(pts2d[b].x, pts2d[b].y);
+        ctx2d.stroke();
+      }
+      for (const v of pts2d) {
+        ctx2d.fillStyle = "#e7f63b";
+        ctx2d.beginPath();
+        ctx2d.arc(v.x, v.y, 3.2 * dpr, 0, Math.PI * 2);
+        ctx2d.fill();
+      }
+    };
+    }
+  }
+
+  function renderGpuFrame(t) {
+    if (!gpuScene) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    if (!w || !h) return;
+
+    const { camYaw, camPitch } = updateViewState();
+    updateWordmark(t, camYaw, camPitch, w, h);
+
+    const entityW = entityCanvas ? entityCanvas.width : w;
+    const entityH = entityCanvas ? entityCanvas.height : h;
+    const frame = computeEntityFrame(entityW, entityH, camYaw, camPitch, scrollNorm, t);
+
+    gpuScene.render({
+      time: t,
+      dpr,
+      camYaw,
+      camPitch,
+      scroll: scrollNorm,
+      aspect: w / h,
+      ptrX: smoothPtrX,
+      ptrY: smoothPtrY,
+      ptrActive,
+      frame,
+      pentaRot: [
+        t * 0.42 + 0.92 + dragX + scrollNorm * 1.4,
+        t * 0.28 + 0.68 + dragY,
+        t * 0.35 + 0.52,
+        t * 0.18 + 0.36,
+      ],
+      center: [0, -0.18 + Math.sin(t * 1.25) * 0.020 + scrollNorm * 0.14, 0.48],
+    });
+  }
 
   function stopFrame() {
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = 0;
     }
+  }
+
+  function tick(ts) {
+    rafId = 0;
+    if (!shouldAnimate()) return;
+    if (!lastTs) lastTs = ts;
+    const dt = Math.min(0.05, (ts - lastTs) / 1000);
+    lastTs = ts;
+    elapsed += dt;
+    renderScene(elapsed);
+    rafId = requestAnimationFrame(tick);
   }
 
   function scheduleFrame() {
@@ -199,7 +1857,7 @@
         scheduleFrame();
       } else {
         stopFrame();
-        renderFrame(elapsed);
+        renderScene(elapsed);
       }
     });
   }
@@ -223,175 +1881,66 @@
     else stopFrame();
   });
 
-  canvas.addEventListener("pointerdown", (e) => {
-    dragging = true;
-    lastPtrX = e.clientX;
-    lastPtrY = e.clientY;
-    canvas.setPointerCapture(e.pointerId);
-  });
-
-  canvas.addEventListener("pointermove", (e) => {
-    if (!dragging) return;
-    const dx = e.clientX - lastPtrX;
-    const dy = e.clientY - lastPtrY;
-    lastPtrX = e.clientX;
-    lastPtrY = e.clientY;
-    dragOffsetX += dx * 0.01;
-    dragOffsetY += dy * 0.01;
-    if (!running) renderFrame(elapsed);
-  });
-
-  const endDrag = () => {
-    dragging = false;
-  };
-  canvas.addEventListener("pointerup", endDrag);
-  canvas.addEventListener("pointercancel", endDrag);
-
-  function syncCanvasSize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width * dpr));
-    const h = Math.max(1, Math.round(rect.height * dpr));
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-  }
-
-  function renderFrame(t) {
-    const w = canvas.width;
-    const h = canvas.height;
-    if (!w || !h) return;
-    ctx.clearRect(0, 0, w, h);
-
-    const aXW = t * 0.52 + dragOffsetX;
-    const aYW = t * 0.34 + dragOffsetY;
-    const aXZ = t * 0.41;
-
-    const cXW = Math.cos(aXW), sXW = Math.sin(aXW);
-    const cYW = Math.cos(aYW), sYW = Math.sin(aYW);
-    const cXZ = Math.cos(aXZ), sXZ = Math.sin(aXZ);
-
-    const scale = Math.min(w, h) * 0.44;
-    const cx = w * 0.5;
-    // Keep the bob offset tied to `elapsed` rather than to `running`; otherwise
-    // pausing snaps the projection vertically by up to 6px.
-    const cy = h * 0.5 + Math.sin(t * 1.1) * 6 * dpr;
-
-    const projected = baseVerts.map(([vx, vy, vz, vw]) => {
-      // XW rotation
-      const x1 = vx * cXW - vw * sXW;
-      const w1 = vx * sXW + vw * cXW;
-      // YW rotation
-      const y1 = vy * cYW - w1 * sYW;
-      const w2 = vy * sYW + w1 * cYW;
-      // XZ rotation
-      const x2 = x1 * cXZ - vz * sXZ;
-      const z2 = x1 * sXZ + vz * cXZ;
-
-      // 4D -> 3D perspective
-      const p4 = 2.35 / (2.35 - w2);
-      const x3 = x2 * p4;
-      const y3 = y1 * p4;
-      const z3 = z2 * p4;
-
-      // 3D -> 2D perspective
-      const p3 = 3.2 / (3.2 - z3 * 0.55);
-      return {
-        x: cx + x3 * scale * p3 * 0.68,
-        y: cy + y3 * scale * p3 * 0.68,
-        depth: (w2 + z2 * 0.5) * 0.65,
-      };
-    });
-
-    // Subtle concentric 4-sphere reference ring
-    ctx.save();
-    ctx.strokeStyle = "rgba(45, 212, 191, 0.09)";
-    ctx.lineWidth = 1 * dpr;
-    ctx.beginPath();
-    ctx.arc(cx, cy, scale * 0.86, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
-
-    // Sort edges back-to-front by average 4D depth
-    const sortedEdges = edges
-      .map(([i, j]) => ({
-        a: projected[i],
-        b: projected[j],
-        depth: (projected[i].depth + projected[j].depth) * 0.5,
-      }))
-      .sort((u, v) => u.depth - v.depth);
-
-    for (const edge of sortedEdges) {
-      const tNorm = Math.max(0, Math.min(1, (edge.depth + 1) * 0.5));
-      const grad = ctx.createLinearGradient(edge.a.x, edge.a.y, edge.b.x, edge.b.y);
-      const alpha = 0.22 + tNorm * 0.72;
-      grad.addColorStop(0, `rgba(167, 139, 250, ${alpha.toFixed(3)})`);
-      grad.addColorStop(0.5, `rgba(125, 211, 252, ${alpha.toFixed(3)})`);
-      grad.addColorStop(1, `rgba(45, 212, 191, ${alpha.toFixed(3)})`);
-
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = (1.1 + tNorm * 1.9) * dpr;
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.moveTo(edge.a.x, edge.a.y);
-      ctx.lineTo(edge.b.x, edge.b.y);
-      ctx.stroke();
-    }
-
-    // Vertices sorted back-to-front
-    const sortedVerts = [...projected].sort((u, v) => u.depth - v.depth);
-    for (const v of sortedVerts) {
-      const tNorm = Math.max(0, Math.min(1, (v.depth + 1) * 0.5));
-      const r = (3.2 + tNorm * 3.2) * dpr;
-
-      // Soft radial glow
-      const glow = ctx.createRadialGradient(v.x, v.y, 0, v.x, v.y, r * 3.4);
-      glow.addColorStop(0, `rgba(45, 212, 191, ${(0.25 + tNorm * 0.35).toFixed(3)})`);
-      glow.addColorStop(1, "rgba(45, 212, 191, 0)");
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(v.x, v.y, r * 3.4, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = tNorm > 0.55 ? "#2dd4bf" : "#a78bfa";
-      ctx.beginPath();
-      ctx.arc(v.x, v.y, r, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = "#e6edf3";
-      ctx.beginPath();
-      ctx.arc(v.x, v.y, r * 0.42, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-
-  function tick(ts) {
-    rafId = 0;
-    if (!shouldAnimate()) return;
-    if (!lastTs) lastTs = ts;
-    const dt = Math.min(0.05, (ts - lastTs) / 1000);
-    lastTs = ts;
-    elapsed += dt;
-    renderFrame(elapsed);
-    rafId = requestAnimationFrame(tick);
-  }
-
-  // Keep the backing store in sync with layout changes (ResizeObserver also
-  // fires once on observe) instead of reading layout every animation frame.
   if ("ResizeObserver" in window) {
     new ResizeObserver(() => {
       syncCanvasSize();
-      if (!running) renderFrame(elapsed);
+      if (!running) renderScene(elapsed);
     }).observe(canvas);
   } else {
     window.addEventListener("resize", () => {
       syncCanvasSize();
-      if (!running) renderFrame(elapsed);
+      if (!running) renderScene(elapsed);
     });
   }
 
   syncCanvasSize();
-  renderFrame(elapsed);
-  scheduleFrame();
+
+  if (navigator.gpu) {
+    import("./gpu-scene.js")
+      .then(({ createGpuScene }) =>
+        createGpuScene({
+          entityCanvas,
+          dioramaCanvas: canvas,
+          tendrils: TENDRILS,
+          entityParticles: ENTITY_RIM_PTS,
+          pentaVerts4D: PENTA_VERTS_4D,
+          pentaEdges: PENTA_EDGES,
+          pentaSamples: PENTA_SAMPLES,
+          ribbons: RIBBONS,
+          motes: MOTES,
+          bakeEntityBody: (ctx, w, h) => {
+            const f = computeEntityFrame(w, h, 0, 0, 0, 0);
+            drawEntityBase2D(ctx, f, 0);
+          },
+          bakeEntityEyes: (ctx, w, h) => {
+            const f = computeEntityFrame(w, h, 0, 0, 0, 0);
+            drawEntityEyes2D(ctx, f, 0);
+          },
+          onError: (err) => console.error("WebGPU scene error:", err),
+        })
+      )
+      .then((scene) => {
+        gpuScene = scene;
+        renderScene = renderGpuFrame;
+        renderScene(elapsed);
+        if (shouldAnimate()) scheduleFrame();
+        loadHandCloud(1600)
+          .then((cloud) => {
+            scene.uploadHand(cloud);
+            renderScene(elapsed);
+          })
+          .catch((err) => console.error("Failed to load hand-cloud.bin:", err));
+      })
+      .catch((err) => {
+        console.warn("WebGPU unavailable, using WebGL/2D fallback:", err);
+        startFallback();
+        syncCanvasSize();
+        renderScene(elapsed);
+        if (shouldAnimate()) scheduleFrame();
+      });
+  } else {
+    startFallback();
+    renderScene(elapsed);
+    scheduleFrame();
+  }
 })();
