@@ -25,15 +25,27 @@ pub struct App {
     pub json: bool,
     pub theme: theme::Theme,
     pub tui_theme_name: Option<String>,
+    /// Explicit posture from `--permission`; `None` leaves the TUI/last-saved
+    /// choice in charge.
+    pub permission: Option<morpheus_runtime::PermissionPosture>,
 }
 
 impl App {
     /// Open the workspace engine for this tab. Host and tab names are reduced
     /// to safe filename segments; no two tabs share a ledger file.
+    ///
+    /// Every CLI subcommand and delegated `/team` run resolves the same
+    /// isolated `/profile` store as the TUI: `MORPHEUS_PROFILE` wins, then the
+    /// directory's pinned profile, then `default`. Role definitions still come
+    /// from `<workspace>/profiles`, but ledger, receipts, cards, and transcripts
+    /// never land in the workspace unless no profile root can be resolved.
     pub fn engine(&self) -> Result<MorpheusEngine, CliError> {
         let host = sanitize_segment(&host_name(), "local");
         let tab = sanitize_segment(&self.tab, "main");
-        Ok(MorpheusEngine::open(&self.dir, host, tab)?)
+        let (profile, state_dir) = tui::resolve_cli_profile_state_dir(&self.dir);
+        Ok(MorpheusEngine::open_with_profile(
+            &self.dir, &state_dir, profile, host, tab,
+        )?)
     }
 
     /// Emit either the human chrome or one machine-readable JSON document.
@@ -59,6 +71,7 @@ fn main() -> ExitCode {
         json: cli.json,
         theme,
         tui_theme_name,
+        permission: cli.permission.map(Into::into),
     };
 
     match commands::dispatch(&app, cli.command) {

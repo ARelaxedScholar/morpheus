@@ -96,6 +96,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
 fn cmd_init(app: &App) -> Result<i32, CliError> {
     let engine = app.engine()?;
     let workspace = display_path(engine.workspace());
+    let state_dir = display_path(engine.state_dir());
     let profiles_dir = engine.workspace().join("profiles");
     let had_profiles = dir_has_toml(&profiles_dir);
 
@@ -121,6 +122,7 @@ fn cmd_init(app: &App) -> Result<i32, CliError> {
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", app.theme.section("workspace"));
     let _ = writeln!(out, "{}", kv(&app.theme, "path", &workspace));
+    let _ = writeln!(out, "{}", kv(&app.theme, "state", &state_dir));
     let _ = writeln!(out, "{}", kv(&app.theme, "tab", engine.tab()));
     let _ = writeln!(
         out,
@@ -139,7 +141,7 @@ fn cmd_init(app: &App) -> Result<i32, CliError> {
         )
     );
     for name in ["logs", "cards", "handles", ".morpheus"] {
-        let path = engine.workspace().join(name);
+        let path = engine.state_dir().join(name);
         let marker = if path.exists() {
             app.theme.green("ready")
         } else {
@@ -171,6 +173,8 @@ fn cmd_init(app: &App) -> Result<i32, CliError> {
     let value = json!({
         "status": "initialized",
         "workspace": workspace,
+        "state_dir": state_dir,
+        "profile": engine.profile_name(),
         "tab": engine.tab(),
         "profiles": {
             "count": profile_count,
@@ -178,9 +182,9 @@ fn cmd_init(app: &App) -> Result<i32, CliError> {
             "kept_existing": had_profiles,
         },
         "directories": {
-            "logs": display_path(engine.workspace().join("logs")),
-            "cards": display_path(engine.workspace().join("cards")),
-            "handles": display_path(engine.workspace().join("handles")),
+            "logs": display_path(engine.state_dir().join("logs")),
+            "cards": display_path(engine.state_dir().join("cards")),
+            "handles": display_path(engine.state_dir().join("handles")),
             "index": display_path(engine.memory().index_path()),
         }
     });
@@ -194,15 +198,20 @@ fn cmd_init(app: &App) -> Result<i32, CliError> {
 
 fn overview(app: &App) -> Result<i32, CliError> {
     let workspace = display_path(&app.dir);
+    let (profile, state_dir) = crate::tui::resolve_cli_profile_state_dir(&app.dir);
     let profiles_dir = app.dir.join("profiles");
     let profile_count = count_toml(&profiles_dir);
     let builtin_profile_count = default_profiles().len();
-    let initialized = app.dir.join("logs").is_dir()
-        || app.dir.join("cards").is_dir()
-        || profiles_dir.is_dir();
-    let cards = count_files(&app.dir.join("cards"), "md");
+    let initialized = state_dir.join("logs").is_dir()
+        || state_dir.join("cards").is_dir()
+        || profiles_dir.is_dir()
+        // Pre-profile Morpheus wrote state beside the repo; keep reporting
+        // those workspaces as initialized so an upgrade does not look empty.
+        || app.dir.join("logs").is_dir()
+        || app.dir.join(".morpheus").is_dir();
+    let cards = count_files(&state_dir.join("cards"), "md");
     let tab = crate::sanitize_segment(&app.tab, "main");
-    let ledger_path = app.dir.join("logs").join(format!(
+    let ledger_path = state_dir.join("logs").join(format!(
         "{}-{}.jsonl",
         crate::sanitize_segment(&crate::host_name(), "local"),
         tab
@@ -242,6 +251,11 @@ fn overview(app: &App) -> Result<i32, CliError> {
                 app.theme.amber("not initialized — run `morpheus init`")
             }
         )
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "store", display_path(&state_dir))
     );
     let _ = writeln!(
         out,
@@ -290,6 +304,8 @@ fn overview(app: &App) -> Result<i32, CliError> {
     let value = json!({
         "status": "overview",
         "workspace": workspace,
+        "state_dir": display_path(&state_dir),
+        "profile": profile,
         "tab": tab,
         "initialized": initialized,
         "profiles": if profile_count == 0 { builtin_profile_count } else { profile_count },
@@ -309,6 +325,8 @@ fn overview(app: &App) -> Result<i32, CliError> {
 fn cmd_status(app: &App) -> Result<i32, CliError> {
     let engine = app.engine()?;
     let workspace = display_path(engine.workspace());
+    let state_dir = display_path(engine.state_dir());
+    let profile_name = engine.profile_name().unwrap_or("default").to_string();
     let rows = engine.ledger().rows()?;
     let chain = engine.ledger().verify_chain();
     let cards = engine.memory().list_cards()?;
@@ -347,6 +365,8 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", app.theme.section("workspace"));
     let _ = writeln!(out, "{}", kv(&app.theme, "path", &workspace));
+    let _ = writeln!(out, "{}", kv(&app.theme, "state", &state_dir));
+    let _ = writeln!(out, "{}", kv(&app.theme, "profile", &profile_name));
     let _ = writeln!(out, "{}", kv(&app.theme, "tab", engine.tab()));
     let _ = writeln!(out, "{}", kv(&app.theme, "host", engine.host()));
     let _ = writeln!(
@@ -480,6 +500,8 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
     let value = json!({
         "status": "ok",
         "workspace": workspace,
+        "state_dir": state_dir,
+        "profile": profile_name,
         "tab": engine.tab(),
         "host": engine.host(),
         "profiles": engine.profiles().iter().map(profile_json).collect::<Vec<_>>(),
@@ -819,6 +841,7 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     ctx.receipt_handle_bound = ctx.policy.receipts == ReceiptsMode::Handle;
     ctx.input_prefix_tokens = estimate_tokens(&spec.prompt);
     ctx.remaining_fuel = profile.max_fuel;
+    ctx.permission = app.permission.unwrap_or_default();
 
     let grant = engine.grant_for_role(
         engine.operator_grant(),

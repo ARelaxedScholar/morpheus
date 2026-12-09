@@ -30,8 +30,21 @@ fn base(dir: &Path) -> Command {
         .arg("--dir")
         .arg(dir)
         .env("NO_COLOR", "1")
-        .env("TERM", "dumb");
+        .env("TERM", "dumb")
+        // Keep every test's profile store inside its own temp workspace so the
+        // suite never touches the real XDG profile directory and tests cannot
+        // see each other's ledger, cards, or sessions.
+        .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
+        .env("XDG_DATA_HOME", dir.join(".xdg-data"))
+        .env_remove("MORPHEUS_PROFILE");
     command
+}
+
+fn profile_state_dir(dir: &Path) -> PathBuf {
+    dir.join(".xdg-data")
+        .join("morpheus")
+        .join("profiles")
+        .join("default")
 }
 
 fn run(dir: &Path, args: &[&str]) -> Output {
@@ -112,7 +125,10 @@ fn init_creates_profiles_and_workspace_layout() {
         );
     }
     for sub in ["logs", "cards", "handles", ".morpheus"] {
-        assert!(dir.join(sub).is_dir(), "missing directory {sub}");
+        assert!(
+            profile_state_dir(&dir).join(sub).is_dir(),
+            "missing directory {sub}"
+        );
     }
     assert!(!text.contains('\x1b'), "piped output must not contain ANSI");
 
@@ -802,6 +818,8 @@ budget_meter = "off"
     let output = run_json(
         &dir,
         &[
+            "--permission",
+            "allow",
             "run",
             "--role",
             "opencode_probe",
@@ -830,7 +848,42 @@ budget_meter = "off"
             "run",
             "--format",
             "json",
+            "--archived",
             "--auto",
+            "review this",
+            "-m",
+            "deterministic"
+        ]
+    );
+
+    // The default `ask` posture must not silently pre-approve opencode; only an
+    // explicit `allow` posture gets the documented `--auto` flag.
+    let safe = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "opencode_probe",
+            "--harness",
+            "opencode",
+            "--dry-run",
+            "review this",
+        ],
+    );
+    assert!(safe.status.success(), "{}", stdout(&safe));
+    let safe_value = json_of(&safe);
+    let safe_args: Vec<&str> = safe_value["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        safe_args,
+        vec![
+            "run",
+            "--format",
+            "json",
             "--archived",
             "review this",
             "-m",
@@ -1133,7 +1186,7 @@ fn cards_require_a_mark_and_search_after_rebuild() {
     );
     assert!(!pending.status.success());
     assert_eq!(json_of(&pending)["status"], "rejected");
-    assert!(std::fs::read_dir(dir.join("cards"))
+    assert!(std::fs::read_dir(profile_state_dir(&dir).join("cards"))
         .unwrap()
         .next()
         .is_none());
@@ -1265,4 +1318,113 @@ fn unknown_role_and_harness_fail_cleanly_as_json() {
     let value = json_of(&output);
     assert_eq!(value["status"], "error");
     assert!(value["error"].as_str().unwrap().contains("unknown profile"));
+}
+
+#[test]
+fn pinned_dir_profile_isolates_cli_state_outside_workspace() {
+    let root = temp_dir("profile-isolation");
+    let workspace = root.join("hashmal-repo");
+    let xdg_config = root.join("config");
+    let xdg_data = root.join("data");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(xdg_config.join("morpheus")).unwrap();
+    let canonical_ws = std::fs::canonicalize(&workspace).unwrap();
+
+    std::fs::write(
+        xdg_config.join("morpheus").join("prefs.json"),
+        serde_json::json!({
+            "dir_profiles": {
+                canonical_ws.to_string_lossy().to_string(): "hashmal"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_morpheus"))
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env_remove("MORPHEUS_PROFILE")
+        .args([
+            "--dir",
+            workspace.to_str().unwrap(),
+            "--tab",
+            "t",
+            "--json",
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--dry-run",
+            "check profile isolation",
+        ])
+        .output()
+        .expect("run morpheus with pinned profile");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // State MUST land in the isolated profile dir, NEVER inside the workspace repo.
+    let profile_dir = xdg_data.join("morpheus").join("profiles").join("hashmal");
+    assert!(profile_dir.join("logs").is_dir());
+    assert!(!workspace.join("logs").exists());
+    assert!(!workspace.join("handles").exists());
+    assert!(!workspace.join("cards").exists());
+    assert!(!workspace.join(".morpheus").exists());
+}
+
+#[test]
+fn unpinned_cli_uses_isolated_default_profile_state() {
+    let dir = temp_dir("unpinned-default");
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--dry-run",
+            "check default profile isolation",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Like the TUI, an unpinned directory uses the `default` profile store
+    // outside the workspace instead of writing `logs/` into the repo.
+    let state = profile_state_dir(&dir);
+    assert!(state.join("logs").is_dir());
+    assert!(state.join("handles").is_dir());
+    assert!(state.join("cards").is_dir());
+    assert!(state.join(".morpheus").is_dir());
+    assert!(!dir.join("logs").exists());
+    assert!(!dir.join("handles").exists());
+    assert!(!dir.join("cards").exists());
+    assert!(!dir.join(".morpheus").exists());
+
+    let verify = run_json(&dir, &["ledger", "verify"]);
+    assert!(verify.status.success(), "{}", stdout(&verify));
+    let value = json_of(&verify);
+    assert_eq!(value["verified"], true);
+    assert_eq!(value["rows"], 1);
+
+    let status = run_json(&dir, &["status"]);
+    assert!(status.status.success(), "{}", stdout(&status));
+    let status = json_of(&status);
+    assert_eq!(status["profile"], "default");
+    assert!(
+        status["state_dir"]
+            .as_str()
+            .unwrap()
+            .ends_with("morpheus/profiles/default")
+    );
 }

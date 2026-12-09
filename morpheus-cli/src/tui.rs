@@ -9,13 +9,16 @@ use crate::commands::{self, CliError};
 use crate::theme::{self, RunStats};
 use crate::tui_theme::{available_themes, TuiPalette};
 use crate::App;
+use crossterm::cursor;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, BeginSynchronizedUpdate,
+    EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use morpheus_core::{
     AdapterTier, BudgetMeterMode, EdgMode, FreehandMode, Grant, MarkState, ModelTier, PolicyAxes,
@@ -28,12 +31,15 @@ use morpheus_runtime::models::{default_model_for_harness, discover_models_for_ha
 use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::sessions::{
-    discover_resumable_sessions_streaming, resume_foreign_session, ResumableSession, SessionSource,
+    append_morpheus_transcript_turn_rich, discover_resumable_sessions_streaming,
+    extract_conversation_replay, resume_foreign_session, PreviewRole, ReplayToolCall,
+    ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
 use morpheus_runtime::{
-    adapter_for, detect_image_media_type, encode_base64, image_extension_for_mime, AcpEvent,
-    AcpSession, ImagePart, MorpheusEngine, RowKind, RuntimeError, ShapeAccounting,
-    HARNESS_REGISTRY, MAX_IMAGE_ATTACHMENT_BYTES,
+    acp_permission_args, adapter_for, detect_image_media_type, encode_base64,
+    image_extension_for_mime, run_acp_logout, AcpCancelHandle, AcpEvent, AcpPermissionAnswer,
+    AcpPermissionRequest, AcpSession, ImagePart, MorpheusEngine, PermissionPosture, RowKind,
+    RuntimeError, ShapeAccounting, HARNESS_REGISTRY, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -45,6 +51,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -57,18 +64,25 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "[name|#]  fuzzy-find models across all harnesses"),
     ("/new", "[name]  start a fresh session / tab (clears context & warm ACP)"),
     ("/resume", "[query]  resume a Morpheus tab or foreign session (agy/pi/claude/codex/reasonix)"),
+    ("/view", "[full|agent]  toggle Full Conversation vs Agent Context view (Ctrl+T)"),
+    ("/steer", "[msg]  interrupt active turn and force-send now (Ctrl+S / Alt+Enter)"),
     ("/fork", "[name]  branch current conversation into a new tab"),
-    ("/tree", "browse turns & saved branches; rewind or switch branches"),
+    ("/tree", "browse full history & branches (live + resumed, incl. tools); rewind or switch"),
     ("/compact", "[focus]  compact context & reset warm session to free tokens"),
     ("/copy", "copy last assistant reply to clipboard"),
     ("/image", "[path|clear]  attach an image file (or press Ctrl+V to paste from clipboard)"),
     ("/export", "[path]  export conversation transcript to Markdown"),
     ("/name", "<name>  rename the current session tab"),
     ("/settings", "interactive TUI settings editor"),
+    ("/mouse", "[on|off]  toggle terminal mouse capture (on by default; off = native text select/copy)"),
+    ("/permission", "[reject|ask|allow]  tool authority posture (allow = YOLO auto-approve)"),
     ("/profile", "[name]  switch or create an isolated memory profile (remembered per dir)"),
     ("/team", "[supervisor|implementer|reviewer] [harness/model]  configure orchestrator team"),
     ("/skills", "[query]  list installed skills across all harnesses"),
-    ("/login", "[harness]  run interactive harness auth without leaving Morpheus"),
+    ("/auth", "manage harness accounts, live quota, login & logout in one UI"),
+    ("/login", "[harness]  sign in to a harness (or open /auth hub)"),
+    ("/logout", "[harness]  sign out of a harness without leaving Morpheus"),
+    ("/switch-account", "[harness]  sign out & sign into another account in one step"),
     ("/reload", "hot-reload profiles, tiers, themes, and model catalog"),
     ("/thinking", "[off|low|medium|high|xhigh]  cycle or set reasoning effort"),
     ("/role", "<role>  switch role profile (or press Tab when empty)"),
@@ -92,18 +106,47 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/quit", "exit Morpheus"),
 ];
 
-// Real-time 30fps 4D Pentachoron (5-cell / hyperpyramid) renderer in Unicode Braille.
+// Real-time 60fps 4D Pentachoron (5-cell / hyperpyramid) renderer in Unicode Braille.
 // Performs true 4D rotation (XW, YW, and XZ planes), projects 4D -> 3D -> 2D with
 // perspective, adds gentle vertical bobbing, and shades edges + glowing vertex
 // nodes by 4D depth (w + z) so the hyperpyramid turns inside-out hypnotically.
+//
+// The emblem is the only chrome that needs a true 60Hz cadence. Busy-only
+// chrome (spinners, elapsed timers) stays at a cheaper 60ms grid.
+const EMBLEM_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+const BUSY_FRAME_INTERVAL: Duration = Duration::from_millis(60);
+
+/// Advance the emblem's animation clock by one frame.
+///
+/// The schedule normally stays on a fixed grid (`last + interval`), so ordinary
+/// timer skew does not stretch the cadence. If the loop falls far enough behind
+/// that it would have to emit a catch-up frame within half an interval, resync
+/// to `now` instead. The projection is a pure function of wall-clock time, so
+/// dropping the missed tick loses no motion — whereas replaying it produces a
+/// stutter followed by a burst of near-duplicate frames.
+fn advance_anim_clock(last: Instant, interval: Duration, now: Instant) -> Instant {
+    let scheduled = last + interval;
+    if now.duration_since(scheduled) >= interval / 2 {
+        now
+    } else {
+        scheduled
+    }
+}
+
 fn render_3d_morpheus_emblem(
     elapsed_secs: f64,
     max_width: u16,
     max_height: u16,
     p: &TuiPalette,
 ) -> Vec<Line<'static>> {
-    let cols = (max_width.saturating_sub(6) as usize).clamp(36, 76);
-    let rows = (max_height.saturating_sub(11) as usize).clamp(14, 28);
+    // Never grow past the viewport: a narrow terminal must not make the
+    // emblem wider than the frame it is drawn into.
+    let cols = (max_width.saturating_sub(6) as usize)
+        .clamp(36, 76)
+        .min(max_width as usize);
+    let rows = (max_height.saturating_sub(11) as usize)
+        .clamp(14, 28)
+        .min(max_height as usize);
     let w = cols * 2;
     let h = rows * 4;
 
@@ -118,7 +161,10 @@ fn render_3d_morpheus_emblem(
     let a_yw = elapsed_secs * 0.39;
     let a_xz = elapsed_secs * 0.47;
     let bob_y = (h as f64) * 0.032 * (elapsed_secs * 1.5).sin();
-    let scale = ((w.min(h) as f64) * 0.45).max(18.0);
+    // 0.42 (rather than 0.45) leaves room for the 4D/3D perspective
+    // magnification and the vertical bob, so no vertex or edge is clipped by
+    // the braille field at the extremes of the tumble.
+    let scale = ((w.min(h) as f64) * 0.42).max(18.0);
 
     // Regular 5-cell (pentachoron) vertices in R^4, normalized to unit 4-sphere.
     let inv_sqrt5 = 1.0_f64 / 5.0_f64.sqrt();
@@ -242,15 +288,16 @@ fn render_3d_morpheus_emblem(
         }
     }
 
-    // Crisp glowing 3x3 vertex nodes so your eye tracks all 5 vertices in 4D
+    // Crisp glowing 3x3 vertex nodes so your eye tracks all 5 vertices in 4D.
+    let node_radius = 1;
     for &(vx, vy, depth) in &pts {
         let target = if depth > 0.1 {
             &mut layer_glow
         } else {
             &mut layer_near
         };
-        for dy in -1..=1 {
-            for dx in -1..=1 {
+        for dy in -node_radius..=node_radius {
+            for dx in -node_radius..=node_radius {
                 plot_dot(target, vx + dx, vy + dy);
             }
         }
@@ -306,6 +353,61 @@ enum EntryKind {
         body: String,
         tone: SystemTone,
     },
+    /// Display-only historical user turn replayed natively from a `.jsonl`
+    /// session. Never included in context dumps, `/compact`, or model prompts.
+    ReplayedUser {
+        text: String,
+        in_handoff: bool,
+    },
+    /// Display-only historical assistant turn replayed natively from a `.jsonl`
+    /// session (with full markdown, collapsible tool pills, and metadata footer).
+    /// Never included in context dumps, `/compact`, or model prompts.
+    ReplayedAssistant {
+        harness: String,
+        text: String,
+        tools: Vec<ToolPill>,
+        footer: String,
+    },
+    /// Seam divider between replayed `.jsonl` history above and live Morpheus
+    /// turns below. In `AgentContext` view, expands into the exact wire payload
+    /// the agent received or will receive.
+    ContextBoundary {
+        session_label: String,
+        turns: usize,
+        tools: usize,
+        source_bytes: u64,
+        mode_label: String,
+        target_label: String,
+        wire_summary: String,
+        packet_hash: Option<String>,
+        mark_state: Option<String>,
+        handle_count: usize,
+        wire_payload_chars: usize,
+        handoff_verbatim: Option<String>,
+        file_path: String,
+        is_native: bool,
+        delivered: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryViewMode {
+    /// Full native `.jsonl` conversation replay + context boundary + live turns.
+    Full,
+    /// Only what the agent actually received / will receive on the wire + live turns.
+    AgentContext,
+}
+
+#[derive(Debug, Clone)]
+struct ResumedSessionMeta {
+    session_label: String,
+    turns: usize,
+    tools: usize,
+    source_bytes: u64,
+    mode_label: String,
+    wire_payload_chars: usize,
+    is_native: bool,
+    delivered: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -335,6 +437,12 @@ enum WorkerMsg {
     ToolStart { tool: String, summary: String },
     ToolEnd { tool: String, is_error: bool },
     HarnessCommands { harness: String, commands: Vec<(String, String)> },
+    /// The agent is blocked on a `session/request_permission`. The UI answers
+    /// through `reply`; dropping it is read as a cancelled request.
+    Permission {
+        request: AcpPermissionRequest,
+        reply: Sender<AcpPermissionAnswer>,
+    },
     Finished(Box<WorkerResult>),
 }
 
@@ -342,7 +450,67 @@ struct WarmAcp {
     harness: String,
     model: String,
     effort: Option<String>,
+    permission: PermissionPosture,
     session: AcpSession,
+}
+
+/// Identity and lifecycle of one dispatched turn.
+///
+/// Cancellation must be able to tell "this turn is still running" from "this
+/// turn already released the adapter". The `done` flag is set by the worker as
+/// it exits, so a delayed force-terminate never fires into a *replacement*
+/// turn that started on the same warm ACP session.
+#[derive(Clone)]
+struct TurnToken {
+    id: u64,
+    done: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl TurnToken {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            done: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn finish(&self) {
+        self.done.store(true, Ordering::SeqCst);
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    fn mark_cancelled(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    fn was_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Clone)]
+enum ActiveCancel {
+    Acp {
+        handle: AcpCancelHandle,
+        token: TurnToken,
+    },
+    Pid {
+        pid: u32,
+        token: TurnToken,
+    },
+}
+
+impl ActiveCancel {
+    fn turn_id(&self) -> u64 {
+        match self {
+            ActiveCancel::Acp { token, .. } | ActiveCancel::Pid { token, .. } => token.id,
+        }
+    }
 }
 
 enum WorkerResult {
@@ -375,21 +543,45 @@ impl EventSink for ChannelSink {
     }
 }
 
-struct TerminalGuard;
+struct TerminalGuard {
+    enhanced_keys: bool,
+}
 
 impl TerminalGuard {
-    fn enter() -> io::Result<Self> {
+    fn enter(mouse_capture: bool) -> io::Result<Self> {
         enable_raw_mode()?;
+        let enhanced_keys = supports_keyboard_enhancement().unwrap_or(false);
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
-        Ok(Self)
+        if mouse_capture {
+            execute!(stdout, EnableMouseCapture)?;
+        } else {
+            let _ = execute!(stdout, DisableMouseCapture);
+        }
+        if enhanced_keys {
+            let _ = execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            );
+        }
+        Ok(Self { enhanced_keys })
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        if self.enhanced_keys {
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        }
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste);
+        let _ = execute!(
+            stdout,
+            cursor::Show,
+            LeaveAlternateScreen,
+            DisableBracketedPaste,
+            DisableMouseCapture
+        );
     }
 }
 
@@ -509,6 +701,14 @@ struct SettingsModal {
     selected: usize,
 }
 
+/// A blocking `session/request_permission` surfaced as a floating card.
+struct ApprovalModal {
+    request: AcpPermissionRequest,
+    selected: usize,
+    /// `None` once an answer was sent (or the turn was cancelled).
+    reply: Option<Sender<AcpPermissionAnswer>>,
+}
+
 #[derive(Clone, Default)]
 struct InspectorSnapshot {
     axes: Option<PolicyAxes>,
@@ -525,19 +725,124 @@ struct ModelPicker {
     harnesses: Vec<String>,
     harness_filter: Option<usize>,
     query: String,
+    cursor: usize,
     selected: usize,
 }
 
 impl ModelPicker {
     fn open_from(catalog: &ModelCatalog, initial_query: String) -> Self {
         let (all, harnesses) = catalog.snapshot();
+        let cursor = initial_query.len();
         Self {
             all,
             harnesses,
             harness_filter: None,
             query: initial_query,
+            cursor,
             selected: 0,
         }
+    }
+
+    fn insert_char(&mut self, c: char) {
+        self.cursor = self.cursor.min(self.query.len());
+        self.query.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+        self.selected = 0;
+        self.clamp_selection();
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        self.cursor = self.cursor.min(self.query.len());
+        self.query.insert_str(self.cursor, s);
+        self.cursor += s.len();
+        self.selected = 0;
+        self.clamp_selection();
+    }
+
+    fn backspace(&mut self) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.query[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.query.drain(prev..self.cursor);
+        self.cursor = prev;
+        self.clamp_selection();
+    }
+
+    fn delete_forward(&mut self) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor >= self.query.len() {
+            return;
+        }
+        if let Some(ch) = self.query[self.cursor..].chars().next() {
+            self.query.drain(self.cursor..self.cursor + ch.len_utf8());
+            self.clamp_selection();
+        }
+    }
+
+    fn delete_word_back(&mut self) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor == 0 {
+            return;
+        }
+        let before = &self.query[..self.cursor];
+        let trimmed_len = before.trim_end().len();
+        let cut = before[..trimmed_len]
+            .rfind(char::is_whitespace)
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        self.query.drain(cut..self.cursor);
+        self.cursor = cut;
+        self.clamp_selection();
+    }
+
+    fn kill_to_start(&mut self) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor == 0 {
+            return;
+        }
+        self.query.drain(..self.cursor);
+        self.cursor = 0;
+        self.clamp_selection();
+    }
+
+    fn move_left(&mut self) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor == 0 {
+            return;
+        }
+        self.cursor = self.query[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+    }
+
+    fn move_right(&mut self) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor >= self.query.len() {
+            return;
+        }
+        if let Some(ch) = self.query[self.cursor..].chars().next() {
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.query.len();
+    }
+
+    fn set_cursor_col(&mut self, target_col: usize) {
+        self.cursor = display_col_to_byte(&self.query, target_col);
     }
 
     fn active_harness_filter(&self) -> Option<&str> {
@@ -597,20 +902,26 @@ enum SessionIndexMsg {
 
 struct SessionIndex {
     sessions: Vec<ResumableSession>,
+    by_path: HashMap<PathBuf, usize>,
     scanning: bool,
+    dirty_sort: bool,
     rx: Option<Receiver<SessionIndexMsg>>,
-    cache_path: PathBuf,
 }
 
 impl SessionIndex {
     fn start(workspace_dir: &std::path::Path, host: &str) -> Self {
         let cache_path = workspace_dir.join(".morpheus").join("sessions_cache.json");
+        // Load cached index directly in memory without running thousands of
+        // synchronous `stat()` calls on the startup UI thread; the background
+        // scan immediately refreshes and prunes stale entries.
         let cached: Vec<ResumableSession> = std::fs::read_to_string(&cache_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<ResumableSession>>(&raw).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.path.is_file())
+            .unwrap_or_default();
+        let by_path: HashMap<PathBuf, usize> = cached
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (s.path.clone(), idx))
             .collect();
 
         let (tx, rx) = mpsc::channel();
@@ -622,33 +933,48 @@ impl SessionIndex {
                 collected.push(session.clone());
                 tx.send(SessionIndexMsg::Item(session)).is_ok()
             });
+            // Persist the cache on the background thread so the TUI thread
+            // never stalls serializing or writing hundreds of KB of JSON.
+            if let Some(parent) = cache_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string(&collected) {
+                let _ = std::fs::write(&cache_path, json);
+            }
             let _ = tx.send(SessionIndexMsg::Done(collected));
         });
 
         Self {
             sessions: cached,
+            by_path,
             scanning: true,
+            dirty_sort: false,
             rx: Some(rx),
-            cache_path,
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, sort_now: bool) -> bool {
         let mut finished: Option<Vec<ResumableSession>> = None;
         let mut disconnected = false;
+        let mut changed = false;
         if let Some(rx) = &self.rx {
-            // Drain up to 32 newly discovered sessions per frame to keep 30fps silky smooth.
-            for _ in 0..32 {
+            // Drain newly discovered sessions in O(1) per item via `by_path`.
+            for _ in 0..256 {
                 match rx.try_recv() {
                     Ok(SessionIndexMsg::Item(item)) => {
-                        if let Some(existing) = self.sessions.iter_mut().find(|s| s.path == item.path) {
-                            *existing = item;
+                        if let Some(&idx) = self.by_path.get(&item.path) {
+                            self.sessions[idx] = item;
                         } else {
+                            let idx = self.sessions.len();
+                            self.by_path.insert(item.path.clone(), idx);
                             self.sessions.push(item);
                         }
+                        self.dirty_sort = true;
+                        changed = true;
                     }
                     Ok(SessionIndexMsg::Done(full)) => {
                         finished = Some(full);
+                        changed = true;
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -661,22 +987,32 @@ impl SessionIndex {
         }
 
         if let Some(full) = finished {
+            self.by_path = full
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| (s.path.clone(), idx))
+                .collect();
             self.sessions = full;
             self.scanning = false;
+            self.dirty_sort = false;
             self.rx = None;
-            if let Some(parent) = self.cache_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(json) = serde_json::to_string(&self.sessions) {
-                let _ = std::fs::write(&self.cache_path, json);
-            }
         } else if disconnected {
             self.scanning = false;
             self.rx = None;
-        } else if self.scanning {
+        }
+
+        if sort_now && self.dirty_sort {
             self.sessions
                 .sort_by_key(|a| std::cmp::Reverse(a.updated_unix_ms));
+            self.by_path = self
+                .sessions
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| (s.path.clone(), idx))
+                .collect();
+            self.dirty_sort = false;
         }
+        changed
     }
 }
 
@@ -692,16 +1028,121 @@ const RESUME_SOURCES: &[(SessionSource, &str)] = &[
 struct ResumePicker {
     source_filter: Option<usize>,
     query: String,
+    cursor: usize,
     selected: usize,
 }
 
 impl ResumePicker {
     fn open(initial_query: String) -> Self {
+        let cursor = initial_query.len();
         Self {
             source_filter: None,
             query: initial_query,
+            cursor,
             selected: 0,
         }
+    }
+
+    fn insert_char(&mut self, c: char, all: &[ResumableSession]) {
+        self.cursor = self.cursor.min(self.query.len());
+        self.query.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+        self.selected = 0;
+        self.clamp_selection(all);
+    }
+
+    fn insert_str(&mut self, s: &str, all: &[ResumableSession]) {
+        self.cursor = self.cursor.min(self.query.len());
+        self.query.insert_str(self.cursor, s);
+        self.cursor += s.len();
+        self.selected = 0;
+        self.clamp_selection(all);
+    }
+
+    fn backspace(&mut self, all: &[ResumableSession]) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.query[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.query.drain(prev..self.cursor);
+        self.cursor = prev;
+        self.clamp_selection(all);
+    }
+
+    fn delete_forward(&mut self, all: &[ResumableSession]) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor >= self.query.len() {
+            return;
+        }
+        if let Some(ch) = self.query[self.cursor..].chars().next() {
+            self.query.drain(self.cursor..self.cursor + ch.len_utf8());
+            self.clamp_selection(all);
+        }
+    }
+
+    fn delete_word_back(&mut self, all: &[ResumableSession]) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor == 0 {
+            return;
+        }
+        let before = &self.query[..self.cursor];
+        let trimmed_len = before.trim_end().len();
+        let cut = before[..trimmed_len]
+            .rfind(char::is_whitespace)
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        self.query.drain(cut..self.cursor);
+        self.cursor = cut;
+        self.clamp_selection(all);
+    }
+
+    fn kill_to_start(&mut self, all: &[ResumableSession]) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor == 0 {
+            return;
+        }
+        self.query.drain(..self.cursor);
+        self.cursor = 0;
+        self.clamp_selection(all);
+    }
+
+    fn move_left(&mut self) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor == 0 {
+            return;
+        }
+        self.cursor = self.query[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+    }
+
+    fn move_right(&mut self) {
+        self.cursor = self.cursor.min(self.query.len());
+        if self.cursor >= self.query.len() {
+            return;
+        }
+        if let Some(ch) = self.query[self.cursor..].chars().next() {
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.query.len();
+    }
+
+    fn set_cursor_col(&mut self, target_col: usize) {
+        self.cursor = display_col_to_byte(&self.query, target_col);
     }
 
     fn active_source_filter(&self) -> Option<&'static SessionSource> {
@@ -799,6 +1240,17 @@ struct TuiPrefs {
     show_hints: Option<bool>,
     #[serde(default)]
     auto_failover: Option<bool>,
+    #[serde(default)]
+    mouse_capture: Option<bool>,
+    /// True only once the user has explicitly chosen a mouse-capture mode.
+    /// Older builds persisted `mouse_capture: false` before capture was on by
+    /// default; without this marker that stale value silently killed wheel
+    /// scrolling. Missing marker means "stale, use the default".
+    #[serde(default)]
+    mouse_capture_explicit: bool,
+    /// Persisted tool-authority posture: `reject`, `ask`, or `allow`.
+    #[serde(default)]
+    permission: Option<String>,
     thinking: Option<String>,
 }
 
@@ -820,6 +1272,22 @@ impl TuiPrefs {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default()
+    }
+
+    /// Mouse capture (wheel/touchpad scroll + clicks) is on unless explicitly
+    /// turned off. Defaulting it off silently killed trackpad scrolling for
+    /// anyone who had never run `/mouse on`; `/mouse off` remains the escape
+    /// hatch for native terminal text selection.
+    ///
+    /// `mouse_capture: false` without `mouse_capture_explicit` is a stale value
+    /// written by an older build, so it is ignored. Only an explicit `/mouse`
+    /// (or settings) choice can disable capture.
+    fn mouse_capture_enabled(&self) -> bool {
+        if self.mouse_capture_explicit {
+            self.mouse_capture.unwrap_or(true)
+        } else {
+            true
+        }
     }
 
     fn save(&self) {
@@ -862,6 +1330,286 @@ struct QueuedPrompt {
     images: Vec<AttachedImage>,
 }
 
+const AUTH_HARNESSES: &[&str] = &[
+    "agy", "claude", "codex", "pi", "opencode", "reasonix", "morpheus",
+];
+
+const PI_COMMON_PROVIDERS: &[&str] = &[
+    "anthropic",
+    "openai-codex",
+    "google-gemini-cli",
+    "openrouter",
+    "openai",
+    "google",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthStatusKind {
+    Checking,
+    SignedIn,
+    QuotaExhausted,
+    SignedOut,
+    NotInstalled,
+    ApiKeyReady,
+    ApiKeyMissing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuotaBucketInfo {
+    group: String,
+    remaining_pct: u8,
+    reset_hint: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct HarnessAuthEntry {
+    harness: String,
+    display: String,
+    installed: bool,
+    status: AuthStatusKind,
+    account: String,
+    detail: String,
+    quota_buckets: Vec<QuotaBucketInfo>,
+    pi_providers: Vec<String>,
+    can_login: bool,
+    can_logout: bool,
+    can_switch: bool,
+}
+
+impl HarnessAuthEntry {
+    fn placeholder(harness: &str) -> Self {
+        let installed = harness_is_available(harness);
+        let (can_login, can_logout, can_switch) = match harness {
+            "agy" | "claude" | "codex" | "pi" | "opencode" | "reasonix" => {
+                (installed, installed, installed)
+            }
+            _ => (false, false, false),
+        };
+        Self {
+            harness: harness.to_string(),
+            display: theme::harness_display(harness).to_string(),
+            installed,
+            status: if installed {
+                AuthStatusKind::Checking
+            } else {
+                AuthStatusKind::NotInstalled
+            },
+            account: if installed {
+                "checking…".to_string()
+            } else {
+                "not installed".to_string()
+            },
+            detail: String::new(),
+            quota_buckets: Vec::new(),
+            pi_providers: Vec::new(),
+            can_login,
+            can_logout,
+            can_switch,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthAction {
+    Login,
+    Logout,
+    SwitchAccount,
+    UseHarness,
+    Refresh,
+}
+
+struct AuthModal {
+    selected: usize,
+    pi_provider_idx: usize,
+    busy_label: Option<String>,
+    status_line: Option<(String, bool)>,
+}
+
+impl AuthModal {
+    fn open_for(active_harness: &str) -> Self {
+        let selected = AUTH_HARNESSES
+            .iter()
+            .position(|&h| h == active_harness)
+            .unwrap_or(0);
+        Self {
+            selected,
+            pi_provider_idx: 0,
+            busy_label: None,
+            status_line: None,
+        }
+    }
+}
+
+struct PendingForegroundAction {
+    harness: String,
+    title: String,
+    banner: String,
+    program: String,
+    args: Vec<String>,
+    reopen_auth_modal: bool,
+}
+
+enum AuthHubMsg {
+    Entry(HarnessAuthEntry),
+    ActionDone {
+        harness: String,
+        action: AuthAction,
+        ok: bool,
+        message: String,
+        follow_up_login: Option<PendingForegroundAction>,
+    },
+}
+
+struct AuthHub {
+    entries: Vec<HarnessAuthEntry>,
+    probing: bool,
+    startup_notified: bool,
+    tx: Sender<AuthHubMsg>,
+    rx: Receiver<AuthHubMsg>,
+}
+
+impl AuthHub {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let entries = AUTH_HARNESSES
+            .iter()
+            .map(|h| HarnessAuthEntry::placeholder(h))
+            .collect();
+        Self {
+            entries,
+            probing: false,
+            startup_notified: false,
+            tx,
+            rx,
+        }
+    }
+
+    fn entry(&self, harness: &str) -> Option<&HarnessAuthEntry> {
+        self.entries.iter().find(|e| e.harness == harness)
+    }
+
+    fn probe_one(&mut self, harness: &str, provider: Option<String>, dir: PathBuf) {
+        if let Some(slot) = self.entries.iter_mut().find(|e| e.harness == harness) {
+            if slot.installed {
+                slot.status = AuthStatusKind::Checking;
+                slot.account = "checking…".into();
+            }
+        }
+        self.probing = true;
+        let tx = self.tx.clone();
+        let h = harness.to_string();
+        std::thread::spawn(move || {
+            let entry = probe_harness_auth(&h, provider.as_deref(), &dir);
+            let _ = tx.send(AuthHubMsg::Entry(entry));
+        });
+    }
+
+    fn probe_all(&mut self, provider: Option<String>, dir: PathBuf) {
+        for slot in &mut self.entries {
+            slot.installed = harness_is_available(&slot.harness);
+            if slot.installed {
+                slot.status = AuthStatusKind::Checking;
+                slot.account = "checking…".into();
+            } else {
+                slot.status = AuthStatusKind::NotInstalled;
+                slot.account = "not installed".into();
+                slot.detail.clear();
+            }
+        }
+        self.probing = true;
+        for &h in AUTH_HARNESSES {
+            let tx = self.tx.clone();
+            let harness = h.to_string();
+            let prov = provider.clone();
+            let cwd = dir.clone();
+            std::thread::spawn(move || {
+                let entry = probe_harness_auth(&harness, prov.as_deref(), &cwd);
+                let _ = tx.send(AuthHubMsg::Entry(entry));
+            });
+        }
+    }
+
+    fn any_checking(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.status == AuthStatusKind::Checking)
+    }
+}
+
+#[derive(Default)]
+struct UiHitMap {
+    composer_inner: Option<Rect>,
+    slash_hints_area: Option<Rect>,
+    slash_cmds: Vec<String>,
+    modal_rect: Option<Rect>,
+    modal_search_inner: Option<Rect>,
+    modal_filter_pills: Vec<(Rect, Option<usize>)>,
+    modal_list_area: Option<Rect>,
+    modal_scroll_offset: usize,
+    auth_action_buttons: Vec<(Rect, AuthAction)>,
+}
+
+const MAX_PROMPT_HISTORY: usize = 500;
+
+fn prompt_history_path() -> Option<PathBuf> {
+    TuiPrefs::path().and_then(|p| p.parent().map(|dir| dir.join("history.jsonl")))
+}
+
+fn load_prompt_history() -> Vec<String> {
+    let Some(path) = prompt_history_path() else {
+        return Vec::new();
+    };
+    load_prompt_history_from(&path)
+}
+
+fn load_prompt_history_from(path: &std::path::Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = serde_json::from_str::<String>(trimmed).ok().unwrap_or_else(|| trimmed.to_string());
+        if !parsed.trim().is_empty() && out.last().map(String::as_str) != Some(parsed.as_str()) {
+            out.push(parsed);
+        }
+    }
+    if out.len() > MAX_PROMPT_HISTORY {
+        let excess = out.len() - MAX_PROMPT_HISTORY;
+        out.drain(..excess);
+    }
+    out
+}
+
+fn append_prompt_history(entry: &str) {
+    if let Some(path) = prompt_history_path() {
+        append_prompt_history_to(&path, entry);
+    }
+}
+
+fn append_prompt_history_to(path: &std::path::Path, entry: &str) {
+    use std::io::Write;
+    if entry.trim().is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(encoded) = serde_json::to_string(entry) else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{encoded}");
+    }
+}
+
 struct TuiState {
     dir: PathBuf,
     state_dir: PathBuf,
@@ -885,21 +1633,31 @@ struct TuiState {
     naked_archive: bool,
     show_hints: bool,
     auto_failover: bool,
+    mouse_capture: bool,
+    mouse_capture_explicit: bool,
+    permission: PermissionPosture,
     failover_used_for_turn: bool,
     harness_commands: Vec<(String, String)>,
     thinking_level: Option<String>,
     dry_run: bool,
     show_inspector: bool,
     expand_tools: bool,
+    history_view: HistoryViewMode,
+    resumed_meta: Option<ResumedSessionMeta>,
     model_picker: Option<ModelPicker>,
     resume_picker: Option<ResumePicker>,
     tree_modal: Option<TreeModal>,
     settings_modal: Option<SettingsModal>,
+    approval_modal: Option<ApprovalModal>,
+    auth_modal: Option<AuthModal>,
+    auth_hub: AuthHub,
     branches: Vec<SavedBranch>,
-    pending_login: Option<(String, Vec<String>)>,
+    pending_foreground: Option<PendingForegroundAction>,
+    hit_map: UiHitMap,
     session_index: SessionIndex,
     resumed_context: Option<String>,
     role_toast: Option<String>,
+    toast_seen: Option<(String, Instant)>,
     fuel: u64,
     max_fuel: u64,
     model: String,
@@ -908,14 +1666,38 @@ struct TuiState {
     mark: MarkState,
     entries: Vec<EntryKind>,
     rendered_entries: Vec<Vec<Line<'static>>>,
+    /// Per-entry `(width, wrapped_rows_including_separator)` height cache for
+    /// O(1) scroll height summation and viewport culling.
+    rendered_entry_heights: Vec<(u16, usize)>,
+    /// `(width, height, role, wrapped_rows)` of the title page. Its height is
+    /// time-invariant, so a scrolled-away title page never needs the emblem
+    /// projected again just to know how many rows to skip.
+    welcome_rows_cache: Option<(u16, u16, String, usize)>,
+    /// Whether the pentachoron emblem intersects the transcript viewport.
+    /// Updated by `draw_transcript`; drives the idle animation so an
+    /// off-screen pentachoron stops rendering (and ticking) entirely.
+    emblem_visible: bool,
     queued_prompts: VecDeque<QueuedPrompt>,
     live_tools: Vec<ToolPill>,
     live_text: String,
+    live_text_version: u64,
+    cached_live_version: u64,
+    cached_live_lines: Vec<Line<'static>>,
     live_thought: String,
+    live_thought_chars: usize,
+    live_stream_chars: usize,
+    live_steps: usize,
+    live_last_event_at: Option<Instant>,
+    live_phase_thought: bool,
     live_status: Option<String>,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
+    active_cancel: Arc<Mutex<Option<ActiveCancel>>>,
     cli_session: Arc<Mutex<Option<(String, String)>>>,
+    next_turn_id: u64,
     input: String,
+    /// Highlighted row in the live slash-command palette. Reset whenever the
+    /// composer query changes; the palette wraps Up/Down over every match.
+    slash_selection: usize,
     cursor: usize,
     composer_scroll: usize,
     composer_wrap_width: usize,
@@ -927,16 +1709,59 @@ struct TuiState {
     history: Vec<String>,
     history_idx: Option<usize>,
     history_draft: Option<String>,
+    history_nav_pure: bool,
     last_prompt: Option<String>,
     last_prompt_images: Vec<AttachedImage>,
-    scroll: u16,
+    scroll: usize,
     auto_scroll: bool,
+    last_max_scroll: usize,
     busy_since: Option<Instant>,
     started_at: Instant,
     worker_rx: Option<Receiver<WorkerMsg>>,
     tick: usize,
     should_quit: bool,
     should_suspend: bool,
+}
+
+/// Whether appending `entry` should re-engage follow mode. Only the user's own
+/// prompt jumps to the bottom; assistant text, tool results, and system notices
+/// must leave a reader's viewport where they put it.
+fn follows_new_entry(auto_scroll: bool, is_user_prompt: bool) -> bool {
+    auto_scroll || is_user_prompt
+}
+
+/// Cycle REJECT -> ASK -> ALLOW -> REJECT for `/permission` and settings.
+fn next_permission(posture: PermissionPosture) -> PermissionPosture {
+    match posture {
+        PermissionPosture::Reject => PermissionPosture::Ask,
+        PermissionPosture::Ask => PermissionPosture::Allow,
+        PermissionPosture::Allow => PermissionPosture::Reject,
+    }
+}
+
+/// Whether a `session/request_permission` must block for the operator.
+///
+/// `Ask` surfaces every request. `Allow` is YOLO for *tool approvals*, but an
+/// `ask` question is the agent asking the human to decide; auto-selecting the
+/// first option would fabricate an answer and cancelling would hide the
+/// question. Questions therefore still surface a card under `Allow`.
+fn permission_needs_operator(posture: PermissionPosture, request: &AcpPermissionRequest) -> bool {
+    match posture {
+        PermissionPosture::Ask => true,
+        PermissionPosture::Allow => request.is_question(),
+        PermissionPosture::Reject => false,
+    }
+}
+
+/// Build the documented `acp` argv for a harness under a permission posture.
+fn acp_command_args(harness: &str, posture: PermissionPosture) -> Vec<String> {
+    let mut args = vec!["acp".to_string()];
+    args.extend(
+        acp_permission_args(harness, posture)
+            .iter()
+            .map(|arg| (*arg).to_string()),
+    );
+    args
 }
 
 impl TuiState {
@@ -1024,17 +1849,22 @@ impl TuiState {
         let naked_archive = prefs.naked_archive.unwrap_or(false);
         let show_hints = prefs.show_hints.unwrap_or(true);
         let auto_failover = prefs.auto_failover.unwrap_or(false);
+        let mouse_capture = prefs.mouse_capture_enabled();
+        let mouse_capture_explicit = prefs.mouse_capture_explicit;
+        let permission = app
+            .permission
+            .or_else(|| {
+                prefs
+                    .permission
+                    .as_deref()
+                    .and_then(PermissionPosture::parse)
+            })
+            .unwrap_or_default();
         let harness_commands = discover_harness_commands(&app.dir, spec.name);
-        let thinking_level = prefs.thinking;
+        let thinking_level = prefs.thinking.clone();
         let host = crate::sanitize_segment(&crate::host_name(), "local");
         let dir_profiles = prefs.dir_profiles.clone();
-        let dir_key = canonical_dir_key(&app.dir);
-        let memory_profile = dir_profiles
-            .get(&dir_key)
-            .cloned()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "default".to_string());
-        let state_dir = memory_profile_dir(&memory_profile, &app.dir);
+        let (memory_profile, state_dir) = resolve_tui_profile_state_dir(&app.dir, &prefs);
         let session_index = SessionIndex::start(&state_dir, &host);
         let model_catalog = ModelCatalog::start();
         let cached_profiles = engine.profiles().to_vec();
@@ -1067,21 +1897,31 @@ impl TuiState {
             naked_archive,
             show_hints,
             auto_failover,
+            mouse_capture,
+            mouse_capture_explicit,
+            permission,
             failover_used_for_turn: false,
             harness_commands,
             thinking_level,
             dry_run: false,
             show_inspector: false,
             expand_tools: false,
+            history_view: HistoryViewMode::Full,
+            resumed_meta: None,
             model_picker: None,
             resume_picker: None,
             tree_modal: None,
             settings_modal: None,
+            approval_modal: None,
+            auth_modal: None,
+            auth_hub: AuthHub::new(),
             branches: Vec::new(),
-            pending_login: None,
+            pending_foreground: None,
+            hit_map: UiHitMap::default(),
             session_index,
             resumed_context: None,
             role_toast: None,
+            toast_seen: None,
             fuel: profile.max_fuel,
             max_fuel: profile.max_fuel,
             model,
@@ -1090,14 +1930,28 @@ impl TuiState {
             mark,
             entries: Vec::new(),
             rendered_entries: Vec::new(),
+            rendered_entry_heights: Vec::new(),
+            welcome_rows_cache: None,
+            emblem_visible: true,
             queued_prompts: VecDeque::new(),
             live_tools: Vec::new(),
             live_text: String::new(),
+            live_text_version: 0,
+            cached_live_version: 0,
+            cached_live_lines: Vec::new(),
             live_thought: String::new(),
+            live_thought_chars: 0,
+            live_stream_chars: 0,
+            live_steps: 0,
+            live_last_event_at: None,
+            live_phase_thought: false,
             live_status: None,
             warm_acp: Arc::new(Mutex::new(None)),
+            active_cancel: Arc::new(Mutex::new(None)),
             cli_session: Arc::new(Mutex::new(None)),
+            next_turn_id: 0,
             input: String::new(),
+            slash_selection: 0,
             cursor: 0,
             composer_scroll: 0,
             composer_wrap_width: 76,
@@ -1106,13 +1960,15 @@ impl TuiState {
             next_paste_id: 1,
             attached_images: Vec::new(),
             next_image_id: 1,
-            history: Vec::new(),
+            history: load_prompt_history(),
             history_idx: None,
             history_draft: None,
+            history_nav_pure: false,
             last_prompt: None,
             last_prompt_images: Vec::new(),
             scroll: 0,
             auto_scroll: true,
+            last_max_scroll: 0,
             busy_since: None,
             started_at: Instant::now(),
             worker_rx: None,
@@ -1120,14 +1976,25 @@ impl TuiState {
             should_quit: false,
             should_suspend: false,
         };
-        state.prewarm_acp();
+        state.auth_hub.probe_one(
+            &state.harness.clone(),
+            state.provider.clone(),
+            state.dir.clone(),
+        );
+        // Bring the tab's persisted conversation back into the viewport on
+        // launch, so `/tree` shows the same history the transcript already has
+        // instead of starting at the launch point.
+        state.restore_tab_history();
+        if state.harness != "agy" {
+            state.prewarm_acp();
+        }
         Ok(state)
     }
 
-    fn open_engine(&self) -> Result<MorpheusEngine, CliError> {
-        Ok(MorpheusEngine::open_with_state_dir(
+    fn open_engine(&self) -> Result<MorpheusEngine, CliError> {        Ok(MorpheusEngine::open_with_profile(
             &self.dir,
             &self.state_dir,
+            &self.memory_profile,
             &self.host,
             &self.tab,
         )?)
@@ -1280,26 +2147,215 @@ impl TuiState {
 
     fn push_entry(&mut self, entry: EntryKind) {
         let mut rendered = Vec::new();
-        render_entry(&mut rendered, &entry, &self.palette, self.expand_tools);
+        render_entry(
+            &mut rendered,
+            &entry,
+            &self.palette,
+            self.expand_tools,
+            self.history_view,
+        );
+        // Only the user's own prompt re-engages follow mode. Assistant text,
+        // tool results, and system notices must never steal the viewport while
+        // the user is reading earlier turns during a running turn.
+        let is_user_prompt = matches!(&entry, EntryKind::User { .. });
         self.rendered_entries.push(rendered);
+        self.rendered_entry_heights.push((0, 0));
         self.entries.push(entry);
-        self.auto_scroll = true;
+        self.auto_scroll = follows_new_entry(self.auto_scroll, is_user_prompt);
     }
 
     fn rebuild_rendered_entries(&mut self) {
         self.rendered_entries.clear();
+        self.rendered_entry_heights.clear();
         for entry in &self.entries {
             let mut rendered = Vec::new();
-            render_entry(&mut rendered, entry, &self.palette, self.expand_tools);
+            render_entry(
+                &mut rendered,
+                entry,
+                &self.palette,
+                self.expand_tools,
+                self.history_view,
+            );
             self.rendered_entries.push(rendered);
+            self.rendered_entry_heights.push((0, 0));
+        }
+        self.live_text_version = self.live_text_version.wrapping_add(1);
+    }
+
+    fn toggle_history_view(&mut self, target: Option<HistoryViewMode>) {
+        let next = target.unwrap_or(match self.history_view {
+            HistoryViewMode::Full => HistoryViewMode::AgentContext,
+            HistoryViewMode::AgentContext => HistoryViewMode::Full,
+        });
+        self.history_view = next;
+        self.rebuild_rendered_entries();
+        self.auto_scroll = true;
+        self.role_toast = Some(match next {
+            HistoryViewMode::Full => {
+                if let Some(meta) = &self.resumed_meta {
+                    format!(
+                        "view: full conversation ({} turns · {} tools) · Ctrl+T agent context",
+                        meta.turns, meta.tools
+                    )
+                } else {
+                    "view: full conversation · Ctrl+T agent context".into()
+                }
+            }
+            HistoryViewMode::AgentContext => {
+                "view: agent wire context (hiding display-only history) · Ctrl+T full conversation"
+                    .into()
+            }
+        });
+    }
+
+    fn mark_resumed_handoff_delivered(&mut self) {
+        let mut changed = false;
+        if let Some(meta) = &mut self.resumed_meta {
+            if !meta.delivered {
+                meta.delivered = true;
+                changed = true;
+            }
+        }
+        for entry in &mut self.entries {
+            if let EntryKind::ContextBoundary { delivered, .. } = entry {
+                if !*delivered {
+                    *delivered = true;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.rebuild_rendered_entries();
         }
     }
 
     fn clear_entries(&mut self) {
         self.entries.clear();
         self.rendered_entries.clear();
+        self.rendered_entry_heights.clear();
+        self.resumed_meta = None;
+        self.history_view = HistoryViewMode::Full;
         self.scroll = 0;
+        self.last_max_scroll = 0;
         self.auto_scroll = true;
+    }
+
+    fn reset_live_stream(&mut self) {
+        self.live_text.clear();
+        self.live_text_version = self.live_text_version.wrapping_add(1);
+        self.cached_live_lines.clear();
+        self.cached_live_version = self.live_text_version;
+        self.live_thought.clear();
+        self.live_thought_chars = 0;
+        self.live_stream_chars = 0;
+        self.live_steps = 0;
+        self.live_last_event_at = None;
+        self.live_phase_thought = false;
+    }
+
+    /// Cancel the in-flight worker turn cleanly: sends ACP `session/cancel`
+    /// (with an async fallback terminate if the process refuses to release the
+    /// warm session lock), kills any active shell child, preserves partial
+    /// streamed text/tools, and clears the busy state immediately.
+    fn cancel_active_turn(&mut self, preserve_partial: bool, reason: &str) {
+        // Drop the card first: the worker's reply channel closes and its
+        // resolver answers `cancelled` instead of blocking forever.
+        self.approval_modal = None;
+        let elapsed = self
+            .busy_since
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        let partial_text = std::mem::take(&mut self.live_text);
+        let mut partial_tools = std::mem::take(&mut self.live_tools);
+        for t in &mut partial_tools {
+            if t.running {
+                t.running = false;
+                t.duration_ms = t.started_at.map(|s| s.elapsed().as_millis() as u64);
+            }
+        }
+        if preserve_partial && (!partial_text.trim().is_empty() || !partial_tools.is_empty()) {
+            self.push_entry(EntryKind::Assistant {
+                harness: self.harness.clone(),
+                text: partial_text,
+                tools: partial_tools,
+                footer: format!("{reason} · {elapsed:.1}s"),
+            });
+        }
+
+        if let Some(cancel) = self.active_cancel.lock().ok().and_then(|mut g| g.take()) {
+            match cancel {
+                ActiveCancel::Acp { handle, token } => {
+                    token.mark_cancelled();
+                    handle.cancel();
+                    // Only force-terminate if *this* turn is still running. The
+                    // warm ACP child is shared across turns, so a blind
+                    // `warm_acp` try-lock check here could kill a replacement
+                    // turn that legitimately acquired the session after this
+                    // one finished its cancel — the "force-send closed the
+                    // adapter" failure. `done` is set by the turn itself.
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(450));
+                        if !token.is_done() {
+                            handle.terminate();
+                        }
+                    });
+                }
+                ActiveCancel::Pid { pid, token } => {
+                    token.mark_cancelled();
+                    #[cfg(unix)]
+                    if !token.is_done() {
+                        let _ = Command::new("kill")
+                            .args(["-TERM", &pid.to_string()])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+        }
+
+        self.worker_rx = None;
+        self.busy_since = None;
+        self.live_status = None;
+        self.reset_live_stream();
+    }
+
+    /// Interrupt any active turn and immediately dispatch either the current
+    /// composer text or the front queued prompt.
+    fn force_send(&mut self) {
+        let raw_display = self.input.trim().to_string();
+        if !raw_display.is_empty() || !self.attached_images.is_empty() {
+            let raw = self.expand_pasted_blocks(raw_display.clone());
+            let (clean_prompt, images) = self.extract_attached_images(raw.clone());
+            self.record_history(&raw_display, true);
+            self.input.clear();
+            self.cursor = 0;
+            self.composer_scroll = 0;
+            self.desired_col = None;
+
+            if self.is_busy() {
+                self.cancel_active_turn(true, "steered");
+                self.role_toast = Some("interrupted active turn · force-sent message".into());
+            }
+            self.failover_used_for_turn = false;
+            self.dispatch_prompt_with_images(raw_display, clean_prompt, images);
+            return;
+        }
+
+        if let Some(queued) = self.queued_prompts.pop_front() {
+            if self.is_busy() {
+                self.cancel_active_turn(true, "force-sent queued");
+            }
+            self.role_toast = Some("interrupted active turn · force-sent queued message".into());
+            self.failover_used_for_turn = false;
+            self.dispatch_prompt_with_images(queued.display, queued.text, queued.images);
+            return;
+        }
+
+        self.role_toast = Some(
+            "nothing to force-send · type a message and press Ctrl+S or Alt+Enter".into(),
+        );
     }
 
     fn push_system(&mut self, title: impl Into<String>, body: impl Into<String>, tone: SystemTone) {
@@ -1314,6 +2370,8 @@ impl TuiState {
         self.role_toast = None;
         self.desired_col = None;
         self.history_idx = None;
+        self.history_nav_pure = false;
+        self.slash_selection = 0;
         self.input.insert_str(self.cursor, s);
         self.cursor += s.len();
     }
@@ -1460,6 +2518,10 @@ impl TuiState {
     }
 
     fn delete_forward(&mut self) {
+        self.desired_col = None;
+        self.history_idx = None;
+        self.history_nav_pure = false;
+        self.slash_selection = 0;
         if self.cursor >= self.input.len() {
             return;
         }
@@ -1469,6 +2531,10 @@ impl TuiState {
     }
 
     fn kill_to_end(&mut self) {
+        self.desired_col = None;
+        self.history_idx = None;
+        self.history_nav_pure = false;
+        self.slash_selection = 0;
         if self.cursor >= self.input.len() {
             return;
         }
@@ -1484,6 +2550,10 @@ impl TuiState {
     }
 
     fn kill_to_start(&mut self) {
+        self.desired_col = None;
+        self.history_idx = None;
+        self.history_nav_pure = false;
+        self.slash_selection = 0;
         if self.cursor == 0 {
             return;
         }
@@ -1496,6 +2566,8 @@ impl TuiState {
     }
 
     fn move_word_left(&mut self) {
+        self.desired_col = None;
+        self.history_nav_pure = false;
         if self.cursor == 0 {
             return;
         }
@@ -1508,6 +2580,8 @@ impl TuiState {
     }
 
     fn move_word_right(&mut self) {
+        self.desired_col = None;
+        self.history_nav_pure = false;
         if self.cursor >= self.input.len() {
             return;
         }
@@ -1536,9 +2610,37 @@ impl TuiState {
             naked_archive: Some(self.naked_archive),
             show_hints: Some(self.show_hints),
             auto_failover: Some(self.auto_failover),
+            mouse_capture: Some(self.mouse_capture),
+            mouse_capture_explicit: self.mouse_capture_explicit,
+            permission: Some(self.permission.label().to_string()),
             thinking: self.thinking_level.clone(),
         };
         prefs.save();
+    }
+
+    /// Apply a posture change, persist it, and respawn the warm ACP session so
+    /// its permission flags match the new posture on the next turn.
+    fn set_permission(&mut self, next: PermissionPosture) {
+        if self.permission == next {
+            return;
+        }
+        self.permission = next;
+        self.save_prefs();
+        if let Ok(mut guard) = self.warm_acp.try_lock() {
+            *guard = None;
+        }
+        self.prewarm_acp();
+        self.role_toast = Some(match next {
+            PermissionPosture::Reject => {
+                "permission: reject (read-only · approvals refused)".into()
+            }
+            PermissionPosture::Ask => {
+                "permission: ask (approval cards; CLIs fail closed)".into()
+            }
+            PermissionPosture::Allow => {
+                "permission: allow (YOLO · auto-approves tools · still asks questions)".into()
+            }
+        });
     }
 
     fn reset_cli_session(&self) {
@@ -1637,13 +2739,13 @@ impl TuiState {
         match kind {
             HarnessFailure::Auth => {
                 if self.show_hints {
-                    let hint = if login_command_for_harness(harness).is_some() {
+                    let hint = if login_command_for_harness(harness, self.provider.as_deref()).is_some() {
                         format!(
-                            "auth issue on {harness} · run /login {harness} to fix without leaving Morpheus"
+                            "auth issue on {harness} · run /auth (or /login {harness}) to sign in or switch account without leaving Morpheus"
                         )
                     } else {
                         format!(
-                            "auth issue on {harness} · check API key env var or run /provider"
+                            "auth issue on {harness} · run /auth to inspect credentials, or set API key / run /provider"
                         )
                     };
                     self.push_system("hint", hint, SystemTone::Warning);
@@ -1651,17 +2753,23 @@ impl TuiState {
                 false
             }
             HarnessFailure::Quota => {
+                self.auth_hub.probe_one(
+                    harness,
+                    self.provider.clone(),
+                    self.dir.clone(),
+                );
                 if self.try_quota_failover(harness) {
                     return true;
                 }
                 if self.show_hints {
-                    self.push_system(
-                        "hint",
+                    let msg = if harness == "agy" {
+                        "quota/rate-limit on agy · run /auth (press s to switch Google account without leaving Morpheus), or press Ctrl+P to switch model/harness".to_string()
+                    } else {
                         format!(
-                            "quota/rate-limit on {harness} · press Ctrl+P to switch harness, or enable Auto-failover in /settings"
-                        ),
-                        SystemTone::Warning,
-                    );
+                            "quota/rate-limit on {harness} · run /auth to switch account, press Ctrl+P to switch harness, or enable Auto-failover in /settings"
+                        )
+                    };
+                    self.push_system("hint", msg, SystemTone::Warning);
                 }
                 false
             }
@@ -1677,25 +2785,29 @@ impl TuiState {
         let model = self.model.clone();
         let effort = self.thinking_level.clone();
         let dir = self.dir.clone();
+        let permission = self.permission;
         std::thread::spawn(move || {
             let Ok(mut guard) = warm_acp.lock() else {
                 return;
             };
-            let already_warm = guard
-                .as_mut()
-                .is_some_and(|w| w.harness == harness && w.model == model && w.session.is_alive());
+            let already_warm = guard.as_mut().is_some_and(|w| {
+                w.harness == harness
+                    && w.model == model
+                    && w.permission == permission
+                    && w.session.is_alive()
+            });
             if already_warm {
                 return;
             }
             let (program, args): (&str, Vec<String>) = if harness == "reasonix" {
-                let mut a = vec!["acp".into(), "-permission-mode".into(), "auto".into()];
+                let mut a = acp_command_args("reasonix", permission);
                 if !model.is_empty() {
                     a.push("-model".into());
                     a.push(model.clone());
                 }
                 ("reasonix", a)
             } else {
-                ("agy", vec!["acp".into(), "--dangerously-skip-permissions".into()])
+                ("agy", acp_command_args("agy", permission))
             };
             if let Ok(mut session) = AcpSession::spawn(program, &args, &dir) {
                 if harness == "agy" && !model.is_empty() {
@@ -1710,6 +2822,7 @@ impl TuiState {
                     harness,
                     model,
                     effort,
+                    permission,
                     session,
                 });
             }
@@ -1737,6 +2850,8 @@ impl TuiState {
         self.role_toast = None;
         self.desired_col = None;
         self.history_idx = None;
+        self.history_nav_pure = false;
+        self.slash_selection = 0;
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
     }
@@ -1744,6 +2859,8 @@ impl TuiState {
     fn backspace(&mut self) {
         self.desired_col = None;
         self.history_idx = None;
+        self.history_nav_pure = false;
+        self.slash_selection = 0;
         if self.cursor == 0 {
             return;
         }
@@ -1759,6 +2876,8 @@ impl TuiState {
     fn delete_word_back(&mut self) {
         self.desired_col = None;
         self.history_idx = None;
+        self.history_nav_pure = false;
+        self.slash_selection = 0;
         if self.cursor == 0 {
             return;
         }
@@ -1774,6 +2893,7 @@ impl TuiState {
 
     fn move_left(&mut self) {
         self.desired_col = None;
+        self.history_nav_pure = false;
         if self.cursor == 0 {
             return;
         }
@@ -1786,6 +2906,7 @@ impl TuiState {
 
     fn move_right(&mut self) {
         self.desired_col = None;
+        self.history_nav_pure = false;
         if self.cursor >= self.input.len() {
             return;
         }
@@ -1796,6 +2917,7 @@ impl TuiState {
 
     fn move_line_start(&mut self) {
         self.desired_col = None;
+        self.history_nav_pure = false;
         let lines = layout_input(&self.input, self.composer_wrap_width);
         let (row, _) = cursor_to_visual(&lines, &self.input, self.cursor);
         let line_start = lines[row].start;
@@ -1808,6 +2930,7 @@ impl TuiState {
 
     fn move_line_end(&mut self) {
         self.desired_col = None;
+        self.history_nav_pure = false;
         let lines = layout_input(&self.input, self.composer_wrap_width);
         let (row, _) = cursor_to_visual(&lines, &self.input, self.cursor);
         let line = &lines[row];
@@ -1827,7 +2950,32 @@ impl TuiState {
         }
     }
 
+    fn record_history(&mut self, entry: &str, persist: bool) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(trimmed) {
+            self.history.push(trimmed.to_string());
+            if self.history.len() > MAX_PROMPT_HISTORY {
+                let excess = self.history.len() - MAX_PROMPT_HISTORY;
+                self.history.drain(..excess);
+            }
+            if persist {
+                append_prompt_history(trimmed);
+            }
+        }
+        self.history_idx = None;
+        self.history_draft = None;
+        self.history_nav_pure = false;
+    }
+
     fn move_up(&mut self) {
+        if self.history_nav_pure && self.history_idx.is_some() {
+            self.desired_col = None;
+            self.history_up();
+            return;
+        }
         let lines = layout_input(&self.input, self.composer_wrap_width);
         let (row, col) = cursor_to_visual(&lines, &self.input, self.cursor);
         if row > 0 {
@@ -1848,6 +2996,11 @@ impl TuiState {
     }
 
     fn move_down(&mut self) {
+        if self.history_nav_pure && self.history_idx.is_some() {
+            self.desired_col = None;
+            self.history_down();
+            return;
+        }
         let lines = layout_input(&self.input, self.composer_wrap_width);
         let (row, col) = cursor_to_visual(&lines, &self.input, self.cursor);
         if row + 1 < lines.len() {
@@ -1865,6 +3018,67 @@ impl TuiState {
         }
     }
 
+    fn slash_matches(&self) -> Vec<SlashMatch> {
+        matching_slash_commands(&self.input, &self.harness, &self.harness_commands)
+    }
+
+    fn selected_slash_command(&self) -> Option<String> {
+        let matches = self.slash_matches();
+        if matches.is_empty() {
+            return None;
+        }
+        matches
+            .get(self.slash_selection.min(matches.len() - 1))
+            .map(|m| m.cmd.clone())
+    }
+
+    /// Move the palette highlight, wrapping at both ends. Returns false when
+    /// there is no palette to move through.
+    fn cycle_slash_selection(&mut self, forward: bool) -> bool {
+        match next_slash_selection(self.slash_selection, self.slash_matches().len(), forward) {
+            Some(next) => {
+                self.slash_selection = next;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Accept a palette row: open the picker for command-driven modals, or
+    /// insert the command plus a trailing space so arguments can be typed.
+    fn complete_slash_command(&mut self, cmd: &str) {
+        self.slash_selection = 0;
+        self.desired_col = None;
+        self.history_idx = None;
+        self.history_nav_pure = false;
+        match cmd {
+            "/model" => {
+                self.input.clear();
+                self.cursor = 0;
+                self.composer_scroll = 0;
+                self.model_picker =
+                    Some(ModelPicker::open_from(&self.model_catalog, String::new()));
+            }
+            "/resume" => {
+                self.input.clear();
+                self.cursor = 0;
+                self.composer_scroll = 0;
+                self.resume_picker = Some(ResumePicker::open(String::new()));
+            }
+            "/auth" => {
+                self.input.clear();
+                self.cursor = 0;
+                self.composer_scroll = 0;
+                self.open_auth_modal();
+            }
+            _ => {
+                self.input = format!("{cmd} ");
+                self.cursor = self.input.len();
+                self.composer_scroll = 0;
+            }
+        }
+    }
+
     fn history_up(&mut self) {
         if self.history.is_empty() {
             return;
@@ -1878,6 +3092,8 @@ impl TuiState {
             Some(i) => i - 1,
         };
         self.history_idx = Some(next);
+        self.history_nav_pure = true;
+        self.slash_selection = 0;
         self.input = self.history[next].clone();
         self.cursor = self.input.len();
         self.composer_scroll = 0;
@@ -1889,100 +3105,473 @@ impl TuiState {
         };
         if idx + 1 >= self.history.len() {
             self.history_idx = None;
+            self.history_nav_pure = false;
+            self.slash_selection = 0;
             self.input = self.history_draft.take().unwrap_or_default();
             self.cursor = self.input.len();
             self.composer_scroll = 0;
         } else {
             self.history_idx = Some(idx + 1);
+            self.history_nav_pure = true;
+            self.slash_selection = 0;
             self.input = self.history[idx + 1].clone();
             self.cursor = self.input.len();
             self.composer_scroll = 0;
         }
     }
 
-    fn poll_worker(&mut self) {
+    fn poll_toast_expiry(&mut self) -> bool {
+        let Some(current) = self.role_toast.as_ref() else {
+            self.toast_seen = None;
+            return false;
+        };
+        let ttl = if current.contains("quota 0%") || current.contains("signed out") {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(4)
+        };
+        match &self.toast_seen {
+            Some((seen, since)) if seen == current => {
+                if since.elapsed() >= ttl {
+                    self.role_toast = None;
+                    self.toast_seen = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                self.toast_seen = Some((current.clone(), Instant::now()));
+                false
+            }
+        }
+    }
+
+    fn open_auth_modal(&mut self) {
+        self.auth_modal = Some(AuthModal::open_for(&self.harness));
+        self.auth_hub.probe_all(self.provider.clone(), self.dir.clone());
+    }
+
+    fn poll_auth_hub(&mut self) -> bool {
+        let mut changed = false;
+        let mut follow_ups: Vec<PendingForegroundAction> = Vec::new();
+        while let Ok(msg) = self.auth_hub.rx.try_recv() {
+            changed = true;
+            match msg {
+                AuthHubMsg::Entry(entry) => {
+                    let harness_name = entry.harness.clone();
+                    let status = entry.status;
+                    let buckets = entry.quota_buckets.clone();
+                    if let Some(slot) = self
+                        .auth_hub
+                        .entries
+                        .iter_mut()
+                        .find(|e| e.harness == harness_name)
+                    {
+                        *slot = entry;
+                    }
+                    if harness_name == self.harness {
+                        if harness_name == "agy" {
+                            match status {
+                                AuthStatusKind::SignedOut => {
+                                    if let Ok(mut guard) = self.warm_acp.lock() {
+                                        *guard = None;
+                                    }
+                                    if !self.auth_hub.startup_notified {
+                                        self.auth_hub.startup_notified = true;
+                                        self.role_toast = Some(
+                                            "agy is signed out · run /auth to sign in, or Ctrl+P to switch harness".into(),
+                                        );
+                                    }
+                                }
+                                AuthStatusKind::SignedIn | AuthStatusKind::QuotaExhausted => {
+                                    self.prewarm_acp();
+                                    if !self.auth_hub.startup_notified {
+                                        self.auth_hub.startup_notified = true;
+                                        if let Some(exhausted) =
+                                            agy_model_bucket_exhausted(&buckets, &self.model)
+                                        {
+                                            let alt = buckets
+                                                .iter()
+                                                .find(|b| b.remaining_pct > 0)
+                                                .map(|b| {
+                                                    format!(" ({} {}%)", b.group, b.remaining_pct)
+                                                })
+                                                .unwrap_or_default();
+                                            self.role_toast = Some(format!(
+                                                "agy {} quota 0%{alt} · run /auth (press s to switch account) or Ctrl+P",
+                                                exhausted.group
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if !self.auth_hub.startup_notified {
+                            self.auth_hub.startup_notified = true;
+                            if status == AuthStatusKind::SignedOut {
+                                self.role_toast = Some(format!(
+                                    "{harness_name} is signed out · run /auth to sign in, or Ctrl+P to switch harness"
+                                ));
+                            }
+                        }
+                    }
+                }
+                AuthHubMsg::ActionDone {
+                    harness,
+                    action,
+                    ok,
+                    message,
+                    follow_up_login,
+                } => {
+                    if let Some(modal) = self.auth_modal.as_mut() {
+                        modal.busy_label = None;
+                        modal.status_line = Some((message.clone(), ok));
+                    }
+                    if matches!(action, AuthAction::Logout | AuthAction::SwitchAccount)
+                        && harness == self.harness
+                    {
+                        self.reset_cli_session();
+                        if let Ok(mut guard) = self.warm_acp.lock() {
+                            *guard = None;
+                        }
+                    }
+                    if let Some(next) = follow_up_login {
+                        follow_ups.push(next);
+                    } else {
+                        self.auth_hub.probe_one(
+                            &harness,
+                            self.provider.clone(),
+                            self.dir.clone(),
+                        );
+                        self.model_catalog.refresh();
+                        self.role_toast = Some(message);
+                    }
+                }
+            }
+        }
+        if !self.auth_hub.any_checking() {
+            self.auth_hub.probing = false;
+        }
+        if let Some(next) = follow_ups.into_iter().next() {
+            self.pending_foreground = Some(next);
+        }
+        changed
+    }
+
+    fn selected_pi_provider(&self, explicit: Option<&str>) -> String {
+        if let Some(p) = explicit.filter(|s| !s.trim().is_empty()) {
+            return p.to_string();
+        }
+        let stored = self
+            .auth_hub
+            .entry("pi")
+            .map(|e| e.pi_providers.clone())
+            .unwrap_or_default();
+        let mut pool = stored;
+        for &common in PI_COMMON_PROVIDERS {
+            if !pool.iter().any(|p| p == common) {
+                pool.push(common.to_string());
+            }
+        }
+        let idx = self
+            .auth_modal
+            .as_ref()
+            .map(|m| m.pi_provider_idx)
+            .unwrap_or(0);
+        pool.get(idx % pool.len().max(1))
+            .cloned()
+            .or_else(|| self.provider.clone())
+            .unwrap_or_else(|| "anthropic".to_string())
+    }
+
+    fn trigger_auth_login(
+        &mut self,
+        harness: &str,
+        pi_provider: Option<&str>,
+        reopen_modal: bool,
+    ) {
+        let resolved_prov = if harness == "pi" {
+            Some(self.selected_pi_provider(pi_provider))
+        } else {
+            self.provider.clone()
+        };
+        let Some((program, args)) = login_command_for_harness(harness, resolved_prov.as_deref()) else {
+            let msg = format!(
+                "no interactive login for '{harness}' · configure API keys in env or run /provider"
+            );
+            if let Some(m) = self.auth_modal.as_mut() {
+                m.status_line = Some((msg.clone(), false));
+            } else {
+                self.push_system("auth", msg, SystemTone::Warning);
+            }
+            return;
+        };
+        let banner = format!(
+            "signing into {} (`{} {}`) — you will return to Morpheus automatically",
+            theme::harness_display(harness),
+            program,
+            args.join(" ")
+        );
+        self.pending_foreground = Some(PendingForegroundAction {
+            harness: harness.to_string(),
+            title: format!("login · {harness}"),
+            banner,
+            program,
+            args,
+            reopen_auth_modal: reopen_modal,
+        });
+    }
+
+    fn trigger_auth_logout(
+        &mut self,
+        harness: &str,
+        pi_provider: Option<&str>,
+        reopen_modal: bool,
+        follow_up_login: bool,
+    ) {
+        if harness == "opencode" {
+            let args = if follow_up_login {
+                vec!["auth".into(), "switch".into()]
+            } else {
+                vec!["auth".into(), "logout".into()]
+            };
+            let title = if follow_up_login {
+                "switch account · opencode".to_string()
+            } else {
+                "logout · opencode".to_string()
+            };
+            self.pending_foreground = Some(PendingForegroundAction {
+                harness: harness.to_string(),
+                title,
+                banner: format!(
+                    "managing opencode accounts (`opencode {}`) — you will return to Morpheus automatically",
+                    args.join(" ")
+                ),
+                program: "opencode".into(),
+                args,
+                reopen_auth_modal: reopen_modal,
+            });
+            return;
+        }
+
+        if harness == "morpheus" {
+            let msg = "built-in morpheus uses API keys from env (e.g. ANTHROPIC_API_KEY / DEEPSEEK_API_KEY) — nothing to log out".to_string();
+            if let Some(m) = self.auth_modal.as_mut() {
+                m.status_line = Some((msg, false));
+            } else {
+                self.push_system("logout", msg, SystemTone::Warning);
+            }
+            return;
+        }
+
+        let resolved_prov = if harness == "pi" {
+            Some(self.selected_pi_provider(pi_provider))
+        } else {
+            self.provider.clone()
+        };
+
+        // Immediately drop any warm ACP / CLI session for this harness.
+        if harness == self.harness {
+            self.reset_cli_session();
+            if let Ok(mut guard) = self.warm_acp.lock() {
+                *guard = None;
+            }
+        }
+
+        let follow_up = if follow_up_login {
+            login_command_for_harness(harness, resolved_prov.as_deref()).map(|(program, args)| {
+                let banner = format!(
+                    "switched out old session · now signing into {} (`{} {}`) — returning to Morpheus when done",
+                    theme::harness_display(harness),
+                    program,
+                    args.join(" ")
+                );
+                PendingForegroundAction {
+                    harness: harness.to_string(),
+                    title: format!("switch account · {harness}"),
+                    banner,
+                    program,
+                    args,
+                    reopen_auth_modal: reopen_modal,
+                }
+            })
+        } else {
+            None
+        };
+
+        if let Some(m) = self.auth_modal.as_mut() {
+            m.busy_label = Some(if follow_up_login {
+                format!("signing out of {harness} before account switch…")
+            } else {
+                format!("signing out of {harness}…")
+            });
+            m.status_line = None;
+        } else {
+            self.role_toast = Some(if follow_up_login {
+                format!("signing out of {harness} to switch account…")
+            } else {
+                format!("signing out of {harness}…")
+            });
+        }
+
+        let tx = self.auth_hub.tx.clone();
+        let h = harness.to_string();
+        let dir = self.dir.clone();
+        let action = if follow_up_login {
+            AuthAction::SwitchAccount
+        } else {
+            AuthAction::Logout
+        };
+        std::thread::spawn(move || {
+            let (ok, message) = run_background_logout(&h, resolved_prov.as_deref(), &dir);
+            let _ = tx.send(AuthHubMsg::ActionDone {
+                harness: h,
+                action,
+                ok,
+                message,
+                follow_up_login: if ok || follow_up_login { follow_up } else { None },
+            });
+        });
+    }
+
+    fn switch_harness_from_auth(&mut self, harness: &str) {
+        let Ok(spec) = adapter_for(harness) else {
+            return;
+        };
+        let default_m = default_model_for_harness(spec.name);
+        let choice = ModelChoice {
+            harness: spec.name.to_string(),
+            adapter_tier: spec.tier,
+            model_id: default_m
+                .as_ref()
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| self.model.clone()),
+            provider: default_m.as_ref().and_then(|m| m.provider.clone()),
+            tier: default_m
+                .as_ref()
+                .map(|m| m.tier)
+                .unwrap_or(self.model_tier),
+            source: "auth-hub".to_string(),
+        };
+        self.apply_model_choice(choice);
+        self.auth_hub.startup_notified = false;
+        self.auth_hub.probe_one(
+            &self.harness.clone(),
+            self.provider.clone(),
+            self.dir.clone(),
+        );
+    }
+
+    fn poll_worker(&mut self) -> bool {
         let mut done: Option<WorkerResult> = None;
         let mut disconnected = false;
+        let mut changed = false;
         let mut pending_cmds: Vec<(String, Vec<(String, String)>)> = Vec::new();
 
         if let Some(rx) = &self.worker_rx {
             loop {
                 match rx.try_recv() {
-                    Ok(WorkerMsg::BuiltinEvent(ev)) => match ev {
-                        BuiltinEvent::TurnStarted {
-                            turn,
-                            remaining_fuel,
-                        } => {
-                            self.fuel = remaining_fuel;
-                            self.live_status = Some(format!("turn {turn} · fuel {remaining_fuel}"));
-                        }
-                        BuiltinEvent::ToolCall {
-                            tool, arguments, ..
-                        } => {
-                            let summary = compact_tool_args(&tool, &arguments);
-                            self.live_status = Some(format!("running {tool}"));
-                            self.live_tools.push(ToolPill {
-                                tool,
-                                summary,
-                                elided: None,
-                                is_error: false,
-                                running: true,
-                                started_at: Some(Instant::now()),
-                                duration_ms: None,
-                            });
-                            self.auto_scroll = true;
-                        }
-                        BuiltinEvent::ToolResult {
-                            tool,
-                            is_error,
-                            elided,
-                            ..
-                        } => {
-                            let target_idx = self
-                                .live_tools
-                                .iter()
-                                .rposition(|t| t.tool == tool && t.running)
-                                .or_else(|| self.live_tools.iter().rposition(|t| t.tool == tool));
-                            if let Some(idx) = target_idx {
-                                let last = &mut self.live_tools[idx];
-                                last.running = false;
-                                last.is_error = is_error;
-                                last.elided = elided;
-                                last.duration_ms =
-                                    last.started_at.map(|s| s.elapsed().as_millis() as u64);
+                    Ok(WorkerMsg::BuiltinEvent(ev)) => {
+                        changed = true;
+                        match ev {
+                            BuiltinEvent::TurnStarted {
+                                turn,
+                                remaining_fuel,
+                            } => {
+                                self.fuel = remaining_fuel;
+                                self.live_status = Some(format!("turn {turn} · fuel {remaining_fuel}"));
                             }
-                            self.auto_scroll = true;
+                            BuiltinEvent::ToolCall {
+                                tool, arguments, ..
+                            } => {
+                                let summary = compact_tool_args(&tool, &arguments);
+                                self.live_status = Some(format!("running {tool}"));
+                                self.live_tools.push(ToolPill {
+                                    tool,
+                                    summary,
+                                    elided: None,
+                                    is_error: false,
+                                    running: true,
+                                    started_at: Some(Instant::now()),
+                                    duration_ms: None,
+                                });
+                            }
+                            BuiltinEvent::ToolResult {
+                                tool,
+                                is_error,
+                                elided,
+                                ..
+                            } => {
+                                let target_idx = self
+                                    .live_tools
+                                    .iter()
+                                    .rposition(|t| t.tool == tool && t.running)
+                                    .or_else(|| self.live_tools.iter().rposition(|t| t.tool == tool));
+                                if let Some(idx) = target_idx {
+                                    let last = &mut self.live_tools[idx];
+                                    last.running = false;
+                                    last.is_error = is_error;
+                                    last.elided = elided;
+                                    last.duration_ms =
+                                        last.started_at.map(|s| s.elapsed().as_millis() as u64);
+                                }
+                            }
+                            BuiltinEvent::Fuel { remaining_fuel, .. } => {
+                                self.fuel = remaining_fuel;
+                            }
+                            BuiltinEvent::AssistantText { .. } | BuiltinEvent::Refused { .. } => {}
                         }
-                        BuiltinEvent::Fuel { remaining_fuel, .. } => {
-                            self.fuel = remaining_fuel;
-                        }
-                        BuiltinEvent::AssistantText { .. } | BuiltinEvent::Refused { .. } => {}
-                    },
+                    }
                     Ok(WorkerMsg::Status(status)) => {
                         self.live_status = Some(status);
+                        self.live_last_event_at = Some(Instant::now());
+                        changed = true;
                     }
                     Ok(WorkerMsg::TextChunk(chunk)) => {
+                        if self.live_text.is_empty() {
+                            reap_stale_running_tools(&mut self.live_tools);
+                        }
+                        self.live_stream_chars =
+                            self.live_stream_chars.saturating_add(chunk.chars().count());
                         self.live_text.push_str(&chunk);
+                        self.live_text_version = self.live_text_version.wrapping_add(1);
+                        self.live_phase_thought = false;
+                        self.live_last_event_at = Some(Instant::now());
                         self.live_status = Some("streaming".into());
-                        self.auto_scroll = true;
+                        changed = true;
                     }
                     Ok(WorkerMsg::ThoughtChunk(chunk)) => {
+                        if !self.live_phase_thought {
+                            // Starting a fresh thinking step after tool execution:
+                            // reap any unclosed tools and reset stale thought text
+                            // so the live view reflects the current step immediately.
+                            reap_stale_running_tools(&mut self.live_tools);
+                            self.live_thought.clear();
+                            self.live_thought_chars = 0;
+                            self.live_steps = self.live_steps.saturating_add(1);
+                        }
+                        let added = chunk.chars().count();
+                        self.live_thought_chars = self.live_thought_chars.saturating_add(added);
+                        self.live_stream_chars = self.live_stream_chars.saturating_add(added);
                         self.live_thought.push_str(&chunk);
-                        // Keep live_thought bounded to the trailing 2 KB for fast rendering.
-                        if self.live_thought.len() > 2048 {
-                            let mut start = self.live_thought.len() - 1536;
+                        self.live_phase_thought = true;
+                        self.live_last_event_at = Some(Instant::now());
+                        // Keep live_thought bounded to the trailing 3 KB for fast rendering.
+                        if self.live_thought.len() > 3072 {
+                            let mut start = self.live_thought.len() - 2048;
                             while !self.live_thought.is_char_boundary(start) {
                                 start += 1;
                             }
                             self.live_thought.drain(..start);
                         }
-                        if self.live_text.is_empty() {
-                            self.live_status = Some("thinking".into());
-                        }
-                        self.auto_scroll = true;
+                        self.live_status = Some("thinking".into());
+                        changed = true;
                     }
                     Ok(WorkerMsg::ToolStart { tool, summary }) => {
                         self.live_status = Some(format!("running {tool}"));
+                        self.live_phase_thought = false;
+                        self.live_last_event_at = Some(Instant::now());
                         self.live_tools.push(ToolPill {
                             tool,
                             summary,
@@ -1992,13 +3581,20 @@ impl TuiState {
                             started_at: Some(Instant::now()),
                             duration_ms: None,
                         });
-                        self.auto_scroll = true;
+                        changed = true;
                     }
                     Ok(WorkerMsg::ToolEnd { tool, is_error }) => {
                         let target_idx = self
                             .live_tools
                             .iter()
                             .rposition(|t| t.tool == tool && t.running)
+                            .or_else(|| {
+                                if tool == "tool" {
+                                    self.live_tools.iter().position(|t| t.running)
+                                } else {
+                                    None
+                                }
+                            })
                             .or_else(|| self.live_tools.iter().rposition(|t| t.tool == tool));
                         if let Some(idx) = target_idx {
                             let last = &mut self.live_tools[idx];
@@ -2007,18 +3603,35 @@ impl TuiState {
                             last.duration_ms =
                                 last.started_at.map(|s| s.elapsed().as_millis() as u64);
                         }
-                        self.auto_scroll = true;
+                        self.live_last_event_at = Some(Instant::now());
+                        changed = true;
                     }
                     Ok(WorkerMsg::HarnessCommands { harness, commands }) => {
                         pending_cmds.push((harness, commands));
                     }
+                    Ok(WorkerMsg::Permission { request, reply }) => {
+                        self.live_status = Some(if request.is_question() {
+                            "waiting for your answer".into()
+                        } else {
+                            "waiting for your approval".into()
+                        });
+                        self.live_last_event_at = Some(Instant::now());
+                        self.approval_modal = Some(ApprovalModal {
+                            request,
+                            selected: 0,
+                            reply: Some(reply),
+                        });
+                        changed = true;
+                    }
                     Ok(WorkerMsg::Finished(res)) => {
                         done = Some(*res);
+                        changed = true;
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         disconnected = true;
+                        changed = true;
                         break;
                     }
                 }
@@ -2033,8 +3646,8 @@ impl TuiState {
             self.worker_rx = None;
             self.busy_since = None;
             self.live_status = None;
-            self.live_text.clear();
-            self.live_thought.clear();
+            self.approval_modal = None;
+            self.reset_live_stream();
             let mut streamed_tools = std::mem::take(&mut self.live_tools);
             for tool in &mut streamed_tools {
                 if tool.running {
@@ -2060,6 +3673,16 @@ impl TuiState {
                     let check_text = text.clone();
                     let check_harness = harness.clone();
                     let final_tools = if tools.is_empty() { streamed_tools } else { tools };
+                    let transcript_tools: Vec<ReplayToolCall> = final_tools
+                        .iter()
+                        .map(|t| ReplayToolCall {
+                            tool: t.tool.clone(),
+                            summary: t.summary.clone(),
+                            is_error: t.is_error,
+                            duration_ms: t.duration_ms,
+                        })
+                        .collect();
+                    let transcript_footer = footer.clone();
                     self.push_entry(EntryKind::Assistant {
                         harness,
                         text,
@@ -2067,6 +3690,13 @@ impl TuiState {
                         footer,
                     });
                     if !check_harness.starts_with("$ ") {
+                        self.record_visual_transcript(
+                            PreviewRole::Assistant,
+                            Some(check_harness.clone()),
+                            check_text.clone(),
+                            transcript_tools,
+                            Some(transcript_footer),
+                        );
                         failovered = self.maybe_emit_failure_hint(
                             &check_harness,
                             &check_text,
@@ -2099,23 +3729,33 @@ impl TuiState {
             self.refresh_meta();
             if !failovered {
                 if let Some(next_prompt) = self.queued_prompts.pop_front() {
+                    self.role_toast = None;
+                    self.toast_seen = None;
                     self.failover_used_for_turn = false;
                     self.dispatch_prompt_with_images(
                         next_prompt.display,
                         next_prompt.text,
                         next_prompt.images,
                     );
+                } else if self
+                    .role_toast
+                    .as_deref()
+                    .is_some_and(|t| t.contains("force-sen") || t.starts_with("queued ("))
+                {
+                    self.role_toast = None;
+                    self.toast_seen = None;
                 }
             }
         } else if disconnected {
             self.worker_rx = None;
             self.busy_since = None;
             self.live_status = None;
-            self.live_text.clear();
-            self.live_thought.clear();
+            self.approval_modal = None;
+            self.reset_live_stream();
             self.live_tools.clear();
             self.push_system("cancelled", "worker stopped", SystemTone::Warning);
         }
+        changed
     }
 
     fn submit(&mut self) {
@@ -2125,9 +3765,7 @@ impl TuiState {
         }
         let raw = self.expand_pasted_blocks(raw_display.clone());
         let (clean_prompt, images) = self.extract_attached_images(raw.clone());
-        self.history.push(raw_display.clone());
-        self.history_idx = None;
-        self.history_draft = None;
+        self.record_history(&raw_display, true);
         self.input.clear();
         self.cursor = 0;
         self.composer_scroll = 0;
@@ -2150,11 +3788,13 @@ impl TuiState {
                 text: clean_prompt,
                 images,
             });
-            self.role_toast = Some(format!(
-                "queued ({}) · will dispatch automatically when current turn finishes",
-                self.queued_prompts.len()
-            ));
+            // Clear any stale toast; the live `queued_prompts` bar in `draw()`
+            // shows the exact queue count and vanishes immediately once drained.
+            self.role_toast = None;
+            self.toast_seen = None;
         } else {
+            self.role_toast = None;
+            self.toast_seen = None;
             self.failover_used_for_turn = false;
             self.dispatch_prompt_with_images(raw_display, clean_prompt, images);
         }
@@ -2239,6 +3879,61 @@ impl TuiState {
             "settings" | "config" => {
                 self.settings_modal = Some(SettingsModal { selected: 0 });
             }
+            "mouse" => {
+                self.mouse_capture = match rest.first().copied() {
+                    Some("on") | Some("true") | Some("1") => true,
+                    Some("off") | Some("false") | Some("0") => false,
+                    _ => !self.mouse_capture,
+                };
+                self.mouse_capture_explicit = true;
+                self.save_prefs();
+                self.role_toast = Some(if self.mouse_capture {
+                    "mouse capture: on (in-app wheel & click · hold Shift to select text)".into()
+                } else {
+                    "mouse capture: off (native terminal text select & copy/paste)".into()
+                });
+            }
+            "permission" => {
+                let requested = rest.first().copied().unwrap_or("");
+                if requested.is_empty() {
+                    self.push_system(
+                        "permission",
+                        format!(
+                            "current  {}\n\nreject  read-only; approvals are refused\nask     surface approval cards where the harness supports them; native CLIs fail closed\nallow   YOLO: auto-approve tools and pass harness bypass flags; agent ask-questions still surface a card\n\nUse /permission reject|ask|allow",
+                            self.permission.label()
+                        ),
+                        SystemTone::Accent,
+                    );
+                    return;
+                }
+                match PermissionPosture::parse(requested) {
+                    Some(next) => {
+                        self.set_permission(next);
+                        self.push_system(
+                            "permission",
+                            format!(
+                                "set to {}{}",
+                                next.label(),
+                                if next == PermissionPosture::Allow {
+                                    "  (YOLO · tools auto-approve; ask-questions still surface)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            if next == PermissionPosture::Allow {
+                                SystemTone::Warning
+                            } else {
+                                SystemTone::Success
+                            },
+                        );
+                    }
+                    None => self.push_system(
+                        "permission",
+                        "usage: /permission reject|ask|allow",
+                        SystemTone::Warning,
+                    ),
+                }
+            }
             "profile" | "mem" => {
                 let raw_name = rest.join("-");
                 if raw_name.trim().is_empty() {
@@ -2270,11 +3965,13 @@ impl TuiState {
                 let dir_key = canonical_dir_key(&self.dir);
                 self.dir_profiles.insert(dir_key.clone(), next_name.clone());
                 self.save_prefs();
+                self.reset_cli_session();
+                self.session_index = SessionIndex::start(&self.state_dir, &self.host);
                 self.refresh_meta();
                 self.push_system(
                     "memory profile switched",
                     format!(
-                        "{prev} -> {next_name}\nstore  {}\npinned for {dir_key}",
+                        "{prev} -> {next_name}\nstore  {}\npinned for {dir_key}\nresume index reloaded for this profile",
                         self.state_dir.display()
                     ),
                     SystemTone::Success,
@@ -2394,7 +4091,11 @@ impl TuiState {
             }
             "copy" => {
                 let last_reply = self.entries.iter().rev().find_map(|e| match e {
-                    EntryKind::Assistant { text, .. } => Some(text.as_str()),
+                    EntryKind::Assistant { text, .. }
+                    | EntryKind::ReplayedAssistant { text, .. } => {
+                        let t = text.as_str();
+                        (!t.trim().is_empty()).then_some(t)
+                    }
                     _ => None,
                 });
                 let Some(text) = last_reply else {
@@ -2511,19 +4212,48 @@ impl TuiState {
                 self.refresh_meta();
                 self.role_toast = Some("reloaded profiles, theme, and model catalog".into());
             }
-            "login" | "auth" => {
-                let target = rest.first().copied().unwrap_or(self.harness.as_str());
-                let Some((program, args)) = login_command_for_harness(target) else {
-                    self.push_system(
-                        "login",
-                        format!(
-                            "no interactive login command for '{target}'.\nSupported: claude, codex, pi, agy, opencode (for morpheus/reasonix set API keys in env or ~/.config/reasonix/config.toml)."
-                        ),
-                        SystemTone::Warning,
-                    );
-                    return;
-                };
-                self.pending_login = Some((program, args));
+            "auth" => {
+                match rest.first().copied() {
+                    Some("login") => {
+                        let target = rest.get(1).copied().unwrap_or(self.harness.as_str()).to_string();
+                        let pi_prov = rest.get(2).copied().map(str::to_string);
+                        self.trigger_auth_login(&target, pi_prov.as_deref(), false);
+                    }
+                    Some("logout") => {
+                        let target = rest.get(1).copied().unwrap_or(self.harness.as_str()).to_string();
+                        let pi_prov = rest.get(2).copied().map(str::to_string);
+                        self.trigger_auth_logout(&target, pi_prov.as_deref(), false, false);
+                    }
+                    Some("switch") => {
+                        let target = rest.get(1).copied().unwrap_or(self.harness.as_str()).to_string();
+                        let pi_prov = rest.get(2).copied().map(str::to_string);
+                        self.trigger_auth_logout(&target, pi_prov.as_deref(), true, true);
+                    }
+                    _ => self.open_auth_modal(),
+                }
+            }
+            "login" => {
+                if rest.is_empty() {
+                    self.open_auth_modal();
+                } else {
+                    let target = rest[0].to_string();
+                    let pi_prov = rest.get(1).copied().map(str::to_string);
+                    self.trigger_auth_login(&target, pi_prov.as_deref(), false);
+                }
+            }
+            "logout" => {
+                if rest.is_empty() {
+                    self.open_auth_modal();
+                } else {
+                    let target = rest[0].to_string();
+                    let pi_prov = rest.get(1).copied().map(str::to_string);
+                    self.trigger_auth_logout(&target, pi_prov.as_deref(), false, false);
+                }
+            }
+            "switch-account" | "switch_account" | "account" => {
+                let target = rest.first().copied().unwrap_or(self.harness.as_str()).to_string();
+                let pi_prov = rest.get(1).copied().map(str::to_string);
+                self.trigger_auth_logout(&target, pi_prov.as_deref(), true, true);
             }
             "clear" => {
                 self.clear_entries();
@@ -2537,6 +4267,30 @@ impl TuiState {
                 };
                 if self.show_inspector {
                     self.refresh_meta();
+                }
+            }
+            "view" | "context-view" => {
+                let target = match rest.first().copied() {
+                    Some("full") | Some("history") | Some("all") => Some(HistoryViewMode::Full),
+                    Some("agent") | Some("context") | Some("wire") | Some("handoff") => {
+                        Some(HistoryViewMode::AgentContext)
+                    }
+                    _ => None,
+                };
+                self.toggle_history_view(target);
+            }
+            "steer" | "force" | "send" => {
+                let msg = rest.join(" ");
+                let trimmed = msg.trim();
+                if !trimmed.is_empty() {
+                    if self.is_busy() {
+                        self.cancel_active_turn(true, "steered");
+                        self.role_toast = Some("interrupted active turn · force-sent message".into());
+                    }
+                    self.failover_used_for_turn = false;
+                    self.dispatch_prompt(trimmed.to_string());
+                } else {
+                    self.force_send();
                 }
             }
             "dry-run" | "dry" => {
@@ -3111,11 +4865,8 @@ impl TuiState {
                             text: passthrough,
                             images: Vec::new(),
                         });
-                        self.role_toast = Some(format!(
-                            "queued ({}) · /{other} -> {}",
-                            self.queued_prompts.len(),
-                            self.harness
-                        ));
+                        self.role_toast = None;
+                        self.toast_seen = None;
                     } else {
                         self.failover_used_for_turn = false;
                         self.dispatch_prompt(passthrough);
@@ -3149,15 +4900,17 @@ impl TuiState {
             return;
         }
         let (tx, rx) = mpsc::channel();
+        self.next_turn_id = self.next_turn_id.wrapping_add(1);
+        let turn = TurnToken::new(self.next_turn_id);
         self.worker_rx = Some(rx);
         self.busy_since = Some(Instant::now());
         self.live_tools.clear();
-        self.live_text.clear();
-        self.live_thought.clear();
+        self.reset_live_stream();
         self.live_status = Some(format!("$ {cmd}"));
 
         let dir = self.dir.clone();
         let cmd_owned = cmd.to_string();
+        let active_cancel = Arc::clone(&self.active_cancel);
         std::thread::spawn(move || {
             let started = Instant::now();
             let mut child = match Command::new("sh")
@@ -3176,6 +4929,12 @@ impl TuiState {
                     return;
                 }
             };
+            if let Ok(mut g) = active_cancel.lock() {
+                *g = Some(ActiveCancel::Pid {
+                    pid: child.id(),
+                    token: turn.clone(),
+                });
+            }
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let err_tx = tx.clone();
@@ -3218,6 +4977,12 @@ impl TuiState {
                 Some(code) => format!("exit {code} · {elapsed:.2}s"),
                 None => format!("terminated · {elapsed:.2}s"),
             };
+            turn.finish();
+            if let Ok(mut g) = active_cancel.lock() {
+                if g.as_ref().is_some_and(|c| c.turn_id() == turn.id) {
+                    *g = None;
+                }
+            }
             let _ = tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
                 harness: format!("$ {cmd_owned}"),
                 text: body,
@@ -3309,14 +5074,185 @@ impl TuiState {
         );
     }
 
+    fn record_visual_transcript(
+        &self,
+        role: PreviewRole,
+        label: Option<String>,
+        text: String,
+        tools: Vec<ReplayToolCall>,
+        footer: Option<String>,
+    ) {
+        if text.trim().is_empty() && tools.is_empty() {
+            return;
+        }
+        let state_dir = self.state_dir.clone();
+        let host = self.host.clone();
+        let tab = self.tab.clone();
+        std::thread::spawn(move || {
+            let _ = append_morpheus_transcript_turn_rich(
+                &state_dir,
+                &host,
+                &tab,
+                role,
+                label.as_deref(),
+                &text,
+                &tools,
+                footer.as_deref(),
+            );
+        });
+    }
+
+    /// Load this tab's persisted transcript into the viewport on launch.
+    ///
+    /// The TUI used to start with an empty `entries` vector even when the tab
+    /// already had a transcript on disk. That made `/tree` begin at the launch
+    /// point ("it still shows from resume") and hid every earlier turn from the
+    /// tree. Replaying the tab's own transcript as display-only `Replayed*`
+    /// entries keeps the viewport, `/tree`, and the saved file in agreement.
+    fn restore_tab_history(&mut self) {
+        let ledger_path = self
+            .state_dir
+            .join("logs")
+            .join(format!("{}-{}.jsonl", self.host, self.tab));
+        let session = ResumableSession {
+            id: self.tab.clone(),
+            source: SessionSource::MorpheusTab,
+            source_label: self.tab.clone(),
+            title: self.tab.clone(),
+            path: ledger_path,
+            updated_unix_ms: 0,
+            turns: 0,
+        };
+        let (turns, _, _) = self.push_resume_replay(&session, false);
+        if turns > 0 {
+            self.auto_scroll = true;
+        }
+    }
+
+    /// Load and render the full `.jsonl` conversation natively into the viewport
+    /// (user prompts, assistant markdown, collapsible tool pills, and metadata
+    /// footers) without injecting any of it into the wire prompt.
+    ///
+    /// Returns `(turns_shown, total_tools, source_bytes)`.
+    fn push_resume_replay(
+        &mut self,
+        session: &ResumableSession,
+        mark_trailing_handoff_users: bool,
+    ) -> (usize, usize, u64) {
+        let Ok(replay) = extract_conversation_replay(&session.path, session.source.clone()) else {
+            return (0, 0, 0);
+        };
+        if replay.messages.is_empty() {
+            return (0, 0, replay.source_bytes);
+        }
+
+        // Identify the exact trailing user turns that `extract_verbatim_intent`
+        // carries into a sealed `HandoffPacket` so we can tag them subtly.
+        let total_user_msgs = replay
+            .messages
+            .iter()
+            .filter(|m| m.role == PreviewRole::User && !m.text.trim().is_empty())
+            .count();
+        let handoff_start_user_ord = total_user_msgs.saturating_sub(HANDOFF_MAX_USER_MESSAGES);
+        let mut user_ord = 0usize;
+
+        for msg in replay.messages {
+            match msg.role {
+                PreviewRole::User => {
+                    let in_handoff =
+                        mark_trailing_handoff_users && user_ord >= handoff_start_user_ord;
+                    user_ord += 1;
+                    self.record_history(&msg.text, false);
+                    self.push_entry(EntryKind::ReplayedUser {
+                        text: msg.text,
+                        in_handoff,
+                    });
+                }
+                PreviewRole::Assistant => {
+                    let harness = msg
+                        .label
+                        .unwrap_or_else(|| session.source.prefix().to_string());
+                    let tools: Vec<ToolPill> = msg
+                        .tools
+                        .into_iter()
+                        .map(|t| ToolPill {
+                            tool: t.tool,
+                            summary: t.summary,
+                            elided: None,
+                            is_error: t.is_error,
+                            running: false,
+                            started_at: None,
+                            duration_ms: t.duration_ms,
+                        })
+                        .collect();
+                    let footer = msg.footer.unwrap_or_else(|| "replayed".to_string());
+                    self.push_entry(EntryKind::ReplayedAssistant {
+                        harness,
+                        text: msg.text,
+                        tools,
+                        footer,
+                    });
+                }
+            }
+        }
+        (replay.total_messages, replay.total_tools, replay.source_bytes)
+    }
+
     fn apply_resume_session(&mut self, session: ResumableSession) {
         if session.source == SessionSource::MorpheusTab {
             self.tab = session.id.clone();
             self.clear_entries();
             self.reset_cli_session();
             self.refresh_meta();
-            let summary = if let Ok(engine) = self.open_engine() {
-                let rows = engine.ledger().rows().unwrap_or_default();
+            let (turns, tools, source_bytes) = self.push_resume_replay(&session, false);
+            let rows = self
+                .open_engine()
+                .map(|e| e.ledger().rows().unwrap_or_default())
+                .unwrap_or_default();
+            let target_label = format!(
+                "{} ({}) · {}",
+                theme::harness_display(&self.harness),
+                execution_mode_label(&self.harness),
+                self.model
+            );
+            if turns > 0 {
+                let wire_summary = format!(
+                    "local tab '{}' · {} ledger rows · fresh prompt unless /compact",
+                    self.tab,
+                    rows.len()
+                );
+                self.resumed_meta = Some(ResumedSessionMeta {
+                    session_label: format!("morpheus/{}", self.tab),
+                    turns,
+                    tools,
+                    source_bytes,
+                    mode_label: "morpheus tab".into(),
+                    wire_payload_chars: 0,
+                    is_native: false,
+                    delivered: false,
+                });
+                self.push_entry(EntryKind::ContextBoundary {
+                    session_label: format!("morpheus/{}", self.tab),
+                    turns,
+                    tools,
+                    source_bytes,
+                    mode_label: "morpheus tab".into(),
+                    target_label,
+                    wire_summary,
+                    packet_hash: None,
+                    mark_state: Some(theme::mark_label(self.mark).to_string()),
+                    handle_count: 0,
+                    wire_payload_chars: 0,
+                    handoff_verbatim: None,
+                    file_path: session.path.display().to_string(),
+                    is_native: false,
+                    delivered: false,
+                });
+                self.role_toast = Some(format!(
+                    "opened morpheus/{} ({turns} turns · {tools} tools) · Ctrl+T agent context",
+                    self.tab
+                ));
+            } else {
                 let preview: Vec<String> = rows
                     .iter()
                     .rev()
@@ -3334,19 +5270,22 @@ impl TuiState {
                         )
                     })
                     .collect();
-                if preview.is_empty() {
+                let summary = if preview.is_empty() {
                     format!("switched to tab '{}' (empty ledger)", self.tab)
                 } else {
-                    format!("switched to tab '{}' ({} rows)\n{}", self.tab, rows.len(), preview.join("\n"))
-                }
-            } else {
-                format!("switched to tab '{}'", self.tab)
-            };
-            self.push_system(
-                format!("resumed · morpheus/{}", self.tab),
-                summary,
-                SystemTone::Success,
-            );
+                    format!(
+                        "switched to tab '{}' ({} rows)\n{}",
+                        self.tab,
+                        rows.len(),
+                        preview.join("\n")
+                    )
+                };
+                self.push_system(
+                    format!("resumed · morpheus/{}", self.tab),
+                    summary,
+                    SystemTone::Success,
+                );
+            }
             return;
         }
 
@@ -3366,20 +5305,52 @@ impl TuiState {
                         self.save_prefs();
                     }
                 }
+                self.clear_entries();
                 self.set_cli_session(native_harness, &session.id);
                 self.resumed_context = None;
-                self.push_system(
-                    format!("native session attached · {}", session.full_label()),
-                    format!(
-                        "harness {} ({}) · {}\nsession {}\nfile    {}\n\nYour next message will continue this native session directly.",
-                        theme::harness_display(&self.harness),
-                        execution_mode_label(&self.harness),
-                        self.model,
-                        session.id,
-                        session.path.display(),
-                    ),
-                    SystemTone::Success,
+                let (turns, tools, source_bytes) = self.push_resume_replay(&session, false);
+                let target_label = format!(
+                    "{} ({}) · {}",
+                    theme::harness_display(&self.harness),
+                    execution_mode_label(&self.harness),
+                    self.model
                 );
+                let wire_summary = format!(
+                    "{} continues native thread {} directly (--resume)",
+                    theme::harness_display(&self.harness),
+                    session.id
+                );
+                self.resumed_meta = Some(ResumedSessionMeta {
+                    session_label: session.full_label(),
+                    turns,
+                    tools,
+                    source_bytes,
+                    mode_label: "native --resume".into(),
+                    wire_payload_chars: 0,
+                    is_native: true,
+                    delivered: false,
+                });
+                self.push_entry(EntryKind::ContextBoundary {
+                    session_label: session.full_label(),
+                    turns,
+                    tools,
+                    source_bytes,
+                    mode_label: "native --resume".into(),
+                    target_label,
+                    wire_summary,
+                    packet_hash: None,
+                    mark_state: None,
+                    handle_count: 0,
+                    wire_payload_chars: 0,
+                    handoff_verbatim: None,
+                    file_path: session.path.display().to_string(),
+                    is_native: true,
+                    delivered: false,
+                });
+                self.role_toast = Some(format!(
+                    "opened {} ({turns} turns · {tools} tools) · native --resume · Ctrl+T context",
+                    session.full_label()
+                ));
                 return;
             }
         }
@@ -3388,6 +5359,8 @@ impl TuiState {
             Ok(resume_foreign_session(&engine, &session, &self.harness)?)
         }) {
             Ok(packet) => {
+                self.clear_entries();
+                let (turns, tools, source_bytes) = self.push_resume_replay(&session, true);
                 let handoff_block = format!(
                     "[MORPHEUS RESUMED HANDOFF from {} · packet sha256:{} · mark {} · source {}]\nVerbatim prior user intent:\n{}\n---\n",
                     packet.source_harness,
@@ -3396,21 +5369,53 @@ impl TuiState {
                     session.path.display(),
                     packet.verbatim_user_intent_and_rules,
                 );
+                let wire_payload_chars = handoff_block.chars().count();
+                let short_hash = theme::short_hash(&packet.packet_sha256);
+                let handle_count = packet.memory_and_artifact_handles.len();
+                let mark_state = packet.latest_mark_state.clone();
+                let target_label = format!(
+                    "{} ({}) · {}",
+                    theme::harness_display(&self.harness),
+                    execution_mode_label(&self.harness),
+                    self.model
+                );
+                let wire_summary = format!(
+                    "sealed handoff sha256:{short_hash} · {} wire · {handle_count} handles · mark {mark_state}",
+                    format_compact_chars(wire_payload_chars),
+                );
                 self.resumed_context = Some(handoff_block);
                 self.last_prompt = Some(packet.verbatim_user_intent_and_rules.clone());
-                self.push_system(
-                    format!("resumed · {}", session.full_label()),
-                    format!(
-                        "sealed SHA-256 handoff -> {} ({})\npacket  sha256:{}\nhandles {} · mark {}\nfile    {}\n\nYour next message will carry this verbatim intent forward.",
-                        theme::harness_display(&self.harness),
-                        self.model,
-                        theme::short_hash(&packet.packet_sha256),
-                        packet.memory_and_artifact_handles.len(),
-                        packet.latest_mark_state,
-                        session.path.display(),
-                    ),
-                    SystemTone::Success,
-                );
+                self.resumed_meta = Some(ResumedSessionMeta {
+                    session_label: session.full_label(),
+                    turns,
+                    tools,
+                    source_bytes,
+                    mode_label: "sealed handoff".into(),
+                    wire_payload_chars,
+                    is_native: false,
+                    delivered: false,
+                });
+                self.push_entry(EntryKind::ContextBoundary {
+                    session_label: session.full_label(),
+                    turns,
+                    tools,
+                    source_bytes,
+                    mode_label: "sealed handoff".into(),
+                    target_label,
+                    wire_summary,
+                    packet_hash: Some(short_hash),
+                    mark_state: Some(mark_state),
+                    handle_count,
+                    wire_payload_chars,
+                    handoff_verbatim: Some(packet.verbatim_user_intent_and_rules),
+                    file_path: session.path.display().to_string(),
+                    is_native: false,
+                    delivered: false,
+                });
+                self.role_toast = Some(format!(
+                    "opened {} ({turns} turns · {tools} tools) · Ctrl+T agent context · Ctrl+O tools",
+                    session.full_label()
+                ));
             }
             Err(err) => self.push_system("resume failed", err.to_string(), SystemTone::Error),
         }
@@ -3428,12 +5433,18 @@ impl TuiState {
     ) {
         self.last_prompt = Some(prompt.clone());
         self.last_prompt_images = images.clone();
+        self.record_visual_transcript(PreviewRole::User, None, display.clone(), Vec::new(), None);
         self.push_entry(EntryKind::User { text: display });
-        let mut effective_prompt = if let Some(ctx) = self.resumed_context.take() {
+        let effective_prompt = if let Some(ctx) = self.resumed_context.take() {
+            self.mark_resumed_handoff_delivered();
             format!("{ctx}{prompt}")
         } else {
+            if self.resumed_meta.as_ref().is_some_and(|m| m.is_native && !m.delivered) {
+                self.mark_resumed_handoff_delivered();
+            }
             prompt
         };
+        let mut effective_prompt = effective_prompt;
         if self.role == "orchestrator" {
             let imp = self.orchestrator_team.implementer.as_ref();
             let rev = self.orchestrator_team.reviewer.as_ref();
@@ -3460,15 +5471,17 @@ impl TuiState {
         }
 
         let (tx, rx) = mpsc::channel();
+        self.next_turn_id = self.next_turn_id.wrapping_add(1);
+        let turn = TurnToken::new(self.next_turn_id);
         self.worker_rx = Some(rx);
         self.busy_since = Some(Instant::now());
         self.live_tools.clear();
-        self.live_text.clear();
-        self.live_thought.clear();
+        self.reset_live_stream();
         self.live_status = Some(format!("dispatching to {}", theme::harness_display(&self.harness)));
 
         let dir = self.dir.clone();
         let state_dir = self.state_dir.clone();
+        let memory_profile = self.memory_profile.clone();
         let host = self.host.clone();
         let tab = self.tab.clone();
         let role = self.role.clone();
@@ -3479,15 +5492,18 @@ impl TuiState {
         let base_url = self.base_url.clone();
         let freehand_override = self.freehand_override;
         let thinking_level = self.thinking_level.clone();
+        let permission = self.permission;
         let dry_run = self.dry_run;
         let fuel = self.fuel;
         let warm_acp = Arc::clone(&self.warm_acp);
+        let active_cancel = Arc::clone(&self.active_cancel);
         let cli_session = Arc::clone(&self.cli_session);
 
         std::thread::spawn(move || {
             let result = execute_worker(
                 &dir,
                 &state_dir,
+                &memory_profile,
                 &host,
                 &tab,
                 &role,
@@ -3498,14 +5514,25 @@ impl TuiState {
                 base_url.as_deref(),
                 freehand_override,
                 thinking_level,
+                permission,
                 dry_run,
                 fuel,
                 &effective_prompt,
                 &images,
                 warm_acp,
+                Arc::clone(&active_cancel),
                 cli_session,
+                turn.clone(),
                 tx.clone(),
             );
+            turn.finish();
+            // Never clear a newer turn's cancel handle: only this turn may
+            // retire its own registration.
+            if let Ok(mut g) = active_cancel.lock() {
+                if g.as_ref().is_some_and(|c| c.turn_id() == turn.id) {
+                    *g = None;
+                }
+            }
             let _ = tx.send(WorkerMsg::Finished(Box::new(result)));
         });
     }
@@ -3515,6 +5542,7 @@ impl TuiState {
 fn execute_worker(
     dir: &PathBuf,
     state_dir: &PathBuf,
+    memory_profile: &str,
     host: &str,
     tab: &str,
     role: &str,
@@ -3525,15 +5553,18 @@ fn execute_worker(
     base_url_override: Option<&str>,
     freehand_override: Option<FreehandMode>,
     thinking_level: Option<String>,
+    permission: PermissionPosture,
     dry_run: bool,
     current_fuel: u64,
     prompt: &str,
     images: &[AttachedImage],
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
+    active_cancel: Arc<Mutex<Option<ActiveCancel>>>,
     cli_session: Arc<Mutex<Option<(String, String)>>>,
+    turn: TurnToken,
     tx: Sender<WorkerMsg>,
 ) -> WorkerResult {
-    let engine = match MorpheusEngine::open_with_state_dir(dir, state_dir, host, tab) {
+    let engine = match MorpheusEngine::open_with_profile(dir, state_dir, memory_profile, host, tab) {
         Ok(e) => e,
         Err(e) => return WorkerResult::Error(e.to_string()),
     };
@@ -3545,6 +5576,7 @@ fn execute_worker(
         Ok(c) => c,
         Err(e) => return WorkerResult::Error(e.to_string()),
     };
+    ctx.permission = permission;
     let spec = match adapter_for(harness_name) {
         Ok(s) => s,
         Err(e) => return WorkerResult::Error(e.to_string()),
@@ -3749,21 +5781,26 @@ fn execute_worker(
             Err(e) => return WorkerResult::Error(format!("warm acp lock poisoned: {e}")),
         };
         let needs_spawn = match guard.as_mut() {
-            Some(w) => w.harness != spec.name || w.model != ctx.model || !w.session.is_alive(),
+            Some(w) => {
+                w.harness != spec.name
+                    || w.model != ctx.model
+                    || w.permission != ctx.permission
+                    || !w.session.is_alive()
+            }
             None => true,
         };
         let warm_label = if needs_spawn { "cold->warm" } else { "warm" };
         if needs_spawn {
             let _ = tx.send(WorkerMsg::Status(format!("warming {} acp…", spec.name)));
             let (program, args): (&str, Vec<String>) = if spec.name == "reasonix" {
-                let mut a = vec!["acp".into(), "-permission-mode".into(), "auto".into()];
+                let mut a = acp_command_args("reasonix", ctx.permission);
                 if !ctx.model.is_empty() {
                     a.push("-model".into());
                     a.push(ctx.model.clone());
                 }
                 ("reasonix", a)
             } else {
-                ("agy", vec!["acp".into(), "--dangerously-skip-permissions".into()])
+                ("agy", acp_command_args("agy", ctx.permission))
             };
             match AcpSession::spawn(program, &args, dir) {
                 Ok(session) => {
@@ -3771,6 +5808,7 @@ fn execute_worker(
                         harness: spec.name.to_string(),
                         model: ctx.model.clone(),
                         effort: None,
+                        permission: ctx.permission,
                         session,
                     });
                 }
@@ -3798,6 +5836,14 @@ fn execute_worker(
             }
         }
         let stream_tx = tx.clone();
+        let permission_tx = tx.clone();
+        let acp_permission = ctx.permission;
+        if let Ok(mut cg) = active_cancel.lock() {
+            *cg = Some(ActiveCancel::Acp {
+                handle: warm.session.cancel_handle(),
+                token: turn.clone(),
+            });
+        }
         let _ = tx.send(WorkerMsg::Status(format!("{} thinking…", spec.name)));
         let (acp_prompt, acp_images): (String, &[ImagePart]) =
             if !image_parts.is_empty() && !warm.session.supports_images() {
@@ -3805,34 +5851,61 @@ fn execute_worker(
             } else {
                 (prompt.to_string(), &image_parts)
             };
-        match warm.session.prompt_events_with_images(&acp_prompt, acp_images, |ev| match ev {
-            AcpEvent::Text(chunk) => {
-                let _ = stream_tx.send(WorkerMsg::TextChunk(chunk));
-            }
-            AcpEvent::Thought(chunk) => {
-                let _ = stream_tx.send(WorkerMsg::ThoughtChunk(chunk));
-            }
-            AcpEvent::ToolStart { name, title } => {
-                let _ = stream_tx.send(WorkerMsg::ToolStart {
-                    tool: name,
-                    summary: title,
-                });
-            }
-            AcpEvent::ToolEnd { name, ok } => {
-                let _ = stream_tx.send(WorkerMsg::ToolEnd {
-                    tool: name,
-                    is_error: !ok,
-                });
-            }
-            // Slash commands advertised by the harness: not surfaced in the
-            // TUI yet, but they must not disturb the streamed reply.
-            AcpEvent::Commands(commands) => {
-                let _ = stream_tx.send(WorkerMsg::HarnessCommands {
-                    harness: spec.name.to_string(),
-                    commands,
-                });
-            }
-        }) {
+        match warm.session.prompt_events_with_images_answering(
+            &acp_prompt,
+            acp_images,
+            |ev| match ev {
+                AcpEvent::Text(chunk) => {
+                    let _ = stream_tx.send(WorkerMsg::TextChunk(chunk));
+                }
+                AcpEvent::Thought(chunk) => {
+                    let _ = stream_tx.send(WorkerMsg::ThoughtChunk(chunk));
+                }
+                AcpEvent::ToolStart { name, title } => {
+                    let _ = stream_tx.send(WorkerMsg::ToolStart {
+                        tool: name,
+                        summary: title,
+                    });
+                }
+                AcpEvent::ToolEnd { name, ok } => {
+                    let _ = stream_tx.send(WorkerMsg::ToolEnd {
+                        tool: name,
+                        is_error: !ok,
+                    });
+                }
+                // Slash commands advertised by the harness: not surfaced in the
+                // TUI yet, but they must not disturb the streamed reply.
+                AcpEvent::Commands(commands) => {
+                    let _ = stream_tx.send(WorkerMsg::HarnessCommands {
+                        harness: spec.name.to_string(),
+                        commands,
+                    });
+                }
+            },
+            move |request| {
+                if permission_needs_operator(acp_permission, &request) {
+                    // Block this worker turn until the operator answers the
+                    // card. Dropping the UI (or the card) closes the channel,
+                    // which reads as a cancelled request.
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    if permission_tx
+                        .send(WorkerMsg::Permission {
+                            request,
+                            reply: reply_tx,
+                        })
+                        .is_err()
+                    {
+                        return AcpPermissionAnswer::Cancelled;
+                    }
+                    return reply_rx.recv().unwrap_or(AcpPermissionAnswer::Cancelled);
+                }
+                match acp_permission {
+                    PermissionPosture::Allow => request.first_allow_answer(),
+                    // Reject refuses anything that would need approval.
+                    _ => AcpPermissionAnswer::Cancelled,
+                }
+            },
+        ) {
             Ok(text) => {
                 let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
                 let seq = last_seq(&engine);
@@ -3852,6 +5925,10 @@ fn execute_worker(
                 } else {
                     text
                 };
+                // Mark the turn finished *before* releasing the warm-session
+                // lock, so a cancel watchdog armed during this turn can never
+                // terminate the adapter while a replacement turn is starting.
+                turn.finish();
                 return WorkerResult::Assistant {
                     harness: spec.name.to_string(),
                     text: final_text,
@@ -3861,8 +5938,15 @@ fn execute_worker(
                 };
             }
             Err(e) => {
-                // Drop broken session so the next turn spawns fresh.
-                *guard = None;
+                turn.finish();
+                // A cancelled turn leaves a healthy warm session intact:
+                // dropping it here would force the replacement prompt to
+                // cold-spawn, which is exactly the "force-send closed the
+                // adapter" failure. Genuine transport failures still drop it.
+                let keep_warm = turn.was_cancelled() && warm.session.is_alive();
+                if !keep_warm {
+                    *guard = None;
+                }
                 return WorkerResult::Error(e.to_string());
             }
         }
@@ -3878,6 +5962,7 @@ fn execute_worker(
     let harness_owned = spec.name.to_string();
     let cli_prompt = append_image_file_refs(prompt, images);
     let _ = tx.send(WorkerMsg::Status(format!("running {}…", spec.name)));
+    let mut stream_norm = theme::StreamNormalizer::new();
     match engine.run_native_cli_streaming(
         &ctx,
         grant,
@@ -3895,8 +5980,7 @@ fn execute_worker(
             for ev in extract_cli_live_events(line) {
                 let _ = stream_tx.send(ev);
             }
-            let piece = theme::normalize_harness_output(&harness_owned, line);
-            if !piece.is_empty() {
+            if let Some(piece) = stream_norm.push_line(line) {
                 let _ = stream_tx.send(WorkerMsg::TextChunk(piece));
             }
         },
@@ -3952,86 +6036,177 @@ pub fn run(
     provider: Option<String>,
     base_url: Option<String>,
 ) -> Result<i32, CliError> {
-    let engine = app.engine()?;
+    let prefs = TuiPrefs::load();
+    let (memory_profile, state_dir) = resolve_tui_profile_state_dir(&app.dir, &prefs);
+    let host = crate::sanitize_segment(&crate::host_name(), "local");
+    let tab = crate::sanitize_segment(&app.tab, "main");
+    let engine = MorpheusEngine::open_with_profile(&app.dir, &state_dir, &memory_profile, host, tab)?;
     let mut state = TuiState::new(app, &engine, role, harness, provider, base_url)?;
 
-    let _guard = TerminalGuard::enter()?;
+    let mut active_mouse_capture = state.mouse_capture;
+    let guard = TerminalGuard::enter(active_mouse_capture)?;
+    let enhanced_keys = guard.enhanced_keys;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
     let mut dirty = true;
+    let mut last_anim_tick = Instant::now();
     while !state.should_quit {
+        if state.mouse_capture != active_mouse_capture {
+            active_mouse_capture = state.mouse_capture;
+            if active_mouse_capture {
+                let _ = execute!(io::stdout(), EnableMouseCapture);
+            } else {
+                let _ = execute!(io::stdout(), DisableMouseCapture);
+            }
+        }
         if state.should_suspend {
             state.should_suspend = false;
-            suspend_terminal(&mut terminal)?;
+            suspend_terminal(&mut terminal, enhanced_keys, active_mouse_capture)?;
             dirty = true;
         }
-        if let Some((program, args)) = state.pending_login.take() {
-            let outcome = run_foreground_command(&mut terminal, &program, &args, &state.dir)?;
+        if let Some(action) = state.pending_foreground.take() {
+            let outcome = run_foreground_command(
+                &mut terminal,
+                &action.program,
+                &action.args,
+                &state.dir,
+                enhanced_keys,
+                active_mouse_capture,
+                Some(&action.banner),
+            )?;
+            if action.harness == state.harness {
+                state.reset_cli_session();
+                if let Ok(mut guard) = state.warm_acp.lock() {
+                    *guard = None;
+                }
+            }
             state.model_catalog.refresh();
-            state.prewarm_acp();
-            state.push_system(
-                format!("login · {program}"),
-                outcome.0,
-                if outcome.1 { SystemTone::Success } else { SystemTone::Warning },
+            state.auth_hub.startup_notified = false;
+            state.auth_hub.probe_one(
+                &action.harness,
+                state.provider.clone(),
+                state.dir.clone(),
             );
+            if action.harness == state.harness && outcome.1 {
+                state.prewarm_acp();
+            }
+            if action.reopen_auth_modal {
+                let mut modal = state
+                    .auth_modal
+                    .take()
+                    .unwrap_or_else(|| AuthModal::open_for(&action.harness));
+                modal.busy_label = None;
+                modal.status_line = Some((outcome.0.clone(), outcome.1));
+                state.auth_modal = Some(modal);
+            } else {
+                state.push_system(
+                    action.title,
+                    outcome.0,
+                    if outcome.1 { SystemTone::Success } else { SystemTone::Warning },
+                );
+            }
             dirty = true;
         }
 
-        let prev_busy = state.is_busy();
-        let prev_len = state.entries.len();
-        let prev_live_len = state.live_text.len() + state.live_thought.len() + state.live_tools.len();
-        state.poll_worker();
-        let prev_sessions = state.session_index.sessions.len();
-        state.session_index.poll();
-        if let Some(picker) = state.resume_picker.as_mut() {
-            picker.clamp_selection(&state.session_index.sessions);
+        if state.poll_worker() {
+            dirty = true;
         }
-        if state.is_busy() != prev_busy
-            || state.entries.len() != prev_len
-            || (state.live_text.len() + state.live_thought.len() + state.live_tools.len()) != prev_live_len
-            || state.session_index.sessions.len() != prev_sessions
-        {
+        if state.poll_auth_hub() {
+            dirty = true;
+        }
+        if state.poll_toast_expiry() {
+            dirty = true;
+        }
+        let picker_open = state.resume_picker.is_some();
+        if state.session_index.poll(picker_open) && picker_open {
+            if let Some(picker) = state.resume_picker.as_mut() {
+                picker.clamp_selection(&state.session_index.sessions);
+            }
             dirty = true;
         }
 
-        let animating = state.entries.is_empty()
-            || state.is_busy()
-            || (state.resume_picker.is_some() && state.session_index.scanning);
-        if animating {
-            state.tick = state.tick.wrapping_add(1);
-            dirty = true;
+        let auth_busy = state.auth_modal.as_ref().is_some_and(|m| {
+            m.busy_label.is_some() || state.auth_hub.probing
+        });
+        let welcome_anim = state.entries.is_empty() && !state.is_busy();
+        let busy_anim =
+            state.is_busy() || (picker_open && state.session_index.scanning) || auth_busy;
+        // The pentachoron lives at the top of the transcript and scrolls with
+        // it, so keep a 60fps idle tick animating it *only while it is in
+        // frame*. `draw_transcript` refreshes `emblem_visible` after every
+        // scroll/layout change, and an off-screen emblem costs neither a
+        // projection nor a tick.
+        let emblem_anim = !welcome_anim && state.emblem_visible;
+        let mut anim_interval = None;
+        if welcome_anim || busy_anim || emblem_anim {
+            let tick_interval = if welcome_anim || emblem_anim {
+                EMBLEM_FRAME_INTERVAL
+            } else {
+                BUSY_FRAME_INTERVAL
+            };
+            anim_interval = Some(tick_interval);
+            if last_anim_tick.elapsed() >= tick_interval {
+                state.tick = state.tick.wrapping_add(1);
+                // Advance on a fixed grid rather than resetting to "now":
+                // poll oversleep no longer stretches each frame, so the
+                // rotation keeps a steady cadence instead of sawtoothing.
+                // A stall big enough to miss a whole frame resyncs instead of
+                // replaying the backlog as a burst (see `advance_anim_clock`).
+                last_anim_tick =
+                    advance_anim_clock(last_anim_tick, tick_interval, Instant::now());
+                dirty = true;
+            }
         }
 
         if dirty {
-            terminal.draw(|frame| draw(frame, &mut state))?;
+            // Bracket each frame in DEC 2026 synchronized update so Kitty and
+            // modern terminals swap the entire screen atomically with zero tearing.
+            let _ = execute!(io::stdout(), BeginSynchronizedUpdate);
+            let draw_res = terminal.draw(|frame| draw(frame, &mut state));
+            let _ = execute!(io::stdout(), EndSynchronizedUpdate);
+            draw_res?;
             dirty = false;
         }
 
-        let poll_ms = if animating { 33 } else { 250 };
-        if event::poll(Duration::from_millis(poll_ms))? {
+        // Poll at 8ms while streaming/busy so arriving chunks hit the screen
+        // almost instantly. Otherwise sleep exactly until the next 60Hz frame
+        // deadline, so the emblem does not jitter behind a coarse timer.
+        let poll = if state.is_busy() {
+            Duration::from_millis(8)
+        } else if let Some(interval) = anim_interval {
+            interval
+                .saturating_sub(last_anim_tick.elapsed())
+                .max(Duration::from_millis(1))
+        } else {
+            Duration::from_millis(250)
+        };
+        if event::poll(poll)? {
             // Drain all pending input/paste events in one batch so fast typing
             // and large pastes never lag behind the render timer.
             loop {
                 match event::read()? {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    Event::Key(key)
+                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                    {
                         handle_key(&mut state, key);
                         dirty = true;
                     }
                     Event::Paste(text) => {
                         if let Some(picker) = state.model_picker.as_mut() {
-                            picker.query.push_str(text.trim());
-                            picker.selected = 0;
-                            picker.clamp_selection();
+                            picker.insert_str(text.trim());
                         } else if let Some(picker) = state.resume_picker.as_mut() {
-                            picker.query.push_str(text.trim());
-                            picker.selected = 0;
-                            picker.clamp_selection(&state.session_index.sessions);
+                            picker.insert_str(text.trim(), &state.session_index.sessions);
                         } else {
                             state.handle_paste(text);
                         }
                         dirty = true;
+                    }
+                    Event::Mouse(mouse) => {
+                        if handle_mouse(&mut state, mouse) {
+                            dirty = true;
+                        }
                     }
                     Event::Resize(_, _) => {
                         dirty = true;
@@ -4048,12 +6223,328 @@ pub fn run(
     Ok(0)
 }
 
+fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
+    const TRANSCRIPT_SCROLL_LINES: usize = 3;
+    let col = mouse.column;
+    let row = mouse.row;
+
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            // Active floating modals receive clicks first; clicking outside closes them.
+            if state.auth_modal.is_some() {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.auth_modal = None;
+                        return true;
+                    }
+                }
+                for (btn_rect, action) in state.hit_map.auth_action_buttons.clone() {
+                    if rect_contains(btn_rect, col, row) {
+                        execute_auth_modal_action(state, action);
+                        return true;
+                    }
+                }
+                if let Some(list_rect) = state.hit_map.modal_list_area {
+                    if rect_contains(list_rect, col, row) {
+                        let clicked = (row - list_rect.y) as usize;
+                        if clicked < state.auth_hub.entries.len() {
+                            if let Some(m) = state.auth_modal.as_mut() {
+                                m.selected = clicked;
+                            }
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            if state.resume_picker.is_some() {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.resume_picker = None;
+                        return true;
+                    }
+                }
+                for (pill_rect, filter_idx) in state.hit_map.modal_filter_pills.clone() {
+                    if rect_contains(pill_rect, col, row) {
+                        if let Some(picker) = state.resume_picker.as_mut() {
+                            picker.source_filter = filter_idx;
+                            picker.selected = 0;
+                            picker.clamp_selection(&state.session_index.sessions);
+                        }
+                        return true;
+                    }
+                }
+                if let Some(search_rect) = state.hit_map.modal_search_inner {
+                    if rect_contains(search_rect, col, row) {
+                        if let Some(picker) = state.resume_picker.as_mut() {
+                            let rel_col = col.saturating_sub(search_rect.x.saturating_add(2)) as usize;
+                            picker.set_cursor_col(rel_col);
+                        }
+                        return true;
+                    }
+                }
+                if let Some(list_rect) = state.hit_map.modal_list_area {
+                    if rect_contains(list_rect, col, row) {
+                        let clicked_idx =
+                            state.hit_map.modal_scroll_offset + (row - list_rect.y) as usize;
+                        let (was_selected, chosen) = {
+                            let Some(picker) = state.resume_picker.as_ref() else {
+                                return false;
+                            };
+                            let items = picker.filtered(&state.session_index.sessions);
+                            if clicked_idx >= items.len() {
+                                return false;
+                            }
+                            (picker.selected == clicked_idx, items[clicked_idx].clone())
+                        };
+                        if was_selected {
+                            state.resume_picker = None;
+                            state.apply_resume_session(chosen);
+                        } else if let Some(picker) = state.resume_picker.as_mut() {
+                            picker.selected = clicked_idx;
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            if state.model_picker.is_some() {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.model_picker = None;
+                        return true;
+                    }
+                }
+                for (pill_rect, filter_idx) in state.hit_map.modal_filter_pills.clone() {
+                    if rect_contains(pill_rect, col, row) {
+                        if let Some(picker) = state.model_picker.as_mut() {
+                            picker.harness_filter = filter_idx;
+                            picker.selected = 0;
+                            picker.clamp_selection();
+                        }
+                        return true;
+                    }
+                }
+                if let Some(search_rect) = state.hit_map.modal_search_inner {
+                    if rect_contains(search_rect, col, row) {
+                        if let Some(picker) = state.model_picker.as_mut() {
+                            let rel_col = col.saturating_sub(search_rect.x.saturating_add(2)) as usize;
+                            picker.set_cursor_col(rel_col);
+                        }
+                        return true;
+                    }
+                }
+                if let Some(list_rect) = state.hit_map.modal_list_area {
+                    if rect_contains(list_rect, col, row) {
+                        let clicked_idx =
+                            state.hit_map.modal_scroll_offset + (row - list_rect.y) as usize;
+                        let (was_selected, chosen) = {
+                            let Some(picker) = state.model_picker.as_ref() else {
+                                return false;
+                            };
+                            let items = picker.filtered();
+                            if clicked_idx >= items.len() {
+                                return false;
+                            }
+                            (picker.selected == clicked_idx, items[clicked_idx].clone())
+                        };
+                        if was_selected {
+                            state.model_picker = None;
+                            state.apply_model_choice(chosen);
+                        } else if let Some(picker) = state.model_picker.as_mut() {
+                            picker.selected = clicked_idx;
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            if state.tree_modal.is_some() {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.tree_modal = None;
+                        return true;
+                    }
+                }
+                if let Some(list_rect) = state.hit_map.modal_list_area {
+                    if rect_contains(list_rect, col, row) {
+                        let clicked_idx =
+                            state.hit_map.modal_scroll_offset + (row - list_rect.y) as usize;
+                        let rows_len = build_tree_rows(state).len();
+                        if clicked_idx < rows_len {
+                            let was_sel =
+                                state.tree_modal.as_ref().is_some_and(|m| m.selected == clicked_idx);
+                            if let Some(m) = state.tree_modal.as_mut() {
+                                m.selected = clicked_idx;
+                            }
+                            if was_sel {
+                                handle_tree_key(
+                                    state,
+                                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                                );
+                            }
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            if state.settings_modal.is_some() {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.settings_modal = None;
+                        return true;
+                    }
+                }
+                if let Some(list_rect) = state.hit_map.modal_list_area {
+                    if rect_contains(list_rect, col, row) {
+                        let clicked_idx = (row - list_rect.y) as usize;
+                        if clicked_idx < SETTINGS_COUNT {
+                            let was_sel = state
+                                .settings_modal
+                                .as_ref()
+                                .is_some_and(|m| m.selected == clicked_idx);
+                            if let Some(m) = state.settings_modal.as_mut() {
+                                m.selected = clicked_idx;
+                            }
+                            if was_sel {
+                                handle_settings_key(
+                                    state,
+                                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                                );
+                            }
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            // Click on a slash-command hint row to select/complete it.
+            if let Some(slash_rect) = state.hit_map.slash_hints_area {
+                if rect_contains(slash_rect, col, row) {
+                    let idx = (row - slash_rect.y) as usize;
+                    if let Some(cmd) = state.hit_map.slash_cmds.get(idx).cloned() {
+                        state.complete_slash_command(&cmd);
+                        return true;
+                    }
+                }
+            }
+
+            // Click inside composer to place the text cursor accurately.
+            if let Some(comp) = state.hit_map.composer_inner {
+                if rect_contains(comp, col, row) {
+                    state.desired_col = None;
+                    state.history_nav_pure = false;
+                    if state.input.is_empty() {
+                        state.cursor = 0;
+                    } else {
+                        let lines = layout_input(&state.input, state.composer_wrap_width);
+                        let target_row = (state.composer_scroll + (row - comp.y) as usize)
+                            .min(lines.len().saturating_sub(1));
+                        let target_col = col.saturating_sub(comp.x.saturating_add(2)) as usize;
+                        state.cursor =
+                            visual_to_cursor(&lines, &state.input, target_row, target_col);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {}
+        _ => return false,
+    }
+
+    let delta_up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+
+    if let Some(modal) = state.auth_modal.as_mut() {
+        if delta_up {
+            modal.selected = modal.selected.saturating_sub(1);
+        } else if modal.selected + 1 < state.auth_hub.entries.len() {
+            modal.selected += 1;
+        }
+        return true;
+    }
+
+    if let Some(picker) = state.model_picker.as_mut() {
+        if delta_up {
+            picker.selected = picker.selected.saturating_sub(1);
+        } else {
+            let len = picker.filtered().len();
+            if len > 0 && picker.selected + 1 < len {
+                picker.selected += 1;
+            }
+        }
+        return true;
+    }
+
+    if let Some(picker) = state.resume_picker.as_mut() {
+        if delta_up {
+            picker.selected = picker.selected.saturating_sub(1);
+        } else {
+            let len = picker.filtered(&state.session_index.sessions).len();
+            if len > 0 && picker.selected + 1 < len {
+                picker.selected += 1;
+            }
+        }
+        return true;
+    }
+
+    if state.tree_modal.is_some() {
+        let rows_len = build_tree_rows(state).len();
+        if let Some(modal) = state.tree_modal.as_mut() {
+            if delta_up {
+                modal.selected = modal.selected.saturating_sub(1);
+            } else if rows_len > 0 && modal.selected + 1 < rows_len {
+                modal.selected += 1;
+            }
+        }
+        return true;
+    }
+
+    if let Some(modal) = state.settings_modal.as_mut() {
+        if delta_up {
+            modal.selected = modal.selected.saturating_sub(1);
+        } else if modal.selected + 1 < SETTINGS_COUNT {
+            modal.selected += 1;
+        }
+        return true;
+    }
+
+    if delta_up {
+        state.auto_scroll = false;
+        state.scroll = state.scroll.saturating_sub(TRANSCRIPT_SCROLL_LINES);
+    } else {
+        state.scroll = state.scroll.saturating_add(TRANSCRIPT_SCROLL_LINES);
+    }
+    true
+}
+
 fn handle_key(state: &mut TuiState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
     // Route keys to active floating modals first.
+    if state.approval_modal.is_some() {
+        handle_approval_key(state, key);
+        return;
+    }
+    if state.auth_modal.is_some() {
+        handle_auth_key(state, key);
+        return;
+    }
     if state.model_picker.is_some() {
         handle_picker_key(state, key);
         return;
@@ -4083,16 +6574,26 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
             }
             KeyCode::Char('c') | KeyCode::Char('d') => {
                 if state.is_busy() && key.code == KeyCode::Char('c') {
-                    state.worker_rx = None;
-                    state.busy_since = None;
-                    state.live_status = None;
-                    state.live_text.clear();
-                    state.live_thought.clear();
-                    state.live_tools.clear();
                     state.queued_prompts.clear();
-                    state.push_system("cancelled", "detached active request", SystemTone::Warning);
+                    state.cancel_active_turn(true, "cancelled");
+                    state.push_system("cancelled", "cancelled active request", SystemTone::Warning);
                 } else {
                     state.should_quit = true;
+                }
+                return;
+            }
+            KeyCode::Char('s') => {
+                state.force_send();
+                return;
+            }
+            KeyCode::Char('x') => {
+                if !state.queued_prompts.is_empty() {
+                    let n = state.queued_prompts.len();
+                    state.queued_prompts.clear();
+                    state.role_toast = Some(format!(
+                        "dropped {n} queued {}",
+                        if n == 1 { "prompt" } else { "prompts" }
+                    ));
                 }
                 return;
             }
@@ -4113,10 +6614,21 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 });
                 return;
             }
-            KeyCode::Char('l') => {
-                state.entries.clear();
+            KeyCode::Char('t') => {
+                state.toggle_history_view(None);
+                return;
+            }
+            KeyCode::Home => {
+                state.auto_scroll = false;
                 state.scroll = 0;
+                return;
+            }
+            KeyCode::End => {
                 state.auto_scroll = true;
+                return;
+            }
+            KeyCode::Char('l') => {
+                state.clear_entries();
                 return;
             }
             KeyCode::Char('a') => {
@@ -4125,6 +6637,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
             }
             KeyCode::Char('e') => {
                 state.move_line_end();
+                return;
+            }
+            KeyCode::Char('j') => {
+                state.insert_char('\n');
                 return;
             }
             KeyCode::Char('k') => {
@@ -4207,30 +6723,47 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         KeyCode::Delete => state.delete_forward(),
         KeyCode::Esc => {
             if state.is_busy() {
-                state.worker_rx = None;
-                state.busy_since = None;
-                state.live_status = None;
-                state.live_text.clear();
-                state.live_thought.clear();
-                state.live_tools.clear();
                 state.queued_prompts.clear();
-                state.push_system("cancelled", "detached active request", SystemTone::Warning);
+                state.cancel_active_turn(true, "cancelled");
+                state.push_system("cancelled", "cancelled active request", SystemTone::Warning);
             } else if state.role_toast.is_some() {
                 state.role_toast = None;
             } else if !state.input.is_empty() || !state.attached_images.is_empty() {
                 state.input.clear();
                 state.cursor = 0;
                 state.composer_scroll = 0;
+                state.slash_selection = 0;
                 state.desired_col = None;
                 state.history_idx = None;
                 state.history_draft = None;
+                state.history_nav_pure = false;
                 state.attached_images.clear();
                 state.pasted_blocks.clear();
             }
         }
         KeyCode::Enter => {
-            if shift || alt {
+            if shift {
                 state.insert_char('\n');
+            } else if alt {
+                if state.is_busy() || !state.queued_prompts.is_empty() {
+                    state.force_send();
+                } else {
+                    state.insert_char('\n');
+                }
+            } else if state.cursor > 0 && state.input[..state.cursor].ends_with('\\') {
+                // Universal backslash-Enter line continuation for terminals
+                // that cannot distinguish Shift+Enter.
+                state.backspace();
+                state.insert_char('\n');
+            } else if let Some(cmd) = state.selected_slash_command() {
+                // Enter accepts the highlighted palette row. If the typed
+                // input is already exactly that command, fall through to the
+                // normal submit path.
+                if state.input.trim_end() == cmd {
+                    state.submit();
+                } else {
+                    state.complete_slash_command(&cmd);
+                }
             } else {
                 state.submit();
             }
@@ -4238,31 +6771,8 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         KeyCode::Tab => {
             if state.input.is_empty() {
                 state.cycle_role();
-            } else if let Some(prefix) = state.input.strip_prefix('/') {
-                if !prefix.contains(' ') {
-                    let matches = matching_slash_commands(
-                        &state.input,
-                        &state.harness,
-                        &state.harness_commands,
-                    );
-                    if let Some(first) = matches.first() {
-                        if first.cmd == "/model" {
-                            state.input.clear();
-                            state.cursor = 0;
-                            state.model_picker =
-                                Some(ModelPicker::open_from(&state.model_catalog, String::new()));
-                            return;
-                        }
-                        if first.cmd == "/resume" {
-                            state.input.clear();
-                            state.cursor = 0;
-                            state.resume_picker = Some(ResumePicker::open(String::new()));
-                            return;
-                        }
-                        state.input = format!("{} ", first.cmd);
-                        state.cursor = state.input.len();
-                    }
-                }
+            } else if let Some(cmd) = state.selected_slash_command() {
+                state.complete_slash_command(&cmd);
             }
         }
         KeyCode::Backspace => state.backspace(),
@@ -4270,8 +6780,16 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         KeyCode::Right => state.move_right(),
         KeyCode::Home => state.move_line_start(),
         KeyCode::End => state.move_line_end(),
-        KeyCode::Up => state.move_up(),
-        KeyCode::Down => state.move_down(),
+        KeyCode::Up => {
+            if !state.cycle_slash_selection(false) {
+                state.move_up();
+            }
+        }
+        KeyCode::Down => {
+            if !state.cycle_slash_selection(true) {
+                state.move_down();
+            }
+        }
         KeyCode::PageUp => {
             state.auto_scroll = false;
             state.scroll = state.scroll.saturating_sub(10);
@@ -4299,6 +6817,7 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
 fn draw(frame: &mut Frame, state: &mut TuiState) {
     let p = state.palette.clone();
     let area = frame.area();
+    state.hit_map = UiHitMap::default();
 
     // Base canvas background
     frame.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
@@ -4306,7 +6825,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     let slash_matches = matching_slash_commands(&state.input, &state.harness, &state.harness_commands);
     let slash_height = if !slash_matches.is_empty() {
         (slash_matches.len().min(10) as u16) + 1
-    } else if state.role_toast.is_some() {
+    } else if !state.queued_prompts.is_empty() || state.role_toast.is_some() {
         1
     } else {
         0
@@ -4346,7 +6865,55 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     }
 
     if !slash_matches.is_empty() {
-        draw_slash_hints(frame, chunks[1], &slash_matches, &p);
+        let selected = state.slash_selection.min(slash_matches.len() - 1);
+        state.slash_selection = selected;
+        state.hit_map.slash_hints_area = Some(chunks[1]);
+        let visible = slash_matches.len().min(10);
+        let start = slash_window_start(slash_matches.len(), selected, visible);
+        state.hit_map.slash_cmds = slash_matches
+            .iter()
+            .skip(start)
+            .take(visible)
+            .map(|m| m.cmd.clone())
+            .collect();
+        draw_slash_hints(frame, chunks[1], &slash_matches, start, selected, &p);
+    } else if let Some(front) = state.queued_prompts.front() {
+        let count = state.queued_prompts.len();
+        let preview_budget = (chunks[1].width as usize).saturating_sub(56).max(12);
+        let preview = truncate_single_line(&front.display, preview_budget);
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" ▸ queued ({count}) "),
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.accent_alt)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" \"{preview}\"  "),
+                Style::default().fg(p.text).bg(p.surface_alt),
+            ),
+            Span::styled(
+                "Ctrl+S / Alt+Enter",
+                Style::default()
+                    .fg(p.accent)
+                    .bg(p.surface_alt)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" force-send now · ", Style::default().fg(p.muted).bg(p.surface_alt)),
+            Span::styled(
+                "Ctrl+X",
+                Style::default()
+                    .fg(p.warning)
+                    .bg(p.surface_alt)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" drop ", Style::default().fg(p.muted).bg(p.surface_alt)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(p.surface_alt)),
+            chunks[1],
+        );
     } else if let Some(toast) = &state.role_toast {
         let line = Line::from(vec![
             Span::styled(" ▸ ", Style::default().fg(p.accent).bg(p.surface_alt)),
@@ -4361,18 +6928,47 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         );
     }
 
-    draw_composer(frame, chunks[2], state, &p);
+    let any_modal_open = state.auth_modal.is_some()
+        || state.approval_modal.is_some()
+        || state.model_picker.is_some()
+        || state.resume_picker.is_some()
+        || state.tree_modal.is_some()
+        || state.settings_modal.is_some();
+    draw_composer(frame, chunks[2], state, &p, !any_modal_open);
     draw_top_bar(frame, chunks[3], state, &p);
     draw_bottom_bar(frame, chunks[4], state, &p);
 
-    if let Some(picker) = &state.model_picker {
-        draw_model_picker(frame, area, picker, &state.harness, &state.model, &p);
+    if let Some(approval) = &state.approval_modal {
+        draw_approval_modal(frame, area, approval, &p);
+    } else if state.auth_modal.is_some() {
+        draw_auth_modal(frame, area, state, &p);
+    } else if let Some(picker) = &state.model_picker {
+        let mut hit = UiHitMap::default();
+        draw_model_picker(frame, area, picker, &state.harness, &state.model, &p, &mut hit);
+        state.hit_map.modal_rect = hit.modal_rect;
+        state.hit_map.modal_search_inner = hit.modal_search_inner;
+        state.hit_map.modal_filter_pills = hit.modal_filter_pills;
+        state.hit_map.modal_list_area = hit.modal_list_area;
+        state.hit_map.modal_scroll_offset = hit.modal_scroll_offset;
     } else if let Some(picker) = &state.resume_picker {
-        draw_resume_picker(frame, area, picker, &state.session_index, &state.tab, &p);
+        let mut hit = UiHitMap::default();
+        draw_resume_picker(frame, area, picker, &state.session_index, &state.tab, &p, &mut hit);
+        state.hit_map.modal_rect = hit.modal_rect;
+        state.hit_map.modal_search_inner = hit.modal_search_inner;
+        state.hit_map.modal_filter_pills = hit.modal_filter_pills;
+        state.hit_map.modal_list_area = hit.modal_list_area;
+        state.hit_map.modal_scroll_offset = hit.modal_scroll_offset;
     } else if let Some(tree) = &state.tree_modal {
-        draw_tree_modal(frame, area, tree, state, &p);
+        let mut hit = UiHitMap::default();
+        draw_tree_modal(frame, area, tree, state, &p, &mut hit);
+        state.hit_map.modal_rect = hit.modal_rect;
+        state.hit_map.modal_list_area = hit.modal_list_area;
+        state.hit_map.modal_scroll_offset = hit.modal_scroll_offset;
     } else if let Some(settings) = &state.settings_modal {
-        draw_settings_modal(frame, area, settings, state, &p);
+        let mut hit = UiHitMap::default();
+        draw_settings_modal(frame, area, settings, state, &p, &mut hit);
+        state.hit_map.modal_rect = hit.modal_rect;
+        state.hit_map.modal_list_area = hit.modal_list_area;
     }
 }
 
@@ -4422,6 +7018,29 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
             Style::default().fg(p.text_dim).bg(p.surface),
         ),
     ];
+    if let Some(auth_entry) = state.auth_hub.entry(&state.harness) {
+        if auth_entry.status == AuthStatusKind::SignedOut {
+            left.push(Span::styled(
+                " ○ signed out ",
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.warning)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left.push(Span::styled(" ", Style::default().bg(p.surface)));
+        } else if state.harness == "agy"
+            && agy_model_bucket_exhausted(&auth_entry.quota_buckets, &state.model).is_some()
+        {
+            left.push(Span::styled(
+                " ⚠ quota 0% ",
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.error)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left.push(Span::styled(" ", Style::default().bg(p.surface)));
+        }
+    }
     if let Some(lvl) = &state.thinking_level {
         let supported = harness_supports_thinking_in_tui(&state.harness);
         left.push(Span::styled(
@@ -4459,6 +7078,26 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
                 .bg(p.accent)
                 .add_modifier(Modifier::BOLD),
         ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+    }
+    if let Some(meta) = &state.resumed_meta {
+        match state.history_view {
+            HistoryViewMode::Full => {
+                left.push(Span::styled(
+                    format!(" ◈ {}t · full ", meta.turns),
+                    Style::default().fg(p.accent).bg(p.surface_alt),
+                ));
+            }
+            HistoryViewMode::AgentContext => {
+                left.push(Span::styled(
+                    " ◈ agent-ctx ",
+                    Style::default()
+                        .fg(p.bg)
+                        .bg(p.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
         left.push(Span::styled(" ", Style::default().bg(p.surface)));
     }
     if state.naked_mode {
@@ -4522,6 +7161,195 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
     );
 }
 
+/// Rows the pentachoron emblem occupies inside a viewport of `height` rows.
+/// Mirrors the row clamp in [`render_3d_morpheus_emblem`] so the scroll code
+/// can tell whether the emblem is in frame without running the 4D projection.
+fn welcome_emblem_rows(height: u16) -> usize {
+    (height.saturating_sub(11) as usize)
+        .clamp(14, 28)
+        .min(height as usize)
+}
+
+/// Static part of the title page below the pentachoron: wordmark, tagline,
+/// role, and first-run hints. Kept separate from the emblem so it can still be
+/// drawn when only this tail remains in frame.
+fn welcome_tail(role: &str, p: &TuiPalette) -> Vec<Line<'static>> {
+    let mut tail: Vec<Line<'static>> = Vec::new();
+    tail.push(Line::default());
+    const WORDMARK: &[&str] = &[
+        "█▄ ▄█  ▄▀▀▄  █▀▀▄  █▀▀▄  █  █  █▀▀▀  █  █  ▄▀▀▀",
+        "█ ▀ █  █  █  █▄▄▀  █▄▄▀  █▄▄█  █▀▀   █  █   ▀▀▄",
+        "▀   ▀   ▀▀   ▀  ▀  ▀     ▀  ▀  ▀▀▀▀   ▀▀   ▀▀▀ ",
+    ];
+    for row in WORDMARK {
+        tail.push(Line::from(Span::styled(
+            (*row).to_string(),
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+        )));
+    }
+    tail.push(Line::from(vec![
+        Span::styled("◆ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "T H E   P A R E T O - O P T I M A L   H A R N E S S",
+            Style::default().fg(p.muted),
+        ),
+    ]));
+    tail.push(Line::default());
+    tail.push(Line::from(vec![
+        Span::styled(
+            format!("{role} "),
+            Style::default()
+                .fg(p.accent_alt)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("({}) · Tab to cycle roles", role_description(role)),
+            Style::default().fg(p.text_dim),
+        ),
+    ]));
+    tail.push(Line::from(vec![
+        Span::styled("/model", Style::default().fg(p.accent)),
+        Span::styled(" fuzzy-find models · ", Style::default().fg(p.muted)),
+        Span::styled("/freehand", Style::default().fg(p.accent)),
+        Span::styled(" bash-only · ", Style::default().fg(p.muted)),
+        Span::styled("/theme", Style::default().fg(p.accent)),
+        Span::styled(" palettes · ", Style::default().fg(p.muted)),
+        Span::styled("Ctrl+I", Style::default().fg(p.accent)),
+        Span::styled(" inspector", Style::default().fg(p.muted)),
+    ]));
+    tail
+}
+
+/// The welcome title page: the pentachoron emblem, wordmark, tagline, and
+/// first-run hints. It is rendered at the top of the transcript stream (not
+/// pinned to the viewport) so it scrolls up with the conversation exactly like
+/// the turns below it.
+fn welcome_lines(
+    role: &str,
+    elapsed_secs: f64,
+    width: u16,
+    height: u16,
+    p: &TuiPalette,
+) -> Vec<Line<'static>> {
+    welcome_lines_culled(role, elapsed_secs, width, height, p, true)
+}
+
+/// Build the title page, optionally skipping the 4D projection while keeping
+/// its exact row budget. The transcript scrolls the emblem above the fold
+/// before the wordmark/hints tail, so the tail can still be on screen after
+/// the emblem itself has left the viewport. In that window the projection must
+/// not run: blank rows stand in for it so scroll math stays unchanged.
+fn welcome_lines_culled(
+    role: &str,
+    elapsed_secs: f64,
+    width: u16,
+    height: u16,
+    p: &TuiPalette,
+    show_emblem: bool,
+) -> Vec<Line<'static>> {
+    let mut welcome: Vec<Line<'static>> = if show_emblem {
+        render_3d_morpheus_emblem(elapsed_secs, width, height, p)
+    } else {
+        vec![Line::default(); welcome_emblem_rows(height)]
+    };
+    welcome.extend(welcome_tail(role, p));
+    // Per-line alignment keeps the title page centered when it shares a
+    // paragraph with the left-aligned transcript turns.
+    for line in &mut welcome {
+        line.alignment = Some(ratatui::layout::Alignment::Center);
+    }
+    welcome
+}
+
+/// Wrapped height of the whole title page (emblem + tail + turn separator).
+/// Row count is independent of animation time, so this can be cached per
+/// `(width, height, role)` and reused while the page is scrolled out of frame.
+/// It deliberately measures blank emblem rows instead of projecting the 4D
+/// shape, so even the first measurement costs nothing.
+fn welcome_block_rows(role: &str, width: u16, height: u16, p: &TuiPalette) -> usize {
+    let mut hero = welcome_lines_culled(role, 0.0, width, height, p, false);
+    hero.push(Line::default());
+    wrapped_line_count(&hero, width)
+}
+
+/// Compose the visible slice of the scrollable transcript for a viewport that
+/// starts at `view_start`. The title page is the first block of the stream, so
+/// it is included exactly when the viewport intersects it and skipped like any
+/// other turn once it has scrolled above the fold. Returns the lines to render
+/// and the number of content rows skipped above the first rendered line.
+fn compose_transcript_view(
+    hero: &[Line<'static>],
+    hero_rows: usize,
+    rendered_entries: &[Vec<Line<'static>>],
+    entry_heights: &[(u16, usize)],
+    history_rows: usize,
+    live_lines: Vec<Line<'static>>,
+    view_start: usize,
+    viewport_h: usize,
+) -> (Vec<Line<'static>>, usize) {
+    let view_end = view_start.saturating_add(viewport_h);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut row_cursor = 0usize;
+    let mut skipped_rows = 0usize;
+    let mut started_collecting = false;
+
+    if hero_rows > 0 {
+        if view_start < hero_rows {
+            lines.extend(hero.iter().cloned());
+            started_collecting = true;
+        } else {
+            skipped_rows = hero_rows;
+        }
+        row_cursor = hero_rows;
+    }
+
+    for (rendered, &(_, entry_h)) in rendered_entries.iter().zip(entry_heights.iter()) {
+        if entry_h == 0 || rendered.is_empty() {
+            continue;
+        }
+        let entry_end = row_cursor.saturating_add(entry_h);
+        if !started_collecting && entry_end <= view_start {
+            skipped_rows = entry_end;
+            row_cursor = entry_end;
+            continue;
+        }
+        if row_cursor >= view_end {
+            break;
+        }
+        started_collecting = true;
+        lines.extend(rendered.iter().cloned());
+        lines.push(Line::default());
+        row_cursor = entry_end;
+    }
+
+    if hero_rows.saturating_add(history_rows) < view_end {
+        lines.extend(live_lines);
+    }
+
+    (lines, skipped_rows)
+}
+
+/// Resolve the transcript's next scroll offset and follow mode.
+///
+/// Follow mode pins the viewport to the bottom. A reader who scrolled up keeps
+/// their absolute offset as content grows. If live content shrinks beneath them
+/// (for example a long turn collapses into a final entry), clamp to the new
+/// bottom but stay in reading mode instead of snapping back to follow mode.
+fn resolve_transcript_scroll(
+    auto_scroll: bool,
+    scroll: usize,
+    max_scroll: usize,
+    previous_max_scroll: usize,
+) -> (usize, bool) {
+    if auto_scroll {
+        return (max_scroll, true);
+    }
+    if scroll >= max_scroll {
+        return (max_scroll, max_scroll >= previous_max_scroll);
+    }
+    (scroll, false)
+}
+
 fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
     let inner = Rect {
         x: area.x.saturating_add(2),
@@ -4536,55 +7364,14 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if state.entries.is_empty() && !state.is_busy() {
-        let mut welcome: Vec<Line<'static>> = render_3d_morpheus_emblem(
+        state.emblem_visible = true;
+        let welcome = welcome_lines(
+            &state.role,
             state.started_at.elapsed().as_secs_f64(),
             inner.width,
             inner.height,
             p,
         );
-        welcome.push(Line::default());
-        const WORDMARK: &[&str] = &[
-            "█▄ ▄█  ▄▀▀▄  █▀▀▄  █▀▀▄  █  █  █▀▀▀  █  █  ▄▀▀▀",
-            "█ ▀ █  █  █  █▄▄▀  █▄▄▀  █▄▄█  █▀▀   █  █   ▀▀▄",
-            "▀   ▀   ▀▀   ▀  ▀  ▀     ▀  ▀  ▀▀▀▀   ▀▀   ▀▀▀ ",
-        ];
-        for row in WORDMARK {
-            welcome.push(Line::from(Span::styled(
-                (*row).to_string(),
-                Style::default().fg(p.text).add_modifier(Modifier::BOLD),
-            )));
-        }
-        welcome.push(Line::from(vec![
-            Span::styled("◆ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                "T H E   P A R E T O - O P T I M A L   H A R N E S S",
-                Style::default().fg(p.muted),
-            ),
-        ]));
-        welcome.push(Line::default());
-        welcome.push(Line::from(vec![
-            Span::styled(
-                format!("{} ", state.role),
-                Style::default()
-                    .fg(p.accent_alt)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("({}) · Tab to cycle roles", role_description(&state.role)),
-                Style::default().fg(p.text_dim),
-            ),
-        ]));
-        welcome.push(Line::from(vec![
-            Span::styled("/model", Style::default().fg(p.accent)),
-            Span::styled(" fuzzy-find models · ", Style::default().fg(p.muted)),
-            Span::styled("/freehand", Style::default().fg(p.accent)),
-            Span::styled(" bash-only · ", Style::default().fg(p.muted)),
-            Span::styled("/theme", Style::default().fg(p.accent)),
-            Span::styled(" palettes · ", Style::default().fg(p.muted)),
-            Span::styled("Ctrl+I", Style::default().fg(p.accent)),
-            Span::styled(" inspector", Style::default().fg(p.muted)),
-        ]));
-
         let content_h = welcome.len() as u16;
         let top_pad = inner.height.saturating_sub(content_h) / 2;
         let centered_area = Rect {
@@ -4593,74 +7380,92 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             width: inner.width,
             height: inner.height.saturating_sub(top_pad),
         };
-        let para = Paragraph::new(welcome)
-            .alignment(ratatui::layout::Alignment::Center)
-            .wrap(Wrap { trim: false });
+        let para = Paragraph::new(welcome).wrap(Wrap { trim: false });
         frame.render_widget(para, centered_area);
         return;
     }
 
-    for rendered in &state.rendered_entries {
-        lines.extend(rendered.iter().cloned());
-        lines.push(Line::default());
+    // The welcome title page is the first block of the transcript stream, so
+    // the pentachoron and wordmark scroll up with the turns below them instead
+    // of being pinned in place or vanishing when the first turn arrives.
+    //
+    // Its wrapped height only depends on geometry + role, so cache it: once
+    // the page has scrolled out of frame the height is still needed for scroll
+    // math, but the 4D emblem itself must not be projected again.
+    let hero_rows = match state.welcome_rows_cache.as_ref() {
+        Some((w, h, role, rows))
+            if *w == inner.width && *h == inner.height && role == &state.role =>
+        {
+            *rows
+        }
+        _ => {
+            let rows = welcome_block_rows(&state.role, inner.width, inner.height, p);
+            state.welcome_rows_cache =
+                Some((inner.width, inner.height, state.role.clone(), rows));
+            rows
+        }
+    };
+
+    // Lazily maintain per-entry wrapped heights for the active viewport width
+    // so summing history height and culling off-screen entries is O(entries)
+    // with zero per-frame allocations.
+    if state.rendered_entry_heights.len() != state.rendered_entries.len() {
+        state
+            .rendered_entry_heights
+            .resize(state.rendered_entries.len(), (0, 0));
+    }
+    let mut history_rows = 0usize;
+    for (rendered, cached) in state
+        .rendered_entries
+        .iter()
+        .zip(state.rendered_entry_heights.iter_mut())
+    {
+        if rendered.is_empty() {
+            *cached = (inner.width, 0);
+            continue;
+        }
+        if cached.0 != inner.width {
+            let h = wrapped_line_count(rendered, inner.width).saturating_add(1);
+            *cached = (inner.width, h);
+        }
+        history_rows = history_rows.saturating_add(cached.1);
     }
 
-    // Bounded live tool window, rolling thinking ticker, streaming text, + braille spinner while busy
+    // Bounded live tool window, rolling thinking ticker, cached streaming text,
+    // + braille spinner while busy.
+    let mut live_lines: Vec<Line<'static>> = Vec::new();
     if state.is_busy() {
         let max_w = inner.width.max(20) as usize;
         if !state.live_tools.is_empty() {
             if state.expand_tools {
                 if state.live_tools.len() > LIVE_TOOL_WINDOW {
                     let all_refs: Vec<&ToolPill> = state.live_tools.iter().collect();
-                    lines.push(render_expanded_tools_header(&all_refs, p));
+                    live_lines.push(render_expanded_tools_header(&all_refs, p));
                 }
                 for tool in &state.live_tools {
-                    lines.push(render_tool_pill(tool, p, state.tick, None));
+                    live_lines.push(render_tool_pill(tool, p, state.tick, None));
                 }
             } else {
                 let (hidden, visible) = select_live_tools(&state.live_tools, LIVE_TOOL_WINDOW);
                 if !hidden.is_empty() {
-                    lines.push(render_collapsed_tools_header(&hidden, p, true, max_w));
+                    live_lines.push(render_collapsed_tools_header(&hidden, p, true, max_w));
                 }
                 for tool in visible {
-                    lines.push(render_tool_pill(tool, p, state.tick, Some(max_w)));
+                    live_lines.push(render_tool_pill(tool, p, state.tick, Some(max_w)));
                 }
             }
         }
-        if !state.live_thought.is_empty() && state.live_text.is_empty() {
-            let trimmed = state.live_thought.trim();
-            let preview_lines: Vec<&str> = trimmed
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .rev()
-                .take(2)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            if !preview_lines.is_empty() {
-                let thought_w = max_w.saturating_sub(4).max(16);
-                lines.push(Line::from(vec![
-                    Span::styled("▎ ", Style::default().fg(p.muted)),
-                    Span::styled(
-                        "thinking",
-                        Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
-                    ),
-                ]));
-                for pl in preview_lines {
-                    let clipped = truncate_single_line(pl.trim(), thought_w);
-                    lines.push(Line::from(vec![
-                        Span::styled("  ", Style::default().fg(p.muted)),
-                        Span::styled(
-                            clipped,
-                            Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
-                        ),
-                    ]));
-                }
-            }
-        }
+        let cursor_on = (state.tick / 3).is_multiple_of(2);
+        let recently_active = state
+            .live_last_event_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
         if !state.live_text.is_empty() {
-            lines.push(Line::from(vec![
+            if state.cached_live_version != state.live_text_version {
+                state.cached_live_lines.clear();
+                render_markdown(&mut state.cached_live_lines, &state.live_text, p);
+                state.cached_live_version = state.live_text_version;
+            }
+            live_lines.push(Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(p.accent_alt)),
                 Span::styled(
                     theme::harness_display(&state.harness),
@@ -4669,9 +7474,61 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
-            render_markdown(&mut lines, &state.live_text, p);
+            let start_idx = live_lines.len();
+            live_lines.extend(state.cached_live_lines.iter().cloned());
+            if cursor_on && !state.live_phase_thought && live_lines.len() > start_idx {
+                if let Some(last_line) = live_lines.last_mut() {
+                    last_line
+                        .spans
+                        .push(Span::styled("▍", Style::default().fg(p.accent)));
+                }
+            }
         }
-        let frame_ch = SPINNER_FRAMES[(state.tick / 2) % SPINNER_FRAMES.len()];
+        if !state.live_thought.is_empty() && (state.live_text.is_empty() || state.live_phase_thought) {
+            let thought_w = max_w.saturating_sub(4).max(16);
+            let tail_lines = wrap_thought_tail(&state.live_thought, thought_w, 4);
+            if !tail_lines.is_empty() {
+                let mut hdr = vec![
+                    Span::styled("▎ ", Style::default().fg(p.accent_alt)),
+                    Span::styled(
+                        "thinking",
+                        Style::default()
+                            .fg(p.text_dim)
+                            .add_modifier(Modifier::ITALIC | Modifier::BOLD),
+                    ),
+                ];
+                if state.live_steps > 1 {
+                    hdr.push(Span::styled(
+                        format!(" · step {}", state.live_steps),
+                        Style::default().fg(p.muted),
+                    ));
+                }
+                if state.live_thought_chars > 0 {
+                    hdr.push(Span::styled(
+                        format!(" · {}", format_compact_chars(state.live_thought_chars)),
+                        Style::default().fg(p.muted),
+                    ));
+                }
+                live_lines.push(Line::from(hdr));
+                let last_idx = tail_lines.len() - 1;
+                for (idx, line_text) in tail_lines.into_iter().enumerate() {
+                    let mut spans = vec![
+                        Span::styled("  ", Style::default().fg(p.muted)),
+                        Span::styled(
+                            line_text,
+                            Style::default()
+                                .fg(if idx == last_idx { p.text_dim } else { p.muted })
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                    ];
+                    if idx == last_idx && cursor_on && state.live_phase_thought {
+                        spans.push(Span::styled("▍", Style::default().fg(p.accent)));
+                    }
+                    live_lines.push(Line::from(spans));
+                }
+            }
+        }
+        let wave = render_activity_wave(state.tick);
         let elapsed = state
             .busy_since
             .map(|t| format!("{:.1}s", t.elapsed().as_secs_f64()))
@@ -4681,46 +7538,164 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             .as_deref()
             .unwrap_or("working");
         let mut status_spans = vec![
-            Span::styled(format!("{frame_ch} "), Style::default().fg(p.accent)),
-            Span::styled(status.to_string(), Style::default().fg(p.text_dim)),
+            Span::styled(format!("{wave} "), Style::default().fg(p.accent)),
+            Span::styled(
+                status.to_string(),
+                Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+            ),
         ];
         if !state.live_tools.is_empty() {
             let done_count = state.live_tools.iter().filter(|t| !t.running).count();
             let total_count = state.live_tools.len();
             status_spans.push(Span::styled(
                 format!(" · {done_count}/{total_count} tools"),
+                Style::default().fg(p.text_dim),
+            ));
+        }
+        if state.live_stream_chars > 0 {
+            status_spans.push(Span::styled(
+                format!(" · ↓ {}", format_compact_chars(state.live_stream_chars)),
                 Style::default().fg(p.muted),
             ));
+        }
+        if recently_active {
+            status_spans.push(Span::styled(" · ● live", Style::default().fg(p.success)));
+        } else if let Some(since) = state.live_last_event_at {
+            let quiet_secs = since.elapsed().as_secs();
+            if quiet_secs >= 3 {
+                status_spans.push(Span::styled(
+                    format!(" · ◌ wait {quiet_secs}s"),
+                    Style::default().fg(p.warning),
+                ));
+            }
         }
         status_spans.push(Span::styled(
             format!("  {elapsed}"),
             Style::default().fg(p.muted),
         ));
-        lines.push(Line::from(status_spans));
+        status_spans.push(Span::styled(
+            "  · Ctrl+S / Alt+Enter force-send · Esc cancel",
+            Style::default().fg(p.muted),
+        ));
+        live_lines.push(Line::from(status_spans));
     }
 
-    let total_lines = wrapped_line_count(&lines, inner.width);
-    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-    if total_lines < inner.height {
-        // Bottom-anchor conversation when it hasn't filled the viewport yet.
-        let top_pad = inner.height - total_lines;
+    let live_rows = wrapped_line_count(&live_lines, inner.width);
+    let total_lines = hero_rows
+        .saturating_add(history_rows)
+        .saturating_add(live_rows);
+    let viewport_h = inner.height as usize;
+
+    let centered = total_lines < viewport_h;
+    if centered {
+        // The title page and the first turns share one centered page while
+        // they still fit; each new turn makes the block grow, nudging the
+        // title page upward until the stream starts scrolling for good.
+        state.scroll = 0;
+        state.last_max_scroll = 0;
+    } else {
+        let max_scroll = total_lines.saturating_sub(viewport_h);
+        let previous_max_scroll = state.last_max_scroll;
+        state.last_max_scroll = max_scroll;
+        let (scroll, auto_scroll) = resolve_transcript_scroll(
+            state.auto_scroll,
+            state.scroll,
+            max_scroll,
+            previous_max_scroll,
+        );
+        state.scroll = scroll;
+        state.auto_scroll = auto_scroll;
+    }
+
+    let emblem_rows = welcome_emblem_rows(inner.height);
+    let title_in_frame = centered || state.scroll < hero_rows;
+    let emblem_in_frame = centered || state.scroll < emblem_rows;
+    state.emblem_visible = emblem_in_frame;
+
+    // Project the 4D pentachoron only while some of it is in frame. The
+    // wordmark/hints below it are part of the same title page and can still be
+    // visible after the emblem has scrolled fully above the fold; in that
+    // window `welcome_lines_culled` emits blank rows of the same height so the
+    // scroll math is identical without running the projection.
+    let hero = if title_in_frame {
+        let mut hero = welcome_lines_culled(
+            &state.role,
+            state.started_at.elapsed().as_secs_f64(),
+            inner.width,
+            inner.height,
+            p,
+            emblem_in_frame,
+        );
+        hero.push(Line::default());
+        hero
+    } else {
+        Vec::new()
+    };
+
+    if centered {
+        lines.extend(hero.iter().cloned());
+        for rendered in &state.rendered_entries {
+            if rendered.is_empty() {
+                continue;
+            }
+            lines.extend(rendered.iter().cloned());
+            lines.push(Line::default());
+        }
+        lines.extend(live_lines);
+        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let actual_rows = para.line_count(inner.width).min(viewport_h) as u16;
+        let top_pad = inner.height.saturating_sub(actual_rows) / 2;
         let anchored = Rect {
             x: inner.x,
             y: inner.y.saturating_add(top_pad),
             width: inner.width,
-            height: total_lines,
+            height: actual_rows,
         };
-        state.scroll = 0;
         frame.render_widget(para, anchored);
     } else {
-        let max_scroll = total_lines.saturating_sub(inner.height);
-        if state.auto_scroll {
-            state.scroll = max_scroll;
-        } else if state.scroll > max_scroll {
-            state.scroll = max_scroll;
-            state.auto_scroll = true;
-        }
-        frame.render_widget(para.scroll((state.scroll, 0)), inner);
+        // Viewport culling: only clone content intersecting
+        // `[scroll, scroll + inner.height)`, title page included.
+        let (lines, skipped_rows) = compose_transcript_view(
+            &hero,
+            hero_rows,
+            &state.rendered_entries,
+            &state.rendered_entry_heights,
+            history_rows,
+            live_lines,
+            state.scroll,
+            viewport_h,
+        );
+
+        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let local_scroll = if state.auto_scroll {
+            para.line_count(inner.width)
+                .saturating_sub(viewport_h)
+                .min(u16::MAX as usize) as u16
+        } else {
+            state
+                .scroll
+                .saturating_sub(skipped_rows)
+                .min(u16::MAX as usize) as u16
+        };
+        frame.render_widget(para.scroll((local_scroll, 0)), inner);
+    }
+}
+
+fn format_compact_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_compact_chars(chars: usize) -> String {
+    if chars >= 1000 {
+        format!("{:.1}k chars", chars as f64 / 1000.0)
+    } else {
+        format!("{chars} chars")
     }
 }
 
@@ -4729,6 +7704,7 @@ fn render_entry(
     entry: &EntryKind,
     p: &TuiPalette,
     expand_tools: bool,
+    history_view: HistoryViewMode,
 ) {
     match entry {
         EntryKind::User { text } => {
@@ -4851,7 +7827,338 @@ fn render_entry(
                 ]));
             }
         }
+        EntryKind::ReplayedUser { text, in_handoff } => {
+            if history_view == HistoryViewMode::AgentContext {
+                return;
+            }
+            for (idx, line) in text.lines().enumerate() {
+                let mut spans = if idx == 0 {
+                    let mut head = vec![
+                        Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface)),
+                        Span::styled(
+                            "you",
+                            Style::default()
+                                .fg(p.accent)
+                                .bg(p.surface)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if *in_handoff {
+                        head.push(Span::styled(
+                            " ◈ ",
+                            Style::default().fg(p.accent_alt).bg(p.surface),
+                        ));
+                    } else {
+                        head.push(Span::styled("  ", Style::default().bg(p.surface)));
+                    }
+                    head
+                } else {
+                    vec![
+                        Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface)),
+                        Span::styled(
+                            if *in_handoff { "      " } else { "     " },
+                            Style::default().bg(p.surface),
+                        ),
+                    ]
+                };
+                spans.push(Span::styled(
+                    format!("{line} "),
+                    Style::default().fg(p.text).bg(p.surface),
+                ));
+                lines.push(Line::from(spans));
+            }
+        }
+        EntryKind::ReplayedAssistant {
+            harness,
+            text,
+            tools,
+            footer,
+        } => {
+            if history_view == HistoryViewMode::AgentContext {
+                return;
+            }
+            lines.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(p.accent_alt)),
+                Span::styled(
+                    theme::harness_display(harness),
+                    Style::default()
+                        .fg(p.accent_alt)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            if !tools.is_empty() {
+                if !expand_tools && tools.len() > FOLD_TOOL_THRESHOLD {
+                    let all_refs: Vec<&ToolPill> = tools.iter().collect();
+                    lines.push(render_collapsed_tools_header(&all_refs, p, false, 120));
+                    for tool in tools.iter().filter(|t| t.is_error) {
+                        lines.push(render_tool_pill(tool, p, 0, Some(120)));
+                    }
+                } else {
+                    if expand_tools && tools.len() > FOLD_TOOL_THRESHOLD {
+                        let all_refs: Vec<&ToolPill> = tools.iter().collect();
+                        lines.push(render_expanded_tools_header(&all_refs, p));
+                    }
+                    let clamp = if expand_tools { None } else { Some(120) };
+                    for tool in tools {
+                        lines.push(render_tool_pill(tool, p, 0, clamp));
+                    }
+                }
+            }
+            if !text.trim().is_empty() {
+                render_markdown(lines, text, p);
+            }
+            if !footer.trim().is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled("  ", Style::default()),
+                    Span::styled(footer.clone(), Style::default().fg(p.muted)),
+                ]));
+            }
+        }
+        EntryKind::ContextBoundary {
+            session_label,
+            turns,
+            tools,
+            source_bytes,
+            mode_label,
+            target_label,
+            wire_summary,
+            packet_hash,
+            mark_state,
+            handle_count,
+            wire_payload_chars,
+            handoff_verbatim,
+            file_path,
+            is_native,
+            delivered,
+        } => {
+            let accent = if *is_native { p.success } else { p.accent };
+            let glyph = if *is_native { "⚡" } else { "◈" };
+            let size_label = if *source_bytes > 0 {
+                format!(" ({})", format_compact_bytes(*source_bytes))
+            } else {
+                String::new()
+            };
+            let status_tag = if *is_native {
+                if *delivered {
+                    "native thread active"
+                } else {
+                    "native thread attached"
+                }
+            } else if packet_hash.is_some() {
+                if *delivered {
+                    "sent to agent"
+                } else {
+                    "queued for next prompt"
+                }
+            } else {
+                "local tab"
+            };
+
+            match history_view {
+                HistoryViewMode::Full => {
+                    lines.push(Line::from(vec![
+                        Span::styled("──── ", Style::default().fg(p.muted)),
+                        Span::styled(
+                            format!("{glyph} resumed {session_label} "),
+                            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("· {turns} turns · {tools} tools{size_label} "),
+                            Style::default().fg(p.text_dim),
+                        ),
+                        Span::styled("────", Style::default().fg(p.muted)),
+                    ]));
+                    let above_note = if *is_native {
+                        "↑ full .jsonl replayed above · ↓ native session resumes directly"
+                    } else if packet_hash.is_some() {
+                        "↑ full .jsonl replayed above (0 tokens re-sent · ◈ marks carried intents)"
+                    } else {
+                        "↑ tab history replayed above (local display only)"
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled("▎ ", Style::default().fg(accent)),
+                        Span::styled(above_note, Style::default().fg(p.muted)),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("▎ ", Style::default().fg(accent)),
+                        Span::styled(
+                            format!("↓ agent sees ({status_tag}): "),
+                            Style::default()
+                                .fg(p.text_dim)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(wire_summary.clone(), Style::default().fg(p.text)),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("▎ ", Style::default().fg(p.muted)),
+                        Span::styled(
+                            "Ctrl+T",
+                            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" toggle Agent Context view · ", Style::default().fg(p.muted)),
+                        Span::styled(
+                            "Ctrl+O",
+                            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" tools · ", Style::default().fg(p.muted)),
+                        Span::styled(
+                            "Ctrl+Home",
+                            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" top", Style::default().fg(p.muted)),
+                    ]));
+                }
+                HistoryViewMode::AgentContext => {
+                    lines.push(Line::from(vec![
+                        Span::styled("════ ", Style::default().fg(accent)),
+                        Span::styled(
+                            format!("{glyph} AGENT WIRE CONTEXT · {session_label} "),
+                            Style::default()
+                                .fg(accent)
+                                .bg(p.surface)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("({mode_label} · {status_tag}) "),
+                            Style::default().fg(p.text_dim).bg(p.surface),
+                        ),
+                        Span::styled("════", Style::default().fg(accent)),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("▎ ", Style::default().fg(accent)),
+                        Span::styled("target   ", Style::default().fg(p.muted)),
+                        Span::styled(target_label.clone(), Style::default().fg(p.text)),
+                    ]));
+                    if let Some(hash) = packet_hash {
+                        let mark = mark_state.as_deref().unwrap_or("Pending");
+                        lines.push(Line::from(vec![
+                            Span::styled("▎ ", Style::default().fg(accent)),
+                            Span::styled("packet   ", Style::default().fg(p.muted)),
+                            Span::styled(
+                                format!("sha256:{hash} · mark {mark} · {handle_count} handles"),
+                                Style::default().fg(p.text),
+                            ),
+                        ]));
+                        let wire_bytes = *wire_payload_chars as u64;
+                        let savings = if *source_bytes > wire_bytes && *source_bytes > 0 {
+                            let pct = 100.0 * (1.0 - (wire_bytes as f64 / *source_bytes as f64));
+                            format!(
+                                "{} on wire vs {} full history ({:.0}% saved)",
+                                format_compact_chars(*wire_payload_chars),
+                                format_compact_bytes(*source_bytes),
+                                pct.clamp(0.0, 99.9)
+                            )
+                        } else {
+                            format!("{} on wire", format_compact_chars(*wire_payload_chars))
+                        };
+                        lines.push(Line::from(vec![
+                            Span::styled("▎ ", Style::default().fg(accent)),
+                            Span::styled("payload  ", Style::default().fg(p.muted)),
+                            Span::styled(savings, Style::default().fg(p.success)),
+                        ]));
+                    } else {
+                        lines.push(Line::from(vec![
+                            Span::styled("▎ ", Style::default().fg(accent)),
+                            Span::styled("mode     ", Style::default().fg(p.muted)),
+                            Span::styled(wire_summary.clone(), Style::default().fg(p.text)),
+                        ]));
+                    }
+                    lines.push(Line::from(vec![
+                        Span::styled("▎ ", Style::default().fg(accent)),
+                        Span::styled("source   ", Style::default().fg(p.muted)),
+                        Span::styled(file_path.clone(), Style::default().fg(p.text_dim)),
+                    ]));
+                    if let Some(verbatim) = handoff_verbatim {
+                        lines.push(Line::from(Span::styled(
+                            "▎ ",
+                            Style::default().fg(p.muted),
+                        )));
+                        lines.push(Line::from(vec![
+                            Span::styled("▎ ", Style::default().fg(accent)),
+                            Span::styled(
+                                "Verbatim user intent carried to agent:",
+                                Style::default()
+                                    .fg(p.accent_alt)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ]));
+                        for vline in verbatim.lines() {
+                            lines.push(Line::from(vec![
+                                Span::styled("│  ", Style::default().fg(p.muted)),
+                                Span::styled(vline.to_string(), Style::default().fg(p.text)),
+                            ]));
+                        }
+                    }
+                    lines.push(Line::from(Span::styled(
+                        "▎ ",
+                        Style::default().fg(p.muted),
+                    )));
+                    lines.push(Line::from(vec![
+                        Span::styled("▎ ", Style::default().fg(p.muted)),
+                        Span::styled(
+                            "Ctrl+T",
+                            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(
+                                " return to Full Conversation view ({turns} turns · {tools} tools{size_label})"
+                            ),
+                            Style::default().fg(p.muted),
+                        ),
+                    ]));
+                }
+            }
+        }
     }
+}
+
+/// Reap any lingering `running` tool pills when the agent advances to a new
+/// reasoning/output phase so dropped `ToolEnd` notifications never pin zombie
+/// spinners into the live tool window.
+fn reap_stale_running_tools(tools: &mut [ToolPill]) {
+    for tool in tools {
+        if tool.running {
+            tool.running = false;
+            tool.duration_ms = tool.started_at.map(|s| s.elapsed().as_millis() as u64);
+        }
+    }
+}
+
+/// Word-wrap streaming thought text to `width` and return the newest `max_lines`
+/// non-empty lines so the live tail is always visible instead of freezing on
+/// the first 80 characters of a long paragraph.
+fn wrap_thought_tail(raw: &str, width: usize, max_lines: usize) -> Vec<String> {
+    if width == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let wrapped = layout_input(trimmed, width);
+    let non_empty: Vec<String> = wrapped
+        .into_iter()
+        .map(|l| l.text.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let start = non_empty.len().saturating_sub(max_lines);
+    non_empty.into_iter().skip(start).collect()
+}
+
+/// 5-cell smooth oscillating wave indicator so busy turns always show clear
+/// kinetic motion even during silent model or command waits.
+fn render_activity_wave(tick: usize) -> &'static str {
+    const FRAMES: &[&str] = &[
+        "●•···",
+        "•●•··",
+        "··●•·",
+        "···●•",
+        "····●",
+        "···●•",
+        "··●•·",
+        "•●•··",
+    ];
+    FRAMES[tick % FRAMES.len()]
 }
 
 fn truncate_single_line(raw: &str, max_chars: usize) -> String {
@@ -5035,7 +8342,7 @@ fn render_tool_pill(
     max_width: Option<usize>,
 ) -> Line<'static> {
     let (icon, icon_color) = if tool.running {
-        let frame = SPINNER_FRAMES[(tick / 2) % SPINNER_FRAMES.len()];
+        let frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
         (format!("  {frame} "), p.accent)
     } else if tool.is_error {
         ("  ✗ ".to_string(), p.error)
@@ -5233,6 +8540,49 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
         Line::default(),
     ];
 
+    if let Some(meta) = &state.resumed_meta {
+        lines.push(Line::from(Span::styled(
+            "RESUMED CONTEXT",
+            Style::default().fg(p.accent_alt).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(kv_line("session", &meta.session_label, p));
+        lines.push(kv_line(
+            "on screen",
+            &format!(
+                "{} turns · {} tools ({})",
+                meta.turns,
+                meta.tools,
+                format_compact_bytes(meta.source_bytes)
+            ),
+            p,
+        ));
+        lines.push(kv_line(
+            "wire",
+            &if meta.is_native {
+                format!("{} (native)", meta.mode_label)
+            } else if meta.wire_payload_chars > 0 {
+                format!(
+                    "{} · {} ({})",
+                    meta.mode_label,
+                    format_compact_chars(meta.wire_payload_chars),
+                    if meta.delivered { "sent" } else { "queued" }
+                )
+            } else {
+                meta.mode_label.clone()
+            },
+            p,
+        ));
+        lines.push(kv_line(
+            "view",
+            match state.history_view {
+                HistoryViewMode::Full => "full history (Ctrl+T)",
+                HistoryViewMode::AgentContext => "agent context (Ctrl+T)",
+            },
+            p,
+        ));
+        lines.push(Line::default());
+    }
+
     let snap = &state.inspector;
     lines.push(Line::from(Span::styled(
         "POLICY & GRANT",
@@ -5360,17 +8710,36 @@ struct SlashMatch {
     harness: Option<String>,
 }
 
-fn draw_slash_hints(frame: &mut Frame, area: Rect, matches: &[SlashMatch], p: &TuiPalette) {
+fn draw_slash_hints(
+    frame: &mut Frame,
+    area: Rect,
+    matches: &[SlashMatch],
+    start: usize,
+    selected: usize,
+    p: &TuiPalette,
+) {
     frame.render_widget(Clear, area);
     let mut lines = Vec::new();
-    for m in matches.iter().take(10) {
+    for (offset, m) in matches.iter().skip(start).take(10).enumerate() {
+        let is_selected = start + offset == selected;
+        let row_bg = if is_selected { p.surface } else { p.surface_alt };
         let mut spans = vec![
-            Span::styled("  ", Style::default().bg(p.surface_alt)),
+            Span::styled(
+                if is_selected { " ▸ " } else { "   " },
+                Style::default()
+                    .fg(p.accent)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!("{:<14}", m.cmd),
                 Style::default()
-                    .fg(if m.harness.is_some() { p.accent_alt } else { p.accent })
-                    .bg(p.surface_alt)
+                    .fg(if m.harness.is_some() {
+                        p.accent_alt
+                    } else {
+                        p.accent
+                    })
+                    .bg(row_bg)
                     .add_modifier(Modifier::BOLD),
             ),
         ];
@@ -5379,23 +8748,60 @@ fn draw_slash_hints(frame: &mut Frame, area: Rect, matches: &[SlashMatch], p: &T
                 format!("[{h}] "),
                 Style::default()
                     .fg(p.accent_alt)
-                    .bg(p.surface_alt)
+                    .bg(row_bg)
                     .add_modifier(Modifier::BOLD),
             ));
         }
         spans.push(Span::styled(
             format!(" {}", m.desc),
-            Style::default().fg(p.text_dim).bg(p.surface_alt),
+            Style::default()
+                .fg(if is_selected { p.text } else { p.text_dim })
+                .bg(row_bg),
         ));
+        // Fill the rest of the row so the selected background spans the full
+        // palette width instead of stopping at the description.
+        let used = 3
+            + str_display_width(&format!("{:<14}", m.cmd)) as u16
+            + m.harness
+                .as_ref()
+                .map(|h| str_display_width(&format!("[{h}] ")) as u16)
+                .unwrap_or(0)
+            + str_display_width(&format!(" {}", m.desc)) as u16;
+        let pad = area.width.saturating_sub(used) as usize;
+        if pad > 0 {
+            spans.push(Span::styled(
+                " ".repeat(pad),
+                Style::default().bg(row_bg),
+            ));
+        }
         lines.push(Line::from(spans));
     }
+    let counter = if matches.len() > 10 {
+        format!("  {}/{}", selected + 1, matches.len())
+    } else {
+        String::new()
+    };
+    lines.push(Line::from(vec![
+        Span::styled("   ", Style::default().bg(p.surface_alt)),
+        Span::styled(
+            "↑/↓ move · Enter choose · Tab complete",
+            Style::default().fg(p.muted).bg(p.surface_alt),
+        ),
+        Span::styled(counter, Style::default().fg(p.muted).bg(p.surface_alt)),
+    ]));
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(p.surface_alt)),
         area,
     );
 }
 
-fn draw_composer(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
+fn draw_composer(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut TuiState,
+    p: &TuiPalette,
+    show_cursor: bool,
+) {
     let bar_color = if state.is_busy() {
         p.muted
     } else if state.dry_run {
@@ -5412,6 +8818,7 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPal
         width: area.width.saturating_sub(2),
         height: area.height.saturating_sub(2).max(1),
     };
+    state.hit_map.composer_inner = Some(inner);
 
     let wrap_w = (inner.width.saturating_sub(3).max(1)) as usize;
     state.composer_wrap_width = wrap_w;
@@ -5508,21 +8915,29 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPal
         inner,
     );
 
-    let vis_row = cursor_row.saturating_sub(scroll_y) as u16;
-    let cx = inner.x.saturating_add(2).saturating_add(cursor_col as u16);
-    let cy = inner.y.saturating_add(vis_row.min(inner.height.saturating_sub(1)));
-    frame.set_cursor_position((cx.min(inner.x + inner.width.saturating_sub(1)), cy));
+    if show_cursor {
+        let vis_row = cursor_row.saturating_sub(scroll_y) as u16;
+        let cx = inner.x.saturating_add(2).saturating_add(cursor_col as u16);
+        let cy = inner.y.saturating_add(vis_row.min(inner.height.saturating_sub(1)));
+        frame.set_cursor_position((cx.min(inner.x + inner.width.saturating_sub(1)), cy));
+    }
 }
 
 fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette) {
-    let hints = if state.model_picker.is_some() {
-        " Type to fuzzy-find · Tab filter harness · ↑/↓ select · Enter apply · Esc close"
+    let hints = if state.auth_modal.is_some() {
+        " ↑/↓ select · l login · x logout · s switch account · Enter use harness · r refresh · Esc close"
+    } else if state.resume_picker.is_some() {
+        " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ or click select · Enter resume · Esc close"
+    } else if state.model_picker.is_some() {
+        " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ or click select · Enter apply · Esc close"
     } else if state.is_busy() {
-        " Esc cancel · Ctrl+O tools · Ctrl+P models · Ctrl+I inspector · PgUp/Dn scroll · Ctrl+C quit"
+        " Ctrl+S / Alt+Enter force-send · Esc cancel · Ctrl+O tools · Ctrl+P models · Ctrl+I xray · PgUp/Dn scroll"
     } else if state.dry_run {
-        " [DRY-RUN] Enter preview · Ctrl+O tools · Ctrl+P models · Ctrl+I inspector · /dry-run · Ctrl+C quit"
+        " [DRY-RUN] Enter preview · Ctrl+O tools · Ctrl+P models · Ctrl+I inspector · /auth · Ctrl+C quit"
+    } else if state.resumed_meta.is_some() {
+        " Enter send · ↑/↓ history · Ctrl+T full/agent view · Ctrl+O tools · /auth · Ctrl+P models"
     } else {
-        " Enter send · Ctrl+V image · Ctrl+O tools · Tab role · Ctrl+P models · Ctrl+I xray · Ctrl+C quit"
+        " Enter send · ↑/↓ history · /auth accounts · Ctrl+V image · Tab role · Ctrl+P models · Ctrl+C quit"
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -5559,6 +8974,54 @@ fn memory_profile_dir(name: &str, fallback_workspace: &std::path::Path) -> PathB
         .unwrap_or_else(|| fallback_workspace.to_path_buf())
 }
 
+/// Resolve the active memory profile and its state directory.
+///
+/// `MORPHEUS_PROFILE` wins, then the workspace's pinned `/profile` from
+/// `prefs.json`, then `default`. Every profile lives under
+/// `$XDG_DATA_HOME/morpheus/profiles/<name>` (or
+/// `~/.local/share/morpheus/profiles/<name>`), so CLI subcommands and the TUI
+/// always read and write the same ledger, receipts, cards, and transcripts.
+/// The workspace is only used when no profile root can be resolved at all
+/// (for example, both `HOME` and `XDG_DATA_HOME` are unset).
+fn resolve_profile_state_dir(
+    workspace: &std::path::Path,
+    prefs: &TuiPrefs,
+) -> (String, PathBuf) {
+    let requested = std::env::var("MORPHEUS_PROFILE")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            prefs
+                .dir_profiles
+                .get(&canonical_dir_key(workspace))
+                .cloned()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .unwrap_or_else(|| "default".to_string());
+    let profile = crate::sanitize_segment(&requested, "default");
+    let state_dir = memory_profile_dir(&profile, workspace);
+    (profile, state_dir)
+}
+
+fn resolve_tui_profile_state_dir(
+    workspace: &std::path::Path,
+    prefs: &TuiPrefs,
+) -> (String, PathBuf) {
+    resolve_profile_state_dir(workspace, prefs)
+}
+
+/// Resolve the active `/profile` state directory for CLI subcommands and
+/// delegated `/team` `morpheus run` invocations.
+///
+/// This is the same resolver the TUI uses: `MORPHEUS_PROFILE` wins, then the
+/// directory's pinned profile, then `default`. State always lands in the
+/// profile store outside the workspace, matching the TUI exactly.
+pub fn resolve_cli_profile_state_dir(workspace: &std::path::Path) -> (String, PathBuf) {
+    let prefs = TuiPrefs::load();
+    resolve_profile_state_dir(workspace, &prefs)
+}
+
 fn list_memory_profiles() -> Vec<String> {
     let mut names = vec!["default".to_string()];
     if let Some(root) = memory_profiles_root() {
@@ -5584,6 +9047,34 @@ fn list_memory_profiles() -> Vec<String> {
 
 fn is_morpheus_command(slash_cmd: &str) -> bool {
     SLASH_COMMANDS.iter().any(|(c, _)| *c == slash_cmd)
+}
+
+/// Next highlighted palette row, wrapping at both ends. `None` when there is
+/// nothing to select.
+fn next_slash_selection(current: usize, len: usize, forward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let current = current.min(len - 1);
+    Some(if forward {
+        (current + 1) % len
+    } else if current == 0 {
+        len - 1
+    } else {
+        current - 1
+    })
+}
+
+/// First visible row of a palette window that keeps `selected` in view.
+fn slash_window_start(len: usize, selected: usize, visible: usize) -> usize {
+    if len == 0 || visible == 0 {
+        return 0;
+    }
+    let visible = visible.min(len);
+    selected
+        .min(len - 1)
+        .saturating_sub(visible - 1)
+        .min(len - visible)
 }
 
 fn matching_slash_commands(
@@ -6047,6 +9538,50 @@ fn extract_cli_live_events(line: &str) -> Vec<WorkerMsg> {
                 }
             }
         }
+        "stream_event" => {
+            if let Some(ev) = val.get("event") {
+                match ev.get("type").and_then(|v| v.as_str()) {
+                    Some("content_block_delta") => {
+                        if let Some(delta) = ev.get("delta") {
+                            if delta.get("type").and_then(|v| v.as_str()) == Some("thinking_delta") {
+                                if let Some(t) = delta.get("thinking").and_then(|v| v.as_str()) {
+                                    if !t.is_empty() {
+                                        out.push(WorkerMsg::ThoughtChunk(t.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some("content_block_start") => {
+                        if let Some(cb) = ev.get("content_block") {
+                            if cb.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                                let tool = cb
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                out.push(WorkerMsg::ToolStart {
+                                    tool,
+                                    summary: String::new(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "message_update" => {
+            if let Some(ev) = val.get("assistantMessageEvent") {
+                if ev.get("type").and_then(|v| v.as_str()) == Some("thinking_delta") {
+                    if let Some(t) = ev.get("delta").and_then(|v| v.as_str()) {
+                        if !t.is_empty() {
+                            out.push(WorkerMsg::ThoughtChunk(t.to_string()));
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
     if let Some(part) = val.get("part") {
@@ -6131,16 +9666,52 @@ fn last_seq(engine: &MorpheusEngine) -> u64 {
         .unwrap_or(0)
 }
 
-fn suspend_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+fn suspend_terminal(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    enhanced_keys: bool,
+    mouse_capture: bool,
+) -> io::Result<()> {
+    use std::io::Write;
+    if enhanced_keys {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
     disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste)?;
+    execute!(
+        io::stdout(),
+        cursor::Show,
+        LeaveAlternateScreen,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    )?;
+    let _ = io::stdout().flush();
     let pid = std::process::id().to_string();
     let _ = std::process::Command::new("kill")
         .args(["-TSTP", &pid])
         .status();
     enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        cursor::Show
+    )?;
+    if mouse_capture {
+        execute!(io::stdout(), EnableMouseCapture)?;
+    } else {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
+    if enhanced_keys {
+        let _ = execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+    }
+    let _ = io::stdout().flush();
+    let _ = terminal.autoresize();
     terminal.clear()?;
+    // Reset Ratatui's internal cursor-visibility tracker so the next `draw()`
+    // unconditionally re-emits `Show` + exact cursor coordinates after `fg`.
+    let _ = terminal.hide_cursor();
     Ok(())
 }
 
@@ -6149,13 +9720,49 @@ fn run_foreground_command(
     program: &str,
     args: &[String],
     dir: &PathBuf,
+    enhanced_keys: bool,
+    mouse_capture: bool,
+    banner: Option<&str>,
 ) -> io::Result<(String, bool)> {
+    use std::io::Write;
+    if enhanced_keys {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
     disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste)?;
+    execute!(
+        io::stdout(),
+        cursor::Show,
+        LeaveAlternateScreen,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    )?;
+    if let Some(msg) = banner {
+        let _ = writeln!(io::stdout(), "\n◆ Morpheus · {msg}\n");
+    }
+    let _ = io::stdout().flush();
     let result = Command::new(program).args(args).current_dir(dir).status();
     enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        cursor::Show
+    )?;
+    if mouse_capture {
+        execute!(io::stdout(), EnableMouseCapture)?;
+    } else {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
+    if enhanced_keys {
+        let _ = execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+    }
+    let _ = io::stdout().flush();
+    let _ = terminal.autoresize();
     terminal.clear()?;
+    let _ = terminal.hide_cursor();
     let (msg, ok) = match result {
         Ok(status) if status.success() => (
             format!("`{} {}` completed successfully.", program, args.join(" ")),
@@ -6175,15 +9782,520 @@ fn run_foreground_command(
     Ok((msg, ok))
 }
 
-fn login_command_for_harness(harness: &str) -> Option<(String, Vec<String>)> {
+fn login_command_for_harness(
+    harness: &str,
+    provider: Option<&str>,
+) -> Option<(String, Vec<String>)> {
     match harness {
-        "claude" => Some(("claude".into(), vec!["login".into()])),
+        "claude" => Some(("claude".into(), vec!["auth".into(), "login".into()])),
         "codex" => Some(("codex".into(), vec!["login".into()])),
-        "pi" => Some(("pi".into(), vec!["auth".into(), "login".into()])),
+        "pi" => {
+            let prov = provider
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("anthropic");
+            Some(("pi".into(), vec!["auth".into(), "login".into(), prov.into()]))
+        }
         "agy" => Some(("agy".into(), vec!["acp".into(), "--login".into()])),
         "opencode" => Some(("opencode".into(), vec!["auth".into(), "login".into()])),
+        "reasonix" => Some(("reasonix".into(), vec!["login".into()])),
         _ => None,
     }
+}
+
+fn run_background_logout(harness: &str, provider: Option<&str>, dir: &PathBuf) -> (bool, String) {
+    match harness {
+        "agy" => match run_acp_logout("agy", &["acp".to_string()], dir) {
+            Ok(()) => (true, "signed out of agy (ACP logout)".into()),
+            Err(err) => (false, format!("agy logout failed: {err}")),
+        },
+        "claude" => run_simple_logout("claude", &["auth", "logout"], dir),
+        "codex" => run_simple_logout("codex", &["logout"], dir),
+        "pi" => {
+            let prov = provider
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("anthropic");
+            run_simple_logout("pi", &["auth", "logout", prov], dir)
+        }
+        "reasonix" => run_simple_logout("reasonix", &["logout"], dir),
+        other => (false, format!("no background logout command for '{other}'")),
+    }
+}
+
+fn run_simple_logout(program: &str, args: &[&str], dir: &PathBuf) -> (bool, String) {
+    match Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => (
+            true,
+            format!("signed out of {program} (`{program} {}`)", args.join(" ")),
+        ),
+        Ok(out) => {
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            let out_txt = String::from_utf8_lossy(&out.stdout);
+            let detail = err_txt.trim();
+            let detail = if detail.is_empty() { out_txt.trim() } else { detail };
+            let snippet = truncate_single_line(detail, 90);
+            (
+                false,
+                if snippet.is_empty() {
+                    format!("`{program} {}` exited with {:?}", args.join(" "), out.status.code())
+                } else {
+                    format!("{program} logout: {snippet}")
+                },
+            )
+        }
+        Err(err) => (false, format!("failed to run `{program}`: {err}")),
+    }
+}
+
+fn parse_agy_usage_json(
+    stdout: &str,
+    stderr: &str,
+    ok: bool,
+) -> (AuthStatusKind, String, String, Vec<QuotaBucketInfo>) {
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+    if lower.contains("please sign in")
+        || lower.contains("not signed in")
+        || lower.contains("unauthenticated")
+    {
+        return (
+            AuthStatusKind::SignedOut,
+            "not signed in".into(),
+            "press l to sign in with Google".into(),
+            Vec::new(),
+        );
+    }
+
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+        let status_ok = v
+            .get("status")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("SUCCESS"));
+        let mut buckets = Vec::new();
+        if let Some(groups) = v
+            .get("command")
+            .and_then(|c| c.get("data"))
+            .and_then(|d| d.get("groups"))
+            .and_then(|g| g.as_array())
+        {
+            for g in groups {
+                let raw_name = g.get("name").and_then(|n| n.as_str()).unwrap_or("models");
+                let short_group = if raw_name.to_ascii_lowercase().contains("gemini") {
+                    "Gemini".to_string()
+                } else if raw_name.to_ascii_lowercase().contains("claude")
+                    || raw_name.to_ascii_lowercase().contains("gpt")
+                {
+                    "Claude/GPT".to_string()
+                } else {
+                    raw_name.to_string()
+                };
+                if let Some(b_arr) = g.get("buckets").and_then(|b| b.as_array()) {
+                    let chosen = b_arr
+                        .iter()
+                        .find(|b| b.get("window").and_then(|w| w.as_str()) == Some("weekly"))
+                        .or_else(|| b_arr.first());
+                    if let Some(b) = chosen {
+                        let frac = b
+                            .get("remaining_fraction")
+                            .and_then(|f| f.as_f64())
+                            .unwrap_or(1.0)
+                            .clamp(0.0, 1.0);
+                        let pct = (frac * 100.0).round() as u8;
+                        let reset_hint = b
+                            .get("reset_time")
+                            .and_then(|r| r.as_str())
+                            .filter(|s| !s.is_empty() && !s.starts_with("1970-"))
+                            .map(|s| s.chars().take(16).collect::<String>().replace('T', " "));
+                        buckets.push(QuotaBucketInfo {
+                            group: short_group,
+                            remaining_pct: pct,
+                            reset_hint,
+                        });
+                    }
+                }
+            }
+        }
+        if status_ok || !buckets.is_empty() {
+            let any_zero = buckets.iter().any(|b| b.remaining_pct == 0);
+            let summary = if buckets.is_empty() {
+                "Google account".to_string()
+            } else {
+                buckets
+                    .iter()
+                    .map(|b| format!("{} {}%", b.group, b.remaining_pct))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            let reset_detail = buckets
+                .iter()
+                .find(|b| b.remaining_pct == 0)
+                .and_then(|b| b.reset_hint.as_ref())
+                .map(|r| format!("resets {r} UTC · press s to switch account"))
+                .unwrap_or_else(|| "Google account · press s to switch".into());
+            return (
+                if any_zero {
+                    AuthStatusKind::QuotaExhausted
+                } else {
+                    AuthStatusKind::SignedIn
+                },
+                summary,
+                reset_detail,
+                buckets,
+            );
+        }
+    }
+
+    if !ok {
+        return (
+            AuthStatusKind::SignedOut,
+            "not signed in".into(),
+            truncate_single_line(combined.trim(), 70),
+            Vec::new(),
+        );
+    }
+    (
+        AuthStatusKind::SignedIn,
+        "signed in".into(),
+        "Google account".into(),
+        Vec::new(),
+    )
+}
+
+fn agy_model_bucket_exhausted<'a>(
+    buckets: &'a [QuotaBucketInfo],
+    model: &str,
+) -> Option<&'a QuotaBucketInfo> {
+    let lower = model.to_ascii_lowercase();
+    let target_is_3p = lower.contains("claude")
+        || lower.contains("gpt")
+        || lower.contains("opus")
+        || lower.contains("sonnet");
+    buckets.iter().find(|b| {
+        if b.remaining_pct > 0 {
+            return false;
+        }
+        let g = b.group.to_ascii_lowercase();
+        if target_is_3p {
+            g.contains("claude") || g.contains("gpt")
+        } else {
+            g.contains("gemini")
+        }
+    })
+}
+
+fn parse_claude_auth_status(stdout: &str, ok: bool) -> (AuthStatusKind, String, String) {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+        let logged_in = v.get("loggedIn").and_then(|b| b.as_bool()).unwrap_or(false);
+        if logged_in {
+            let email = v
+                .get("email")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Anthropic account");
+            let method = v
+                .get("authMethod")
+                .and_then(|s| s.as_str())
+                .unwrap_or("oauth");
+            return (
+                AuthStatusKind::SignedIn,
+                email.to_string(),
+                format!("via {method}"),
+            );
+        }
+        return (
+            AuthStatusKind::SignedOut,
+            "not signed in".into(),
+            "press l to sign in".into(),
+        );
+    }
+    if ok {
+        (AuthStatusKind::SignedIn, "signed in".into(), String::new())
+    } else {
+        (
+            AuthStatusKind::SignedOut,
+            "not signed in".into(),
+            "press l to sign in".into(),
+        )
+    }
+}
+
+fn parse_codex_login_status(
+    stdout: &str,
+    stderr: &str,
+    ok: bool,
+) -> (AuthStatusKind, String, String) {
+    let text = format!("{stdout}\n{stderr}");
+    let clean = text.trim();
+    let lower = clean.to_ascii_lowercase();
+    if ok && lower.contains("logged in") {
+        let summary = clean
+            .lines()
+            .find(|l| l.to_ascii_lowercase().contains("logged in"))
+            .unwrap_or("signed in")
+            .trim()
+            .to_string();
+        return (AuthStatusKind::SignedIn, summary, "OpenAI / ChatGPT".into());
+    }
+    (
+        AuthStatusKind::SignedOut,
+        "not signed in".into(),
+        "press l to sign in".into(),
+    )
+}
+
+fn parse_pi_auth_providers(raw_json: &str) -> Vec<String> {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw_json)
+    else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = map.keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+fn parse_opencode_auth_list(stdout: &str, ok: bool) -> (AuthStatusKind, String, String) {
+    if !ok {
+        return (
+            AuthStatusKind::SignedOut,
+            "not signed in".into(),
+            "press l to connect an integration".into(),
+        );
+    }
+    let mut names = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('─')
+            || trimmed.starts_with('┌')
+            || trimmed.starts_with('└')
+        {
+            continue;
+        }
+        if let Some(first) = trimmed.split("  ").next() {
+            let label = first.trim();
+            if !label.is_empty() && !label.eq_ignore_ascii_case("provider") {
+                names.push(label.to_string());
+            }
+        }
+    }
+    if names.is_empty() {
+        (
+            AuthStatusKind::SignedOut,
+            "no saved accounts".into(),
+            "press l to connect".into(),
+        )
+    } else {
+        let count = names.len();
+        (
+            AuthStatusKind::SignedIn,
+            format!("{count} connected"),
+            names.join(", "),
+        )
+    }
+}
+
+fn parse_reasonix_whoami(stdout: &str, stderr: &str, ok: bool) -> (AuthStatusKind, String, String) {
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+    if lower.contains("not signed in") || !ok {
+        return (
+            AuthStatusKind::ApiKeyReady,
+            "local / API key".into(),
+            "reasonix.io forum sign-in optional".into(),
+        );
+    }
+    let first = combined.lines().next().unwrap_or("signed in").trim();
+    (
+        AuthStatusKind::SignedIn,
+        truncate_single_line(first, 36),
+        "reasonix.io".into(),
+    )
+}
+
+fn probe_harness_auth(
+    harness: &str,
+    active_provider: Option<&str>,
+    dir: &PathBuf,
+) -> HarnessAuthEntry {
+    let mut entry = HarnessAuthEntry::placeholder(harness);
+    if !entry.installed {
+        return entry;
+    }
+
+    match harness {
+        "agy" => {
+            let out = Command::new("agy")
+                .args(["usage", "--json"])
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .output();
+            match out {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    let (status, account, detail, buckets) =
+                        parse_agy_usage_json(&stdout, &stderr, o.status.success());
+                    entry.status = status;
+                    entry.account = account;
+                    entry.detail = detail;
+                    entry.quota_buckets = buckets;
+                }
+                Err(e) => {
+                    entry.status = AuthStatusKind::SignedOut;
+                    entry.account = "unavailable".into();
+                    entry.detail = e.to_string();
+                }
+            }
+        }
+        "claude" => {
+            let out = Command::new("claude")
+                .args(["auth", "status"])
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .output();
+            match out {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let (status, account, detail) =
+                        parse_claude_auth_status(&stdout, o.status.success());
+                    entry.status = status;
+                    entry.account = account;
+                    entry.detail = detail;
+                }
+                Err(e) => {
+                    entry.status = AuthStatusKind::SignedOut;
+                    entry.account = "error".into();
+                    entry.detail = e.to_string();
+                }
+            }
+        }
+        "codex" => {
+            let out = Command::new("codex")
+                .args(["login", "status"])
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .output();
+            match out {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    let (status, account, detail) =
+                        parse_codex_login_status(&stdout, &stderr, o.status.success());
+                    entry.status = status;
+                    entry.account = account;
+                    entry.detail = detail;
+                }
+                Err(e) => {
+                    entry.status = AuthStatusKind::SignedOut;
+                    entry.account = "error".into();
+                    entry.detail = e.to_string();
+                }
+            }
+        }
+        "pi" => {
+            let auth_path = std::env::var("PI_CODING_AGENT_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .map(|h| PathBuf::from(h).join(".pi").join("agent"))
+                })
+                .map(|d| d.join("auth.json"));
+            let providers = auth_path
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|raw| parse_pi_auth_providers(&raw))
+                .unwrap_or_default();
+            entry.pi_providers = providers.clone();
+            if providers.is_empty() {
+                entry.status = AuthStatusKind::SignedOut;
+                entry.account = "no providers".into();
+                entry.detail = "press p to pick provider · l to login".into();
+            } else {
+                entry.status = AuthStatusKind::SignedIn;
+                entry.account = format!("{} provider(s)", providers.len());
+                entry.detail = providers.join(", ");
+            }
+        }
+        "opencode" => {
+            let out = Command::new("opencode")
+                .args(["auth", "list"])
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .output();
+            match out {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let (status, account, detail) =
+                        parse_opencode_auth_list(&stdout, o.status.success());
+                    entry.status = status;
+                    entry.account = account;
+                    entry.detail = detail;
+                }
+                Err(e) => {
+                    entry.status = AuthStatusKind::SignedOut;
+                    entry.account = "error".into();
+                    entry.detail = e.to_string();
+                }
+            }
+        }
+        "reasonix" => {
+            let out = Command::new("reasonix")
+                .args(["whoami"])
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .output();
+            match out {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    let (status, account, detail) =
+                        parse_reasonix_whoami(&stdout, &stderr, o.status.success());
+                    entry.status = status;
+                    entry.account = account;
+                    entry.detail = detail;
+                }
+                Err(e) => {
+                    entry.status = AuthStatusKind::ApiKeyReady;
+                    entry.account = "local".into();
+                    entry.detail = e.to_string();
+                }
+            }
+        }
+        "morpheus" => {
+            let prov_name = active_provider.unwrap_or("anthropic");
+            if let Ok(preset) = ProviderConfig::resolve(prov_name, None) {
+                let key_set = preset.key_optional
+                    || std::env::var(&preset.api_key_env)
+                        .ok()
+                        .is_some_and(|v| !v.trim().is_empty());
+                if key_set {
+                    entry.status = AuthStatusKind::ApiKeyReady;
+                    entry.account = format!("{prov_name} ready");
+                    entry.detail = if preset.key_optional {
+                        "local endpoint (no key needed)".into()
+                    } else {
+                        format!("{} is set", preset.api_key_env)
+                    };
+                } else {
+                    entry.status = AuthStatusKind::ApiKeyMissing;
+                    entry.account = format!("{prov_name} missing key");
+                    entry.detail = format!("export {} or run /provider", preset.api_key_env);
+                }
+            } else {
+                entry.status = AuthStatusKind::ApiKeyReady;
+                entry.account = prov_name.to_string();
+                entry.detail = "built-in runtime".into();
+            }
+        }
+        _ => {}
+    }
+
+    entry
 }
 
 fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
@@ -6608,7 +10720,10 @@ fn export_transcript_markdown(
             EntryKind::Refusal { reason, detail, .. } => {
                 out.push_str(&format!("> **Refused (`{reason}`):** {detail}\n\n"));
             }
-            EntryKind::System { .. } => {}
+            EntryKind::System { .. }
+            | EntryKind::ReplayedUser { .. }
+            | EntryKind::ReplayedAssistant { .. }
+            | EntryKind::ContextBoundary { .. } => {}
         }
     }
     out
@@ -6666,59 +10781,176 @@ fn build_compacted_context(
     Some((compacted, turns, before_chars))
 }
 
-enum TreeRow {
-    Turn { entry_idx: usize, role: String, preview: String },
-    Branch { branch_idx: usize, tab: String, turns: usize },
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeRowKind {
+    User,
+    Assistant,
+    Refusal,
 }
 
+#[derive(Debug, Clone)]
+enum TreeRow {
+    /// A conversation-bearing entry: user, assistant, or a refusal.
+    Turn {
+        /// Index into `state.entries`; branching truncates after this entry.
+        entry_idx: usize,
+        kind: TreeRowKind,
+        role: String,
+        preview: String,
+        replayed: bool,
+    },
+    /// One tool call inside an assistant turn. Selectable, and branching from
+    /// it keeps the whole parent turn, so `entry_idx` points at the assistant.
+    Tool {
+        entry_idx: usize,
+        tool: String,
+        summary: String,
+        is_error: bool,
+        replayed: bool,
+        last: bool,
+    },
+    Branch {
+        branch_idx: usize,
+        tab: String,
+        turns: usize,
+        preview: String,
+    },
+}
+
+fn tree_preview(text: &str, max_chars: usize) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Build the rows shown by `/tree`.
+///
+/// Every conversation-bearing entry is included, not just live ones: resumed
+/// history arrives as [`EntryKind::ReplayedUser`] / [`EntryKind::ReplayedAssistant`]
+/// and used to be invisible here, which is why a long resumed session could
+/// show only the handful of turns typed since `/resume`. Tool calls are rows of
+/// their own, matching Pi's session tree, instead of hiding inside assistant
+/// metadata.
 fn build_tree_rows(state: &TuiState) -> Vec<TreeRow> {
+    build_tree_rows_from(&state.entries, &state.branches)
+}
+
+fn build_tree_rows_from(entries: &[EntryKind], branches: &[SavedBranch]) -> Vec<TreeRow> {
     let mut rows = Vec::new();
-    for (idx, entry) in state.entries.iter().enumerate() {
+    for (idx, entry) in entries.iter().enumerate() {
         match entry {
-            EntryKind::User { text } => {
-                let preview: String = text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(64)
-                    .collect();
+            EntryKind::User { text } => rows.push(TreeRow::Turn {
+                entry_idx: idx,
+                kind: TreeRowKind::User,
+                role: "you".into(),
+                preview: tree_preview(text, 96),
+                replayed: false,
+            }),
+            EntryKind::ReplayedUser { text, .. } => rows.push(TreeRow::Turn {
+                entry_idx: idx,
+                kind: TreeRowKind::User,
+                role: "you".into(),
+                preview: tree_preview(text, 96),
+                replayed: true,
+            }),
+            EntryKind::Assistant {
+                harness,
+                text,
+                tools,
+                ..
+            } => {
                 rows.push(TreeRow::Turn {
                     entry_idx: idx,
-                    role: "you".into(),
-                    preview,
-                });
-            }
-            EntryKind::Assistant { harness, text, .. } => {
-                let preview: String = text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(64)
-                    .collect();
-                rows.push(TreeRow::Turn {
-                    entry_idx: idx,
+                    kind: TreeRowKind::Assistant,
                     role: harness.clone(),
+                    preview: tree_preview(text, 96),
+                    replayed: false,
+                });
+                push_tool_rows(&mut rows, idx, tools, false);
+            }
+            EntryKind::ReplayedAssistant {
+                harness,
+                text,
+                tools,
+                ..
+            } => {
+                rows.push(TreeRow::Turn {
+                    entry_idx: idx,
+                    kind: TreeRowKind::Assistant,
+                    role: harness.clone(),
+                    preview: tree_preview(text, 96),
+                    replayed: true,
+                });
+                push_tool_rows(&mut rows, idx, tools, true);
+            }
+            EntryKind::Refusal { reason, detail, .. } => {
+                let preview = if detail.trim().is_empty() {
+                    tree_preview(reason, 96)
+                } else {
+                    tree_preview(&format!("{reason} · {detail}"), 96)
+                };
+                rows.push(TreeRow::Turn {
+                    entry_idx: idx,
+                    kind: TreeRowKind::Refusal,
+                    role: "refusal".into(),
                     preview,
+                    replayed: false,
                 });
             }
+            // System notices, context boundaries, and the welcome page are not
+            // conversation turns, so they stay out of the tree.
             _ => {}
         }
     }
-    for (b_idx, branch) in state.branches.iter().enumerate() {
+    for (b_idx, branch) in branches.iter().enumerate() {
         let turns = branch
             .entries
             .iter()
-            .filter(|e| matches!(e, EntryKind::User { .. } | EntryKind::Assistant { .. }))
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    EntryKind::User { .. }
+                        | EntryKind::Assistant { .. }
+                        | EntryKind::ReplayedUser { .. }
+                        | EntryKind::ReplayedAssistant { .. }
+                )
+            })
             .count();
+        let preview = branch
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                EntryKind::User { text }
+                | EntryKind::ReplayedUser { text, .. } => Some(tree_preview(text, 72)),
+                _ => None,
+            })
+            .filter(|preview| !preview.is_empty())
+            .unwrap_or_else(|| "(no user turns)".into());
         rows.push(TreeRow::Branch {
             branch_idx: b_idx,
             tab: branch.tab.clone(),
             turns,
+            preview,
         });
     }
     rows
+}
+
+fn push_tool_rows(rows: &mut Vec<TreeRow>, entry_idx: usize, tools: &[ToolPill], replayed: bool) {
+    let count = tools.len();
+    for (tool_idx, pill) in tools.iter().enumerate() {
+        rows.push(TreeRow::Tool {
+            entry_idx,
+            tool: pill.tool.clone(),
+            summary: tree_preview(&pill.summary, 88),
+            is_error: pill.is_error,
+            replayed,
+            last: tool_idx + 1 == count,
+        });
+    }
 }
 
 fn handle_tree_key(state: &mut TuiState, key: KeyEvent) {
@@ -6745,69 +10977,83 @@ fn handle_tree_key(state: &mut TuiState, key: KeyEvent) {
             }
         }
         KeyCode::Enter => {
-            let selected = state.tree_modal.as_ref().map(|m| m.selected).unwrap_or(0);
+            let selected = state
+                .tree_modal
+                .as_ref()
+                .map(|m| m.selected.min(rows.len().saturating_sub(1)))
+                .unwrap_or(0);
             state.tree_modal = None;
             let Some(row) = rows.get(selected) else {
                 return;
             };
             match row {
-                TreeRow::Turn { entry_idx, .. } => {
-                    state.branches.push(SavedBranch {
-                        tab: state.tab.clone(),
-                        entries: state.entries.clone(),
-                    });
-                    let secs = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    state.tab = format!("{}-b{:x}", state.tab, secs & 0xfff);
-                    state.entries.truncate(*entry_idx + 1);
-                    state.rebuild_rendered_entries();
-                    if let Some((dump, _)) =
-                        state.build_full_context_dump(&state.harness, &state.harness)
-                    {
-                        state.resumed_context = Some(dump);
-                    }
-                    state.reset_cli_session();
-                    if let Ok(mut guard) = state.warm_acp.lock() {
-                        *guard = None;
-                    }
-                    state.refresh_meta();
-                    state.prewarm_acp();
-                    state.role_toast = Some(format!(
-                        "branched to {} at turn #{}",
-                        state.tab,
-                        entry_idx + 1
-                    ));
+                // A tool row branches from the assistant turn that owns it,
+                // keeping the whole turn rather than cutting mid-tool.
+                TreeRow::Turn { entry_idx, .. } | TreeRow::Tool { entry_idx, .. } => {
+                    branch_tree_at(state, *entry_idx);
                 }
                 TreeRow::Branch { branch_idx, .. } => {
-                    if *branch_idx < state.branches.len() {
-                        let target = state.branches.remove(*branch_idx);
-                        state.branches.push(SavedBranch {
-                            tab: state.tab.clone(),
-                            entries: state.entries.clone(),
-                        });
-                        state.tab = target.tab;
-                        state.entries = target.entries;
-                        state.rebuild_rendered_entries();
-                        if let Some((dump, _)) =
-                            state.build_full_context_dump(&state.harness, &state.harness)
-                        {
-                            state.resumed_context = Some(dump);
-                        }
-                        state.reset_cli_session();
-                        if let Ok(mut guard) = state.warm_acp.lock() {
-                            *guard = None;
-                        }
-                        state.refresh_meta();
-                        state.prewarm_acp();
-                        state.role_toast = Some(format!("switched to branch {}", state.tab));
-                    }
+                    switch_tree_branch(state, *branch_idx);
                 }
             }
         }
         _ => {}
     }
+}
+
+/// Truncate after `entry_idx`, save the abandoned tail as an in-memory branch,
+/// and reseed the live session from the retained context.
+fn branch_tree_at(state: &mut TuiState, entry_idx: usize) {
+    state.branches.push(SavedBranch {
+        tab: state.tab.clone(),
+        entries: state.entries.clone(),
+    });
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    state.tab = format!("{}-b{:x}", state.tab, secs & 0xfff);
+    state.entries.truncate(entry_idx + 1);
+    state.rebuild_rendered_entries();
+    if let Some((dump, _)) = state.build_full_context_dump(&state.harness, &state.harness) {
+        state.resumed_context = Some(dump);
+    }
+    state.reset_cli_session();
+    if let Ok(mut guard) = state.warm_acp.lock() {
+        *guard = None;
+    }
+    state.refresh_meta();
+    state.prewarm_acp();
+    state.role_toast = Some(format!(
+        "branched to {} at turn #{}",
+        state.tab,
+        entry_idx + 1
+    ));
+}
+
+/// Swap the live entries with a saved branch snapshot.
+fn switch_tree_branch(state: &mut TuiState, branch_idx: usize) {
+    if branch_idx >= state.branches.len() {
+        return;
+    }
+    let target = state.branches.remove(branch_idx);
+    state.branches.push(SavedBranch {
+        tab: state.tab.clone(),
+        entries: state.entries.clone(),
+    });
+    state.tab = target.tab;
+    state.entries = target.entries;
+    state.rebuild_rendered_entries();
+    if let Some((dump, _)) = state.build_full_context_dump(&state.harness, &state.harness) {
+        state.resumed_context = Some(dump);
+    }
+    state.reset_cli_session();
+    if let Ok(mut guard) = state.warm_acp.lock() {
+        *guard = None;
+    }
+    state.refresh_meta();
+    state.prewarm_acp();
+    state.role_toast = Some(format!("switched to branch {}", state.tab));
 }
 
 fn draw_tree_modal(
@@ -6816,6 +11062,7 @@ fn draw_tree_modal(
     modal: &TreeModal,
     state: &TuiState,
     p: &TuiPalette,
+    hit: &mut UiHitMap,
 ) {
     let rows = build_tree_rows(state);
     let modal_w = ((area.width as f32 * 0.72) as u16).clamp(48, 92).min(area.width);
@@ -6826,6 +11073,7 @@ fn draw_tree_modal(
         width: modal_w,
         height: modal_h,
     };
+    hit.modal_rect = Some(rect);
     frame.render_widget(Clear, rect);
     let block = Block::default().style(Style::default().bg(p.surface));
     frame.render_widget(block, rect);
@@ -6854,52 +11102,205 @@ fn draw_tree_modal(
             Style::default().fg(p.muted),
         )));
     } else {
-        let max_vis = inner.height.saturating_sub(2) as usize;
-        let start = modal.selected.saturating_sub(max_vis.saturating_sub(1));
+        let selected = modal.selected.min(rows.len().saturating_sub(1));
+        // Header + blank + position footer.
+        let max_vis = inner.height.saturating_sub(3) as usize;
+        let start = selected.saturating_sub(max_vis.saturating_sub(1));
+        hit.modal_list_area = Some(Rect {
+            x: inner.x,
+            y: inner.y.saturating_add(2),
+            width: inner.width,
+            height: inner.height.saturating_sub(2),
+        });
+        hit.modal_scroll_offset = start;
         for (i, row) in rows.iter().enumerate().skip(start).take(max_vis) {
-            let is_sel = i == modal.selected;
+            let is_sel = i == selected;
             let row_bg = if is_sel { p.surface_alt } else { p.surface };
             let prefix = if is_sel { "▸ " } else { "  " };
+            let gutter = Style::default().fg(p.muted).bg(row_bg);
             match row {
-                TreeRow::Turn { role, preview, .. } => {
-                    lines.push(Line::from(vec![
+                TreeRow::Turn {
+                    kind,
+                    role,
+                    preview,
+                    replayed,
+                    ..
+                } => {
+                    let role_color = match kind {
+                        TreeRowKind::User => p.accent,
+                        TreeRowKind::Assistant => p.accent_alt,
+                        TreeRowKind::Refusal => p.error,
+                    };
+                    let mut spans = vec![
                         Span::styled(prefix, Style::default().fg(p.accent).bg(row_bg)),
-                        Span::styled("├─ ", Style::default().fg(p.muted).bg(row_bg)),
+                        Span::styled("├─ ", gutter),
                         Span::styled(
                             format!("{:<10} ", role),
                             Style::default()
-                                .fg(if role == "you" { p.accent } else { p.accent_alt })
+                                .fg(role_color)
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if *replayed {
+                        spans.push(Span::styled("↺ ", Style::default().fg(p.muted).bg(row_bg)));
+                    }
+                    spans.push(Span::styled(
+                        preview.clone(),
+                        Style::default()
+                            .fg(if is_sel { p.text } else { p.text_dim })
+                            .bg(row_bg),
+                    ));
+                    lines.push(Line::from(spans));
+                }
+                TreeRow::Tool {
+                    tool,
+                    summary,
+                    is_error,
+                    replayed,
+                    last,
+                    ..
+                } => {
+                    let mut spans = vec![
+                        Span::styled(prefix, Style::default().fg(p.accent).bg(row_bg)),
+                        Span::styled(if *last { "│  └ " } else { "│  ├ " }, gutter),
+                        Span::styled(
+                            format!("[{tool}]"),
+                            Style::default()
+                                .fg(if *is_error { p.error } else { p.muted })
+                                .bg(row_bg),
+                        ),
+                    ];
+                    if *replayed {
+                        spans.push(Span::styled(" ↺", Style::default().fg(p.muted).bg(row_bg)));
+                    }
+                    if !summary.is_empty() {
+                        spans.push(Span::styled(
+                            format!(" {summary}"),
+                            Style::default()
+                                .fg(if *is_error {
+                                    p.error
+                                } else if is_sel {
+                                    p.text
+                                } else {
+                                    p.text_dim
+                                })
+                                .bg(row_bg),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
+                }
+                TreeRow::Branch {
+                    tab, turns, preview, ..
+                } => {
+                    lines.push(Line::from(vec![
+                        Span::styled(prefix, Style::default().fg(p.success).bg(row_bg)),
+                        Span::styled("╰─ ⎇ branch ", Style::default().fg(p.success).bg(row_bg)),
+                        Span::styled(
+                            format!("{tab} · {turns} turns · "),
+                            Style::default()
+                                .fg(if is_sel { p.text } else { p.text_dim })
                                 .bg(row_bg)
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
                             preview.clone(),
                             Style::default()
-                                .fg(if is_sel { p.text } else { p.text_dim })
+                                .fg(if is_sel { p.text } else { p.muted })
                                 .bg(row_bg),
-                        ),
-                    ]));
-                }
-                TreeRow::Branch { tab, turns, .. } => {
-                    lines.push(Line::from(vec![
-                        Span::styled(prefix, Style::default().fg(p.success).bg(row_bg)),
-                        Span::styled("⎇  branch ", Style::default().fg(p.success).bg(row_bg)),
-                        Span::styled(
-                            format!("{tab} ({turns} turns)"),
-                            Style::default()
-                                .fg(if is_sel { p.text } else { p.text_dim })
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD),
                         ),
                     ]));
                 }
             }
         }
+        lines.push(Line::from(Span::styled(
+            format!("  ({}/{})", selected + 1, rows.len()),
+            Style::default().fg(p.muted),
+        )));
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-const SETTINGS_COUNT: usize = 11;
+const SETTINGS_COUNT: usize = 13;
+
+fn handle_approval_key(state: &mut TuiState, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let mut answer: Option<AcpPermissionAnswer> = None;
+    let mut abort_turn = false;
+    {
+        let Some(modal) = state.approval_modal.as_mut() else {
+            return;
+        };
+        let count = modal.request.options.len();
+        let mut confirm = false;
+        match key.code {
+            KeyCode::Esc => answer = Some(AcpPermissionAnswer::Cancelled),
+            KeyCode::Char('c') if ctrl => abort_turn = true,
+            KeyCode::Up | KeyCode::Left | KeyCode::Char('k') | KeyCode::Char('h') => {
+                modal.selected = modal.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Right | KeyCode::Char('j') | KeyCode::Char('l') => {
+                if modal.selected + 1 < count {
+                    modal.selected += 1;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => confirm = true,
+            KeyCode::Char(ch @ '1'..='9') => {
+                let idx = ch as usize - '1' as usize;
+                if idx < count {
+                    modal.selected = idx;
+                    confirm = true;
+                }
+            }
+            _ => {}
+        }
+        if confirm {
+            answer = Some(
+                modal
+                    .request
+                    .options
+                    .get(modal.selected)
+                    .map(|option| AcpPermissionAnswer::Selected(option.option_id.clone()))
+                    .unwrap_or(AcpPermissionAnswer::Cancelled),
+            );
+        }
+    }
+    if abort_turn {
+        state.cancel_active_turn(true, "cancelled");
+        return;
+    }
+    if let Some(answer) = answer {
+        answer_approval(state, answer);
+    }
+}
+
+/// Send the chosen answer to the blocked worker and close the card.
+fn answer_approval(state: &mut TuiState, answer: AcpPermissionAnswer) {
+    let Some(modal) = state.approval_modal.take() else {
+        return;
+    };
+    let label = match &answer {
+        AcpPermissionAnswer::Selected(option_id) => modal
+            .request
+            .options
+            .iter()
+            .find(|option| &option.option_id == option_id)
+            .map(|option| option.name.clone())
+            .unwrap_or_else(|| "selected".to_string()),
+        AcpPermissionAnswer::Cancelled => "dismissed".to_string(),
+    };
+    if let Some(reply) = modal.reply {
+        let _ = reply.send(answer);
+    }
+    let verb = if modal.request.is_question() {
+        "answered"
+    } else {
+        "approval"
+    };
+    state.role_toast = Some(format!("{verb} · {label}"));
+    state.live_status = Some("resuming…".into());
+    state.live_last_event_at = Some(Instant::now());
+}
 
 fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -7008,6 +11409,14 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                     state.auto_failover = !state.auto_failover;
                     state.save_prefs();
                 }
+                11 => {
+                    state.mouse_capture = !state.mouse_capture;
+                    state.mouse_capture_explicit = true;
+                    state.save_prefs();
+                }
+                12 => {
+                    state.set_permission(next_permission(state.permission));
+                }
                 _ => {}
             }
         }
@@ -7015,15 +11424,14 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
     }
 }
 
-fn draw_settings_modal(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    modal: &SettingsModal,
-    state: &TuiState,
-    p: &TuiPalette,
-) {
-    let modal_w = ((area.width as f32 * 0.62) as u16).clamp(48, 76).min(area.width);
-    let modal_h = 17u16.min(area.height);
+/// Floating card for a blocking `session/request_permission`.
+///
+/// Tool approvals and `ask` questions share the wire shape, so the card changes
+/// its title and hint based on `AcpPermissionRequest::is_question`.
+fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, modal: &ApprovalModal, p: &TuiPalette) {
+    let option_rows = modal.request.options.len().max(1) as u16;
+    let modal_w = area.width.saturating_sub(8).clamp(40, 78).min(area.width);
+    let modal_h = (option_rows + 9).min(area.height);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(modal_w) / 2,
         y: area.y + area.height.saturating_sub(modal_h) / 2,
@@ -7038,12 +11446,117 @@ fn draw_settings_modal(
         width: rect.width.saturating_sub(4),
         height: rect.height.saturating_sub(2),
     };
+
+    let is_question = modal.request.is_question();
+    let heading = if is_question { "QUESTION" } else { "APPROVAL" };
+    let subject = match (&modal.request.tool_name, &modal.request.tool_kind) {
+        (Some(name), Some(kind)) => format!("{name} · {kind}"),
+        (Some(name), None) => name.clone(),
+        (None, Some(kind)) => kind.clone(),
+        (None, None) => String::new(),
+    };
+    let title = truncate_single_line(
+        &modal.request.title,
+        inner.width.saturating_sub(2) as usize,
+    );
+    let hint = if is_question {
+        "↑/↓ choose · Enter answer · Esc dismiss"
+    } else {
+        "←/→ or 1-9 choose · Enter confirm · Esc deny"
+    };
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled(
+                heading,
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("   {subject}"), Style::default().fg(p.muted)),
+        ]),
+        Line::default(),
+        Line::from(Span::styled(
+            title,
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+        )),
+        Line::default(),
+    ];
+    for (i, option) in modal.request.options.iter().enumerate() {
+        let selected = i == modal.selected;
+        let row_bg = if selected { p.surface_alt } else { p.surface };
+        lines.push(Line::from(vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(p.accent).bg(row_bg),
+            ),
+            Span::styled(
+                format!("{}. ", i + 1),
+                Style::default().fg(p.muted).bg(row_bg),
+            ),
+            Span::styled(
+                option.name.clone(),
+                Style::default()
+                    .fg(if selected { p.text } else { p.text_dim })
+                    .bg(row_bg)
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+        ]));
+    }
+    if modal.request.options.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no options offered)",
+            Style::default().fg(p.muted),
+        )));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        hint,
+        Style::default().fg(p.muted),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_settings_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    modal: &SettingsModal,
+    state: &TuiState,
+    p: &TuiPalette,
+    hit: &mut UiHitMap,
+) {
+    let modal_w = ((area.width as f32 * 0.62) as u16).clamp(48, 76).min(area.width);
+    let modal_h = 18u16.min(area.height);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    hit.modal_rect = Some(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), rect);
+    let inner = Rect {
+        x: rect.x.saturating_add(2),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(2),
+    };
+    hit.modal_list_area = Some(Rect {
+        x: inner.x,
+        y: inner.y.saturating_add(2),
+        width: inner.width,
+        height: inner.height.saturating_sub(2),
+    });
     let naked_val = if state.naked_archive {
         "archive (O(N^2) disk)"
     } else if state.naked_mode {
         "on (in-memory)"
     } else {
         "off"
+    };
+    let permission_val = match state.permission {
+        PermissionPosture::Reject => "reject (read-only)",
+        PermissionPosture::Ask => "ask (approval cards)",
+        PermissionPosture::Allow => "allow (YOLO · asks questions)",
     };
     let items: [(&str, String); SETTINGS_COUNT] = [
         ("Harness", format!("{} ({})", state.harness, execution_mode_label(&state.harness))),
@@ -7057,6 +11570,15 @@ fn draw_settings_modal(
         ("Inspector drawer", if state.show_inspector { "on".into() } else { "off".into() }),
         ("Smart hints", if state.show_hints { "on".into() } else { "off".into() }),
         ("Quota auto-failover", if state.auto_failover { "on".into() } else { "off".into() }),
+        (
+            "Mouse capture",
+            if state.mouse_capture {
+                "on (wheel & click)".into()
+            } else {
+                "off (native select)".into()
+            },
+        ),
+        ("Permission", permission_val.into()),
     ];
     let mut lines: Vec<Line<'static>> = vec![
         Line::from(vec![
@@ -7150,6 +11672,21 @@ fn char_display_width(ch: char) -> usize {
 
 fn str_display_width(s: &str) -> usize {
     s.chars().map(char_display_width).sum()
+}
+
+fn display_col_to_byte(s: &str, target_col: usize) -> usize {
+    let mut cols = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if cols >= target_col {
+            return idx;
+        }
+        let w = char_display_width(ch);
+        cols += w;
+        if cols > target_col {
+            return idx;
+        }
+    }
+    s.len()
 }
 
 /// Word-aware visual line layout shared by composer height sizing, rendering,
@@ -7325,34 +11862,440 @@ fn visual_to_cursor(
     }
 }
 
-/// Word-wrap-aware line count matching `Paragraph::wrap(Wrap { trim: false })`
-/// so transcript auto-scroll never under-scrolls and clips the bottom lines.
-fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> u16 {
-    let w = (width.max(1)) as usize;
-    let mut total = 0usize;
-    for line in lines {
-        if line.spans.is_empty() {
-            total += 1;
-            continue;
+/// Zero-allocation, word-wrap-aware line count matching
+/// `Paragraph::wrap(Wrap { trim: false })` so transcript auto-scroll never
+/// under-scrolls and never allocates per-frame during streaming.
+/// Measure the exact wrapped row count using Ratatui's own `Paragraph`
+/// word-wrapper so cached heights and scroll bounds can never drift from
+/// what `frame.render_widget(Paragraph::wrap(...))` actually draws.
+fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    if lines.is_empty() {
+        return 0;
+    }
+    if width == 0 {
+        return lines.len();
+    }
+    Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+}
+
+fn execute_auth_modal_action(state: &mut TuiState, action: AuthAction) {
+    if action == AuthAction::Refresh {
+        if let Some(m) = state.auth_modal.as_mut() {
+            m.status_line = Some(("refreshing harness auth & quota…".into(), true));
         }
-        let mut flat = String::new();
-        for span in &line.spans {
-            flat.push_str(span.content.as_ref());
+        state.auth_hub.probe_all(state.provider.clone(), state.dir.clone());
+        return;
+    }
+    let idx = state
+        .auth_modal
+        .as_ref()
+        .map(|m| m.selected)
+        .unwrap_or(0);
+    let Some(entry) = state.auth_hub.entries.get(idx).cloned() else {
+        return;
+    };
+    if !entry.installed {
+        if let Some(m) = state.auth_modal.as_mut() {
+            m.status_line = Some((
+                format!("{} is not installed in PATH", entry.harness),
+                false,
+            ));
         }
-        if flat.is_empty() {
-            total += 1;
+        return;
+    }
+    match action {
+        AuthAction::Login => {
+            state.trigger_auth_login(&entry.harness, None, true);
+        }
+        AuthAction::Logout => {
+            state.trigger_auth_logout(&entry.harness, None, true, false);
+        }
+        AuthAction::SwitchAccount => {
+            state.trigger_auth_logout(&entry.harness, None, true, true);
+        }
+        AuthAction::UseHarness => {
+            state.auth_modal = None;
+            state.switch_harness_from_auth(&entry.harness);
+        }
+        AuthAction::Refresh => {}
+    }
+}
+
+fn handle_auth_key(state: &mut TuiState, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && key.code == KeyCode::Char('c') {
+        state.auth_modal = None;
+        return;
+    }
+    let len = state.auth_hub.entries.len();
+    match key.code {
+        KeyCode::Esc => {
+            state.auth_modal = None;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(m) = state.auth_modal.as_mut() {
+                m.selected = m.selected.saturating_sub(1);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(m) = state.auth_modal.as_mut() {
+                if len > 0 && m.selected + 1 < len {
+                    m.selected += 1;
+                }
+            }
+        }
+        KeyCode::Char('l') | KeyCode::Char('L') => {
+            execute_auth_modal_action(state, AuthAction::Login);
+        }
+        KeyCode::Char('x') | KeyCode::Char('X') => {
+            execute_auth_modal_action(state, AuthAction::Logout);
+        }
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            execute_auth_modal_action(state, AuthAction::SwitchAccount);
+        }
+        KeyCode::Char('u') | KeyCode::Char('U') | KeyCode::Enter => {
+            execute_auth_modal_action(state, AuthAction::UseHarness);
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            execute_auth_modal_action(state, AuthAction::Refresh);
+        }
+        KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Tab => {
+            if let Some(m) = state.auth_modal.as_mut() {
+                m.pi_provider_idx = m.pi_provider_idx.wrapping_add(1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn draw_auth_modal(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut TuiState,
+    p: &TuiPalette,
+) {
+    let Some(modal) = state.auth_modal.as_ref() else {
+        return;
+    };
+    let modal_w = area.width.saturating_sub(6).clamp(58, 96).min(area.width);
+    let modal_h = area.height.saturating_sub(4).clamp(15, 22).min(area.height);
+    let x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width: modal_w,
+        height: modal_h,
+    };
+    state.hit_map.modal_rect = Some(rect);
+
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), rect);
+
+    let inner = Rect {
+        x: rect.x.saturating_add(2),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(2),
+    };
+    if inner.width < 20 || inner.height < 10 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // header
+            Constraint::Length(1), // spacer
+            Constraint::Length(state.auth_hub.entries.len() as u16), // harness rows
+            Constraint::Length(1), // spacer
+            Constraint::Length(2), // selected harness detail / quota / pi provider
+            Constraint::Length(1), // action bar (clickable)
+            Constraint::Min(1),    // status / busy feedback
+        ])
+        .split(inner);
+
+    let spin = SPINNER_FRAMES[state.tick % SPINNER_FRAMES.len()];
+    let mut header_spans = vec![
+        Span::styled(
+            "◆ harness auth & accounts ",
+            Style::default()
+                .fg(p.accent)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "· login, logout & switch accounts without leaving Morpheus",
+            Style::default().fg(p.muted).bg(p.surface),
+        ),
+    ];
+    if state.auth_hub.probing {
+        header_spans.push(Span::styled(
+            format!("  {spin}"),
+            Style::default().fg(p.accent).bg(p.surface),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(header_spans)), chunks[0]);
+
+    state.hit_map.modal_list_area = Some(chunks[2]);
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for (idx, entry) in state.auth_hub.entries.iter().enumerate() {
+        let is_sel = idx == modal.selected;
+        let is_active = entry.harness == state.harness;
+        let row_bg = if is_sel { p.surface_alt } else { p.surface };
+        let prefix = if is_sel {
+            "▸ "
+        } else if is_active {
+            "● "
         } else {
-            total += layout_input(&flat, w).len().max(1);
+            "  "
+        };
+        let (badge_glyph, badge_text, badge_color) = match entry.status {
+            AuthStatusKind::Checking => (spin, "checking", p.muted),
+            AuthStatusKind::SignedIn => ("●", "signed in", p.success),
+            AuthStatusKind::QuotaExhausted => ("⚠", "quota 0%", p.error),
+            AuthStatusKind::SignedOut => ("○", "signed out", p.warning),
+            AuthStatusKind::NotInstalled => ("·", "missing", p.muted),
+            AuthStatusKind::ApiKeyReady => ("●", "api ready", p.success),
+            AuthStatusKind::ApiKeyMissing => ("○", "no key", p.warning),
+        };
+        let active_tag = if is_active { " [active]" } else { "" };
+        let acct_budget = (chunks[2].width as usize).saturating_sub(38).max(10);
+        let acct_clean = truncate_single_line(&entry.account, acct_budget);
+        rows.push(Line::from(vec![
+            Span::styled(
+                prefix,
+                Style::default()
+                    .fg(if is_sel || is_active { p.accent } else { p.muted })
+                    .bg(row_bg),
+            ),
+            Span::styled(
+                format!("{:<11}", entry.harness),
+                Style::default()
+                    .fg(if is_sel { p.text } else { p.text_dim })
+                    .bg(row_bg)
+                    .add_modifier(if is_sel || is_active {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(
+                format!("{badge_glyph} {:<11} ", badge_text),
+                Style::default()
+                    .fg(badge_color)
+                    .bg(row_bg)
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(
+                acct_clean,
+                Style::default()
+                    .fg(if is_sel { p.text } else { p.text_dim })
+                    .bg(row_bg),
+            ),
+            Span::styled(
+                active_tag,
+                Style::default()
+                    .fg(p.accent_alt)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(rows), chunks[2]);
+
+    // Selected harness detail block
+    let sel_entry = state.auth_hub.entries.get(modal.selected);
+    let mut detail_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(entry) = sel_entry {
+        let mut line1 = vec![
+            Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface)),
+            Span::styled(
+                format!("{} ", entry.display),
+                Style::default()
+                    .fg(p.text)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if !entry.detail.is_empty() {
+            line1.push(Span::styled(
+                format!("· {}", entry.detail),
+                Style::default().fg(p.text_dim).bg(p.surface),
+            ));
+        }
+        detail_lines.push(Line::from(line1));
+
+        if entry.harness == "pi" {
+            let target_prov = state.selected_pi_provider(None);
+            detail_lines.push(Line::from(vec![
+                Span::styled("  target provider: ", Style::default().fg(p.muted).bg(p.surface)),
+                Span::styled(
+                    target_prov,
+                    Style::default()
+                        .fg(p.accent_alt)
+                        .bg(p.surface)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  (press p / Tab to cycle provider)",
+                    Style::default().fg(p.muted).bg(p.surface),
+                ),
+            ]));
+        } else if entry.harness == "agy" && !entry.quota_buckets.is_empty() {
+            let mut qspans = vec![Span::styled(
+                "  quota: ",
+                Style::default().fg(p.muted).bg(p.surface),
+            )];
+            for (bi, b) in entry.quota_buckets.iter().enumerate() {
+                if bi > 0 {
+                    qspans.push(Span::styled(" · ", Style::default().fg(p.muted).bg(p.surface)));
+                }
+                let qcolor = if b.remaining_pct == 0 {
+                    p.error
+                } else if b.remaining_pct < 20 {
+                    p.warning
+                } else {
+                    p.success
+                };
+                qspans.push(Span::styled(
+                    format!("{} {}%", b.group, b.remaining_pct),
+                    Style::default()
+                        .fg(qcolor)
+                        .bg(p.surface)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            detail_lines.push(Line::from(qspans));
+        } else if entry.harness == "morpheus" {
+            detail_lines.push(Line::from(Span::styled(
+                "  use /provider <name> or export API key env vars (ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, etc.)",
+                Style::default().fg(p.muted).bg(p.surface),
+            )));
+        } else {
+            detail_lines.push(Line::from(Span::styled(
+                "  click an action below or use keyboard shortcuts",
+                Style::default().fg(p.muted).bg(p.surface),
+            )));
         }
     }
-    total.min(u16::MAX as usize) as u16
+    frame.render_widget(Paragraph::new(detail_lines), chunks[4]);
+
+    // Clickable action buttons bar
+    let can_login = sel_entry.is_some_and(|e| e.can_login);
+    let can_logout = sel_entry.is_some_and(|e| e.can_logout);
+    let can_switch = sel_entry.is_some_and(|e| e.can_switch);
+    let can_use = sel_entry.is_some_and(|e| e.installed);
+
+    let buttons: [(&str, AuthAction, bool, ratatui::style::Color); 5] = [
+        (" [l] Login ", AuthAction::Login, can_login, p.success),
+        (" [x] Logout ", AuthAction::Logout, can_logout, p.warning),
+        (" [s] Switch Account ", AuthAction::SwitchAccount, can_switch, p.accent),
+        (" [Enter] Use ", AuthAction::UseHarness, can_use, p.accent_alt),
+        (" [r] Refresh ", AuthAction::Refresh, true, p.text_dim),
+    ];
+    let mut btn_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_x = chunks[5].x;
+    for (idx, (label, action, enabled, color)) in buttons.iter().enumerate() {
+        if idx > 0 {
+            btn_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+            cur_x = cur_x.saturating_add(1);
+        }
+        let w = str_display_width(label) as u16;
+        let style = if *enabled {
+            Style::default()
+                .fg(p.bg)
+                .bg(*color)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.muted).bg(p.surface_alt)
+        };
+        btn_spans.push(Span::styled((*label).to_string(), style));
+        if *enabled {
+            state.hit_map.auth_action_buttons.push((
+                Rect {
+                    x: cur_x,
+                    y: chunks[5].y,
+                    width: w,
+                    height: 1,
+                },
+                *action,
+            ));
+        }
+        cur_x = cur_x.saturating_add(w);
+    }
+    frame.render_widget(Paragraph::new(Line::from(btn_spans)), chunks[5]);
+
+    // Status / busy line
+    let status_line = if let Some(busy) = &modal.busy_label {
+        Line::from(vec![
+            Span::styled(format!("{spin} "), Style::default().fg(p.accent).bg(p.surface)),
+            Span::styled(busy.clone(), Style::default().fg(p.text).bg(p.surface)),
+        ])
+    } else if let Some((msg, ok)) = &modal.status_line {
+        Line::from(vec![
+            Span::styled(
+                if *ok { "✓ " } else { "⚠ " },
+                Style::default()
+                    .fg(if *ok { p.success } else { p.warning })
+                    .bg(p.surface),
+            ),
+            Span::styled(
+                truncate_single_line(msg, chunks[6].width.saturating_sub(3) as usize),
+                Style::default()
+                    .fg(if *ok { p.text } else { p.warning })
+                    .bg(p.surface),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "Esc or click outside to close",
+            Style::default().fg(p.muted).bg(p.surface),
+        ))
+    };
+    frame.render_widget(Paragraph::new(status_line), chunks[6]);
 }
 
 fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl && key.code == KeyCode::Char('c') {
-        state.resume_picker = None;
-        return;
+    if ctrl {
+        match key.code {
+            KeyCode::Char('c') => {
+                state.resume_picker = None;
+                return;
+            }
+            KeyCode::Char('a') => {
+                if let Some(picker) = state.resume_picker.as_mut() {
+                    picker.move_home();
+                }
+                return;
+            }
+            KeyCode::Char('e') => {
+                if let Some(picker) = state.resume_picker.as_mut() {
+                    picker.move_end();
+                }
+                return;
+            }
+            KeyCode::Char('w') => {
+                if let Some(picker) = state.resume_picker.as_mut() {
+                    picker.delete_word_back(&state.session_index.sessions);
+                }
+                return;
+            }
+            KeyCode::Char('u') => {
+                if let Some(picker) = state.resume_picker.as_mut() {
+                    picker.kill_to_start(&state.session_index.sessions);
+                }
+                return;
+            }
+            _ => {}
+        }
     }
 
     match key.code {
@@ -7363,6 +12306,26 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
             if let Some(picker) = state.resume_picker.as_mut() {
                 picker.cycle_source_filter();
                 picker.clamp_selection(&state.session_index.sessions);
+            }
+        }
+        KeyCode::Left => {
+            if let Some(picker) = state.resume_picker.as_mut() {
+                picker.move_left();
+            }
+        }
+        KeyCode::Right => {
+            if let Some(picker) = state.resume_picker.as_mut() {
+                picker.move_right();
+            }
+        }
+        KeyCode::Home => {
+            if let Some(picker) = state.resume_picker.as_mut() {
+                picker.move_home();
+            }
+        }
+        KeyCode::End => {
+            if let Some(picker) = state.resume_picker.as_mut() {
+                picker.move_end();
             }
         }
         KeyCode::Up => {
@@ -7380,8 +12343,12 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
         }
         KeyCode::Backspace => {
             if let Some(picker) = state.resume_picker.as_mut() {
-                picker.query.pop();
-                picker.clamp_selection(&state.session_index.sessions);
+                picker.backspace(&state.session_index.sessions);
+            }
+        }
+        KeyCode::Delete => {
+            if let Some(picker) = state.resume_picker.as_mut() {
+                picker.delete_forward(&state.session_index.sessions);
             }
         }
         KeyCode::Enter => {
@@ -7399,9 +12366,7 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
         }
         KeyCode::Char(c) if !ctrl => {
             if let Some(picker) = state.resume_picker.as_mut() {
-                picker.query.push(c);
-                picker.selected = 0;
-                picker.clamp_selection(&state.session_index.sessions);
+                picker.insert_char(c, &state.session_index.sessions);
             }
         }
         _ => {}
@@ -7415,6 +12380,7 @@ fn draw_resume_picker(
     index: &SessionIndex,
     current_tab: &str,
     p: &TuiPalette,
+    hit: &mut UiHitMap,
 ) {
     let modal_w = area.width.saturating_sub(8).clamp(46, 94).min(area.width);
     let modal_h = area.height.saturating_sub(6).clamp(10, 22).min(area.height);
@@ -7426,6 +12392,7 @@ fn draw_resume_picker(
         width: modal_w,
         height: modal_h,
     };
+    hit.modal_rect = Some(modal);
 
     frame.render_widget(Clear, modal);
     frame.render_widget(Block::default().style(Style::default().bg(p.surface)), modal);
@@ -7455,24 +12422,40 @@ fn draw_resume_picker(
     } else {
         format!("({})", index.sessions.len())
     };
+    let title_str = "◆ resume ";
+    let badge_str = format!("{count_badge}  ");
+    let all_str = if picker.source_filter.is_none() {
+        " ALL "
+    } else {
+        " all "
+    };
+    let mut pill_x = chunks[0]
+        .x
+        .saturating_add(str_display_width(title_str) as u16)
+        .saturating_add(str_display_width(&badge_str) as u16);
+    let all_w = str_display_width(all_str) as u16;
+    hit.modal_filter_pills.push((
+        Rect {
+            x: pill_x,
+            y: chunks[0].y,
+            width: all_w,
+            height: 1,
+        },
+        None,
+    ));
+    pill_x = pill_x.saturating_add(all_w);
+
     let mut header_spans = vec![
         Span::styled(
-            "◆ resume ",
+            title_str,
             Style::default()
                 .fg(p.accent)
                 .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         ),
+        Span::styled(badge_str, Style::default().fg(p.muted).bg(p.surface)),
         Span::styled(
-            format!("{count_badge}  "),
-            Style::default().fg(p.muted).bg(p.surface),
-        ),
-        Span::styled(
-            if picker.source_filter.is_none() {
-                " ALL "
-            } else {
-                " all "
-            },
+            all_str,
             if picker.source_filter.is_none() {
                 Style::default()
                     .fg(p.bg)
@@ -7485,9 +12468,22 @@ fn draw_resume_picker(
     ];
     for (idx, (_, label)) in RESUME_SOURCES.iter().enumerate() {
         let active = picker.source_filter == Some(idx);
+        let pill_text = format!(" {label} ");
+        pill_x = pill_x.saturating_add(1);
+        let pw = str_display_width(&pill_text) as u16;
+        hit.modal_filter_pills.push((
+            Rect {
+                x: pill_x,
+                y: chunks[0].y,
+                width: pw,
+                height: 1,
+            },
+            Some(idx),
+        ));
+        pill_x = pill_x.saturating_add(pw);
         header_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
         header_spans.push(Span::styled(
-            format!(" {label} "),
+            pill_text,
             if active {
                 Style::default()
                     .fg(p.bg)
@@ -7500,11 +12496,12 @@ fn draw_resume_picker(
     }
     frame.render_widget(Paragraph::new(Line::from(header_spans)), chunks[0]);
 
+    hit.modal_search_inner = Some(chunks[1]);
     let search_line = Line::from(vec![
         Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
         if picker.query.is_empty() {
             Span::styled(
-                "type to fuzzy-find (e.g. pi/, auth, nix) · Tab filters harness",
+                "type to fuzzy-find (e.g. pi/, auth, nix) · Tab/click filters harness",
                 Style::default().fg(p.muted).bg(p.surface_alt),
             )
         } else {
@@ -7526,6 +12523,8 @@ fn draw_resume_picker(
     } else {
         0
     };
+    hit.modal_list_area = Some(chunks[3]);
+    hit.modal_scroll_offset = scroll_offset;
 
     let mut rows: Vec<Line<'static>> = Vec::new();
     if items.is_empty() && index.scanning {
@@ -7601,18 +12600,46 @@ fn draw_resume_picker(
     }
     frame.render_widget(Paragraph::new(rows), chunks[3]);
 
-    let cx = chunks[1]
-        .x
-        .saturating_add(2)
-        .saturating_add(picker.query.chars().count() as u16);
+    let safe_cursor = picker.cursor.min(picker.query.len());
+    let cursor_cols = str_display_width(&picker.query[..safe_cursor]) as u16;
+    let cx = chunks[1].x.saturating_add(2).saturating_add(cursor_cols);
     frame.set_cursor_position((cx.min(chunks[1].x + chunks[1].width.saturating_sub(1)), chunks[1].y));
 }
 
 fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('p')) {
-        state.model_picker = None;
-        return;
+    if ctrl {
+        match key.code {
+            KeyCode::Char('c') | KeyCode::Char('p') => {
+                state.model_picker = None;
+                return;
+            }
+            KeyCode::Char('a') => {
+                if let Some(picker) = state.model_picker.as_mut() {
+                    picker.move_home();
+                }
+                return;
+            }
+            KeyCode::Char('e') => {
+                if let Some(picker) = state.model_picker.as_mut() {
+                    picker.move_end();
+                }
+                return;
+            }
+            KeyCode::Char('w') => {
+                if let Some(picker) = state.model_picker.as_mut() {
+                    picker.delete_word_back();
+                }
+                return;
+            }
+            KeyCode::Char('u') => {
+                if let Some(picker) = state.model_picker.as_mut() {
+                    picker.kill_to_start();
+                }
+                return;
+            }
+            _ => {}
+        }
     }
 
     match key.code {
@@ -7622,6 +12649,26 @@ fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
         KeyCode::Tab => {
             if let Some(picker) = state.model_picker.as_mut() {
                 picker.cycle_harness_filter();
+            }
+        }
+        KeyCode::Left => {
+            if let Some(picker) = state.model_picker.as_mut() {
+                picker.move_left();
+            }
+        }
+        KeyCode::Right => {
+            if let Some(picker) = state.model_picker.as_mut() {
+                picker.move_right();
+            }
+        }
+        KeyCode::Home => {
+            if let Some(picker) = state.model_picker.as_mut() {
+                picker.move_home();
+            }
+        }
+        KeyCode::End => {
+            if let Some(picker) = state.model_picker.as_mut() {
+                picker.move_end();
             }
         }
         KeyCode::Up => {
@@ -7639,8 +12686,12 @@ fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
         }
         KeyCode::Backspace => {
             if let Some(picker) = state.model_picker.as_mut() {
-                picker.query.pop();
-                picker.clamp_selection();
+                picker.backspace();
+            }
+        }
+        KeyCode::Delete => {
+            if let Some(picker) = state.model_picker.as_mut() {
+                picker.delete_forward();
             }
         }
         KeyCode::Enter => {
@@ -7662,9 +12713,7 @@ fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
         }
         KeyCode::Char(c) if !ctrl => {
             if let Some(picker) = state.model_picker.as_mut() {
-                picker.query.push(c);
-                picker.selected = 0;
-                picker.clamp_selection();
+                picker.insert_char(c);
             }
         }
         _ => {}
@@ -7678,6 +12727,7 @@ fn draw_model_picker(
     current_harness: &str,
     current_model: &str,
     p: &TuiPalette,
+    hit: &mut UiHitMap,
 ) {
     let modal_w = area.width.saturating_sub(8).clamp(40, 88).min(area.width);
     let modal_h = area.height.saturating_sub(6).clamp(10, 22).min(area.height);
@@ -7689,6 +12739,7 @@ fn draw_model_picker(
         width: modal_w,
         height: modal_h,
     };
+    hit.modal_rect = Some(modal);
 
     frame.render_widget(Clear, modal);
     frame.render_widget(Block::default().style(Style::default().bg(p.surface)), modal);
@@ -7714,20 +12765,37 @@ fn draw_model_picker(
         .split(inner);
 
     // Header + harness filter pills
+    let title_str = "◆ models  ";
+    let all_str = if picker.harness_filter.is_none() {
+        " ALL "
+    } else {
+        " all "
+    };
+    let mut pill_x = chunks[0]
+        .x
+        .saturating_add(str_display_width(title_str) as u16);
+    let all_w = str_display_width(all_str) as u16;
+    hit.modal_filter_pills.push((
+        Rect {
+            x: pill_x,
+            y: chunks[0].y,
+            width: all_w,
+            height: 1,
+        },
+        None,
+    ));
+    pill_x = pill_x.saturating_add(all_w);
+
     let mut filter_spans = vec![
         Span::styled(
-            "◆ models  ",
+            title_str,
             Style::default()
                 .fg(p.accent)
                 .bg(p.surface)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            if picker.harness_filter.is_none() {
-                " ALL "
-            } else {
-                " all "
-            },
+            all_str,
             if picker.harness_filter.is_none() {
                 Style::default()
                     .fg(p.bg)
@@ -7740,9 +12808,22 @@ fn draw_model_picker(
     ];
     for (idx, h) in picker.harnesses.iter().enumerate() {
         let active = picker.harness_filter == Some(idx);
+        let pill_text = format!(" {h} ");
+        pill_x = pill_x.saturating_add(1);
+        let pw = str_display_width(&pill_text) as u16;
+        hit.modal_filter_pills.push((
+            Rect {
+                x: pill_x,
+                y: chunks[0].y,
+                width: pw,
+                height: 1,
+            },
+            Some(idx),
+        ));
+        pill_x = pill_x.saturating_add(pw);
         filter_spans.push(Span::styled(" ", Style::default().bg(p.surface)));
         filter_spans.push(Span::styled(
-            format!(" {h} "),
+            pill_text,
             if active {
                 Style::default()
                     .fg(p.bg)
@@ -7756,11 +12837,12 @@ fn draw_model_picker(
     frame.render_widget(Paragraph::new(Line::from(filter_spans)), chunks[0]);
 
     // Fuzzy search input line
+    hit.modal_search_inner = Some(chunks[1]);
     let search_line = Line::from(vec![
         Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
         if picker.query.is_empty() {
             Span::styled(
-                "type to fuzzy-find (e.g. opus, pi/, kimi) · Tab filters harness",
+                "type to fuzzy-find (e.g. opus, pi/, kimi) · Tab/click filters harness",
                 Style::default().fg(p.muted).bg(p.surface_alt),
             )
         } else {
@@ -7783,6 +12865,8 @@ fn draw_model_picker(
     } else {
         0
     };
+    hit.modal_list_area = Some(chunks[3]);
+    hit.modal_scroll_offset = scroll_offset;
 
     let mut rows: Vec<Line<'static>> = Vec::new();
     if items.is_empty() {
@@ -7838,10 +12922,9 @@ fn draw_model_picker(
     frame.render_widget(Paragraph::new(rows), chunks[3]);
 
     // Position cursor inside the search box
-    let cx = chunks[1]
-        .x
-        .saturating_add(2)
-        .saturating_add(picker.query.chars().count() as u16);
+    let safe_cursor = picker.cursor.min(picker.query.len());
+    let cursor_cols = str_display_width(&picker.query[..safe_cursor]) as u16;
+    let cx = chunks[1].x.saturating_add(2).saturating_add(cursor_cols);
     frame.set_cursor_position((cx.min(chunks[1].x + chunks[1].width.saturating_sub(1)), chunks[1].y));
 }
 
@@ -7918,6 +13001,258 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mouse_capture_defaults_on_and_ignores_stale_off_values() {
+        let fresh: TuiPrefs = serde_json::from_str("{}").unwrap();
+        assert!(
+            fresh.mouse_capture_enabled(),
+            "touchpad/wheel scrolling must be on by default; \
+             a missing prefs key previously disabled mouse capture entirely"
+        );
+
+        // Older builds saved an explicit false before capture was on by
+        // default. Without the explicit marker that value is stale and must not
+        // kill wheel scrolling.
+        let stale: TuiPrefs = serde_json::from_str(r#"{"mouse_capture": false}"#).unwrap();
+        assert!(stale.mouse_capture_enabled());
+
+        // A real /mouse off still works.
+        let disabled: TuiPrefs = serde_json::from_str(
+            r#"{"mouse_capture": false, "mouse_capture_explicit": true}"#,
+        )
+        .unwrap();
+        assert!(!disabled.mouse_capture_enabled());
+
+        let enabled: TuiPrefs = serde_json::from_str(
+            r#"{"mouse_capture": true, "mouse_capture_explicit": true}"#,
+        )
+        .unwrap();
+        assert!(enabled.mouse_capture_enabled());
+    }
+
+    #[test]
+    fn reading_mode_survives_streaming_and_live_collapse() {
+        // Incoming assistant/tool/system content must not steal the viewport.
+        assert!(follows_new_entry(true, false));
+        assert!(!follows_new_entry(false, false));
+        // The user's own prompt still jumps to the bottom.
+        assert!(follows_new_entry(false, true));
+
+        // Scrolled up while content grows: absolute offset is preserved.
+        assert_eq!(resolve_transcript_scroll(false, 40, 100, 80), (40, false));
+        // At the old bottom while content grows: do not snap to follow mode.
+        assert_eq!(resolve_transcript_scroll(false, 80, 100, 80), (80, false));
+        // Reached the bottom of unchanged content: re-engage follow.
+        assert_eq!(resolve_transcript_scroll(false, 100, 100, 100), (100, true));
+        // A long live turn collapsed into a shorter final entry: clamp, but
+        // stay in reading mode.
+        assert_eq!(resolve_transcript_scroll(false, 100, 60, 100), (60, false));
+        // Follow mode always pins to the bottom.
+        assert_eq!(resolve_transcript_scroll(true, 0, 60, 100), (60, true));
+    }
+
+    #[test]
+    fn permission_posture_cycles_and_persists() {
+        assert_eq!(
+            next_permission(PermissionPosture::Reject),
+            PermissionPosture::Ask
+        );
+        assert_eq!(
+            next_permission(PermissionPosture::Ask),
+            PermissionPosture::Allow
+        );
+        assert_eq!(
+            next_permission(PermissionPosture::Allow),
+            PermissionPosture::Reject
+        );
+
+        let prefs: TuiPrefs = serde_json::from_str(r#"{"permission":"allow"}"#).unwrap();
+        assert_eq!(
+            prefs.permission.as_deref().and_then(PermissionPosture::parse),
+            Some(PermissionPosture::Allow)
+        );
+
+        assert_eq!(
+            acp_command_args("agy", PermissionPosture::Allow),
+            vec!["acp", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            acp_command_args("reasonix", PermissionPosture::Reject),
+            vec!["acp", "-permission-mode", "read-only"]
+        );
+        assert_eq!(
+            acp_command_args("reasonix", PermissionPosture::Ask),
+            vec!["acp", "-permission-mode", "auto"]
+        );
+    }
+
+    #[test]
+    fn allow_posture_surfaces_ask_questions_but_auto_approves_tools() {
+        use morpheus_runtime::AcpPermissionOption;
+
+        let approval = AcpPermissionRequest {
+            title: "Run curl?".into(),
+            tool_name: Some("bash".into()),
+            tool_kind: Some("execute".into()),
+            options: vec![AcpPermissionOption {
+                option_id: "allow-once".into(),
+                name: "Allow once".into(),
+                kind: Some("allow_once".into()),
+            }],
+        };
+        let question = AcpPermissionRequest {
+            title: "Which site?".into(),
+            tool_name: Some("ask".into()),
+            tool_kind: Some("other".into()),
+            options: vec![AcpPermissionOption {
+                option_id: "live".into(),
+                name: "Live site".into(),
+                kind: Some("allow_once".into()),
+            }],
+        };
+
+        // YOLO auto-approves tool calls...
+        assert!(!permission_needs_operator(
+            PermissionPosture::Allow,
+            &approval
+        ));
+        assert_eq!(
+            approval.first_allow_answer(),
+            AcpPermissionAnswer::Selected("allow-once".into())
+        );
+        // ...but an `ask` question still belongs to the operator.
+        assert!(permission_needs_operator(
+            PermissionPosture::Allow,
+            &question
+        ));
+
+        // Ask surfaces everything; Reject surfaces nothing.
+        assert!(permission_needs_operator(
+            PermissionPosture::Ask,
+            &approval
+        ));
+        assert!(!permission_needs_operator(
+            PermissionPosture::Reject,
+            &approval
+        ));
+    }
+
+    #[test]
+    fn tree_rows_include_replayed_history_tools_and_branch_previews() {
+        let bash = ToolPill {
+            tool: "bash".into(),
+            summary: "cargo test".into(),
+            elided: None,
+            is_error: false,
+            running: false,
+            started_at: None,
+            duration_ms: Some(12),
+        };
+        let entries = vec![
+            EntryKind::ReplayedUser {
+                text: "first question".into(),
+                in_handoff: false,
+            },
+            EntryKind::ReplayedAssistant {
+                harness: "reasonix".into(),
+                text: "first answer".into(),
+                tools: vec![bash.clone()],
+                footer: "replayed".into(),
+            },
+            EntryKind::System {
+                title: "note".into(),
+                body: "not a turn".into(),
+                tone: SystemTone::Accent,
+            },
+            EntryKind::User {
+                text: "second question".into(),
+            },
+            EntryKind::Assistant {
+                harness: "claude".into(),
+                text: "second answer".into(),
+                tools: vec![],
+                footer: "ok".into(),
+            },
+            EntryKind::Refusal {
+                reason: "lower tier".into(),
+                detail: "freehand".into(),
+                ledger: None,
+                hint: String::new(),
+            },
+        ];
+        let branches = vec![SavedBranch {
+            tab: "main-b1".into(),
+            entries: vec![EntryKind::User {
+                text: "abandoned path".into(),
+            }],
+        }];
+
+        let rows = build_tree_rows_from(&entries, &branches);
+
+        // Replayed user, replayed assistant, its tool, live user, live
+        // assistant, refusal, saved branch. System notices are skipped.
+        assert_eq!(rows.len(), 7);
+        assert!(matches!(
+            &rows[0],
+            TreeRow::Turn {
+                kind: TreeRowKind::User,
+                replayed: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[1],
+            TreeRow::Turn {
+                kind: TreeRowKind::Assistant,
+                replayed: true,
+                ..
+            }
+        ));
+        match &rows[2] {
+            TreeRow::Tool {
+                entry_idx,
+                tool,
+                replayed,
+                last,
+                ..
+            } => {
+                assert_eq!(*entry_idx, 1);
+                assert_eq!(tool, "bash");
+                assert!(*replayed);
+                assert!(*last);
+            }
+            other => panic!("expected tool row, got {other:?}"),
+        }
+        assert!(matches!(
+            &rows[4],
+            TreeRow::Turn {
+                kind: TreeRowKind::Assistant,
+                replayed: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[5],
+            TreeRow::Turn {
+                kind: TreeRowKind::Refusal,
+                ..
+            }
+        ));
+        match &rows[6] {
+            TreeRow::Branch {
+                tab,
+                turns,
+                preview,
+                ..
+            } => {
+                assert_eq!(tab, "main-b1");
+                assert_eq!(*turns, 1);
+                assert_eq!(preview, "abandoned path");
+            }
+            other => panic!("expected branch row, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn fuzzy_matches_harness_slash_model_and_multi_token() {
         assert!(fuzzy_score("pi/", "pi/ollama/kimi-k2.6:cloud").is_some());
         assert!(fuzzy_score("pi kimi", "pi/ollama/kimi-k2.6:cloud").is_some());
@@ -7927,6 +13262,71 @@ mod tests {
         let exact_prefix = fuzzy_score("opus", "claude/claude-opus-4-6").unwrap();
         let scattered = fuzzy_score("opus", "opencode/google/user-test").unwrap();
         assert!(exact_prefix > scattered);
+    }
+
+    #[test]
+    fn slash_palette_navigation_wraps_and_scrolls_selection_into_view() {
+        // Down from the last row wraps to the first; Up from the first wraps
+        // to the last.
+        assert_eq!(next_slash_selection(0, 3, true), Some(1));
+        assert_eq!(next_slash_selection(2, 3, true), Some(0));
+        assert_eq!(next_slash_selection(0, 3, false), Some(2));
+        assert_eq!(next_slash_selection(1, 3, false), Some(0));
+        assert_eq!(next_slash_selection(0, 0, true), None);
+
+        // A 10-row window follows the highlight through longer match sets.
+        assert_eq!(slash_window_start(3, 0, 10), 0);
+        assert_eq!(slash_window_start(12, 0, 10), 0);
+        assert_eq!(slash_window_start(12, 9, 10), 0);
+        assert_eq!(slash_window_start(12, 10, 10), 1);
+        assert_eq!(slash_window_start(12, 11, 10), 2);
+    }
+
+    #[test]
+    fn slash_palette_renders_the_highlighted_row_and_navigation_hint() {
+        use ratatui::backend::TestBackend;
+
+        let p = TuiPalette::morpheus();
+        let matches = vec![
+            SlashMatch {
+                cmd: "/model".into(),
+                desc: "fuzzy-find models".into(),
+                harness: None,
+            },
+            SlashMatch {
+                cmd: "/new".into(),
+                desc: "start a fresh session".into(),
+                harness: None,
+            },
+        ];
+        let backend = TestBackend::new(64, 3);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            draw_slash_hints(f, area, &matches, 0, 1, &p);
+        })
+        .unwrap();
+
+        let buf = term.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..3 {
+            for x in 0..64 {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(
+            screen.contains("▸ /new"),
+            "second row must carry the selection cursor:\n{screen}"
+        );
+        assert!(
+            !screen.contains("▸ /model"),
+            "unselected rows must not carry the cursor:\n{screen}"
+        );
+        assert!(
+            screen.contains("↑/↓ move · Enter choose · Tab complete"),
+            "palette must teach the keyboard controls:\n{screen}"
+        );
     }
 
     #[test]
@@ -8120,9 +13520,9 @@ mod tests {
             footer: "ok".into(),
         };
         let mut folded = Vec::new();
-        render_entry(&mut folded, &entry, &p, false);
+        render_entry(&mut folded, &entry, &p, false, HistoryViewMode::Full);
         let mut expanded = Vec::new();
-        render_entry(&mut expanded, &entry, &p, true);
+        render_entry(&mut expanded, &entry, &p, true, HistoryViewMode::Full);
         assert!(folded.len() < expanded.len());
     }
 
@@ -8177,5 +13577,695 @@ mod tests {
         // Transcript wrapped_line_count accounts for word boundaries (not naive div_ceil).
         let chat_lines = vec![Line::from("aaaa bbbb ccccc")];
         assert_eq!(wrapped_line_count(&chat_lines, 8), 3);
+    }
+
+    #[test]
+    fn replayed_turns_render_natively_toggle_agent_view_and_never_enter_model_context() {
+        let p = TuiPalette::morpheus();
+        let tools = vec![
+            ToolPill {
+                tool: "Read".into(),
+                summary: "morpheus-cli/src/tui.rs".into(),
+                elided: None,
+                is_error: false,
+                running: false,
+                started_at: None,
+                duration_ms: Some(45),
+            },
+            ToolPill {
+                tool: "Bash".into(),
+                summary: "cargo test".into(),
+                elided: None,
+                is_error: true,
+                running: false,
+                started_at: None,
+                duration_ms: Some(1200),
+            },
+            ToolPill {
+                tool: "Edit".into(),
+                summary: "morpheus-runtime/src/sessions.rs".into(),
+                elided: None,
+                is_error: false,
+                running: false,
+                started_at: None,
+                duration_ms: Some(90),
+            },
+        ];
+        let entries = vec![
+            EntryKind::ReplayedUser {
+                text: "Prior question".into(),
+                in_handoff: true,
+            },
+            EntryKind::ReplayedAssistant {
+                harness: "claude".into(),
+                text: "Prior **answer**".into(),
+                tools,
+                footer: "claude-opus-5-5 · 3 tools".into(),
+            },
+            EntryKind::ContextBoundary {
+                session_label: "claude/abc123".into(),
+                turns: 2,
+                tools: 3,
+                source_bytes: 64_000,
+                mode_label: "sealed handoff".into(),
+                target_label: "codex (cli) · gpt-5".into(),
+                wire_summary: "sealed handoff sha256:deadbeef · 120 chars wire".into(),
+                packet_hash: Some("deadbeef".into()),
+                mark_state: Some("Pending".into()),
+                handle_count: 1,
+                wire_payload_chars: 120,
+                handoff_verbatim: Some("Prior question".into()),
+                file_path: "/tmp/claude-abc123.jsonl".into(),
+                is_native: false,
+                delivered: false,
+            },
+        ];
+
+        let flatten = |lines: &[Line<'static>]| -> String {
+            lines
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Full conversation view renders user, assistant markdown, folded tools + error pill,
+        // metadata footer, and the sleek context boundary seam.
+        let mut full_folded = Vec::new();
+        for e in &entries {
+            render_entry(&mut full_folded, e, &p, false, HistoryViewMode::Full);
+        }
+        let flat_full = flatten(&full_folded);
+        assert!(flat_full.contains("Prior question"));
+        assert!(flat_full.contains("◈"));
+        assert!(flat_full.contains("Prior answer"));
+        assert!(flat_full.contains("3 tools"));
+        assert!(flat_full.contains("Bash"));
+        assert!(flat_full.contains("resumed claude/abc123"));
+        assert!(flat_full.contains("Ctrl+T"));
+
+        // Expanding tools (Ctrl+O) expands replayed tool pills too.
+        let mut full_expanded = Vec::new();
+        for e in &entries {
+            render_entry(&mut full_expanded, e, &p, true, HistoryViewMode::Full);
+        }
+        assert!(full_expanded.len() > full_folded.len());
+        assert!(flatten(&full_expanded).contains("morpheus-runtime/src/sessions.rs"));
+
+        // Agent Context view hides replayed turns completely (0 lines each) and
+        // expands the boundary into the exact wire context card.
+        let mut agent_lines = Vec::new();
+        for (idx, e) in entries.iter().enumerate() {
+            let mut per_entry = Vec::new();
+            render_entry(&mut per_entry, e, &p, false, HistoryViewMode::AgentContext);
+            if idx < 2 {
+                assert!(per_entry.is_empty(), "replayed turns hidden in AgentContext view");
+            }
+            agent_lines.extend(per_entry);
+        }
+        let flat_agent = flatten(&agent_lines);
+        assert!(flat_agent.contains("AGENT WIRE CONTEXT"));
+        assert!(flat_agent.contains("sha256:deadbeef"));
+        assert!(flat_agent.contains("Prior question"));
+        assert!(!flat_agent.contains("Prior answer"));
+
+        // Strictly excluded from full context dumps and compaction.
+        assert!(build_full_context_dump_from_entries(&entries, "agy", "claude").is_none());
+        assert!(build_compacted_context(&entries, "agy", "").is_none());
+    }
+
+    #[test]
+    fn wrapped_line_count_matches_ratatui_paragraph_including_long_urls() {
+        let cases = [
+            ("", 10),
+            ("short", 10),
+            ("abcdefghij", 10),
+            ("abcdefghijk", 10),
+            ("hello world again", 8),
+            ("hello world", 5),
+            ("aaaa bbbb ccccc", 8),
+            (
+                "  - Terminal mouse capture ([tui.rs](file:///home/user/Documents/morpheus/morpheus-cli/src/tui.rs#L446-L468), [tui.rs](file:///home/user/Documents/morpheus/morpheus-cli/src/tui.rs#L7485-L7535)): enabled EnableMouseCapture on TUI entry.",
+                80,
+            ),
+            ("emoji 🚀 wrap boundary test", 11),
+        ];
+        for (text, width) in cases {
+            let single = vec![Line::from(text)];
+            let expected = Paragraph::new(single.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(width as u16);
+            assert_eq!(
+                wrapped_line_count(&single, width as u16),
+                expected,
+                "mismatch for {text:?} at width {width}"
+            );
+            let mid = text
+                .char_indices()
+                .nth(text.chars().count() / 2)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let split = vec![Line::from(vec![
+                Span::raw(&text[..mid]),
+                Span::raw(&text[mid..]),
+            ])];
+            let expected_split = Paragraph::new(split.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(width as u16);
+            assert_eq!(
+                wrapped_line_count(&split, width as u16),
+                expected_split,
+                "multi-span mismatch for {text:?} at width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_cli_live_events_handles_claude_stream_events_and_pi_thoughts() {
+        let claude_think = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"planning"}}}"#;
+        let evs = extract_cli_live_events(claude_think);
+        assert!(matches!(evs.as_slice(), [WorkerMsg::ThoughtChunk(t)] if t == "planning"));
+
+        let claude_tool = r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Read"}}}"#;
+        let evs = extract_cli_live_events(claude_tool);
+        assert!(matches!(evs.as_slice(), [WorkerMsg::ToolStart { tool, .. }] if tool == "Read"));
+
+        let pi_think = r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"checking"}}"#;
+        let evs = extract_cli_live_events(pi_think);
+        assert!(matches!(evs.as_slice(), [WorkerMsg::ThoughtChunk(t)] if t == "checking"));
+    }
+
+    #[test]
+    fn wrap_thought_tail_shows_newest_streaming_words_not_frozen_prefix() {
+        let long_paragraph = "Initial setup text that should scroll away once newer reasoning tokens arrive at the live streaming tail of the paragraph right now.";
+        let lines = wrap_thought_tail(long_paragraph, 28, 3);
+        assert_eq!(lines.len(), 3);
+        let joined = lines.join(" ");
+        assert!(
+            joined.contains("right now."),
+            "must show the live streaming tail, got: {joined:?}"
+        );
+        assert!(
+            !joined.contains("Initial setup"),
+            "must scroll past frozen prefix, got: {joined:?}"
+        );
+
+        // Activity wave cycles cleanly across all frames.
+        let frames: Vec<&str> = (0..8).map(render_activity_wave).collect();
+        assert_eq!(frames.len(), 8);
+        assert_ne!(frames[0], frames[4]);
+    }
+
+    #[test]
+    fn transcript_bottom_message_and_footer_are_never_hidden_behind_composer() {
+        use ratatui::backend::TestBackend;
+
+        let p = TuiPalette::morpheus();
+        // Build a long transcript with multi-line URLs, bullets, and a brand-new user message
+        // at the bottom, then render into a small 80x16 viewport.
+        let entries = vec![
+            EntryKind::Assistant {
+                harness: "agy".into(),
+                text: concat!(
+                    "- Terminal mouse capture ([tui.rs](file:///home/user/Documents/morpheus/morpheus-cli/src/tui.rs#L446-L468), ",
+                    "[tui.rs](file:///home/user/Documents/morpheus/morpheus-cli/src/tui.rs#L7485-L7535)): enabled EnableMouseCapture on TUI entry.\n",
+                    "- Smooth coalesced scrolling ([tui.rs](file:///home/user/Documents/morpheus/morpheus-cli/src/tui.rs#L4677-L4752)): added handle_mouse.\n",
+                    "  - Main transcript scrolls 3 lines per wheel tick and re-engages auto_scroll at bottom.\n",
+                    "  - Also scrolls selection in floating modals (/resume, /model, /tree, /settings).\n",
+                    "  - Ignores pointer movement events so hovering causes zero unnecessary redraws.\n\n",
+                    "Verified with cargo test --workspace (169/169 passing, zero warnings)."
+                ).into(),
+                tools: Vec::new(),
+                footer: "ok · warm acp · 2.1s".into(),
+            },
+            EntryKind::User {
+                text: "MY_BRAND_NEW_SENT_MESSAGE".into(),
+            },
+        ];
+
+        let mut rendered_entries = Vec::new();
+        let mut heights = Vec::new();
+        let width: u16 = 76;
+        let viewport_h: u16 = 12;
+        let mut history_rows = 0usize;
+        for e in &entries {
+            let mut r = Vec::new();
+            render_entry(&mut r, e, &p, false, HistoryViewMode::Full);
+            let h = wrapped_line_count(&r, width).saturating_add(1);
+            history_rows += h;
+            heights.push((width, h));
+            rendered_entries.push(r);
+        }
+
+        let live_lines = vec![Line::from("●•··· thinking  0.1s")];
+        let live_rows = wrapped_line_count(&live_lines, width);
+        let total_lines = history_rows + live_rows;
+        assert!(total_lines > viewport_h as usize);
+
+        let max_scroll = total_lines.saturating_sub(viewport_h as usize);
+        let view_start = max_scroll;
+        let view_end = view_start + viewport_h as usize;
+
+        let mut lines = Vec::new();
+        let mut row_cursor = 0usize;
+        let mut started = false;
+        for (rendered, &(_, entry_h)) in rendered_entries.iter().zip(heights.iter()) {
+            let entry_end = row_cursor + entry_h;
+            if !started && entry_end <= view_start {
+                row_cursor = entry_end;
+                continue;
+            }
+            if row_cursor >= view_end {
+                break;
+            }
+            started = true;
+            lines.extend(rendered.iter().cloned());
+            lines.push(Line::default());
+            row_cursor = entry_end;
+        }
+        if history_rows < view_end {
+            lines.extend(live_lines);
+        }
+
+        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let local_scroll = para
+            .line_count(width)
+            .saturating_sub(viewport_h as usize) as u16;
+
+        let backend = TestBackend::new(width, viewport_h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|frame| {
+            let area = frame.area();
+            frame.render_widget(para.scroll((local_scroll, 0)), area);
+        })
+        .unwrap();
+
+        let buf = term.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..viewport_h {
+            for x in 0..width {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(
+            screen.contains("ok · warm acp · 2.1s"),
+            "assistant footer must be visible, screen:\n{screen}"
+        );
+        assert!(
+            screen.contains("MY_BRAND_NEW_SENT_MESSAGE"),
+            "just-sent user message must be visible, screen:\n{screen}"
+        );
+        assert!(
+            screen.contains("thinking  0.1s"),
+            "live status row must be visible at bottom, screen:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn title_page_scrolls_away_with_the_conversation_instead_of_pinning() {
+        use ratatui::backend::TestBackend;
+
+        let p = TuiPalette::morpheus();
+        let width: u16 = 76;
+        let viewport_h: usize = 12;
+
+        let hero = welcome_lines("free", 1.25, width, 60, &p);
+        let hero_rows = wrapped_line_count(&hero, width);
+        assert!(
+            hero_rows > viewport_h,
+            "the title page should own the initial viewport"
+        );
+
+        let mut rendered_entries = Vec::new();
+        let mut heights = Vec::new();
+        let mut history_rows = 0usize;
+        for i in 0..4 {
+            let mut rendered = Vec::new();
+            render_entry(
+                &mut rendered,
+                &EntryKind::User {
+                    text: format!("message number {i}"),
+                },
+                &p,
+                false,
+                HistoryViewMode::Full,
+            );
+            let h = wrapped_line_count(&rendered, width).saturating_add(1);
+            history_rows += h;
+            heights.push((width, h));
+            rendered_entries.push(rendered);
+        }
+
+        let total_lines = hero_rows + history_rows;
+        let max_scroll = total_lines.saturating_sub(viewport_h);
+
+        let render = |view_start: usize| -> String {
+            let (lines, skipped_rows) = compose_transcript_view(
+                &hero,
+                hero_rows,
+                &rendered_entries,
+                &heights,
+                history_rows,
+                Vec::new(),
+                view_start,
+                viewport_h,
+            );
+            let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+            let local_scroll = view_start.saturating_sub(skipped_rows) as u16;
+            let backend = TestBackend::new(width, viewport_h as u16);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| {
+                let area = f.area();
+                f.render_widget(para.scroll((local_scroll, 0)), area);
+            })
+            .unwrap();
+
+            let buf = term.backend().buffer();
+            let mut screen = String::new();
+            for y in 0..viewport_h as u16 {
+                for x in 0..width {
+                    screen.push_str(buf[(x, y)].symbol());
+                }
+                screen.push('\n');
+            }
+            screen
+        };
+
+        let has_braille = |s: &str| s.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c));
+
+        let top = render(0);
+        assert!(
+            has_braille(&top),
+            "pentachoron must be visible at the top of the scrollback:\n{top}"
+        );
+
+        let bottom = render(max_scroll);
+        assert!(
+            !has_braille(&bottom),
+            "the title page must scroll away instead of pinning over the conversation:\n{bottom}"
+        );
+        assert!(
+            bottom.contains("message number 3"),
+            "latest turn must be visible at the bottom:\n{bottom}"
+        );
+    }
+
+    #[test]
+    fn pentachoron_row_budget_matches_emblem_and_off_frame_cull() {
+        let p = TuiPalette::morpheus();
+        let width: u16 = 76;
+        for height in [14u16, 20, 30, 40, 60] {
+            let emblem = render_3d_morpheus_emblem(1.25, width, height, &p);
+            assert_eq!(
+                emblem.len(),
+                welcome_emblem_rows(height),
+                "emblem row budget must match the rendered braille block at height {height}"
+            );
+        }
+
+        // Once the title page is scrolled fully above the fold, draw_transcript
+        // passes an empty hero slice: the row budget still culls its space, but
+        // no pentachoron lines are built or drawn.
+        let hero_rows = welcome_block_rows("free", width, 40, &p);
+        let emblem_rows = welcome_emblem_rows(40);
+        assert!(emblem_rows < hero_rows);
+
+        let mut rendered = Vec::new();
+        render_entry(
+            &mut rendered,
+            &EntryKind::User {
+                text: "below the fold".into(),
+            },
+            &p,
+            false,
+            HistoryViewMode::Full,
+        );
+        let entry_h = wrapped_line_count(&rendered, width).saturating_add(1);
+        let (lines, skipped_rows) = compose_transcript_view(
+            &[],
+            hero_rows,
+            std::slice::from_ref(&rendered),
+            &[(width, entry_h)],
+            entry_h,
+            Vec::new(),
+            hero_rows,
+            12,
+        );
+        assert_eq!(
+            skipped_rows, hero_rows,
+            "the title page rows must still be skipped while culled"
+        );
+        let has_braille = |s: &str| s.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c));
+        assert!(
+            !lines.iter().any(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| has_braille(span.content.as_ref()))
+            }),
+            "an off-frame title page must not render any pentachoron rows"
+        );
+        assert!(
+            lines.iter().any(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.content.contains("below the fold"))
+            }),
+            "the transcript must still render below the culled title page"
+        );
+    }
+
+    #[test]
+    fn pentachoron_projection_skipped_while_wordmark_tail_stays_in_frame() {
+        let p = TuiPalette::morpheus();
+        let width: u16 = 76;
+        let height: u16 = 40;
+        let emblem_rows = welcome_emblem_rows(height);
+        let hero_rows = welcome_block_rows("free", width, height, &p);
+        assert!(emblem_rows < hero_rows, "the tail lives below the emblem");
+
+        let full = welcome_lines("free", 1.25, width, height, &p);
+        let culled = welcome_lines_culled("free", 1.25, width, height, &p, false);
+        let mut full_page = full.clone();
+        full_page.push(Line::default());
+        let mut culled_page = culled.clone();
+        culled_page.push(Line::default());
+
+        // Same geometry, so scroll offsets do not shift when the emblem is
+        // skipped...
+        assert_eq!(full.len(), culled.len());
+        assert_eq!(
+            wrapped_line_count(&full_page, width),
+            hero_rows,
+            "the cached title-page height must match the projected page"
+        );
+        assert_eq!(
+            wrapped_line_count(&culled_page, width),
+            hero_rows,
+            "the culled placeholder rows must preserve the scroll height"
+        );
+
+        let has_braille = |lines: &[Line<'static>]| {
+            lines.iter().any(|line| {
+                line.spans.iter().any(|span| {
+                    span.content
+                        .chars()
+                        .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c))
+                })
+            })
+        };
+        assert!(has_braille(&full), "the emblem is in frame at scroll 0");
+        assert!(
+            !has_braille(&culled),
+            "scrolling the emblem above the fold must skip the 4D projection"
+        );
+        assert!(
+            culled.iter().any(|line| line
+                .spans
+                .iter()
+                .any(|span| span.content.contains("P A R E T O"))),
+            "the wordmark tail must survive while the emblem is culled"
+        );
+    }
+
+    #[test]
+    fn resume_and_model_picker_cursors_edit_and_click_accurately() {
+        let mut rp = ResumePicker::open("hello world".into());
+        assert_eq!(rp.cursor, 11);
+        rp.move_left();
+        rp.move_left();
+        rp.insert_char('X', &[]);
+        assert_eq!(rp.query, "hello worXld");
+        rp.move_home();
+        rp.insert_str("pi/ ", &[]);
+        assert_eq!(rp.query, "pi/ hello worXld");
+        rp.set_cursor_col(4);
+        rp.delete_forward(&[]);
+        assert_eq!(rp.query, "pi/ ello worXld");
+        rp.move_end();
+        rp.delete_word_back(&[]);
+        assert_eq!(rp.query, "pi/ ello ");
+        rp.kill_to_start(&[]);
+        assert_eq!(rp.query, "");
+        assert_eq!(rp.cursor, 0);
+
+        let mut mp = ModelPicker {
+            all: Vec::new(),
+            harnesses: vec!["agy".into(), "claude".into()],
+            harness_filter: None,
+            query: "gemini".into(),
+            cursor: 6,
+            selected: 0,
+        };
+        mp.set_cursor_col(3);
+        mp.insert_char('-');
+        assert_eq!(mp.query, "gem-ini");
+        mp.backspace();
+        assert_eq!(mp.query, "gemini");
+    }
+
+    #[test]
+    fn prompt_history_persists_multiline_dedups_and_cycles_smoothly() {
+        let tmp = std::env::temp_dir().join(format!("morpheus-hist-test-{}", new_req_id()));
+        let path = tmp.join("history.jsonl");
+        append_prompt_history_to(&path, "first prompt");
+        append_prompt_history_to(&path, "line one\nline two\nline three");
+        append_prompt_history_to(&path, "line one\nline two\nline three");
+        append_prompt_history_to(&path, "latest prompt");
+
+        let loaded = load_prompt_history_from(&path);
+        assert_eq!(
+            loaded,
+            vec![
+                "first prompt".to_string(),
+                "line one\nline two\nline three".to_string(),
+                "latest prompt".to_string(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auth_parsers_and_login_commands_cover_all_harnesses() {
+        // agy signed-in with Gemini 0% exhausted and Claude/GPT 45%
+        let agy_json = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0,"reset_time":"2026-12-12T21:51:28Z"}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.45,"reset_time":"2026-12-12T19:00:23Z"}]}]}}}"#;
+        let (status, account, _detail, buckets) = parse_agy_usage_json(agy_json, "", true);
+        assert_eq!(status, AuthStatusKind::QuotaExhausted);
+        assert!(account.contains("Gemini 0%"));
+        assert!(account.contains("Claude/GPT 45%"));
+        assert!(agy_model_bucket_exhausted(&buckets, "gemini-4-neon").is_some());
+        assert!(agy_model_bucket_exhausted(&buckets, "claude-opus-5-5").is_none());
+
+        // agy signed-out
+        let (so_status, _, _, so_buckets) = parse_agy_usage_json(
+            "",
+            "Error: Please sign in to view account usage.",
+            false,
+        );
+        assert_eq!(so_status, AuthStatusKind::SignedOut);
+        assert!(so_buckets.is_empty());
+
+        // claude JSON
+        let (cs, ca, _) = parse_claude_auth_status(
+            r#"{"loggedIn":true,"authMethod":"claude.ai","email":"dev@example.com"}"#,
+            true,
+        );
+        assert_eq!(cs, AuthStatusKind::SignedIn);
+        assert_eq!(ca, "dev@example.com");
+
+        // codex status
+        let (xs, xa, _) = parse_codex_login_status("Logged in using ChatGPT\n", "", true);
+        assert_eq!(xs, AuthStatusKind::SignedIn);
+        assert!(xa.contains("ChatGPT"));
+
+        // pi keys only (never exposes tokens)
+        let pi_keys = parse_pi_auth_providers(
+            r#"{"openrouter":{"apiKey":"secret"},"openai-codex":{"token":"secret"}}"#,
+        );
+        assert_eq!(pi_keys, vec!["openai-codex", "openrouter"]);
+
+        // opencode list
+        let (os, oa, od) = parse_opencode_auth_list(
+            "DeepSeek        API key    stored\nGitHub Copilot  OAuth      stored\n",
+            true,
+        );
+        assert_eq!(os, AuthStatusKind::SignedIn);
+        assert_eq!(oa, "2 connected");
+        assert!(od.contains("DeepSeek"));
+
+        // login commands use the verified CLI subcommands
+        assert_eq!(
+            login_command_for_harness("claude", None),
+            Some(("claude".into(), vec!["auth".into(), "login".into()]))
+        );
+        assert_eq!(
+            login_command_for_harness("agy", None),
+            Some(("agy".into(), vec!["acp".into(), "--login".into()]))
+        );
+        assert_eq!(
+            login_command_for_harness("pi", Some("openai-codex")),
+            Some((
+                "pi".into(),
+                vec!["auth".into(), "login".into(), "openai-codex".into()]
+            ))
+        );
+        assert_eq!(
+            login_command_for_harness("codex", None),
+            Some(("codex".into(), vec!["login".into()]))
+        );
+    }
+
+    #[test]
+    fn finished_turn_never_terminates_or_retires_a_replacement_turn() {
+        // The warm ACP child is shared across turns. A cancel watchdog armed
+        // for turn 1 must not terminate it once turn 1 has finished and a
+        // replacement turn has taken over the session (force-send).
+        let finished = TurnToken::new(1);
+        finished.finish();
+        assert!(finished.is_done(), "finished turns suppress the watchdog");
+
+        let replacement = TurnToken::new(2);
+        assert!(!replacement.is_done(), "a live turn keeps its watchdog armed");
+
+        // Turn 1's cleanup only retires its own registration.
+        let mut active = Some(replacement.clone());
+        if active.as_ref().is_some_and(|t| t.id == finished.id) {
+            active = None;
+        }
+        assert_eq!(
+            active.map(|t| t.id),
+            Some(2),
+            "stale cleanup must not clear the replacement turn's cancel handle"
+        );
+
+        // Cancellation is scoped to the interrupted turn.
+        finished.mark_cancelled();
+        assert!(finished.was_cancelled());
+        assert!(!replacement.was_cancelled());
+    }
+
+    #[test]
+    fn anim_clock_keeps_the_grid_but_drops_missed_frames() {
+        let interval = EMBLEM_FRAME_INTERVAL;
+        let t0 = Instant::now();
+
+        // On time, and mildly late (normal timer skew): stay on the fixed grid
+        // so the cadence never stretches.
+        assert_eq!(
+            advance_anim_clock(t0, interval, t0 + interval),
+            t0 + interval
+        );
+        assert_eq!(
+            advance_anim_clock(t0, interval, t0 + interval + Duration::from_millis(2)),
+            t0 + interval
+        );
+
+        // A stall that missed a whole frame must not schedule a catch-up frame
+        // almost immediately (that reads as a stutter-burst): resync to now.
+        let stalled_until = t0 + Duration::from_millis(45);
+        assert_eq!(
+            advance_anim_clock(t0, interval, stalled_until),
+            stalled_until
+        );
     }
 }

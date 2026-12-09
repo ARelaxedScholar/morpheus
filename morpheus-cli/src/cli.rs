@@ -37,13 +37,38 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "NAME")]
     pub theme: Option<String>,
 
+    /// Tool-authority posture handed to every harness: reject (read-only),
+    /// ask (surface approvals), or allow (pre-approve; YOLO).
+    #[arg(long, global = true, value_name = "POSTURE")]
+    pub permission: Option<PermissionArg>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PermissionArg {
+    /// Read-only / no-approval work only.
+    Reject,
+    /// Surface approvals where the harness supports them; fail closed otherwise.
+    Ask,
+    /// Pre-approve everything the harness exposes.
+    Allow,
+}
+
+impl From<PermissionArg> for morpheus_runtime::PermissionPosture {
+    fn from(value: PermissionArg) -> Self {
+        match value {
+            PermissionArg::Reject => Self::Reject,
+            PermissionArg::Ask => Self::Ask,
+            PermissionArg::Allow => Self::Allow,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Initialize the workspace layout and default role profiles.
+    /// Write default role profiles and open the isolated profile store.
     Init,
 
     /// Unified dashboard: workspace, harnesses, profiles, ledger and marks.
