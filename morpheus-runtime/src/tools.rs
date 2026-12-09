@@ -44,6 +44,9 @@ pub const MAX_DISPATCH_TIMEOUT_MS: u64 = 600_000;
 /// Cap on a single tool result kept in the conversation. Larger results are
 /// either elided to a handle by the loop or truncated here.
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+/// Hard cap on a single file `read`; larger files must be inspected in slices
+/// (for example with `bash`), so a multi-GB artifact cannot exhaust RAM.
+pub const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 /// One tool call requested by the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -623,6 +626,22 @@ impl<'a> ToolExecutor<'a> {
         Ok(normalized)
     }
 
+    /// A dangling symlink inside the workspace passes `resolve` (the target
+    /// does not exist yet) but writing through it would create a file outside
+    /// the root. Refuse any final component that is a symlink.
+    fn reject_symlink_target(&self, path: &Path) -> Result<()> {
+        if std::fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(RuntimeError::Tool(format!(
+                "refusing to write through symlink {}",
+                display_relative(&self.root, path)
+            )));
+        }
+        Ok(())
+    }
+
     /// Resolve a workspace-relative or absolute path for a native verifier.
     /// Verification may legitimately target a sibling crate (`../morpheus-core`),
     /// so unlike the file tools this does not confine the path to the root.
@@ -647,6 +666,15 @@ impl<'a> ToolExecutor<'a> {
                 display_relative(&self.root, &path)
             )));
         }
+        let metadata = std::fs::metadata(&path)?;
+        if metadata.len() > MAX_READ_BYTES {
+            return Err(RuntimeError::Tool(format!(
+                "{} is {} bytes; the read tool is capped at {} bytes — inspect it in slices with bash",
+                display_relative(&self.root, &path),
+                metadata.len(),
+                MAX_READ_BYTES
+            )));
+        }
         let bytes = std::fs::read(&path)?;
         let text = String::from_utf8_lossy(&bytes);
         let start = optional_u64(input, "start_line")?.unwrap_or(1).max(1) as usize;
@@ -668,6 +696,7 @@ impl<'a> ToolExecutor<'a> {
 
     fn write(&self, input: &Value) -> Result<(String, bool)> {
         let path = self.resolve(required_str(input, "path")?)?;
+        self.reject_symlink_target(&path)?;
         let content = required_str(input, "content")?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -695,6 +724,7 @@ impl<'a> ToolExecutor<'a> {
 
     fn edit(&self, input: &Value) -> Result<(String, bool)> {
         let path = self.resolve(required_str(input, "path")?)?;
+        self.reject_symlink_target(&path)?;
         let old = required_str(input, "old_string")?;
         let new = required_str(input, "new_string")?;
         if old.is_empty() {
@@ -1535,6 +1565,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_cannot_write_outside_the_workspace() {
+        let dir = crate::test_support::temp_dir("tools-dangling-ws");
+        let outside = crate::test_support::temp_dir("tools-dangling-out");
+        let target = outside.join("created.txt");
+        std::os::unix::fs::symlink(&target, dir.join("dangling")).unwrap();
+
+        let memory = MemoryStore::open(&dir).unwrap();
+        let tools = active_tools(
+            grant(0b11, 10),
+            axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
+        );
+        let executor = ToolExecutor::new(&dir, &memory, tools);
+        let out = executor.execute(&ToolCall::new(
+            "d1",
+            "write",
+            json!({"path": "dangling", "content": "pwned"}),
+        ));
+        assert!(out.is_error, "dangling symlink write must fail: {}", out.content);
+        assert!(!target.exists(), "no file may be created outside the root");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
     #[cfg(unix)]
     #[test]
     fn symlink_escape_outside_workspace_is_rejected() {
@@ -1569,6 +1625,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
+
+    #[test]
+    fn oversized_files_are_refused_before_loading_them() {
+        let dir = crate::test_support::temp_dir("tools-large-read");
+        let path = dir.join("huge.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_READ_BYTES + 1).unwrap();
+        drop(file);
+        let memory = MemoryStore::open(&dir).unwrap();
+        let tools = active_tools(
+            grant(0b11, 10),
+            axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
+        );
+        let executor = ToolExecutor::new(&dir, &memory, tools);
+        let out = executor.execute(&ToolCall::new(
+            "r1",
+            "read",
+            json!({"path": "huge.bin"}),
+        ));
+        assert!(out.is_error, "oversized read must fail closed");
+        assert!(out.content.contains("capped"), "{}", out.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn output_filter_is_applied_at_the_boundary() {
         struct Redact;

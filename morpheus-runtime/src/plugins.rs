@@ -346,8 +346,22 @@ fn text_of(bytes: &[u8]) -> String {
 }
 
 fn drain(mut handle: impl Read) -> Vec<u8> {
+    // Keep draining so a chatty plugin cannot stall on a full pipe, but buffer
+    // at most this much so a runaway plugin cannot OOM Morpheus.
+    const MAX_PLUGIN_OUTPUT_BYTES: usize = 256 * 1024;
     let mut bytes = Vec::new();
-    let _ = handle.read_to_end(&mut bytes);
+    let mut chunk = [0u8; 8192];
+    loop {
+        match handle.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if bytes.len() < MAX_PLUGIN_OUTPUT_BYTES {
+                    let take = (MAX_PLUGIN_OUTPUT_BYTES - bytes.len()).min(n);
+                    bytes.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
     bytes
 }
 
@@ -961,5 +975,11 @@ printf '{"output":"%s!!!"}\n' "$upper"
         assert!(for_hashmal.iter().any(|m| m.name == "hashmal_rpc"));
         assert!(for_hashmal.iter().any(|m| m.name == "only_in_profile"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plugin_stdout_is_bounded_while_still_drained() {
+        let bytes = drain(std::io::Cursor::new(vec![b'x'; 1024 * 1024]));
+        assert_eq!(bytes.len(), 256 * 1024);
     }
 }
