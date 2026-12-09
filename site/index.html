@@ -1,0 +1,762 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#080b10" />
+
+    <title>Morpheus | The Pareto-Optimal Coding Harness</title>
+    <meta
+      name="description"
+      content="One fast Rust terminal UI for every coding harness: standalone 4-tool loop with /freehand collapse, plus Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix under a Verus-verified core."
+    />
+    <link rel="canonical" href="https://getmorpheus.dev/" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+
+    <!-- Open Graph / Twitter -->
+    <meta property="og:site_name" content="Morpheus" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Morpheus | The Pareto-Optimal Coding Harness" />
+    <meta
+      property="og:description"
+      content="Standalone Rust coding agent plus one unified control pane over Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix. Formally verified with Verus."
+    />
+    <meta property="og:url" content="https://getmorpheus.dev/" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Morpheus | The Pareto-Optimal Coding Harness" />
+    <meta
+      name="twitter:description"
+      content="Switch models and harnesses mid-thread, resume any foreign session, manage accounts in-TUI, and enforce policies with a Verus-verified core."
+    />
+
+    <!-- Fonts with instant system fallback -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+
+    <link rel="stylesheet" href="./styles.css" />
+
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Morpheus",
+        "url": "https://getmorpheus.dev/",
+        "description": "A Pareto-optimal coding harness and unified terminal control pane over Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, backed by a Verus-verified Rust policy core.",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, macOS",
+        "license": "https://opensource.org/licenses/MIT",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+        "codeRepository": "https://github.com/ARelaxedScholar/morpheus"
+      }
+    </script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <div class="bg-grid" aria-hidden="true"></div>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="#top" aria-label="Morpheus home">
+          <img class="brand-mark" src="./favicon.svg" alt="" width="26" height="26" />
+          <span>MORPHEUS</span>
+          <span class="brand-tag">MIT · Rust</span>
+        </a>
+
+        <nav class="site-nav" aria-label="Primary">
+          <a href="#preview">TUI Preview</a>
+          <a href="#pareto">Pareto Design</a>
+          <a href="#harnesses">Harnesses</a>
+          <a href="#verification">Verus Core</a>
+          <a href="#commands">Commands</a>
+        </nav>
+
+        <div class="nav-actions">
+          <a class="btn" href="https://github.com/ARelaxedScholar/morpheus" target="_blank" rel="noopener">
+            GitHub
+          </a>
+          <a class="btn btn-primary" href="#install">Install</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- HERO -->
+      <section class="hero" id="top">
+        <div class="container hero-grid">
+          <div>
+            <div class="proof-pill">
+              <span class="proof-dot" aria-hidden="true"></span>
+              <strong>Verus Verified Core</strong>
+              <span>· 0 assume · 0 unsafe · 7 harnesses</span>
+            </div>
+
+            <h1>
+              The <span class="hl">Pareto-optimal</span> coding harness.
+            </h1>
+
+            <p class="hero-lead">
+              One fast Rust terminal UI that is two things at once: a lean
+              <strong>4-tool standalone agent</strong> with <code>/freehand</code> bash-only collapse,
+              and a <strong>single control pane</strong> absorbing Claude Code, Codex, Antigravity,
+              Pi, OpenCode, and Reasonix.
+            </p>
+
+            <!-- Accessible Install Tabs -->
+            <div class="install-card" id="install" data-tabs>
+              <div class="tablist" role="tablist" aria-label="Installation method">
+                <button
+                  type="button"
+                  role="tab"
+                  id="tab-curl"
+                  aria-selected="true"
+                  tabindex="0"
+                >
+                  curl (getmorpheus.sh)
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="tab-nix"
+                  aria-selected="false"
+                  tabindex="-1"
+                >
+                  Nix Flake
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="tab-cargo"
+                  aria-selected="false"
+                  tabindex="-1"
+                >
+                  Cargo
+                </button>
+              </div>
+
+              <div class="install-panels">
+                <div role="tabpanel" aria-labelledby="tab-curl">
+                  <div class="install-panel-inner">
+                    <pre class="install-cmd"><span class="prompt">$</span>curl -fsSL https://getmorpheus.sh | sh</pre>
+                    <button
+                      type="button"
+                      class="copy-btn"
+                      data-copy="curl -fsSL https://getmorpheus.sh | sh"
+                    >
+                      Copy
+                    </button>
+                  </div>
+                </div>
+                <div role="tabpanel" aria-labelledby="tab-nix" hidden="until-found">
+                  <div class="install-panel-inner">
+                    <pre class="install-cmd"><span class="prompt">$</span>nix run github:ARelaxedScholar/morpheus</pre>
+                    <button
+                      type="button"
+                      class="copy-btn"
+                      data-copy="nix run github:ARelaxedScholar/morpheus"
+                    >
+                      Copy
+                    </button>
+                  </div>
+                </div>
+                <div role="tabpanel" aria-labelledby="tab-cargo" hidden="until-found">
+                  <div class="install-panel-inner">
+                    <pre class="install-cmd"><span class="prompt">$</span>cargo install --git https://github.com/ARelaxedScholar/morpheus morpheus-cli</pre>
+                    <button
+                      type="button"
+                      class="copy-btn"
+                      data-copy="cargo install --git https://github.com/ARelaxedScholar/morpheus morpheus-cli"
+                    >
+                      Copy
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="hero-meta">
+              <span>◇ Single native Rust binary</span>
+              <span>◇ Zero subscription lock-in</span>
+              <span>◇ Bring your own harnesses &amp; keys</span>
+            </div>
+          </div>
+
+          <!-- Interactive 4D Pentachoron Canvas -->
+          <div class="polytope-stage">
+            <canvas
+              id="pentachoron-canvas"
+              class="polytope-canvas"
+              width="640"
+              height="480"
+              aria-label="Interactive rotating 4D pentachoron wireframe projection. Drag to rotate in 4D space."
+              role="img"
+            ></canvas>
+            <div class="polytope-bar">
+              <span>
+                <span class="accent">5-cell (pentachoron)</span> · drag to rotate in R&#8308;
+              </span>
+              <button type="button" class="motion-toggle" id="polytope-toggle">
+                Pause
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- INTERACTIVE TUI SIMULATOR -->
+      <section class="section" id="preview">
+        <div class="container">
+          <p class="section-kicker">Interactive Control Pane</p>
+          <h2 class="section-title">Every workflow in one calm terminal UI.</h2>
+          <p class="section-sub">
+            Explore the actual Morpheus TUI workflows below. Switch modes, toggle
+            <code>Ctrl+T</code> full vs. agent context, or hot-swap built-in color palettes in real time.
+          </p>
+
+          <div class="tui-shell" id="tui-shell" data-tui-theme="morpheus" data-tabs>
+            <div class="tui-chrome">
+              <div class="tui-dots">
+                <i aria-hidden="true"></i>
+                <i aria-hidden="true"></i>
+                <i aria-hidden="true"></i>
+                <span>morpheus · ~/workspace/project</span>
+              </div>
+              <div class="theme-swatches" role="group" aria-label="TUI color theme">
+                <span>/theme</span>
+                <button type="button" class="swatch-btn" data-theme="morpheus" aria-pressed="true">morpheus</button>
+                <button type="button" class="swatch-btn" data-theme="tokyo-night" aria-pressed="false">tokyo-night</button>
+                <button type="button" class="swatch-btn" data-theme="catppuccin" aria-pressed="false">catppuccin</button>
+                <button type="button" class="swatch-btn" data-theme="gruvbox" aria-pressed="false">gruvbox</button>
+                <button type="button" class="swatch-btn" data-theme="nord" aria-pressed="false">nord</button>
+              </div>
+            </div>
+
+            <div class="tablist demo-tabs" role="tablist" aria-label="Morpheus TUI workflows">
+              <button type="button" role="tab" id="demo-tab-swap" aria-selected="true" tabindex="0">
+                Ctrl+P · Hotswap
+              </button>
+              <button type="button" role="tab" id="demo-tab-resume" aria-selected="false" tabindex="-1">
+                /resume · Replay
+              </button>
+              <button type="button" role="tab" id="demo-tab-auth" aria-selected="false" tabindex="-1">
+                /auth · Accounts &amp; Quota
+              </button>
+              <button type="button" role="tab" id="demo-tab-freehand" aria-selected="false" tabindex="-1">
+                /freehand · Collapse
+              </button>
+              <button type="button" role="tab" id="demo-tab-xray" aria-selected="false" tabindex="-1">
+                Ctrl+I · Sight Ledger
+              </button>
+            </div>
+
+            <div class="tui-viewport">
+              <div class="tui-panels">
+                <!-- TAB 1: Model & Harness Hotswap -->
+                <div role="tabpanel" aria-labelledby="demo-tab-swap">
+                  <div class="tui-panel-body">
+                    <div class="tui-msg">
+                      <div class="tui-msg-head">you</div>
+                      <div>Audit the auth middleware for race conditions, then refactor it cleanly.</div>
+                    </div>
+                    <div class="tui-modal">
+                      <div class="tui-modal-head">
+                        <span class="tui-accent"><strong>◆ models</strong></span>
+                        <span class="tui-pill active">ALL</span>
+                        <span class="tui-pill">agy</span>
+                        <span class="tui-pill">claude</span>
+                        <span class="tui-pill">codex</span>
+                        <span class="tui-pill">pi</span>
+                        <span class="tui-pill">opencode</span>
+                        <span class="tui-pill">morpheus</span>
+                      </div>
+                      <div class="tui-search">opus<span class="tui-cursor" aria-hidden="true"></span></div>
+                      <div class="tui-row selected">
+                        <span><span class="tui-accent">▸</span> <strong>claude/claude-opus-4-6</strong></span>
+                        <span><span class="tui-ok">frontier</span> <span class="tui-muted">· cli</span></span>
+                      </div>
+                      <div class="tui-row">
+                        <span class="tui-dim">&nbsp;&nbsp;agy/claude-opus-5-5</span>
+                        <span><span class="tui-ok">frontier</span> <span class="tui-muted">· acp</span></span>
+                      </div>
+                      <div class="tui-row">
+                        <span class="tui-dim">&nbsp;&nbsp;pi/anthropic/claude-opus-4-6</span>
+                        <span><span class="tui-ok">frontier</span> <span class="tui-muted">· cli</span></span>
+                      </div>
+                    </div>
+                    <div class="tui-msg assistant">
+                      <div class="tui-msg-head">hotswap sealed · agy -&gt; claude</div>
+                      <div class="tui-dim">
+                        packet <span class="tui-accent">sha256:9f4a…c218</span> · 2 handles · mark
+                        <span class="tui-ok">marked</span> · verbatim intent carried with zero drift
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- TAB 2: Universal /resume Replay -->
+                <div role="tabpanel" aria-labelledby="demo-tab-resume" hidden="until-found">
+                  <div class="tui-panel-body">
+                    <div class="tui-modal-head" style="justify-content: space-between;">
+                      <span>
+                        <span class="tui-accent"><strong>◈ resumed claude/9f3c7e21</strong></span>
+                        <span class="tui-muted"> · 18 turns · 24 tools · 412 KB .jsonl</span>
+                      </span>
+                      <button type="button" class="copy-btn" id="resume-view-toggle">
+                        Toggle Ctrl+T: Full View
+                      </button>
+                    </div>
+                    <div id="resume-full-view">
+                      <div class="tui-msg">
+                        <div class="tui-msg-head">you <span class="tui-muted">(replayed from .jsonl)</span></div>
+                        <div>Why does the ACP child stall when stderr fills the pipe buffer?</div>
+                      </div>
+                      <div class="tui-msg assistant" style="margin-block-start: 0.7rem;">
+                        <div class="tui-msg-head">claude <span class="tui-muted">· 3 tools folded (Ctrl+O)</span></div>
+                        <div class="tui-dim">
+                          Found it in <code>acp.rs</code>: stderr was only read after child exit. Spawning a background drain thread prevents pipe deadlock.
+                        </div>
+                      </div>
+                      <div class="tui-modal" style="margin-block-start: 0.7rem;">
+                        <div class="tui-ok">↑ full .jsonl replayed natively above · ↓ only 642 chars sealed on wire (99.8% saved)</div>
+                      </div>
+                    </div>
+                    <div id="resume-agent-view" hidden>
+                      <div class="tui-modal">
+                        <div class="tui-accent"><strong>EXACT WIRE PAYLOAD SENT TO NEXT AGENT</strong></div>
+                        <div class="tui-dim">
+                          [MORPHEUS RESUMED HANDOFF from claude · packet sha256:4b8e…d012 · mark verified]<br />
+                          Verbatim prior user intent:<br />
+                          1. Why does the ACP child stall when stderr fills the pipe buffer?<br />
+                          2. Fix the drain thread and add a regression test.
+                        </div>
+                        <div class="tui-ok">642 chars on wire vs 412 KB raw transcript (99.8% saved · zero LLM summarization loss)</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- TAB 3: Unified /auth Accounts & Quota -->
+                <div role="tabpanel" aria-labelledby="demo-tab-auth" hidden="until-found">
+                  <div class="tui-panel-body">
+                    <div class="tui-modal">
+                      <div class="tui-modal-head">
+                        <span class="tui-accent"><strong>◆ harness auth &amp; accounts</strong></span>
+                        <span class="tui-muted">· login, logout &amp; switch accounts without leaving Morpheus</span>
+                      </div>
+                      <div class="tui-row selected">
+                        <span><span class="tui-accent">▸</span> <strong>agy</strong> &nbsp; <span class="tui-err">⚠ quota 0%</span></span>
+                        <span>Gemini 0% · Claude/GPT 45% <span class="tui-alt">[active]</span></span>
+                      </div>
+                      <div class="tui-row">
+                        <span>&nbsp;&nbsp;claude &nbsp;<span class="tui-ok">● signed in</span></span>
+                        <span class="tui-dim">dev@example.com · claude.ai</span>
+                      </div>
+                      <div class="tui-row">
+                        <span>&nbsp;&nbsp;codex &nbsp;&nbsp;<span class="tui-ok">● signed in</span></span>
+                        <span class="tui-dim">Logged in using ChatGPT</span>
+                      </div>
+                      <div class="tui-row">
+                        <span>&nbsp;&nbsp;pi &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="tui-ok">● signed in</span></span>
+                        <span class="tui-dim">3 provider(s) · openai-codex, openrouter</span>
+                      </div>
+                      <div class="tui-row">
+                        <span>&nbsp;&nbsp;opencode <span class="tui-ok">● signed in</span></span>
+                        <span class="tui-dim">5 connected integrations</span>
+                      </div>
+                      <div class="tui-modal-head" style="padding-block-start: 0.4rem;">
+                        <span class="tui-pill ok">[l] Login</span>
+                        <span class="tui-pill warn">[x] Logout (in-TUI)</span>
+                        <span class="tui-pill active">[s] Switch Account</span>
+                        <span class="tui-pill">[Enter] Use</span>
+                        <span class="tui-pill">[r] Refresh</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- TAB 4: /freehand Collapse -->
+                <div role="tabpanel" aria-labelledby="demo-tab-freehand" hidden="until-found">
+                  <div class="tui-panel-body">
+                    <div class="tui-split">
+                      <div class="tui-modal">
+                        <div class="tui-accent"><strong>Frontier Tier + /freehand on</strong></div>
+                        <div class="tui-dim">
+                          Tool surface collapsed: <code>[bash, read_handle]</code><br />
+                          Static prefix: <span class="tui-ok">~0.35K tokens</span> (down from 5.2K to 15.1K)<br />
+                          Prompt cache: <span class="tui-ok">append-only prefix preserved</span>
+                        </div>
+                        <div class="tui-ok">✓ Sight gate: ALLOWED (frontier tier verified)</div>
+                      </div>
+                      <div class="tui-modal">
+                        <div class="tui-err"><strong>Lower Tier + /freehand on</strong></div>
+                        <div class="tui-dim">
+                          Refused <em>before</em> any API call.<br />
+                          Code: <span class="tui-err">FREEHAND_LOWER_TIER_CROSSOVER</span><br />
+                          Ledger: <code>seq 42 · sha256:c17b…992a</code>
+                        </div>
+                        <div class="tui-warn">↳ Keep structured 4-tool loop on lower tiers</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- TAB 5: Ctrl+I Sight Ledger & Verus Inspector -->
+                <div role="tabpanel" aria-labelledby="demo-tab-xray" hidden="until-found">
+                  <div class="tui-panel-body">
+                    <div class="tui-split">
+                      <div class="tui-msg assistant">
+                        <div class="tui-msg-head">morpheus · verifier check</div>
+                        <div class="tui-dim">
+                          <code>morpheus verify cmd --task t1 -- cargo test</code><br />
+                          Exit code <span class="tui-ok">0</span> · 174/174 passed.<br />
+                          Knowledge card promoted from <span class="tui-warn">Pending</span> to
+                          <span class="tui-ok">Marked</span>.
+                        </div>
+                      </div>
+                      <div class="tui-modal">
+                        <div class="tui-accent"><strong>X-RAY INSPECTOR (Ctrl+I)</strong></div>
+                        <div class="tui-dim">
+                          Grant: <code>implementer ⊆ root</code><br />
+                          Fuel: <span class="tui-ok">14 / 16</span> · Barricade: <code>off</code><br />
+                          Chain: <span class="tui-ok">✓ valid (48 rows)</span><br />
+                          #46 Sight &nbsp;&nbsp;<code>sha256:81e2…4a10</code><br />
+                          #47 Turn &nbsp;&nbsp;&nbsp;<code>sha256:04d9…91bc</code><br />
+                          #48 Mark &nbsp;&nbsp;&nbsp;<code>sha256:f2c0…7e31</code>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="tui-composer">
+                <span><span class="tui-cursor" aria-hidden="true"></span>ask anything, or type / for commands...</span>
+                <span class="tui-muted">↑/↓ history · Ctrl+V image</span>
+              </div>
+            </div>
+
+            <div class="tui-statusbar">
+              <span>
+                <strong class="tui-accent">◇ MORPHEUS</strong> ·
+                <span class="tui-alt">free</span> ·
+                <strong>agy</strong> (acp) · gemini-4-neon
+              </span>
+              <span>
+                <span class="tui-ok">✓ marked</span> · fuel 16/16 · tab main
+              </span>
+            </div>
+            <div class="tui-hints">
+              Enter send · ↑/↓ history · /auth accounts · Ctrl+P models · /resume sessions · Ctrl+I xray · Ctrl+Z suspend
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- WHY PARETO-OPTIMAL -->
+      <section class="section" id="pareto">
+        <div class="container">
+          <p class="section-kicker">Why Pareto-Optimal</p>
+          <h2 class="section-title">Structurally impossible to do worse than your bare harness.</h2>
+          <p class="section-sub">
+            Most coding agents lock you into one prompt loop, one vendor, and one transcript format.
+            Morpheus flips the trade-off so you never give up capability to gain control.
+          </p>
+
+          <div class="card-grid-2">
+            <article class="card">
+              <span class="card-tag">01 / STRUCTURAL FLOOR</span>
+              <h3><code>/naked</code> mode eliminates downside</h3>
+              <p>
+                If default context shaping or policy gates ever underperform a raw harness on a task,
+                run <code>/naked on</code>. <code>/resume</code> attaches straight to the underlying
+                harness's native session (<code>--resume</code>, <code>exec resume</code>,
+                <code>--session-id</code>), and switching harnesses passes your full conversation
+                verbatim. You get the exact bare-harness loop while keeping one UI, live streaming,
+                and your audit log.
+              </p>
+              <div class="stat-row">
+                <span>Native session reuse: <strong>direct</strong></span>
+                <span>Context loss: <strong>0%</strong></span>
+              </div>
+            </article>
+
+            <article class="card">
+              <span class="card-tag">02 / ADDITIVE COMPOUNDING</span>
+              <h3>Improves whenever any harness improves</h3>
+              <p>
+                Every time Claude Code, Codex, Antigravity, Pi, OpenCode, or Reasonix ships a new
+                model, MCP tool, or slash command, Morpheus absorbs it automatically. You keep your
+                existing subscriptions, local configs, and skills without juggling five terminal tabs,
+                plus instant <code>/auth</code> account switching when one quota runs dry.
+              </p>
+              <div class="stat-row">
+                <span>Harnesses absorbed: <strong>7</strong></span>
+                <span>Vendor lock-in: <strong>none</strong></span>
+              </div>
+            </article>
+
+            <article class="card">
+              <span class="card-tag">03 / DETERMINISTIC MEMORY</span>
+              <h3>Facts by handle, checkpoints by proof</h3>
+              <p>
+                LLM summarization drops planted facts regardless of model tier. Morpheus never trusts
+                a model summary: user intent and rules carry verbatim, large tool receipts offload to
+                content-addressed SHA-256 handles (<code>read_handle</code>), and knowledge cards only
+                promote to <code>Marked</code> after a deterministic verifier passes.
+              </p>
+              <div class="stat-row">
+                <span>Receipt store: <strong>SHA-256</strong></span>
+                <span>Card index: <strong>SQLite FTS5</strong></span>
+              </div>
+            </article>
+
+            <article class="card">
+              <span class="card-tag">04 / TOKEN DISCIPLINE</span>
+              <h3>Lean 4-tool loop &amp; <code>/freehand</code> collapse</h3>
+              <p>
+                When you want zero external installs and minimal token overhead, Morpheus's built-in
+                loop runs on four core tools (<code>read</code>, <code>write</code>, <code>edit</code>,
+                <code>bash</code>) with append-only prefix caching. On frontier tiers,
+                <code>/freehand</code> collapses tool schemas to bash-only; on lower tiers, the
+                verified core refuses the crossover automatically.
+              </p>
+              <div class="stat-row">
+                <span>Built-in tools: <strong>4</strong></span>
+                <span>Freehand prefix: <strong>~0.35K tk</strong></span>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- SUPPORTED HARNESSES -->
+      <section class="section" id="harnesses">
+        <div class="container">
+          <p class="section-kicker">Supported Harnesses</p>
+          <h2 class="section-title">Honest execution modes across every engine.</h2>
+          <p class="section-sub">
+            Morpheus auto-discovers models and slash commands from your local configs and tells you
+            exactly how each harness runs on the wire.
+          </p>
+
+          <div class="table-wrap">
+            <table class="harness-table">
+              <thead>
+                <tr>
+                  <th scope="col">Harness</th>
+                  <th scope="col">Transport</th>
+                  <th scope="col">Live Streaming</th>
+                  <th scope="col">Multi-Turn Resume</th>
+                  <th scope="col">Thinking Effort</th>
+                  <th scope="col">In-TUI /auth</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>morpheus</strong> (built-in)</td>
+                  <td><span class="mode-badge mode-wire">wire</span></td>
+                  <td>Tokens + tool events</td>
+                  <td>Native append-only loop</td>
+                  <td><code>reasoning_effort</code></td>
+                  <td>Env API keys / <code>/provider</code></td>
+                </tr>
+                <tr>
+                  <td><strong>agy</strong> (Antigravity)</td>
+                  <td><span class="mode-badge mode-acp">acp</span></td>
+                  <td>Thinking + tools + text</td>
+                  <td>Warm ACP + replay</td>
+                  <td><code>session/set_model</code></td>
+                  <td>ACP logout + OAuth + live quota</td>
+                </tr>
+                <tr>
+                  <td><strong>claude</strong> (Claude Code)</td>
+                  <td><span class="mode-badge mode-cli">cli</span></td>
+                  <td><code>stream-json</code></td>
+                  <td><code>--resume</code></td>
+                  <td><code>--effort</code></td>
+                  <td>Login / logout / status JSON</td>
+                </tr>
+                <tr>
+                  <td><strong>codex</strong> (OpenAI Codex)</td>
+                  <td><span class="mode-badge mode-cli">cli</span></td>
+                  <td><code>exec --json</code></td>
+                  <td><code>exec resume</code></td>
+                  <td><code>model_reasoning_effort</code></td>
+                  <td>Login / logout / status</td>
+                </tr>
+                <tr>
+                  <td><strong>pi</strong> (Pi Agent)</td>
+                  <td><span class="mode-badge mode-cli">cli</span></td>
+                  <td><code>--mode json</code></td>
+                  <td><code>--session-id</code></td>
+                  <td><code>--thinking</code></td>
+                  <td>Per-provider login / logout</td>
+                </tr>
+                <tr>
+                  <td><strong>opencode</strong></td>
+                  <td><span class="mode-badge mode-cli">cli</span></td>
+                  <td><code>--format json</code></td>
+                  <td><code>--session</code></td>
+                  <td><code>provider/model#effort</code></td>
+                  <td>Login / logout / switch</td>
+                </tr>
+                <tr>
+                  <td><strong>reasonix</strong></td>
+                  <td><span class="mode-badge mode-acp">acp</span></td>
+                  <td>Thinking + tools + text</td>
+                  <td>Warm ACP</td>
+                  <td>CLI <code>-p</code></td>
+                  <td>Login / logout / whoami</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- FORMAL VERIFICATION -->
+      <section class="section" id="verification">
+        <div class="container">
+          <p class="section-kicker">Architecture &amp; Formal Verification</p>
+          <h2 class="section-title">Functional core, imperative shell. Proven in Verus.</h2>
+          <p class="section-sub">
+            The entire policy engine lives in <code>morpheus-core</code> and is verified in CI on
+            every push using Verus and Edelweiss with zero <code>assume</code>, zero <code>admit</code>,
+            and zero <code>unsafe</code>.
+          </p>
+
+          <div class="arch-grid">
+            <div>
+              <div class="layer-stack">
+                <div class="layer-box">
+                  <div class="layer-top">
+                    <span>morpheus-cli</span>
+                    <span class="layer-badge">imperative shell</span>
+                  </div>
+                  <p>Ratatui control pane, interactive modals, mouse &amp; keyboard navigation, scriptable <code>--json</code> CLI.</p>
+                </div>
+                <div class="layer-arrow" aria-hidden="true">↓</div>
+                <div class="layer-box">
+                  <div class="layer-top">
+                    <span>morpheus-runtime</span>
+                    <span class="layer-badge">imperative shell</span>
+                  </div>
+                  <p>ACP/CLI adapters, SHA-256 hash-chained Sight ledger, SQLite FTS5 cards, receipt handles, foreign session replay.</p>
+                </div>
+                <div class="layer-arrow" aria-hidden="true">↓</div>
+                <div class="layer-box verified">
+                  <div class="layer-top">
+                    <span>morpheus-core</span>
+                    <span class="layer-badge">Verus + Edelweiss Verified</span>
+                  </div>
+                  <p>Pure total policy engine pinned by <code>spec.edw.lock.json</code>. Zero I/O, zero <code>unsafe</code>, zero axioms.</p>
+                </div>
+              </div>
+
+              <div class="tcb-note">
+                <strong>Honest TCB boundary:</strong> <code>morpheus-runtime</code>,
+                <code>morpheus-cli</code>, HTTP/subprocess/filesystem/SQLite I/O, token heuristics,
+                the Verus/Z3/Edelweiss toolchain, and the OS sit <em>outside</em> the formal proof.
+              </div>
+            </div>
+
+            <ul class="proof-list">
+              <li>
+                <strong>No privilege escalation (<code>grant.rs</code>):</strong> Child role
+                permissions can only narrow parent grants, never widen toolsets, paths, or fuel.
+              </li>
+              <li>
+                <strong>Closed deterministic refusals (<code>sight.rs</code>):</strong> Every
+                policy check is total and returns from a closed 9-code vocabulary (stale epoch,
+                fuel exhausted, unsupported flag, lower-tier freehand crossover, unbound handle).
+              </li>
+              <li>
+                <strong>Guaranteed loop termination:</strong> Every turn consumes exactly 1 fuel
+                unit and halts deterministically at <code>0</code>.
+              </li>
+              <li>
+                <strong>Verified-only memory promotion (<code>mark.rs</code>):</strong> Cards only
+                reach <code>Marked</code> through a passing deterministic verifier, never model prose.
+              </li>
+              <li>
+                <strong>Structured-only boundaries (<code>barricade.rs</code>):</strong> Roles
+                requiring machine-readable verdicts refuse freeform prose at the edge.
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- COMMANDS -->
+      <section class="section" id="commands">
+        <div class="container">
+          <p class="section-kicker">Daily-Driver Ergonomics</p>
+          <h2 class="section-title">Fast keys, zero modal friction.</h2>
+          <p class="section-sub">
+            Built for engineers who live in the terminal. Everything is keyboard-first, mouse-clickable,
+            and works headlessly via <code>morpheus run</code>, <code>swap</code>, <code>verify</code>, and <code>ledger</code>.
+          </p>
+
+          <div class="cmd-grid">
+            <div class="cmd-item">
+              <span class="cmd-key">Ctrl+P · /model</span>
+              <span class="cmd-desc">Fuzzy-find and hotswap models across every installed harness mid-thread.</span>
+            </div>
+            <div class="cmd-item">
+              <span class="cmd-key">/resume</span>
+              <span class="cmd-desc">Replay and resume conversations from Morpheus, agy, Claude, Pi, Codex, and Reasonix.</span>
+            </div>
+            <div class="cmd-item">
+              <span class="cmd-key">/auth · /login · /logout</span>
+              <span class="cmd-desc">Inspect live quota, sign out in-TUI, or switch accounts without suspending Morpheus.</span>
+            </div>
+            <div class="cmd-item">
+              <span class="cmd-key">/naked [on|off]</span>
+              <span class="cmd-desc">Step out of the way: direct native session reuse and verbatim full-context hotswaps.</span>
+            </div>
+            <div class="cmd-item">
+              <span class="cmd-key">Ctrl+T · /view</span>
+              <span class="cmd-desc">Toggle between full native .jsonl transcript replay and the exact wire handoff payload.</span>
+            </div>
+            <div class="cmd-item">
+              <span class="cmd-key">Ctrl+S · Alt+Enter</span>
+              <span class="cmd-desc">Interrupt an active stream and force-send your steering message immediately.</span>
+            </div>
+            <div class="cmd-item">
+              <span class="cmd-key">Ctrl+O · Ctrl+I</span>
+              <span class="cmd-desc">Expand/collapse folded tool pills or open the right-side Grant &amp; Sight ledger inspector.</span>
+            </div>
+            <div class="cmd-item">
+              <span class="cmd-key">/fork · /tree · /compact</span>
+              <span class="cmd-desc">Branch conversations, rewind to any turn, or compact context cleanly.</span>
+            </div>
+            <div class="cmd-item">
+              <span class="cmd-key">!&lt;cmd&gt; · Ctrl+V · ↑/↓</span>
+              <span class="cmd-desc">Run streaming shell commands, paste clipboard images, and recall persistent prompt history.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div>
+          <strong style="color: var(--text);">MORPHEUS</strong> ·
+          <span>getmorpheus.dev · getmorpheus.sh</span>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/ARelaxedScholar/morpheus" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://getmorpheus.dev/install.sh">install.sh</a>
+          <a href="https://github.com/ARelaxedScholar/morpheus/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>
