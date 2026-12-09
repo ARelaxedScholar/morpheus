@@ -1496,9 +1496,6 @@ impl TuiState {
 
                 self.harness = spec.name.to_string();
                 self.adapter_tier = spec.tier;
-                if self.naked_mode && !harness_supports_freehand_in_tui(&self.harness) {
-                    self.freehand_override = None;
-                }
                 if let Some(m) = next_model {
                     self.model = m.id;
                     self.model_tier = m.tier;
@@ -1613,9 +1610,6 @@ impl TuiState {
                     }
                 };
                 self.naked_mode = next;
-                if self.naked_mode && !harness_supports_freehand_in_tui(&self.harness) {
-                    self.freehand_override = None;
-                }
                 self.save_prefs();
                 self.push_system(
                     if self.naked_mode { "naked mode on" } else { "naked mode off" },
@@ -1954,9 +1948,6 @@ impl TuiState {
 
         self.harness = choice.harness.clone();
         self.adapter_tier = choice.adapter_tier;
-        if self.naked_mode && !harness_supports_freehand_in_tui(&self.harness) {
-            self.freehand_override = None;
-        }
         self.model = choice.model_id.clone();
         self.model_tier = choice.tier;
         if let Some(prov) = choice.provider {
@@ -2043,9 +2034,6 @@ impl TuiState {
                         if let Some(m) = default_model_for_harness(spec.name) {
                             self.model = m.id;
                             self.model_tier = m.tier;
-                        }
-                        if self.naked_mode && !harness_supports_freehand_in_tui(&self.harness) {
-                            self.freehand_override = None;
                         }
                         self.save_prefs();
                     }
