@@ -78,7 +78,7 @@ morpheus
 |---|---|
 | Fuzzy-switch model across all harnesses | `Ctrl+P` or `/model` (`Tab` filters by harness) |
 | Start a fresh conversation tab (resets context & warm ACP) | `/new` (or `/new <name>`) |
-| Fork, browse, or rewind conversation branches | `/fork [name]`, `/tree` (full history incl. resumed turns & tool calls) |
+| Fork, browse, or rewind conversation branches | `/fork [name]`, `/tree [phrase]` (full history incl. resumed turns & tool calls; type or pass a phrase to fuzzy-find a jump point) |
 | Compact context & reset warm session | `/compact [focus]` |
 | Copy last reply / export transcript / rename tab | `/copy`, `/export [path]`, `/name <name>` |
 | Interactive settings editor / harness auth login | `/settings`, `/login [harness]` |

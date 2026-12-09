@@ -67,7 +67,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/view", "[full|agent]  toggle Full Conversation vs Agent Context view (Ctrl+T)"),
     ("/steer", "[msg]  interrupt active turn and force-send now (Ctrl+S / Alt+Enter)"),
     ("/fork", "[name]  branch current conversation into a new tab"),
-    ("/tree", "browse full history & branches (live + resumed, incl. tools); rewind or switch"),
+    ("/tree", "browse full history & branches; type to fuzzy-find a jump point, Enter to rewind or switch"),
     ("/compact", "[focus]  compact context & reset warm session to free tokens"),
     ("/copy", "copy last assistant reply to clipboard"),
     ("/image", "[path|clear]  attach an image file (or press Ctrl+V to paste from clipboard)"),
@@ -694,7 +694,71 @@ struct SavedBranch {
 }
 
 struct TreeModal {
+    /// Index into the rows that survive the fuzzy filter, not into the tree.
     selected: usize,
+    /// Jump-point filter. Every row's visible text is matched, so a phrase you
+    /// remember saying (or a tool name, or a branch tab) finds its turn.
+    query: String,
+}
+
+/// Rows a single PgUp/PgDn covers in the tree modal.
+const TREE_PAGE_STEP: usize = 8;
+
+impl TreeModal {
+    /// Open the modal, optionally pre-filtered by `/tree <phrase>`. With no
+    /// query the cursor lands on the newest row so the tree opens at the
+    /// bottom (like the transcript) and `↑` walks back through history instead
+    /// of `↓` starting from the first turn ever recorded.
+    fn open(rows: &[TreeRow], query: &str) -> Self {
+        let mut modal = Self {
+            selected: 0,
+            query: query.to_string(),
+        };
+        modal.reanchor(rows);
+        modal
+    }
+
+    /// Row indexes to show, best fuzzy match first. An empty query keeps tree
+    /// order (oldest → newest) so the modal still opens at the bottom.
+    fn visible(&self, rows: &[TreeRow]) -> Vec<usize> {
+        filter_tree_rows(rows, &self.query)
+    }
+
+    /// Typing re-anchors on the best match, so the row you were hunting for
+    /// rises to the cursor as soon as the letters are unambiguous.
+    fn push_char(&mut self, rows: &[TreeRow], c: char) {
+        self.query.push(c);
+        self.reanchor(rows);
+    }
+
+    fn backspace(&mut self, rows: &[TreeRow]) {
+        if self.query.pop().is_some() {
+            self.reanchor(rows);
+        }
+    }
+
+    /// Drop the filter and return the cursor to the bottom of the full tree.
+    fn clear_query(&mut self, rows: &[TreeRow]) {
+        self.query.clear();
+        self.reanchor(rows);
+    }
+
+    /// Best match when the query filters, bottom of the tree when it does not
+    /// — deleting the last character should land back on "now", not on the
+    /// oldest turn.
+    fn reanchor(&mut self, rows: &[TreeRow]) {
+        if self.query.trim().is_empty() {
+            self.selected = rows.len().saturating_sub(1);
+        } else {
+            self.selected = 0;
+            self.clamp(rows);
+        }
+    }
+
+    fn clamp(&mut self, rows: &[TreeRow]) {
+        let len = self.visible(rows).len();
+        self.selected = self.selected.min(len.saturating_sub(1));
+    }
 }
 
 struct SettingsModal {
@@ -3874,7 +3938,8 @@ impl TuiState {
                 );
             }
             "tree" => {
-                self.tree_modal = Some(TreeModal { selected: 0 });
+                let rows = build_tree_rows(self);
+                self.tree_modal = Some(TreeModal::open(&rows, &rest.join(" ")));
             }
             "settings" | "config" => {
                 self.settings_modal = Some(SettingsModal { selected: 0 });
@@ -6380,8 +6445,15 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                     if rect_contains(list_rect, col, row) {
                         let clicked_idx =
                             state.hit_map.modal_scroll_offset + (row - list_rect.y) as usize;
-                        let rows_len = build_tree_rows(state).len();
-                        if clicked_idx < rows_len {
+                        // `selected` indexes the fuzzy-filtered list, so clicks
+                        // resolve against matches, not the raw tree.
+                        let rows = build_tree_rows(state);
+                        let matches = state
+                            .tree_modal
+                            .as_ref()
+                            .map(|m| m.visible(&rows).len())
+                            .unwrap_or(0);
+                        if clicked_idx < matches {
                             let was_sel =
                                 state.tree_modal.as_ref().is_some_and(|m| m.selected == clicked_idx);
                             if let Some(m) = state.tree_modal.as_mut() {
@@ -6502,7 +6574,12 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
     }
 
     if state.tree_modal.is_some() {
-        let rows_len = build_tree_rows(state).len();
+        let rows = build_tree_rows(state);
+        let rows_len = state
+            .tree_modal
+            .as_ref()
+            .map(|m| m.visible(&rows).len())
+            .unwrap_or(0);
         if let Some(modal) = state.tree_modal.as_mut() {
             if delta_up {
                 modal.selected = modal.selected.saturating_sub(1);
@@ -7277,6 +7354,7 @@ fn welcome_block_rows(role: &str, width: u16, height: u16, p: &TuiPalette) -> us
 /// it is included exactly when the viewport intersects it and skipped like any
 /// other turn once it has scrolled above the fold. Returns the lines to render
 /// and the number of content rows skipped above the first rendered line.
+#[allow(clippy::too_many_arguments)]
 fn compose_transcript_view(
     hero: &[Line<'static>],
     hero_rows: usize,
@@ -10817,6 +10895,43 @@ enum TreeRow {
     },
 }
 
+impl TreeRow {
+    /// Text the modal's fuzzy filter matches against: what the row visibly
+    /// says, so matches are explainable, plus the role/harness so `claude` or
+    /// `bash` can be a jump point. Every user turn is labelled `you`, so that
+    /// one role is skipped — searching it would match the entire history.
+    fn search_text(&self) -> String {
+        match self {
+            TreeRow::Turn { role, preview, .. } => {
+                if role == "you" {
+                    preview.clone()
+                } else {
+                    format!("{role} {preview}")
+                }
+            }
+            TreeRow::Tool { tool, summary, .. } => format!("{tool} {summary}"),
+            TreeRow::Branch { tab, preview, .. } => format!("branch {tab} {preview}"),
+        }
+    }
+}
+
+/// Indexes into `rows` that survive the modal's fuzzy filter, best match
+/// first. An empty query returns every row in tree order, so `/tree` still
+/// reads oldest → newest and opens at the bottom.
+fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<usize> {
+    if query.trim().is_empty() {
+        return (0..rows.len()).collect();
+    }
+    let mut scored: Vec<(i32, usize)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| fuzzy_score(query, &row.search_text()).map(|score| (score, idx)))
+        .collect();
+    // Best score first; ties keep tree order so equal matches stay chronological.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, idx)| idx).collect()
+}
+
 fn tree_preview(text: &str, max_chars: usize) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -10825,6 +10940,11 @@ fn tree_preview(text: &str, max_chars: usize) -> String {
         .take(max_chars)
         .collect()
 }
+
+/// Characters of a turn kept for the tree's one-line preview. The modal clips
+/// it to the visible width, but the fuzzy filter searches all of it, so a
+/// phrase remembered from deep inside a long message is still a jump point.
+const TREE_TURN_PREVIEW_CHARS: usize = 640;
 
 /// Build the rows shown by `/tree`.
 ///
@@ -10846,14 +10966,14 @@ fn build_tree_rows_from(entries: &[EntryKind], branches: &[SavedBranch]) -> Vec<
                 entry_idx: idx,
                 kind: TreeRowKind::User,
                 role: "you".into(),
-                preview: tree_preview(text, 96),
+                preview: tree_preview(text, TREE_TURN_PREVIEW_CHARS),
                 replayed: false,
             }),
             EntryKind::ReplayedUser { text, .. } => rows.push(TreeRow::Turn {
                 entry_idx: idx,
                 kind: TreeRowKind::User,
                 role: "you".into(),
-                preview: tree_preview(text, 96),
+                preview: tree_preview(text, TREE_TURN_PREVIEW_CHARS),
                 replayed: true,
             }),
             EntryKind::Assistant {
@@ -10866,7 +10986,7 @@ fn build_tree_rows_from(entries: &[EntryKind], branches: &[SavedBranch]) -> Vec<
                     entry_idx: idx,
                     kind: TreeRowKind::Assistant,
                     role: harness.clone(),
-                    preview: tree_preview(text, 96),
+                    preview: tree_preview(text, TREE_TURN_PREVIEW_CHARS),
                     replayed: false,
                 });
                 push_tool_rows(&mut rows, idx, tools, false);
@@ -10881,7 +11001,7 @@ fn build_tree_rows_from(entries: &[EntryKind], branches: &[SavedBranch]) -> Vec<
                     entry_idx: idx,
                     kind: TreeRowKind::Assistant,
                     role: harness.clone(),
-                    preview: tree_preview(text, 96),
+                    preview: tree_preview(text, TREE_TURN_PREVIEW_CHARS),
                     replayed: true,
                 });
                 push_tool_rows(&mut rows, idx, tools, true);
@@ -10960,6 +11080,17 @@ fn handle_tree_key(state: &mut TuiState, key: KeyEvent) {
         return;
     }
     let rows = build_tree_rows(state);
+    if ctrl && key.code == KeyCode::Char('u') {
+        if let Some(m) = state.tree_modal.as_mut() {
+            m.clear_query(&rows);
+        }
+        return;
+    }
+    let visible = match state.tree_modal.as_ref() {
+        Some(m) => m.visible(&rows),
+        None => return,
+    };
+    let visible_len = visible.len();
     match key.code {
         KeyCode::Esc => {
             state.tree_modal = None;
@@ -10971,19 +11102,51 @@ fn handle_tree_key(state: &mut TuiState, key: KeyEvent) {
         }
         KeyCode::Down => {
             if let Some(m) = state.tree_modal.as_mut() {
-                if !rows.is_empty() && m.selected + 1 < rows.len() {
+                if visible_len > 0 && m.selected + 1 < visible_len {
                     m.selected += 1;
                 }
             }
         }
+        KeyCode::PageUp => {
+            if let Some(m) = state.tree_modal.as_mut() {
+                m.selected = m.selected.saturating_sub(TREE_PAGE_STEP);
+            }
+        }
+        KeyCode::PageDown => {
+            if let Some(m) = state.tree_modal.as_mut() {
+                m.selected = (m.selected + TREE_PAGE_STEP).min(visible_len.saturating_sub(1));
+            }
+        }
+        KeyCode::Home => {
+            if let Some(m) = state.tree_modal.as_mut() {
+                m.selected = 0;
+            }
+        }
+        KeyCode::End => {
+            if let Some(m) = state.tree_modal.as_mut() {
+                m.selected = visible_len.saturating_sub(1);
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(m) = state.tree_modal.as_mut() {
+                m.backspace(&rows);
+            }
+        }
+        // Any other printable key narrows the tree to matching jump points.
+        KeyCode::Char(c) if !ctrl => {
+            if let Some(m) = state.tree_modal.as_mut() {
+                m.push_char(&rows, c);
+            }
+        }
         KeyCode::Enter => {
-            let selected = state
-                .tree_modal
-                .as_ref()
-                .map(|m| m.selected.min(rows.len().saturating_sub(1)))
-                .unwrap_or(0);
+            let selected = state.tree_modal.as_ref().map(|m| m.selected).unwrap_or(0);
             state.tree_modal = None;
-            let Some(row) = rows.get(selected) else {
+            // `selected` indexes the filtered list, so resolve through it back
+            // to the underlying row before rewinding or switching.
+            let Some(&row_idx) = visible.get(selected) else {
+                return;
+            };
+            let Some(row) = rows.get(row_idx) else {
                 return;
             };
             match row {
@@ -11065,6 +11228,7 @@ fn draw_tree_modal(
     hit: &mut UiHitMap,
 ) {
     let rows = build_tree_rows(state);
+    let visible = modal.visible(&rows);
     let modal_w = ((area.width as f32 * 0.72) as u16).clamp(48, 92).min(area.width);
     let modal_h = ((area.height as f32 * 0.68) as u16).clamp(12, 26).min(area.height);
     let rect = Rect {
@@ -11090,20 +11254,48 @@ fn draw_tree_modal(
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "   ↑/↓ navigate · Enter rewind/branch · Esc close",
+                "   ↑/↓ · PgUp/PgDn · Enter rewind/branch · Esc close",
                 Style::default().fg(p.muted),
             ),
         ]),
-        Line::default(),
+        // Fuzzy jump-point input, on the line the modal used to leave blank.
+        Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
+            if modal.query.is_empty() {
+                Span::styled(
+                    "type to fuzzy-find a turn, tool call, or branch",
+                    Style::default().fg(p.muted).bg(p.surface_alt),
+                )
+            } else {
+                Span::styled(
+                    format!(
+                        "{}  · {} match{}",
+                        modal.query,
+                        visible.len(),
+                        if visible.len() == 1 { "" } else { "es" }
+                    ),
+                    Style::default().fg(p.text).bg(p.surface_alt),
+                )
+            },
+        ])
+        .style(Style::default().bg(p.surface_alt)),
     ];
     if rows.is_empty() {
         lines.push(Line::from(Span::styled(
             "  No turns yet. Start chatting, then use /tree or /fork to branch.",
             Style::default().fg(p.muted),
         )));
+    } else if visible.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  Nothing matches \"{}\". Backspace to widen, Ctrl+U to clear.",
+                modal.query
+            ),
+            Style::default().fg(p.muted),
+        )));
     } else {
-        let selected = modal.selected.min(rows.len().saturating_sub(1));
-        // Header + blank + position footer.
+        let selected = modal.selected.min(visible.len().saturating_sub(1));
+        // Header + filter input + position footer.
         let max_vis = inner.height.saturating_sub(3) as usize;
         let start = selected.saturating_sub(max_vis.saturating_sub(1));
         hit.modal_list_area = Some(Rect {
@@ -11113,8 +11305,11 @@ fn draw_tree_modal(
             height: inner.height.saturating_sub(2),
         });
         hit.modal_scroll_offset = start;
-        for (i, row) in rows.iter().enumerate().skip(start).take(max_vis) {
-            let is_sel = i == selected;
+        for (vis_idx, &row_idx) in visible.iter().enumerate().skip(start).take(max_vis) {
+            let Some(row) = rows.get(row_idx) else {
+                continue;
+            };
+            let is_sel = vis_idx == selected;
             let row_bg = if is_sel { p.surface_alt } else { p.surface };
             let prefix = if is_sel { "▸ " } else { "  " };
             let gutter = Style::default().fg(p.muted).bg(row_bg);
@@ -11213,8 +11408,19 @@ fn draw_tree_modal(
                 }
             }
         }
+        let position = if modal.query.trim().is_empty() {
+            format!("  ({}/{})", selected + 1, visible.len())
+        } else {
+            // Say how much of the history the filter is hiding.
+            format!(
+                "  ({}/{}) · {} rows in tree · Backspace widen · Ctrl+U clear",
+                selected + 1,
+                visible.len(),
+                rows.len()
+            )
+        };
         lines.push(Line::from(Span::styled(
-            format!("  ({}/{})", selected + 1, rows.len()),
+            position,
             Style::default().fg(p.muted),
         )));
     }
@@ -13250,6 +13456,128 @@ mod tests {
             }
             other => panic!("expected branch row, got {other:?}"),
         }
+    }
+
+    /// The tree is a jump-point index, not just a scrollback: it must open at
+    /// the newest turn (so `↑` walks backwards through history) and let a
+    /// remembered phrase — even one buried deep in a long message — pull its
+    /// turn up to the cursor.
+    #[test]
+    fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
+        let long_turn = format!(
+            "{}and later, the PENTACHORON_CHECKPOINT marker",
+            "rambling context ".repeat(20)
+        );
+        let bash = ToolPill {
+            tool: "bash".into(),
+            summary: "cargo test --workspace".into(),
+            elided: None,
+            is_error: false,
+            running: false,
+            started_at: None,
+            duration_ms: Some(9),
+        };
+        let entries = vec![
+            EntryKind::ReplayedUser {
+                text: "older question about parsing".into(),
+                in_handoff: false,
+            },
+            EntryKind::ReplayedAssistant {
+                harness: "reasonix".into(),
+                text: "older answer".into(),
+                tools: vec![],
+                footer: "replayed".into(),
+            },
+            EntryKind::User { text: long_turn },
+            EntryKind::Assistant {
+                harness: "claude".into(),
+                text: "ran the checks".into(),
+                tools: vec![bash],
+                footer: "ok".into(),
+            },
+        ];
+        let branches = vec![SavedBranch {
+            tab: "main-b1".into(),
+            entries: vec![EntryKind::User {
+                text: "abandoned experiment".into(),
+            }],
+        }];
+        let rows = build_tree_rows_from(&entries, &branches);
+
+        // Opens on the last row: the modal sits at the bottom of the tree.
+        let mut modal = TreeModal::open(&rows, "");
+        assert_eq!(modal.selected, rows.len() - 1);
+        assert_eq!(modal.query, "");
+        assert_eq!(modal.visible(&rows), (0..rows.len()).collect::<Vec<_>>());
+
+        // A phrase past the old 96-char preview still finds its turn, and the
+        // typed query re-anchors the cursor on the best match.
+        for c in "pentachoron_checkpoint".chars() {
+            modal.push_char(&rows, c);
+        }
+        let visible = modal.visible(&rows);
+        assert_eq!(visible.len(), 1, "only the long user turn holds that phrase");
+        assert!(matches!(
+            &rows[visible[0]],
+            TreeRow::Turn {
+                kind: TreeRowKind::User,
+                ..
+            }
+        ));
+        assert_eq!(modal.selected, 0);
+
+        // Tool calls and branch tabs are jump points of their own.
+        assert!(filter_tree_rows(&rows, "cargo test").iter().any(|&idx| {
+            matches!(&rows[idx], TreeRow::Tool { tool, .. } if tool == "bash")
+        }));
+        assert!(filter_tree_rows(&rows, "main-b1")
+            .iter()
+            .any(|&idx| matches!(&rows[idx], TreeRow::Branch { .. })));
+
+        // `/tree <phrase>` opens already filtered, with the best match under
+        // the cursor.
+        let prefilled = TreeModal::open(&rows, "abandoned experiment");
+        assert_eq!(
+            prefilled
+                .visible(&rows)
+                .iter()
+                .filter(|&&idx| matches!(&rows[idx], TreeRow::Branch { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(prefilled.selected, 0);
+
+        // Backspacing back to empty restores the full tree, cursor at the end.
+        while !modal.query.is_empty() {
+            modal.backspace(&rows);
+        }
+        assert_eq!(modal.visible(&rows), (0..rows.len()).collect::<Vec<_>>());
+        assert_eq!(modal.selected, rows.len() - 1);
+
+        // Nothing matching yields an empty list rather than the whole tree.
+        assert!(filter_tree_rows(&rows, "zzzz-no-such-turn").is_empty());
+    }
+
+    #[test]
+    fn tree_filter_ranks_contiguous_matches_and_keeps_tree_order_without_query() {
+        let entries = vec![
+            EntryKind::User {
+                text: "run cargo now".into(),
+            },
+            EntryKind::User {
+                text: "cargo".into(),
+            },
+            EntryKind::User {
+                text: "unrelated".into(),
+            },
+        ];
+        let rows = build_tree_rows_from(&entries, &[]);
+
+        // "cargo" at the start of the row outranks the same word mid-sentence.
+        assert_eq!(filter_tree_rows(&rows, "cargo"), vec![1, 0]);
+        // No query: chronological, which is what keeps /tree opening at the
+        // bottom instead of on the best match.
+        assert_eq!(filter_tree_rows(&rows, "   "), vec![0, 1, 2]);
     }
 
     #[test]
