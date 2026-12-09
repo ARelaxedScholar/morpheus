@@ -15,9 +15,9 @@ use crate::error::Result;
 use crate::handoff::HandoffPacket;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// At most this many sessions are returned by the convenience
@@ -37,7 +37,8 @@ const MAX_FULL_INTENT_READ_BYTES: u64 = 2 * 1024 * 1024;
 const INTENT_TAIL_BYTES: u64 = 1024 * 1024;
 
 /// How many trailing user messages are carried into a handoff packet.
-const MAX_USER_MESSAGES: usize = 6;
+pub const HANDOFF_MAX_USER_MESSAGES: usize = 6;
+const MAX_USER_MESSAGES: usize = HANDOFF_MAX_USER_MESSAGES;
 
 /// Approximate character budget for a verbatim intent packet.
 const MAX_INTENT_CHARS: usize = 2000;
@@ -68,6 +69,128 @@ impl SessionSource {
             Self::Agy => "agy",
         }
     }
+}
+
+/// Speaker role for a display-only conversation preview entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewRole {
+    User,
+    Assistant,
+}
+
+/// One tool invocation captured inside a replayed assistant turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayToolCall {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// One display-only message extracted from a resumable session transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewMessage {
+    pub role: PreviewRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ReplayToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer: Option<String>,
+}
+
+/// Bounded tail preview of a resumed conversation for visual orientation only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationPreview {
+    pub messages: Vec<PreviewMessage>,
+    pub total_messages: usize,
+    pub truncated: bool,
+}
+
+/// Full-fidelity conversation replay parsed from a Morpheus or foreign `.jsonl`
+/// session for native UI rendering without re-sending the history on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationReplay {
+    pub messages: Vec<PreviewMessage>,
+    pub total_messages: usize,
+    pub total_tools: usize,
+    pub source_bytes: u64,
+    pub truncated: bool,
+}
+
+/// Stable path for a Morpheus tab's lightweight visual transcript log.
+pub fn morpheus_transcript_path(state_dir: &Path, host: &str, tab: &str) -> PathBuf {
+    state_dir
+        .join("transcripts")
+        .join(format!("{host}-{tab}.jsonl"))
+}
+
+/// Append one user or assistant message to a Morpheus tab's visual transcript.
+///
+/// This file is strictly for local UI orientation on `/resume` and never enters
+/// the formally verified sight ledger or model prompt unless explicitly requested.
+pub fn append_morpheus_transcript_turn(
+    state_dir: &Path,
+    host: &str,
+    tab: &str,
+    role: PreviewRole,
+    label: Option<&str>,
+    text: &str,
+) -> Result<()> {
+    append_morpheus_transcript_turn_rich(state_dir, host, tab, role, label, text, &[], None)
+}
+
+/// Append one user or assistant message along with its tool calls and footer
+/// metadata to a Morpheus tab's visual transcript.
+#[allow(clippy::too_many_arguments)]
+pub fn append_morpheus_transcript_turn_rich(
+    state_dir: &Path,
+    host: &str,
+    tab: &str,
+    role: PreviewRole,
+    label: Option<&str>,
+    text: &str,
+    tools: &[ReplayToolCall],
+    footer: Option<&str>,
+) -> Result<()> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() && tools.is_empty() {
+        return Ok(());
+    }
+    let path = morpheus_transcript_path(state_dir, host, tab);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let record = PreviewMessage {
+        role,
+        label: label.map(str::to_string),
+        text: trimmed.to_string(),
+        tools: tools.to_vec(),
+        model: None,
+        footer: footer.map(str::trim).filter(|f| !f.is_empty()).map(str::to_string),
+    };
+    // Serialize first, then append under an exclusive lock with one write.
+    // Several TUI turns (and several windows sharing a profile) can race here;
+    // without the lock their JSON chunks interleave and the line becomes
+    // unparseable, which silently drops history from `/resume` and `/tree`.
+    let mut line = serde_json::to_vec(&record)?;
+    line.push(b'\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)?;
+    file.lock()?;
+    file.write_all(&line)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// One session the user can resume, from Morpheus or a foreign harness.
@@ -599,8 +722,8 @@ fn content_text(content: &Value) -> Option<String> {
                             }
                         }
                     }
-                    Some("tool_result") | Some("tool_use") | Some("thinking") | Some("image")
-                    | Some("input_image") => {}
+                    Some("tool_result") | Some("tool_use") | Some("toolCall")
+                    | Some("thinking") | Some("image") | Some("input_image") => {}
                     _ => {
                         if let Some(text) = item.as_str() {
                             if !text.trim().is_empty() {
@@ -683,6 +806,959 @@ pub fn extract_verbatim_intent(path: &Path, source: SessionSource) -> Result<Str
 
     let joined = recent.into_iter().collect::<Vec<_>>().join("\n\n");
     Ok(clamp_intent(joined))
+}
+
+/// Extract the full, untruncated conversation replay from a Morpheus or foreign
+/// `.jsonl` session (user prompts, assistant replies, tool calls + error/duration
+/// status, and model/token metadata) so Morpheus can render the session natively
+/// without re-sending the history to the model.
+///
+/// Streams line-by-line with raw pre-filtering before JSON decoding so even
+/// multi-megabyte transcripts open rapidly with bounded memory.
+pub fn extract_conversation_replay(
+    path: &Path,
+    source: SessionSource,
+) -> Result<ConversationReplay> {
+    if source == SessionSource::MorpheusTab {
+        let transcript_path = path
+            .parent()
+            .and_then(|logs_dir| logs_dir.parent())
+            .and_then(|state_dir| {
+                path.file_name()
+                    .map(|name| state_dir.join("transcripts").join(name))
+            });
+        let Some(transcript_path) = transcript_path.filter(|p| p.is_file()) else {
+            return Ok(ConversationReplay {
+                messages: Vec::new(),
+                total_messages: 0,
+                total_tools: 0,
+                source_bytes: 0,
+                truncated: false,
+            });
+        };
+        return extract_morpheus_transcript_replay(&transcript_path);
+    }
+
+    // For Antigravity, prefer sibling `transcript_full.jsonl` when present so
+    // long responses that were compacted in `transcript.jsonl` replay in full.
+    let read_path: PathBuf = if source == SessionSource::Agy
+        && path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl")
+    {
+        let sibling = path.with_file_name("transcript_full.jsonl");
+        if sibling.is_file() {
+            sibling
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+
+    let file = File::open(&read_path)?;
+    let source_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+    let mut acc = ReplayAccumulator::new(source.prefix().to_string());
+
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let line_str = match std::str::from_utf8(&buf) {
+            Ok(s) => s.trim(),
+            Err(_) => continue,
+        };
+        if line_str.is_empty() || !replay_line_maybe_relevant(line_str, &source) {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line_str) else {
+            continue;
+        };
+        acc.ingest_row(&value, &source);
+    }
+
+    Ok(acc.finish(source_bytes))
+}
+
+/// Fast raw-line pre-filter before calling `serde_json::from_str` so huge
+/// non-conversation rows (API request blobs, token counters, giant stdout dumps,
+/// file-history snapshots) are skipped in nanoseconds.
+fn replay_line_maybe_relevant(line: &str, source: &SessionSource) -> bool {
+    const MAX_TOOL_OUTPUT_PARSE_BYTES: usize = 512 * 1024;
+    match source {
+        SessionSource::MorpheusTab => true,
+        SessionSource::Agy => {
+            line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\"")
+        }
+        SessionSource::Claude => {
+            let is_turn_row = line.contains("\"type\":\"user\"")
+                || line.contains("\"type\": \"user\"")
+                || line.contains("\"type\":\"assistant\"")
+                || line.contains("\"type\": \"assistant\"");
+            if !is_turn_row {
+                return false;
+            }
+            if line.len() > MAX_TOOL_OUTPUT_PARSE_BYTES
+                && line.contains("\"tool_result\"")
+                && !line.contains("\"type\":\"text\"")
+            {
+                return false;
+            }
+            true
+        }
+        SessionSource::Codex => {
+            if !(line.contains("\"response_item\"") || line.contains("\"turn_context\"")) {
+                return false;
+            }
+            if (line.contains("\"type\":\"reasoning\"") || line.contains("\"type\": \"reasoning\""))
+                && !line.contains("\"type\":\"message\"")
+                && !line.contains("\"type\": \"message\"")
+            {
+                return false;
+            }
+            if line.len() > MAX_TOOL_OUTPUT_PARSE_BYTES
+                && (line.contains("function_call_output")
+                    || line.contains("custom_tool_call_output"))
+            {
+                return false;
+            }
+            true
+        }
+        SessionSource::Pi => {
+            if !(line.contains("\"message\"") || line.contains("\"model_change\"")) {
+                return false;
+            }
+            if line.len() > MAX_TOOL_OUTPUT_PARSE_BYTES && line.contains("\"toolResult\"") {
+                return false;
+            }
+            true
+        }
+        SessionSource::Reasonix => {
+            if line.len() > MAX_TOOL_OUTPUT_PARSE_BYTES && line.contains("\"role\":\"tool\"") {
+                return false;
+            }
+            line.contains("\"user\"")
+                || line.contains("\"assistant\"")
+                || line.contains("\"tool\"")
+                || line.contains("\"replace\"")
+                || line.contains("\"append\"")
+        }
+    }
+}
+
+#[derive(Default)]
+struct TurnMeta {
+    input_tokens: u64,
+    output_tokens: u64,
+    duration_ms: u64,
+}
+
+struct ReplayAccumulator {
+    default_label: String,
+    turns: Vec<PreviewMessage>,
+    metas: Vec<TurnMeta>,
+    /// Maps external `tool_call_id` -> `(turn_idx, tool_idx)` so tool result
+    /// rows can backfill `is_error` and `duration_ms`.
+    tool_index: HashMap<String, (usize, usize)>,
+    current_model: Option<String>,
+}
+
+impl ReplayAccumulator {
+    fn new(default_label: String) -> Self {
+        Self {
+            default_label,
+            turns: Vec::new(),
+            metas: Vec::new(),
+            tool_index: HashMap::new(),
+            current_model: None,
+        }
+    }
+
+    fn ingest_row(&mut self, value: &Value, source: &SessionSource) {
+        match source {
+            SessionSource::MorpheusTab => {}
+            SessionSource::Agy => self.ingest_agy(value),
+            SessionSource::Claude => self.ingest_claude(value),
+            SessionSource::Codex => self.ingest_codex(value),
+            SessionSource::Pi => self.ingest_pi(value),
+            SessionSource::Reasonix => self.ingest_reasonix(value),
+        }
+    }
+
+    fn push_user(&mut self, text: String) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(last) = self.turns.last_mut() {
+            if last.role == PreviewRole::User {
+                last.text.push_str("\n\n");
+                last.text.push_str(trimmed);
+                return;
+            }
+        }
+        self.turns.push(PreviewMessage {
+            role: PreviewRole::User,
+            label: None,
+            text: trimmed.to_string(),
+            tools: Vec::new(),
+            model: None,
+            footer: None,
+        });
+        self.metas.push(TurnMeta::default());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_assistant_step(
+        &mut self,
+        text: Option<String>,
+        tools: Vec<(Option<String>, ReplayToolCall)>,
+        model: Option<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        duration_ms: u64,
+    ) {
+        let cleaned_text = text
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        if cleaned_text.is_none() && tools.is_empty() {
+            return;
+        }
+        if let Some(m) = &model {
+            if !m.trim().is_empty() {
+                self.current_model = Some(m.trim().to_string());
+            }
+        }
+        let resolved_model = model
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| self.current_model.clone());
+
+        let coalescing = self
+            .turns
+            .last()
+            .is_some_and(|last| last.role == PreviewRole::Assistant);
+
+        let turn_idx = if coalescing {
+            self.turns.len() - 1
+        } else {
+            self.turns.push(PreviewMessage {
+                role: PreviewRole::Assistant,
+                label: Some(self.default_label.clone()),
+                text: String::new(),
+                tools: Vec::new(),
+                model: resolved_model.clone(),
+                footer: None,
+            });
+            self.metas.push(TurnMeta::default());
+            self.turns.len() - 1
+        };
+
+        let turn = &mut self.turns[turn_idx];
+        let meta = &mut self.metas[turn_idx];
+        if let Some(body) = cleaned_text {
+            if !turn.text.is_empty() {
+                turn.text.push_str("\n\n");
+            }
+            turn.text.push_str(&body);
+        }
+        if resolved_model.is_some() {
+            turn.model = resolved_model;
+        }
+        for (call_id, call) in tools {
+            let tool_idx = turn.tools.len();
+            turn.tools.push(call);
+            if let Some(id) = call_id {
+                self.tool_index.insert(id, (turn_idx, tool_idx));
+            }
+        }
+        if input_tokens > 0 {
+            meta.input_tokens = input_tokens;
+        }
+        meta.output_tokens = meta.output_tokens.saturating_add(output_tokens);
+        meta.duration_ms = meta.duration_ms.saturating_add(duration_ms);
+    }
+
+    fn mark_tool_result(&mut self, call_id: &str, is_error: bool, duration_ms: Option<u64>) {
+        if let Some(&(turn_idx, tool_idx)) = self.tool_index.get(call_id) {
+            if let Some(tool) = self
+                .turns
+                .get_mut(turn_idx)
+                .and_then(|t| t.tools.get_mut(tool_idx))
+            {
+                if is_error {
+                    tool.is_error = true;
+                }
+                if duration_ms.is_some() {
+                    tool.duration_ms = duration_ms;
+                }
+            }
+        }
+    }
+
+    fn ingest_agy(&mut self, value: &Value) {
+        match value.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") => {
+                if let Some(raw) = value.get("content").and_then(Value::as_str) {
+                    self.push_user(strip_user_request_wrappers(raw));
+                }
+            }
+            Some("PLANNER_RESPONSE") => {
+                let text = value
+                    .get("content")
+                    .or_else(|| value.get("response"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let mut tools = Vec::new();
+                if let Some(arr) = value.get("tool_calls").and_then(Value::as_array) {
+                    for tc in arr {
+                        let Some(name) = tc.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let summary = tc
+                            .get("args")
+                            .or_else(|| tc.get("arguments"))
+                            .map(|a| summarize_tool_args(name, a))
+                            .unwrap_or_default();
+                        let id = tc.get("id").and_then(Value::as_str).map(str::to_string);
+                        tools.push((
+                            id,
+                            ReplayToolCall {
+                                tool: name.to_string(),
+                                summary,
+                                is_error: false,
+                                duration_ms: None,
+                            },
+                        ));
+                    }
+                }
+                let model = value.get("model").and_then(Value::as_str).map(str::to_string);
+                let in_tok = value
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .saturating_add(
+                        value
+                            .get("cache_read_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                let out_tok = value
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                self.push_assistant_step(text, tools, model, in_tok, out_tok, 0);
+            }
+            _ => {}
+        }
+    }
+
+    fn ingest_claude(&mut self, value: &Value) {
+        match value.get("type").and_then(Value::as_str) {
+            Some("user") => {
+                let Some(message) = value.get("message") else {
+                    return;
+                };
+                if message.get("role").and_then(Value::as_str) != Some("user") {
+                    return;
+                }
+                let Some(content) = message.get("content") else {
+                    return;
+                };
+                // First match any tool_result blocks to prior tool_use pills.
+                if let Some(items) = content.as_array() {
+                    for item in items {
+                        if item.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            if let Some(id) = item.get("tool_use_id").and_then(Value::as_str) {
+                                let is_err =
+                                    item.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                                self.mark_tool_result(id, is_err, None);
+                            }
+                        }
+                    }
+                }
+                if let Some(text) = content_text(content) {
+                    self.push_user(text);
+                }
+            }
+            Some("assistant") => {
+                let Some(message) = value.get("message") else {
+                    return;
+                };
+                if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                    return;
+                }
+                let Some(content) = message.get("content") else {
+                    return;
+                };
+                let text = content_text(content);
+                let mut tools = Vec::new();
+                if let Some(items) = content.as_array() {
+                    for item in items {
+                        if item.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let id = item.get("id").and_then(Value::as_str).map(str::to_string);
+                            let summary = item
+                                .get("input")
+                                .map(|a| summarize_tool_args(name, a))
+                                .unwrap_or_default();
+                            tools.push((
+                                id,
+                                ReplayToolCall {
+                                    tool: name.to_string(),
+                                    summary,
+                                    is_error: false,
+                                    duration_ms: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+                let model = message
+                    .get("model")
+                    .or_else(|| value.get("requestedModel"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let usage = message.get("usage");
+                let in_tok = usage
+                    .and_then(|u| u.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .saturating_add(
+                        usage
+                            .and_then(|u| u.get("cache_read_input_tokens"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                let out_tok = usage
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                self.push_assistant_step(text, tools, model, in_tok, out_tok, 0);
+            }
+            _ => {}
+        }
+    }
+
+    fn ingest_codex(&mut self, value: &Value) {
+        match value.get("type").and_then(Value::as_str) {
+            Some("turn_context") => {
+                if let Some(model) = value
+                    .get("payload")
+                    .and_then(|p| p.get("model"))
+                    .and_then(Value::as_str)
+                {
+                    if !model.trim().is_empty() {
+                        self.current_model = Some(model.trim().to_string());
+                    }
+                }
+            }
+            Some("response_item") => {
+                let Some(payload) = value.get("payload") else {
+                    return;
+                };
+                match payload.get("type").and_then(Value::as_str) {
+                    Some("message") => match payload.get("role").and_then(Value::as_str) {
+                        Some("user") => {
+                            if let Some(text) = payload.get("content").and_then(content_text) {
+                                if !is_environment_context(&text) {
+                                    self.push_user(text);
+                                }
+                            }
+                        }
+                        Some("assistant") => {
+                            let text = payload.get("content").and_then(content_text);
+                            self.push_assistant_step(text, Vec::new(), None, 0, 0, 0);
+                        }
+                        _ => {}
+                    },
+                    Some("function_call") => {
+                        if let Some(name) = payload.get("name").and_then(Value::as_str) {
+                            let id = payload
+                                .get("call_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let summary = payload
+                                .get("arguments")
+                                .map(|a| summarize_tool_args(name, a))
+                                .unwrap_or_default();
+                            self.push_assistant_step(
+                                None,
+                                vec![(
+                                    id,
+                                    ReplayToolCall {
+                                        tool: name.to_string(),
+                                        summary,
+                                        is_error: false,
+                                        duration_ms: None,
+                                    },
+                                )],
+                                None,
+                                0,
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                    Some("custom_tool_call") => {
+                        if let Some(name) = payload.get("name").and_then(Value::as_str) {
+                            let id = payload
+                                .get("call_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let summary = payload
+                                .get("input")
+                                .map(|a| summarize_tool_args(name, a))
+                                .unwrap_or_default();
+                            self.push_assistant_step(
+                                None,
+                                vec![(
+                                    id,
+                                    ReplayToolCall {
+                                        tool: name.to_string(),
+                                        summary,
+                                        is_error: false,
+                                        duration_ms: None,
+                                    },
+                                )],
+                                None,
+                                0,
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                    Some("function_call_output") | Some("custom_tool_call_output") => {
+                        if let Some(id) = payload.get("call_id").and_then(Value::as_str) {
+                            let is_err = payload
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                                || payload.get("status").and_then(Value::as_str) == Some("error");
+                            self.mark_tool_result(id, is_err, None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ingest_pi(&mut self, value: &Value) {
+        match value.get("type").and_then(Value::as_str) {
+            Some("model_change") => {
+                if let Some(model) = value.get("modelId").and_then(Value::as_str) {
+                    if !model.trim().is_empty() {
+                        self.current_model = Some(model.trim().to_string());
+                    }
+                }
+            }
+            Some("message") => {
+                let Some(message) = value.get("message") else {
+                    return;
+                };
+                match message.get("role").and_then(Value::as_str) {
+                    Some("user") => {
+                        if let Some(text) = message.get("content").and_then(content_text) {
+                            self.push_user(text);
+                        }
+                    }
+                    Some("assistant") => {
+                        let Some(content) = message.get("content") else {
+                            return;
+                        };
+                        let text = content_text(content);
+                        let mut tools = Vec::new();
+                        if let Some(items) = content.as_array() {
+                            for item in items {
+                                if item.get("type").and_then(Value::as_str) == Some("toolCall") {
+                                    let Some(name) = item.get("name").and_then(Value::as_str)
+                                    else {
+                                        continue;
+                                    };
+                                    let id =
+                                        item.get("id").and_then(Value::as_str).map(str::to_string);
+                                    let summary = item
+                                        .get("arguments")
+                                        .map(|a| summarize_tool_args(name, a))
+                                        .unwrap_or_default();
+                                    tools.push((
+                                        id,
+                                        ReplayToolCall {
+                                            tool: name.to_string(),
+                                            summary,
+                                            is_error: false,
+                                            duration_ms: None,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        let model = message
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let usage = message.get("usage");
+                        let in_tok = usage
+                            .and_then(|u| u.get("input"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            .saturating_add(
+                                usage
+                                    .and_then(|u| u.get("cacheRead"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                            );
+                        let out_tok = usage
+                            .and_then(|u| u.get("output"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        self.push_assistant_step(text, tools, model, in_tok, out_tok, 0);
+                    }
+                    Some("toolResult") => {
+                        if let Some(id) = message.get("toolCallId").and_then(Value::as_str) {
+                            let is_err = message
+                                .get("isError")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            self.mark_tool_result(id, is_err, None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ingest_reasonix(&mut self, value: &Value) {
+        // Support Reasonix event-sourced `.events.jsonl` snapshots (`replace`/`append`).
+        match value.get("type").and_then(Value::as_str) {
+            Some("replace") => {
+                if let Some(msgs) = value.get("messages").and_then(Value::as_array) {
+                    self.turns.clear();
+                    self.metas.clear();
+                    self.tool_index.clear();
+                    for msg in msgs {
+                        self.ingest_reasonix_message(msg);
+                    }
+                }
+                return;
+            }
+            Some("append") => {
+                if let Some(msgs) = value.get("messages").and_then(Value::as_array) {
+                    for msg in msgs {
+                        self.ingest_reasonix_message(msg);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        let target = value.get("message").unwrap_or(value);
+        self.ingest_reasonix_message(target);
+    }
+
+    fn ingest_reasonix_message(&mut self, msg: &Value) {
+        match msg.get("role").and_then(Value::as_str) {
+            Some("user") => {
+                if let Some(text) = msg.get("content").and_then(content_text) {
+                    self.push_user(text);
+                }
+            }
+            Some("assistant") => {
+                let text = msg.get("content").and_then(content_text);
+                let mut tools = Vec::new();
+                if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for tc in arr {
+                        let name = tc
+                            .get("resolved_name")
+                            .or_else(|| tc.get("name"))
+                            .or_else(|| tc.get("function").and_then(|f| f.get("name")))
+                            .and_then(Value::as_str);
+                        let Some(name) = name else {
+                            continue;
+                        };
+                        let id = tc.get("id").and_then(Value::as_str).map(str::to_string);
+                        let args = tc
+                            .get("arguments")
+                            .or_else(|| tc.get("function").and_then(|f| f.get("arguments")));
+                        let summary = args
+                            .map(|a| summarize_tool_args(name, a))
+                            .unwrap_or_default();
+                        tools.push((
+                            id,
+                            ReplayToolCall {
+                                tool: name.to_string(),
+                                summary,
+                                is_error: false,
+                                duration_ms: None,
+                            },
+                        ));
+                    }
+                }
+                let model = msg
+                    .get("modelRef")
+                    .or_else(|| msg.get("model"))
+                    .and_then(Value::as_str)
+                    .map(|m| m.rsplit('/').next().unwrap_or(m).to_string());
+                let dur = msg
+                    .get("workDurationMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                self.push_assistant_step(text, tools, model, 0, 0, dur);
+            }
+            Some("tool") => {
+                if let Some(id) = msg.get("tool_call_id").and_then(Value::as_str) {
+                    let exec = msg.get("tool_execution");
+                    let exit_code = exec.and_then(|e| e.get("exitCode")).and_then(Value::as_i64);
+                    let state_err =
+                        exec.and_then(|e| e.get("state")).and_then(Value::as_str) == Some("failed");
+                    let is_err = exit_code.is_some_and(|c| c != 0) || state_err;
+                    let dur = exec
+                        .and_then(|e| e.get("durationMs"))
+                        .and_then(Value::as_u64);
+                    self.mark_tool_result(id, is_err, dur);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self, source_bytes: u64) -> ConversationReplay {
+        let mut total_tools = 0usize;
+        for (turn, meta) in self.turns.iter_mut().zip(self.metas.iter()) {
+            total_tools = total_tools.saturating_add(turn.tools.len());
+            if turn.role == PreviewRole::Assistant && turn.footer.is_none() {
+                turn.footer = Some(format_replay_footer(
+                    turn.model.as_deref(),
+                    turn.tools.len(),
+                    meta,
+                ));
+            }
+        }
+        let total_messages = self.turns.len();
+        ConversationReplay {
+            messages: self.turns,
+            total_messages,
+            total_tools,
+            source_bytes,
+            truncated: false,
+        }
+    }
+}
+
+fn format_replay_footer(model: Option<&str>, tool_count: usize, meta: &TurnMeta) -> String {
+    let mut parts = Vec::new();
+    if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+        parts.push(m.trim().to_string());
+    }
+    if tool_count > 0 {
+        parts.push(format!(
+            "{tool_count} {}",
+            if tool_count == 1 { "tool" } else { "tools" }
+        ));
+    }
+    if meta.duration_ms > 0 {
+        if meta.duration_ms < 1000 {
+            parts.push(format!("{}ms", meta.duration_ms));
+        } else {
+            parts.push(format!("{:.1}s", meta.duration_ms as f64 / 1000.0));
+        }
+    }
+    if meta.input_tokens > 0 || meta.output_tokens > 0 {
+        parts.push(format!(
+            "{} in · {} out",
+            format_compact_count(meta.input_tokens),
+            format_compact_count(meta.output_tokens),
+        ));
+    }
+    if parts.is_empty() {
+        "replayed".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn format_compact_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Produce a crisp single-line argument summary for a replayed tool pill.
+fn summarize_tool_args(_tool_name: &str, raw: &Value) -> String {
+    const MAX_LEN: usize = 96;
+    let parsed_owned: Option<Value>;
+    let obj_val = match raw {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') {
+                parsed_owned = serde_json::from_str::<Value>(trimmed).ok();
+                parsed_owned.as_ref().unwrap_or(raw)
+            } else {
+                return truncate_chars(&collapse_whitespace(trimmed), MAX_LEN);
+            }
+        }
+        other => other,
+    };
+
+    if let Some(map) = obj_val.as_object() {
+        // Priority keys covering Bash/Read/Write/Edit/Grep/Glob/Web/Agy tools.
+        const PRIORITY_KEYS: &[&str] = &[
+            "description",
+            "toolSummary",
+            "command",
+            "CommandLine",
+            "cmd",
+            "file_path",
+            "path",
+            "Path",
+            "TargetFile",
+            "AbsolutePath",
+            "pattern",
+            "Query",
+            "query",
+            "SearchPath",
+            "DirectoryPath",
+            "url",
+            "Url",
+            "Prompt",
+        ];
+        for key in PRIORITY_KEYS {
+            if let Some(val) = map.get(*key).and_then(Value::as_str) {
+                let clean = collapse_whitespace(val);
+                if !clean.is_empty() {
+                    return truncate_chars(&clean, MAX_LEN);
+                }
+            }
+        }
+        for (_, v) in map {
+            if let Some(s) = v.as_str() {
+                let clean = collapse_whitespace(s);
+                if !clean.is_empty() {
+                    return truncate_chars(&clean, MAX_LEN);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_morpheus_transcript_replay(path: &Path) -> Result<ConversationReplay> {
+    let file = File::open(path)?;
+    let source_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
+    let mut turns: Vec<PreviewMessage> = Vec::new();
+    let mut total_tools = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<PreviewMessage>(trimmed) else {
+            continue;
+        };
+        if msg.text.trim().is_empty() && msg.tools.is_empty() {
+            continue;
+        }
+        total_tools = total_tools.saturating_add(msg.tools.len());
+        turns.push(msg);
+    }
+    let total_messages = turns.len();
+    Ok(ConversationReplay {
+        messages: turns,
+        total_messages,
+        total_tools,
+        source_bytes,
+        truncated: false,
+    })
+}
+
+/// Extract a bounded, display-only tail preview of a conversation (both user
+/// and assistant messages) so `/resume` can orient the user visually without
+/// sending the full history back to the model.
+pub fn extract_conversation_preview(
+    path: &Path,
+    source: SessionSource,
+    max_messages: usize,
+    max_chars_per_message: usize,
+) -> Result<ConversationPreview> {
+    if max_messages == 0 {
+        return Ok(ConversationPreview {
+            messages: Vec::new(),
+            total_messages: 0,
+            truncated: false,
+        });
+    }
+    let replay = extract_conversation_replay(path, source)?;
+    Ok(finalize_preview(
+        replay.messages,
+        max_messages,
+        max_chars_per_message,
+    ))
+}
+
+fn finalize_preview(
+    turns: Vec<PreviewMessage>,
+    max_messages: usize,
+    max_chars_per_message: usize,
+) -> ConversationPreview {
+    let total_messages = turns.len();
+    let truncated = total_messages > max_messages;
+    let start = total_messages.saturating_sub(max_messages);
+    let messages = turns
+        .into_iter()
+        .skip(start)
+        .map(|mut msg| {
+            msg.text = clamp_preview_message(&msg.text, max_chars_per_message);
+            msg
+        })
+        .collect();
+    ConversationPreview {
+        messages,
+        total_messages,
+        truncated,
+    }
+}
+
+/// Clamp a single preview message while keeping both its opening context and
+/// its final conclusion (which is usually the answer on multi-step turns).
+fn clamp_preview_message(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return text.to_string();
+    }
+    let marker = "\n…\n";
+    let marker_len = marker.chars().count();
+    if max_chars <= marker_len + 4 {
+        return truncate_chars(text, max_chars);
+    }
+    let budget = max_chars - marker_len;
+    let head_len = budget / 3;
+    let tail_len = budget - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(char_count - tail_len).collect();
+    format!("{}{marker}{}", head.trim_end(), tail.trim_start())
 }
 
 /// A Morpheus ledger has no user prompt text, so carry the last six ledger
@@ -1162,6 +2238,337 @@ mod tests {
             "the walk stops immediately once the receiver declines"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conversation_preview_extracts_user_and_assistant_across_all_dialects() {
+        let root = crate::test_support::temp_dir("sessions-preview");
+
+        // Agy: USER_INPUT + multiple PLANNER_RESPONSE steps coalesced into one turn.
+        let agy_path = root.join("agy.jsonl");
+        std::fs::write(
+            &agy_path,
+            concat!(
+                "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nFix streaming lag.\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"thinking\":\"internal\",\"content\":\"Inspecting tui.rs now.\"}\n",
+                "{\"type\":\"GENERIC\",\"content\":\"tool output\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Found the bug and fixed it.\"}\n",
+                "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nNow add resume preview.\\n</USER_REQUEST>\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Added visual preview!\"}\n",
+            ),
+        )
+        .unwrap();
+        let agy = extract_conversation_preview(&agy_path, SessionSource::Agy, 10, 600).unwrap();
+        assert_eq!(agy.total_messages, 4);
+        assert!(!agy.truncated);
+        assert_eq!(agy.messages[0].role, PreviewRole::User);
+        assert_eq!(agy.messages[0].text, "Fix streaming lag.");
+        assert_eq!(agy.messages[1].role, PreviewRole::Assistant);
+        assert!(agy.messages[1].text.contains("Inspecting tui.rs now."));
+        assert!(agy.messages[1].text.contains("Found the bug and fixed it."));
+        assert_eq!(agy.messages[3].text, "Added visual preview!");
+
+        // Claude: skips thinking and tool_use blocks, keeps text turns.
+        let claude_path = root.join("claude.jsonl");
+        std::fs::write(
+            &claude_path,
+            concat!(
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Check tests\"}}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"},{\"type\":\"tool_use\",\"name\":\"Bash\"}]}}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"All 95 tests pass.\"}]}}\n",
+            ),
+        )
+        .unwrap();
+        let claude =
+            extract_conversation_preview(&claude_path, SessionSource::Claude, 10, 600).unwrap();
+        assert_eq!(claude.total_messages, 2);
+        assert_eq!(claude.messages[0].text, "Check tests");
+        assert_eq!(claude.messages[1].role, PreviewRole::Assistant);
+        assert_eq!(claude.messages[1].text, "All 95 tests pass.");
+
+        // Codex: skips environment_context, keeps input_text + output_text.
+        let codex_path = root.join("codex.jsonl");
+        std::fs::write(
+            &codex_path,
+            concat!(
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<environment_context>cwd</environment_context>\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Build release\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Built cleanly.\"}]}}\n",
+            ),
+        )
+        .unwrap();
+        let codex =
+            extract_conversation_preview(&codex_path, SessionSource::Codex, 10, 600).unwrap();
+        assert_eq!(codex.total_messages, 2);
+        assert_eq!(codex.messages[0].text, "Build release");
+        assert_eq!(codex.messages[1].text, "Built cleanly.");
+
+        // Pi: skips toolCall/thinking, keeps text.
+        let pi_path = root.join("pi.jsonl");
+        std::fs::write(
+            &pi_path,
+            concat!(
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Run check\"}]}}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"name\":\"bash\"},{\"type\":\"text\",\"text\":\"Check OK\"}]}}\n",
+            ),
+        )
+        .unwrap();
+        let pi = extract_conversation_preview(&pi_path, SessionSource::Pi, 10, 600).unwrap();
+        assert_eq!(pi.total_messages, 2);
+        assert_eq!(pi.messages[1].text, "Check OK");
+
+        // Reasonix: plain role/content rows.
+        let reasonix_path = root.join("reasonix.jsonl");
+        std::fs::write(
+            &reasonix_path,
+            concat!(
+                "{\"role\":\"user\",\"content\":\"Explain cache\"}\n",
+                "{\"role\":\"assistant\",\"content\":\"It uses a HashMap.\"}\n",
+            ),
+        )
+        .unwrap();
+        let reasonix =
+            extract_conversation_preview(&reasonix_path, SessionSource::Reasonix, 10, 600).unwrap();
+        assert_eq!(reasonix.total_messages, 2);
+        assert_eq!(reasonix.messages[1].text, "It uses a HashMap.");
+
+        // Morpheus tab companion transcript + bounded tail truncation.
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(state_dir.join("logs")).unwrap();
+        let ledger_path = state_dir.join("logs").join("host-main.jsonl");
+        std::fs::write(&ledger_path, "{\"kind\":\"RequestShaped\"}\n").unwrap();
+        for i in 1..=5 {
+            append_morpheus_transcript_turn(
+                &state_dir,
+                "host",
+                "main",
+                PreviewRole::User,
+                None,
+                &format!("user turn {i}"),
+            )
+            .unwrap();
+            append_morpheus_transcript_turn(
+                &state_dir,
+                "host",
+                "main",
+                PreviewRole::Assistant,
+                Some("agy"),
+                &format!("assistant reply {i}"),
+            )
+            .unwrap();
+        }
+        let morpheus =
+            extract_conversation_preview(&ledger_path, SessionSource::MorpheusTab, 4, 200).unwrap();
+        assert_eq!(morpheus.total_messages, 10);
+        assert!(morpheus.truncated);
+        assert_eq!(morpheus.messages.len(), 4);
+        assert_eq!(morpheus.messages[0].text, "user turn 4");
+        assert_eq!(morpheus.messages[3].text, "assistant reply 5");
+        assert_eq!(morpheus.messages[3].label.as_deref(), Some("agy"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn full_conversation_replay_preserves_untruncated_text_tools_errors_and_dialects() {
+        let root = crate::test_support::temp_dir("sessions-full-replay");
+
+        // 1. Agy: prefers sibling `transcript_full.jsonl`, keeps >2000 char replies
+        //    untruncated, extracts `tool_calls`, and formats model/token footer.
+        let agy_dir = root.join("agy");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let agy_compact = agy_dir.join("transcript.jsonl");
+        let agy_full = agy_dir.join("transcript_full.jsonl");
+        let long_reply = "A".repeat(2500);
+        std::fs::write(
+            &agy_compact,
+            "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Full test</USER_REQUEST>\"}\n\
+             {\"type\":\"PLANNER_RESPONSE\",\"content\":\"truncated\",\"truncated_fields\":[\"content\"]}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &agy_full,
+            format!(
+                "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Full test</USER_REQUEST>\"}}\n\
+                 {{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":12000,\"output_tokens\":450,\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"cargo test\"}}}}]}}\n\
+                 {{\"type\":\"GENERIC\",\"content\":\"huge ignored output\"}}\n\
+                 {{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"output_tokens\":200,\"content\":\"{long_reply}\"}}\n"
+            ),
+        )
+        .unwrap();
+        let agy = extract_conversation_replay(&agy_compact, SessionSource::Agy).unwrap();
+        assert_eq!(agy.total_messages, 2);
+        assert_eq!(agy.total_tools, 1);
+        assert!(!agy.truncated);
+        assert_eq!(agy.messages[1].text.len(), 2500, "full reply is never truncated");
+        assert_eq!(agy.messages[1].tools[0].tool, "run_command");
+        assert_eq!(agy.messages[1].tools[0].summary, "cargo test");
+        assert!(agy.messages[1]
+            .footer
+            .as_deref()
+            .unwrap_or("")
+            .contains("gemini-4-neon-high"));
+
+        // 2. Claude: extracts tool_use + backfills is_error from user tool_result without splitting turn.
+        let claude_path = root.join("claude.jsonl");
+        std::fs::write(
+            &claude_path,
+            concat!(
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Run checks\"}}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo check\"}}]}}\n",
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"is_error\":true,\"content\":\"failed\"}]}}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"Check failed on line 12.\"}]}}\n",
+            ),
+        )
+        .unwrap();
+        let claude = extract_conversation_replay(&claude_path, SessionSource::Claude).unwrap();
+        assert_eq!(claude.total_messages, 2);
+        assert_eq!(claude.total_tools, 1);
+        assert!(claude.messages[1].tools[0].is_error);
+        assert_eq!(claude.messages[1].tools[0].tool, "Bash");
+        assert_eq!(claude.messages[1].tools[0].summary, "cargo check");
+        assert_eq!(claude.messages[1].text, "Check failed on line 12.");
+
+        // 3. Codex: extracts turn_context model + custom_tool_call + function_call.
+        let codex_path = root.join("codex.jsonl");
+        std::fs::write(
+            &codex_path,
+            concat!(
+                "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.2-codex\"}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Inspect repo\"}]}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"c1\",\"name\":\"exec\",\"input\":\"ls -la\"}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c1\",\"status\":\"error\",\"output\":\"err\"}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done inspecting.\"}]}}\n",
+            ),
+        )
+        .unwrap();
+        let codex = extract_conversation_replay(&codex_path, SessionSource::Codex).unwrap();
+        assert_eq!(codex.total_messages, 2);
+        assert_eq!(codex.total_tools, 1);
+        assert!(codex.messages[1].tools[0].is_error);
+        assert_eq!(codex.messages[1].model.as_deref(), Some("gpt-5.2-codex"));
+
+        // 4. Pi: extracts toolCall + isError from toolResult.
+        let pi_path = root.join("pi.jsonl");
+        std::fs::write(
+            &pi_path,
+            concat!(
+                "{\"type\":\"model_change\",\"modelId\":\"deepseek-v4-flash\"}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Test pi\"}]}}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"p1\",\"name\":\"bash\",\"arguments\":{\"command\":\"git status\"}},{\"type\":\"text\",\"text\":\"Clean tree.\"}]}}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"p1\",\"isError\":false}}\n",
+            ),
+        )
+        .unwrap();
+        let pi = extract_conversation_replay(&pi_path, SessionSource::Pi).unwrap();
+        assert_eq!(pi.total_messages, 2);
+        assert_eq!(pi.total_tools, 1);
+        assert!(!pi.messages[1].tools[0].is_error);
+        assert_eq!(pi.messages[1].tools[0].summary, "git status");
+
+        // 5. Reasonix `.events.jsonl`: supports `replace` + `append` and tool duration/exitCode.
+        let rx_path = root.join("reasonix.events.jsonl");
+        std::fs::write(
+            &rx_path,
+            concat!(
+                "{\"type\":\"replace\",\"messages\":[{\"role\":\"user\",\"content\":\"Check build\"}]}\n",
+                "{\"type\":\"append\",\"messages\":[{\"role\":\"assistant\",\"modelRef\":\"p/deepseek-flash\",\"workDurationMs\":1500,\"content\":\"Checking\",\"tool_calls\":[{\"id\":\"r1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"cargo check\\\"}\"}]},{\"role\":\"tool\",\"tool_call_id\":\"r1\",\"tool_execution\":{\"exitCode\":1,\"durationMs\":320}}]}\n",
+            ),
+        )
+        .unwrap();
+        let rx = extract_conversation_replay(&rx_path, SessionSource::Reasonix).unwrap();
+        assert_eq!(rx.total_messages, 2);
+        assert_eq!(rx.total_tools, 1);
+        assert!(rx.messages[1].tools[0].is_error);
+        assert_eq!(rx.messages[1].tools[0].duration_ms, Some(320));
+        assert_eq!(rx.messages[1].model.as_deref(), Some("deepseek-flash"));
+
+        // 6. Morpheus rich transcript preserves tools and footer losslessly.
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(state_dir.join("logs")).unwrap();
+        let ledger_path = state_dir.join("logs").join("host-main.jsonl");
+        std::fs::write(&ledger_path, "{\"kind\":\"RequestShaped\"}\n").unwrap();
+        append_morpheus_transcript_turn_rich(
+            &state_dir,
+            "host",
+            "main",
+            PreviewRole::User,
+            None,
+            "Ship full replay",
+            &[],
+            None,
+        )
+        .unwrap();
+        append_morpheus_transcript_turn_rich(
+            &state_dir,
+            "host",
+            "main",
+            PreviewRole::Assistant,
+            Some("claude"),
+            "Shipped!",
+            &[ReplayToolCall {
+                tool: "Edit".into(),
+                summary: "tui.rs".into(),
+                is_error: false,
+                duration_ms: Some(42),
+            }],
+            Some("claude-opus-5-5 · 1 tool · 1.2s"),
+        )
+        .unwrap();
+        let m = extract_conversation_replay(&ledger_path, SessionSource::MorpheusTab).unwrap();
+        assert_eq!(m.total_messages, 2);
+        assert_eq!(m.total_tools, 1);
+        assert_eq!(m.messages[1].tools[0].tool, "Edit");
+        assert_eq!(
+            m.messages[1].footer.as_deref(),
+            Some("claude-opus-5-5 · 1 tool · 1.2s")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_transcript_appends_keep_every_line_parseable() {
+        let root = crate::test_support::temp_dir("morpheus-transcript-race");
+        let state_dir = root.join("state");
+        let mut handles = Vec::new();
+        for worker in 0..8 {
+            let state_dir = state_dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for n in 0..25 {
+                    // Long rows make an unlocked write interleave in practice.
+                    let text = format!("worker {worker} row {n} ").repeat(120);
+                    append_morpheus_transcript_turn_rich(
+                        &state_dir,
+                        "host",
+                        "race",
+                        if n % 2 == 0 {
+                            PreviewRole::User
+                        } else {
+                            PreviewRole::Assistant
+                        },
+                        Some("test"),
+                        &text,
+                        &[],
+                        None,
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let path = morpheus_transcript_path(&state_dir, "host", "race");
+        let body = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = body.lines().filter(|line| !line.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 8 * 25);
+        for line in lines {
+            serde_json::from_str::<PreviewMessage>(line)
+                .expect("every transcript row must remain parseable");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
