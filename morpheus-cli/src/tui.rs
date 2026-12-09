@@ -31,7 +31,7 @@ use morpheus_runtime::sessions::{
     discover_resumable_sessions_streaming, resume_foreign_session, ResumableSession, SessionSource,
 };
 use morpheus_runtime::{
-    adapter_for, AcpSession, MorpheusEngine, RowKind, RuntimeError, ShapeAccounting,
+    adapter_for, AcpEvent, AcpSession, MorpheusEngine, RowKind, RuntimeError, ShapeAccounting,
     HARNESS_REGISTRY,
 };
 use ratatui::backend::CrosstermBackend;
@@ -308,6 +308,9 @@ struct ToolPill {
 enum WorkerMsg {
     BuiltinEvent(BuiltinEvent),
     TextChunk(String),
+    ThoughtChunk(String),
+    ToolStart { tool: String, summary: String },
+    ToolEnd { tool: String, is_error: bool },
     Finished(Box<WorkerResult>),
 }
 
@@ -716,6 +719,7 @@ struct TuiState {
     entries: Vec<EntryKind>,
     live_tools: Vec<ToolPill>,
     live_text: String,
+    live_thought: String,
     live_status: Option<String>,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     cli_session: Arc<Mutex<Option<(String, String)>>>,
@@ -847,6 +851,7 @@ impl TuiState {
             entries: Vec::new(),
             live_tools: Vec::new(),
             live_text: String::new(),
+            live_thought: String::new(),
             live_status: None,
             warm_acp: Arc::new(Mutex::new(None)),
             cli_session: Arc::new(Mutex::new(None)),
@@ -1270,6 +1275,37 @@ impl TuiState {
                         self.live_status = Some("streaming".into());
                         self.auto_scroll = true;
                     }
+                    Ok(WorkerMsg::ThoughtChunk(chunk)) => {
+                        self.live_thought.push_str(&chunk);
+                        // Keep live_thought bounded to the trailing 2 KB for fast rendering.
+                        if self.live_thought.len() > 2048 {
+                            let mut start = self.live_thought.len() - 1536;
+                            while !self.live_thought.is_char_boundary(start) {
+                                start += 1;
+                            }
+                            self.live_thought.drain(..start);
+                        }
+                        if self.live_text.is_empty() {
+                            self.live_status = Some("thinking".into());
+                        }
+                        self.auto_scroll = true;
+                    }
+                    Ok(WorkerMsg::ToolStart { tool, summary }) => {
+                        self.live_status = Some(format!("running {tool}"));
+                        self.live_tools.push(ToolPill {
+                            tool,
+                            summary,
+                            elided: None,
+                            is_error: false,
+                        });
+                        self.auto_scroll = true;
+                    }
+                    Ok(WorkerMsg::ToolEnd { tool, is_error }) => {
+                        if let Some(last) = self.live_tools.iter_mut().rev().find(|t| t.tool == tool) {
+                            last.is_error = is_error;
+                        }
+                        self.auto_scroll = true;
+                    }
                     Ok(WorkerMsg::Finished(res)) => {
                         done = Some(*res);
                         break;
@@ -1288,6 +1324,7 @@ impl TuiState {
             self.busy_since = None;
             self.live_status = None;
             self.live_text.clear();
+            self.live_thought.clear();
             let streamed_tools = std::mem::take(&mut self.live_tools);
             match result {
                 WorkerResult::Assistant {
@@ -1333,6 +1370,7 @@ impl TuiState {
             self.busy_since = None;
             self.live_status = None;
             self.live_text.clear();
+            self.live_thought.clear();
             self.live_tools.clear();
             self.push_system("cancelled", "worker stopped", SystemTone::Warning);
         }
@@ -2205,6 +2243,7 @@ impl TuiState {
         self.busy_since = Some(Instant::now());
         self.live_tools.clear();
         self.live_text.clear();
+        self.live_thought.clear();
         self.live_status = Some(format!("dispatching to {}", theme::harness_display(&self.harness)));
 
         let dir = self.dir.clone();
@@ -2520,8 +2559,25 @@ fn execute_worker(
             }
         }
         let stream_tx = tx.clone();
-        match warm.session.prompt_streaming(prompt, |chunk| {
-            let _ = stream_tx.send(WorkerMsg::TextChunk(chunk.to_string()));
+        match warm.session.prompt_events(prompt, |ev| match ev {
+            AcpEvent::Text(chunk) => {
+                let _ = stream_tx.send(WorkerMsg::TextChunk(chunk));
+            }
+            AcpEvent::Thought(chunk) => {
+                let _ = stream_tx.send(WorkerMsg::ThoughtChunk(chunk));
+            }
+            AcpEvent::ToolStart { name, title } => {
+                let _ = stream_tx.send(WorkerMsg::ToolStart {
+                    tool: name,
+                    summary: title,
+                });
+            }
+            AcpEvent::ToolEnd { name, ok } => {
+                let _ = stream_tx.send(WorkerMsg::ToolEnd {
+                    tool: name,
+                    is_error: !ok,
+                });
+            }
         }) {
             Ok(text) => {
                 let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
@@ -2723,6 +2779,8 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                     state.worker_rx = None;
                     state.busy_since = None;
                     state.live_status = None;
+                    state.live_text.clear();
+                    state.live_thought.clear();
                     state.live_tools.clear();
                     state.push_system("cancelled", "detached active request", SystemTone::Warning);
                 } else {
@@ -2805,6 +2863,8 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.worker_rx = None;
                 state.busy_since = None;
                 state.live_status = None;
+                state.live_text.clear();
+                state.live_thought.clear();
                 state.live_tools.clear();
                 state.push_system("cancelled", "detached active request", SystemTone::Warning);
             } else if state.role_toast.is_some() {
@@ -3157,8 +3217,39 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         lines.push(Line::default());
     }
 
-    // Live streamed tool pills, streaming text, + braille spinner while busy
+    // Live streamed thinking preview, tool pills, streaming text, + braille spinner while busy
     if state.is_busy() {
+        if !state.live_thought.is_empty() && state.live_text.is_empty() {
+            let trimmed = state.live_thought.trim();
+            let preview_lines: Vec<&str> = trimmed
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if !preview_lines.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(p.muted)),
+                    Span::styled(
+                        "thinking",
+                        Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
+                    ),
+                ]));
+                for pl in preview_lines {
+                    let clipped: String = pl.trim().chars().take(120).collect();
+                    lines.push(Line::from(vec![
+                        Span::styled("  ", Style::default().fg(p.muted)),
+                        Span::styled(
+                            clipped,
+                            Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                }
+            }
+        }
         for tool in &state.live_tools {
             lines.push(render_tool_pill(tool, p));
         }

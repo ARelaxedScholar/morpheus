@@ -27,7 +27,7 @@ pub mod providers;
 pub mod sessions;
 pub mod tools;
 
-pub use acp::{run_acp_prompt, AcpRunResult, AcpSession};
+pub use acp::{run_acp_prompt, AcpEvent, AcpRunResult, AcpSession};
 pub use adapters::{
     adapter_for, harness_names, harness_spec, CallContext, HarnessSpec, NativeCli,
     NativeCliPreview, NativeCliResult, NativeCliSpec, ObservedResponse, ShapedRequest, WireOverlay,

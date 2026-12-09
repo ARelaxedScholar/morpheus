@@ -51,6 +51,19 @@ const SESSION_PROMPT_ID: u64 = 3;
 /// stopped instead of pinning the process open.
 const MAX_PERMISSION_REQUESTS: usize = 128;
 
+/// One structured live event from an ACP turn, delivered through
+/// [`AcpSession::prompt_events`].
+///
+/// `Text` is the assistant's user-visible output; `Thought` is the agent's
+/// private reasoning stream and never contributes to the assembled reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpEvent {
+    Text(String),
+    Thought(String),
+    ToolStart { name: String, title: String },
+    ToolEnd { name: String, ok: bool },
+}
+
 /// Everything one ACP prompt run produced.
 #[derive(Debug, Clone)]
 pub struct AcpRunResult {
@@ -288,11 +301,35 @@ impl AcpSession {
     /// streaming `session/update` text chunk as it arrives. Returns the full
     /// assembled assistant text.
     ///
+    /// This is a thin wrapper over [`Self::prompt_events`]: only
+    /// [`AcpEvent::Text`] chunks are forwarded, so thoughts and tool activity
+    /// stay invisible to chunk-oriented callers.
+    ///
     /// Permission requests are answered with a cancelled outcome so a headless
     /// caller never hangs waiting for an operator that is not there.
     pub fn prompt_streaming<F>(&mut self, prompt: &str, mut on_chunk: F) -> Result<String>
     where
         F: FnMut(&str),
+    {
+        self.prompt_events(prompt, |event| {
+            if let AcpEvent::Text(chunk) = event {
+                on_chunk(&chunk);
+            }
+        })
+    }
+
+    /// Run one prompt turn on the live session, invoking `on_event` for every
+    /// structured live event as it arrives: assistant text, agent thoughts,
+    /// and tool-call start/end markers.
+    ///
+    /// Returns the full assembled assistant text: only [`AcpEvent::Text`]
+    /// chunks are appended, so thoughts never leak into the reply.
+    ///
+    /// Permission requests are answered with a cancelled outcome so a headless
+    /// caller never hangs waiting for an operator that is not there.
+    pub fn prompt_events<F>(&mut self, prompt: &str, mut on_event: F) -> Result<String>
+    where
+        F: FnMut(AcpEvent),
     {
         let id = self.next_id;
         self.next_id += 1;
@@ -347,9 +384,41 @@ impl AcpSession {
                 let Some(params) = event.get("params") else {
                     continue;
                 };
+                if let Some(update) = params.get("update") {
+                    match update.get("sessionUpdate").and_then(Value::as_str) {
+                        Some("agent_thought_chunk") => {
+                            if let Some(chunk) = update_text(update) {
+                                on_event(AcpEvent::Thought(chunk));
+                            }
+                            continue;
+                        }
+                        Some("tool_call") => {
+                            let name = tool_field(update, params, "name")
+                                .unwrap_or_else(|| "tool".to_string());
+                            let title = tool_field(update, params, "title")
+                                .unwrap_or_else(|| name.clone());
+                            on_event(AcpEvent::ToolStart { name, title });
+                            continue;
+                        }
+                        Some("tool_call_update") => {
+                            let ok = match update.get("status").and_then(Value::as_str) {
+                                Some("completed" | "done" | "success") => Some(true),
+                                Some("failed" | "error" | "cancelled") => Some(false),
+                                _ => None,
+                            };
+                            if let Some(ok) = ok {
+                                let name = tool_field(update, params, "name")
+                                    .unwrap_or_else(|| "tool".to_string());
+                                on_event(AcpEvent::ToolEnd { name, ok });
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(chunk) = extract_update_text(params) {
                     text.push_str(&chunk);
-                    on_chunk(&chunk);
+                    on_event(AcpEvent::Text(chunk));
                 }
             }
         }
@@ -635,6 +704,26 @@ fn extract_update_text(params: &Value) -> Option<String> {
         return Some(text.to_string());
     }
     None
+}
+
+/// The text of an `agent_thought_chunk` update: `content.text` or `text`.
+fn update_text(update: &Value) -> Option<String> {
+    if let Some(content) = update.get("content") {
+        if let Some(text) = blocks_text(content) {
+            return Some(text);
+        }
+    }
+    update.get("text").and_then(Value::as_str).map(str::to_string)
+}
+
+/// A string field carried by a tool-call update, falling back to the same
+/// field on `params` for agents that flatten the payload.
+fn tool_field(update: &Value, params: &Value, key: &str) -> Option<String> {
+    update
+        .get(key)
+        .and_then(Value::as_str)
+        .or_else(|| params.get(key).and_then(Value::as_str))
+        .map(str::to_string)
 }
 
 /// Text from a content block or an array of content blocks.
@@ -1142,6 +1231,87 @@ for raw in sys.stdin:
         script
     }
 
+    /// A mock that streams one of every live event shape in a single turn.
+    fn write_events_mock(dir: &Path) -> PathBuf {
+        let script = dir.join("mock_events_acp.py");
+        let source = r#"#!/usr/bin/env python3
+import json
+import sys
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def update(payload):
+    emit({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "sess_events", "update": payload},
+    })
+
+
+def thought(text):
+    update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": text}})
+
+
+def text_chunk(text):
+    update({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": text},
+    })
+
+
+def tool_call(name, title=None):
+    payload = {"sessionUpdate": "tool_call", "toolCallId": "call_" + name}
+    if name is not None:
+        payload["name"] = name
+    if title is not None:
+        payload["title"] = title
+    update(payload)
+
+
+def tool_status(name, status):
+    update({"sessionUpdate": "tool_call_update", "toolCallId": "call_" + name, "name": name, "status": status})
+
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        message = json.loads(raw)
+    except ValueError:
+        continue
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}},
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": "sess_events"}})
+    elif method == "session/prompt":
+        thought("thinking...")
+        tool_call("read_file", "Reading acp.rs")
+        tool_status("read_file", "completed")
+        text_chunk("Hello")
+        text_chunk(", world")
+        tool_call("write_file")
+        tool_status("write_file", "failed")
+        text_chunk("!")
+        emit({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script, source).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        script
+    }
+
     fn reported_pid(text: &str) -> u32 {
         text.split("pid=")
             .nth(1)
@@ -1324,6 +1494,53 @@ for raw in sys.stdin:
             .unwrap();
         assert_eq!(text, "still here");
         assert_eq!(chunks, vec!["still here".to_string()]);
+
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_events_streams_thoughts_tool_activity_and_text_in_order() {
+        let dir = crate::test_support::temp_dir("acp-events");
+        let script = write_events_mock(&dir);
+
+        let mut session = AcpSession::spawn(script.to_str().unwrap(), &[], &dir).unwrap();
+        let mut events: Vec<AcpEvent> = Vec::new();
+        let text = session
+            .prompt_events("do it", |event| events.push(event))
+            .unwrap();
+
+        assert_eq!(
+            events,
+            vec![
+                AcpEvent::Thought("thinking...".into()),
+                AcpEvent::ToolStart {
+                    name: "read_file".into(),
+                    title: "Reading acp.rs".into(),
+                },
+                AcpEvent::ToolEnd {
+                    name: "read_file".into(),
+                    ok: true,
+                },
+                AcpEvent::Text("Hello".into()),
+                AcpEvent::Text(", world".into()),
+                AcpEvent::ToolStart {
+                    name: "write_file".into(),
+                    // No title in the update: it falls back to the name.
+                    title: "write_file".into(),
+                },
+                AcpEvent::ToolEnd {
+                    name: "write_file".into(),
+                    ok: false,
+                },
+                AcpEvent::Text("!".into()),
+            ],
+            "events must arrive in wire order"
+        );
+        assert_eq!(
+            text, "Hello, world!",
+            "the reply assembles only Text chunks, never thoughts or tool activity"
+        );
 
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
