@@ -17,6 +17,7 @@ use crate::engine::MorpheusEngine;
 use crate::error::{Result, RuntimeError};
 use crate::hash::sha256_hex;
 use crate::ledger::{ElidedRef, LedgerRow, ShapeAccounting};
+use crate::memory::MemoryStore;
 use crate::profiles::{RoleProfile, PROMPT_SECTIONS};
 use crate::providers::{Message, Provider, ProviderRequest};
 use crate::tools::{active_tools, tool_names, ToolCall, ToolDefinition, ToolExecutor, ToolOutcome};
@@ -215,6 +216,56 @@ fn tools_tokens(tools: &[ToolDefinition]) -> u64 {
 
 fn request_bytes(request: &ProviderRequest) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(request)?)
+}
+
+/// How many trailing messages keep their images inline. Everything older is
+/// rewritten to a compact SHA-256 visual anchor before each provider call.
+pub const IMAGE_EVICTION_KEEP_RECENT_TURNS: usize = 2;
+
+/// Evict images from messages older than the last `keep_recent_turns`.
+///
+/// Every evicted [`crate::providers::ImagePart`] is bound to a real SHA-256
+/// receipt in the memory store (reusing its `handle` when it already has one),
+/// and the message keeps a compact visual-anchor note so the model can recover
+/// the bytes with `read_handle` instead of the provider re-uploading the same
+/// screenshots on every turn. Images that cannot be anchored are left in place
+/// rather than silently dropped. Returns the number of evicted images.
+pub fn evict_stale_images(
+    messages: &mut [Message],
+    memory: &MemoryStore,
+    keep_recent_turns: usize,
+) -> usize {
+    let split = messages.len().saturating_sub(keep_recent_turns);
+    let mut evicted = 0usize;
+    for message in messages.iter_mut().take(split) {
+        if message.images.is_empty() {
+            continue;
+        }
+        let mut notes = Vec::new();
+        let mut survivors = Vec::new();
+        for image in std::mem::take(&mut message.images) {
+            let handle = match image.handle.clone() {
+                Some(handle) => handle,
+                None => match memory.put_receipt(image.base64_data.as_bytes()) {
+                    Ok(receipt) => receipt.handle,
+                    Err(_) => {
+                        survivors.push(image);
+                        continue;
+                    }
+                },
+            };
+            notes.push(format!(
+                "[evicted image · {} · handle {handle} · use read_handle to inspect]",
+                image.media_type
+            ));
+            evicted += 1;
+        }
+        message.images = survivors;
+        for note in notes {
+            message.append_text(note);
+        }
+    }
+    evicted
 }
 
 /// Build the full (uncollapsed) system prompt from the granted sections.
@@ -493,6 +544,13 @@ pub fn run_builtin_loop(
             turn,
             remaining_fuel: state.remaining_fuel,
         });
+        // Older screenshots collapse to SHA-256 visual anchors instead of
+        // being re-uploaded on every turn; the newest turns stay intact.
+        evict_stale_images(
+            &mut state.messages,
+            state.engine.memory(),
+            IMAGE_EVICTION_KEEP_RECENT_TURNS,
+        );
         let plan = state.plan_turn()?;
         let ctx = state.turn_context(turn, &plan);
         let metrics = match state.engine.gate_sight(
@@ -719,5 +777,92 @@ fn preview_text(content: &str) -> String {
     } else {
         let head: String = trimmed.chars().take(119).collect();
         format!("{head}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::sha256_hex;
+    use crate::providers::{ContentBlock, ImagePart};
+
+    fn image_message(text: &str, base64_data: &str) -> Message {
+        Message::user_text(text).with_images(vec![ImagePart::new("image/png", base64_data)])
+    }
+
+    fn message_text(message: &Message) -> String {
+        message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn evict_stale_images_stores_real_sha256_visual_anchors() {
+        let dir = crate::test_support::temp_dir("evict-images");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let mut messages = vec![
+            image_message("oldest screenshot", "b2xkLWltYWdl"),
+            Message::assistant_text("done"),
+            image_message("recent screenshot", "cmVjZW50"),
+        ];
+
+        let evicted = evict_stale_images(&mut messages, &memory, 2);
+        assert_eq!(evicted, 1);
+
+        // The old turn is collapsed to a visual anchor, the recent turn keeps
+        // its images untouched.
+        assert!(messages[0].images.is_empty());
+        assert_eq!(messages[2].images.len(), 1);
+        assert_eq!(messages[2].images[0].base64_data, "cmVjZW50");
+
+        let expected = format!("sha256:{}", sha256_hex(b"b2xkLWltYWdl"));
+        assert!(memory.has_handle(&expected));
+        assert_eq!(memory.read_handle(&expected).unwrap(), b"b2xkLWltYWdl");
+
+        let text = message_text(&messages[0]);
+        assert!(text.contains("oldest screenshot"));
+        assert!(text.contains(&format!(
+            "[evicted image · image/png · handle {expected} · use read_handle to inspect]"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evict_stale_images_reuses_existing_handles_and_keeps_recent_turns() {
+        let dir = crate::test_support::temp_dir("evict-images-existing");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let existing = memory.put_receipt(b"already anchored").unwrap();
+
+        // The only turn is also the most recent: nothing is evicted.
+        let mut untouched = vec![image_message("recent", "cmVjZW50")];
+        assert_eq!(evict_stale_images(&mut untouched, &memory, 2), 0);
+        assert_eq!(untouched[0].images.len(), 1);
+
+        let mut messages = vec![
+            Message::user_text("old").with_images(vec![ImagePart {
+                media_type: "image/jpeg".into(),
+                base64_data: "YWJj".into(),
+                handle: Some(existing.handle.clone()),
+            }]),
+            Message::assistant_text("mid"),
+        ];
+        let evicted = evict_stale_images(&mut messages, &memory, 1);
+        assert_eq!(evicted, 1);
+        assert!(messages[0].images.is_empty());
+        let text = message_text(&messages[0]);
+        assert!(text.contains(&existing.handle));
+        // No second receipt was written for an image that was already anchored.
+        assert_eq!(
+            memory.read_handle(&existing.handle).unwrap(),
+            b"already anchored"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

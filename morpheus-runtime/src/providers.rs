@@ -77,16 +77,76 @@ impl ContentBlock {
     }
 }
 
+/// One image attached to a conversation message.
+///
+/// `base64_data` is standard base64 image bytes without a data-URI prefix; the
+/// wire encoders add the `data:<media_type>;base64,` framing themselves.
+/// `handle` optionally carries the SHA-256 visual-anchor handle an evicted
+/// image was stored under in the memory store, so a transcript can point back
+/// to the bytes instead of re-uploading them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePart {
+    /// e.g. `"image/png"`, `"image/jpeg"`, `"image/webp"`.
+    pub media_type: String,
+    /// Standard base64-encoded image bytes.
+    pub base64_data: String,
+    /// Optional SHA-256 visual-anchor handle (`"sha256:..."`).
+    #[serde(default)]
+    pub handle: Option<String>,
+}
+
+impl ImagePart {
+    pub fn new(media_type: impl Into<String>, base64_data: impl Into<String>) -> Self {
+        Self {
+            media_type: media_type.into(),
+            base64_data: base64_data.into(),
+            handle: None,
+        }
+    }
+}
+
 /// One append-only conversation message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: MessageRole,
     pub content: Vec<ContentBlock>,
+    /// Images attached to a user (or tool) turn. Empty for every existing
+    /// constructor, and deserialized as empty for legacy transcripts.
+    #[serde(default)]
+    pub images: Vec<ImagePart>,
 }
 
 impl Message {
     pub fn new(role: MessageRole, content: Vec<ContentBlock>) -> Self {
-        Self { role, content }
+        Self {
+            role,
+            content,
+            images: Vec::new(),
+        }
+    }
+
+    /// Attach images to this message.
+    pub fn with_images(mut self, images: Vec<ImagePart>) -> Self {
+        self.images = images;
+        self
+    }
+
+    /// Append a text block, extending the trailing text block when there is
+    /// one. Used for compact visual-anchor notes.
+    pub fn append_text(&mut self, text: impl AsRef<str>) {
+        let text = text.as_ref();
+        if text.is_empty() {
+            return;
+        }
+        match self.content.last_mut() {
+            Some(ContentBlock::Text { text: existing }) => {
+                if !existing.is_empty() {
+                    existing.push('\n');
+                }
+                existing.push_str(text);
+            }
+            _ => self.content.push(ContentBlock::text(text)),
+        }
     }
 
     pub fn user_text(text: impl Into<String>) -> Self {
@@ -524,6 +584,28 @@ impl Provider for ScriptedProvider {
 // OpenAI-compatible wire format
 // ---------------------------------------------------------------------------
 
+/// OpenAI-compatible `content`: a plain string when no images are attached,
+/// otherwise a multimodal array of text and `image_url` parts.
+fn openai_content(message: &Message) -> Value {
+    if message.images.is_empty() {
+        return Value::String(message.text());
+    }
+    let mut parts = Vec::new();
+    let text = message.text();
+    if !text.is_empty() {
+        parts.push(json!({"type": "text", "text": text}));
+    }
+    parts.extend(message.images.iter().map(|image| {
+        json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!("data:{};base64,{}", image.media_type, image.base64_data)
+            }
+        })
+    }));
+    Value::Array(parts)
+}
+
 fn openai_body(request: &ProviderRequest) -> Value {
     let mut messages = Vec::new();
     if !request.system.is_empty() {
@@ -578,9 +660,14 @@ fn openai_body(request: &ProviderRequest) -> Value {
                         }));
                     }
                 }
+                if !message.images.is_empty() {
+                    // The OpenAI `tool` role only carries a string, so images
+                    // ride along as a follow-up user turn.
+                    messages.push(json!({"role": "user", "content": openai_content(message)}));
+                }
             }
             MessageRole::System | MessageRole::User => {
-                messages.push(json!({"role": "user", "content": message.text()}));
+                messages.push(json!({"role": "user", "content": openai_content(message)}));
             }
         }
     }
@@ -677,6 +764,30 @@ fn parse_openai_response(value: &Value) -> Result<ProviderResponse> {
 // Anthropic Messages wire format
 // ---------------------------------------------------------------------------
 
+/// One Anthropic base64 image content block.
+fn anthropic_image_block(image: &ImagePart) -> Value {
+    json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": image.media_type,
+            "data": image.base64_data
+        }
+    })
+}
+
+/// Anthropic `content` for a user turn: text (when non-empty) plus the image
+/// blocks attached to the message.
+fn anthropic_content(message: &Message) -> Vec<Value> {
+    let mut content = Vec::new();
+    let text = message.text();
+    if !text.is_empty() {
+        content.push(json!({"type": "text", "text": text}));
+    }
+    content.extend(message.images.iter().map(anthropic_image_block));
+    content
+}
+
 fn anthropic_body(request: &ProviderRequest) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
@@ -705,6 +816,15 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
                         }));
                     }
                 }
+                if !message.images.is_empty() {
+                    // Tool results must stay in their own user turn; the
+                    // attached images follow as a separate image-bearing turn.
+                    flush_tools(&mut messages, &mut pending_tool_results);
+                    messages.push(json!({
+                        "role": "user",
+                        "content": anthropic_content(message)
+                    }));
+                }
             }
             MessageRole::Assistant => {
                 flush_tools(&mut messages, &mut pending_tool_results);
@@ -732,7 +852,12 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
             MessageRole::System | MessageRole::User => {
                 flush_tools(&mut messages, &mut pending_tool_results);
                 let text = message.text();
-                if !text.is_empty() {
+                if !message.images.is_empty() {
+                    messages.push(json!({
+                        "role": "user",
+                        "content": anthropic_content(message)
+                    }));
+                } else if !text.is_empty() {
                     messages.push(json!({
                         "role": "user",
                         "content": [{"type": "text", "text": text}]
@@ -917,6 +1042,59 @@ mod tests {
         );
         assert_eq!(messages[3]["role"], json!("tool"));
         assert_eq!(messages[3]["tool_call_id"], json!("c1"));
+    }
+
+    #[test]
+    fn openai_protocol_serializes_images_as_multimodal_parts() {
+        let mut req = request();
+        req.messages[0] = Message::user_text("what is in this screenshot?")
+            .with_images(vec![ImagePart::new("image/png", "iVBORw0KGgo=")]);
+        let body = openai_body(&req);
+        let content = &body["messages"][1]["content"];
+        assert_eq!(content[0]["type"], json!("text"));
+        assert_eq!(content[0]["text"], json!("what is in this screenshot?"));
+        assert_eq!(content[1]["type"], json!("image_url"));
+        assert_eq!(
+            content[1]["image_url"]["url"],
+            json!("data:image/png;base64,iVBORw0KGgo=")
+        );
+    }
+
+    #[test]
+    fn openai_plain_text_regression_stays_a_string() {
+        let body = openai_body(&request());
+        let messages = body["messages"].as_array().unwrap();
+        // No images: the user turn keeps the exact string content it always had.
+        assert_eq!(messages[1]["content"], json!("hello"));
+    }
+
+    #[test]
+    fn anthropic_protocol_serializes_images_as_base64_source_blocks() {
+        let mut req = request();
+        req.messages[0] = Message::user_text("what is in this screenshot?")
+            .with_images(vec![ImagePart::new("image/webp", "UklGRg==")]);
+        let body = anthropic_body(&req);
+        let content = &body["messages"][0]["content"];
+        assert_eq!(content[0]["type"], json!("text"));
+        assert_eq!(content[0]["text"], json!("what is in this screenshot?"));
+        assert_eq!(content[1]["type"], json!("image"));
+        assert_eq!(content[1]["source"]["type"], json!("base64"));
+        assert_eq!(content[1]["source"]["media_type"], json!("image/webp"));
+        assert_eq!(content[1]["source"]["data"], json!("UklGRg=="));
+    }
+
+    #[test]
+    fn anthropic_plain_text_regression_and_legacy_messages_deserialize() {
+        let body = anthropic_body(&request());
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([{"type": "text", "text": "hello"}])
+        );
+
+        // Transcripts written before images existed still load, with no images.
+        let legacy: Message =
+            serde_json::from_value(json!({"role": "user", "content": []})).unwrap();
+        assert!(legacy.images.is_empty());
     }
 
     #[test]

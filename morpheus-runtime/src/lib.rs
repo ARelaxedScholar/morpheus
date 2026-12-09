@@ -57,6 +57,7 @@ pub use profiles::{
     default_profiles, find_profile, load_profile, load_profiles, write_default_profiles,
     PolicyConfig, RoleProfile,
 };
+pub use providers::{ContentBlock, ImagePart, Message, MessageRole};
 pub use sessions::{
     discover_resumable_sessions, discover_resumable_sessions_streaming, extract_verbatim_intent,
     resume_foreign_session, ResumableSession, SessionSource,

@@ -61,6 +61,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/export", "[path]  export conversation transcript to Markdown"),
     ("/name", "<name>  rename the current session tab"),
     ("/settings", "interactive TUI settings editor"),
+    ("/profile", "[name]  switch or create an isolated memory profile (remembered per dir)"),
     ("/team", "[supervisor|implementer|reviewer] [harness/model]  configure orchestrator team"),
     ("/skills", "[query]  list installed skills across all harnesses"),
     ("/login", "[harness]  run interactive harness auth without leaving Morpheus"),
@@ -779,6 +780,8 @@ struct TuiPrefs {
     role_models: HashMap<String, RoleBinding>,
     #[serde(default)]
     orchestrator_team: OrchestratorTeam,
+    #[serde(default)]
+    dir_profiles: HashMap<String, String>,
     theme: Option<String>,
     freehand: Option<bool>,
     #[serde(default)]
@@ -832,6 +835,9 @@ struct PastedBlock {
 
 struct TuiState {
     dir: PathBuf,
+    state_dir: PathBuf,
+    memory_profile: String,
+    dir_profiles: HashMap<String, String>,
     host: String,
     tab: String,
     palette: TuiPalette,
@@ -984,7 +990,15 @@ impl TuiState {
         let harness_commands = discover_harness_commands(&app.dir, spec.name);
         let thinking_level = prefs.thinking;
         let host = crate::sanitize_segment(&crate::host_name(), "local");
-        let session_index = SessionIndex::start(&app.dir, &host);
+        let dir_profiles = prefs.dir_profiles.clone();
+        let dir_key = canonical_dir_key(&app.dir);
+        let memory_profile = dir_profiles
+            .get(&dir_key)
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let state_dir = memory_profile_dir(&memory_profile, &app.dir);
+        let session_index = SessionIndex::start(&state_dir, &host);
         let model_catalog = ModelCatalog::start();
         let cached_profiles = engine.profiles().to_vec();
         let profile_freehand = profile
@@ -995,6 +1009,9 @@ impl TuiState {
         let orchestrator_team = prefs.orchestrator_team.clone();
         let mut state = Self {
             dir: app.dir.clone(),
+            state_dir,
+            memory_profile,
+            dir_profiles,
             host,
             tab: crate::sanitize_segment(&app.tab, "main"),
             palette,
@@ -1063,7 +1080,12 @@ impl TuiState {
     }
 
     fn open_engine(&self) -> Result<MorpheusEngine, CliError> {
-        Ok(MorpheusEngine::open(&self.dir, &self.host, &self.tab)?)
+        Ok(MorpheusEngine::open_with_state_dir(
+            &self.dir,
+            &self.state_dir,
+            &self.host,
+            &self.tab,
+        )?)
     }
 
     fn effective_freehand(&self) -> FreehandMode {
@@ -1345,6 +1367,7 @@ impl TuiState {
             role: Some(self.role.clone()),
             role_models: self.role_models.clone(),
             orchestrator_team: self.orchestrator_team.clone(),
+            dir_profiles: self.dir_profiles.clone(),
             theme: Some(self.palette.name.clone()),
             freehand: self.freehand_override.map(|fh| fh == FreehandMode::On),
             naked: Some(self.naked_mode),
@@ -1914,6 +1937,47 @@ impl TuiState {
             }
             "settings" | "config" => {
                 self.settings_modal = Some(SettingsModal { selected: 0 });
+            }
+            "profile" | "mem" => {
+                let raw_name = rest.join("-");
+                if raw_name.trim().is_empty() {
+                    let profiles = list_memory_profiles();
+                    let dir_key = canonical_dir_key(&self.dir);
+                    let list: Vec<String> = profiles
+                        .iter()
+                        .map(|name| {
+                            let marker = if name == &self.memory_profile { "▸ " } else { "  " };
+                            let path = memory_profile_dir(name, &self.dir);
+                            format!("{marker}{name:<18} {}", path.display())
+                        })
+                        .collect();
+                    self.push_system(
+                        format!("memory profiles (active: {})", self.memory_profile),
+                        format!(
+                            "dir  {dir_key}\n\n{}\n\nSwitch or create: /profile <name>  (or /profile default)\nRemembered automatically per directory.",
+                            list.join("\n")
+                        ),
+                        SystemTone::Accent,
+                    );
+                    return;
+                }
+                let next_name = crate::sanitize_segment(&raw_name, "default");
+                let prev = self.memory_profile.clone();
+                self.memory_profile = next_name.clone();
+                self.state_dir = memory_profile_dir(&next_name, &self.dir);
+                let _ = std::fs::create_dir_all(&self.state_dir);
+                let dir_key = canonical_dir_key(&self.dir);
+                self.dir_profiles.insert(dir_key.clone(), next_name.clone());
+                self.save_prefs();
+                self.refresh_meta();
+                self.push_system(
+                    "memory profile switched",
+                    format!(
+                        "{prev} -> {next_name}\nstore  {}\npinned for {dir_key}",
+                        self.state_dir.display()
+                    ),
+                    SystemTone::Success,
+                );
             }
             "team" => {
                 let Some(slot) = rest.first().copied() else {
@@ -3060,6 +3124,7 @@ impl TuiState {
         self.live_status = Some(format!("dispatching to {}", theme::harness_display(&self.harness)));
 
         let dir = self.dir.clone();
+        let state_dir = self.state_dir.clone();
         let host = self.host.clone();
         let tab = self.tab.clone();
         let role = self.role.clone();
@@ -3078,6 +3143,7 @@ impl TuiState {
         std::thread::spawn(move || {
             let result = execute_worker(
                 &dir,
+                &state_dir,
                 &host,
                 &tab,
                 &role,
@@ -3103,6 +3169,7 @@ impl TuiState {
 #[allow(clippy::too_many_arguments)]
 fn execute_worker(
     dir: &PathBuf,
+    state_dir: &PathBuf,
     host: &str,
     tab: &str,
     role: &str,
@@ -3120,7 +3187,7 @@ fn execute_worker(
     cli_session: Arc<Mutex<Option<(String, String)>>>,
     tx: Sender<WorkerMsg>,
 ) -> WorkerResult {
-    let engine = match MorpheusEngine::open(dir, host, tab) {
+    let engine = match MorpheusEngine::open_with_state_dir(dir, state_dir, host, tab) {
         Ok(e) => e,
         Err(e) => return WorkerResult::Error(e.to_string()),
     };
@@ -3971,6 +4038,16 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette)
         ));
         left.push(Span::styled(" ", Style::default().bg(p.surface)));
     }
+    if state.memory_profile != "default" {
+        left.push(Span::styled(
+            format!(" mem:{} ", state.memory_profile),
+            Style::default()
+                .fg(p.bg)
+                .bg(p.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+    }
     if state.naked_mode {
         left.push(Span::styled(
             " ⚡ naked ",
@@ -4716,6 +4793,55 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         ))),
         area,
     );
+}
+
+fn canonical_dir_key(dir: &std::path::Path) -> String {
+    std::fs::canonicalize(dir)
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn memory_profiles_root() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return Some(PathBuf::from(xdg).join("morpheus").join("profiles"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".local").join("share").join("morpheus").join("profiles"))
+}
+
+fn memory_profile_dir(name: &str, fallback_workspace: &std::path::Path) -> PathBuf {
+    let clean = crate::sanitize_segment(name, "default");
+    memory_profiles_root()
+        .map(|root| root.join(&clean))
+        .unwrap_or_else(|| fallback_workspace.to_path_buf())
+}
+
+fn list_memory_profiles() -> Vec<String> {
+    let mut names = vec!["default".to_string()];
+    if let Some(root) = memory_profiles_root() {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if !name.is_empty() && !names.iter().any(|n| n == name) {
+                            names.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    if let Some(pos) = names.iter().position(|n| n == "default") {
+        names.remove(pos);
+        names.insert(0, "default".to_string());
+    }
+    names
 }
 
 fn is_morpheus_command(slash_cmd: &str) -> bool {

@@ -40,15 +40,38 @@ pub struct MorpheusEngine {
 }
 
 impl MorpheusEngine {
+    /// Open a workspace whose memory-profile state lives inside the workspace
+    /// itself. Identical to
+    /// [`Self::open_with_state_dir`] with `state_dir == workspace`.
     pub fn open(
         workspace: impl AsRef<Path>,
         host: impl Into<String>,
         tab: impl Into<String>,
     ) -> Result<Self> {
+        let workspace = workspace.as_ref();
+        Self::open_with_state_dir(workspace, workspace, host, tab)
+    }
+
+    /// Open a workspace with an isolated memory-profile state root.
+    ///
+    /// `workspace` is the project/repo working directory: it becomes
+    /// [`Self::workspace`], supplies `<workspace>/profiles/*.toml`, and is the
+    /// root tools execute in. `state_dir` holds the ledger
+    /// (`<state_dir>/logs`), receipts (`<state_dir>/handles`) and cards
+    /// (`<state_dir>/cards`), and is created when missing. This keeps role
+    /// state (for example per-role memory) out of the user's repository.
+    pub fn open_with_state_dir(
+        workspace: impl AsRef<Path>,
+        state_dir: impl AsRef<Path>,
+        host: impl Into<String>,
+        tab: impl Into<String>,
+    ) -> Result<Self> {
         let workspace = workspace.as_ref().to_path_buf();
+        let state_dir = state_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&workspace)?;
-        let ledger = SightLedger::open(workspace.join("logs"), host.into(), tab.into())?;
-        let memory = MemoryStore::open(&workspace)?;
+        std::fs::create_dir_all(&state_dir)?;
+        let ledger = SightLedger::open(state_dir.join("logs"), host.into(), tab.into())?;
+        let memory = MemoryStore::open(&state_dir)?;
         let profiles_dir = workspace.join("profiles");
         let profiles = if profiles_dir.is_dir() {
             let loaded = profiles::load_profiles(&profiles_dir)?;
@@ -503,5 +526,65 @@ fn mark_row(mark: &Mark) -> MarkRow {
         artifact_ref: mark.artifact_ref.clone(),
         artifact_sha256: mark.artifact_sha256.clone(),
         mark_state: mark.mark_state_str().into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_with_state_dir_isolates_state_and_preserves_workspace() {
+        let workspace = crate::test_support::temp_dir("engine-workspace");
+        let state = crate::test_support::temp_dir("engine-state");
+        let engine =
+            MorpheusEngine::open_with_state_dir(&workspace, &state, "host-a", "tab-1").unwrap();
+
+        // The workspace is the repo root the tools and prompts see.
+        assert_eq!(engine.workspace(), workspace.as_path());
+        assert_eq!(engine.host(), "host-a");
+        assert_eq!(engine.tab(), "tab-1");
+        assert_eq!(engine.memory().root(), state.as_path());
+        assert!(!engine.profiles().is_empty());
+
+        // The ledger lives under the state root, never the workspace.
+        engine
+            .record_refusal(
+                "req-1",
+                "morpheus",
+                RefusalReason::BudgetExhausted,
+                "no fuel left",
+            )
+            .unwrap();
+        assert!(state.join("logs").join("host-a-tab-1.jsonl").is_file());
+        assert!(!workspace.join("logs").exists());
+
+        // Receipts and cards are isolated to the state root too.
+        let receipt = engine.put_receipt(b"artifact bytes").unwrap();
+        assert!(state
+            .join("handles")
+            .join(format!("{}.blob", receipt.sha256))
+            .is_file());
+        assert!(!workspace.join("handles").exists());
+
+        let card = engine
+            .promote_card(
+                CardDraft {
+                    slug: Some("isolated-card".into()),
+                    handle: receipt.handle.clone(),
+                    scope: "morpheus/runtime".into(),
+                    summary: "Isolated card".into(),
+                    mark_ref: "mark_1".into(),
+                    body: "body".into(),
+                },
+                MarkState::Marked,
+            )
+            .unwrap();
+        assert!(state.join("cards").join("isolated-card.md").is_file());
+        assert!(!workspace.join("cards").exists());
+        assert_eq!(engine.read_card(&card.slug).unwrap().handle, receipt.handle);
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&state);
     }
 }
