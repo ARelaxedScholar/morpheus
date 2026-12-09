@@ -1455,6 +1455,7 @@ fn builtin_run_supports_max_output_tokens_and_preserves_telemetry_on_error() {
     assert!(default_dry.status.success(), "{}", stdout(&default_dry));
     let v = json_of(&default_dry);
     assert_eq!(v["request"]["max_tokens"], 16384);
+    assert_eq!(v["ok"], true, "dry-run previews are successful outcomes");
 
     let custom_dry = run_json(
         &dir,
@@ -1563,6 +1564,7 @@ fn builtin_run_supports_max_output_tokens_and_preserves_telemetry_on_error() {
     assert!(!failed.status.success());
     let err_json = json_of(&failed);
     assert_eq!(err_json["status"], "error");
+    assert_eq!(err_json["ok"], false);
     assert!(err_json["error"].as_str().unwrap().contains("HTTP 400"));
     assert_eq!(err_json["turns"], 2);
     assert_eq!(err_json["input_tokens"], 321);

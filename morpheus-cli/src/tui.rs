@@ -3327,6 +3327,7 @@ impl TuiState {
     }
 
     fn handle_paste(&mut self, raw: String) {
+        let raw = raw.replace('\t', "    ");
         let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(paths) = extract_pasted_image_paths(&normalized, &self.dir) {
             let mut attached_any = false;
@@ -3461,11 +3462,11 @@ impl TuiState {
     fn expand_pasted_blocks(&mut self, mut text: String) -> String {
         for block in self.pasted_blocks.drain(..) {
             if text.contains(&block.tag) {
-                text = text.replacen(&block.tag, &block.content, 1);
+                text = text.replacen(&block.tag, &block.content.replace('\t', "    "), 1);
             } else {
                 // The tag was edited or deleted; never drop the pasted payload.
                 text.push_str("\n\n");
-                text.push_str(&block.content);
+                text.push_str(&block.content.replace('\t', "    "));
             }
         }
         text
@@ -3814,6 +3815,10 @@ impl TuiState {
     }
 
     fn insert_char(&mut self, c: char) {
+        if c == '\t' {
+            self.insert_str("    ");
+            return;
+        }
         self.quit_armed = false;
         self.role_toast = None;
         self.desired_col = None;
@@ -11090,21 +11095,21 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         )
     } else if state.team_modal.is_some() {
         Cow::Borrowed(
-            " ↑/↓ or 1-3 select slot · Enter pick model · c use current · x clear · a activate orchestrator · Esc close",
+            " ↑/↓ or 1-3 select slot · Enter pick model · c current · x clear · a activate · Ctrl+C/Esc close",
         )
     } else if state.resume_picker.is_some() {
         Cow::Borrowed(
-            " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ or click select · Enter resume · Esc close",
+            " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ select · Enter resume · Ctrl+C/Esc close",
         )
     } else if state.model_picker.is_some() {
         Cow::Borrowed(
-            " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ or click select · Enter apply · Esc close",
+            " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ select · Enter apply · Ctrl+C/Esc close",
         )
     } else if state.settings_modal.is_some() {
-        Cow::Borrowed(" ↑/↓ select · Enter/Space/←/→ change · Esc close")
+        Cow::Borrowed(" ↑/↓ select · Enter/Space/←/→ change · Ctrl+C/Esc close")
     } else if state.tree_modal.is_some() {
         Cow::Borrowed(
-            " Type to filter · ↑/↓ select · Enter rewind or branch · Ctrl+U clear filter · Esc close",
+            " Type to filter · ↑/↓ select · Enter rewind/branch · Ctrl+U clear · Ctrl+C/Esc close",
         )
     } else if state.is_busy() {
         Cow::Borrowed(
@@ -11129,7 +11134,7 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         )
     } else {
         Cow::Borrowed(
-            " Enter send · ↑/↓ history · /auth accounts · Ctrl+V image · Tab role · Ctrl+P models · Ctrl+C quit",
+            " Enter send · Ctrl+J newline · ↑/↓ history · Ctrl+V image · Tab role · Ctrl+P models · Ctrl+C quit",
         )
     };
     frame.render_widget(
@@ -18623,6 +18628,12 @@ mod tests {
         state.cursor = 4;
         handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(state.input.is_empty());
+
+        // Tabs are inserted as spaces so the display matches what is sent.
+        state.input.clear();
+        state.cursor = 0;
+        state.insert_char('\t');
+        assert_eq!(state.input, "    ");
 
         // A single Ctrl+C with a draft warns instead of quitting.
         state.input = "unsent work".into();

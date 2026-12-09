@@ -1330,6 +1330,7 @@ fn run_dry_wire(
     };
     let value = json!({
         "status": "preview",
+        "ok": true,
         "mode": "shaped_request",
         "role": spec.role,
         "request_id": shaped.request_id,
@@ -1404,6 +1405,7 @@ fn run_dry_native(
     };
     let value = json!({
         "status": "preview",
+        "ok": true,
         "mode": "native_cli",
         "role": spec.role,
         "request_id": preview.request_id,
@@ -1581,6 +1583,7 @@ fn render_builtin_error(
     if app.json {
         let value = json!({
             "status": "error",
+            "ok": false,
             "mode": "builtin_loop",
             "error": error.to_string(),
             "role": spec.role,
@@ -1800,6 +1803,7 @@ fn render_builtin_preview(
     };
     let value = json!({
         "status": "preview",
+        "ok": true,
         "mode": "builtin_loop",
         "role": spec.role,
         "request_id": ctx.request_id,
@@ -1942,6 +1946,7 @@ fn render_builtin_result(
 
     let value = json!({
         "status": "ok",
+        "ok": true,
         "mode": "builtin_loop",
         "role": spec.role,
         "request_id": result.request_id,
@@ -2033,6 +2038,7 @@ fn run_live(
         };
         let value = json!({
             "status": "shaped",
+            "ok": true,
             "mode": "wire_no_transport",
             "role": spec.role,
             "request_id": shaped.request_id,
@@ -2147,6 +2153,7 @@ fn run_live(
 
     let value = json!({
         "status": if exit_ok { "ok" } else { "failed" },
+        "ok": exit_ok,
         "mode": "native_cli_output",
         "role": spec.role,
         "request_id": result.request_id,
@@ -2184,6 +2191,7 @@ fn refuse_run(
     let human = theme::render_refusal_card(&app.theme, reason, &detail, pointed);
     let value = json!({
         "status": "refused",
+        "ok": false,
         "reason": morpheus_runtime::ledger::refusal_reason_str(reason),
         "detail": detail,
         "request_id": ctx.request_id,
