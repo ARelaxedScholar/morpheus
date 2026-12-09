@@ -6,10 +6,10 @@
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#000000" />
 
-    <title>Morpheus | The Pareto-Optimal Coding Harness</title>
+    <title>Morpheus | Terminal-First Control Plane for Every Coding Harness</title>
     <meta
       name="description"
-      content="One fast Rust terminal UI for every coding harness: standalone 4-tool loop with /freehand collapse, plus Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix under a Verus-verified core."
+      content="One fast native Rust terminal UI (~12 MB, zero Electron, zero telemetry) absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, with built-in 4-tool loop, cross-harness MCP/skills, and terminal Git safety."
     />
     <link rel="canonical" href="https://getmorpheus.dev/" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -17,17 +17,17 @@
     <!-- Open Graph / Twitter -->
     <meta property="og:site_name" content="Morpheus" />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="Morpheus | The Pareto-Optimal Coding Harness" />
+    <meta property="og:title" content="Morpheus | Terminal-First Control Plane for Every Coding Harness" />
     <meta
       property="og:description"
-      content="Standalone Rust coding agent plus one unified control pane over Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix. Formally verified with Verus."
+      content="Fast single-binary Rust TUI and scriptable CLI absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix. Zero Electron, zero telemetry, built-in /diff, /undo, /worktree, /mcp, and /skills."
     />
     <meta property="og:url" content="https://getmorpheus.dev/" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Morpheus | The Pareto-Optimal Coding Harness" />
+    <meta name="twitter:title" content="Morpheus | Terminal-First Control Plane for Every Coding Harness" />
     <meta
       name="twitter:description"
-      content="Switch models and harnesses mid-thread, resume any foreign session, manage accounts in-TUI, and enforce policies with a Verus-verified core."
+      content="Switch models and harnesses mid-thread, resume foreign sessions, share MCP and skills across harnesses, and roll back agent edits right in your terminal."
     />
 
     <!-- Editorial Grotesque + Pixel Display + Terminal Mono -->
@@ -46,7 +46,7 @@
         "@type": "SoftwareApplication",
         "name": "Morpheus",
         "url": "https://getmorpheus.dev/",
-        "description": "A Pareto-optimal coding harness and unified terminal control pane over Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, backed by a Verus-verified Rust policy core.",
+        "description": "A fast, terminal-first Rust control plane and standalone coding harness absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix with cross-harness MCP, skills, and Git checkpoints.",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS",
         "license": "https://opensource.org/licenses/MIT",
@@ -81,16 +81,16 @@
 
         <span class="hud-status">
           <span class="hud-dot" aria-hidden="true"></span>
-          <span>Verus verified</span>
+          <span>Native Rust &middot; 0 telemetry</span>
         </span>
 
         <span class="hud-divider hud-hide-sm" aria-hidden="true"></span>
 
         <nav class="hud-nav" aria-label="Primary">
-          <a href="#pareto">Pareto</a>
+          <a href="#pareto">Why TUI</a>
           <a href="#pane">Pane</a>
           <a href="#harnesses">Harnesses</a>
-          <a href="#verification">Proof</a>
+          <a href="#verification">Core</a>
           <a href="#commands">Keys</a>
         </nav>
 
@@ -135,15 +135,15 @@
             <div class="hero-meta-row">
               <span class="meta-pill">
                 <i aria-hidden="true"></i>
-                Verus core
+                Rust TUI &middot; ~12 MB
               </span>
-              <span class="meta-spec">0 assume &middot; 0 unsafe &middot; &#x221E; harnesses</span>
+              <span class="meta-spec">0 Electron &middot; 0 telemetry &middot; &#x221E; harnesses</span>
             </div>
 
             <h1 class="hero-statement">
-              <span>One Rust pane for</span>
-              <span>every coding harness.</span>
-              <span class="dim">It proves before it acts.</span>
+              <span>One Rust terminal pane</span>
+              <span>for every coding harness.</span>
+              <span class="dim">Fast, local, zero Electron.</span>
             </h1>
           </div>
 
@@ -200,18 +200,18 @@
         </div>
       </section>
 
-      <!-- SECTION 01: PARETO THESIS (EDITORIAL LEDGER, NO BOX CARDS) -->
+      <!-- SECTION 01: TERMINAL-FIRST THESIS (EDITORIAL LEDGER, NO BOX CARDS) -->
       <section class="editorial-section">
         <div class="wrap section-anchor" id="pareto">
           <div class="section-head reveal">
-            <span class="sec-index">01 / PARETO DESIGN</span>
+            <span class="sec-index">01 / TERMINAL-FIRST</span>
             <h2 class="sec-title">
-              Structurally impossible to do worse than your bare harness.
+              Everything your harnesses know, inside one native Rust binary.
             </h2>
             <p class="sec-lead">
-              Morpheus is two things in one native Rust binary: a lean 4-tool standalone coding agent
-              with <code>/freehand</code> bash-only collapse, and a single control pane absorbing
-              Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix.
+              Built for engineers who live in <code>tmux</code>, Neovim, SSH, and NixOS. One ~12 MB
+              binary boots in ~4 ms with zero Electron and zero telemetry, absorbing Claude Code,
+              Codex, Antigravity, Pi, OpenCode, and Reasonix alongside a standalone 4-tool loop.
             </p>
           </div>
 
@@ -219,59 +219,61 @@
             <li class="thesis-row reveal">
               <div class="thesis-num">01</div>
               <div class="thesis-head">
-                <h3><code>/naked</code> eliminates downside</h3>
-                <span class="thesis-metric">0% context loss &middot; direct native sessions</span>
+                <h3>Absorbs your entire setup</h3>
+                <span class="thesis-metric">models &middot; sessions &middot; skills &middot; MCP &middot; rules</span>
               </div>
               <p class="thesis-copy">
-                If default context shaping or policy gates ever underperform a raw harness on a task,
-                run <code>/naked on</code>. <code>/resume</code> attaches straight to the underlying
-                harness's native session (<code>--resume</code>, <code>exec resume</code>,
-                <code>--session-id</code>), and switching harnesses passes your full conversation
-                verbatim. You keep one UI, live streaming, and your audit log with zero trade-off.
+                Morpheus reads your existing local configs instead of making you reconfigure
+                everything: live model catalogs, foreign conversations (<code>/resume</code>),
+                in-TUI PTY login (<code>/auth</code>), Agent Skills (<code>/skills</code>), MCP
+                servers across 12+ tools (<code>/mcp</code>), and project rules
+                (<code>AGENTS.md</code>, <code>CLAUDE.md</code>, <code>GEMINI.md</code>) behind an
+                explicit <code>morpheus trust</code> boundary.
               </p>
             </li>
 
             <li class="thesis-row reveal">
               <div class="thesis-num">02</div>
               <div class="thesis-head">
-                <h3>Absorbs any harness providers ship</h3>
-                <span class="thesis-metric">&#x221E; harnesses &middot; zero vendor lock-in</span>
+                <h3>Git safety without a GUI</h3>
+                <span class="thesis-metric">/diff &middot; /undo &middot; /worktree</span>
               </div>
               <p class="thesis-copy">
-                Ships with built-in adapters for Claude Code, Codex, Antigravity, Pi, OpenCode,
-                Reasonix, and Morpheus's native loop, plus declarative absorption for any new ACP,
-                CLI, or wire harness via <code>/harness add</code> or a TOML manifest in
-                <code>~/.config/morpheus/harnesses/</code>. Zero recompilation, hot-reloaded live,
-                still gated by the same Verus-verified core.
+                Every non-read-only turn automatically snapshots your working tree using a temporary
+                Git index without touching <code>HEAD</code>, <code>.git/index</code>, or
+                <code>git stash</code>. Review colorized diffs with <code>/diff</code>, roll back
+                reversibly with <code>/undo</code>, or isolate parallel agent branches in
+                <code>/worktree</code> tabs.
               </p>
             </li>
 
             <li class="thesis-row reveal">
               <div class="thesis-num">03</div>
               <div class="thesis-head">
-                <h3>Facts by handle, marks by proof</h3>
-                <span class="thesis-metric">SHA-256 receipts &middot; SQLite FTS5</span>
+                <h3><code>/naked</code> passthrough &amp; sealed handoffs</h3>
+                <span class="thesis-metric">native sessions &middot; SHA-256 packets</span>
               </div>
               <p class="thesis-copy">
-                Model-written summarization drops planted facts at every tier. Morpheus carries user
-                intent and rules verbatim, offloads bulky tool receipts to content-addressed SHA-256
-                handles (<code>read_handle</code>), and promotes knowledge cards to <code>Marked</code>
-                only after a deterministic verifier passes.
+                Switch models or harnesses mid-thread with <code>Ctrl+P</code> using compact
+                SHA-256 handoff packets that carry verbatim intent and recent turns, or enable
+                <code>/naked on</code> to attach straight to native harness sessions
+                (<code>--resume</code>, <code>exec resume</code>, <code>--session-id</code>) and
+                pass full verbatim history on hotswaps.
               </p>
             </li>
 
             <li class="thesis-row reveal">
               <div class="thesis-num">04</div>
               <div class="thesis-head">
-                <h3>4-tool loop &amp; <code>/freehand</code></h3>
-                <span class="thesis-metric">~0.35K static prefix &middot; append-only cache</span>
+                <h3>Standalone 4-tool loop &amp; scriptable CLI</h3>
+                <span class="thesis-metric">BYOK &middot; /freehand &middot; --json</span>
               </div>
               <p class="thesis-copy">
-                When you want zero external installs and minimal token tax, the built-in loop runs on
-                four tools (<code>read</code>, <code>write</code>, <code>edit</code>,
-                <code>bash</code>) with prefix-preserving caching. On frontier tiers,
-                <code>/freehand</code> collapses tool schemas to bash-only; on lower tiers, the
-                Verus-verified core refuses the crossover before any API call leaves.
+                Works with zero external CLIs installed via a streaming 4-tool Rust loop
+                (<code>read</code>, <code>write</code>, <code>edit</code>, <code>bash</code>),
+                handle-addressed receipt elision, and optional <code>/freehand</code> bash-only
+                collapse. Every workflow also runs headlessly via <code>morpheus run</code>,
+                <code>swap</code>, <code>verify</code>, and <code>mcp</code> with <code>--json</code>.
               </p>
             </li>
           </ol>
@@ -439,16 +441,17 @@
         </div>
       </section>
 
-      <!-- SECTION 04: FORMAL VERIFICATION & ARCHITECTURE -->
+      <!-- SECTION 04: POLICY KERNEL & ARCHITECTURE -->
       <section class="editorial-section">
         <div class="wrap section-anchor" id="verification">
           <div class="section-head reveal">
-            <span class="sec-index">04 / FORMAL VERIFICATION</span>
-            <h2 class="sec-title">Functional core, imperative shell. Proven in Verus.</h2>
+            <span class="sec-index">04 / POLICY KERNEL</span>
+            <h2 class="sec-title">Small verified policy core. Honest boundaries.</h2>
             <p class="sec-lead">
-              The entire policy engine lives in <code>morpheus-core</code> and is checked in CI on
-              every push with Verus and Edelweiss: zero <code>assume</code>, zero <code>admit</code>,
-              and zero <code>unsafe</code>.
+              Most of Morpheus is ordinary, well-tested Rust (TUI, adapters, MCP, Git safety).
+              The pure policy kernel in <code>morpheus-core</code> (~1.6k LOC) is isolated and
+              checked in CI with Verus and Edelweiss (zero <code>assume</code>, zero
+              <code>admit</code>, zero <code>unsafe</code>).
             </p>
           </div>
 
@@ -561,16 +564,16 @@
               <dd>Step out of the way: direct native session reuse and verbatim full-context hotswaps.</dd>
             </div>
             <div class="key-cell">
-              <dt><kbd>Ctrl+T</kbd> <kbd>/view</kbd></dt>
-              <dd>Toggle between full native <code>.jsonl</code> transcript replay and the exact wire handoff payload.</dd>
+              <dt><kbd>/diff</kbd> <kbd>/undo</kbd> <kbd>/worktree</kbd></dt>
+              <dd>Colorized in-pane diffs, reversible per-turn Git checkpoints, and isolated worktree branches.</dd>
             </div>
             <div class="key-cell">
-              <dt><kbd>Ctrl+S</kbd> <kbd>Alt+Enter</kbd></dt>
-              <dd>Interrupt an active stream and force-send your steering message immediately.</dd>
+              <dt><kbd>/mcp</kbd> <kbd>/skills</kbd> <kbd>/rules</kbd></dt>
+              <dd>Unified MCP servers from 12+ tools, borrowed Agent Skills, and absorbed workspace rules.</dd>
             </div>
             <div class="key-cell">
               <dt><kbd>Ctrl+O</kbd> <kbd>Ctrl+I</kbd></dt>
-              <dd>Expand folded tool pills or open the right-side Grant &amp; Sight ledger inspector.</dd>
+              <dd>Expand folded tool pills or open the right-side Git, Rules, Grant &amp; Ledger inspector.</dd>
             </div>
             <div class="key-cell">
               <dt><kbd>/fork</kbd> <kbd>/tree</kbd> <kbd>/compact</kbd></dt>

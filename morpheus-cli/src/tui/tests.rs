@@ -1,0 +1,2207 @@
+use super::*;
+
+#[test]
+fn mouse_capture_defaults_on_and_ignores_stale_off_values() {
+    let fresh: TuiPrefs = serde_json::from_str("{}").unwrap();
+    assert!(
+        fresh.mouse_capture_enabled(),
+        "touchpad/wheel scrolling must be on by default; \
+         a missing prefs key previously disabled mouse capture entirely"
+    );
+
+    // Older builds saved an explicit false before capture was on by
+    // default. Without the explicit marker that value is stale and must not
+    // kill wheel scrolling.
+    let stale: TuiPrefs = serde_json::from_str(r#"{"mouse_capture": false}"#).unwrap();
+    assert!(stale.mouse_capture_enabled());
+
+    // A real /mouse off still works.
+    let disabled: TuiPrefs = serde_json::from_str(
+        r#"{"mouse_capture": false, "mouse_capture_explicit": true}"#,
+    )
+    .unwrap();
+    assert!(!disabled.mouse_capture_enabled());
+
+    let enabled: TuiPrefs = serde_json::from_str(
+        r#"{"mouse_capture": true, "mouse_capture_explicit": true}"#,
+    )
+    .unwrap();
+    assert!(enabled.mouse_capture_enabled());
+}
+
+#[test]
+fn reading_mode_survives_streaming_and_live_collapse() {
+    // Incoming assistant/tool/system content must not steal the viewport.
+    assert!(follows_new_entry(true, false));
+    assert!(!follows_new_entry(false, false));
+    // The user's own prompt still jumps to the bottom.
+    assert!(follows_new_entry(false, true));
+
+    // Scrolled up while content grows: absolute offset is preserved.
+    assert_eq!(resolve_transcript_scroll(false, 40, 100, 80), (40, false));
+    // At the old bottom while content grows: do not snap to follow mode.
+    assert_eq!(resolve_transcript_scroll(false, 80, 100, 80), (80, false));
+    // Reached the bottom of unchanged content: re-engage follow.
+    assert_eq!(resolve_transcript_scroll(false, 100, 100, 100), (100, true));
+    // A long live turn collapsed into a shorter final entry: clamp, but
+    // stay in reading mode.
+    assert_eq!(resolve_transcript_scroll(false, 100, 60, 100), (60, false));
+    // Follow mode always pins to the bottom.
+    assert_eq!(resolve_transcript_scroll(true, 0, 60, 100), (60, true));
+}
+
+#[test]
+fn permission_posture_cycles_and_persists() {
+    assert_eq!(
+        next_permission(PermissionPosture::Reject),
+        PermissionPosture::Ask
+    );
+    assert_eq!(
+        next_permission(PermissionPosture::Ask),
+        PermissionPosture::Allow
+    );
+    assert_eq!(
+        next_permission(PermissionPosture::Allow),
+        PermissionPosture::Reject
+    );
+
+    let prefs: TuiPrefs = serde_json::from_str(r#"{"permission":"allow"}"#).unwrap();
+    assert_eq!(
+        prefs.permission.as_deref().and_then(PermissionPosture::parse),
+        Some(PermissionPosture::Allow)
+    );
+
+    assert_eq!(
+        acp_command_args("agy", PermissionPosture::Allow),
+        vec!["acp", "--dangerously-skip-permissions"]
+    );
+    assert_eq!(
+        acp_command_args("reasonix", PermissionPosture::Reject),
+        vec!["acp", "-permission-mode", "read-only"]
+    );
+    assert_eq!(
+        acp_command_args("reasonix", PermissionPosture::Ask),
+        vec!["acp", "-permission-mode", "auto"]
+    );
+}
+
+#[test]
+fn allow_posture_surfaces_ask_questions_but_auto_approves_tools() {
+    use morpheus_runtime::AcpPermissionOption;
+
+    let approval = AcpPermissionRequest {
+        title: "Run curl?".into(),
+        tool_name: Some("bash".into()),
+        tool_kind: Some("execute".into()),
+        options: vec![AcpPermissionOption {
+            option_id: "allow-once".into(),
+            name: "Allow once".into(),
+            kind: Some("allow_once".into()),
+        }],
+    };
+    let question = AcpPermissionRequest {
+        title: "Which site?".into(),
+        tool_name: Some("ask".into()),
+        tool_kind: Some("other".into()),
+        options: vec![AcpPermissionOption {
+            option_id: "live".into(),
+            name: "Live site".into(),
+            kind: Some("allow_once".into()),
+        }],
+    };
+
+    // YOLO auto-approves tool calls...
+    assert!(!permission_needs_operator(
+        PermissionPosture::Allow,
+        &approval
+    ));
+    assert_eq!(
+        approval.first_allow_answer(),
+        AcpPermissionAnswer::Selected("allow-once".into())
+    );
+    // ...but an `ask` question still belongs to the operator.
+    assert!(permission_needs_operator(
+        PermissionPosture::Allow,
+        &question
+    ));
+
+    // Ask surfaces everything; Reject surfaces nothing.
+    assert!(permission_needs_operator(
+        PermissionPosture::Ask,
+        &approval
+    ));
+    assert!(!permission_needs_operator(
+        PermissionPosture::Reject,
+        &approval
+    ));
+}
+
+#[test]
+fn tree_rows_include_replayed_history_tools_and_branch_previews() {
+    let bash = ToolPill {
+        tool: "bash".into(),
+        summary: "cargo test".into(),
+        elided: None,
+        is_error: false,
+        running: false,
+        started_at: None,
+        duration_ms: Some(12),
+    };
+    let entries = vec![
+        EntryKind::ReplayedUser {
+            text: "first question".into(),
+            in_handoff: false,
+        },
+        EntryKind::ReplayedAssistant {
+            harness: "reasonix".into(),
+            text: "first answer".into(),
+            tools: vec![bash.clone()],
+            footer: "replayed".into(),
+        },
+        EntryKind::System {
+            title: "note".into(),
+            body: "not a turn".into(),
+            tone: SystemTone::Accent,
+        },
+        EntryKind::User {
+            text: "second question".into(),
+        },
+        EntryKind::Assistant {
+            harness: "claude".into(),
+            text: "second answer".into(),
+            tools: vec![],
+            footer: "ok".into(),
+        },
+        EntryKind::Refusal {
+            reason: "lower tier".into(),
+            detail: "freehand".into(),
+            ledger: None,
+            hint: String::new(),
+        },
+    ];
+    let branches = vec![SavedBranch {
+        tab: "main-b1".into(),
+        entries: vec![EntryKind::User {
+            text: "abandoned path".into(),
+        }],
+        archived_turns: 0,
+    }];
+
+    let rows = build_tree_rows_from(&entries, &branches);
+
+    // Replayed user, replayed assistant, its tool, live user, live
+    // assistant, refusal, saved branch. System notices are skipped.
+    assert_eq!(rows.len(), 7);
+    assert!(matches!(
+        &rows[0],
+        TreeRow::Turn {
+            kind: TreeRowKind::User,
+            replayed: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &rows[1],
+        TreeRow::Turn {
+            kind: TreeRowKind::Assistant,
+            replayed: true,
+            ..
+        }
+    ));
+    match &rows[2] {
+        TreeRow::Tool {
+            entry_idx,
+            tool,
+            replayed,
+            last,
+            ..
+        } => {
+            assert_eq!(*entry_idx, 1);
+            assert_eq!(tool, "bash");
+            assert!(*replayed);
+            assert!(*last);
+        }
+        other => panic!("expected tool row, got {other:?}"),
+    }
+    assert!(matches!(
+        &rows[4],
+        TreeRow::Turn {
+            kind: TreeRowKind::Assistant,
+            replayed: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &rows[5],
+        TreeRow::Turn {
+            kind: TreeRowKind::Refusal,
+            ..
+        }
+    ));
+    match &rows[6] {
+        TreeRow::Branch {
+            tab,
+            turns,
+            preview,
+            ..
+        } => {
+            assert_eq!(tab, "main-b1");
+            assert_eq!(*turns, 1);
+            assert_eq!(preview, "abandoned path");
+        }
+        other => panic!("expected branch row, got {other:?}"),
+    }
+}
+
+/// The tree is a jump-point index, not just a scrollback: it must open at
+/// the newest turn (so `↑` walks backwards through history) and let a
+/// remembered phrase — even one buried deep in a long message — pull its
+/// turn up to the cursor.
+#[test]
+fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
+    let long_turn = format!(
+        "{}and later, the PENTACHORON_CHECKPOINT marker",
+        "rambling context ".repeat(20)
+    );
+    let bash = ToolPill {
+        tool: "bash".into(),
+        summary: "cargo test --workspace".into(),
+        elided: None,
+        is_error: false,
+        running: false,
+        started_at: None,
+        duration_ms: Some(9),
+    };
+    let entries = vec![
+        EntryKind::ReplayedUser {
+            text: "older question about parsing".into(),
+            in_handoff: false,
+        },
+        EntryKind::ReplayedAssistant {
+            harness: "reasonix".into(),
+            text: "older answer".into(),
+            tools: vec![],
+            footer: "replayed".into(),
+        },
+        EntryKind::User { text: long_turn },
+        EntryKind::Assistant {
+            harness: "claude".into(),
+            text: "ran the checks".into(),
+            tools: vec![bash],
+            footer: "ok".into(),
+        },
+    ];
+    let branches = vec![SavedBranch {
+        tab: "main-b1".into(),
+        entries: vec![EntryKind::User {
+            text: "abandoned experiment".into(),
+        }],
+        archived_turns: 0,
+    }];
+    let rows = build_tree_rows_from(&entries, &branches);
+
+    // Opens on the last row: the modal sits at the bottom of the tree.
+    let mut modal = TreeModal::open(&rows, "");
+    assert_eq!(modal.selected, rows.len() - 1);
+    assert_eq!(modal.query, "");
+    assert_eq!(modal.visible(&rows), (0..rows.len()).collect::<Vec<_>>());
+
+    // A phrase past the old 96-char preview still finds its turn, and the
+    // typed query re-anchors the cursor on the best match.
+    for c in "pentachoron_checkpoint".chars() {
+        modal.push_char(&rows, c);
+    }
+    let visible = modal.visible(&rows);
+    assert_eq!(visible.len(), 1, "only the long user turn holds that phrase");
+    assert!(matches!(
+        &rows[visible[0]],
+        TreeRow::Turn {
+            kind: TreeRowKind::User,
+            ..
+        }
+    ));
+    assert_eq!(modal.selected, 0);
+
+    // Tool calls and branch tabs are jump points of their own.
+    assert!(filter_tree_rows(&rows, "cargo test").iter().any(|&idx| {
+        matches!(&rows[idx], TreeRow::Tool { tool, .. } if tool == "bash")
+    }));
+    assert!(filter_tree_rows(&rows, "main-b1")
+        .iter()
+        .any(|&idx| matches!(&rows[idx], TreeRow::Branch { .. })));
+
+    // `/tree <phrase>` opens already filtered, with the best match under
+    // the cursor.
+    let prefilled = TreeModal::open(&rows, "abandoned experiment");
+    assert_eq!(
+        prefilled
+            .visible(&rows)
+            .iter()
+            .filter(|&&idx| matches!(&rows[idx], TreeRow::Branch { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(prefilled.selected, 0);
+
+    // Backspacing back to empty restores the full tree, cursor at the end.
+    while !modal.query.is_empty() {
+        modal.backspace(&rows);
+    }
+    assert_eq!(modal.visible(&rows), (0..rows.len()).collect::<Vec<_>>());
+    assert_eq!(modal.selected, rows.len() - 1);
+
+    // Nothing matching yields an empty list rather than the whole tree.
+    assert!(filter_tree_rows(&rows, "zzzz-no-such-turn").is_empty());
+}
+
+#[test]
+fn tree_filter_ranks_contiguous_matches_and_keeps_tree_order_without_query() {
+    let entries = vec![
+        EntryKind::User {
+            text: "run cargo now".into(),
+        },
+        EntryKind::User {
+            text: "cargo".into(),
+        },
+        EntryKind::User {
+            text: "unrelated".into(),
+        },
+    ];
+    let rows = build_tree_rows_from(&entries, &[]);
+
+    // "cargo" at the start of the row outranks the same word mid-sentence.
+    assert_eq!(filter_tree_rows(&rows, "cargo"), vec![1, 0]);
+    // No query: chronological, which is what keeps /tree opening at the
+    // bottom instead of on the best match.
+    assert_eq!(filter_tree_rows(&rows, "   "), vec![0, 1, 2]);
+}
+
+#[test]
+fn fuzzy_matches_harness_slash_model_and_multi_token() {
+    assert!(fuzzy_score("pi/", "pi/ollama/kimi-k2.6:cloud").is_some());
+    assert!(fuzzy_score("pi kimi", "pi/ollama/kimi-k2.6:cloud").is_some());
+    assert!(fuzzy_score("opus", "claude/claude-opus-4-6").is_some());
+    assert!(fuzzy_score("claude/", "pi/ollama/kimi-k2.6:cloud").is_none());
+
+    let exact_prefix = fuzzy_score("opus", "claude/claude-opus-4-6").unwrap();
+    let scattered = fuzzy_score("opus", "opencode/google/user-test").unwrap();
+    assert!(exact_prefix > scattered);
+}
+
+#[test]
+fn slash_palette_navigation_wraps_and_scrolls_selection_into_view() {
+    // Down from the last row wraps to the first; Up from the first wraps
+    // to the last.
+    assert_eq!(next_slash_selection(0, 3, true), Some(1));
+    assert_eq!(next_slash_selection(2, 3, true), Some(0));
+    assert_eq!(next_slash_selection(0, 3, false), Some(2));
+    assert_eq!(next_slash_selection(1, 3, false), Some(0));
+    assert_eq!(next_slash_selection(0, 0, true), None);
+
+    // A 10-row window follows the highlight through longer match sets.
+    assert_eq!(slash_window_start(3, 0, 10), 0);
+    assert_eq!(slash_window_start(12, 0, 10), 0);
+    assert_eq!(slash_window_start(12, 9, 10), 0);
+    assert_eq!(slash_window_start(12, 10, 10), 1);
+    assert_eq!(slash_window_start(12, 11, 10), 2);
+}
+
+#[test]
+fn slash_palette_renders_the_highlighted_row_and_navigation_hint() {
+    use ratatui::backend::TestBackend;
+
+    let p = TuiPalette::morpheus();
+    let matches = vec![
+        SlashMatch {
+            cmd: "/model".into(),
+            desc: "fuzzy-find models".into(),
+            harness: None,
+        },
+        SlashMatch {
+            cmd: "/new".into(),
+            desc: "start a fresh session".into(),
+            harness: None,
+        },
+    ];
+    let backend = TestBackend::new(64, 3);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| {
+        let area = f.area();
+        draw_slash_hints(f, area, &matches, 0, 1, &p);
+    })
+    .unwrap();
+
+    let buf = term.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..3 {
+        for x in 0..64 {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(
+        screen.contains("▸ /new"),
+        "second row must carry the selection cursor:\n{screen}"
+    );
+    assert!(
+        !screen.contains("▸ /model"),
+        "unselected rows must not carry the cursor:\n{screen}"
+    );
+    assert!(
+        screen.contains("↑/↓ move · Enter choose · Tab complete"),
+        "palette must teach the keyboard controls:\n{screen}"
+    );
+}
+
+#[test]
+fn naked_context_dump_preserves_every_turn_verbatim() {
+    let entries = vec![
+        EntryKind::System {
+            title: "banner".into(),
+            body: "ignored".into(),
+            tone: SystemTone::Accent,
+        },
+        EntryKind::User {
+            text: "first question".into(),
+        },
+        EntryKind::Assistant {
+            harness: "opencode".into(),
+            text: "first answer".into(),
+            tools: Vec::new(),
+            footer: "ok".into(),
+        },
+        EntryKind::User {
+            text: "second question".into(),
+        },
+    ];
+    let (dump, turns) =
+        build_full_context_dump_from_entries(&entries, "opencode", "claude").unwrap();
+    assert_eq!(turns, 3);
+    assert!(dump.contains("from opencode -> claude · 3 turns"));
+    assert!(dump.contains("USER:\nfirst question"));
+    assert!(dump.contains("ASSISTANT (opencode):\nfirst answer"));
+    assert!(dump.contains("USER:\nsecond question"));
+    assert!(!dump.contains("ignored"));
+}
+
+#[test]
+fn native_session_and_cli_session_id_extraction_work() {
+    assert_eq!(native_session_harness(&SessionSource::Pi), Some("pi"));
+    assert_eq!(native_session_harness(&SessionSource::Claude), Some("claude"));
+    assert_eq!(native_session_harness(&SessionSource::Codex), Some("codex"));
+    assert_eq!(native_session_harness(&SessionSource::Agy), None);
+
+    assert_eq!(
+        extract_cli_session_id(r#"{"type":"system","session_id":"abc-123"}"#).as_deref(),
+        Some("abc-123")
+    );
+    assert_eq!(
+        extract_cli_session_id(r#"{"type":"thread.started","thread_id":"thr-9"}"#).as_deref(),
+        Some("thr-9")
+    );
+    assert_eq!(
+        extract_cli_session_id(r#"{"type":"step","sessionID":"ses_42"}"#).as_deref(),
+        Some("ses_42")
+    );
+    assert_eq!(extract_cli_session_id("plain text"), None);
+}
+
+#[test]
+fn absorbed_harness_commands_exclude_morpheus_overlap_and_tag_harness() {
+    let harness_cmds = vec![
+        ("grill-me".into(), "Interactive Q&A".into()),
+        ("compact".into(), "Overlaps with Morpheus".into()),
+    ];
+    let matches = matching_slash_commands("/gr", "agy", &harness_cmds);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].cmd, "/grill-me");
+    assert_eq!(matches[0].harness.as_deref(), Some("agy"));
+
+    // Morpheus's own /compact wins; absorbed /compact is filtered out.
+    let compact = matching_slash_commands("/compact", "agy", &harness_cmds);
+    assert_eq!(compact.len(), 1);
+    assert_eq!(compact[0].harness, None);
+}
+
+#[test]
+fn morpheus_mcp_command_shadows_every_harness_mcp() {
+    for harness in ["claude", "codex", "opencode", "pi"] {
+        let matches = matching_slash_commands(
+            "/mcp",
+            harness,
+            &[("mcp".into(), "native MCP command".into())],
+        );
+        assert_eq!(matches.len(), 1, "harness {harness}: {matches:?}");
+        assert_eq!(matches[0].cmd, "/mcp");
+        assert_eq!(matches[0].harness, None);
+    }
+}
+
+#[test]
+fn failure_classifier_detects_auth_and_quota_cleanly() {
+    assert_eq!(
+        classify_harness_failure("Error 401: Unauthorized - not logged in", true),
+        Some(HarnessFailure::Auth)
+    );
+    assert_eq!(
+        classify_harness_failure("RESOURCE_EXHAUSTED: quota exceeded for model", false),
+        Some(HarnessFailure::Quota)
+    );
+    assert_eq!(
+        classify_harness_failure("You've hit your usage limit for now.", false),
+        Some(HarnessFailure::Quota)
+    );
+    assert_eq!(
+        classify_harness_failure("Here is your refactored Rust function.", false),
+        None
+    );
+
+    for harness in ["agy", "claude", "codex", "opencode", "pi", "reasonix"] {
+        let quota_hint = format_harness_failure_hint(harness, None, HarnessFailure::Quota);
+        let auth_hint = format_harness_failure_hint(harness, None, HarnessFailure::Auth);
+        assert!(
+            quota_hint.contains(&format!("/login {harness}")),
+            "quota hint for {harness} must mention /login {harness}: {quota_hint}"
+        );
+        assert!(
+            auth_hint.contains(&format!("/login {harness}")),
+            "auth hint for {harness} must mention /login {harness}: {auth_hint}"
+        );
+    }
+    let morpheus_hint = format_harness_failure_hint("morpheus", None, HarnessFailure::Quota);
+    assert!(
+        !morpheus_hint.contains("/login morpheus"),
+        "API-key-only morpheus should not suggest /login morpheus: {morpheus_hint}"
+    );
+}
+
+#[test]
+fn pasted_image_paths_and_clipboard_persistence_work() {
+    let dir = std::env::temp_dir().join(format!(
+        "morpheus-tui-img-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+    let shot = dir.join("my screenshot.png");
+    let second = dir.join("diagram.webp");
+    let txt = dir.join("notes.txt");
+    std::fs::write(&shot, png_bytes).unwrap();
+    std::fs::write(&second, b"RIFF\x00\x00\x00\x00WEBPdata").unwrap();
+    std::fs::write(&txt, b"hello").unwrap();
+
+    // Quoted, file:// URI with %20, escaped spaces, and multi-line paste all resolve.
+    let quoted = format!("'{}'", shot.display());
+    assert_eq!(
+        extract_pasted_image_paths(&quoted, &dir),
+        Some(vec![shot.clone()])
+    );
+    let uri = format!(
+        "file://{}",
+        shot.display().to_string().replace(' ', "%20")
+    );
+    assert_eq!(
+        extract_pasted_image_paths(&uri, &dir),
+        Some(vec![shot.clone()])
+    );
+    let multi = format!("{}\n{}", shot.display(), second.display());
+    assert_eq!(
+        extract_pasted_image_paths(&multi, &dir),
+        Some(vec![shot.clone(), second.clone()])
+    );
+    // Non-image files are ignored so normal text/path pasting is untouched.
+    assert_eq!(
+        extract_pasted_image_paths(&txt.display().to_string(), &dir),
+        None
+    );
+
+    // Clipboard persistence deduplicates by SHA-256 and formats refs cleanly.
+    let saved1 = persist_clipboard_image(&dir, "image/png", png_bytes).unwrap();
+    let saved2 = persist_clipboard_image(&dir, "image/png", png_bytes).unwrap();
+    assert_eq!(saved1, saved2);
+    assert_eq!(std::fs::read(&saved1).unwrap(), png_bytes);
+
+    let attached = AttachedImage {
+        tag: "[image #1 · png · 24 B]".into(),
+        path: saved1.clone(),
+        media_type: "image/png".into(),
+        base64_data: encode_base64(png_bytes),
+        bytes: png_bytes.len(),
+    };
+    let refs = append_image_file_refs("what is broken here?", &[attached]);
+    assert!(refs.contains("what is broken here?"));
+    assert!(refs.contains(&format!("[Attached image: {}]", saved1.display())));
+    assert_eq!(format_image_bytes(512), "512 B");
+    assert_eq!(format_image_bytes(2048), "2.0 KB");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bounded_live_tool_window_and_post_turn_folding_work() {
+    let mk = |tool: &str, running: bool, is_error: bool, ms: Option<u64>| ToolPill {
+        tool: tool.into(),
+        summary: "arg".into(),
+        elided: None,
+        is_error,
+        running,
+        started_at: None,
+        duration_ms: ms,
+    };
+    let tools = vec![
+        mk("read", false, false, Some(120)),
+        mk("read", false, true, Some(200)),
+        mk("edit", false, false, Some(300)),
+        mk("bash", false, false, Some(1400)),
+        mk("read", false, false, Some(80)),
+        mk("bash", true, false, None),
+    ];
+    let (hidden, visible) = select_live_tools(&tools, 3);
+    // Active running tool, recent trailing tools, AND the earlier error all stay visible.
+    assert!(visible.iter().any(|t| t.running));
+    assert!(visible.iter().any(|t| t.is_error));
+    assert_eq!(hidden.len() + visible.len(), tools.len());
+    assert_eq!(summarize_tool_counts(&tools.iter().collect::<Vec<_>>()), "read×3, edit, bash×2");
+
+    // Width clamping collapses multi-line summaries into one bounded line.
+    assert_eq!(truncate_single_line("line1\n  line2   line3", 12), "line1 line2…");
+    assert_eq!(format_duration_ms(450), "450ms");
+    assert_eq!(format_duration_ms(2400), "2.4s");
+    assert_eq!(format_duration_ms(65_000), "1m05s");
+
+    // Finished entry folds >2 tools into 1 summary line + errored tools, and expands on Ctrl+O.
+    let p = TuiPalette::morpheus();
+    let entry = EntryKind::Assistant {
+        harness: "agy".into(),
+        text: "Done.".into(),
+        tools: tools.clone(),
+        footer: "ok".into(),
+    };
+    let mut folded = Vec::new();
+    render_entry(&mut folded, &entry, &p, false, HistoryViewMode::Full);
+    let mut expanded = Vec::new();
+    render_entry(&mut expanded, &entry, &p, true, HistoryViewMode::Full);
+    assert!(folded.len() < expanded.len());
+}
+
+#[test]
+fn composer_layout_has_zero_boundary_jitter_and_accurate_vertical_navigation() {
+    // Exact boundary (len == width): stays on row 0 with cursor at col == width
+    // (strictly inside avail_w = width + 1), never creating a phantom row.
+    let exact = "abcdefghij";
+    let lines = layout_input(exact, 10);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(cursor_to_visual(&lines, exact, exact.len()), (0, 10));
+
+    // One char past boundary: wraps onto row 1 smoothly.
+    let over = "abcdefghijk";
+    let lines_over = layout_input(over, 10);
+    assert_eq!(lines_over.len(), 2);
+    assert_eq!(cursor_to_visual(&lines_over, over, over.len()), (1, 1));
+
+    // Word-boundary wrapping keeps words intact instead of mid-word chopping.
+    let phrase = "hello world again";
+    let wrapped = layout_input(phrase, 8);
+    assert_eq!(wrapped[0].text, "hello ");
+    assert_eq!(wrapped[1].text, "world ");
+    assert_eq!(wrapped[2].text, "again");
+
+    // Every byte boundary maps strictly inside `0..wrapped.len()`.
+    for (byte_idx, _) in phrase.char_indices() {
+        let (r, c) = cursor_to_visual(&wrapped, phrase, byte_idx);
+        assert!(r < wrapped.len());
+        assert!(c <= 8);
+    }
+    let (end_r, end_c) = cursor_to_visual(&wrapped, phrase, phrase.len());
+    assert_eq!((end_r, end_c), (2, 5));
+
+    // Moving up from row 2 col 3 lands on row 1 col 3 ("wor|ld ").
+    let up_byte = visual_to_cursor(&wrapped, phrase, 1, 3);
+    assert_eq!(&phrase[up_byte..up_byte + 2], "ld");
+    assert_eq!(cursor_to_visual(&wrapped, phrase, up_byte), (1, 3));
+
+    // Moving up to row 0 with a large desired column stays on row 0 (never spills to row 1).
+    let clamp_byte = visual_to_cursor(&wrapped, phrase, 0, 50);
+    let (r0, _) = cursor_to_visual(&wrapped, phrase, clamp_byte);
+    assert_eq!(r0, 0);
+
+    // Hard newlines and multi-byte UTF-8 stay invariant-safe.
+    let multi = "first line\nsecond 🚀 line\n";
+    let mlines = layout_input(multi, 12);
+    assert!(mlines.len() >= 3);
+    let (mr, mc) = cursor_to_visual(&mlines, multi, multi.len());
+    assert_eq!((mr, mc), (mlines.len() - 1, 0));
+
+    // Transcript wrapped_line_count accounts for word boundaries (not naive div_ceil).
+    let chat_lines = vec![Line::from("aaaa bbbb ccccc")];
+    assert_eq!(wrapped_line_count(&chat_lines, 8), 3);
+}
+
+#[test]
+fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
+    let p = TuiPalette::morpheus();
+    let tools = vec![
+        ToolPill {
+            tool: "Read".into(),
+            summary: "morpheus-cli/src/tui.rs".into(),
+            elided: None,
+            is_error: false,
+            running: false,
+            started_at: None,
+            duration_ms: Some(45),
+        },
+        ToolPill {
+            tool: "Bash".into(),
+            summary: "cargo test".into(),
+            elided: None,
+            is_error: true,
+            running: false,
+            started_at: None,
+            duration_ms: Some(1200),
+        },
+        ToolPill {
+            tool: "Edit".into(),
+            summary: "morpheus-runtime/src/sessions.rs".into(),
+            elided: None,
+            is_error: false,
+            running: false,
+            started_at: None,
+            duration_ms: Some(90),
+        },
+    ];
+    let entries = vec![
+        EntryKind::ReplayedUser {
+            text: "Prior question".into(),
+            in_handoff: true,
+        },
+        EntryKind::ReplayedAssistant {
+            harness: "claude".into(),
+            text: "Prior **answer**".into(),
+            tools,
+            footer: "claude-opus-5-5 · 3 tools".into(),
+        },
+        EntryKind::ContextBoundary {
+            session_label: "claude/abc123".into(),
+            turns: 2,
+            tools: 3,
+            source_bytes: 64_000,
+            mode_label: "sealed handoff".into(),
+            target_label: "codex (cli) · gpt-5".into(),
+            wire_summary: "sealed handoff sha256:deadbeef · 120 chars wire".into(),
+            packet_hash: Some("deadbeef".into()),
+            mark_state: Some("Pending".into()),
+            handle_count: 1,
+            wire_payload_chars: 120,
+            handoff_verbatim: Some("Prior question".into()),
+            file_path: "/tmp/claude-abc123.jsonl".into(),
+            is_native: false,
+            delivered: false,
+        },
+    ];
+
+    let flatten = |lines: &[Line<'static>]| -> String {
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Full conversation view renders user, assistant markdown, folded tools + error pill,
+    // metadata footer, and the sleek context boundary seam.
+    let mut full_folded = Vec::new();
+    for e in &entries {
+        render_entry(&mut full_folded, e, &p, false, HistoryViewMode::Full);
+    }
+    let flat_full = flatten(&full_folded);
+    assert!(flat_full.contains("Prior question"));
+    assert!(flat_full.contains("◈"));
+    assert!(flat_full.contains("Prior answer"));
+    assert!(flat_full.contains("3 tools"));
+    assert!(flat_full.contains("Bash"));
+    assert!(flat_full.contains("resumed claude/abc123"));
+    assert!(flat_full.contains("Ctrl+T"));
+
+    // Expanding tools (Ctrl+O) expands replayed tool pills too.
+    let mut full_expanded = Vec::new();
+    for e in &entries {
+        render_entry(&mut full_expanded, e, &p, true, HistoryViewMode::Full);
+    }
+    assert!(full_expanded.len() > full_folded.len());
+    assert!(flatten(&full_expanded).contains("morpheus-runtime/src/sessions.rs"));
+
+    // Agent Context view hides replayed turns completely (0 lines each) and
+    // expands the boundary into the exact wire context card.
+    let mut agent_lines = Vec::new();
+    for (idx, e) in entries.iter().enumerate() {
+        let mut per_entry = Vec::new();
+        render_entry(&mut per_entry, e, &p, false, HistoryViewMode::AgentContext);
+        if idx < 2 {
+            assert!(per_entry.is_empty(), "replayed turns hidden in AgentContext view");
+        }
+        agent_lines.extend(per_entry);
+    }
+    let flat_agent = flatten(&agent_lines);
+    assert!(flat_agent.contains("AGENT WIRE CONTEXT"));
+    assert!(flat_agent.contains("sha256:deadbeef"));
+    assert!(flat_agent.contains("Prior question"));
+    assert!(!flat_agent.contains("Prior answer"));
+
+    // Explicit context dumps (naked switch, branch, /compact) now carry the
+    // replayed turns; ordinary prompts still do not.
+    let (dump, _turns) = build_full_context_dump_from_entries(&entries, "agy", "claude")
+        .expect("replayed turns carry into explicit context dumps");
+    assert!(dump.contains("Prior question"));
+    assert!(dump.contains("Prior **answer**"));
+    let (compact, turns, _) = build_compacted_context(&entries, "agy", "")
+        .expect("replayed turns are compactable");
+    assert!(turns >= 2);
+    assert!(compact.contains("Prior question"));
+}
+
+#[test]
+fn wrapped_line_count_matches_ratatui_paragraph_including_long_urls() {
+    let cases = [
+        ("", 10),
+        ("short", 10),
+        ("abcdefghij", 10),
+        ("abcdefghijk", 10),
+        ("hello world again", 8),
+        ("hello world", 5),
+        ("aaaa bbbb ccccc", 8),
+        (
+            "  - Terminal mouse capture ([tui.rs](file:///home/user/Documents/morpheus/morpheus-cli/src/tui.rs#L446-L468), [tui.rs](file:///home/user/Documents/morpheus/morpheus-cli/src/tui.rs#L7485-L7535)): enabled EnableMouseCapture on TUI entry.",
+            80,
+        ),
+        ("emoji 🚀 wrap boundary test", 11),
+    ];
+    for (text, width) in cases {
+        let single = vec![Line::from(text)];
+        let expected = Paragraph::new(single.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(width as u16);
+        assert_eq!(
+            wrapped_line_count(&single, width as u16),
+            expected,
+            "mismatch for {text:?} at width {width}"
+        );
+        let mid = text
+            .char_indices()
+            .nth(text.chars().count() / 2)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let split = vec![Line::from(vec![
+            Span::raw(&text[..mid]),
+            Span::raw(&text[mid..]),
+        ])];
+        let expected_split = Paragraph::new(split.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(width as u16);
+        assert_eq!(
+            wrapped_line_count(&split, width as u16),
+            expected_split,
+            "multi-span mismatch for {text:?} at width {width}"
+        );
+    }
+}
+
+#[test]
+fn extract_cli_live_events_handles_claude_stream_events_and_pi_thoughts() {
+    let claude_think = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"planning"}}}"#;
+    let evs = extract_cli_live_events(claude_think);
+    assert!(matches!(evs.as_slice(), [WorkerMsg::ThoughtChunk(t)] if t == "planning"));
+
+    let claude_tool = r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Read"}}}"#;
+    let evs = extract_cli_live_events(claude_tool);
+    assert!(matches!(evs.as_slice(), [WorkerMsg::ToolStart { tool, .. }] if tool == "Read"));
+
+    let pi_think = r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"checking"}}"#;
+    let evs = extract_cli_live_events(pi_think);
+    assert!(matches!(evs.as_slice(), [WorkerMsg::ThoughtChunk(t)] if t == "checking"));
+}
+
+#[test]
+fn wrap_thought_tail_shows_newest_streaming_words_not_frozen_prefix() {
+    let long_paragraph = "Initial setup text that should scroll away once newer reasoning tokens arrive at the live streaming tail of the paragraph right now.";
+    let lines = wrap_thought_tail(long_paragraph, 28, 3);
+    assert_eq!(lines.len(), 3);
+    let joined = lines.join(" ");
+    assert!(
+        joined.contains("right now."),
+        "must show the live streaming tail, got: {joined:?}"
+    );
+    assert!(
+        !joined.contains("Initial setup"),
+        "must scroll past frozen prefix, got: {joined:?}"
+    );
+
+    // Activity wave cycles cleanly across all frames.
+    let frames: Vec<&str> = (0..8).map(render_activity_wave).collect();
+    assert_eq!(frames.len(), 8);
+    assert_ne!(frames[0], frames[4]);
+}
+
+#[test]
+fn transcript_bottom_message_and_footer_are_never_hidden_behind_composer() {
+    use ratatui::backend::TestBackend;
+
+    let p = TuiPalette::morpheus();
+    // Build a long transcript with multi-line URLs, bullets, and a brand-new user message
+    // at the bottom, then render into a small 80x16 viewport.
+    let entries = vec![
+        EntryKind::Assistant {
+            harness: "agy".into(),
+            text: concat!(
+                "- Terminal mouse capture ([tui.rs](file:///home/user/Documents/morpheus/morpheus-cli/src/tui.rs#L446-L468), ",
+                "[tui.rs](file:///home/user/Documents/morpheus/morpheus-cli/src/tui.rs#L7485-L7535)): enabled EnableMouseCapture on TUI entry.\n",
+                "- Smooth coalesced scrolling ([tui.rs](file:///home/user/Documents/morpheus/morpheus-cli/src/tui.rs#L4677-L4752)): added handle_mouse.\n",
+                "  - Main transcript scrolls 3 lines per wheel tick and re-engages auto_scroll at bottom.\n",
+                "  - Also scrolls selection in floating modals (/resume, /model, /tree, /settings).\n",
+                "  - Ignores pointer movement events so hovering causes zero unnecessary redraws.\n\n",
+                "Verified with cargo test --workspace (169/169 passing, zero warnings)."
+            ).into(),
+            tools: Vec::new(),
+            footer: "ok · warm acp · 2.1s".into(),
+        },
+        EntryKind::User {
+            text: "MY_BRAND_NEW_SENT_MESSAGE".into(),
+        },
+    ];
+
+    let mut rendered_entries = Vec::new();
+    let mut heights = Vec::new();
+    let width: u16 = 76;
+    let viewport_h: u16 = 12;
+    let mut history_rows = 0usize;
+    for e in &entries {
+        let mut r = Vec::new();
+        render_entry(&mut r, e, &p, false, HistoryViewMode::Full);
+        let h = wrapped_line_count(&r, width).saturating_add(1);
+        history_rows += h;
+        heights.push((width, h));
+        rendered_entries.push(r);
+    }
+
+    let live_lines = vec![Line::from("●•··· thinking  0.1s")];
+    let live_rows = wrapped_line_count(&live_lines, width);
+    let total_lines = history_rows + live_rows;
+    assert!(total_lines > viewport_h as usize);
+
+    let max_scroll = total_lines.saturating_sub(viewport_h as usize);
+    let view_start = max_scroll;
+    let view_end = view_start + viewport_h as usize;
+
+    let mut lines = Vec::new();
+    let mut row_cursor = 0usize;
+    let mut started = false;
+    for (rendered, &(_, entry_h)) in rendered_entries.iter().zip(heights.iter()) {
+        let entry_end = row_cursor + entry_h;
+        if !started && entry_end <= view_start {
+            row_cursor = entry_end;
+            continue;
+        }
+        if row_cursor >= view_end {
+            break;
+        }
+        started = true;
+        lines.extend(rendered.iter().cloned());
+        lines.push(Line::default());
+        row_cursor = entry_end;
+    }
+    if history_rows < view_end {
+        lines.extend(live_lines);
+    }
+
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let local_scroll = para
+        .line_count(width)
+        .saturating_sub(viewport_h as usize) as u16;
+
+    let backend = TestBackend::new(width, viewport_h);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|frame| {
+        let area = frame.area();
+        frame.render_widget(para.scroll((local_scroll, 0)), area);
+    })
+    .unwrap();
+
+    let buf = term.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..viewport_h {
+        for x in 0..width {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(
+        screen.contains("ok · warm acp · 2.1s"),
+        "assistant footer must be visible, screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("MY_BRAND_NEW_SENT_MESSAGE"),
+        "just-sent user message must be visible, screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("thinking  0.1s"),
+        "live status row must be visible at bottom, screen:\n{screen}"
+    );
+}
+
+#[test]
+fn title_page_scrolls_away_with_the_conversation_instead_of_pinning() {
+    use ratatui::backend::TestBackend;
+
+    let p = TuiPalette::morpheus();
+    let width: u16 = 76;
+    let viewport_h: usize = 12;
+
+    let hero = welcome_lines("free", 1.25, width, 60, &p);
+    let hero_rows = wrapped_line_count(&hero, width);
+    assert!(
+        hero_rows > viewport_h,
+        "the title page should own the initial viewport"
+    );
+
+    let mut rendered_entries = Vec::new();
+    let mut heights = Vec::new();
+    let mut history_rows = 0usize;
+    for i in 0..4 {
+        let mut rendered = Vec::new();
+        render_entry(
+            &mut rendered,
+            &EntryKind::User {
+                text: format!("message number {i}"),
+            },
+            &p,
+            false,
+            HistoryViewMode::Full,
+        );
+        let h = wrapped_line_count(&rendered, width).saturating_add(1);
+        history_rows += h;
+        heights.push((width, h));
+        rendered_entries.push(rendered);
+    }
+
+    let total_lines = hero_rows + history_rows;
+    let max_scroll = total_lines.saturating_sub(viewport_h);
+
+    let render = |view_start: usize| -> String {
+        let (lines, skipped_rows) = compose_transcript_view(
+            &hero,
+            hero_rows,
+            &rendered_entries,
+            &heights,
+            history_rows,
+            Vec::new(),
+            view_start,
+            viewport_h,
+        );
+        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let local_scroll = view_start.saturating_sub(skipped_rows) as u16;
+        let backend = TestBackend::new(width, viewport_h as u16);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            f.render_widget(para.scroll((local_scroll, 0)), area);
+        })
+        .unwrap();
+
+        let buf = term.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..viewport_h as u16 {
+            for x in 0..width {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        screen
+    };
+
+    let has_braille = |s: &str| s.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c));
+
+    let top = render(0);
+    assert!(
+        has_braille(&top),
+        "pentachoron must be visible at the top of the scrollback:\n{top}"
+    );
+
+    let bottom = render(max_scroll);
+    assert!(
+        !has_braille(&bottom),
+        "the title page must scroll away instead of pinning over the conversation:\n{bottom}"
+    );
+    assert!(
+        bottom.contains("message number 3"),
+        "latest turn must be visible at the bottom:\n{bottom}"
+    );
+}
+
+#[test]
+fn pentachoron_row_budget_matches_emblem_and_off_frame_cull() {
+    let p = TuiPalette::morpheus();
+    let width: u16 = 76;
+    for height in [14u16, 20, 30, 40, 60] {
+        let emblem = render_3d_morpheus_emblem(1.25, width, height, &p);
+        assert_eq!(
+            emblem.len(),
+            welcome_emblem_rows(height),
+            "emblem row budget must match the rendered braille block at height {height}"
+        );
+    }
+
+    // Once the title page is scrolled fully above the fold, draw_transcript
+    // passes an empty hero slice: the row budget still culls its space, but
+    // no pentachoron lines are built or drawn.
+    let hero_rows = welcome_block_rows("free", width, 40, &p);
+    let emblem_rows = welcome_emblem_rows(40);
+    assert!(emblem_rows < hero_rows);
+
+    let mut rendered = Vec::new();
+    render_entry(
+        &mut rendered,
+        &EntryKind::User {
+            text: "below the fold".into(),
+        },
+        &p,
+        false,
+        HistoryViewMode::Full,
+    );
+    let entry_h = wrapped_line_count(&rendered, width).saturating_add(1);
+    let (lines, skipped_rows) = compose_transcript_view(
+        &[],
+        hero_rows,
+        std::slice::from_ref(&rendered),
+        &[(width, entry_h)],
+        entry_h,
+        Vec::new(),
+        hero_rows,
+        12,
+    );
+    assert_eq!(
+        skipped_rows, hero_rows,
+        "the title page rows must still be skipped while culled"
+    );
+    let has_braille = |s: &str| s.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c));
+    assert!(
+        !lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| has_braille(span.content.as_ref()))
+        }),
+        "an off-frame title page must not render any pentachoron rows"
+    );
+    assert!(
+        lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.content.contains("below the fold"))
+        }),
+        "the transcript must still render below the culled title page"
+    );
+}
+
+#[test]
+fn pentachoron_projection_skipped_while_wordmark_tail_stays_in_frame() {
+    let p = TuiPalette::morpheus();
+    let width: u16 = 76;
+    let height: u16 = 40;
+    let emblem_rows = welcome_emblem_rows(height);
+    let hero_rows = welcome_block_rows("free", width, height, &p);
+    assert!(emblem_rows < hero_rows, "the tail lives below the emblem");
+
+    let full = welcome_lines("free", 1.25, width, height, &p);
+    let culled = welcome_lines_culled("free", 1.25, width, height, &p, false);
+    let mut full_page = full.clone();
+    full_page.push(Line::default());
+    let mut culled_page = culled.clone();
+    culled_page.push(Line::default());
+
+    // Same geometry, so scroll offsets do not shift when the emblem is
+    // skipped...
+    assert_eq!(full.len(), culled.len());
+    assert_eq!(
+        wrapped_line_count(&full_page, width),
+        hero_rows,
+        "the cached title-page height must match the projected page"
+    );
+    assert_eq!(
+        wrapped_line_count(&culled_page, width),
+        hero_rows,
+        "the culled placeholder rows must preserve the scroll height"
+    );
+
+    let has_braille = |lines: &[Line<'static>]| {
+        lines.iter().any(|line| {
+            line.spans.iter().any(|span| {
+                span.content
+                    .chars()
+                    .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c))
+            })
+        })
+    };
+    assert!(has_braille(&full), "the emblem is in frame at scroll 0");
+    assert!(
+        !has_braille(&culled),
+        "scrolling the emblem above the fold must skip the 4D projection"
+    );
+    assert!(
+        culled.iter().any(|line| line
+            .spans
+            .iter()
+            .any(|span| span.content.contains("P A R E T O"))),
+        "the wordmark tail must survive while the emblem is culled"
+    );
+}
+
+#[test]
+fn resume_and_model_picker_cursors_edit_and_click_accurately() {
+    let mut rp = ResumePicker::open("hello world".into());
+    assert_eq!(rp.cursor, 11);
+    rp.move_left();
+    rp.move_left();
+    rp.insert_char('X', &[]);
+    assert_eq!(rp.query, "hello worXld");
+    rp.move_home();
+    rp.insert_str("pi/ ", &[]);
+    assert_eq!(rp.query, "pi/ hello worXld");
+    rp.set_cursor_col(4);
+    rp.delete_forward(&[]);
+    assert_eq!(rp.query, "pi/ ello worXld");
+    rp.move_end();
+    rp.delete_word_back(&[]);
+    assert_eq!(rp.query, "pi/ ello ");
+    rp.kill_to_start(&[]);
+    assert_eq!(rp.query, "");
+    assert_eq!(rp.cursor, 0);
+
+    let mut mp = ModelPicker {
+        all: Vec::new(),
+        harnesses: vec!["agy".into(), "claude".into()],
+        harness_filter: None,
+        query: "gemini".into(),
+        cursor: 6,
+        selected: 0,
+        target_slot: None,
+        filter_cache: std::cell::RefCell::new(None),
+    };
+    mp.set_cursor_col(3);
+    mp.insert_char('-');
+    assert_eq!(mp.query, "gem-ini");
+    mp.backspace();
+    assert_eq!(mp.query, "gemini");
+}
+
+fn model_choice(
+    harness: &str,
+    id: &str,
+    display_name: Option<&str>,
+    available: bool,
+) -> ModelChoice {
+    ModelChoice {
+        harness: harness.into(),
+        adapter_tier: AdapterTier::WireOverlay,
+        model_id: id.into(),
+        provider: None,
+        tier: ModelTier::Frontier,
+        source: "test".into(),
+        display_name: display_name.map(str::to_string),
+        available,
+        note: (!available).then(|| "needs TEST_API_KEY".into()),
+    }
+}
+
+#[test]
+fn model_picker_orders_usable_models_first_and_searches_display_names() {
+    let mut picker = ModelPicker {
+        all: vec![
+            model_choice("morpheus", "no-key", Some("No Key"), false),
+            model_choice("claude", "claude-opus-5-5", Some("Opus 5.5"), true),
+        ],
+        harnesses: vec!["morpheus".into(), "claude".into()],
+        harness_filter: None,
+        query: String::new(),
+        cursor: 0,
+        selected: 0,
+        target_slot: None,
+        filter_cache: std::cell::RefCell::new(None),
+    };
+    let ordered = picker.filtered();
+    assert_eq!(ordered[0].model_id, "claude-opus-5-5");
+    assert_eq!(ordered[1].model_id, "no-key");
+
+    picker.query = "5.5".into();
+    let searched = picker.filtered();
+    assert!(searched.iter().any(|choice| choice.model_id == "claude-opus-5-5"));
+}
+
+#[test]
+fn prompt_history_persists_multiline_dedups_and_cycles_smoothly() {
+    let tmp = std::env::temp_dir().join(format!("morpheus-hist-test-{}", new_req_id()));
+    let path = tmp.join("history.jsonl");
+    append_prompt_history_to(&path, "first prompt");
+    append_prompt_history_to(&path, "line one\nline two\nline three");
+    append_prompt_history_to(&path, "line one\nline two\nline three");
+    append_prompt_history_to(&path, "latest prompt");
+
+    let loaded = load_prompt_history_from(&path);
+    assert_eq!(
+        loaded,
+        vec![
+            "first prompt".to_string(),
+            "line one\nline two\nline three".to_string(),
+            "latest prompt".to_string(),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn auth_parsers_and_login_commands_cover_all_harnesses() {
+    // agy signed-in with Gemini 0% exhausted and Claude/GPT 45%
+    let agy_json = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0,"reset_time":"2026-12-12T21:51:28Z"}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.45,"reset_time":"2026-12-12T19:00:23Z"}]}]}}}"#;
+    let (status, account, _detail, buckets) = parse_agy_usage_json(agy_json, "", true);
+    assert_eq!(status, AuthStatusKind::QuotaExhausted);
+    assert!(account.contains("Gemini 0%"));
+    assert!(account.contains("Claude/GPT 45%"));
+    assert!(agy_model_bucket_exhausted(&buckets, "gemini-4-neon").is_some());
+    assert!(agy_model_bucket_exhausted(&buckets, "claude-opus-5-5").is_none());
+
+    // agy signed-out
+    let (so_status, _, _, so_buckets) = parse_agy_usage_json(
+        "",
+        "Error: Please sign in to view account usage.",
+        false,
+    );
+    assert_eq!(so_status, AuthStatusKind::SignedOut);
+    assert!(so_buckets.is_empty());
+
+    // claude JSON
+    let (cs, ca, _) = parse_claude_auth_status(
+        r#"{"loggedIn":true,"authMethod":"claude.ai","email":"dev@example.com"}"#,
+        true,
+    );
+    assert_eq!(cs, AuthStatusKind::SignedIn);
+    assert_eq!(ca, "dev@example.com");
+
+    // codex status
+    let (xs, xa, _) = parse_codex_login_status("Logged in using ChatGPT\n", "", true);
+    assert_eq!(xs, AuthStatusKind::SignedIn);
+    assert!(xa.contains("ChatGPT"));
+
+    // pi keys only (never exposes tokens)
+    let pi_keys = parse_pi_auth_providers(
+        r#"{"openrouter":{"apiKey":"secret"},"openai-codex":{"token":"secret"}}"#,
+    );
+    assert_eq!(pi_keys, vec!["openai-codex", "openrouter"]);
+
+    // opencode list
+    let (os, oa, od) = parse_opencode_auth_list(
+        "DeepSeek        API key    stored\nGitHub Copilot  OAuth      stored\n",
+        true,
+    );
+    assert_eq!(os, AuthStatusKind::SignedIn);
+    assert_eq!(oa, "2 connected");
+    assert!(od.contains("DeepSeek"));
+
+    // login commands use the verified CLI subcommands
+    assert_eq!(
+        login_command_for_harness("claude", None),
+        Some(("claude".into(), vec!["auth".into(), "login".into()]))
+    );
+    assert_eq!(
+        login_command_for_harness("agy", None),
+        Some(("agy".into(), vec!["acp".into(), "--login".into()]))
+    );
+    assert_eq!(
+        login_command_for_harness("pi", Some("openai-codex")),
+        Some((
+            "pi".into(),
+            vec!["auth".into(), "login".into(), "openai-codex".into()]
+        ))
+    );
+    assert_eq!(
+        login_command_for_harness("codex", None),
+        Some(("codex".into(), vec!["login".into()]))
+    );
+}
+
+#[test]
+fn finished_turn_never_terminates_or_retires_a_replacement_turn() {
+    // The warm ACP child is shared across turns. A cancel watchdog armed
+    // for turn 1 must not terminate it once turn 1 has finished and a
+    // replacement turn has taken over the session (force-send).
+    let finished = TurnToken::new(1);
+    finished.finish();
+    assert!(finished.is_done(), "finished turns suppress the watchdog");
+
+    let replacement = TurnToken::new(2);
+    assert!(!replacement.is_done(), "a live turn keeps its watchdog armed");
+
+    // Turn 1's cleanup only retires its own registration.
+    let mut active = Some(replacement.clone());
+    if active.as_ref().is_some_and(|t| t.id == finished.id) {
+        active = None;
+    }
+    assert_eq!(
+        active.map(|t| t.id),
+        Some(2),
+        "stale cleanup must not clear the replacement turn's cancel handle"
+    );
+
+    // Cancellation is scoped to the interrupted turn.
+    finished.mark_cancelled();
+    assert!(finished.was_cancelled());
+    assert!(!replacement.was_cancelled());
+}
+
+#[test]
+fn anim_clock_keeps_the_grid_but_drops_missed_frames() {
+    let interval = EMBLEM_FRAME_INTERVAL;
+    let t0 = Instant::now();
+
+    // On time, and mildly late (normal timer skew): stay on the fixed grid
+    // so the cadence never stretches.
+    assert_eq!(
+        advance_anim_clock(t0, interval, t0 + interval),
+        t0 + interval
+    );
+    assert_eq!(
+        advance_anim_clock(t0, interval, t0 + interval + Duration::from_millis(2)),
+        t0 + interval
+    );
+
+    // A stall that missed a whole frame must not schedule a catch-up frame
+    // almost immediately (that reads as a stutter-burst): resync to now.
+    let stalled_until = t0 + Duration::from_millis(45);
+    assert_eq!(
+        advance_anim_clock(t0, interval, stalled_until),
+        stalled_until
+    );
+}
+
+#[test]
+fn sync_frame_writer_flushes_entire_frame_in_one_atomic_write() {
+    struct CountingWriter {
+        writes: usize,
+        bytes: Vec<u8>,
+    }
+    impl Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = SyncFrameWriter::new(CountingWriter {
+        writes: 0,
+        bytes: Vec::new(),
+    });
+    for _ in 0..50 {
+        writer.write_all(b"cell-escape-seq").unwrap();
+    }
+    assert_eq!(writer.inner.writes, 0, "writes must stay buffered until flush");
+    writer.flush().unwrap();
+    assert_eq!(
+        writer.inner.writes, 1,
+        "entire synchronized frame must emit in one single write()"
+    );
+    let out = String::from_utf8_lossy(&writer.inner.bytes);
+    assert!(out.starts_with("\x1b[?2026h"), "must start with BeginSynchronizedUpdate");
+    assert!(out.ends_with("\x1b[?2026l"), "must end with EndSynchronizedUpdate");
+}
+
+#[test]
+fn pentachoron_emblem_coalesces_spans_and_elides_blank_rows() {
+    let p = TuiPalette::morpheus();
+    let emblem = render_3d_morpheus_emblem(1.25, 80, 40, &p);
+    assert_eq!(emblem.len(), welcome_emblem_rows(40));
+    let total_spans: usize = emblem.iter().map(|l| l.spans.len()).sum();
+    assert!(
+        total_spans < 350,
+        "coalesced emblem must emit far fewer spans than 76*28=2128, got {total_spans}"
+    );
+    assert!(
+        emblem.iter().any(|l| l.spans.is_empty()),
+        "completely blank rows should emit zero-span Line::default()"
+    );
+}
+
+#[test]
+fn prev_word_boundary_is_utf8_safe_on_multibyte_whitespace() {
+    let s = "hello\u{00a0}world";
+    let cut = prev_word_boundary(s);
+    assert!(s.is_char_boundary(cut));
+    assert_eq!(&s[cut..], "world");
+
+    let s2 = "alpha\u{3000}beta";
+    let cut2 = prev_word_boundary(s2);
+    assert!(s2.is_char_boundary(cut2));
+    assert_eq!(&s2[cut2..], "beta");
+}
+
+
+#[test]
+fn grapheme_widths_collapse_joined_emoji_and_keycaps() {
+    assert_eq!(str_display_width("👨‍👩‍👧‍👦"), 2);
+    assert_eq!(str_display_width("👍🏽"), 2);
+    assert_eq!(str_display_width("🇺🇸"), 2);
+    assert_eq!(str_display_width("1️⃣"), 2);
+    assert_eq!(str_display_width("👨‍👩‍👧‍👦x"), 3);
+
+    let family = "👨‍👩‍👧‍👦";
+    assert_eq!(display_col_to_byte(&format!("{family}x"), 2), family.len());
+    let lines = layout_input(&format!("{family}x"), 2);
+    assert_eq!(lines.len(), 2, "family occupies one 2-col cell, x wraps");
+    assert_eq!(lines[0].text, family);
+}
+#[test]
+fn wrapped_line_count_matches_ratatui_for_whitespace_only_lines() {
+    for raw in ["", "   ", "          ", "  hello  ", "a\tb"] {
+        let line = vec![Line::from(raw)];
+        let expected = Paragraph::new(line.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(10);
+        assert_eq!(
+            wrapped_line_count(&line, 10),
+            expected,
+            "mismatch for {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn incremental_live_markdown_matches_full_render() {
+    let p = TuiPalette::morpheus();
+    let full = "# Heading\n\nSome **bold** and `code` text.\n- item 1\n- item 2\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n> quote line\ntrailing partial";
+
+    let mut complete_lines = Vec::new();
+    let mut parsed_bytes = 0usize;
+    let mut in_code = false;
+    let mut tail_line: Option<Line<'static>> = None;
+
+    // Feed in small irregular chunks (including mid-line and multi-line chunks),
+    // mirroring `update_live_markdown_cache`.
+    let mut acc = String::new();
+    for chunk in full.as_bytes().chunks(7) {
+        acc.push_str(std::str::from_utf8(chunk).unwrap());
+        let remainder = &acc[parsed_bytes..];
+        let mut cursor = 0usize;
+        while let Some(nl_rel) = remainder[cursor..].find('\n') {
+            let line_end = cursor + nl_rel;
+            let raw = remainder[cursor..line_end].trim_end_matches('\r');
+            render_markdown_line(&mut complete_lines, &mut in_code, raw, &p);
+            cursor = line_end + 1;
+        }
+        parsed_bytes += cursor;
+        let tail = remainder[cursor..].trim_end_matches('\r');
+        if tail.is_empty() {
+            tail_line = None;
+        } else {
+            let mut tmp_in_code = in_code;
+            let mut tmp_lines = Vec::with_capacity(1);
+            render_markdown_line(&mut tmp_lines, &mut tmp_in_code, tail, &p);
+            tail_line = tmp_lines.into_iter().next();
+        }
+    }
+    if let Some(tail) = tail_line {
+        complete_lines.push(tail);
+    }
+
+    let mut expected = Vec::new();
+    render_markdown(&mut expected, full, &p);
+    assert_eq!(complete_lines, expected);
+}
+
+#[test]
+fn orchestrator_team_slots_and_delegation_state_update_cleanly() {
+    let mut team = OrchestratorTeam::default();
+    assert_eq!(team.configured_count(), 0);
+    assert!(!team.delegation_active());
+    assert!(team.settings_summary().contains("defaults"));
+
+    let sup = RoleBinding {
+        harness: "agy".into(),
+        model: "gemini-4-neon".into(),
+        model_tier: "frontier".into(),
+        provider: None,
+    };
+    team.set(TeamSlot::Supervisor, Some(sup));
+    assert_eq!(team.configured_count(), 1);
+    assert!(!team.delegation_active());
+    assert!(team.settings_summary().contains("supervisor only"));
+
+    let imp = RoleBinding {
+        harness: "codex".into(),
+        model: "gpt-5.4".into(),
+        model_tier: "frontier".into(),
+        provider: None,
+    };
+    team.set(TeamSlot::Implementer, Some(imp));
+    assert_eq!(team.configured_count(), 2);
+    assert!(team.delegation_active());
+    assert!(team.settings_summary().contains("2/3"));
+
+    team.set(TeamSlot::Implementer, None);
+    assert_eq!(team.configured_count(), 1);
+    assert!(!team.delegation_active());
+}
+
+#[test]
+fn dispatch_config_prefers_team_bindings_and_falls_back_to_profiles() {
+    use morpheus_runtime::profiles::default_profiles;
+
+    let profiles = default_profiles();
+    let workspace =
+        std::env::temp_dir().join(format!("morpheus-dispatch-config-{}", new_req_id()));
+    std::fs::create_dir_all(&workspace).unwrap();
+    let team = OrchestratorTeam {
+        implementer: Some(RoleBinding {
+            harness: "codex".into(),
+            model: "gpt-5.4".into(),
+            model_tier: "frontier".into(),
+            provider: Some("openai".into()),
+        }),
+        ..Default::default()
+    };
+
+    let config = dispatch_config_for_team(
+        &team,
+        &profiles,
+        "main",
+        PermissionPosture::Ask,
+        &workspace,
+        None,
+    );
+    let implementer = config.implementer.as_ref().expect("implementer target");
+    assert_eq!(implementer.harness, "codex");
+    assert_eq!(implementer.model, "gpt-5.4");
+    assert_eq!(implementer.provider.as_deref(), Some("openai"));
+
+    let reviewer = config.reviewer.as_ref().expect("reviewer fallback");
+    assert_eq!(reviewer.harness, "claude");
+    assert_eq!(reviewer.model, "claude-opus-5-5");
+    assert_eq!(config.tab, "main");
+    assert_eq!(config.permission, Some(PermissionPosture::Ask));
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+
+
+
+
+#[test]
+fn raw_transcript_is_bounded_and_archives_into_one_marker() {
+    let dir = std::env::temp_dir().join(format!("morpheus-transcript-bound-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state =
+        TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+    for index in 0..(MAX_TRANSCRIPT_ENTRIES + 300) {
+        state.push_entry(EntryKind::System {
+            title: format!("note {index}"),
+            body: "body".into(),
+            tone: SystemTone::Accent,
+        });
+    }
+    assert!(
+        state.entries.len() <= MAX_TRANSCRIPT_ENTRIES,
+        "in-memory history is bounded: {}",
+        state.entries.len()
+    );
+    assert!(state.archived_turns > 0);
+    assert_eq!(state.rendered_entries.len(), state.entries.len());
+    assert_eq!(state.rendered_entry_heights.len(), state.entries.len());
+    assert!(
+        state.transcript_bytes <= COMPACT_TRANSCRIPT_BYTES + 512,
+        "byte budget respected: {}",
+        state.transcript_bytes
+    );
+    match &state.entries[0] {
+        EntryKind::System { title, body, .. } => {
+            assert_eq!(title, "history archived");
+            assert!(body.contains("earlier turns released from memory"));
+        }
+        other => panic!("expected archive marker, got {other:?}"),
+    }
+
+    // A reader scrolled up is never compacted underneath.
+    state.auto_scroll = false;
+    let before = state.entries.len();
+    for index in 0..100 {
+        state.push_entry(EntryKind::System {
+            title: format!("extra {index}"),
+            body: "body".into(),
+            tone: SystemTone::Accent,
+        });
+    }
+    assert!(state.entries.len() > before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn render_cache_keeps_the_tail_and_measures_evicted_entries() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let dir = std::env::temp_dir().join(format!("morpheus-render-cache-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state =
+        TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+    for index in 0..260 {
+        state.push_entry(EntryKind::System {
+            title: format!("note {index}"),
+            body: "body text".into(),
+            tone: SystemTone::Accent,
+        });
+    }
+    assert!(
+        state.rendered_entries[0].is_none(),
+        "old rendered lines are evicted from RAM"
+    );
+    assert!(
+        state.rendered_entries[259].is_some(),
+        "the recent tail stays rendered"
+    );
+
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+    let measured_width = state.rendered_entry_heights[0].0;
+    assert!(measured_width > 0);
+    assert!(state
+        .rendered_entry_heights
+        .iter()
+        .all(|(w, _)| *w == measured_width));
+    assert!(
+        state.rendered_entry_heights[0].1 > 0,
+        "evicted entries keep a measured scroll height"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn switch_handoff_queues_recent_turns_and_survives_a_retry() {
+    let dir = std::env::temp_dir().join(format!("morpheus-switch-handoff-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state =
+        TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+    state.entries.push(EntryKind::User {
+        text: "fix the parser bug".into(),
+    });
+    state.entries.push(EntryKind::Assistant {
+        harness: "reasonix".into(),
+        text: "I found the tokenizer edge case.".into(),
+        tools: Vec::new(),
+        footer: String::new(),
+    });
+    // Simulate restored history: no last_prompt, but entries exist.
+    state.last_prompt = None;
+
+    let note = state.queue_switch_handoff(&engine, "reasonix", "claude");
+    assert!(note.contains("verbatim msgs"), "note: {note}");
+    let block = state
+        .resumed_context
+        .clone()
+        .expect("switch queues a handoff block");
+    assert!(block.contains("[MORPHEUS HANDOFF"));
+    assert!(block.contains("fix the parser bug"));
+    assert!(block.contains("tokenizer edge case"));
+    assert!(block.contains("packet reference:"));
+
+    // A dry-run/refused turn must put the block back for the next prompt.
+    state.pending_handoff = state.resumed_context.take();
+    assert!(state.resumed_context.is_none());
+    state.restore_pending_handoff();
+    assert!(state.resumed_context.is_some());
+
+    // Resuming a different session clears every pending artifact.
+    state.pending_handoff = state.resumed_context.take();
+    state.last_prompt = Some("stale".into());
+    state.reset_pending_session_context();
+    assert!(state.resumed_context.is_none());
+    assert!(state.pending_handoff.is_none());
+    assert!(state.last_prompt.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn recalled_multiline_history_moves_between_lines_before_older_entries() {
+    let dir = std::env::temp_dir().join(format!("morpheus-history-lines-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state =
+        TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+    state.composer_wrap_width = 40;
+    state.history = vec!["older".into(), "one\ntwo".into()];
+
+    state.history_up();
+    assert_eq!(state.input, "one\ntwo");
+    state.move_up();
+    assert_eq!(state.input, "one\ntwo", "Up stays inside the recalled entry");
+    assert!(state.cursor < state.input.len());
+    state.move_up();
+    assert_eq!(state.input, "older", "Up at the first line browses history");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn slash_arguments_submit_and_help_lists_keys() {
+    let dir = std::env::temp_dir().join(format!("morpheus-slash-args-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state =
+        TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+
+    state.input = "/model opus".into();
+    state.cursor = state.input.len();
+    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let picker = state.model_picker.as_ref().expect("model picker opens");
+    assert_eq!(picker.query, "opus", "arguments reach the picker query");
+
+    state.model_picker = None;
+    state.input.clear();
+    state.handle_slash("help");
+    let help = state
+        .entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            EntryKind::System { title, body, .. } if title == "commands & keys" => {
+                Some(body.clone())
+            }
+            _ => None,
+        })
+        .expect("help entry");
+    assert!(help.contains("KEYS"));
+    assert!(help.contains("Ctrl+G team"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn composer_ignores_unbound_chords_and_preserves_a_normal_draft_on_esc() {
+    let dir = std::env::temp_dir().join(format!("morpheus-input-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state =
+        TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+
+    // Unbound Ctrl/Alt chords must not type their letter into the composer.
+    state.input.clear();
+    state.cursor = 0;
+    handle_key(&mut state, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    handle_key(&mut state, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+    assert_eq!(state.input, "");
+    handle_key(&mut state, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(state.input, "x");
+
+    // Ctrl+Backspace / Ctrl+Delete remove words.
+    state.input = "alpha beta gamma".into();
+    state.cursor = 6;
+    handle_key(&mut state, KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+    assert_eq!(state.input, "alpha gamma");
+    state.cursor = 6;
+    handle_key(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+    assert_eq!(state.input, "gamma");
+
+    // Esc preserves a real draft but still dismisses a slash palette.
+    state.input = "please refactor the parser".into();
+    state.cursor = state.input.len();
+    state.role_toast = None;
+    handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(state.input, "please refactor the parser");
+    state.input = "/mod".into();
+    state.cursor = 4;
+    handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(state.input.is_empty());
+
+    // Tabs are inserted as spaces so the display matches what is sent.
+    state.input.clear();
+    state.cursor = 0;
+    state.insert_char('\t');
+    assert_eq!(state.input, "    ");
+
+    // A single Ctrl+C with a draft warns instead of quitting.
+    state.input = "unsent work".into();
+    state.cursor = state.input.len();
+    state.should_quit = false;
+    handle_key(&mut state, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(!state.should_quit);
+    assert_eq!(state.input, "unsent work");
+    handle_key(&mut state, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(state.should_quit);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn orchestrator_role_integrates_team_strip_modal_shortcuts_and_role_cmd() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let dir = std::env::temp_dir().join(format!("morpheus-orch-ux-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state =
+        TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+    state.orchestrator_team = OrchestratorTeam::default();
+    state.role_models.remove("orchestrator");
+
+    // 1. Ctrl+G opens TeamModal; 1/2/3/Tab navigate slots; Ctrl+G toggles it closed.
+    handle_key(&mut state, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    assert!(state.team_modal.is_some());
+    assert_eq!(state.team_modal.as_ref().unwrap().selected, 0);
+    handle_key(&mut state, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    assert_eq!(state.team_modal.as_ref().unwrap().selected, 2);
+    handle_key(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(state.team_modal.as_ref().unwrap().selected, 0);
+    handle_key(&mut state, KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert_eq!(state.team_modal.as_ref().unwrap().selected, 1);
+    handle_key(&mut state, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    assert!(state.team_modal.is_none());
+
+    // 2. Tab cycling from free -> orchestrator does NOT trap the user in a modal,
+    // clears role_toast so the persistent team strip shows immediately, and lets
+    // another Tab move cleanly to implementer.
+    assert_eq!(state.role, "free");
+    handle_key(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(state.role, "orchestrator");
+    assert_eq!(
+        state.harness, "morpheus",
+        "orchestrator must fall back to the profile's built-in harness"
+    );
+    assert!(state.team_modal.is_none());
+    assert!(state.role_toast.is_none());
+
+    // 3. Drawing while in orchestrator renders the clickable persistent team strip
+    // with per-slot hit targets; clicking the reviewer chip opens TeamModal on Reviewer.
+    let backend = TestBackend::new(120, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| draw(frame, &mut state))
+        .expect("render orchestrator frame");
+    let rev_rect = state
+        .hit_map
+        .orchestrator_strip_slots
+        .iter()
+        .find_map(|(r, slot)| (*slot == Some(TeamSlot::Reviewer)).then_some(*r))
+        .expect("orchestrator strip must expose clickable reviewer slot");
+    let click = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: rev_rect.x,
+        row: rev_rect.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(handle_mouse(&mut state, click));
+    assert_eq!(
+        state.team_modal.as_ref().map(|m| m.selected),
+        Some(TeamSlot::Reviewer.index())
+    );
+    handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(state.team_modal.is_none());
+
+    // Second Tab continues past orchestrator to implementer cleanly.
+    handle_key(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(state.role, "implementer");
+
+    // 4. Explicit `/role orchestrator` with unset team auto-opens TeamModal.
+    state.handle_slash("role orchestrator");
+    assert_eq!(state.role, "orchestrator");
+    assert!(
+        state.team_modal.is_some(),
+        "/role orchestrator with solo/unset team should open TeamModal immediately"
+    );
+    state.team_modal = None;
+
+    // Once delegation is configured, `/role orchestrator` does not pop the modal.
+    state.role = "free".into();
+    state.orchestrator_team.implementer = Some(RoleBinding {
+        harness: "reasonix".into(),
+        model: "deepseek-flash".into(),
+        model_tier: "frontier".into(),
+        provider: None,
+    });
+    state.handle_slash("role orchestrator");
+    assert_eq!(state.role, "orchestrator");
+    assert!(state.team_modal.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_index_refresh_discovers_newly_created_morpheus_tab() {
+    let dir = std::env::temp_dir().join(format!("morpheus-idx-refresh-{}", new_req_id()));
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let host = "testhost";
+
+    let main_ledger = logs.join(format!("{host}-main.jsonl"));
+    std::fs::write(
+        &main_ledger,
+        "{\"seq\":1,\"recorded_at_unix_ms\":1000,\"kind\":\"RequestShaped\",\"request_id\":\"req_1\",\"harness\":\"agy\"}\n",
+    )
+    .unwrap();
+
+    let mut index = SessionIndex::start(&dir, host);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while index.scanning && Instant::now() < deadline {
+        index.poll(true);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        index
+            .sessions
+            .iter()
+            .any(|s| s.source == SessionSource::MorpheusTab && s.id == "main"),
+        "initial scan should discover main tab"
+    );
+
+    let new_ledger = logs.join(format!("{host}-tab-fresh.jsonl"));
+    std::fs::write(
+        &new_ledger,
+        "{\"seq\":1,\"recorded_at_unix_ms\":2000,\"kind\":\"RequestShaped\",\"request_id\":\"req_2\",\"harness\":\"agy\"}\n",
+    )
+    .unwrap();
+
+    index.refresh(&dir, host);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while index.scanning && Instant::now() < deadline {
+        index.poll(true);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        index
+            .sessions
+            .iter()
+            .any(|s| s.source == SessionSource::MorpheusTab && s.id == "tab-fresh"),
+        "refresh() must discover tabs created after startup without restarting Morpheus"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn handoff_messages_keep_last_five_turns_including_replayed_history() {
+    let mut entries: Vec<EntryKind> = (0..7)
+        .map(|i| {
+            if i % 2 == 0 {
+                EntryKind::User {
+                    text: format!("user {i}"),
+                }
+            } else {
+                EntryKind::Assistant {
+                    harness: "agy".into(),
+                    text: format!("assistant {i}"),
+                    tools: Vec::new(),
+                    footer: String::new(),
+                }
+            }
+        })
+        .collect();
+    entries.push(EntryKind::ReplayedUser {
+        text: "replayed question".into(),
+        in_handoff: false,
+    });
+    entries.push(EntryKind::System {
+        title: "note".into(),
+        body: "system text is not a conversation turn".into(),
+        tone: SystemTone::Accent,
+    });
+
+    let messages = handoff_messages_from_entries(&entries);
+    let texts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "assistant 3",
+            "user 4",
+            "assistant 5",
+            "user 6",
+            "replayed question",
+        ]
+    );
+    assert_eq!(messages.len(), 5, "system entries are skipped");
+    assert_eq!(messages.last().unwrap().role, "user");
+    assert_eq!(messages[0].role, "assistant (agy)");
+    assert_eq!(messages[1].role, "user");
+}
+
+#[test]
+fn osc52_sequence_formats_plain_tmux_and_rejects_oversized() {
+    let plain = osc52_sequence("hello", false).unwrap();
+    assert_eq!(plain, "\x1b]52;c;aGVsbG8=\x07");
+
+    let tmux = osc52_sequence("hello", true).unwrap();
+    assert_eq!(tmux, "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\");
+
+    let huge = "a".repeat(MAX_OSC52_RAW_BYTES + 1);
+    assert!(osc52_sequence(&huge, false).is_err());
+
+    assert_eq!(clipboard_commands(false, true)[0].0, "pbcopy");
+    assert_eq!(clipboard_commands(true, false)[0].0, "wl-copy");
+    assert_eq!(clipboard_commands(false, false)[0].0, "xclip");
+}

@@ -4,40 +4,38 @@
 
 <p align="center">
   <a href="https://github.com/ARelaxedScholar/morpheus/actions/workflows/ci.yml"><img src="https://github.com/ARelaxedScholar/morpheus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="morpheus-core/spec.edw.lock.json"><img src="https://img.shields.io/badge/Verus-Formally%20Verified-2dd4bf?style=flat&logo=rust" alt="Verus Formally Verified" /></a>
-  <a href="https://github.com/ARelaxedScholar/edelweiss"><img src="https://img.shields.io/badge/Edelweiss-v0.3.0%20(0%20assume%20%C2%B7%200%20unsafe)-34d399?style=flat" alt="Edelweiss Verified" /></a>
   <a href="flake.nix"><img src="https://img.shields.io/badge/NixOS-Flake-7aa2f7?style=flat&logo=nixos" alt="NixOS Flake" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a78bfa?style=flat" alt="MIT License" /></a>
 </p>
 
 # Morpheus
 
-**The Pareto-optimal harness that learns with you.**
+**The terminal-first control plane for every coding harness.**
 
-Morpheus is two things in one fast terminal UI:
+One fast native Rust binary (~12 MB, ~4 ms CLI startup, zero Electron, zero telemetry) that runs anywhere you have a shell (local terminal, `tmux`, Neovim `:terminal`, SSH, NixOS):
 
-1. **A standalone agent harness** with a lean 4-tool loop (`read`, `write`, `edit`, `bash`) and an optional `/freehand` bash-only mode for minimal token overhead.
-2. **A single control pane over every harness you already use**: Claude Code, Codex, OpenCode, Pi, Reasonix, and Antigravity (`agy`).
+1. **A unified terminal pane that absorbs your existing setup**: models, sessions, auth, skills, MCP servers, and project rules across Claude Code, Codex, OpenCode, Pi, Reasonix, and Antigravity (`agy`).
+2. **A standalone built-in coding agent** with a lean 4-tool loop (`read`, `write`, `edit`, `bash`), BYOK providers, and an optional `/freehand` bash-only mode with zero external installs required.
 
-Switch models and harnesses mid-conversation with `Ctrl+P`, resume conversations from any harness with `/resume`, keep an append-only tamper-evident log of every turn, and enforce role boundaries with a small formally verified Rust core.
+Switch models and harnesses mid-conversation with `Ctrl+P`, resume conversations from any harness with `/resume`, inspect and roll back agent edits with `/diff`, `/undo`, and `/worktree`, and script multi-agent roles from bash with `--json`.
 
 ---
 
-## Why "Pareto-optimal"?
+## Why Terminal-First?
 
-Two reasons: one structural, one empirical.
+GUI control planes are great when you want a desktop or mobile inbox. Morpheus is built for engineers who live in the terminal and want none of the Electron overhead:
 
-**1. Structurally, `/naked` mode makes it impossible to do worse.**
-If Morpheus's default context shaping or policy layer ever underperforms your bare harness on a task, run `/naked on`. Morpheus steps out of the way: `/resume` attaches directly to the underlying harness's native session, and switching harnesses dumps your full conversation verbatim into the next one. You get the bare harness experience while keeping one unified UI, `Ctrl+P` switching, live streaming, and your audit log.
-
-**2. Morpheus improves whenever any other harness improves.**
-Instead of forcing you to abandon Claude Code, Codex, OpenCode, Pi, Reasonix, or `agy`, Morpheus absorbs them. You keep your existing subscriptions, local model configs, and favorite tools without juggling five terminal tabs. And when you want maximum token efficiency with zero external installs, Morpheus's built-in loop gives you the 4-tool surface or `/freehand` bash-only collapse.
+- **Instant and tiny:** single Rust binary (~12 MB, ~4.8 MB tarball), lazy transcript rendering, bounded memory, zero Node/Chromium daemon, zero telemetry. Runs over SSH and inside `tmux` with OSC 52 clipboard passthrough, `Ctrl+Z`/`fg`, and inline `!<cmd>` streaming shell.
+- **Absorbs everything you already configured:** open Morpheus in a repo and it immediately picks up your local harness model catalogs, foreign conversation sessions (`/resume`), PTY login/logout (`/auth`), Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and workspace instruction files (`/rules`).
+- **Git safety without leaving the terminal:** automatic per-turn lightweight Git checkpoints (stored under `refs/morpheus/checkpoints/*` without touching `HEAD`, `.git/index`, or `git stash`), reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
+- **No downside with `/naked`:** if Morpheus's default context shaping or policy layer ever gets in the way, run `/naked on` to attach straight to native harness sessions and pass full verbatim history on hotswaps.
+- **Scriptable UNIX primitive:** every core operation works headlessly with `--json` (`morpheus run`, `swap`, `verify`, `ledger`, `mcp`, `models`, `trust`).
 
 ---
 
 ## Supported Harnesses
 
-Morpheus auto-discovers models from your local configs (`reasonix`, `pi`, `opencode`, plus curated presets and BYOK) and shows honestly how each harness executes:
+Morpheus auto-discovers models from your local configs (`reasonix`, `pi`, `opencode`, `claude`, `codex`, `agy`, plus BYOK presets) and shows honestly how each harness executes:
 
 | Harness | Mode | Live Streaming | Multi-turn | Thinking Effort |
 |---|---|---|---|---|
@@ -51,23 +49,26 @@ Morpheus auto-discovers models from your local configs (`reasonix`, `pi`, `openc
 
 ---
 
-## Cross-harness skills
+## Terminal Git Safety
 
-Morpheus discovers Agent Skills from every harness root — `~/.agents/skills`,
-`~/.claude/skills`, `~/.pi/agent/skills` (including flat `*.md` skills),
-`~/.gemini/antigravity-cli/skills`, plugin skill dirs, and the workspace's
-`.agents/skills` / `.claude/skills`. `/skills [query]` lists them by name,
-source harness, and description.
+Morpheus keeps your working tree safe without requiring a desktop GUI:
 
-The built-in `morpheus` harness can use a skill that belongs to another
-harness: `list_skills` returns the catalog and `load_skill(name)` returns the
-`SKILL.md` body (frontmatter parsed, block descriptions included). The `skills`
-toolset is enabled for the default orchestrator, implementer, reviewer, and
-free roles; it is read-only and collapses away under Freehand.
+- **Per-turn checkpoints:** before each non-read-only agent turn inside a Git repo, Morpheus snapshots tracked edits, deletions, and untracked non-ignored files using a temporary `GIT_INDEX_FILE` and pins the tree under `refs/morpheus/checkpoints/<tab>/*`. Your `HEAD`, `.git/index`, `git stash`, and `.gitignore`'d build artifacts are never touched.
+- **`/diff [staged|stat|checkpoint [n]|<ref>]`:** colorized unified diff right in the scrollable transcript.
+- **`/undo [list|<n|sha>]`:** restores your working tree cleanly to any checkpoint and automatically saves a `pre-undo` safety checkpoint first so `/undo` itself is reversible.
+- **`/worktree [list|new <name> [base]|switch <name|main>|remove <name> [--force]]`:** spin up an isolated Git worktree branch (`morpheus/<name>`) under your Morpheus state directory and switch the active tab into it in one command.
 
-Native harnesses keep their own skill roots, but `/skills use <name>` queues the
-selected skill body as a prompt block for the next turn, including when that
-turn is dispatched to a native CLI or ACP harness.
+---
+
+## Cross-harness skills & project rules
+
+Morpheus discovers Agent Skills from every harness root (`~/.agents/skills`, `~/.claude/skills`, `~/.pi/agent/skills` including flat `*.md` skills, `~/.gemini/antigravity-cli/skills`, plugin skill dirs, and workspace `.agents/skills` / `.claude/skills`). `/skills [query]` lists them by name, source harness, and description.
+
+The built-in `morpheus` harness can use a skill that belongs to another harness: `list_skills` returns the catalog and `load_skill(name)` returns the `SKILL.md` body. The `skills` toolset is enabled for the default orchestrator, implementer, reviewer, and free roles; it is read-only and collapses away under Freehand.
+
+Native harnesses keep their own skill roots, but `/skills use <name>` queues the selected skill body as a prompt block for the next turn, including when that turn is dispatched to a native CLI or ACP harness.
+
+**Project instruction files (`/rules`):** Morpheus also discovers `AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, and `.cursorrules` (deduplicated by SHA-256, symlink-contained inside the workspace). For trusted workspaces (`morpheus trust`), they are automatically absorbed into the built-in `morpheus` system prompt (skipped under `/freehand`) and shown in the `Ctrl+I` inspector.
 
 ---
 
@@ -154,6 +155,7 @@ choose a program or grant authority is ignored until you trust the workspace:
 - `.morpheus/plugins/*.toml` (hooks, filters, and tools)
 - `.morpheus/harnesses/*.toml`
 - workspace MCP declarations (`.morpheus/mcp.toml`, `.mcp.json`, and harness-specific workspace configs)
+- workspace project instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.github/copilot-instructions.md`)
 - `profiles/*.toml` and `.morpheus/profiles/*.toml`
 
 ```sh
@@ -243,9 +245,10 @@ morpheus
 | Start a fresh conversation tab (resets context & warm ACP) | `/new` (or `/new <name>`) |
 | Fork, browse, or rewind conversation branches | `/fork [name]`, `/tree [phrase]` (full history incl. resumed turns & tool calls; type or pass a phrase to fuzzy-find a jump point) |
 | Compact context & reset warm session | `/compact [focus]` |
-| Copy last reply / export transcript / rename tab | `/copy`, `/export [path]`, `/name <name>` |
+| Copy last reply (OSC 52 / `pbcopy` / `wl-copy` / `xclip`) / export / rename | `/copy`, `/export [path]`, `/name <name>` |
+| Colorized git diff / reversible checkpoint undo / isolated worktrees | `/diff`, `/undo [list]`, `/worktree [new|switch|remove]` |
 | Interactive settings editor / harness auth login | `/settings`, `/login [harness]` |
-| List, inspect, import, or call MCP servers from every harness | `/mcp` (`/mcp tools`, `/mcp import <name>`) |
+| List or borrow skills / inspect project rules / manage MCP servers | `/skills`, `/rules`, `/mcp` |
 | Hot-reload profiles, tiers, themes, and model catalog | `/reload` |
 | Resume a session from Morpheus, `agy`, `pi`, `claude`, `codex`, `reasonix` | `/resume` (`Tab` filters by source) |
 | Toggle naked mode (full-context hotswap + native session reuse) | `/naked` (`/naked on`, `/naked off`, `/naked archive`) |
@@ -293,21 +296,19 @@ still come from `<workspace>/profiles/*.toml` and
 
 ---
 
-## Architecture & Formal Verification
+## Architecture & Policy Kernel
 
-Morpheus follows a strict **functional core, imperative shell** split:
+Morpheus separates a small, pure policy kernel from the imperative Rust runtime and TUI:
 
 ```
-morpheus-cli      Terminal UI and CLI commands (unverified)
+morpheus-cli      Terminal UI and CLI commands (unverified, ~24k LOC)
       |
-morpheus-runtime  I/O, ledger, adapters, ACP/CLI runners, memory (unverified)
+morpheus-runtime  I/O, ledger, adapters, MCP, skills, Git safety (unverified, ~29k LOC)
       |
-morpheus-core     Pure policy engine (Verus-verified via Edelweiss)
+morpheus-core     Small pure policy kernel (Verus-checked via Edelweiss, ~1.6k LOC)
 ```
 
-`morpheus-core` contains the entire policy surface ([morpheus-core/src/spec.rs](morpheus-core/src/spec.rs), pinned by [morpheus-core/spec.edw.lock.json](morpheus-core/spec.edw.lock.json)) and is checked in CI on every push using Verus `0.2026.12.06.d8ac11a` with **zero `assume`**, **zero `admit`**, **zero `unsafe`**, and **zero lint escapes**.
-
-What the proofs guarantee:
+`morpheus-core` ([morpheus-core/src/spec.rs](morpheus-core/src/spec.rs), pinned by [morpheus-core/spec.edw.lock.json](morpheus-core/spec.edw.lock.json)) is checked in CI with Verus and Edelweiss (zero `assume`, zero `admit`, zero `unsafe`). It covers five pure state-machine invariants:
 
 - **No privilege escalation:** child role permissions (`grant.rs`) can only narrow parent permissions, never widen them.
 - **Deterministic refusals:** every policy check (`sight.rs`) is total and returns from a closed 9-code vocabulary (stale epoch, fuel exhausted, unsupported harness flag, lower-tier freehand crossover, unbound handle, etc.).
@@ -315,9 +316,9 @@ What the proofs guarantee:
 - **Verified-only promotion:** checkpoint states (`mark.rs`) only reach verified status through a passing deterministic verifier, never narrative output.
 - **Structured-only boundaries:** when a role requires machine-readable output (`barricade.rs`), prose is refused at the edge.
 
-### Explicitly Outside the Proof (TCB)
+### Scope & TCB Boundary
 
-To stay honest about what formal verification covers: `morpheus-runtime`, `morpheus-cli`, HTTP/subprocess/filesystem/SQLite I/O, token-count heuristics, the Verus/Z3/Edelweiss toolchain, and the OS are **outside** the verified core.
+Be clear about what formal verification does and does not prove: the vast majority of Morpheus (`morpheus-runtime`, `morpheus-cli`, HTTP/subprocess/filesystem/SQLite/Git I/O, terminal rendering, token heuristics, the Verus/Z3/Edelweiss toolchain, and the OS) sits **outside** the verified core and is defended by unit tests, integration tests, explicit workspace trust, and clippy (`-D warnings`).
 
 ---
 
