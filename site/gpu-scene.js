@@ -426,10 +426,11 @@ struct Projected {
 fn project3(p: vec3f) -> Projected {
   var q = p;
   q.y -= DU.cam.z * 0.10;
-  let pivot = vec3f(0.0, -0.22, 0.08);
-  let rel = q - pivot;
   let yaw = DU.cam.x + sin(DU.res.w * 0.30) * 0.022;
   let pitch = DU.cam.y + DU.cam.z * 0.08;
+  let pivZ = mix(0.08, -0.44, smoothstep(0.0, 0.45, -yaw));
+  let pivot = vec3f(0.0, -0.22, pivZ);
+  let rel = q - pivot;
   let cy = cos(yaw);
   let sy = sin(yaw);
   let cp = cos(pitch);
@@ -473,10 +474,11 @@ fn vs_hand(
   p += n * breathe;
   p.y += sin(t * 0.65) * 0.012 - DU.cam.z * 0.18;
 
-  let pivot = vec3f(0.0, -0.22, 0.08);
-  let rel = p - pivot;
   let yaw = DU.cam.x + sin(t * 0.30) * 0.022;
   let pitch = DU.cam.y + DU.cam.z * 0.08;
+  let pivZ = mix(0.08, -0.44, smoothstep(0.0, 0.45, -yaw));
+  let pivot = vec3f(0.0, -0.22, pivZ);
+  let rel = p - pivot;
   let cy = cos(yaw);
   let sy = sin(yaw);
   let cp = cos(pitch);

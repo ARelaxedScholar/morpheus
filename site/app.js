@@ -321,42 +321,6 @@
     ];
   }
 
-  // Exact 3D projection matching `handVS` (WebGL) and `vs_hand` (WebGPU) so
-  // the entity's torso, head, eyes, and dynamic forearm stay mathematically
-  // locked to the 3D hand's wrist `(0.038, -0.957, -0.089)` at every angle.
-  function projectHero3D(x, y, z, w, h, camYaw, camPitch, scroll, t) {
-    const aspect = w / Math.max(1, h);
-    const py = y + Math.sin(t * 0.65) * 0.012 - scroll * 0.18;
-    const pivotY = -0.22;
-    const pivotZ = 0.08;
-    const rx = x;
-    const ry = py - pivotY;
-    const rz = z - pivotZ;
-    const yaw = camYaw + Math.sin(t * 0.30) * 0.022;
-    const pitch = camPitch + scroll * 0.08;
-    const cy = Math.cos(yaw), sy = Math.sin(yaw);
-    const cp = Math.cos(pitch), sp = Math.sin(pitch);
-    const prx = rx * cy + rz * sy;
-    const pry = ry;
-    const prz = -rx * sy + rz * cy;
-    const p2x = prx;
-    const p2y = pry * cp - prz * sp + pivotY;
-    const p2z = pry * sp + prz * cp + pivotZ;
-    const zView = Math.max(0.4, 2.94 - p2z);
-    const portraitZoom = Math.max(0.52, Math.min(1.0, aspect * 1.12));
-    const fovScale = 1.48 * portraitZoom;
-    const ndcX = (p2x / (zView * aspect)) * fovScale;
-    const tSmooth = Math.max(0, Math.min(1, (aspect - 0.55) / 0.45));
-    const sCurve = tSmooth * tSmooth * (3 - 2 * tSmooth);
-    const ndcY = (p2y / zView) * fovScale + (0.20 + (0.04 - 0.20) * sCurve);
-    return {
-      x: (ndcX * 0.5 + 0.5) * w,
-      y: (0.5 - ndcY * 0.5) * h,
-      z: p2z,
-      scale: (2.55 / zView) * portraitZoom,
-    };
-  }
-
   function computeEntityFrame(w, h, camYaw, camPitch, scroll, t) {
     const aspect = w / h;
     const isPortrait = aspect < 0.78;
@@ -369,35 +333,15 @@
     const pitchS = Math.sin(camPitch + scroll * 0.08);
     const breathY = Math.sin(t * 0.65) * S * 0.0055;
 
-    // Couple torso, face, and tendrils with cohesive 3D depth parallax behind
-    // the hand pivot so orbiting left OR right rotates the whole figure naturally.
-    const torsoNeutral = projectHero3D(0.0, -0.30, -0.58, w, h, 0, 0, 0, 0);
-    const torsoNow = projectHero3D(0.0, -0.30, -0.58, w, h, camYaw, camPitch, scroll, t);
-    const faceNeutral = projectHero3D(0.0, 0.22, -0.44, w, h, 0, 0, 0, 0);
-    const faceNow = projectHero3D(0.0, 0.22, -0.44, w, h, camYaw, camPitch, scroll, t);
-    const bodyDx = torsoNow.x - torsoNeutral.x;
-    const bodyDy = (torsoNow.y - torsoNeutral.y) * 0.65 + breathY;
-    const faceDx = faceNow.x - faceNeutral.x;
-    const faceDy = (faceNow.y - faceNeutral.y) * 0.65 + breathY;
-
-    // Exact 3D-projected arm chain: entity's right shoulder -> elbow -> hand wrist
-    // (`(0.038, -0.957, -0.089)` is the measured wrist centroid of hand-cloud.bin).
-    const shoulder = projectHero3D(-0.56, -0.42, -0.56, w, h, camYaw, camPitch, scroll, t);
-    const elbow = projectHero3D(-0.38, -0.96, -0.34, w, h, camYaw, camPitch, scroll, t);
-    const wrist = projectHero3D(0.038, -0.957, -0.089, w, h, camYaw, camPitch, scroll, t);
-
     return {
       w, h, aspect, isPortrait, S, baseCx, baseCy, scrollShift, yawS, pitchS,
       camYaw, dpr: 1,
-      tendrilDx: bodyDx * 1.45,
-      tendrilDy: bodyDy * 1.15,
-      bodyDx,
-      bodyDy,
-      faceDx,
-      faceDy,
-      shoulder,
-      elbow,
-      wrist,
+      tendrilDx: -yawS * S * 0.145,
+      tendrilDy: -pitchS * S * 0.085 - scrollShift * 0.65 + breathY,
+      bodyDx: -yawS * S * 0.082,
+      bodyDy: -pitchS * S * 0.052 - scrollShift * 0.85 + breathY,
+      faceDx: -yawS * S * 0.030,
+      faceDy: -pitchS * S * 0.022 - scrollShift * 0.88 + breathY,
       glowX: baseCx + yawS * S * 0.045,
       glowY: baseCy + S * (isPortrait ? 0.50 : 0.53) + pitchS * S * 0.04 - scrollShift + breathY,
     };
@@ -678,6 +622,61 @@
     ctx.fillRect(bx - 0.45 * S, by + 0.50 * S, 0.90 * S, 0.56 * S);
     ctx.restore();
 
+    // Feathered reaching forearms curving softly from both flanks into the wrist
+    // (baked once per resize so blur costs 0 per frame).
+    for (const side of [-1, 1]) {
+      const intensity = side === -1 ? 1.0 : 0.72;
+      ctx.save();
+      ctx.filter = `blur(${Math.round(14 * f.dpr)}px)`;
+      ctx.beginPath();
+      ctx.moveTo(bx + side * 0.240 * S, by + 0.560 * S);
+      ctx.bezierCurveTo(
+        bx + side * 0.190 * S, by + 0.675 * S,
+        bx + side * 0.095 * S, by + 0.725 * S,
+        bx + side * 0.010 * S, by + 0.750 * S
+      );
+      ctx.lineTo(bx - side * 0.035 * S, by + 0.775 * S);
+      ctx.bezierCurveTo(
+        bx + side * 0.075 * S, by + 0.805 * S,
+        bx + side * 0.215 * S, by + 0.785 * S,
+        bx + side * 0.295 * S, by + 0.655 * S
+      );
+      ctx.closePath();
+      const armGrad = ctx.createLinearGradient(
+        bx + side * 0.26 * S, by + 0.60 * S,
+        bx - side * 0.02 * S, by + 0.76 * S
+      );
+      armGrad.addColorStop(0.0, `rgba(130, 112, 210, ${(0.04 * intensity).toFixed(3)})`);
+      armGrad.addColorStop(0.45, `rgba(165, 148, 240, ${(0.14 * intensity).toFixed(3)})`);
+      armGrad.addColorStop(0.88, `rgba(206, 194, 255, ${(0.24 * intensity).toFixed(3)})`);
+      armGrad.addColorStop(1.0, `rgba(231, 246, 59, ${(0.08 * intensity).toFixed(3)})`);
+      ctx.fillStyle = armGrad;
+      ctx.fill();
+      ctx.restore();
+
+      ctx.save();
+      ctx.filter = `blur(${Math.round(5 * f.dpr)}px)`;
+      ctx.beginPath();
+      ctx.moveTo(bx + side * 0.235 * S, by + 0.565 * S);
+      ctx.bezierCurveTo(
+        bx + side * 0.185 * S, by + 0.678 * S,
+        bx + side * 0.095 * S, by + 0.730 * S,
+        bx + side * 0.010 * S, by + 0.758 * S
+      );
+      const armRim = ctx.createLinearGradient(
+        bx + side * 0.235 * S, by + 0.565 * S,
+        bx + side * 0.01 * S, by + 0.758 * S
+      );
+      armRim.addColorStop(0.0, "rgba(196, 181, 253, 0.0)");
+      armRim.addColorStop(0.50, `rgba(196, 181, 253, ${(0.16 * intensity).toFixed(3)})`);
+      armRim.addColorStop(0.88, `rgba(224, 214, 255, ${(0.24 * intensity).toFixed(3)})`);
+      armRim.addColorStop(1.0, "rgba(231, 246, 59, 0.0)");
+      ctx.strokeStyle = armRim;
+      ctx.lineWidth = Math.max(2.0, 3.0 * f.dpr);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // Fill Head with pure obsidian core + directional Orb under-chin chiaroscuro shading (NO vector outline!)
     ctx.save();
     drawHeadPath();
@@ -860,60 +859,40 @@
       ctx.arc(px, py, sz, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.restore();
-  }
-
-  // Dynamic 3D-anchored forearm connecting entity shoulder -> elbow -> exact
-  // 3D-projected wrist of the particle hand. Stays physically locked whether
-  // orbiting left, center, or right, with zero per-frame blur cost.
-  function drawDynamicForearm2D(ctx, f) {
-    const { S, shoulder, elbow, wrist } = f;
-    if (!shoulder || !elbow || !wrist) return;
-
-    ctx.save();
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-
-    // Wide atmospheric cloak-sleeve shadow linking shoulder to wrist
-    ctx.beginPath();
-    ctx.moveTo(shoulder.x, shoulder.y);
-    ctx.quadraticCurveTo(elbow.x, elbow.y, wrist.x, wrist.y);
-    ctx.strokeStyle = "rgba(7, 6, 15, 0.78)";
-    ctx.lineWidth = Math.max(16, S * 0.095 * wrist.scale);
-    ctx.stroke();
-
-    // Soft lavender outer glow along the foreshortened forearm
-    ctx.beginPath();
-    ctx.moveTo(shoulder.x, shoulder.y);
-    ctx.quadraticCurveTo(elbow.x, elbow.y, wrist.x, wrist.y);
-    ctx.strokeStyle = "rgba(168, 150, 244, 0.085)";
-    ctx.lineWidth = Math.max(10, S * 0.056 * wrist.scale);
-    ctx.stroke();
-
-    // Upper-edge bounce light curving smoothly into the glowing wrist cup
-    ctx.beginPath();
-    ctx.moveTo(shoulder.x + S * 0.015, shoulder.y - S * 0.018);
-    ctx.quadraticCurveTo(elbow.x + S * 0.010, elbow.y - S * 0.022, wrist.x, wrist.y - S * 0.012);
-    ctx.strokeStyle = "rgba(210, 198, 255, 0.14)";
-    ctx.lineWidth = Math.max(2.0, S * 0.014 * wrist.scale);
-    ctx.stroke();
-
-    // Batched luminous wrist-bridge dust particles anchored dynamically along the curve
-    ctx.globalCompositeOperation = "lighter";
-    ctx.fillStyle = "rgba(202, 190, 255, 0.24)";
-    ctx.beginPath();
-    for (let i = 0; i < 48; i++) {
-      const u = 0.22 + (i / 48) * 0.78;
-      const t1 = 1 - u;
-      const cx = t1 * t1 * shoulder.x + 2 * t1 * u * elbow.x + u * u * wrist.x;
-      const cy = t1 * t1 * shoulder.y + 2 * t1 * u * elbow.y + u * u * wrist.y;
-      const jx = (Math.sin(i * 19.13) * 0.5) * S * (0.040 - u * 0.012);
-      const jy = (Math.cos(i * 31.71) * 0.5) * S * (0.036 - u * 0.010);
-      const sz = 0.75 + u * 0.95;
-      ctx.moveTo(cx + jx + sz, cy + jy);
-      ctx.arc(cx + jx, cy + jy, sz, 0, Math.PI * 2);
+    // Luminous dust bridge dissolving both feathered forearms into the hand wrist
+    for (const side of [-1, 1]) {
+      const count = side === -1 ? 200 : 140;
+      for (let i = 0; i < count; i++) {
+        const u = i / count;
+        const spread = (Math.sin((i + (side > 0 ? 500 : 0)) * 12.9898) * 43758.5453) % 1;
+        const spread2 = (Math.sin((i + (side > 0 ? 500 : 0)) * 78.233) * 19341.123) % 1;
+        const jitter = (spread - Math.floor(spread)) - 0.5;
+        const jitter2 = (spread2 - Math.floor(spread2)) - 0.5;
+        const t1 = 1 - u;
+        const x =
+          t1 * t1 * t1 * (bx + side * 0.250 * S) +
+          3 * t1 * t1 * u * (bx + side * 0.215 * S) +
+          3 * t1 * u * u * (bx + side * 0.105 * S) +
+          u * u * u * (bx + side * 0.005 * S) +
+          jitter * (0.048 + u * 0.032) * S;
+        const y =
+          t1 * t1 * t1 * (by + 0.600 * S) +
+          3 * t1 * t1 * u * (by + 0.735 * S) +
+          3 * t1 * u * u * (by + 0.775 * S) +
+          u * u * u * (by + 0.785 * S) +
+          jitter2 * (0.042 - u * 0.010) * S;
+        const alpha = (0.05 + u * 0.22) * (1 - Math.abs(jitter) * 1.4) * (side === -1 ? 1.0 : 0.72);
+        if (alpha <= 0.02) continue;
+        const sz = (0.65 + u * 0.82) * f.dpr;
+        const r = Math.round(182 + u * 54);
+        const g = Math.round(170 + u * 64);
+        const b = 255;
+        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(x, y, sz, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
-    ctx.fill();
     ctx.restore();
   }
 
@@ -957,7 +936,6 @@
     const f = computeEntityFrame(w, h, camYaw, camPitch, scroll, t);
     drawEntityTendrils2D(ctx, f, t);
     ctx.drawImage(bakedBodyCanvas, f.bodyDx, f.bodyDy);
-    drawDynamicForearm2D(ctx, f);
     ctx.drawImage(bakedEyesCanvas, f.faceDx, f.faceDy);
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
@@ -1445,10 +1423,11 @@
         p.y += sin(uTime * 0.65) * 0.012 - uScroll * 0.18;
 
         // Unified 3D vantage rotation synced with Cosmic Entity & MORPHEUS wordmark
-        vec3 pivot = vec3(0.0, -0.22, 0.08);
-        vec3 rel = p - pivot;
         float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
         float pitch = uTilt.y + uScroll * 0.08;
+        float pivZ = mix(0.08, -0.44, smoothstep(0.0, 0.45, -yaw));
+        vec3 pivot = vec3(0.0, -0.22, pivZ);
+        vec3 rel = p - pivot;
         float cy = cos(yaw), sy = sin(yaw);
         float cp = cos(pitch), sp = sin(pitch);
 
@@ -1551,10 +1530,11 @@
         vec3 p = aPos;
         p.y -= uScroll * 0.10;
 
-        vec3 pivot = vec3(0.0, -0.22, 0.08);
-        vec3 rel = p - pivot;
         float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
         float pitch = uTilt.y + uScroll * 0.08;
+        float pivZ = mix(0.08, -0.44, smoothstep(0.0, 0.45, -yaw));
+        vec3 pivot = vec3(0.0, -0.22, pivZ);
+        vec3 rel = p - pivot;
         float cy = cos(yaw), sy = sin(yaw);
         float cp = cos(pitch), sp = sin(pitch);
 
@@ -1611,10 +1591,11 @@
       void main() {
         vec3 p = aPos;
         p.y -= uScroll * 0.10;
-        vec3 pivot = vec3(0.0, -0.22, 0.08);
-        vec3 rel = p - pivot;
         float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
         float pitch = uTilt.y + uScroll * 0.08;
+        float pivZ = mix(0.08, -0.44, smoothstep(0.0, 0.45, -yaw));
+        vec3 pivot = vec3(0.0, -0.22, pivZ);
+        vec3 rel = p - pivot;
         float cy = cos(yaw), sy = sin(yaw);
         float cp = cos(pitch), sp = sin(pitch);
         vec3 pr = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
