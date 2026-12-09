@@ -66,6 +66,14 @@ const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦
 const LIVE_TOOL_WINDOW: usize = 4;
 const FOLD_TOOL_THRESHOLD: usize = 2;
 
+/// Upper bounds for the in-memory transcript. Older turns are archived out of
+/// RAM once the user is following the bottom of the conversation; the saved
+/// `.jsonl` transcript remains available through `/resume`.
+const MAX_TRANSCRIPT_ENTRIES: usize = 2_000;
+const COMPACT_TRANSCRIPT_ENTRIES: usize = 1_200;
+const MAX_TRANSCRIPT_BYTES: usize = 6 * 1024 * 1024;
+const COMPACT_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
+
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "[name|#]  fuzzy-find models across all harnesses"),
     ("/new", "[name]  start a fresh session / tab (clears context & warm ACP)"),
@@ -835,6 +843,7 @@ impl ModelCatalog {
 struct SavedBranch {
     tab: String,
     entries: Vec<EntryKind>,
+    archived_turns: usize,
 }
 
 struct TreeModal {
@@ -2305,6 +2314,10 @@ struct TuiState {
     adapter_tier: AdapterTier,
     mark: MarkState,
     entries: Vec<EntryKind>,
+    /// Approximate raw bytes held in `entries`, used to bound in-memory history.
+    transcript_bytes: usize,
+    /// Turns dropped from `entries` (displayed as a single archive marker).
+    archived_turns: usize,
     /// Rendered transcript lines. `None` means the entry was evicted from the
     /// cache and will be re-rendered on demand; `Some(vec![])` means it renders
     /// to nothing in the active view.
@@ -2597,6 +2610,8 @@ impl TuiState {
             adapter_tier: spec.tier,
             mark,
             entries: Vec::new(),
+            transcript_bytes: 0,
+            archived_turns: 0,
             rendered_entries: Vec::new(),
             rendered_entry_heights: Vec::new(),
             welcome_rows_cache: None,
@@ -2967,9 +2982,62 @@ impl TuiState {
         let is_user_prompt = matches!(&entry, EntryKind::User { .. });
         self.rendered_entries.push(Some(rendered));
         self.rendered_entry_heights.push((0, 0));
+        self.transcript_bytes = self.transcript_bytes.saturating_add(entry_size(&entry));
         self.entries.push(entry);
         self.trim_render_cache(None);
         self.auto_scroll = follows_new_entry(self.auto_scroll, is_user_prompt);
+        self.compact_transcript_if_needed();
+    }
+
+    /// Bound in-memory history. Only runs while the user is following the
+    /// bottom, so a reader scrolled up never has content yanked away. Dropped
+    /// turns collapse into one marker; the full transcript remains on disk.
+    fn compact_transcript_if_needed(&mut self) {
+        if !self.auto_scroll
+            || (self.entries.len() <= MAX_TRANSCRIPT_ENTRIES
+                && self.transcript_bytes <= MAX_TRANSCRIPT_BYTES)
+        {
+            return;
+        }
+        let marker_present = self.archived_turns > 0;
+        let start = usize::from(marker_present);
+        let mut cut = start;
+        let mut remaining_bytes = self.transcript_bytes;
+        while cut + 1 < self.entries.len()
+            && (self.entries.len() - cut > COMPACT_TRANSCRIPT_ENTRIES
+                || remaining_bytes > COMPACT_TRANSCRIPT_BYTES)
+        {
+            remaining_bytes = remaining_bytes.saturating_sub(entry_size(&self.entries[cut]));
+            cut += 1;
+        }
+        if cut <= start {
+            return;
+        }
+        let dropped = cut - start;
+        self.entries.drain(start..cut);
+        self.rendered_entries.drain(start..cut);
+        self.rendered_entry_heights.drain(start..cut);
+        self.transcript_bytes = self.entries.iter().map(entry_size).sum();
+        self.archived_turns = self.archived_turns.saturating_add(dropped);
+
+        let marker = EntryKind::System {
+            title: "history archived".into(),
+            body: format!(
+                "{} earlier turns released from memory\nthe saved transcript is still available through /resume",
+                self.archived_turns
+            ),
+            tone: SystemTone::Accent,
+        };
+        self.transcript_bytes = self.transcript_bytes.saturating_add(entry_size(&marker));
+        if marker_present {
+            self.entries[0] = marker;
+            self.rendered_entries[0] = None;
+            self.rendered_entry_heights[0] = (0, 0);
+        } else {
+            self.entries.insert(0, marker);
+            self.rendered_entries.insert(0, None);
+            self.rendered_entry_heights.insert(0, (0, 0));
+        }
     }
 
     /// Drop rendered lines for entries far from the viewport (and older than
@@ -3001,6 +3069,7 @@ impl TuiState {
     }
 
     fn rebuild_rendered_entries(&mut self) {
+        self.transcript_bytes = self.entries.iter().map(entry_size).sum();
         self.rendered_entries.clear();
         self.rendered_entry_heights.clear();
         const KEEP_RECENT_ENTRIES: usize = 200;
@@ -3088,6 +3157,8 @@ impl TuiState {
 
     fn clear_entries(&mut self) {
         self.entries.clear();
+        self.transcript_bytes = 0;
+        self.archived_turns = 0;
         self.rendered_entries.clear();
         self.rendered_entry_heights.clear();
         self.resumed_meta = None;
@@ -5043,6 +5114,7 @@ impl TuiState {
                 self.branches.push(SavedBranch {
                     tab: self.tab.clone(),
                     entries: self.entries.clone(),
+                    archived_turns: self.archived_turns,
                 });
                 let old_tab = self.tab.clone();
                 self.tab = fork_tab;
@@ -11514,6 +11586,62 @@ fn native_session_harness(source: &SessionSource) -> Option<&'static str> {
     }
 }
 
+/// Rough in-memory size of one entry's owned text, used for transcript bounds.
+fn entry_size(entry: &EntryKind) -> usize {
+    match entry {
+        EntryKind::User { text } => text.len(),
+        EntryKind::Assistant {
+            harness,
+            text,
+            tools,
+            footer,
+        } => {
+            harness.len()
+                + text.len()
+                + footer.len()
+                + tools
+                    .iter()
+                    .map(|tool| tool.tool.len() + tool.summary.len())
+                    .sum::<usize>()
+        }
+        EntryKind::Refusal { reason, detail, hint, .. } => {
+            reason.len() + detail.len() + hint.len()
+        }
+        EntryKind::System { title, body, .. } => title.len() + body.len(),
+        EntryKind::ReplayedUser { text, .. } => text.len(),
+        EntryKind::ReplayedAssistant {
+            harness,
+            text,
+            tools,
+            footer,
+        } => {
+            harness.len()
+                + text.len()
+                + footer.len()
+                + tools
+                    .iter()
+                    .map(|tool| tool.tool.len() + tool.summary.len())
+                    .sum::<usize>()
+        }
+        EntryKind::ContextBoundary {
+            session_label,
+            mode_label,
+            target_label,
+            wire_summary,
+            file_path,
+            handoff_verbatim,
+            ..
+        } => {
+            session_label.len()
+                + mode_label.len()
+                + target_label.len()
+                + wire_summary.len()
+                + file_path.len()
+                + handoff_verbatim.as_ref().map_or(0, String::len)
+        }
+    }
+}
+
 /// Trailing user/assistant turns for a handoff. Replayed turns are included
 /// deliberately: a handoff is the one place where display-only history is
 /// carried onto the wire, because the receiving agent needs to see what was
@@ -13318,6 +13446,7 @@ fn branch_tree_at(state: &mut TuiState, entry_idx: usize) {
     state.branches.push(SavedBranch {
         tab: state.tab.clone(),
         entries: state.entries.clone(),
+        archived_turns: state.archived_turns,
     });
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -13350,9 +13479,11 @@ fn switch_tree_branch(state: &mut TuiState, branch_idx: usize) {
     state.branches.push(SavedBranch {
         tab: state.tab.clone(),
         entries: state.entries.clone(),
+        archived_turns: state.archived_turns,
     });
     state.tab = target.tab;
     state.entries = target.entries;
+    state.archived_turns = target.archived_turns;
     state.pending_handoff = None;
     state.rebuild_rendered_entries();
     if let Some((dump, _)) = state.build_full_context_dump(&state.harness, &state.harness) {
@@ -16629,6 +16760,7 @@ mod tests {
             entries: vec![EntryKind::User {
                 text: "abandoned path".into(),
             }],
+            archived_turns: 0,
         }];
 
         let rows = build_tree_rows_from(&entries, &branches);
@@ -16740,6 +16872,7 @@ mod tests {
             entries: vec![EntryKind::User {
                 text: "abandoned experiment".into(),
             }],
+            archived_turns: 0,
         }];
         let rows = build_tree_rows_from(&entries, &branches);
 
@@ -18108,6 +18241,64 @@ mod tests {
 
 
 
+
+    #[test]
+    fn raw_transcript_is_bounded_and_archives_into_one_marker() {
+        let dir = std::env::temp_dir().join(format!("morpheus-transcript-bound-{}", new_req_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App {
+            dir: dir.clone(),
+            tab: "main".into(),
+            json: false,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        };
+        let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+        let mut state =
+            TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+        for index in 0..(MAX_TRANSCRIPT_ENTRIES + 300) {
+            state.push_entry(EntryKind::System {
+                title: format!("note {index}"),
+                body: "body".into(),
+                tone: SystemTone::Accent,
+            });
+        }
+        assert!(
+            state.entries.len() <= MAX_TRANSCRIPT_ENTRIES,
+            "in-memory history is bounded: {}",
+            state.entries.len()
+        );
+        assert!(state.archived_turns > 0);
+        assert_eq!(state.rendered_entries.len(), state.entries.len());
+        assert_eq!(state.rendered_entry_heights.len(), state.entries.len());
+        assert!(
+            state.transcript_bytes <= COMPACT_TRANSCRIPT_BYTES + 512,
+            "byte budget respected: {}",
+            state.transcript_bytes
+        );
+        match &state.entries[0] {
+            EntryKind::System { title, body, .. } => {
+                assert_eq!(title, "history archived");
+                assert!(body.contains("earlier turns released from memory"));
+            }
+            other => panic!("expected archive marker, got {other:?}"),
+        }
+
+        // A reader scrolled up is never compacted underneath.
+        state.auto_scroll = false;
+        let before = state.entries.len();
+        for index in 0..100 {
+            state.push_entry(EntryKind::System {
+                title: format!("extra {index}"),
+                body: "body".into(),
+                tone: SystemTone::Accent,
+            });
+        }
+        assert!(state.entries.len() > before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn render_cache_keeps_the_tail_and_measures_evicted_entries() {
         use ratatui::backend::TestBackend;
