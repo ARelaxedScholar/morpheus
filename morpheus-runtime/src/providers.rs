@@ -643,6 +643,15 @@ fn backoff_delay(base: Duration, retry_index: usize) -> Duration {
     base.saturating_mul(multiplier).min(MAX_HTTP_RETRY_DELAY)
 }
 
+/// True when `key` is one of Morpheus's own provider credential variables.
+/// Plugin children have these removed so a repo-authored plugin cannot read
+/// the operator's model API keys.
+pub fn is_provider_secret_env(key: &str) -> bool {
+    PRESETS
+        .iter()
+        .any(|preset| !preset.api_key_env.is_empty() && preset.api_key_env == key)
+}
+
 /// The ureq-backed live connector. Synchronous and tokio-free on purpose.
 pub struct HttpProvider {
     config: ProviderConfig,
@@ -1573,6 +1582,14 @@ mod tests {
         let content = msgs[2]["content"].as_array().unwrap();
         assert!(content.iter().any(|b| b["type"] == "tool_result"));
         assert!(content.iter().any(|b| b["type"] == "image"));
+    }
+
+    #[test]
+    fn provider_credentials_are_identified_for_plugin_scrubbing() {
+        assert!(is_provider_secret_env("OPENAI_API_KEY"));
+        assert!(is_provider_secret_env("ANTHROPIC_API_KEY"));
+        assert!(!is_provider_secret_env("TAVILY_API_KEY"));
+        assert!(!is_provider_secret_env("PATH"));
     }
 
     fn spawn_mock_http_server(

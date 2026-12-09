@@ -1633,3 +1633,81 @@ fn models_add_writes_a_workspace_catalog_entry_and_it_is_discovered() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workspace_repo_config_requires_trust_and_trust_round_trips() {
+    let dir = temp_dir("workspace-trust");
+    let profile_dir = dir.join(".morpheus").join("profiles");
+    std::fs::create_dir_all(&profile_dir).unwrap();
+    std::fs::write(
+        profile_dir.join("custom.toml"),
+        r#"
+role = "custom"
+harness = "morpheus"
+adapter_tier = "wire_overlay"
+provider = "deepseek"
+model = "deepseek-chat"
+model_tier = "frontier"
+toolsets = ["file"]
+prompt_sections = ["identity"]
+workspaces = ["repo_read"]
+allow_freehand = false
+allow_handle_receipts = false
+allow_edg = false
+allow_budget_meter = false
+max_fuel = 10
+barricade = false
+"#,
+    )
+    .unwrap();
+
+    let before = run_json(&dir, &["profiles", "list"]);
+    assert!(before.status.success(), "{}", stdout(&before));
+    let before = json_of(&before);
+    assert!(
+        !before["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|role| role["role"] == "custom"),
+        "repo profiles must be ignored until the workspace is trusted"
+    );
+
+    let trusted = run_json(&dir, &["trust"]);
+    assert!(trusted.status.success(), "{}", stdout(&trusted));
+    assert_eq!(json_of(&trusted)["trusted"], true);
+
+    let after = run_json(&dir, &["profiles", "list"]);
+    let after = json_of(&after);
+    assert!(
+        after["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|role| role["role"] == "custom"),
+        "trusted workspace profiles load"
+    );
+
+    let listed = run_json(&dir, &["trust", "--list"]);
+    let listed = json_of(&listed);
+    assert!(listed["trusted_workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|path| path.as_str().is_some_and(|path| path.contains("workspace-trust"))));
+
+    let revoked = run_json(&dir, &["trust", "--revoke"]);
+    assert_eq!(json_of(&revoked)["changed"], true);
+    let after_revoke = run_json(&dir, &["profiles", "list"]);
+    let after_revoke = json_of(&after_revoke);
+    assert!(
+        !after_revoke["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|role| role["role"] == "custom"),
+        "revoked workspace profiles are ignored again"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -151,17 +151,29 @@ fn discover_plugins_in(
             }
         }
     }
+    // Repo-scoped plugin manifests can spawn arbitrary commands, so they are
+    // ignored until the operator trusts the canonical workspace.
+    let workspace_trusted = crate::trust::is_workspace_trusted(workspace_dir);
     let workspace_plugins = workspace_dir.join(".morpheus").join("plugins");
-    for manifest in manifests_in_dir(&workspace_plugins) {
-        if manifest.matches_profile(profile_name) {
-            by_name.insert(manifest.name.clone(), manifest);
+    if workspace_trusted {
+        for manifest in manifests_in_dir(&workspace_plugins) {
+            if manifest.matches_profile(profile_name) {
+                by_name.insert(manifest.name.clone(), manifest);
+            }
         }
     }
     if state_dir != workspace_dir {
-        let profile_plugins = state_dir.join(".morpheus").join("plugins");
-        for manifest in manifests_in_dir(&profile_plugins) {
-            if manifest.matches_profile(profile_name) {
-                by_name.insert(manifest.name.clone(), manifest);
+        let state_root = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+        let workspace_root =
+            std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+        // A profile state dir outside the workspace is operator-owned; one
+        // inside it follows the workspace trust decision.
+        if workspace_trusted || !state_root.starts_with(&workspace_root) {
+            let profile_plugins = state_dir.join(".morpheus").join("plugins");
+            for manifest in manifests_in_dir(&profile_plugins) {
+                if manifest.matches_profile(profile_name) {
+                    by_name.insert(manifest.name.clone(), manifest);
+                }
             }
         }
     }
@@ -259,13 +271,23 @@ fn run_plugin(manifest: &PluginManifest, input: &Value, cwd: &Path) -> Result<Pl
     let mut payload = serde_json::to_vec(input)?;
     payload.push(b'\n');
 
-    let mut child = Command::new(&manifest.command)
+    let mut command = Command::new(&manifest.command);
+    command
         .args(manifest.args.iter())
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    // Never hand Morpheus's own provider credentials to a plugin subprocess.
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(crate::providers::is_provider_secret_env)
+        {
+            command.env_remove(&key);
+        }
+    }
+    let mut child = command.spawn()
         .map_err(|error| {
             RuntimeError::Tool(format!(
                 "spawn plugin {:?} ({}): {error}",
@@ -589,6 +611,12 @@ pub fn notify_hooks(
 
 #[cfg(test)]
 mod tests {
+    fn trusted_temp(name: &str) -> std::path::PathBuf {
+        let dir = crate::test_support::temp_dir(name);
+        crate::trust::trust_workspace_for_test(&dir);
+        dir
+    }
+
     use super::*;
     use crate::hash::sha256_hex;
     use morpheus_core::{BudgetMeterMode, EdgMode, ReceiptsMode};
@@ -677,7 +705,7 @@ mod tests {
 
     #[test]
     fn filter_plugin_transforms_tool_output() {
-        let root = crate::test_support::temp_dir("plugins-filter");
+        let root = trusted_temp("plugins-filter");
         let dir = plugin_dir(&root);
         let script = write_script(
             &dir,
@@ -719,7 +747,7 @@ printf '{"output":"%s!!!"}\n' "$upper"
 
     #[test]
     fn broken_filter_falls_back_to_original_output() {
-        let root = crate::test_support::temp_dir("plugins-filter-broken");
+        let root = trusted_temp("plugins-filter-broken");
         let dir = plugin_dir(&root);
         let script = write_script(&dir, "broken.sh", "#!/bin/sh\nIFS= read -r line\nexit 1\n");
         std::fs::write(
@@ -743,7 +771,7 @@ printf '{"output":"%s!!!"}\n' "$upper"
 
     #[test]
     fn verifier_marks_only_on_exit_zero_and_never_forges() {
-        let root = crate::test_support::temp_dir("plugins-verifier");
+        let root = trusted_temp("plugins-verifier");
         let dir = plugin_dir(&root);
         let artifact = root.join("artifact.txt");
         std::fs::write(&artifact, b"artifact body").unwrap();
@@ -800,7 +828,7 @@ printf '{"output":"%s!!!"}\n' "$upper"
 
     #[test]
     fn tool_plugin_round_trips_json_and_wraps_plain_text() {
-        let root = crate::test_support::temp_dir("plugins-tool");
+        let root = trusted_temp("plugins-tool");
         let dir = plugin_dir(&root);
         let echo_script = write_script(&dir, "echo.sh", "#!/bin/sh\ncat\n");
         let text_script = write_script(&dir, "text.sh", "#!/bin/sh\nprintf 'plain result\\n'\n");
@@ -866,7 +894,7 @@ printf '{"output":"%s!!!"}\n' "$upper"
 
     #[test]
     fn hooks_receive_rows_and_failures_never_propagate() {
-        let root = crate::test_support::temp_dir("plugins-hooks");
+        let root = trusted_temp("plugins-hooks");
         let dir = plugin_dir(&root);
         let ok_script = write_script(
             &dir,
@@ -911,7 +939,7 @@ printf '{"output":"%s!!!"}\n' "$upper"
 
     #[test]
     fn discovery_skips_invalid_toml_and_workspace_overrides_user() {
-        let root = crate::test_support::temp_dir("plugins-discovery");
+        let root = trusted_temp("plugins-discovery");
         let user = root.join("user-plugins");
         let workspace = root.join("workspace");
         let workspace_plugins = workspace.join(".morpheus").join("plugins");

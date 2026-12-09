@@ -1347,6 +1347,7 @@ mod tests {
         let state_dir = root.join("profile-hashmal");
         let plugins_dir = workspace.join(".morpheus").join("plugins");
         std::fs::create_dir_all(&plugins_dir).unwrap();
+        crate::trust::trust_workspace_for_test(&workspace);
 
         let tool_script = root.join("hashmal_tool.py");
         std::fs::write(

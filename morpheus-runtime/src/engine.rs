@@ -104,8 +104,12 @@ impl MorpheusEngine {
         std::fs::create_dir_all(&state_dir)?;
         let ledger = SightLedger::open(state_dir.join("logs"), host, tab)?;
         let memory = MemoryStore::open(&state_dir)?;
+        // Repo-authored profiles choose a role's toolsets, workspaces, and
+        // freehand authority, so they are honored only after the operator
+        // trusts this workspace.
+        let workspace_trusted = crate::trust::is_workspace_trusted(&workspace);
         let profiles_dir = workspace.join("profiles");
-        let mut profiles = if profiles_dir.is_dir() {
+        let mut profiles = if workspace_trusted && profiles_dir.is_dir() {
             let loaded = profiles::load_profiles(&profiles_dir)?;
             if loaded.is_empty() {
                 profiles::default_profiles()
@@ -120,9 +124,18 @@ impl MorpheusEngine {
         // built-in roles. This lets projects define a dedicated role (such as
         // a plugin-only role without bash/read clutter) right alongside
         // `.morpheus/plugins/`.
-        let mut overlay_dirs = vec![workspace.join(".morpheus").join("profiles")];
+        let mut overlay_dirs = Vec::new();
+        if workspace_trusted {
+            overlay_dirs.push(workspace.join(".morpheus").join("profiles"));
+        }
         if state_dir != workspace {
-            overlay_dirs.push(state_dir.join(".morpheus").join("profiles"));
+            let state_root = std::fs::canonicalize(&state_dir)
+                .unwrap_or_else(|_| state_dir.clone());
+            let workspace_root = std::fs::canonicalize(&workspace)
+                .unwrap_or_else(|_| workspace.clone());
+            if workspace_trusted || !state_root.starts_with(&workspace_root) {
+                overlay_dirs.push(state_dir.join(".morpheus").join("profiles"));
+            }
         }
         for overlay_dir in overlay_dirs {
             if overlay_dir.is_dir() {
@@ -714,6 +727,7 @@ mod tests {
 
         let workspace = crate::test_support::temp_dir("engine-overlay-ws");
         let state = crate::test_support::temp_dir("engine-overlay-state");
+        crate::trust::trust_workspace_for_test(&workspace);
         let prof_dir = workspace.join(".morpheus").join("profiles");
         let plug_dir = workspace.join(".morpheus").join("plugins");
         std::fs::create_dir_all(&prof_dir).unwrap();

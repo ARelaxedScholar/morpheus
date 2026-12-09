@@ -86,6 +86,19 @@ pub enum Command {
         action: Option<ModelsCmd>,
     },
 
+    /// Trust or untrust this workspace's repo-scoped plugins, harnesses, and profiles.
+    Trust {
+        /// Workspace to trust (defaults to --dir).
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Forget the workspace instead of trusting it.
+        #[arg(long)]
+        revoke: bool,
+        /// List trusted workspaces.
+        #[arg(long)]
+        list: bool,
+    },
+
     /// Narrow a grant, gate the sighting, then preview or dispatch.
     Run(RunArgs),
 

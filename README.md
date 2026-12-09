@@ -51,6 +51,29 @@ Morpheus auto-discovers models from your local configs (`reasonix`, `pi`, `openc
 
 ---
 
+## Workspace trust
+
+A cloned repository is untrusted input. Repo-scoped configuration that can
+choose a program or grant authority is ignored until you trust the workspace:
+
+- `.morpheus/plugins/*.toml` (hooks, filters, and tools)
+- `.morpheus/harnesses/*.toml`
+- `profiles/*.toml` and `.morpheus/profiles/*.toml`
+
+```sh
+morpheus trust                 # trust --dir (default: the current workspace)
+morpheus trust --list
+morpheus trust --revoke
+MORPHEUS_TRUST_WORKSPACE=1 morpheus run ...   # ephemeral/CI opt-in
+```
+
+`morpheus init` trusts the workspace it initializes. User-level config under
+`~/.config/morpheus/` is always trusted. Plugin subprocesses also lose
+Morpheus's own provider credential variables (`OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`, …) so a plugin cannot read your model keys.
+
+---
+
 ## Model discovery
 
 Morpheus reads each harness's own current catalog instead of shipping a stale

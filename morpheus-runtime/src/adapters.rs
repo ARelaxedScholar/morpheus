@@ -645,10 +645,14 @@ pub fn discover_custom_harnesses(workspace_dir: Option<&Path>) -> Vec<HarnessMan
         }
     }
     if let Some(ws) = workspace_dir {
-        let ws_dir = ws.join(".morpheus").join("harnesses");
-        for manifest in read_harness_manifests_in_dir(&ws_dir) {
-            if let Some(manifest) = sanitize_custom_manifest(manifest) {
-                by_name.insert(manifest.name.trim().to_string(), manifest);
+        // A repo-authored manifest can choose the program Morpheus executes;
+        // ignore workspace manifests until the operator trusts the workspace.
+        if crate::trust::is_workspace_trusted(ws) {
+            let ws_dir = ws.join(".morpheus").join("harnesses");
+            for manifest in read_harness_manifests_in_dir(&ws_dir) {
+                if let Some(manifest) = sanitize_custom_manifest(manifest) {
+                    by_name.insert(manifest.name.trim().to_string(), manifest);
+                }
             }
         }
     }
@@ -2677,6 +2681,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let harness_dir = dir.join(".morpheus").join("harnesses");
+        crate::trust::trust_workspace_for_test(&dir);
         std::fs::create_dir_all(&harness_dir).unwrap();
 
         std::fs::write(
@@ -2724,6 +2729,7 @@ program = "shadow-bin"
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        crate::trust::trust_workspace_for_test(&dir);
         let harness_dir = dir.join(".morpheus").join("harnesses");
         std::fs::create_dir_all(&harness_dir).unwrap();
 

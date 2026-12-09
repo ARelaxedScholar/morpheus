@@ -78,6 +78,11 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Status) => cmd_status(app),
         Some(Command::Profiles { action }) => cmd_profiles(app, action),
         Some(Command::Models { action }) => cmd_models(app, action),
+        Some(Command::Trust {
+            path,
+            revoke,
+            list,
+        }) => cmd_trust(app, path, revoke, list),
         Some(Command::Run(args)) => cmd_run(app, args),
         Some(Command::Swap(args)) => cmd_swap(app, args),
         Some(Command::Verify { action }) => cmd_verify(app, action),
@@ -169,6 +174,21 @@ fn cmd_init(app: &App) -> Result<i32, CliError> {
             "\n{}",
             app.theme.dim(
                 "profiles/ already existed; delete it if you want the defaults regenerated."
+            )
+        );
+    }
+
+    let trusted = morpheus_runtime::trust_workspace(engine.workspace()).ok();
+    if let Some(config) = trusted.as_ref() {
+        let _ = writeln!(out, "{}", kv(&app.theme, "trusted", display_path(config)));
+    } else {
+        let _ = writeln!(
+            out,
+            "{}",
+            kv(
+                &app.theme,
+                "trusted",
+                app.theme.amber("could not persist trust; repo config will be ignored")
             )
         );
     }
@@ -336,6 +356,7 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
     let cards = engine.memory().list_cards()?;
     let latest_mark = engine.latest_mark_state()?;
     let harnesses = detect_harnesses();
+    let workspace_trusted = morpheus_runtime::is_workspace_trusted(engine.workspace());
 
     let refusals = rows
         .iter()
@@ -370,6 +391,20 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
     let _ = writeln!(out, "{}", app.theme.section("workspace"));
     let _ = writeln!(out, "{}", kv(&app.theme, "path", &workspace));
     let _ = writeln!(out, "{}", kv(&app.theme, "state", &state_dir));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "trusted",
+            if workspace_trusted {
+                app.theme.green("yes")
+            } else {
+                app.theme
+                    .amber("no · run `morpheus trust` to load repo plugins/profiles")
+            }
+        )
+    );
     let _ = writeln!(out, "{}", kv(&app.theme, "profile", &profile_name));
     let _ = writeln!(out, "{}", kv(&app.theme, "tab", engine.tab()));
     let _ = writeln!(out, "{}", kv(&app.theme, "host", engine.host()));
@@ -505,6 +540,7 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
         "status": if chain_ok { "ok" } else { "broken" },
         "workspace": workspace,
         "state_dir": state_dir,
+        "workspace_trusted": workspace_trusted,
         "profile": profile_name,
         "tab": engine.tab(),
         "host": engine.host(),
@@ -535,6 +571,78 @@ fn cmd_profiles(app: &App, action: Option<ProfilesCmd>) -> Result<i32, CliError>
         ProfilesCmd::List => profiles_list(app),
         ProfilesCmd::Show { role } => profiles_show(app, &role),
     }
+}
+
+// ---------------------------------------------------------------------------
+// trust
+// ---------------------------------------------------------------------------
+
+fn cmd_trust(
+    app: &App,
+    path: Option<PathBuf>,
+    revoke: bool,
+    list: bool,
+) -> Result<i32, CliError> {
+    if list {
+        let workspaces = morpheus_runtime::trusted_workspaces();
+        let mut human = String::new();
+        if workspaces.is_empty() {
+            human.push_str("no trusted workspaces");
+        } else {
+            for workspace in &workspaces {
+                human.push_str(&format!("{}\n", workspace.display()));
+            }
+        }
+        let rows: Vec<Value> = workspaces
+            .iter()
+            .map(|workspace| json!(workspace.display().to_string()))
+            .collect();
+        app.emit(
+            human.trim_end(),
+            json!({"status": "ok", "trusted_workspaces": rows}),
+        );
+        return Ok(0);
+    }
+
+    let target = path.unwrap_or_else(|| app.dir.clone());
+    if revoke {
+        let removed = morpheus_runtime::untrust_workspace(&target)?;
+        let human = if removed {
+            format!(
+                "untrusted {}\nrepo-scoped plugins, harnesses, and profiles are now ignored",
+                target.display()
+            )
+        } else {
+            format!("{} was not trusted", target.display())
+        };
+        app.emit(
+            &human,
+            json!({
+                "status": "ok",
+                "workspace": target.display().to_string(),
+                "trusted": false,
+                "changed": removed,
+            }),
+        );
+        return Ok(0);
+    }
+
+    let config_path = morpheus_runtime::trust_workspace(&target)?;
+    let human = format!(
+        "trusted {}\nrepo-scoped plugins, harnesses, and profiles are now active\nconfig  {}",
+        target.display(),
+        config_path.display()
+    );
+    app.emit(
+        &human,
+        json!({
+            "status": "ok",
+            "workspace": target.display().to_string(),
+            "trusted": true,
+            "config": config_path.display().to_string(),
+        }),
+    );
+    Ok(0)
 }
 
 // ---------------------------------------------------------------------------
