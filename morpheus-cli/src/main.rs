@@ -63,7 +63,16 @@ impl App {
     }
 }
 
+struct McpProcessGuard;
+
+impl Drop for McpProcessGuard {
+    fn drop(&mut self) {
+        morpheus_runtime::clear_mcp_caches();
+    }
+}
+
 fn main() -> ExitCode {
+    let _mcp_guard = McpProcessGuard;
     let cli = cli::Cli::parse();
     let theme = theme::Theme::detect(cli.no_color || cli.json);
     let tui_theme_name = cli.theme.or_else(|| std::env::var("MORPHEUS_THEME").ok());

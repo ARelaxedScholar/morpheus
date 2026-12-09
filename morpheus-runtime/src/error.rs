@@ -65,6 +65,9 @@ pub enum RuntimeError {
     #[error("verification error: {0}")]
     Verification(String),
 
+    #[error("mcp error: {0}")]
+    Mcp(String),
+
     #[error("integrity check failed: {0}")]
     Integrity(String),
 }

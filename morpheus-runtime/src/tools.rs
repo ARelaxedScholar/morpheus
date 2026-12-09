@@ -20,6 +20,7 @@
 use crate::adapters::PermissionPosture;
 use crate::error::{Result, RuntimeError};
 use crate::hash::sha256_hex;
+use crate::mcp::McpManager;
 use crate::memory::MemoryStore;
 use crate::plugins::{active_plugin_tools, invoke_plugin_json, PluginManifest};
 use crate::profiles::{TOOLSETS, WORKSPACES};
@@ -181,7 +182,7 @@ pub fn toolset_granted(mask: u64, name: &str) -> bool {
 }
 
 /// True when the named workspace bit is set in `mask`.
-fn workspace_granted(mask: u64, name: &str) -> bool {
+pub fn workspace_granted(mask: u64, name: &str) -> bool {
     WORKSPACES
         .iter()
         .position(|candidate| *candidate == name)
@@ -373,6 +374,17 @@ pub fn active_tools_with_plugins(
     policy: PolicyAxes,
     plugins: &[PluginManifest],
 ) -> Vec<ToolDefinition> {
+    active_tools_with_extensions(grant, policy, plugins, &[])
+}
+
+/// Built-in tools, plugin tools, and caller-supplied extension tools (MCP,
+/// for example). Extensions cannot shadow a built-in or plugin tool name.
+pub fn active_tools_with_extensions(
+    grant: Grant,
+    policy: PolicyAxes,
+    plugins: &[PluginManifest],
+    extensions: &[ToolDefinition],
+) -> Vec<ToolDefinition> {
     let handle = policy.receipts == ReceiptsMode::Handle;
     let mut tools = Vec::new();
     if policy.freehand == FreehandMode::On {
@@ -412,6 +424,11 @@ pub fn active_tools_with_plugins(
     for manifest in active_plugin_tools(plugins, grant, policy) {
         if !tools.iter().any(|existing| existing.name.as_ref() == manifest.name) {
             tools.push(ToolDefinition::from_plugin(manifest));
+        }
+    }
+    for tool in extensions {
+        if !tools.iter().any(|existing| existing.name == tool.name) {
+            tools.push(tool.clone());
         }
     }
     tools
@@ -482,6 +499,7 @@ pub struct ToolExecutor<'a> {
     plugin_tools: Vec<PluginManifest>,
     dispatch: Option<DispatchConfig>,
     skills: Option<SkillRegistry>,
+    mcp: Option<McpManager>,
     filter: Box<dyn OutputFilter + 'a>,
 }
 
@@ -500,6 +518,7 @@ impl<'a> ToolExecutor<'a> {
             plugin_tools: Vec::new(),
             dispatch: None,
             skills: None,
+            mcp: None,
             filter: Box::new(PassThroughFilter),
         }
     }
@@ -520,6 +539,12 @@ impl<'a> ToolExecutor<'a> {
     /// Attach the discovered cross-harness skill catalog.
     pub fn with_skills(mut self, skills: SkillRegistry) -> Self {
         self.skills = Some(skills);
+        self
+    }
+
+    /// Attach live MCP servers discovered from every harness.
+    pub fn with_mcp(mut self, mcp: McpManager) -> Self {
+        self.mcp = Some(mcp);
         self
     }
 
@@ -574,6 +599,10 @@ impl<'a> ToolExecutor<'a> {
                     .find(|m| m.name == other)
                 {
                     self.execute_plugin_tool(manifest, &call.input)
+                } else if let Some(mcp) = self.mcp.as_ref().filter(|mcp| mcp.handles(other)) {
+                    mcp.call_tool(other, call.input.clone()).map(|result| {
+                        (result.content, result.is_error, result.images)
+                    })
                 } else {
                     Err(RuntimeError::Tool(format!("unknown tool {other:?}")))
                 }
@@ -1254,7 +1283,7 @@ fn drain(mut handle: impl Read) -> Vec<u8> {
     bytes
 }
 
-fn truncate_output(text: String) -> String {
+pub(crate) fn truncate_output(text: String) -> String {
     if text.len() <= MAX_TOOL_OUTPUT_BYTES {
         return text;
     }

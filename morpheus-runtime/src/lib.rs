@@ -19,6 +19,7 @@ pub mod handoff;
 pub mod hash;
 pub mod ledger;
 pub mod mark;
+pub mod mcp;
 pub mod memory;
 pub mod models;
 pub mod plugins;
@@ -55,6 +56,11 @@ pub use ledger::{
     SightLedger,
 };
 pub use mark::{verify_command, verify_edelweiss, verify_file_hash, Mark, VerificationReport};
+pub use mcp::{
+    clear_mcp_caches, McpCallResult, McpConfigFile, McpManager, McpRegistry, McpServer,
+    McpToolInfo, McpTransport, DEFAULT_MCP_CALL_TIMEOUT_MS, DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+    MAX_MCP_TIMEOUT_MS, MCP_PROTOCOL_VERSION,
+};
 pub use memory::{Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
 pub use models::{
     default_model_for_harness, discover_models_for_harness, discover_models_for_harness_in,

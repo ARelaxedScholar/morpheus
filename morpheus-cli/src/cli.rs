@@ -86,6 +86,12 @@ pub enum Command {
         action: Option<ModelsCmd>,
     },
 
+    /// Discover, inspect, and manage MCP servers from every harness.
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpCmd>,
+    },
+
     /// Trust or untrust this workspace's repo-scoped plugins, harnesses, and profiles.
     Trust {
         /// Workspace to trust (defaults to --dir).
@@ -147,6 +153,106 @@ pub enum Command {
         #[arg(long = "base-url", value_name = "URL")]
         base_url: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCmd {
+    /// List every MCP server discovered across harness configs.
+    List,
+    /// Show one discovered server, its transport, sources, and config file.
+    Show {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Connect and list live tools (all enabled servers, or one).
+    Tools {
+        #[arg(value_name = "SERVER")]
+        server: Option<String>,
+    },
+    /// Call one MCP tool and print its rendered result.
+    Call {
+        #[arg(value_name = "SERVER")]
+        server: String,
+        #[arg(value_name = "TOOL")]
+        tool: String,
+        /// JSON object passed as the tool arguments.
+        #[arg(long, default_value = "{}", value_name = "JSON")]
+        args: String,
+    },
+    /// Add or replace a server in Morpheus's own config.
+    Add(McpAddArgs),
+    /// Remove a server from Morpheus's own config.
+    Remove {
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// Edit <workspace>/.morpheus/mcp.toml instead of the user config.
+        #[arg(long)]
+        workspace: bool,
+    },
+    /// Copy a discovered server into Morpheus's own config.
+    Import {
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// Write <workspace>/.morpheus/mcp.toml instead of the user config.
+        #[arg(long)]
+        workspace: bool,
+    },
+    /// Enable a server in Morpheus's own config.
+    Enable {
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[arg(long)]
+        workspace: bool,
+    },
+    /// Disable a server without deleting its declaration.
+    Disable {
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[arg(long)]
+        workspace: bool,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct McpAddArgs {
+    /// Server name as it will appear in `/mcp`.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    /// Remote endpoint. Implies the http transport unless --transport says otherwise.
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
+    /// Explicit transport.
+    #[arg(long, value_enum, value_name = "stdio|http|sse")]
+    pub transport: Option<McpTransportArg>,
+    /// Environment variable for a stdio server (`KEY=VALUE`, repeatable).
+    #[arg(long = "env", value_name = "KEY=VALUE")]
+    pub env: Vec<String>,
+    /// HTTP header for a remote server (`NAME=VALUE`, repeatable).
+    #[arg(long = "header", value_name = "NAME=VALUE")]
+    pub header: Vec<String>,
+    /// Write <workspace>/.morpheus/mcp.toml instead of the user config.
+    #[arg(long)]
+    pub workspace: bool,
+    /// Command and arguments for a stdio server, after `--`.
+    #[arg(last = true, value_name = "COMMAND")]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum McpTransportArg {
+    Stdio,
+    Http,
+    Sse,
+}
+
+impl From<McpTransportArg> for morpheus_runtime::McpTransport {
+    fn from(value: McpTransportArg) -> Self {
+        match value {
+            McpTransportArg::Stdio => Self::Stdio,
+            McpTransportArg::Http => Self::Http,
+            McpTransportArg::Sse => Self::Sse,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]

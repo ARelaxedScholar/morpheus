@@ -24,8 +24,8 @@ use crate::providers::{
     decode_base64, ContentBlock, ImagePart, Message, MessageRole, Provider, ProviderRequest,
 };
 use crate::tools::{
-    active_tools_with_plugins, tool_names, DispatchConfig, ToolCall, ToolDefinition, ToolExecutor,
-    ToolOutcome,
+    active_tools_with_extensions, tool_names, toolset_granted, workspace_granted, DispatchConfig,
+    ToolCall, ToolDefinition, ToolExecutor, ToolOutcome,
 };
 use morpheus_core::{
     FreehandMode, Grant, ModelTier, PolicyAxes, ReceiptsMode, RefusalReason, ShapedMetrics,
@@ -629,10 +629,32 @@ impl<'a> LoopState<'a> {
         let tier = request.ctx.tier;
         let collapsed = policy.freehand == FreehandMode::On;
         let plugins = engine.plugins().to_vec();
-        let active = active_tools_with_plugins(request.grant, policy, &plugins);
+        // MCP tools are user-configured authority, so they only enter the
+        // surface when the role explicitly grants the `mcp` toolset. Read-only
+        // roles see only tools that declare MCP's `readOnlyHint`.
+        let mcp_tools = if policy.freehand == FreehandMode::Off
+            && toolset_granted(request.grant.toolsets, "mcp")
+        {
+            engine
+                .mcp()
+                .tool_definitions(!workspace_granted(request.grant.workspaces, "repo_write"))
+        } else {
+            Vec::new()
+        };
+        let active = active_tools_with_extensions(
+            request.grant,
+            policy,
+            &plugins,
+            &mcp_tools,
+        );
         let mut expanded_policy = policy;
         expanded_policy.freehand = FreehandMode::Off;
-        let expanded_tools = active_tools_with_plugins(request.grant, expanded_policy, &plugins);
+        let expanded_tools = active_tools_with_extensions(
+            request.grant,
+            expanded_policy,
+            &plugins,
+            &mcp_tools,
+        );
         let workspace = engine.workspace().display().to_string();
         let full_system = full_system_prompt(
             request.role,
@@ -650,7 +672,8 @@ impl<'a> LoopState<'a> {
         let mut executor = ToolExecutor::new(engine.workspace(), engine.memory(), active.clone())
             .with_plugin_tools(plugins.clone())
             .with_dispatch(request.dispatch.clone())
-            .with_skills(SkillRegistry::discover_for(Some(engine.workspace())));
+            .with_skills(SkillRegistry::discover_for(Some(engine.workspace())))
+            .with_mcp(engine.mcp().clone());
         if has_filters {
             executor = executor.with_filter(PluginFilterChain::from_manifests(
                 plugins,

@@ -36,7 +36,8 @@ fn base(dir: &Path) -> Command {
         // see each other's ledger, cards, or sessions.
         .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
         .env("XDG_DATA_HOME", dir.join(".xdg-data"))
-        .env_remove("MORPHEUS_PROFILE");
+        .env_remove("MORPHEUS_PROFILE")
+        .env_remove("CODEX_HOME");
     command
 }
 
@@ -1751,6 +1752,114 @@ barricade = false
             .any(|role| role["role"] == "custom"),
         "revoked workspace profiles are ignored again"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_discovers_and_merges_servers_from_every_harness() {
+    let dir = temp_dir("mcp-list");
+    let home = dir.join("home");
+    let config = dir.join(".xdg-config/morpheus/mcp.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::write(
+        &config,
+        "[[servers]]\nname = \"morpheus-only\"\ncommand = \"morpheus-mcp\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"mcpServers":{"claude-only":{"command":"node","args":["claude.js"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".codex/config.toml"),
+        "[mcp_servers.codex-only]\ncommand = \"codex-mcp\"\n",
+    )
+    .unwrap();
+
+    let output = base(&dir)
+        .env("HOME", &home)
+        .arg("--json")
+        .args(["mcp", "list"])
+        .output()
+        .expect("spawn morpheus");
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["count"], 3);
+    let names: Vec<&str> = value["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|server| server["name"].as_str())
+        .collect();
+    assert!(names.contains(&"morpheus-only"), "{names:?}");
+    assert!(names.contains(&"claude-only"), "{names:?}");
+    assert!(names.contains(&"codex-only"), "{names:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_add_tools_and_call_round_trip_through_a_stdio_server() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = temp_dir("mcp-call");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let fixture = dir.join("fixture.py");
+    std::fs::write(
+        &fixture,
+        r#"import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip(): continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"0"}}})
+    elif method == "tools/list":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":True}}]}})
+    elif method == "tools/call":
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"content":[{"type":"text","text":"echo:" + str(msg["params"].get("arguments",{}).get("text",""))}],"isError":False}})
+    elif "id" in msg:
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{}})
+"#,
+    )
+    .unwrap();
+
+    let added = base(&dir)
+        .env("HOME", &home)
+        .args(["mcp", "add", "fixture", "--", "python3"])
+        .arg(&fixture)
+        .output()
+        .expect("spawn morpheus");
+    assert!(added.status.success(), "{}", stdout(&added));
+
+    let tools = base(&dir)
+        .env("HOME", &home)
+        .arg("--json")
+        .args(["mcp", "tools", "fixture"])
+        .output()
+        .expect("spawn morpheus");
+    assert!(tools.status.success(), "{}", stdout(&tools));
+    let tools = json_of(&tools);
+    assert_eq!(tools["tools"][0]["name"], "echo");
+    assert_eq!(tools["tools"][0]["read_only"], true);
+
+    let called = base(&dir)
+        .env("HOME", &home)
+        .arg("--json")
+        .args(["mcp", "call", "fixture", "echo", "--args", r#"{"text":"world"}"#])
+        .output()
+        .expect("spawn morpheus");
+    assert!(called.status.success(), "{}", stdout(&called));
+    let called = json_of(&called);
+    assert_eq!(called["content"], "echo:world");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

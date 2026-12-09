@@ -479,6 +479,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
                 "terminal".into(),
                 "memory".into(),
                 "marks".into(),
+                "mcp".into(),
                 "skills".into(),
             ],
             prompt_sections: vec![
@@ -634,6 +635,7 @@ mod tests {
                 "terminal".to_string(),
                 "memory".to_string(),
                 "marks".to_string(),
+                "mcp".to_string(),
                 "skills".to_string(),
             ]
         );

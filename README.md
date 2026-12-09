@@ -65,8 +65,84 @@ harness: `list_skills` returns the catalog and `load_skill(name)` returns the
 toolset is enabled for the default orchestrator, implementer, reviewer, and
 free roles; it is read-only and collapses away under Freehand.
 
-Native harnesses still see only their own skills; injecting a foreign skill
-into a native CLI/ACP prompt is the next phase.
+Native harnesses keep their own skill roots, but `/skills use <name>` queues the
+selected skill body as a prompt block for the next turn, including when that
+turn is dispatched to a native CLI or ACP harness.
+
+---
+
+## Cross-harness MCP
+
+Morpheus's own extension surface is not built on MCP, but `/mcp` is a
+first-class command because MCP servers are where a lot of existing harness
+configuration lives. Morpheus reads the server declarations from every harness
+it supports and exposes the union as one catalog:
+
+| Harness | Config read |
+|---|---|
+| Morpheus | `~/.config/morpheus/mcp.toml`, `<workspace>/.morpheus/mcp.toml` |
+| Claude Code | `~/.claude.json` (`mcpServers`, per-project entries), `~/.claude/settings.json`, `<workspace>/.mcp.json` |
+| Codex | `~/.codex/config.toml` `[mcp_servers.*]`, `<workspace>/.codex/config.toml` |
+| OpenCode | `~/.config/opencode/opencode.json(c)` `mcp`, workspace `opencode.json(c)` |
+| Pi | `~/.pi/agent/mcp.json`, `~/.pi/agent/settings.json`, `<workspace>/.pi/mcp.json` |
+| Antigravity / Gemini | `~/.gemini/settings.json`, `~/.gemini/config/mcp_config.json`, `~/.gemini/antigravity*/mcp_config.json` |
+| Reasonix | `~/.reasonix/config.toml` and `reasonix.toml` `[[plugins]]` entries |
+| Also | `~/.copilot/mcp-config.json`, `~/.cursor/mcp.json`, VS Code `mcp.json`, Windsurf, Claude desktop |
+
+`/mcp` is Morpheus-owned in every tab, so typing it under Claude Code, Codex,
+OpenCode, or Pi opens the unified catalog instead of forwarding the native
+command. Same-config duplicates are merged into one row with every source
+shown; conflicting servers that share a name stay reachable as `name@source`.
+Workspace-scoped MCP config can spawn processes, so it is ignored until the
+workspace is trusted (`morpheus trust`). Morpheus never rewrites another
+harness's config.
+
+```sh
+/mcp                          # list servers discovered across every harness
+/mcp tools [server]           # connect and list live tools
+/mcp call <server> <tool> {}  # invoke a tool
+/mcp add <name> -- <cmd...>   # add a stdio server to ~/.config/morpheus/mcp.toml
+/mcp add <name> --url <url>   # add a streamable-HTTP server
+/mcp import <name>            # copy a foreign server into Morpheus config
+/mcp show|remove|enable|disable|reload
+```
+
+The same operations are scriptable:
+
+```sh
+morpheus mcp list [--json]
+morpheus mcp tools [server] [--json]
+morpheus mcp call <server> <tool> --args '{"query":"..."}'
+morpheus mcp add <name> --workspace -- node server.js
+```
+
+Morpheus's own config uses the same declaration in TOML:
+
+```toml
+[[servers]]
+name = "switchboard"
+command = "node"                 # stdio
+args = ["server.js"]
+env = { WORKSPACE = "/repo" }
+
+[[servers]]
+name = "context7"
+url = "https://mcp.context7.com/mcp"   # streamable HTTP
+headers = { Authorization = "Bearer ${CONTEXT7_TOKEN}" }
+```
+
+`${VAR}` and `${VAR:-default}` are expanded from the environment when the
+server is launched, so secrets can stay out of the config file.
+
+Transports: stdio subprocesses, streamable HTTP, and legacy HTTP+SSE. The
+built-in loop exposes live MCP tools through the `mcp` toolset (enabled for
+the default `free` role; add `mcp` to another role's `toolsets` to opt in).
+Read-only roles only see tools that declare MCP's `readOnlyHint`, and the
+Freehand collapse still removes every MCP tool. Tool output is truncated at
+the normal tool-result cap, and images returned by MCP are attached visually.
+Like a plugin, an MCP server runs with your user authority; only enable
+servers you trust. Remote servers that require an interactive OAuth login
+still need their native harness, or a pre-issued bearer token in `headers`.
 
 ---
 
@@ -77,6 +153,7 @@ choose a program or grant authority is ignored until you trust the workspace:
 
 - `.morpheus/plugins/*.toml` (hooks, filters, and tools)
 - `.morpheus/harnesses/*.toml`
+- workspace MCP declarations (`.morpheus/mcp.toml`, `.mcp.json`, and harness-specific workspace configs)
 - `profiles/*.toml` and `.morpheus/profiles/*.toml`
 
 ```sh
@@ -168,6 +245,7 @@ morpheus
 | Compact context & reset warm session | `/compact [focus]` |
 | Copy last reply / export transcript / rename tab | `/copy`, `/export [path]`, `/name <name>` |
 | Interactive settings editor / harness auth login | `/settings`, `/login [harness]` |
+| List, inspect, import, or call MCP servers from every harness | `/mcp` (`/mcp tools`, `/mcp import <name>`) |
 | Hot-reload profiles, tiers, themes, and model catalog | `/reload` |
 | Resume a session from Morpheus, `agy`, `pi`, `claude`, `codex`, `reasonix` | `/resume` (`Tab` filters by source) |
 | Toggle naked mode (full-context hotswap + native session reuse) | `/naked` (`/naked on`, `/naked off`, `/naked archive`) |
@@ -193,6 +271,8 @@ morpheus run --harness morpheus --dry-run "check"    # Preview gated request wit
 morpheus swap --from agy --to claude --intent "..."  # Seal a SHA-256 handoff packet between harnesses
 morpheus verify cmd --task t1 --claim "tests" -- cargo test
 morpheus ledger verify                               # Verify the SHA-256 hash chain
+morpheus mcp list --json                             # MCP servers discovered from every harness
+morpheus mcp tools context7 --json                   # Live tools from one server
 ```
 
 The TUI and CLI share one isolated profile store outside the repo:

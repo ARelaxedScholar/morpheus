@@ -3,8 +3,8 @@
 //! narrows inputs, calls the runtime, and renders the unified chrome.
 
 use crate::cli::{
-    CardsCmd, Command, HandlesCmd, LedgerCmd, ModelsCmd, ProfilesCmd, PromoteArgs, RunArgs,
-    SwapArgs, VerifyCmd,
+    CardsCmd, Command, HandlesCmd, LedgerCmd, McpAddArgs, McpCmd, ModelsCmd, ProfilesCmd,
+    PromoteArgs, RunArgs, SwapArgs, VerifyCmd,
 };
 use crate::pane;
 use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
@@ -19,8 +19,8 @@ use morpheus_runtime::profiles::{
 use morpheus_runtime::{
     adapter_for, all_harness_specs, discover_models_for_harness_in, harness_spec, now_unix_ms,
     sha256_hex, CardDraft, DispatchConfig, DispatchTarget, HandoffMessage, HandoffPacket, LedgerRow,
-    MorpheusEngine, PermissionPosture, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
-    VerificationReport,
+    McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine,
+    PermissionPosture, PolicySnapshot, RoleProfile, RowKind, RuntimeError, VerificationReport,
 };
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
@@ -78,6 +78,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Status) => cmd_status(app),
         Some(Command::Profiles { action }) => cmd_profiles(app, action),
         Some(Command::Models { action }) => cmd_models(app, action),
+        Some(Command::Mcp { action }) => cmd_mcp(app, action),
         Some(Command::Trust {
             path,
             revoke,
@@ -96,6 +97,418 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
             base_url,
         }) => pane::run(app, role, harness, provider, base_url),
     }
+}
+
+// ---------------------------------------------------------------------------
+// mcp
+// ---------------------------------------------------------------------------
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn discover_mcp(app: &App) -> McpRegistry {
+    let trusted = morpheus_runtime::is_workspace_trusted(&app.dir);
+    McpRegistry::discover(Some(&app.dir), home_dir().as_deref(), trusted)
+}
+
+fn mcp_config_path(app: &App, workspace: bool) -> Result<PathBuf, CliError> {
+    if workspace {
+        Ok(morpheus_runtime::mcp::workspace_mcp_config_path(&app.dir))
+    } else {
+        morpheus_runtime::mcp::user_mcp_config_path(home_dir().as_deref())
+            .ok_or_else(|| CliError::Message("cannot resolve HOME for the MCP config".into()))
+    }
+}
+
+fn parse_pairs(values: &[String], label: &str) -> Result<std::collections::BTreeMap<String, String>, CliError> {
+    let mut out = std::collections::BTreeMap::new();
+    for value in values {
+        let (key, value) = value.split_once('=').ok_or_else(|| {
+            CliError::Message(format!("{label} must be KEY=VALUE, got {value:?}"))
+        })?;
+        if key.trim().is_empty() {
+            return Err(CliError::Message(format!("{label} has an empty key: {value:?}")));
+        }
+        out.insert(key.trim().to_string(), value.to_string());
+    }
+    Ok(out)
+}
+
+fn mcp_server_json(server: &McpServer) -> Value {
+    json!({
+        "name": server.name,
+        "transport": server.effective_transport().label(),
+        "endpoint": server.display_endpoint(),
+        "enabled": server.enabled,
+        "source": server.source,
+        "sources": server.sources,
+        "path": server.source_path.display().to_string(),
+        "command": server.command,
+        "args": server.display_args(),
+        "url": server.display_url(),
+        "cwd": server.cwd.as_ref().map(|path| path.display().to_string()),
+        "startup_timeout_ms": server.startup_timeout_ms,
+        "call_timeout_ms": server.call_timeout_ms,
+        "env_keys": server.env.keys().collect::<Vec<_>>(),
+        "header_keys": server.headers.keys().collect::<Vec<_>>(),
+    })
+}
+
+fn cmd_mcp(app: &App, action: Option<McpCmd>) -> Result<i32, CliError> {
+    match action.unwrap_or(McpCmd::List) {
+        McpCmd::List => cmd_mcp_list(app),
+        McpCmd::Show { name } => cmd_mcp_show(app, &name),
+        McpCmd::Tools { server } => cmd_mcp_tools(app, server.as_deref()),
+        McpCmd::Call { server, tool, args } => cmd_mcp_call(app, &server, &tool, &args),
+        McpCmd::Add(args) => cmd_mcp_add(app, args),
+        McpCmd::Remove { name, workspace } => cmd_mcp_remove(app, &name, workspace),
+        McpCmd::Import { name, workspace } => cmd_mcp_import(app, &name, workspace),
+        McpCmd::Enable { name, workspace } => cmd_mcp_toggle(app, &name, true, workspace),
+        McpCmd::Disable { name, workspace } => cmd_mcp_toggle(app, &name, false, workspace),
+    }
+}
+
+fn cmd_mcp_list(app: &App) -> Result<i32, CliError> {
+    let registry = discover_mcp(app);
+    let enabled = registry.enabled().count();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        app.theme.bold(app.theme.teal("[MCP]")),
+        app.theme.bold(format!(
+            "{} server(s) discovered · {enabled} enabled",
+            registry.len()
+        ))
+    );
+    if registry.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{}",
+            app.theme.dim(
+                "No MCP servers found in ~/.config/morpheus, Claude Code, Codex, OpenCode, Pi, Antigravity, Reasonix, Copilot, Cursor, Windsurf, or the workspace."
+            )
+        );
+    } else {
+        let _ = writeln!(out);
+        for line in registry.catalog("") {
+            let _ = writeln!(out, "  {line}");
+        }
+        let _ = writeln!(out);
+        if !morpheus_runtime::is_workspace_trusted(&app.dir) {
+            let _ = writeln!(
+                out,
+                "{}",
+                app.theme.amber(
+                    "workspace is untrusted: workspace MCP configs are ignored (run `morpheus trust`)"
+                )
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{}",
+            app.theme.dim(
+                "The default `free` role grants the `mcp` toolset. Add `mcp` to another role's toolsets in profiles/<role>.toml to expose these tools there."
+            )
+        );
+    }
+    let value = json!({
+        "status": "ok",
+        "workspace": display_path(&app.dir),
+        "workspace_trusted": morpheus_runtime::is_workspace_trusted(&app.dir),
+        "count": registry.len(),
+        "enabled": enabled,
+        "disabled": registry.disabled_names(),
+        "servers": registry.servers().iter().map(mcp_server_json).collect::<Vec<_>>(),
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn cmd_mcp_show(app: &App, name: &str) -> Result<i32, CliError> {
+    let registry = discover_mcp(app);
+    let server = registry
+        .get(name)
+        .ok_or_else(|| CliError::Message(format!("unknown MCP server {name:?}")))?;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        app.theme.bold(app.theme.teal("[MCP]")),
+        app.theme.bold(&server.name)
+    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "transport", server.effective_transport().label()));
+    let _ = writeln!(out, "{}", kv(&app.theme, "endpoint", server.display_endpoint()));
+    let _ = writeln!(out, "{}", kv(&app.theme, "enabled", yes_no(&app.theme, server.enabled)));
+    let _ = writeln!(out, "{}", kv(&app.theme, "sources", server.source_label()));
+    let _ = writeln!(out, "{}", kv(&app.theme, "config", server.source_path.display()));
+    if let Some(command) = &server.command {
+        let _ = writeln!(out, "{}", kv(&app.theme, "command", command));
+    }
+    if !server.args.is_empty() {
+        let _ = writeln!(out, "{}", kv(&app.theme, "args", server.display_args().join(" ")));
+    }
+    if server.url.is_some() {
+        let _ = writeln!(out, "{}", kv(&app.theme, "url", server.display_url()));
+    }
+    if let Some(cwd) = &server.cwd {
+        let _ = writeln!(out, "{}", kv(&app.theme, "cwd", cwd.display()));
+    }
+    if !server.env.is_empty() {
+        let keys = server.env.keys().cloned().collect::<Vec<_>>().join(", ");
+        let _ = writeln!(out, "{}", kv(&app.theme, "env", keys));
+    }
+    if !server.headers.is_empty() {
+        let keys = server.headers.keys().cloned().collect::<Vec<_>>().join(", ");
+        let _ = writeln!(out, "{}", kv(&app.theme, "headers", keys));
+    }
+    let value = json!({"status": "ok", "server": mcp_server_json(server)});
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn cmd_mcp_tools(app: &App, server: Option<&str>) -> Result<i32, CliError> {
+    let manager = McpManager::new(discover_mcp(app));
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        app.theme.bold(app.theme.teal("[MCP]")),
+        app.theme.bold("live tools")
+    );
+    let mut rows = Vec::new();
+    let mut errors = Vec::new();
+    if let Some(server) = server {
+        let tools = manager.list_server_tools(server)?;
+        for tool in &tools {
+            rows.push((server.to_string(), tool.clone()));
+        }
+    } else {
+        for (server, result) in manager.probe_tools() {
+            match result {
+                Ok(tools) => rows.extend(tools.into_iter().map(|tool| (server.clone(), tool))),
+                Err(error) => {
+                    let _ = writeln!(
+                        out,
+                        "  {} {}: {}",
+                        app.theme.red("!"),
+                        server,
+                        error
+                    );
+                    errors.push(json!({"server": server, "error": error.to_string()}));
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        let _ = writeln!(out, "\n{}", app.theme.dim("No live tools returned."));
+    } else {
+        let _ = writeln!(out);
+        for (server, tool) in &rows {
+            let mark = if tool.read_only { "read-only" } else { "write" };
+            let description = if tool.description.trim().is_empty() {
+                "(no description)".to_string()
+            } else {
+                tool.description
+                    .trim()
+                    .chars()
+                    .take(160)
+                    .collect::<String>()
+            };
+            let _ = writeln!(
+                out,
+                "  {:<28} {:<18} {:<9} {}",
+                format!("{}:{}", server, tool.name),
+                mark,
+                tool.name,
+                description
+            );
+        }
+    }
+    let value = json!({
+        "status": if errors.is_empty() { "ok" } else { "partial" },
+        "tools": rows.iter().map(|(server, tool)| json!({
+            "server": server,
+            "name": tool.name,
+            "description": tool.description,
+            "read_only": tool.read_only,
+            "input_schema": tool.input_schema,
+        })).collect::<Vec<_>>(),
+        "errors": errors,
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn cmd_mcp_call(app: &App, server: &str, tool: &str, args: &str) -> Result<i32, CliError> {
+    let arguments: Value = serde_json::from_str(args)
+        .map_err(|error| CliError::Message(format!("--args must be JSON: {error}")))?;
+    if !arguments.is_object() {
+        return Err(CliError::Message("--args must be a JSON object".into()));
+    }
+    let manager = McpManager::new(discover_mcp(app));
+    let result = manager.call_raw(server, tool, arguments)?;
+    let mut out = result.content.clone();
+    if result.is_error {
+        out = format!("{} (tool reported an error)\n{out}", app.theme.red("[error]"));
+    }
+    if !result.images.is_empty() {
+        out.push_str(&format!("\n[{} image(s) returned]", result.images.len()));
+    }
+    let value = json!({
+        "status": if result.is_error { "error" } else { "ok" },
+        "server": server,
+        "tool": tool,
+        "is_error": result.is_error,
+        "content": result.content,
+        "images": result.images.len(),
+    });
+    app.emit(out, value);
+    Ok(if result.is_error { 1 } else { 0 })
+}
+
+fn cmd_mcp_add(app: &App, args: McpAddArgs) -> Result<i32, CliError> {
+    if args.url.is_none() && args.command.is_empty() {
+        return Err(CliError::Message(
+            "provide a command after `--` (stdio) or a --url (http/sse)".into(),
+        ));
+    }
+    let transport = args.transport.map(McpTransport::from).or_else(|| {
+        if args.url.is_some() {
+            Some(McpTransport::Http)
+        } else if !args.command.is_empty() {
+            Some(McpTransport::Stdio)
+        } else {
+            None
+        }
+    });
+    let mut command = args.command.into_iter();
+    let server = McpServer {
+        name: args.name,
+        transport,
+        command: command.next(),
+        args: command.collect(),
+        env: parse_pairs(&args.env, "--env")?,
+        cwd: None,
+        url: args.url,
+        headers: parse_pairs(&args.header, "--header")?,
+        enabled: true,
+        startup_timeout_ms: None,
+        call_timeout_ms: None,
+        source: String::new(),
+        sources: Vec::new(),
+        source_path: PathBuf::new(),
+    };
+    if !server.is_reachable_definition() {
+        return Err(CliError::Message(
+            "server needs a command or a url".into(),
+        ));
+    }
+    let path = mcp_config_path(app, args.workspace)?;
+    let mut config = McpConfigFile::load(&path)?;
+    let name = server.name.clone();
+    config.upsert(server);
+    config.save(&path)?;
+    if args.workspace && !morpheus_runtime::is_workspace_trusted(&app.dir) {
+        eprintln!(
+            "warning: workspace is not trusted; run `morpheus trust` before this server will be loaded"
+        );
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {} {}",
+        app.theme.bold(app.theme.teal("[MCP]")),
+        app.theme.bold("saved"),
+        name
+    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "config", path.display()));
+    let value = json!({"status": "saved", "name": name, "path": path.display().to_string()});
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn cmd_mcp_remove(app: &App, name: &str, workspace: bool) -> Result<i32, CliError> {
+    let path = mcp_config_path(app, workspace)?;
+    let mut config = McpConfigFile::load(&path)?;
+    let removed = config.remove(name);
+    if !removed {
+        return Err(CliError::Message(format!(
+            "{name:?} is not declared in {}; foreign harness configs are read-only",
+            path.display()
+        )));
+    }
+    config.save(&path)?;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {} {}",
+        app.theme.bold(app.theme.teal("[MCP]")),
+        app.theme.bold("removed"),
+        name
+    );
+    let value = json!({"status": "removed", "name": name, "path": path.display().to_string()});
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn cmd_mcp_import(app: &App, name: &str, workspace: bool) -> Result<i32, CliError> {
+    let registry = discover_mcp(app);
+    let server = registry
+        .get(name)
+        .ok_or_else(|| CliError::Message(format!("unknown MCP server {name:?}")))?
+        .clone();
+    let path = mcp_config_path(app, workspace)?;
+    let mut config = McpConfigFile::load(&path)?;
+    let imported = server.name.clone();
+    config.upsert(server);
+    config.save(&path)?;
+    if workspace && !morpheus_runtime::is_workspace_trusted(&app.dir) {
+        eprintln!(
+            "warning: workspace is not trusted; run `morpheus trust` before this server will be loaded"
+        );
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {} {}",
+        app.theme.bold(app.theme.teal("[MCP]")),
+        app.theme.bold("imported"),
+        imported
+    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "config", path.display()));
+    let value = json!({"status": "imported", "name": imported, "path": path.display().to_string()});
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn cmd_mcp_toggle(app: &App, name: &str, enabled: bool, workspace: bool) -> Result<i32, CliError> {
+    if discover_mcp(app).get(name).is_none() {
+        return Err(CliError::Message(format!("unknown MCP server {name:?}")));
+    }
+    let path = mcp_config_path(app, workspace)?;
+    let mut config = McpConfigFile::load(&path)?;
+    config.set_enabled(name, enabled);
+    config.save(&path)?;
+    morpheus_runtime::clear_mcp_caches();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {} {}",
+        app.theme.bold(app.theme.teal("[MCP]")),
+        app.theme.bold(if enabled { "enabled" } else { "disabled" }),
+        name
+    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "config", path.display()));
+    let value = json!({
+        "status": if enabled { "enabled" } else { "disabled" },
+        "name": name,
+        "path": path.display().to_string(),
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
 }
 
 // ---------------------------------------------------------------------------

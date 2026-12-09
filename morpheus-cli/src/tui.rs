@@ -42,8 +42,8 @@ use morpheus_runtime::{
     detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
     reload_custom_harnesses, run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent,
     AcpPermissionAnswer, AcpPermissionRequest, AcpSession, DispatchConfig, DispatchTarget,
-    HandoffMessage, HarnessManifest, HarnessPermissionsManifest, ImagePart, MorpheusEngine,
-    PermissionPosture,
+    HandoffMessage, HarnessManifest, HarnessPermissionsManifest, ImagePart, McpConfigFile,
+    McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture,
     RowKind, RuntimeError, ShapeAccounting, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use ratatui::backend::CrosstermBackend;
@@ -54,7 +54,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -93,7 +93,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/permission", "[reject|ask|allow]  tool authority posture (allow = YOLO auto-approve)"),
     ("/profile", "[name]  switch or create an isolated memory profile (remembered per dir)"),
     ("/team", "[slot] [harness/model|clear]  configure orchestrator team in modal (Ctrl+G / Alt+T)"),
-    ("/skills", "[query]  list installed skills across all harnesses"),
+    ("/skills", "[query] · show <name> · use <name> · clear  list/borrow harness skills"),
+    ("/mcp", "[list|tools|show|add|remove|import|enable|disable|reload]  MCP servers from every harness"),
     ("/auth", "manage harness accounts, live quota, login & logout in one UI"),
     ("/login", "[harness]  sign in or switch to another account for a harness (or open /auth)"),
     ("/logout", "[harness]  sign out of a harness without leaving Morpheus"),
@@ -520,6 +521,12 @@ struct ToolPill {
     running: bool,
     started_at: Option<Instant>,
     duration_ms: Option<u64>,
+}
+
+struct McpProbeMsg {
+    title: String,
+    body: String,
+    tone: SystemTone,
 }
 
 enum WorkerMsg {
@@ -2302,10 +2309,15 @@ struct TuiState {
     pending_foreground: Option<PendingForegroundAction>,
     hit_map: UiHitMap,
     session_index: SessionIndex,
+    mcp_rx: Option<Receiver<McpProbeMsg>>,
     resumed_context: Option<String>,
     /// Handoff block taken for the in-flight turn; restored when nothing was
     /// actually dispatched (dry-run, refusal, error).
     pending_handoff: Option<String>,
+    /// Skill queued for the next prompt (`(name, prompt block)`), and the copy
+    /// taken for the in-flight turn.
+    pending_skill: Option<(String, String)>,
+    skill_for_turn: Option<(String, String)>,
     role_toast: Option<String>,
     toast_seen: Option<(String, Instant)>,
     /// First Ctrl+C with a non-empty draft warns instead of discarding it.
@@ -2602,8 +2614,11 @@ impl TuiState {
             pending_foreground: None,
             hit_map: UiHitMap::default(),
             session_index,
+            mcp_rx: None,
             resumed_context: None,
             pending_handoff: None,
+            pending_skill: None,
+            skill_for_turn: None,
             role_toast: None,
             toast_seen: None,
             quit_armed: false,
@@ -3176,6 +3191,8 @@ impl TuiState {
     fn reset_pending_session_context(&mut self) {
         self.resumed_context = None;
         self.pending_handoff = None;
+        self.pending_skill = None;
+        self.skill_for_turn = None;
         self.last_prompt = None;
         self.last_prompt_images.clear();
         self.queued_prompts.clear();
@@ -3184,6 +3201,9 @@ impl TuiState {
     fn restore_pending_handoff(&mut self) {
         if let Some(context) = self.pending_handoff.take() {
             self.resumed_context = Some(context);
+        }
+        if let Some(skill) = self.skill_for_turn.take() {
+            self.pending_skill = Some(skill);
         }
     }
 
@@ -4965,6 +4985,7 @@ impl TuiState {
                         footer,
                     });
                     self.pending_handoff = None;
+                    self.skill_for_turn = None;
                     self.mark_resumed_handoff_delivered();
                     if !check_harness.starts_with("$ ") {
                         self.record_visual_transcript(
@@ -5082,6 +5103,499 @@ impl TuiState {
             self.toast_seen = None;
             self.failover_used_for_turn = false;
             self.dispatch_prompt_with_images(raw_display, clean_prompt, images);
+        }
+    }
+
+    fn mcp_registry(&self) -> McpRegistry {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        McpRegistry::discover(
+            Some(&self.dir),
+            home.as_deref(),
+            morpheus_runtime::is_workspace_trusted(&self.dir),
+        )
+    }
+
+    fn mcp_config_path(&self, workspace: bool) -> Option<PathBuf> {
+        if workspace {
+            Some(morpheus_runtime::mcp::workspace_mcp_config_path(&self.dir))
+        } else {
+            morpheus_runtime::mcp::user_mcp_config_path(
+                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+            )
+        }
+    }
+
+    fn spawn_mcp_task<F>(&mut self, title: impl Into<String>, job: F)
+    where
+        F: FnOnce() -> (String, SystemTone) + Send + 'static,
+    {
+        if self.mcp_rx.is_some() {
+            self.role_toast = Some("mcp: a probe is already running".into());
+            return;
+        }
+        let title = title.into();
+        let (tx, rx) = mpsc::channel();
+        self.mcp_rx = Some(rx);
+        self.role_toast = Some(format!("mcp: {title} ..."));
+        std::thread::spawn(move || {
+            let (body, tone) = job();
+            let _ = tx.send(McpProbeMsg { title, body, tone });
+        });
+    }
+
+    fn poll_mcp(&mut self) -> bool {
+        let Some(rx) = self.mcp_rx.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(msg) => {
+                self.push_system(msg.title, msg.body, msg.tone);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.mcp_rx = Some(rx);
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.role_toast = Some("mcp: probe failed".into());
+                true
+            }
+        }
+    }
+
+    fn handle_mcp(&mut self, rest: &[&str]) {
+        let sub = rest.first().copied().unwrap_or("list");
+        match sub {
+            "" | "list" => {
+                let registry = self.mcp_registry();
+                let query = rest.iter().skip(1).copied().collect::<Vec<_>>().join(" ");
+                let mut body = if registry.is_empty() {
+                    "No MCP servers found in ~/.config/morpheus, Claude Code, Codex, OpenCode, Pi, Antigravity, Reasonix, Copilot, Cursor, or the workspace.\n\nAdd one with:\n  /mcp add <name> -- <command> [args...]\n  /mcp add <name> --url https://example.test/mcp".to_string()
+                } else {
+                    let mut lines = registry.catalog(&query);
+                    if lines.is_empty() {
+                        lines.push(format!("no servers matched {query:?}"));
+                    }
+                    if lines.len() > 40 {
+                        lines.truncate(40);
+                        lines.push("... (filter with /mcp list <query>)".into());
+                    }
+                    lines.join("\n")
+                };
+                body.push_str(&format!(
+                    "\n\n{} enabled · /mcp tools [server] for live tools · /mcp show <name> · /mcp import <name>\nThe default `free` role grants the `mcp` toolset; add `mcp` to another role's toolsets to expose these tools there.",
+                    registry.enabled().count()
+                ));
+                if !morpheus_runtime::is_workspace_trusted(&self.dir) {
+                    body.push_str("\nworkspace is untrusted: workspace MCP configs are ignored (run `morpheus trust`)");
+                }
+                self.push_system(
+                    format!("mcp servers ({})", registry.len()),
+                    body,
+                    SystemTone::Accent,
+                );
+            }
+            "show" => {
+                let name = rest[1..].join(" ");
+                if name.trim().is_empty() {
+                    self.push_system("usage: /mcp show <name>", "list names with /mcp", SystemTone::Warning);
+                    return;
+                }
+                let registry = self.mcp_registry();
+                let Some(server) = registry.get(name.trim()) else {
+                    self.push_system(
+                        "unknown MCP server",
+                        format!("no server named {:?}; /mcp lists {} discovered servers", name.trim(), registry.len()),
+                        SystemTone::Error,
+                    );
+                    return;
+                };
+                let mut lines = vec![
+                    format!("transport  {}", server.effective_transport().label()),
+                    format!("endpoint   {}", server.display_endpoint()),
+                    format!("enabled    {}", if server.enabled { "yes" } else { "no" }),
+                    format!("sources    {}", server.source_label()),
+                    format!("config     {}", server.source_path.display()),
+                ];
+                if let Some(cwd) = &server.cwd {
+                    lines.push(format!("cwd        {}", cwd.display()));
+                }
+                if !server.env.is_empty() {
+                    lines.push(format!(
+                        "env        {}",
+                        server.env.keys().cloned().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                if !server.headers.is_empty() {
+                    lines.push(format!(
+                        "headers    {}",
+                        server.headers.keys().cloned().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                self.push_system(
+                    format!("mcp · {}", server.name),
+                    lines.join("\n"),
+                    SystemTone::Accent,
+                );
+            }
+            "tools" | "probe" => {
+                let server = rest.get(1).map(|server| (*server).to_string());
+                let dir = self.dir.clone();
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let trusted = morpheus_runtime::is_workspace_trusted(&dir);
+                let title = match server.as_deref() {
+                    Some(server) => format!("mcp tools · {server}"),
+                    None => "mcp tools".into(),
+                };
+                self.spawn_mcp_task(title, move || {
+                    let manager = McpManager::new(McpRegistry::discover(
+                        Some(&dir),
+                        home.as_deref(),
+                        trusted,
+                    ));
+                    let probes = match server.as_deref() {
+                        Some(server) => match manager.list_server_tools(server) {
+                            Ok(tools) => vec![(server.to_string(), Ok(tools))],
+                            Err(error) => vec![(server.to_string(), Err(error))],
+                        },
+                        None => manager.probe_tools(),
+                    };
+                    let mut lines = Vec::new();
+                    let mut total = 0usize;
+                    let mut failures = 0usize;
+                    for (server, result) in probes {
+                        match result {
+                            Ok(tools) => {
+                                total += tools.len();
+                                for tool in tools {
+                                    let kind = if tool.read_only { "read-only" } else { "write" };
+                                    let description = if tool.description.trim().is_empty() {
+                                        "(no description)".to_string()
+                                    } else {
+                                        truncate_chars(tool.description.trim(), 160)
+                                    };
+                                    lines.push(format!(
+                                        "{server} · {:<26} {kind:<9} {description}",
+                                        tool.name
+                                    ));
+                                }
+                            }
+                            Err(error) => {
+                                failures += 1;
+                                lines.push(format!("{server} · ERROR {error}"));
+                            }
+                        }
+                    }
+                    let tone = if total > 0 {
+                        SystemTone::Success
+                    } else if failures > 0 {
+                        SystemTone::Error
+                    } else {
+                        SystemTone::Warning
+                    };
+                    let body = if lines.is_empty() {
+                        "No enabled MCP servers returned tools. Check /mcp and /mcp show <name>.".to_string()
+                    } else {
+                        if lines.len() > 120 {
+                            lines.truncate(120);
+                            lines.push("... (tool list truncated; /mcp tools <server> narrows it)".into());
+                        }
+                        lines.join("\n")
+                    };
+                    (body, tone)
+                });
+            }
+            "call" => {
+                let Some(server) = rest.get(1).copied() else {
+                    self.push_system(
+                        "usage: /mcp call <server> <tool> [json-args]",
+                        "Example: /mcp call context7 resolve-library-id {\"libraryName\":\"tokio\"}",
+                        SystemTone::Warning,
+                    );
+                    return;
+                };
+                let Some(tool) = rest.get(2).copied() else {
+                    self.push_system("usage: /mcp call <server> <tool> [json-args]", "missing tool name", SystemTone::Warning);
+                    return;
+                };
+                let args = if rest.len() > 3 {
+                    rest[3..].join(" ")
+                } else {
+                    "{}".to_string()
+                };
+                let arguments: serde_json::Value = match serde_json::from_str::<serde_json::Value>(&args) {
+                    Ok(value) if value.is_object() => value,
+                    Ok(_) => {
+                        self.push_system("mcp call", "arguments must be a JSON object", SystemTone::Warning);
+                        return;
+                    }
+                    Err(error) => {
+                        self.push_system("mcp call", format!("invalid JSON arguments: {error}"), SystemTone::Warning);
+                        return;
+                    }
+                };
+                let dir = self.dir.clone();
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let trusted = morpheus_runtime::is_workspace_trusted(&dir);
+                let server_owned = server.to_string();
+                let tool_owned = tool.to_string();
+                let title = format!("mcp call · {server} {tool}");
+                self.spawn_mcp_task(title, move || {
+                    let manager = McpManager::new(McpRegistry::discover(
+                        Some(&dir),
+                        home.as_deref(),
+                        trusted,
+                    ));
+                    match manager.call_raw(&server_owned, &tool_owned, arguments) {
+                        Ok(result) => {
+                            let mut body = truncate_chars(&result.content, 8_000);
+                            if !result.images.is_empty() {
+                                body.push_str(&format!("\n[{} image(s) returned]", result.images.len()));
+                            }
+                            (
+                                body,
+                                if result.is_error { SystemTone::Error } else { SystemTone::Success },
+                            )
+                        }
+                        Err(error) => (error.to_string(), SystemTone::Error),
+                    }
+                });
+            }
+            "add" => {
+                let mut name: Option<String> = None;
+                let mut url: Option<String> = None;
+                let mut transport: Option<McpTransport> = None;
+                let mut env = BTreeMap::new();
+                let mut headers = BTreeMap::new();
+                let mut workspace = false;
+                let mut command: Vec<String> = Vec::new();
+                let mut index = 1usize;
+                while index < rest.len() {
+                    match rest[index] {
+                        "--url" => {
+                            index += 1;
+                            url = rest.get(index).map(|value| (*value).to_string());
+                        }
+                        "--transport" => {
+                            index += 1;
+                            transport = rest.get(index).and_then(|value| match value.to_ascii_lowercase().as_str() {
+                                "stdio" => Some(McpTransport::Stdio),
+                                "http" | "streamable-http" => Some(McpTransport::Http),
+                                "sse" => Some(McpTransport::Sse),
+                                _ => None,
+                            });
+                        }
+                        "--env" | "--header" => {
+                            let header = rest[index] == "--header";
+                            index += 1;
+                            if let Some(pair) = rest.get(index) {
+                                if let Some((key, value)) = pair.split_once('=') {
+                                    if header {
+                                        headers.insert(key.to_string(), value.to_string());
+                                    } else {
+                                        env.insert(key.to_string(), value.to_string());
+                                    }
+                                } else {
+                                    let flag = if header { "--header" } else { "--env" };
+                                    self.push_system(
+                                        "mcp add",
+                                        format!("{flag} expects KEY=VALUE, got {pair:?}"),
+                                        SystemTone::Warning,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        "--workspace" => workspace = true,
+                        "--" => {
+                            command.extend(rest[index + 1..].iter().map(|value| (*value).to_string()));
+                            break;
+                        }
+                        value if name.is_none() => name = Some(value.to_string()),
+                        value => command.push(value.to_string()),
+                    }
+                    index += 1;
+                }
+                let Some(name) = name else {
+                    self.push_system(
+                        "usage: /mcp add <name> -- <command> [args...]",
+                        "or: /mcp add <name> --url https://example.test/mcp [--transport http|sse]",
+                        SystemTone::Warning,
+                    );
+                    return;
+                };
+                if command.is_empty() && url.is_none() {
+                    self.push_system(
+                        "mcp add",
+                        "provide a command after `--` (stdio) or a --url (http/sse)",
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
+                let inferred = transport.or_else(|| {
+                    if url.is_some() {
+                        Some(McpTransport::Http)
+                    } else if !command.is_empty() {
+                        Some(McpTransport::Stdio)
+                    } else {
+                        None
+                    }
+                });
+                let mut command = command.into_iter();
+                let server = McpServer {
+                    name: name.clone(),
+                    transport: inferred,
+                    command: command.next(),
+                    args: command.collect(),
+                    env,
+                    cwd: None,
+                    url,
+                    headers,
+                    enabled: true,
+                    startup_timeout_ms: None,
+                    call_timeout_ms: None,
+                    source: String::new(),
+                    sources: Vec::new(),
+                    source_path: PathBuf::new(),
+                };
+                let Some(path) = self.mcp_config_path(workspace) else {
+                    self.push_system("mcp add", "cannot resolve the Morpheus config directory", SystemTone::Error);
+                    return;
+                };
+                let mut config = match McpConfigFile::load(&path) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        self.push_system("mcp add", error.to_string(), SystemTone::Error);
+                        return;
+                    }
+                };
+                config.upsert(server);
+                match config.save(&path) {
+                    Ok(()) => {
+                        morpheus_runtime::clear_mcp_caches();
+                        let mut body = format!("saved to {}", path.display());
+                        if workspace && !morpheus_runtime::is_workspace_trusted(&self.dir) {
+                            body.push_str("\nworkspace is not trusted; run `morpheus trust` before it loads");
+                        }
+                        self.push_system(format!("mcp · {name}"), body, SystemTone::Success);
+                    }
+                    Err(error) => self.push_system("mcp add failed", error.to_string(), SystemTone::Error),
+                }
+            }
+            "remove" | "import" | "enable" | "disable" | "reload" => {
+                if sub == "reload" {
+                    morpheus_runtime::clear_mcp_caches();
+                    self.role_toast = Some("mcp: cleared live sessions and tool cache".into());
+                    return;
+                }
+                let name = rest[1..].join(" ");
+                if name.trim().is_empty() {
+                    self.push_system(
+                        format!("usage: /mcp {sub} <name>"),
+                        "list names with /mcp",
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
+                let workspace = rest.contains(&"--workspace");
+                let name = name.replace("--workspace", "");
+                let name = name.trim().to_string();
+                if sub == "import" {
+                    let registry = self.mcp_registry();
+                    let Some(server) = registry.get(&name).cloned() else {
+                        self.push_system(
+                            "unknown MCP server",
+                            format!("no server named {name:?}; /mcp lists what is available"),
+                            SystemTone::Error,
+                        );
+                        return;
+                    };
+                    let Some(path) = self.mcp_config_path(workspace) else {
+                        self.push_system("mcp import", "cannot resolve the Morpheus config directory", SystemTone::Error);
+                        return;
+                    };
+                    let mut config = match McpConfigFile::load(&path) {
+                        Ok(config) => config,
+                        Err(error) => {
+                            self.push_system("mcp import", error.to_string(), SystemTone::Error);
+                            return;
+                        }
+                    };
+                    config.upsert(server);
+                    match config.save(&path) {
+                        Ok(()) => {
+                            morpheus_runtime::clear_mcp_caches();
+                            let mut body = format!("{name} -> {}", path.display());
+                            if workspace && !morpheus_runtime::is_workspace_trusted(&self.dir) {
+                                body.push_str("\nworkspace is not trusted; run `morpheus trust` before it loads");
+                            }
+                            self.push_system("mcp · imported", body, SystemTone::Success);
+                        }
+                        Err(error) => self.push_system("mcp import failed", error.to_string(), SystemTone::Error),
+                    }
+                    return;
+                }
+                let Some(path) = self.mcp_config_path(workspace) else {
+                    self.push_system("mcp", "cannot resolve the Morpheus config directory", SystemTone::Error);
+                    return;
+                };
+                let mut config = match McpConfigFile::load(&path) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        self.push_system("mcp", error.to_string(), SystemTone::Error);
+                        return;
+                    }
+                };
+                match sub {
+                    "remove" => {
+                        if !config.remove(&name) {
+                            self.push_system(
+                                "not in Morpheus config",
+                                format!("{name:?} is not declared in {}; foreign harness configs are read-only", path.display()),
+                                SystemTone::Warning,
+                            );
+                            return;
+                        }
+                    }
+                    "enable" | "disable" => {
+                        if self.mcp_registry().get(&name).is_none() {
+                            self.push_system(
+                                "unknown MCP server",
+                                format!("no server named {name:?}; /mcp lists what is available"),
+                                SystemTone::Error,
+                            );
+                            return;
+                        }
+                        config.set_enabled(&name, sub == "enable");
+                    }
+                    _ => {}
+                }
+                match config.save(&path) {
+                    Ok(()) => {
+                        morpheus_runtime::clear_mcp_caches();
+                        self.push_system(
+                            format!("mcp · {sub}"),
+                            format!("{name} -> {}", path.display()),
+                            SystemTone::Success,
+                        );
+                    }
+                    Err(error) => self.push_system("mcp update failed", error.to_string(), SystemTone::Error),
+                }
+            }
+            "help" | "?" => {
+                self.push_system(
+                    "mcp commands",
+                    "/mcp [list]                      servers discovered in every harness\n/mcp show <name>                 transport, sources, and config path\n/mcp tools [server]              connect and list live tools\n/mcp call <server> <tool> [json]  invoke one tool\n/mcp add <name> -- <cmd...>       add a stdio server to ~/.config/morpheus/mcp.toml\n/mcp add <name> --url <url>       add a streamable-HTTP server\n/mcp import <name>                copy a foreign server into Morpheus config\n/mcp remove|enable|disable <name> edit Morpheus config\n/mcp reload                       drop live sessions and re-list tools",
+                    SystemTone::Accent,
+                );
+            }
+            other => {
+                self.push_system(
+                    "unknown mcp command",
+                    format!("/mcp {other} is not a subcommand; use /mcp help"),
+                    SystemTone::Warning,
+                );
+            }
         }
     }
 
@@ -5386,6 +5900,74 @@ impl TuiState {
                 );
             }
             "skills" => {
+                if rest.first().copied() == Some("clear") {
+                    let had = self.pending_skill.take().is_some();
+                    self.role_toast = Some(if had {
+                        "cleared queued skill".into()
+                    } else {
+                        "no skill was queued".into()
+                    });
+                    return;
+                }
+                if rest.first().copied() == Some("use") {
+                    let name = rest[1..].join(" ");
+                    if name.trim().is_empty() {
+                        self.push_system(
+                            "usage: /skills use <name>",
+                            "list names with /skills",
+                            SystemTone::Warning,
+                        );
+                        return;
+                    }
+                    let registry = morpheus_runtime::SkillRegistry::discover_for(Some(&self.dir));
+                    match registry.get(name.trim()) {
+                        Some(skill) => {
+                            let label = format!("{} · {}", skill.name, skill.source);
+                            self.pending_skill =
+                                Some((skill.name.clone(), skill.prompt_block()));
+                            self.role_toast = Some(format!(
+                                "skill queued for next prompt: {label}"
+                            ));
+                        }
+                        None => self.push_system(
+                            "unknown skill",
+                            format!(
+                                "no skill named {:?}; /skills lists {} discovered skills",
+                                name.trim(),
+                                registry.len()
+                            ),
+                            SystemTone::Error,
+                        ),
+                    }
+                    return;
+                }
+                if rest.first().copied() == Some("show") {
+                    let name = rest[1..].join(" ");
+                    let registry = morpheus_runtime::SkillRegistry::discover_for(Some(&self.dir));
+                    match registry.get(name.trim()) {
+                        Some(skill) => {
+                            let body = truncate_chars(skill.body.trim(), 4_000);
+                            self.push_system(
+                                format!("skill · {}", skill.name),
+                                format!(
+                                    "source   {}\npath     {}\nsha256   {}\nallowed  {}\n\n{}",
+                                    skill.source,
+                                    skill.path.display(),
+                                    skill.sha256,
+                                    skill.allowed_tools.as_deref().unwrap_or("(none)"),
+                                    body
+                                ),
+                                SystemTone::Accent,
+                            );
+                        }
+                        None => self.push_system(
+                            "unknown skill",
+                            format!("no skill named {:?}", name.trim()),
+                            SystemTone::Error,
+                        ),
+                    }
+                    return;
+                }
                 let query = rest.join(" ").to_lowercase();
                 let skills = discover_installed_skills(&self.dir);
                 let filtered: Vec<&(String, String, String)> = skills
@@ -5422,6 +6004,9 @@ impl TuiState {
                         SystemTone::Accent,
                     );
                 }
+            }
+            "mcp" => {
+                self.handle_mcp(&rest);
             }
             "copy" => {
                 let last_reply = self.entries.iter().rev().find_map(|e| match e {
@@ -6906,16 +7491,27 @@ impl TuiState {
         self.last_prompt_images = images.clone();
         self.record_visual_transcript(PreviewRole::User, None, display.clone(), Vec::new(), None);
         self.push_entry(EntryKind::User { text: display });
-        let effective_prompt = if let Some(ctx) = self.resumed_context.take() {
+        let skill = self.pending_skill.take();
+        self.skill_for_turn = skill.clone();
+        let handoff = self.resumed_context.take();
+        if let Some(ctx) = handoff.as_ref() {
             self.pending_handoff = Some(ctx.clone());
-            format!("{ctx}{prompt}")
-        } else {
+        }
+        let mut effective_prompt = String::new();
+        if let Some((_, block)) = skill.as_ref() {
+            effective_prompt.push_str(block);
+        }
+        if let Some(ctx) = handoff.as_ref() {
+            effective_prompt.push_str(ctx);
+        }
+        if effective_prompt.is_empty() {
             if self.resumed_meta.as_ref().is_some_and(|m| m.is_native && !m.delivered) {
                 self.mark_resumed_handoff_delivered();
             }
-            prompt
-        };
-        let mut effective_prompt = effective_prompt;
+            effective_prompt.push_str(&prompt);
+        } else {
+            effective_prompt.push_str(&prompt);
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let dispatch_config = if self.role == "orchestrator" {
             dispatch_config_for_team(
@@ -7638,6 +8234,9 @@ pub fn run(
             dirty = true;
         }
         if state.poll_active_auth_login() {
+            dirty = true;
+        }
+        if state.poll_mcp() {
             dirty = true;
         }
         if state.poll_toast_expiry() {
@@ -10254,6 +10853,17 @@ fn render_activity_wave(tick: usize) -> &'static str {
     FRAMES[tick % FRAMES.len()]
 }
 
+/// Truncate at a Unicode scalar boundary, appending an ellipsis when text was
+/// dropped. Used by `/skills show` for long SKILL.md bodies.
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    let mut out = raw.chars().take(max_chars).collect::<String>();
+    out.push('…');
+    out
+}
+
 fn truncate_single_line(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -10829,6 +11439,7 @@ fn kv_line(k: &str, v: &str, p: &TuiPalette) -> Line<'static> {
     ])
 }
 
+#[derive(Debug)]
 struct SlashMatch {
     cmd: String,
     desc: String,
@@ -11128,6 +11739,10 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         Cow::Borrowed(
             " Ctrl+G edit team · Enter orchestrate · Tab role · Ctrl+P models · /auth · Ctrl+C quit",
         )
+    } else if let Some((name, _)) = state.pending_skill.as_ref() {
+        Cow::Owned(format!(
+            " skill {name} queued for the next prompt · /skills clear · Enter send · Ctrl+P models"
+        ))
     } else if state.resumed_meta.is_some() {
         Cow::Borrowed(
             " Enter send · ↑/↓ history · Ctrl+T full/agent view · Ctrl+O tools · /auth · Ctrl+P models",
@@ -17147,6 +17762,20 @@ mod tests {
         let compact = matching_slash_commands("/compact", "agy", &harness_cmds);
         assert_eq!(compact.len(), 1);
         assert_eq!(compact[0].harness, None);
+    }
+
+    #[test]
+    fn morpheus_mcp_command_shadows_every_harness_mcp() {
+        for harness in ["claude", "codex", "opencode", "pi"] {
+            let matches = matching_slash_commands(
+                "/mcp",
+                harness,
+                &[("mcp".into(), "native MCP command".into())],
+            );
+            assert_eq!(matches.len(), 1, "harness {harness}: {matches:?}");
+            assert_eq!(matches[0].cmd, "/mcp");
+            assert_eq!(matches[0].harness, None);
+        }
     }
 
     #[test]

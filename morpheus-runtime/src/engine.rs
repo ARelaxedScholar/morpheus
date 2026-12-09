@@ -10,6 +10,7 @@ use crate::error::{Result, RuntimeError};
 use crate::handoff::{HandoffMessage, HandoffPacket};
 use crate::ledger::{ElidedRef, LedgerRow, MarkRow, PolicySnapshot, ShapeAccounting, SightLedger};
 use crate::mark::{self, Mark, VerificationReport};
+use crate::mcp::{McpManager, McpRegistry};
 use crate::memory::{Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
 use crate::plugins::{discover_plugins_for_profile, notify_hooks, PluginKind, PluginManifest};
 use crate::profiles::{self, RoleProfile};
@@ -41,6 +42,7 @@ pub struct MorpheusEngine {
     memory: MemoryStore,
     profiles: Vec<RoleProfile>,
     plugins: Vec<PluginManifest>,
+    mcp: McpManager,
 }
 
 impl MorpheusEngine {
@@ -150,6 +152,12 @@ impl MorpheusEngine {
         }
         let plugins =
             discover_plugins_for_profile(&workspace, &state_dir, profile_name.as_deref());
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mcp = McpManager::new(McpRegistry::discover(
+            Some(&workspace),
+            home.as_deref(),
+            workspace_trusted,
+        ));
         Ok(Self {
             workspace,
             state_dir,
@@ -161,6 +169,7 @@ impl MorpheusEngine {
             memory,
             profiles,
             plugins,
+            mcp,
         })
     }
 
@@ -186,6 +195,11 @@ impl MorpheusEngine {
     /// Discovered plugins active for this workspace, state dir, and profile.
     pub fn plugins(&self) -> &[PluginManifest] {
         &self.plugins
+    }
+
+    /// MCP servers discovered from every harness for this workspace.
+    pub fn mcp(&self) -> &McpManager {
+        &self.mcp
     }
 
     fn append_and_notify(&self, row: LedgerRow) -> Result<LedgerRow> {

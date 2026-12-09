@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 /// Load a skill body up to this many bytes; larger bodies are clamped.
 pub const MAX_SKILL_BODY_BYTES: usize = 256 * 1024;
+/// Cap on a skill body injected into a native prompt.
+pub const MAX_INJECTED_SKILL_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skill {
@@ -28,6 +30,26 @@ pub struct Skill {
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<String>,
+}
+
+impl Skill {
+    /// Prompt preamble used when a native harness borrows this skill. The body
+    /// is clamped so one skill cannot consume the whole context window.
+    pub fn prompt_block(&self) -> String {
+        let mut body = self.body.trim().to_string();
+        if body.len() > MAX_INJECTED_SKILL_BYTES {
+            let mut boundary = MAX_INJECTED_SKILL_BYTES;
+            while boundary > 0 && !body.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            body.truncate(boundary);
+            body.push_str("\n\n[skill body truncated for prompt budget]");
+        }
+        format!(
+            "[MORPHEUS SKILL · {} · {} · sha256:{}]\nUse this skill for the current task.\n---\n{}\n---\n",
+            self.name, self.source, self.sha256, body
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default)]
