@@ -314,6 +314,7 @@ enum WorkerMsg {
 struct WarmAcp {
     harness: String,
     model: String,
+    effort: Option<String>,
     session: AcpSession,
 }
 
@@ -817,7 +818,7 @@ impl TuiState {
         let thinking_level = prefs.thinking;
         let host = crate::sanitize_segment(&crate::host_name(), "local");
         let session_index = SessionIndex::start(&app.dir, &host);
-        Ok(Self {
+        let mut state = Self {
             dir: app.dir.clone(),
             host,
             tab: crate::sanitize_segment(&app.tab, "main"),
@@ -864,7 +865,9 @@ impl TuiState {
             tick: 0,
             should_quit: false,
             should_suspend: false,
-        })
+        };
+        state.prewarm_acp();
+        Ok(state)
     }
 
     fn open_engine(&self) -> Result<MorpheusEngine, CliError> {
@@ -1068,6 +1071,54 @@ impl TuiState {
         if let Ok(mut guard) = self.cli_session.lock() {
             *guard = Some((harness.to_string(), session_id.to_string()));
         }
+    }
+
+    fn prewarm_acp(&mut self) {
+        if !matches!(self.harness.as_str(), "reasonix" | "agy") {
+            return;
+        }
+        let warm_acp = Arc::clone(&self.warm_acp);
+        let harness = self.harness.clone();
+        let model = self.model.clone();
+        let effort = self.thinking_level.clone();
+        let dir = self.dir.clone();
+        std::thread::spawn(move || {
+            let Ok(mut guard) = warm_acp.lock() else {
+                return;
+            };
+            let already_warm = guard
+                .as_mut()
+                .is_some_and(|w| w.harness == harness && w.model == model && w.session.is_alive());
+            if already_warm {
+                return;
+            }
+            let (program, args): (&str, Vec<String>) = if harness == "reasonix" {
+                let mut a = vec!["acp".into(), "-permission-mode".into(), "auto".into()];
+                if !model.is_empty() {
+                    a.push("-model".into());
+                    a.push(model.clone());
+                }
+                ("reasonix", a)
+            } else {
+                ("agy", vec!["acp".into(), "--dangerously-skip-permissions".into()])
+            };
+            if let Ok(mut session) = AcpSession::spawn(program, &args, &dir) {
+                if harness == "agy" && !model.is_empty() {
+                    if let Some(lvl) = effort.as_deref() {
+                        let _ = session.set_model(&format!("{model}-{lvl}"))
+                            || session.set_model(&model);
+                    } else {
+                        let _ = session.set_model(&model);
+                    }
+                }
+                *guard = Some(WarmAcp {
+                    harness,
+                    model,
+                    effort,
+                    session,
+                });
+            }
+        });
     }
 
     fn build_full_context_dump(&self, from_harness: &str, to_harness: &str) -> Option<(String, usize)> {
@@ -1520,6 +1571,7 @@ impl TuiState {
                 }
                 self.reset_cli_session();
                 self.save_prefs();
+                self.prewarm_acp();
                 self.push_system(
                     if handoff_note.is_empty() && naked_note.is_empty() {
                         "harness switched"
@@ -2003,6 +2055,7 @@ impl TuiState {
         }
         self.reset_cli_session();
         self.save_prefs();
+        self.prewarm_acp();
 
         let title = if harness_changed {
             if handoff_note.is_empty() && naked_note.is_empty() {
@@ -2439,6 +2492,7 @@ fn execute_worker(
                     *guard = Some(WarmAcp {
                         harness: spec.name.to_string(),
                         model: ctx.model.clone(),
+                        effort: None,
                         session,
                     });
                 }
@@ -2450,15 +2504,17 @@ fn execute_worker(
             return WorkerResult::Error("warm acp session unavailable".into());
         };
         let mut agy_model_note: Option<&'static str> = None;
-        if spec.name == "agy" && !ctx.model.is_empty() {
+        if spec.name == "agy"
+            && !ctx.model.is_empty()
+            && (needs_spawn || warm.effort != ctx.thinking_effort)
+        {
             let switched = if let Some(lvl) = ctx.thinking_effort.as_deref() {
                 let with_effort = format!("{}-{lvl}", ctx.model);
                 warm.session.set_model(&with_effort) || warm.session.set_model(&ctx.model)
-            } else if needs_spawn {
-                warm.session.set_model(&ctx.model)
             } else {
-                true
+                warm.session.set_model(&ctx.model)
             };
+            warm.effort = ctx.thinking_effort.clone();
             if !switched {
                 agy_model_note = Some("model:agy-default");
             }
