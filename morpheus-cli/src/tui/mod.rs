@@ -8,12 +8,14 @@
 mod clipboard;
 mod emblem;
 mod layout;
+mod selection;
 #[cfg(test)]
 mod tests;
 
 use self::clipboard::*;
 use self::emblem::*;
 use self::layout::*;
+use self::selection::*;
 
 use crate::commands::{self, CliError};
 use crate::theme::{self, RunStats};
@@ -2141,6 +2143,9 @@ struct TuiState {
     scroll: usize,
     auto_scroll: bool,
     last_max_scroll: usize,
+    transcript_rect: Option<Rect>,
+    transcript_cells: Vec<Vec<String>>,
+    text_selection: Option<TextSelection>,
     busy_since: Option<Instant>,
     started_at: Instant,
     worker_rx: Option<Receiver<WorkerMsg>>,
@@ -2422,6 +2427,9 @@ impl TuiState {
             scroll: 0,
             auto_scroll: true,
             last_max_scroll: 0,
+            transcript_rect: None,
+            transcript_cells: Vec::new(),
+            text_selection: None,
             busy_since: None,
             started_at: Instant::now(),
             worker_rx: None,
@@ -5660,7 +5668,7 @@ impl TuiState {
                 self.mouse_capture_explicit = true;
                 self.save_prefs();
                 self.role_toast = Some(if self.mouse_capture {
-                    "mouse capture: on (in-app wheel & click · hold Shift to select text)".into()
+                    "mouse capture: on (wheel, click & drag-to-select auto-copy)".into()
                 } else {
                     "mouse capture: off (native terminal text select & copy/paste)".into()
                 });
@@ -8429,6 +8437,7 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            let had_selection = state.text_selection.take().is_some();
             // Active floating modals receive clicks first; clicking outside closes them.
             if state.auth_modal.is_some() {
                 let in_subflow = state.auth_modal.as_ref().is_some_and(|m| {
@@ -8735,9 +8744,60 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                     return true;
                 }
             }
+            // Drag-to-select inside the transcript area (no Shift required).
+            if let Some(rect) = state.transcript_rect {
+                if rect_contains(rect, col, row) {
+                    state.text_selection = Some(TextSelection {
+                        anchor: (col, row),
+                        head: (col, row),
+                        dragging: true,
+                    });
+                    return true;
+                }
+            }
+            return had_selection;
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if let (Some(rect), Some(sel)) = (state.transcript_rect, state.text_selection.as_mut()) {
+                if sel.dragging {
+                    sel.head = clamp_to_rect(col, row, rect);
+                    return true;
+                }
+            }
             return false;
         }
-        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {}
+        MouseEventKind::Up(MouseButton::Left) => {
+            if let (Some(rect), Some(sel)) = (state.transcript_rect, state.text_selection.as_mut()) {
+                if sel.dragging {
+                    sel.head = clamp_to_rect(col, row, rect);
+                    sel.dragging = false;
+                    let completed = *sel;
+                    if completed.anchor == completed.head {
+                        state.text_selection = None;
+                        return true;
+                    }
+                    let text = extract_selection_text(&state.transcript_cells, rect, completed);
+                    if text.is_empty() {
+                        state.text_selection = None;
+                    } else {
+                        let chars = text.chars().count();
+                        match copy_to_clipboard(&text) {
+                            Ok(method) => {
+                                state.role_toast = Some(format!("copied {chars} chars via {method}"));
+                            }
+                            Err(err) => {
+                                state.role_toast = Some(format!("copy failed: {err}"));
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            state.text_selection = None;
+        }
         _ => return false,
     }
 
@@ -8816,6 +8876,7 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
 }
 
 fn handle_key(state: &mut TuiState, key: KeyEvent) {
+    state.text_selection = None;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -9169,15 +9230,22 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         ])
         .split(area);
 
-    if state.show_inspector && chunks[0].width >= 76 {
+    let transcript_area = if state.show_inspector && chunks[0].width >= 76 {
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
             .split(chunks[0]);
         draw_transcript(frame, body[0], state, &p);
         draw_inspector(frame, body[1], state, &p);
+        body[0]
     } else {
         draw_transcript(frame, chunks[0], state, &p);
+        chunks[0]
+    };
+    state.transcript_rect = Some(transcript_area);
+    state.transcript_cells = capture_rect_cells(frame.buffer_mut(), transcript_area);
+    if let Some(sel) = state.text_selection {
+        apply_selection_highlight(frame.buffer_mut(), transcript_area, sel, p.accent, p.bg);
     }
 
     if !slash_matches.is_empty() {
