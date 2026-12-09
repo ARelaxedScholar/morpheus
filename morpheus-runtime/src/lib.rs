@@ -32,7 +32,11 @@ pub use acp::{
     AcpPermissionOption, AcpPermissionRequest, AcpRunResult, AcpSession,
 };
 pub use adapters::{
-    adapter_for, acp_permission_args, cli_permission_args, harness_names, harness_spec, CallContext,
+    acp_command_for, acp_permission_args, acp_permission_args_for, adapter_for, all_harness_specs,
+    cli_permission_args, cli_permission_args_for, custom_harness_manifest,
+    discover_custom_harnesses, harness_names, harness_spec, is_acp_harness,
+    register_custom_harness_manifest, reload_custom_harnesses, save_user_harness_manifest,
+    user_harnesses_dir, CallContext, CliPrompt, HarnessManifest, HarnessPermissionsManifest,
     HarnessSpec, NativeCli, NativeCliPreview, NativeCliResult, NativeCliSpec, ObservedResponse,
     PermissionPosture, ShapedRequest, WireOverlay, HARNESS_REGISTRY,
     RECEIPT_ELISION_THRESHOLD_BYTES,

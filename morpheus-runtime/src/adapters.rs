@@ -19,10 +19,13 @@ use morpheus_core::{
     AdapterCapabilities, AdapterTier, DefaultSightPolicy, Grant, ModelTier, PolicyAxes,
     ReceiptsMode, RefusalReason, ShapedMetrics, SightPolicy, SightRequest,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{OnceLock, RwLock};
 
 /// Receipts larger than this are elided to handles when handle mode is active.
 pub const RECEIPT_ELISION_THRESHOLD_BYTES: usize = 1024;
@@ -338,7 +341,455 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
     },
 ];
 
+/// Per-posture CLI/ACP permission flags declared in a custom harness manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct HarnessPermissionsManifest {
+    #[serde(default)]
+    pub reject: Vec<String>,
+    #[serde(default)]
+    pub ask: Vec<String>,
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+impl HarnessPermissionsManifest {
+    pub fn args_for(&self, posture: PermissionPosture) -> &[String] {
+        match posture {
+            PermissionPosture::Reject => &self.reject,
+            PermissionPosture::Ask => &self.ask,
+            PermissionPosture::Allow => &self.allow,
+        }
+    }
+}
+
+/// Declarative manifest for absorbing any external provider harness without
+/// recompiling Morpheus.
+///
+/// Discovered from `~/.config/morpheus/harnesses/*.toml` and
+/// `<workspace>/.morpheus/harnesses/*.toml` (workspace wins on name collision).
+/// Any ACP server (`transport = "acp"`), headless CLI (`transport = "cli"`), or
+/// wire profile (`transport = "wire"`) can be declared here and immediately
+/// participates in `Ctrl+P`, `/team`, `/swap`, `morpheus run`, and Verus-gated
+/// policy checks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HarnessManifest {
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// `"acp"`, `"cli"`, or `"wire"`. Defaults to `"cli"`.
+    #[serde(default = "default_harness_transport")]
+    pub transport: String,
+    /// Executable name or path (required for `"acp"` and `"cli"`).
+    #[serde(default)]
+    pub program: String,
+    #[serde(default)]
+    pub prefix_args: Vec<String>,
+    #[serde(default)]
+    pub suffix_args: Vec<String>,
+    /// `"acp"`, `"positional"`, `"stdin"`, or `"none"`. Inferred from
+    /// `transport` when omitted.
+    #[serde(default)]
+    pub prompt_mode: Option<String>,
+    #[serde(default)]
+    pub model_flag: Option<String>,
+    #[serde(default)]
+    pub thinking_flag: Option<String>,
+    #[serde(default)]
+    pub allowed_tools_flag: Option<String>,
+    #[serde(default)]
+    pub resume_flag: Option<String>,
+    /// Optional model ids exposed in `/model` and `Ctrl+P`. When empty, a
+    /// `"default"` entry is synthesized so the harness is immediately usable.
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub permissions: HarnessPermissionsManifest,
+}
+
+fn default_harness_transport() -> String {
+    "cli".to_string()
+}
+
+impl HarnessManifest {
+    fn normalized_transport(&self) -> &str {
+        match self.transport.trim().to_ascii_lowercase().as_str() {
+            "acp" => "acp",
+            "wire" | "wire_overlay" => "wire",
+            _ => "cli",
+        }
+    }
+
+    fn resolved_prompt_mode(&self) -> CliPrompt {
+        if let Some(mode) = self.prompt_mode.as_deref() {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "acp" => return CliPrompt::Acp,
+                "stdin" => return CliPrompt::Stdin,
+                "none" => return CliPrompt::None,
+                "positional" => return CliPrompt::Positional,
+                _ => {}
+            }
+        }
+        if self.normalized_transport() == "acp" {
+            CliPrompt::Acp
+        } else {
+            CliPrompt::Positional
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        let name = self.name.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return false;
+        }
+        if self.normalized_transport() != "wire" && self.program.trim().is_empty() {
+            return false;
+        }
+        true
+    }
+
+    fn build_static_spec(&self) -> &'static HarnessSpec {
+        let leak_str = |s: &str| -> &'static str { Box::leak(s.trim().to_string().into_boxed_str()) };
+        let leak_slice = |items: &[String]| -> &'static [&'static str] {
+            let v: Vec<&'static str> = items.iter().map(|s| leak_str(s)).collect();
+            Box::leak(v.into_boxed_slice())
+        };
+
+        let name = leak_str(&self.name);
+        let aliases = leak_slice(&self.aliases);
+        let transport = self.normalized_transport();
+        let prompt_mode = self.resolved_prompt_mode();
+
+        let (tier, capabilities, cli) = if transport == "wire" {
+            let cli = if self.program.trim().is_empty() {
+                None
+            } else {
+                Some(NativeCliSpec {
+                    program: leak_str(&self.program),
+                    prefix_args: leak_slice(&self.prefix_args),
+                    prompt_mode,
+                    suffix_args: leak_slice(&self.suffix_args),
+                    allowed_tools_flag: self
+                        .allowed_tools_flag
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(leak_str),
+                    model_flag: self
+                        .model_flag
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(leak_str),
+                    thinking_flag: self
+                        .thinking_flag
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(leak_str),
+                })
+            };
+            (AdapterTier::WireOverlay, FULL_WIRE_CAPS, cli)
+        } else {
+            let has_tools_flag = self
+                .allowed_tools_flag
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let caps = AdapterCapabilities {
+                supports_freehand: false,
+                supports_handle_receipts: false,
+                supports_edg: false,
+                supports_budget_meter: false,
+                supports_toolset_restriction: has_tools_flag,
+                supports_prompt_section_restriction: false,
+            };
+            let cli = NativeCliSpec {
+                program: leak_str(&self.program),
+                prefix_args: leak_slice(&self.prefix_args),
+                prompt_mode,
+                suffix_args: leak_slice(&self.suffix_args),
+                allowed_tools_flag: self
+                    .allowed_tools_flag
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(leak_str),
+                model_flag: self
+                    .model_flag
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(leak_str),
+                thinking_flag: self
+                    .thinking_flag
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(leak_str),
+            };
+            (AdapterTier::NativeCli, caps, Some(cli))
+        };
+
+        Box::leak(Box::new(HarnessSpec {
+            name,
+            aliases,
+            tier,
+            capabilities,
+            cli,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct CustomHarnessStore {
+    initialized: bool,
+    active: Vec<(HarnessManifest, &'static HarnessSpec)>,
+    interned: HashMap<HarnessManifest, &'static HarnessSpec>,
+}
+
+impl CustomHarnessStore {
+    fn intern(&mut self, manifest: &HarnessManifest) -> &'static HarnessSpec {
+        if let Some(&spec) = self.interned.get(manifest) {
+            return spec;
+        }
+        let spec = manifest.build_static_spec();
+        self.interned.insert(manifest.clone(), spec);
+        spec
+    }
+
+    fn load_into(&mut self, manifests: Vec<HarnessManifest>) {
+        self.active.clear();
+        for manifest in manifests {
+            if !manifest.is_valid() {
+                continue;
+            }
+            let spec = self.intern(&manifest);
+            self.active.push((manifest, spec));
+        }
+        self.initialized = true;
+    }
+}
+
+fn custom_harness_store() -> &'static RwLock<CustomHarnessStore> {
+    static STORE: OnceLock<RwLock<CustomHarnessStore>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(CustomHarnessStore::default()))
+}
+
+fn ensure_custom_harnesses_loaded() {
+    let needs_init = custom_harness_store()
+        .read()
+        .map(|s| !s.initialized)
+        .unwrap_or(false);
+    if needs_init {
+        let cwd = std::env::current_dir().ok();
+        let _ = reload_custom_harnesses(cwd.as_deref());
+    }
+}
+
+pub fn user_harnesses_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })
+        .map(|cfg| cfg.join("morpheus").join("harnesses"))
+}
+
+fn read_harness_manifests_in_dir(dir: &Path) -> Vec<HarnessManifest> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("toml"))
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(&path).ok()?;
+            let manifest: HarnessManifest = toml::from_str(&text).ok()?;
+            manifest.is_valid().then_some(manifest)
+        })
+        .collect()
+}
+
+/// Discover declarative custom harness manifests from
+/// `~/.config/morpheus/harnesses/*.toml` and `<workspace>/.morpheus/harnesses/*.toml`.
+pub fn discover_custom_harnesses(workspace_dir: Option<&Path>) -> Vec<HarnessManifest> {
+    let mut by_name: BTreeMap<String, HarnessManifest> = BTreeMap::new();
+    if let Some(user_dir) = user_harnesses_dir() {
+        for manifest in read_harness_manifests_in_dir(&user_dir) {
+            by_name.insert(manifest.name.trim().to_string(), manifest);
+        }
+    }
+    if let Some(ws) = workspace_dir {
+        let ws_dir = ws.join(".morpheus").join("harnesses");
+        for manifest in read_harness_manifests_in_dir(&ws_dir) {
+            by_name.insert(manifest.name.trim().to_string(), manifest);
+        }
+    }
+    by_name.into_values().collect()
+}
+
+/// Reload all custom harness manifests from user and workspace directories.
+pub fn reload_custom_harnesses(workspace_dir: Option<&Path>) -> usize {
+    let manifests = discover_custom_harnesses(workspace_dir);
+    let count = manifests.len();
+    if let Ok(mut store) = custom_harness_store().write() {
+        store.load_into(manifests);
+    }
+    count
+}
+
+/// Register (or replace) a declarative custom harness in memory immediately.
+pub fn register_custom_harness_manifest(manifest: HarnessManifest) -> Result<&'static HarnessSpec> {
+    if !manifest.is_valid() {
+        return Err(RuntimeError::Adapter(format!(
+            "invalid custom harness manifest {:?}",
+            manifest.name
+        )));
+    }
+    ensure_custom_harnesses_loaded();
+    let mut store = custom_harness_store()
+        .write()
+        .map_err(|_| RuntimeError::Adapter("custom harness registry lock poisoned".to_string()))?;
+    let spec = store.intern(&manifest);
+    let key = manifest.name.trim().to_string();
+    if let Some(slot) = store.active.iter_mut().find(|(m, _)| m.name.trim() == key) {
+        *slot = (manifest, spec);
+    } else {
+        store.active.push((manifest, spec));
+        store.active.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    }
+    Ok(spec)
+}
+
+/// Persist a custom harness manifest into `~/.config/morpheus/harnesses/<name>.toml`
+/// and register it immediately.
+pub fn save_user_harness_manifest(manifest: &HarnessManifest) -> Result<PathBuf> {
+    if !manifest.is_valid() {
+        return Err(RuntimeError::Adapter(format!(
+            "invalid custom harness manifest {:?}",
+            manifest.name
+        )));
+    }
+    let dir = user_harnesses_dir()
+        .ok_or_else(|| RuntimeError::Adapter("could not determine config directory".to_string()))?;
+    std::fs::create_dir_all(&dir)?;
+    let file_path = dir.join(format!("{}.toml", manifest.name.trim()));
+    let body = toml::to_string_pretty(manifest)
+        .map_err(|e| RuntimeError::Adapter(format!("serialize harness manifest: {e}")))?;
+    std::fs::write(&file_path, body)?;
+    let _ = register_custom_harness_manifest(manifest.clone())?;
+    Ok(file_path)
+}
+
+/// Look up the active custom manifest for `name` (or any of its aliases), if any.
+pub fn custom_harness_manifest(name: &str) -> Option<HarnessManifest> {
+    ensure_custom_harnesses_loaded();
+    let store = custom_harness_store().read().ok()?;
+    store
+        .active
+        .iter()
+        .find(|(m, s)| s.name == name || s.aliases.contains(&name) || m.name == name)
+        .map(|(m, _)| m.clone())
+}
+
+/// All registered harnesses (built-ins plus dynamically absorbed custom manifests).
+pub fn all_harness_specs() -> Vec<&'static HarnessSpec> {
+    ensure_custom_harnesses_loaded();
+    let mut out: Vec<&'static HarnessSpec> = Vec::with_capacity(HARNESS_REGISTRY.len() + 4);
+    let custom: Vec<&'static HarnessSpec> = custom_harness_store()
+        .read()
+        .map(|s| s.active.iter().map(|(_, spec)| *spec).collect())
+        .unwrap_or_default();
+    for builtin in HARNESS_REGISTRY {
+        if let Some(override_spec) = custom.iter().find(|c| c.name == builtin.name) {
+            out.push(*override_spec);
+        } else {
+            out.push(builtin);
+        }
+    }
+    for spec in custom {
+        if !out.iter().any(|existing| existing.name == spec.name) {
+            out.push(spec);
+        }
+    }
+    out
+}
+
+/// True when `harness` speaks ACP JSON-RPC over stdio (built-in `agy`/`reasonix`
+/// or any custom harness with `transport = "acp"`).
+pub fn is_acp_harness(name: &str) -> bool {
+    if matches!(name, "reasonix" | "agy") {
+        return true;
+    }
+    harness_spec(name)
+        .and_then(|s| s.cli)
+        .is_some_and(|c| c.prompt_mode == CliPrompt::Acp)
+}
+
+/// Effective CLI permission flags for `harness` under `posture`, honoring custom
+/// manifest `[permissions]` overrides first.
+pub fn cli_permission_args_for(harness: &str, posture: PermissionPosture) -> Vec<String> {
+    if let Some(manifest) = custom_harness_manifest(harness) {
+        return manifest.permissions.args_for(posture).to_vec();
+    }
+    cli_permission_args(harness, posture)
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Effective ACP permission flags for `harness` under `posture`, honoring custom
+/// manifest `[permissions]` overrides first.
+pub fn acp_permission_args_for(harness: &str, posture: PermissionPosture) -> Vec<String> {
+    if let Some(manifest) = custom_harness_manifest(harness) {
+        return manifest.permissions.args_for(posture).to_vec();
+    }
+    acp_permission_args(harness, posture)
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Resolve the ACP `(program, argv)` for any built-in or custom ACP harness.
+pub fn acp_command_for(
+    harness: &str,
+    posture: PermissionPosture,
+) -> Option<(&'static str, Vec<String>)> {
+    if let Some(spec) = harness_spec(harness) {
+        if let Some(cli) = spec.cli {
+            if cli.prompt_mode == CliPrompt::Acp {
+                let mut args: Vec<String> = cli.prefix_args.iter().map(|s| (*s).to_string()).collect();
+                args.extend(acp_permission_args_for(spec.name, posture));
+                args.extend(cli.suffix_args.iter().map(|s| (*s).to_string()));
+                return Some((cli.program, args));
+            }
+        }
+    }
+    if matches!(harness, "reasonix" | "agy") {
+        let program = if harness == "reasonix" { "reasonix" } else { "agy" };
+        let mut args = vec!["acp".to_string()];
+        args.extend(acp_permission_args_for(harness, posture));
+        return Some((program, args));
+    }
+    None
+}
+
 pub fn harness_spec(name: &str) -> Option<&'static HarnessSpec> {
+    ensure_custom_harnesses_loaded();
+    if let Ok(store) = custom_harness_store().read() {
+        if let Some((_, spec)) = store
+            .active
+            .iter()
+            .find(|(_, spec)| spec.name == name || spec.aliases.contains(&name))
+        {
+            return Some(*spec);
+        }
+    }
     HARNESS_REGISTRY
         .iter()
         .find(|spec| spec.name == name || spec.aliases.contains(&name))
@@ -349,7 +800,7 @@ pub fn adapter_for(name: &str) -> Result<&'static HarnessSpec> {
 }
 
 pub fn harness_names() -> impl Iterator<Item = &'static str> {
-    HARNESS_REGISTRY.iter().map(|spec| spec.name)
+    all_harness_specs().into_iter().map(|spec| spec.name)
 }
 
 /// Everything the gates need to know about one call.
@@ -902,8 +1353,15 @@ impl<'a> NativeCli<'a> {
                         prefix.insert(position + 1, "resume".to_string());
                     }
                 }
-                // No documented continuation flag: behave like a fresh run.
-                _ => {}
+                // Custom declarative resume flag when declared in a harness manifest.
+                other => {
+                    if let Some(flag) = custom_harness_manifest(other)
+                        .and_then(|m| m.resume_flag)
+                        .filter(|f| !f.trim().is_empty())
+                    {
+                        session_args.extend([flag, sid.to_string()]);
+                    }
+                }
             },
         }
 
@@ -925,13 +1383,10 @@ impl<'a> NativeCli<'a> {
         // Permission flags sit before the prompt positional so CLIs that parse
         // the prompt as trailing free text still see their own options.
         let permission_args: Vec<String> = if cli.prompt_mode == CliPrompt::Acp {
-            acp_permission_args(spec.name, permission)
+            acp_permission_args_for(spec.name, permission)
         } else {
-            cli_permission_args(spec.name, permission)
-        }
-        .iter()
-        .map(|arg| (*arg).to_string())
-        .collect();
+            cli_permission_args_for(spec.name, permission)
+        };
 
         // `codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]` wants the session
         // id and prompt as trailing positionals, after options.
@@ -2183,5 +2638,131 @@ mod tests {
         // (or reads) a MarkState to decide delivery.
         let _ = MarkState::Pending;
         assert!(harness_spec("hashmal-py").is_some());
+    }
+
+    #[test]
+    fn declarative_custom_acp_and_cli_harnesses_absorb_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "morpheus-custom-harness-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let harness_dir = dir.join(".morpheus").join("harnesses");
+        std::fs::create_dir_all(&harness_dir).unwrap();
+
+        std::fs::write(
+            harness_dir.join("gemini-test.toml"),
+            r#"
+name = "gemini-test"
+aliases = ["gcli-test"]
+transport = "acp"
+program = "gemini"
+prefix_args = ["--experimental-acp"]
+models = ["gemini-2.5-pro", "gemini-2.5-flash"]
+
+[permissions]
+allow = ["--yolo"]
+reject = ["--sandbox"]
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            harness_dir.join("goose-test.toml"),
+            r#"
+name = "goose-test"
+transport = "cli"
+program = "goose"
+prefix_args = ["run", "-t"]
+model_flag = "--model"
+thinking_flag = "--effort"
+resume_flag = "--resume"
+models = ["claude-sonnet-4-6"]
+
+[permissions]
+allow = ["--auto"]
+"#,
+        )
+        .unwrap();
+
+        let found = discover_custom_harnesses(Some(dir.as_path()));
+        let gemini = found
+            .iter()
+            .find(|m| m.name == "gemini-test")
+            .expect("discover gemini-test")
+            .clone();
+        let goose = found
+            .iter()
+            .find(|m| m.name == "goose-test")
+            .expect("discover goose-test")
+            .clone();
+
+        let gemini_spec = register_custom_harness_manifest(gemini).unwrap();
+        let goose_spec = register_custom_harness_manifest(goose).unwrap();
+
+        assert_eq!(harness_spec("gcli-test").unwrap().name, "gemini-test");
+        assert!(is_acp_harness("gemini-test"));
+        assert!(!is_acp_harness("goose-test"));
+
+        let (prog, acp_args) =
+            acp_command_for("gemini-test", PermissionPosture::Allow).expect("acp cmd");
+        assert_eq!(prog, "gemini");
+        assert_eq!(acp_args, vec!["--experimental-acp", "--yolo"]);
+
+        let cmd = NativeCli::build_command_with_options(
+            goose_spec,
+            "fix the bug",
+            &[],
+            dir.as_path(),
+            Some("claude-sonnet-4-6"),
+            Some("high"),
+            Some("sess-42"),
+            PermissionPosture::Allow,
+        )
+        .unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cmd.get_program().to_string_lossy(), "goose");
+        assert_eq!(
+            args,
+            vec![
+                "run",
+                "-t",
+                "--resume",
+                "sess-42",
+                "--auto",
+                "fix the bug",
+                "--model",
+                "claude-sonnet-4-6",
+                "--effort",
+                "high",
+            ]
+        );
+
+        // Requesting tool allowlist on a custom harness without allowed_tools_flag fails closed.
+        let err = NativeCli::build_command(
+            goose_spec,
+            "prompt",
+            &["bash".to_string()],
+            dir.as_path(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.refusal_reason(),
+            Some(RefusalReason::UnsupportedAdapterAxis)
+        );
+
+        // Custom harness models show up automatically in discovery.
+        let models = crate::models::discover_models_for_harness_in("gemini-test", Some(dir.as_path()));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-2.5-pro");
+        assert!(models[0].is_default);
+        assert_eq!(models[1].id, "gemini-2.5-flash");
+        assert_eq!(models[1].tier, ModelTier::Lower);
+        assert!(all_harness_specs().iter().any(|s| s.name == gemini_spec.name));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

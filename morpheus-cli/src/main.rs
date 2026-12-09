@@ -41,6 +41,7 @@ impl App {
     /// from `<workspace>/profiles`, but ledger, receipts, cards, and transcripts
     /// never land in the workspace unless no profile root can be resolved.
     pub fn engine(&self) -> Result<MorpheusEngine, CliError> {
+        let _ = morpheus_runtime::reload_custom_harnesses(Some(&self.dir));
         let host = sanitize_segment(&host_name(), "local");
         let tab = sanitize_segment(&self.tab, "main");
         let (profile, state_dir) = tui::resolve_cli_profile_state_dir(&self.dir);

@@ -36,10 +36,12 @@ use morpheus_runtime::sessions::{
     ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
 use morpheus_runtime::{
-    acp_permission_args, adapter_for, detect_image_media_type, encode_base64,
-    image_extension_for_mime, run_acp_logout, AcpCancelHandle, AcpEvent, AcpPermissionAnswer,
-    AcpPermissionRequest, AcpSession, ImagePart, MorpheusEngine, PermissionPosture, RowKind,
-    RuntimeError, ShapeAccounting, HARNESS_REGISTRY, MAX_IMAGE_ATTACHMENT_BYTES,
+    acp_command_for, acp_permission_args_for, adapter_for, all_harness_specs,
+    detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
+    reload_custom_harnesses, run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent,
+    AcpPermissionAnswer, AcpPermissionRequest, AcpSession, 
+    HarnessManifest, HarnessPermissionsManifest, ImagePart, MorpheusEngine, PermissionPosture,
+    RowKind, RuntimeError, ShapeAccounting, HARNESS_REGISTRY, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -50,7 +52,7 @@ use ratatui::{Frame, Terminal};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -2244,12 +2246,11 @@ fn permission_needs_operator(posture: PermissionPosture, request: &AcpPermission
 
 /// Build the documented `acp` argv for a harness under a permission posture.
 fn acp_command_args(harness: &str, posture: PermissionPosture) -> Vec<String> {
+    if let Some((_, args)) = acp_command_for(harness, posture) {
+        return args;
+    }
     let mut args = vec!["acp".to_string()];
-    args.extend(
-        acp_permission_args(harness, posture)
-            .iter()
-            .map(|arg| (*arg).to_string()),
-    );
+    args.extend(acp_permission_args_for(harness, posture));
     args
 }
 
@@ -3305,8 +3306,8 @@ impl TuiState {
         let Some(prompt) = self.last_prompt.clone() else {
             return false;
         };
-        let candidates: Vec<&'static str> = HARNESS_REGISTRY
-            .iter()
+        let candidates: Vec<&'static str> = all_harness_specs()
+            .into_iter()
             .filter(|h| {
                 h.name != "hashmal-py"
                     && h.name != failed_harness
@@ -3390,7 +3391,7 @@ impl TuiState {
     }
 
     fn prewarm_acp(&mut self) {
-        if !matches!(self.harness.as_str(), "reasonix" | "agy") {
+        if !is_acp_harness(self.harness.as_str()) {
             return;
         }
         let warm_acp = Arc::clone(&self.warm_acp);
@@ -3422,6 +3423,8 @@ impl TuiState {
                     a.push(model.clone());
                 }
                 ("reasonix", a)
+            } else if let Some((prog, a)) = acp_command_for(&harness, permission) {
+                (prog, a)
             } else {
                 ("agy", acp_command_args("agy", permission))
             };
@@ -3432,7 +3435,7 @@ impl TuiState {
                 drop(session);
                 return;
             }
-            if harness == "agy" && !model.is_empty() {
+            if harness != "reasonix" && !model.is_empty() && model != "default" {
                 if let Some(lvl) = effort.as_deref() {
                     let _ = session.set_model(&format!("{model}-{lvl}"))
                         || session.set_model(&model);
@@ -5116,6 +5119,7 @@ impl TuiState {
                 );
             }
             "reload" => {
+                let custom_count = reload_custom_harnesses(Some(&self.dir));
                 if let Ok(palette) = TuiPalette::resolve(&self.dir, Some(&self.palette.name)) {
                     self.palette = palette;
                 }
@@ -5123,7 +5127,11 @@ impl TuiState {
                 self.model_catalog.refresh();
                 self.refresh_harness_commands();
                 self.refresh_meta();
-                self.role_toast = Some("reloaded profiles, theme, and model catalog".into());
+                self.role_toast = Some(if custom_count > 0 {
+                    format!("reloaded profiles, theme, model catalog & {custom_count} custom harness(es)")
+                } else {
+                    "reloaded profiles, theme, and model catalog".into()
+                });
             }
             "auth" => {
                 match rest.first().copied() {
@@ -5317,15 +5325,67 @@ impl TuiState {
                 }
             }
             "swap" | "harness" => {
+                if rest.first().copied() == Some("add") {
+                    if rest.len() < 4 {
+                        self.push_system(
+                            "usage: /harness add <name> <acp|cli> <program> [prefix_args...]",
+                            "Example:\n  /harness add gemini acp gemini --experimental-acp\n  /harness add goose cli goose run -t\n\nManifests are stored in ~/.config/morpheus/harnesses/<name>.toml (and <workspace>/.morpheus/harnesses/).",
+                            SystemTone::Warning,
+                        );
+                        return;
+                    }
+                    let name = rest[1].to_string();
+                    let transport = rest[2].to_ascii_lowercase();
+                    if !matches!(transport.as_str(), "acp" | "cli" | "wire") {
+                        self.push_system(
+                            "harness add",
+                            format!("unsupported transport '{transport}' (expected acp, cli, or wire)"),
+                            SystemTone::Error,
+                        );
+                        return;
+                    }
+                    let program = rest[3].to_string();
+                    let prefix_args: Vec<String> = rest[4..].iter().map(|s| (*s).to_string()).collect();
+                    let manifest = HarnessManifest {
+                        name: name.clone(),
+                        aliases: Vec::new(),
+                        transport: transport.clone(),
+                        program: program.clone(),
+                        prefix_args,
+                        suffix_args: Vec::new(),
+                        prompt_mode: None,
+                        model_flag: (transport == "cli").then(|| "--model".to_string()),
+                        thinking_flag: None,
+                        allowed_tools_flag: None,
+                        resume_flag: None,
+                        models: Vec::new(),
+                        permissions: HarnessPermissionsManifest::default(),
+                    };
+                    match save_user_harness_manifest(&manifest) {
+                        Ok(path) => {
+                            self.model_catalog.refresh();
+                            self.push_system(
+                                "harness absorbed",
+                                format!(
+                                    "{name} ({transport}) -> {program}\nsaved  {}\nRun /swap {name} or Ctrl+P to switch immediately.",
+                                    path.display()
+                                ),
+                                SystemTone::Success,
+                            );
+                        }
+                        Err(err) => self.push_system("harness add", err.to_string(), SystemTone::Error),
+                    }
+                    return;
+                }
                 let Some(target) = rest.first() else {
-                    let list = HARNESS_REGISTRY
-                        .iter()
+                    let list = all_harness_specs()
+                        .into_iter()
                         .filter(|h| h.name != "hashmal-py")
                         .map(|h| h.name)
                         .collect::<Vec<_>>()
                         .join(" · ");
                     self.push_system(
-                        "usage: /swap <harness>",
+                        "usage: /swap <harness>  or  /harness add <name> <acp|cli> <program> [args...]",
                         format!("available: {list}"),
                         SystemTone::Warning,
                     );
@@ -5336,7 +5396,6 @@ impl TuiState {
                     return;
                 };
                 let from = self.harness.clone();
-                let models = discover_models_for_harness(spec.name);
                 let next_model = default_model_for_harness(spec.name);
 
                 let handoff_note = if self.last_prompt.is_some() {
@@ -5402,13 +5461,12 @@ impl TuiState {
                         "hotswap sealed"
                     },
                     format!(
-                        "{} -> {} ({})\nmodel   {} ({}) · {} models available via /model{handoff_note}{naked_note}",
+                        "{} -> {} ({})\nmodel   {} ({}) · /model for the current catalog{handoff_note}{naked_note}",
                         from,
                         theme::harness_display(&self.harness),
                         execution_mode_label(&self.harness),
                         self.model,
                         theme::model_tier_label(self.model_tier),
-                        models.len(),
                     ),
                     SystemTone::Success,
                 );
@@ -6668,8 +6726,8 @@ fn execute_worker(
         }
     }
 
-    // Warm persistent ACP path for `reasonix` and `agy` (0ms cold spawn after turn 1 + live streaming!).
-    if matches!(spec.name, "reasonix" | "agy") {
+    // Warm persistent ACP path for built-in and custom ACP harnesses (0ms cold spawn after turn 1 + live streaming!).
+    if is_acp_harness(spec.name) {
         let mut hash_buf = prompt.as_bytes().to_vec();
         for img in images {
             hash_buf.extend_from_slice(img.media_type.as_bytes());
@@ -6712,6 +6770,8 @@ fn execute_worker(
                     a.push(ctx.model.clone());
                 }
                 ("reasonix", a)
+            } else if let Some((prog, a)) = acp_command_for(spec.name, ctx.permission) {
+                (prog, a)
             } else {
                 ("agy", acp_command_args("agy", ctx.permission))
             };
@@ -10071,7 +10131,7 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
         "HARNESSES",
         Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
     )));
-    for h in HARNESS_REGISTRY {
+    for h in all_harness_specs() {
         if h.name == "hashmal-py" {
             continue;
         }
@@ -10910,7 +10970,18 @@ fn execution_mode_label(harness: &str) -> &'static str {
     match harness {
         "morpheus" | "builtin" => "wire",
         "reasonix" | "agy" => "acp",
-        _ => "cli",
+        other => {
+            if is_acp_harness(other) {
+                "acp"
+            } else if adapter_for(other)
+                .ok()
+                .is_some_and(|s| s.tier == AdapterTier::WireOverlay && s.cli.is_none())
+            {
+                "wire"
+            } else {
+                "cli"
+            }
+        }
     }
 }
 
@@ -12997,8 +13068,8 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
             let idx = state.settings_modal.as_ref().map(|m| m.selected).unwrap_or(0);
             match idx {
                 0 => {
-                    let available: Vec<&'static str> = HARNESS_REGISTRY
-                        .iter()
+                    let available: Vec<&'static str> = all_harness_specs()
+                        .into_iter()
                         .filter(|h| h.name != "hashmal-py" && harness_is_available(h.name))
                         .map(|h| h.name)
                         .collect();
