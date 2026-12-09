@@ -8180,6 +8180,12 @@ pub fn run(
     let tab = crate::sanitize_segment(&app.tab, "main");
     let engine = MorpheusEngine::open_with_profile(&app.dir, &state_dir, &memory_profile, host, tab)?;
     let mut state = TuiState::new(app, &engine, role, harness, provider, base_url)?;
+    // Warm DNS + TLS keep-alive sockets in the background while the user types.
+    if let Some(prov) = state.provider.as_deref() {
+        if let Ok(cfg) = ProviderConfig::resolve(prov, state.base_url.as_deref()) {
+            morpheus_runtime::prewarm_provider_origin(&cfg.base_url);
+        }
+    }
 
     let mut active_mouse_capture = state.mouse_capture;
     let guard = TerminalGuard::enter(active_mouse_capture)?;

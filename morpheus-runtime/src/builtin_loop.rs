@@ -21,10 +21,12 @@ use crate::plugins::{PluginFilterChain, PluginKind};
 use crate::profiles::{RoleProfile, PROMPT_SECTIONS};
 use crate::skills::SkillRegistry;
 use crate::providers::{
-    decode_base64, ContentBlock, ImagePart, Message, MessageRole, Provider, ProviderRequest,
+    decode_base64, ContentBlock, HttpProvider, ImagePart, Message, MessageRole, Provider,
+    ProviderConfig, ProviderRequest,
 };
 use crate::tools::{
-    active_tools_with_extensions, tool_names, toolset_granted, workspace_granted, DispatchConfig,
+    active_tools_with_extensions, enter_in_process_dispatch, in_process_dispatch_depth, tool_names,
+    toolset_granted, workspace_granted, DispatchConfig, DispatchTarget, InProcessDispatchResult,
     ToolCall, ToolDefinition, ToolExecutor, ToolOutcome,
 };
 use morpheus_core::{
@@ -678,9 +680,24 @@ impl<'a> LoopState<'a> {
             full_system.clone()
         };
         let has_filters = plugins.iter().any(|m| m.kind == PluginKind::Filter);
+        let dispatch_tab = request
+            .dispatch
+            .as_ref()
+            .map(|d| d.tab.clone())
+            .unwrap_or_else(|| engine.tab().to_string());
         let mut executor = ToolExecutor::new(engine.workspace(), engine.memory(), active.clone())
             .with_plugin_tools(plugins.clone())
             .with_dispatch(request.dispatch.clone())
+            .with_in_process_dispatch(move |role_name, target, delegated_task, timeout_ms| {
+                run_in_process_dispatch(
+                    engine,
+                    &dispatch_tab,
+                    role_name,
+                    target,
+                    delegated_task,
+                    timeout_ms,
+                )
+            })
             .with_skills(SkillRegistry::discover_for(Some(engine.workspace())))
             .with_mcp(engine.mcp().clone());
         if has_filters {
@@ -1066,46 +1083,209 @@ pub fn run_builtin_loop(
         ));
         let mut results: Vec<(String, String, bool)> = Vec::new();
         let mut tool_images: Vec<ImagePart> = Vec::new();
-        for call in &response.tool_calls {
-            sink.emit(&BuiltinEvent::ToolCall {
-                turn,
-                call_id: call.id.clone(),
-                tool: call.name.clone(),
-                arguments: call.input.clone(),
-            });
-            let outcome = if truncated && !call.input.is_object() {
-                ToolOutcome {
+        let calls = &response.tool_calls;
+        let mut idx = 0usize;
+        while idx < calls.len() {
+            let run_end = if state.executor.is_parallel_safe(&calls[idx]) {
+                let mut end = idx + 1;
+                while end < calls.len() && state.executor.is_parallel_safe(&calls[end]) {
+                    end += 1;
+                }
+                end
+            } else {
+                idx + 1
+            };
+            let batch = &calls[idx..run_end];
+            for call in batch {
+                sink.emit(&BuiltinEvent::ToolCall {
+                    turn,
                     call_id: call.id.clone(),
                     tool: call.name.clone(),
-                    content: format!(
-                        "error: tool call `{}` arguments were truncated at max_output_tokens={} (invalid JSON); re-issue the tool call with concise, valid JSON arguments.",
-                        call.name, state.max_output_tokens
-                    ),
-                    is_error: true,
-                    images: Vec::new(),
-                }
-            } else {
-                state.executor.execute(call)
-            };
-            let handle = state.elide_outcome(turn, call, &outcome)?;
-            let content = match &handle {
-                Some(handle) => format_elided_receipt_stub(outcome.content.len(), handle),
-                None => outcome.content.clone(),
-            };
-            sink.emit(&BuiltinEvent::ToolResult {
-                turn,
-                call_id: call.id.clone(),
-                tool: call.name.clone(),
-                bytes: outcome.content.len(),
-                is_error: outcome.is_error,
-                elided: handle,
-                preview: preview_text(&outcome.content),
-            });
-            tool_images.extend(outcome.images);
-            results.push((call.id.clone(), content, outcome.is_error));
+                    arguments: call.input.clone(),
+                });
+            }
+            let outcomes = execute_tool_batch(
+                &state.executor,
+                batch,
+                truncated,
+                state.max_output_tokens,
+            );
+            for (call, outcome) in batch.iter().zip(outcomes) {
+                let handle = state.elide_outcome(turn, call, &outcome)?;
+                let content = match &handle {
+                    Some(handle) => format_elided_receipt_stub(outcome.content.len(), handle),
+                    None => outcome.content.clone(),
+                };
+                sink.emit(&BuiltinEvent::ToolResult {
+                    turn,
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    bytes: outcome.content.len(),
+                    is_error: outcome.is_error,
+                    elided: handle,
+                    preview: preview_text(&outcome.content),
+                });
+                tool_images.extend(outcome.images);
+                results.push((call.id.clone(), content, outcome.is_error));
+            }
+            idx = run_end;
         }
         Arc::make_mut(&mut state.messages)
             .push(Message::tool_results(&results).with_images(tool_images));
+    }
+}
+
+/// Maximum concurrent read-only tool calls in one model turn.
+const MAX_PARALLEL_TOOL_CALLS: usize = 8;
+
+fn execute_single_tool_call(
+    executor: &ToolExecutor<'_>,
+    call: &ToolCall,
+    truncated: bool,
+    max_output_tokens: u64,
+) -> ToolOutcome {
+    if truncated && !call.input.is_object() {
+        ToolOutcome {
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            content: format!(
+                "error: tool call `{}` arguments were truncated at max_output_tokens={} (invalid JSON); re-issue the tool call with concise, valid JSON arguments.",
+                call.name, max_output_tokens
+            ),
+            is_error: true,
+            images: Vec::new(),
+        }
+    } else {
+        executor.execute(call)
+    }
+}
+
+/// Execute a contiguous batch of tool calls, running read-only batches of 2+
+/// calls concurrently while preserving exact original call ordering.
+fn execute_tool_batch(
+    executor: &ToolExecutor<'_>,
+    batch: &[ToolCall],
+    truncated: bool,
+    max_output_tokens: u64,
+) -> Vec<ToolOutcome> {
+    if batch.len() <= 1 {
+        return batch
+            .iter()
+            .map(|call| execute_single_tool_call(executor, call, truncated, max_output_tokens))
+            .collect();
+    }
+    let mut outcomes = Vec::with_capacity(batch.len());
+    let inside_dispatch = in_process_dispatch_depth() > 0;
+    for chunk in batch.chunks(MAX_PARALLEL_TOOL_CALLS) {
+        let chunk_outcomes: Vec<ToolOutcome> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|call| {
+                    scope.spawn(move || {
+                        let _guard = inside_dispatch.then(enter_in_process_dispatch);
+                        execute_single_tool_call(executor, call, truncated, max_output_tokens)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .zip(chunk.iter())
+                .map(|(handle, call)| {
+                    handle.join().unwrap_or_else(|_| {
+                        ToolOutcome::error(
+                            &call.id,
+                            &call.name,
+                            "error: parallel tool worker panicked",
+                        )
+                    })
+                })
+                .collect()
+        });
+        outcomes.extend(chunk_outcomes);
+    }
+    outcomes
+}
+
+/// Execute a delegated native `morpheus` role directly in-process on a bounded
+/// worker thread, reusing the parent's warm HTTP pool, cached MCP pool,
+/// profiles, and plugins while enforcing the child role's own verified grant,
+/// workspace boundary, ledger tab, barricade, and wall-clock timeout.
+fn run_in_process_dispatch(
+    parent_engine: &MorpheusEngine,
+    parent_tab: &str,
+    role_name: &str,
+    target: &DispatchTarget,
+    delegated_task: &str,
+    timeout_ms: u64,
+) -> Result<InProcessDispatchResult> {
+    let child_tab = format!("{parent_tab}-{role_name}");
+    let child_engine = parent_engine.fork_tab(child_tab)?;
+    let child_profile = child_engine.profile(role_name)?.clone();
+    let provider_name = target
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(child_profile.provider.as_str())
+        .to_string();
+    let model_name = if target.model.trim().is_empty() {
+        child_profile.model.clone()
+    } else {
+        target.model.trim().to_string()
+    };
+
+    let req_id = format!("inproc-{role_name}-{}", crate::now_unix_ms());
+    let mut ctx = child_engine.context_for_role(req_id, role_name)?;
+    ctx.harness = "morpheus".into();
+    ctx.provider = provider_name.clone();
+    ctx.model = model_name.clone();
+    ctx.tier = crate::models::resolve_model_tier(&model_name, Some(child_engine.workspace()));
+    let workspace_mask = crate::profiles::workspace_mask(&child_profile.workspaces)?;
+    let grant = child_engine.grant_for_role(
+        child_engine.operator_grant(),
+        role_name,
+        ctx.tier,
+        workspace_mask,
+    )?;
+
+    let cfg = ProviderConfig::resolve(&provider_name, None)?;
+    let provider = HttpProvider::new(cfg)?;
+    let task_owned = delegated_task.to_string();
+    let role_owned = role_name.to_string();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(format!("morpheus-inproc-{role_owned}"))
+        .spawn(move || {
+            let _depth_guard = enter_in_process_dispatch();
+            let request = BuiltinLoopRequest::new(&child_profile, ctx, grant, task_owned);
+            let mut sink = NoopSink;
+            let outcome = run_builtin_loop(&child_engine, request, &provider, &mut sink);
+            let _ = tx.send(outcome);
+        })
+        .map_err(|e| RuntimeError::Tool(format!("spawn in-process {role_name}: {e}")))?;
+
+    match rx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
+        Ok(Ok(run)) => Ok(InProcessDispatchResult {
+            status: "ok".into(),
+            output: run.final_text,
+            is_error: false,
+        }),
+        Ok(Err(err)) => Ok(InProcessDispatchResult {
+            status: "failed".into(),
+            output: err.to_string(),
+            is_error: true,
+        }),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(InProcessDispatchResult {
+            status: "timed_out".into(),
+            output: format!("in-process {role_name} timed out after {timeout_ms}ms"),
+            is_error: true,
+        }),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(InProcessDispatchResult {
+            status: "failed".into(),
+            output: format!("in-process {role_name} worker disconnected"),
+            is_error: true,
+        }),
     }
 }
 
@@ -1894,6 +2074,76 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                 if content.contains("receipt elided") && content.contains(&expected_handle))
         });
         assert!(has_stub, "output above 64 KiB must elide immediately");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_read_only_tool_batch_preserves_order_and_respects_write_barriers() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("builtin-parallel-batch");
+        let engine = MorpheusEngine::open(&dir, "test-host", "par").unwrap();
+        std::fs::write(dir.join("alpha.txt"), "alpha-content\nneedle-hit\n").unwrap();
+        std::fs::write(dir.join("beta.txt"), "beta-content\n").unwrap();
+
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_par", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        // Mix a parallel read-only run [read, search, read], then a write barrier, then a read of the written file!
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse::tool_use(
+                    "",
+                    vec![
+                        ToolCall::new("c1", "read", json!({"path": "alpha.txt"})),
+                        ToolCall::new("c2", "search", json!({"pattern": "needle-hit"})),
+                        ToolCall::new("c3", "read", json!({"path": "beta.txt"})),
+                        ToolCall::new(
+                            "c4",
+                            "write",
+                            json!({"path": "gamma.txt", "content": "fresh-gamma"}),
+                        ),
+                        ToolCall::new("c5", "read", json!({"path": "gamma.txt"})),
+                    ],
+                    10,
+                    5,
+                ),
+                ProviderResponse::final_text("all ordered", 10, 5),
+            ],
+        );
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "batch test");
+        let mut sink = CollectingSink::default();
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(run.final_text, "all ordered");
+
+        // Verify deterministic ordering of ToolResult blocks and that c5 read c4's write!
+        let second = &provider.requests()[1];
+        let tool_results: Vec<(&str, &str, bool)> = second
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => Some((tool_use_id.as_str(), content.as_str(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        let ids: Vec<&str> = tool_results.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(ids, vec!["c1", "c2", "c3", "c4", "c5"]);
+        assert!(tool_results[0].1.contains("alpha-content"));
+        assert!(tool_results[1].1.contains("alpha.txt:2:needle-hit"));
+        assert!(tool_results[2].1.contains("beta-content"));
+        assert!(!tool_results[3].2);
+        assert_eq!(tool_results[4].1, "fresh-gamma");
+        assert!(!tool_results[4].2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

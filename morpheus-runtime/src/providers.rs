@@ -18,9 +18,9 @@ use crate::error::{Result, RuntimeError};
 use crate::tools::{ToolCall, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// Who authored a conversation message.
@@ -672,13 +672,78 @@ pub struct HttpProvider {
     retry_base_delay: Duration,
 }
 
+/// Process-wide shared HTTP client with keep-alive TLS connection pooling.
+///
+/// Reusing a single `ureq::Agent` across turns, tabs, and in-process subagents
+/// avoids paying a fresh DNS + TCP + TLS handshake (150-350 ms) on every model
+/// call while staying 100% synchronous with zero async runtime overhead.
+pub fn shared_http_agent() -> ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(20))
+                .timeout(Duration::from_secs(180))
+                .max_idle_connections(32)
+                .max_idle_connections_per_host(8)
+                .build()
+        })
+        .clone()
+}
+
+/// Extract `scheme://host[:port]` from an HTTP(S) provider base URL.
+pub fn origin_from_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("https://", rest)
+    } else {
+        let rest = trimmed.strip_prefix("http://")?;
+        ("http://", rest)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty()
+        || authority.contains(char::is_whitespace)
+        || authority.contains('@')
+    {
+        return None;
+    }
+    Some(format!("{scheme}{authority}"))
+}
+
+/// Non-blocking background DNS + TLS pre-warm for a provider API origin.
+///
+/// Deduped per origin for the process lifetime (bounded to 64 origins) so
+/// repeated TUI renders or switches never spam upstream endpoints. Any HTTP
+/// response (including 404 or 405 on `HEAD /`) is fine: reading the empty HEAD
+/// response returns the warm keep-alive TLS socket straight into
+/// [`shared_http_agent`]'s idle pool.
+pub fn prewarm_provider_origin(base_url: &str) {
+    const MAX_PREWARMED_ORIGINS: usize = 64;
+    let Some(origin) = origin_from_url(base_url) else {
+        return;
+    };
+    static WARMED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warmed = WARMED.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let mut guard = warmed.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_PREWARMED_ORIGINS || !guard.insert(origin.clone()) {
+            return;
+        }
+    }
+    let _ = std::thread::Builder::new()
+        .name("morpheus-tls-prewarm".into())
+        .spawn(move || {
+            let _ = shared_http_agent()
+                .head(&origin)
+                .timeout(Duration::from_secs(4))
+                .call();
+        });
+}
+
 impl HttpProvider {
     pub fn new(config: ProviderConfig) -> Result<Self> {
         let api_key = config.api_key()?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(20))
-            .timeout(Duration::from_secs(180))
-            .build();
+        let agent = shared_http_agent();
         Ok(Self {
             config,
             api_key,
@@ -2114,5 +2179,29 @@ mod tests {
         assert!(msg.contains("4 attempts"), "unexpected error: {msg}");
         assert_eq!(hits.load(Ordering::SeqCst), 4);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn origin_extraction_and_prewarm_dedup_once() {
+        use std::sync::atomic::Ordering;
+
+        assert_eq!(
+            origin_from_url("https://api.anthropic.com/v1/messages").as_deref(),
+            Some("https://api.anthropic.com")
+        );
+        assert_eq!(
+            origin_from_url("http://127.0.0.1:11434/v1?foo=bar").as_deref(),
+            Some("http://127.0.0.1:11434")
+        );
+        assert_eq!(origin_from_url("ftp://example.com"), None);
+        assert_eq!(origin_from_url("not a url"), None);
+
+        let head_ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (base_url, hits, handle) = spawn_mock_http_server(vec![head_ok]);
+        prewarm_provider_origin(&format!("{base_url}/v1/chat/completions"));
+        // Second call to same origin with a different path must be deduped.
+        prewarm_provider_origin(&format!("{base_url}/v1/models"));
+        let _ = handle.join();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

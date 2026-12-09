@@ -146,7 +146,7 @@ impl ToolOutcome {
         self.content.len()
     }
 
-    fn error(call_id: &str, tool: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn error(call_id: &str, tool: &str, message: impl Into<String>) -> Self {
         Self {
             call_id: call_id.to_string(),
             tool: tool.to_string(),
@@ -202,6 +202,24 @@ fn read_tool() -> ToolDefinition {
                 "end_line": {"type": "integer", "minimum": 1}
             },
             "required": ["path"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+fn search_tool() -> ToolDefinition {
+    ToolDefinition::builtin(
+        "search",
+        "Search UTF-8 workspace files in-process (zero shell fork, respects .gitignore, skips binaries and build dirs). Provide `pattern` for file:line:text matches, or omit `pattern` to list matching file paths.",
+        json!({
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Substring to search for inside files. Omit to list matching file paths."},
+                "path": {"type": "string", "description": "Optional workspace-relative directory or file to search (defaults to workspace root)."},
+                "glob": {"type": "string", "description": "Optional filename or relative path glob filter (e.g. '*.rs', 'src/**/*.ts')."},
+                "case_insensitive": {"type": "boolean", "description": "Case-insensitive substring matching (default false)."},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum matches or paths to return (default 80)."}
+            },
             "additionalProperties": false
         }),
     )
@@ -394,6 +412,7 @@ pub fn active_tools_with_extensions(
     } else {
         if toolset_granted(grant.toolsets, "file") {
             tools.push(read_tool());
+            tools.push(search_tool());
             // Read authority follows the file toolset; write/edit additionally
             // require the `repo_write` workspace bit. This keeps read-only
             // roles (orchestrator, reviewer, verifier) genuinely read-only
@@ -491,6 +510,59 @@ impl DispatchConfig {
     }
 }
 
+/// Result of an in-process native `morpheus` delegated role execution.
+#[derive(Debug, Clone)]
+pub struct InProcessDispatchResult {
+    pub status: String,
+    pub output: String,
+    pub is_error: bool,
+}
+
+/// Callback that executes a delegated `morpheus` role in-process without
+/// spawning a child CLI binary, sharing the parent's warm HTTP and MCP pools.
+pub type InProcessDispatcher<'a> =
+    dyn Fn(&str, &DispatchTarget, &str, u64) -> Result<InProcessDispatchResult> + Send + Sync + 'a;
+
+std::thread_local! {
+    static IN_PROCESS_DISPATCH_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII guard marking the current thread as executing inside an in-process
+/// delegated role so nested `dispatch` calls are strictly refused.
+pub struct InProcessDispatchGuard {
+    prev: u32,
+}
+
+impl Drop for InProcessDispatchGuard {
+    fn drop(&mut self) {
+        IN_PROCESS_DISPATCH_DEPTH.with(|cell| cell.set(self.prev));
+    }
+}
+
+/// Current in-process dispatch nesting depth on this thread.
+pub fn in_process_dispatch_depth() -> u32 {
+    IN_PROCESS_DISPATCH_DEPTH.with(std::cell::Cell::get)
+}
+
+/// Mark the current thread as running inside an in-process delegated role.
+pub fn enter_in_process_dispatch() -> InProcessDispatchGuard {
+    let prev = IN_PROCESS_DISPATCH_DEPTH.with(|cell| {
+        let cur = cell.get();
+        cell.set(cur.saturating_add(1));
+        cur
+    });
+    InProcessDispatchGuard { prev }
+}
+
+fn is_inside_dispatch() -> bool {
+    let env_depth = std::env::var("MORPHEUS_DISPATCH_DEPTH")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let local_depth = IN_PROCESS_DISPATCH_DEPTH.with(std::cell::Cell::get);
+    env_depth > 0 || local_depth > 0
+}
+
 /// Executes tool calls against one workspace root and one memory store.
 pub struct ToolExecutor<'a> {
     root: PathBuf,
@@ -498,6 +570,7 @@ pub struct ToolExecutor<'a> {
     tools: Vec<ToolDefinition>,
     plugin_tools: Vec<PluginManifest>,
     dispatch: Option<DispatchConfig>,
+    in_process_dispatch: Option<Box<InProcessDispatcher<'a>>>,
     skills: Option<SkillRegistry>,
     mcp: Option<McpManager>,
     filter: Box<dyn OutputFilter + 'a>,
@@ -517,6 +590,7 @@ impl<'a> ToolExecutor<'a> {
             tools,
             plugin_tools: Vec::new(),
             dispatch: None,
+            in_process_dispatch: None,
             skills: None,
             mcp: None,
             filter: Box::new(PassThroughFilter),
@@ -533,6 +607,20 @@ impl<'a> ToolExecutor<'a> {
     /// Configure the bounded `dispatch` tool surface for an orchestrator.
     pub fn with_dispatch(mut self, dispatch: Option<DispatchConfig>) -> Self {
         self.dispatch = dispatch;
+        self
+    }
+
+    /// Install an in-process dispatcher for native `morpheus` delegated roles
+    /// (zero subprocess spawn; external harnesses and explicit `binary` overrides
+    /// still use the subprocess path).
+    pub fn with_in_process_dispatch(
+        mut self,
+        dispatcher: impl Fn(&str, &DispatchTarget, &str, u64) -> Result<InProcessDispatchResult>
+            + Send
+            + Sync
+            + 'a,
+    ) -> Self {
+        self.in_process_dispatch = Some(Box::new(dispatcher));
         self
     }
 
@@ -566,6 +654,16 @@ impl<'a> ToolExecutor<'a> {
         self.tools.iter().any(|tool| tool.name.as_ref() == name)
     }
 
+    /// True when `call` is purely read-only and safe to execute concurrently
+    /// alongside adjacent read-only calls in the same model turn.
+    pub fn is_parallel_safe(&self, call: &ToolCall) -> bool {
+        matches!(
+            call.name.as_str(),
+            "read" | "search" | "list_skills" | "load_skill" | "read_handle"
+        ) || (call.name == "dispatch"
+            && call.input.get("role").and_then(Value::as_str) == Some("reviewer"))
+    }
+
     /// Execute one tool call. Never panics: bad arguments and I/O failures are
     /// reported as `is_error` results the model can read.
     pub fn execute(&self, call: &ToolCall) -> ToolOutcome {
@@ -582,6 +680,7 @@ impl<'a> ToolExecutor<'a> {
         }
         let result: Result<(String, bool, Vec<ImagePart>)> = match call.name.as_str() {
             "read" => self.read(&call.input).map(|(c, e)| (c, e, Vec::new())),
+            "search" => self.search(&call.input).map(|(c, e)| (c, e, Vec::new())),
             "write" => self.write(&call.input).map(|(c, e)| (c, e, Vec::new())),
             "edit" => self.edit(&call.input).map(|(c, e)| (c, e, Vec::new())),
             "bash" => self.bash(&call.input).map(|(c, e)| (c, e, Vec::new())),
@@ -772,6 +871,200 @@ impl<'a> ToolExecutor<'a> {
             text.to_string()
         };
         Ok((truncate_output(selected), false))
+    }
+
+    fn search(&self, input: &Value) -> Result<(String, bool)> {
+        const MAX_SEARCH_FILES: usize = 20_000;
+        const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+        const MAX_MATCH_LINE_CHARS: usize = 300;
+
+        let raw_path = input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".");
+        let target = self.resolve(raw_path)?;
+        if !target.exists() {
+            return Err(RuntimeError::Tool(format!(
+                "search path does not exist: {}",
+                display_relative(&self.root, &target)
+            )));
+        }
+
+        let pattern = match input.get("pattern") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+            Some(Value::String(_)) => None,
+            Some(_) => {
+                return Err(RuntimeError::Tool("`pattern` must be a string".into()));
+            }
+        };
+        let glob_filter = match input.get("glob") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+            Some(Value::String(_)) => None,
+            Some(_) => {
+                return Err(RuntimeError::Tool("`glob` must be a string".into()));
+            }
+        };
+        let case_insensitive = match input.get("case_insensitive") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(RuntimeError::Tool(
+                    "`case_insensitive` must be a boolean".into(),
+                ));
+            }
+        };
+        let max_results = optional_u64(input, "max_results")?
+            .unwrap_or(80)
+            .clamp(1, 500) as usize;
+
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        if target.is_file() {
+            let rel = normalize_rel_slashes(&self.root, &target);
+            if glob_filter.is_none_or(|g| matches_search_glob(g, &rel)) {
+                files.push((rel, target));
+            }
+        } else {
+            let mut root_rules = load_gitignore_rules(&self.root, "");
+            if target != self.root {
+                let rel_target = normalize_rel_slashes(&self.root, &target);
+                root_rules.extend(load_gitignore_rules(&target, &rel_target));
+            }
+            collect_search_files(
+                &self.root,
+                &target,
+                &root_rules,
+                glob_filter,
+                MAX_SEARCH_FILES,
+                &mut files,
+            );
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+
+        // File-list / glob mode when no content pattern is given.
+        let Some(needle_raw) = pattern else {
+            let total = files.len();
+            let shown = total.min(max_results);
+            let mut out = files
+                .iter()
+                .take(shown)
+                .map(|(rel, _)| rel.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if total > shown {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&format!("... ({} more files omitted)", total - shown));
+            }
+            return Ok((truncate_output(out), false));
+        };
+
+        let needle_lower = if case_insensitive {
+            Some(needle_raw.to_lowercase())
+        } else {
+            None
+        };
+
+        let scan_file = |(rel, path): &(String, PathBuf)| -> Vec<String> {
+            let Ok(meta) = std::fs::metadata(path) else {
+                return Vec::new();
+            };
+            if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+                return Vec::new();
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                return Vec::new();
+            };
+            let probe = &bytes[..bytes.len().min(8192)];
+            if probe.contains(&0) {
+                return Vec::new();
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return Vec::new();
+            };
+            let mut hits = Vec::new();
+            for (idx, line) in text.lines().enumerate() {
+                let matched = match &needle_lower {
+                    Some(lower) => line.to_lowercase().contains(lower.as_str()),
+                    None => line.contains(needle_raw),
+                };
+                if matched {
+                    let snippet = truncate_chars(line.trim_end_matches('\r'), MAX_MATCH_LINE_CHARS);
+                    hits.push(format!("{rel}:{}:{}", idx + 1, snippet));
+                }
+            }
+            hits
+        };
+
+        let mut all_hits: Vec<String> = Vec::new();
+        let mut truncated = false;
+
+        if files.len() >= 32 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2);
+            let chunk_size = files.len().div_ceil(workers);
+            let per_chunk: Vec<Vec<String>> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in files.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        for entry in chunk {
+                            local.extend(scan_file(entry));
+                            if local.len() > max_results {
+                                break;
+                            }
+                        }
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            for chunk_hits in per_chunk {
+                for hit in chunk_hits {
+                    if all_hits.len() >= max_results {
+                        truncated = true;
+                        break;
+                    }
+                    all_hits.push(hit);
+                }
+                if truncated {
+                    break;
+                }
+            }
+        } else {
+            for entry in &files {
+                for hit in scan_file(entry) {
+                    if all_hits.len() >= max_results {
+                        truncated = true;
+                        break;
+                    }
+                    all_hits.push(hit);
+                }
+                if truncated {
+                    break;
+                }
+            }
+        }
+
+        let mut out = all_hits.join("\n");
+        if truncated {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "... (truncated at {max_results} matches across {} files)",
+                files.len()
+            ));
+        }
+        Ok((truncate_output(out), false))
     }
 
     fn write(&self, input: &Value) -> Result<(String, bool)> {
@@ -991,11 +1284,7 @@ impl<'a> ToolExecutor<'a> {
     /// is passed as a single argv element, and the child receives its own role
     /// grant, workspace mask, ledger tab, and barricade.
     fn dispatch(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
-        if std::env::var("MORPHEUS_DISPATCH_DEPTH")
-            .ok()
-            .and_then(|value| value.trim().parse::<u32>().ok())
-            .is_some_and(|depth| depth > 0)
-        {
+        if is_inside_dispatch() {
             return Err(RuntimeError::Tool(
                 "nested dispatch is not allowed; only the orchestrator may delegate".into(),
             ));
@@ -1039,6 +1328,25 @@ impl<'a> ToolExecutor<'a> {
             role_brief,
             task
         );
+
+        // Lightspeed fast path: when delegating to the native `morpheus` harness
+        // (and no explicit binary override is configured), run the child role
+        // directly in-process to skip CLI boot and share warm HTTP + MCP pools.
+        if target.harness.eq_ignore_ascii_case("morpheus") && config.binary.is_none() {
+            if let Some(runner) = self.in_process_dispatch.as_deref() {
+                let res = runner(role, target, &delegated_task, timeout_ms)?;
+                let header = format!(
+                    "[dispatch {role} harness={} model={} status={} mode=in-process]",
+                    target.harness, target.model, res.status
+                );
+                let body = if res.output.trim().is_empty() {
+                    header
+                } else {
+                    format!("{header}\n{}", res.output.trim())
+                };
+                return Ok((truncate_output(body), res.is_error, Vec::new()));
+            }
+        }
 
         let exe = match config.binary.as_ref() {
             Some(path) => path.clone(),
@@ -1319,6 +1627,279 @@ fn display_relative(root: &Path, path: &Path) -> String {
         .to_string()
 }
 
+fn normalize_rel_slashes(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GitignoreRule {
+    base_dir: String,
+    pattern: String,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+}
+
+fn load_gitignore_rules(dir: &Path, rel_dir: &str) -> Vec<GitignoreRule> {
+    let path = dir.join(".gitignore");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (negated, rest) = match trimmed.strip_prefix('!') {
+            Some(r) => (true, r.trim()),
+            None => (false, trimmed),
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let (dir_only, rest) = match rest.strip_suffix('/') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        let (anchored, pat) = match rest.strip_prefix('/') {
+            Some(r) => (true, r),
+            None => (rest.contains('/'), rest),
+        };
+        if pat.is_empty() {
+            continue;
+        }
+        rules.push(GitignoreRule {
+            base_dir: rel_dir.to_string(),
+            pattern: pat.to_string(),
+            negated,
+            dir_only,
+            anchored,
+        });
+    }
+    rules
+}
+
+fn is_ignored_by_rules(rules: &[GitignoreRule], rel_path: &str, is_dir: bool) -> bool {
+    let mut ignored = false;
+    for rule in rules {
+        if rule.dir_only && !is_dir {
+            continue;
+        }
+        let scoped = if rule.base_dir.is_empty() {
+            rel_path
+        } else if let Some(rest) = rel_path.strip_prefix(&rule.base_dir) {
+            match rest.strip_prefix('/') {
+                Some(inner) => inner,
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        let matched = if rule.anchored {
+            glob_match(&rule.pattern, scoped)
+        } else {
+            let file_name = scoped.rsplit('/').next().unwrap_or(scoped);
+            glob_match(&rule.pattern, file_name) || glob_match(&rule.pattern, scoped)
+        };
+        if matched {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+fn matches_search_glob(glob: &str, rel_path: &str) -> bool {
+    if glob.contains('/') {
+        glob_match(glob, rel_path)
+    } else {
+        let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        glob_match(glob, file_name) || glob_match(glob, rel_path)
+    }
+}
+
+/// Zero-dependency O(|p| * |t|) DP glob matcher supporting `*`, `**`, and `?`
+/// over `/`-separated paths without exponential backtracking.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.len() > 256 {
+        return false;
+    }
+    #[derive(Clone, Copy)]
+    enum Tok {
+        DoubleStarSlash, // `**/` (zero or more directory segments)
+        DoubleStar,      // `**` (any chars including `/`)
+        Star,            // `*` (any chars except `/`)
+        Any,             // `?` (one char except `/`)
+        Lit(char),
+    }
+    let raw: Vec<char> = pattern.chars().collect();
+    let mut toks = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if i + 1 < raw.len() && raw[i] == '*' && raw[i + 1] == '*' {
+            while i < raw.len() && raw[i] == '*' {
+                i += 1;
+            }
+            if i < raw.len() && raw[i] == '/' {
+                i += 1;
+                toks.push(Tok::DoubleStarSlash);
+            } else {
+                toks.push(Tok::DoubleStar);
+            }
+        } else if raw[i] == '*' {
+            toks.push(Tok::Star);
+            i += 1;
+        } else if raw[i] == '?' {
+            toks.push(Tok::Any);
+            i += 1;
+        } else {
+            toks.push(Tok::Lit(raw[i]));
+            i += 1;
+        }
+    }
+
+    let t: Vec<char> = text.chars().collect();
+    let m = t.len();
+    let mut dp = vec![false; m + 1];
+    dp[0] = true;
+
+    for tok in toks {
+        let mut next = vec![false; m + 1];
+        match tok {
+            Tok::DoubleStar => {
+                let mut seen = false;
+                for j in 0..=m {
+                    if dp[j] {
+                        seen = true;
+                    }
+                    next[j] = seen;
+                }
+            }
+            Tok::DoubleStarSlash => {
+                // Match 0 segments (stay at j) OR skip through any '/' boundary.
+                let mut seen = false;
+                for j in 0..=m {
+                    if dp[j] {
+                        next[j] = true;
+                        seen = true;
+                    }
+                    if j > 0 && t[j - 1] == '/' && seen {
+                        next[j] = true;
+                    }
+                }
+            }
+            Tok::Star => {
+                let mut active = false;
+                for j in 0..=m {
+                    if dp[j] {
+                        active = true;
+                    }
+                    if active {
+                        next[j] = true;
+                    }
+                    if j < m && t[j] == '/' {
+                        active = false;
+                    }
+                }
+            }
+            Tok::Any => {
+                for j in 0..m {
+                    if dp[j] && t[j] != '/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            Tok::Lit(c) => {
+                for j in 0..m {
+                    if dp[j] && t[j] == c {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[m]
+}
+
+fn is_default_ignored_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "target" | "node_modules" | ".morpheus" | ".wrangler" | ".venv" | "__pycache__"
+    )
+}
+
+fn collect_search_files(
+    root: &Path,
+    dir: &Path,
+    inherited_rules: &[GitignoreRule],
+    glob_filter: Option<&str>,
+    limit: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|d| d.path())).collect();
+    children.sort();
+    for path in children {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Never follow symlinks during search walk (prevents loops and root escapes).
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_dir && is_default_ignored_dir(name) {
+            continue;
+        }
+        let rel = normalize_rel_slashes(root, &path);
+        if is_ignored_by_rules(inherited_rules, &rel, is_dir) {
+            continue;
+        }
+        if is_dir {
+            let nested = load_gitignore_rules(&path, &rel);
+            if nested.is_empty() {
+                collect_search_files(root, &path, inherited_rules, glob_filter, limit, out);
+            } else {
+                let mut combined = inherited_rules.to_vec();
+                combined.extend(nested);
+                collect_search_files(root, &path, &combined, glob_filter, limit, out);
+            }
+        } else if meta.is_file() && glob_filter.is_none_or(|g| matches_search_glob(g, &rel)) {
+            out.push((rel, path));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1359,7 +1940,7 @@ mod tests {
         );
         assert_eq!(
             tool_names(&tools),
-            vec!["read", "write", "edit", "bash", "edelweiss_verify"]
+            vec!["read", "search", "write", "edit", "bash", "edelweiss_verify"]
         );
         assert!(tools.iter().all(|tool| !tool.parameters.is_null()));
     }
@@ -1852,6 +2433,136 @@ mod tests {
         // The filter applies to the tool result, not the file contents.
         assert!(outcome.content.starts_with("wrote 6 bytes"));
         assert!(outcome.content.contains("sha256:"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_search_respects_gitignore_globs_binaries_and_symlinks() {
+        let dir = crate::test_support::temp_dir("tools-search");
+        let outside = crate::test_support::temp_dir("tools-search-outside");
+        let memory = MemoryStore::open(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored_dir/\n*.log\n!keep.log\n").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn hello() { println!(\"Morpheus\"); }\n").unwrap();
+        std::fs::write(dir.join("src/notes.md"), "morpheus lowercase match\n").unwrap();
+        std::fs::write(dir.join("debug.log"), "Morpheus ignored log\n").unwrap();
+        std::fs::write(dir.join("keep.log"), "Morpheus negated keep\n").unwrap();
+        std::fs::write(dir.join("ignored_dir/secret.rs"), "Morpheus ignored dir\n").unwrap();
+        std::fs::write(dir.join("src/blob.bin"), b"\0\x01Morpheus binary").unwrap();
+        std::fs::write(outside.join("leak.rs"), "Morpheus outside root\n").unwrap();
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(outside.join("leak.rs"), dir.join("src/escape.rs"));
+
+        // Read-only file grant (no repo_write) still gets `search`.
+        let tools = active_tools(
+            grant(0b10, 10),
+            axes(FreehandMode::Off, 0b10, ReceiptsMode::Full),
+        );
+        let executor = ToolExecutor::new(&dir, &memory, tools);
+
+        // Case-sensitive search with glob filter
+        let hit = executor.execute(&ToolCall::new(
+            "s1",
+            "search",
+            json!({"pattern": "Morpheus", "glob": "*.rs"}),
+        ));
+        assert!(!hit.is_error, "{}", hit.content);
+        assert!(hit.content.contains("src/main.rs:1:"), "{}", hit.content);
+        assert!(!hit.content.contains("ignored_dir"), "{}", hit.content);
+        assert!(!hit.content.contains("escape.rs"), "{}", hit.content);
+        assert!(!hit.content.contains("blob.bin"), "{}", hit.content);
+
+        // Case-insensitive search across workspace checks negation & binary skip
+        let ci = executor.execute(&ToolCall::new(
+            "s2",
+            "search",
+            json!({"pattern": "morpheus", "case_insensitive": true}),
+        ));
+        assert!(!ci.is_error, "{}", ci.content);
+        assert!(ci.content.contains("src/main.rs:1:"), "{}", ci.content);
+        assert!(ci.content.contains("src/notes.md:1:"), "{}", ci.content);
+        assert!(ci.content.contains("keep.log:1:"), "{}", ci.content);
+        assert!(!ci.content.contains("debug.log"), "{}", ci.content);
+        assert!(!ci.content.contains("blob.bin"), "{}", ci.content);
+
+        // File-list / glob mode (no pattern)
+        let listed = executor.execute(&ToolCall::new(
+            "s3",
+            "search",
+            json!({"glob": "src/**/*.rs"}),
+        ));
+        assert!(!listed.is_error, "{}", listed.content);
+        assert_eq!(listed.content.trim(), "src/main.rs");
+
+        // Escape path rejected
+        let escaped = executor.execute(&ToolCall::new(
+            "s4",
+            "search",
+            json!({"path": "../", "pattern": "Morpheus"}),
+        ));
+        assert!(escaped.is_error);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn in_process_dispatch_runs_native_morpheus_and_blocks_nesting() {
+        let dir = crate::test_support::temp_dir("tools-inproc-dispatch");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let dispatch_bit = toolset_mask(&["dispatch".into()]).unwrap();
+        let tools = active_tools(
+            grant(dispatch_bit, 10),
+            axes(FreehandMode::Off, dispatch_bit, ReceiptsMode::Full),
+        );
+        let cfg = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "morpheus".into(),
+                model: "deepseek-chat".into(),
+                provider: Some("deepseek".into()),
+            }),
+            reviewer: None,
+            tab: "main".into(),
+            permission: None,
+            timeout_ms: 5_000,
+            binary: None,
+        };
+
+        let executor = ToolExecutor::new(&dir, &memory, tools)
+            .with_dispatch(Some(cfg))
+            .with_in_process_dispatch(|role, target, task, _timeout| {
+                assert_eq!(role, "implementer");
+                assert_eq!(target.harness, "morpheus");
+                assert!(task.contains("do fast work"));
+                Ok(InProcessDispatchResult {
+                    status: "ok".into(),
+                    output: "completed in-process".into(),
+                    is_error: false,
+                })
+            });
+
+        let outcome = executor.execute(&ToolCall::new(
+            "d1",
+            "dispatch",
+            json!({"role": "implementer", "task": "do fast work"}),
+        ));
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("mode=in-process"), "{}", outcome.content);
+        assert!(outcome.content.contains("completed in-process"), "{}", outcome.content);
+
+        // Nested in-process dispatch must be refused cleanly via RAII guard.
+        {
+            let _guard = enter_in_process_dispatch();
+            let nested = executor.execute(&ToolCall::new(
+                "d2",
+                "dispatch",
+                json!({"role": "implementer", "task": "nested"}),
+            ));
+            assert!(nested.is_error);
+            assert!(nested.content.contains("nested dispatch is not allowed"));
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

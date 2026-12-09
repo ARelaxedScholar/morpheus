@@ -154,6 +154,7 @@ fn multi_turn_read_write_edit_bash_completes_and_keeps_the_ledger_valid() {
         result.tools,
         vec![
             "read",
+            "search",
             "write",
             "edit",
             "bash",
@@ -222,6 +223,7 @@ fn freehand_off_vs_on_shrinks_tools_bytes_and_prefix_tokens() {
         off.tools,
         vec![
             "read",
+            "search",
             "write",
             "edit",
             "bash",
@@ -230,7 +232,7 @@ fn freehand_off_vs_on_shrinks_tools_bytes_and_prefix_tokens() {
             "edelweiss_verify",
         ]
     );
-    assert_eq!(off.tools_count, 7);
+    assert_eq!(off.tools_count, 8);
 
     let mut on_ctx = context(
         &engine,

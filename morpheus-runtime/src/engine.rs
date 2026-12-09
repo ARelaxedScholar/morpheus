@@ -180,6 +180,27 @@ impl MorpheusEngine {
         self.profile_name = Some(name);
     }
 
+    /// Fork a lightweight child engine on a separate ledger tab while reusing
+    /// this engine's cached profiles, plugins, memory store, and live MCP pool.
+    pub fn fork_tab(&self, child_tab: impl Into<String>) -> Result<Self> {
+        let tab = child_tab.into();
+        let ledger =
+            SightLedger::open(self.state_dir.join("logs"), self.host.clone(), tab.clone())?;
+        Ok(Self {
+            workspace: self.workspace.clone(),
+            state_dir: self.state_dir.clone(),
+            profile_name: self.profile_name.clone(),
+            host: self.host.clone(),
+            tab,
+            policy_epoch: self.policy_epoch,
+            ledger,
+            memory: self.memory.clone(),
+            profiles: self.profiles.clone(),
+            plugins: self.plugins.clone(),
+            mcp: self.mcp.clone(),
+        })
+    }
+
     pub fn workspace(&self) -> &Path {
         &self.workspace
     }

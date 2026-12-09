@@ -211,6 +211,7 @@ fn builtin_dry_run_shows_four_tools_when_freehand_is_off() {
         value["tools"],
         serde_json::json!([
             "read",
+            "search",
             "write",
             "edit",
             "bash",
@@ -219,8 +220,8 @@ fn builtin_dry_run_shows_four_tools_when_freehand_is_off() {
             "edelweiss_verify"
         ])
     );
-    assert_eq!(value["tools_count"], 7);
-    assert_eq!(value["request"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(value["tools_count"], 8);
+    assert_eq!(value["request"]["tools"].as_array().unwrap().len(), 8);
     assert_eq!(value["fuel"]["before"], 200);
     assert_eq!(value["fuel"]["after"], 199);
     assert!(value["prefix_tokens"].as_u64().unwrap() > 0);
@@ -258,7 +259,7 @@ fn builtin_dry_run_shows_four_tools_when_freehand_is_off() {
     assert!(text.contains("[MORPHEUS] implementer"));
     assert!(text.contains("morpheus (built-in) (wire_overlay)"));
     assert!(text.contains("SHAPED REQUEST · built-in loop"));
-    assert!(text.contains("read,write,edit,bash"));
+    assert!(text.contains("read,search,write,edit,bash"));
     assert!(text.contains("grant"));
     assert!(!text.contains('\x1b'));
 }
@@ -409,6 +410,7 @@ fn builtin_handle_receipts_add_read_handle_to_the_shaped_surface() {
         off["tools"],
         serde_json::json!([
             "read",
+            "search",
             "write",
             "edit",
             "bash",

@@ -88,8 +88,9 @@ pub use profiles::{
 };
 pub use tools::{DispatchConfig, DispatchTarget};
 pub use providers::{
-    decode_base64, detect_image_media_type, encode_base64, image_extension_for_mime, ContentBlock,
-    ImagePart, Message, MessageRole, MAX_IMAGE_ATTACHMENT_BYTES,
+    decode_base64, detect_image_media_type, encode_base64, image_extension_for_mime,
+    origin_from_url, prewarm_provider_origin, shared_http_agent, ContentBlock, ImagePart, Message,
+    MessageRole, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 pub use sessions::{
     append_morpheus_transcript_turn, append_morpheus_transcript_turn_rich,
