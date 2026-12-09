@@ -53,6 +53,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::borrow::Cow;
+use unicode_segmentation::UnicodeSegmentation;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -3965,11 +3966,6 @@ impl TuiState {
     }
 
     fn move_up(&mut self) {
-        if self.history_nav_pure && self.history_idx.is_some() {
-            self.desired_col = None;
-            self.history_up();
-            return;
-        }
         let lines = layout_input(&self.input, self.composer_wrap_width);
         let (row, col) = cursor_to_visual(&lines, &self.input, self.cursor);
         if row > 0 {
@@ -3990,11 +3986,6 @@ impl TuiState {
     }
 
     fn move_down(&mut self) {
-        if self.history_nav_pure && self.history_idx.is_some() {
-            self.desired_col = None;
-            self.history_down();
-            return;
-        }
         let lines = layout_input(&self.input, self.composer_wrap_width);
         let (row, col) = cursor_to_visual(&lines, &self.input, self.cursor);
         if row + 1 < lines.len() {
@@ -13858,7 +13849,9 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                         .filter(|h| h.name != "hashmal-py" && harness_is_available(h.name))
                         .map(|h| h.name)
                         .collect();
-                    if !available.is_empty() {
+                    if available.len() <= 1 {
+                        state.role_toast = Some("no other harness is installed".into());
+                    } else {
                         let pos = available.iter().position(|&h| h == state.harness).unwrap_or(0);
                         let next = available[(pos + 1) % available.len()];
                         if let Ok(spec) = adapter_for(next) {
@@ -13911,7 +13904,9 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                 }
                 7 => {
                     let themes = available_themes(&state.dir);
-                    if !themes.is_empty() {
+                    if themes.len() <= 1 {
+                        state.role_toast = Some("no other theme is available".into());
+                    } else {
                         let pos = themes.iter().position(|t| t == &state.palette.name).unwrap_or(0);
                         let next = &themes[(pos + 1) % themes.len()];
                         if let Ok(pal) = TuiPalette::resolve(&state.dir, Some(next)) {
@@ -14200,17 +14195,58 @@ fn char_display_width(ch: char) -> usize {
     1
 }
 
+/// Terminal width of one extended grapheme cluster. Emoji ZWJ sequences,
+/// flags, keycaps, and skin-tone variants render as a single 2-column glyph
+/// even though they contain several codepoints.
+fn grapheme_display_width(grapheme: &str) -> usize {
+    if grapheme == "\t" {
+        return 4;
+    }
+    let mut width = 0usize;
+    let mut has_zwj = false;
+    let mut wide_codepoints = 0usize;
+    let mut has_keycap = false;
+    for ch in grapheme.chars() {
+        match ch {
+            '\u{200D}' => {
+                has_zwj = true;
+                continue;
+            }
+            '\u{FE0F}' | '\u{20E3}' => {
+                if ch == '\u{20E3}' {
+                    has_keycap = true;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let w = char_display_width(ch);
+        if w == 2 {
+            wide_codepoints += 1;
+        }
+        width = width.saturating_add(w);
+    }
+    if has_keycap {
+        return 2.max(width);
+    }
+    if has_zwj || wide_codepoints > 1 {
+        // A joined/combined emoji cluster is drawn as one wide glyph.
+        return 2;
+    }
+    width
+}
+
 fn str_display_width(s: &str) -> usize {
-    s.chars().map(char_display_width).sum()
+    s.graphemes(true).map(grapheme_display_width).sum()
 }
 
 fn display_col_to_byte(s: &str, target_col: usize) -> usize {
     let mut cols = 0usize;
-    for (idx, ch) in s.char_indices() {
+    for (idx, grapheme) in s.grapheme_indices(true) {
         if cols >= target_col {
             return idx;
         }
-        let w = char_display_width(ch);
+        let w = grapheme_display_width(grapheme);
         cols += w;
         if cols > target_col {
             return idx;
@@ -14246,12 +14282,12 @@ fn layout_input(input: &str, width: usize) -> Vec<VisualLine> {
         let mut cur_cols = 0usize;
         let mut last_break: Option<usize> = None;
 
-        for (rel_idx, ch) in hard_line.char_indices() {
+        for (rel_idx, grapheme) in hard_line.grapheme_indices(true) {
             let abs_idx = seg_start + rel_idx;
-            let ch_w = char_display_width(ch);
+            let ch_w = grapheme_display_width(grapheme);
 
             if cur_cols + ch_w > w && cur_cols > 0 {
-                if !ch.is_whitespace() {
+                if !grapheme.chars().all(char::is_whitespace) {
                     if let Some(break_byte) = last_break {
                         if break_byte > line_start && break_byte <= abs_idx {
                             let slice = &input[line_start..break_byte];
@@ -14307,8 +14343,8 @@ fn layout_input(input: &str, width: usize) -> Vec<VisualLine> {
             }
 
             cur_cols += ch_w;
-            if ch.is_whitespace() {
-                last_break = Some(abs_idx + ch.len_utf8());
+            if grapheme.chars().all(char::is_whitespace) {
+                last_break = Some(abs_idx + grapheme.len());
             }
         }
 
@@ -14372,12 +14408,12 @@ fn visual_to_cursor(
     let slice = &input[line.start..line.end];
     let mut cols = 0usize;
     let mut last_valid = line.start;
-    for (rel_idx, ch) in slice.char_indices() {
+    for (rel_idx, grapheme) in slice.grapheme_indices(true) {
         let abs_idx = line.start + rel_idx;
         if cols >= target_col {
             return abs_idx;
         }
-        let ch_w = char_display_width(ch);
+        let ch_w = grapheme_display_width(grapheme);
         cols += ch_w;
         last_valid = abs_idx;
         if cols > target_col {
@@ -18149,6 +18185,21 @@ mod tests {
         assert_eq!(&s2[cut2..], "beta");
     }
 
+
+    #[test]
+    fn grapheme_widths_collapse_joined_emoji_and_keycaps() {
+        assert_eq!(str_display_width("👨‍👩‍👧‍👦"), 2);
+        assert_eq!(str_display_width("👍🏽"), 2);
+        assert_eq!(str_display_width("🇺🇸"), 2);
+        assert_eq!(str_display_width("1️⃣"), 2);
+        assert_eq!(str_display_width("👨‍👩‍👧‍👦x"), 3);
+
+        let family = "👨‍👩‍👧‍👦";
+        assert_eq!(display_col_to_byte(&format!("{family}x"), 2), family.len());
+        let lines = layout_input(&format!("{family}x"), 2);
+        assert_eq!(lines.len(), 2, "family occupies one 2-col cell, x wraps");
+        assert_eq!(lines[0].text, family);
+    }
     #[test]
     fn wrapped_line_count_matches_ratatui_for_whitespace_only_lines() {
         for raw in ["", "   ", "          ", "  hello  ", "a\tb"] {
@@ -18446,6 +18497,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn recalled_multiline_history_moves_between_lines_before_older_entries() {
+        let dir = std::env::temp_dir().join(format!("morpheus-history-lines-{}", new_req_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App {
+            dir: dir.clone(),
+            tab: "main".into(),
+            json: false,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        };
+        let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+        let mut state =
+            TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+        state.composer_wrap_width = 40;
+        state.history = vec!["older".into(), "one\ntwo".into()];
+
+        state.history_up();
+        assert_eq!(state.input, "one\ntwo");
+        state.move_up();
+        assert_eq!(state.input, "one\ntwo", "Up stays inside the recalled entry");
+        assert!(state.cursor < state.input.len());
+        state.move_up();
+        assert_eq!(state.input, "older", "Up at the first line browses history");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn slash_arguments_submit_and_help_lists_keys() {
         let dir = std::env::temp_dir().join(format!("morpheus-slash-args-{}", new_req_id()));
