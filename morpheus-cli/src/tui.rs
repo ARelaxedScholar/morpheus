@@ -54,6 +54,15 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "[name|#]  fuzzy-find models across all harnesses"),
     ("/new", "[name]  start a fresh session / tab (clears context & warm ACP)"),
     ("/resume", "[query]  resume a Morpheus tab or foreign session (agy/pi/claude/codex/reasonix)"),
+    ("/fork", "[name]  branch current conversation into a new tab"),
+    ("/tree", "browse turns & saved branches; rewind or switch branches"),
+    ("/compact", "[focus]  compact context & reset warm session to free tokens"),
+    ("/copy", "copy last assistant reply to clipboard"),
+    ("/export", "[path]  export conversation transcript to Markdown"),
+    ("/name", "<name>  rename the current session tab"),
+    ("/settings", "interactive TUI settings editor"),
+    ("/login", "[harness]  run interactive harness auth without leaving Morpheus"),
+    ("/reload", "hot-reload profiles, tiers, themes, and model catalog"),
     ("/thinking", "[off|low|medium|high|xhigh]  cycle or set reasoning effort"),
     ("/role", "<role>  switch role profile (or press Tab when empty)"),
     ("/freehand", "[on|off]  toggle Freehand A2 bash-only collapse"),
@@ -463,6 +472,30 @@ impl ModelCatalog {
             .map(|m| m.id)
             .collect()
     }
+
+    fn refresh(&self) {
+        let bg = Arc::clone(&self.cache);
+        std::thread::spawn(move || {
+            let built = Self::discover_sync();
+            if let Ok(mut g) = bg.lock() {
+                *g = Some(built);
+            }
+        });
+    }
+}
+
+#[derive(Clone)]
+struct SavedBranch {
+    tab: String,
+    entries: Vec<EntryKind>,
+}
+
+struct TreeModal {
+    selected: usize,
+}
+
+struct SettingsModal {
+    selected: usize,
 }
 
 #[derive(Clone, Default)]
@@ -782,6 +815,10 @@ struct TuiState {
     show_inspector: bool,
     model_picker: Option<ModelPicker>,
     resume_picker: Option<ResumePicker>,
+    tree_modal: Option<TreeModal>,
+    settings_modal: Option<SettingsModal>,
+    branches: Vec<SavedBranch>,
+    pending_login: Option<(String, Vec<String>)>,
     session_index: SessionIndex,
     resumed_context: Option<String>,
     role_toast: Option<String>,
@@ -926,6 +963,10 @@ impl TuiState {
             show_inspector: false,
             model_picker: None,
             resume_picker: None,
+            tree_modal: None,
+            settings_modal: None,
+            branches: Vec::new(),
+            pending_login: None,
             session_index,
             resumed_context: None,
             role_toast: None,
@@ -1574,6 +1615,150 @@ impl TuiState {
                 self.refresh_meta();
                 self.prewarm_acp();
                 self.role_toast = Some(format!("new session · tab {}", self.tab));
+            }
+            "fork" => {
+                let raw_name = rest.join("-");
+                let fork_tab = if raw_name.trim().is_empty() {
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    format!("{}-fork-{:x}", self.tab, secs & 0xfff)
+                } else {
+                    crate::sanitize_segment(&raw_name, "fork")
+                };
+                self.branches.push(SavedBranch {
+                    tab: self.tab.clone(),
+                    entries: self.entries.clone(),
+                });
+                let old_tab = self.tab.clone();
+                self.tab = fork_tab;
+                let dump_note = if let Some((dump, turns)) =
+                    self.build_full_context_dump(&self.harness, &self.harness)
+                {
+                    self.resumed_context = Some(dump);
+                    format!(" ({turns} turns carried forward)")
+                } else {
+                    String::new()
+                };
+                self.reset_cli_session();
+                if let Ok(mut guard) = self.warm_acp.lock() {
+                    *guard = None;
+                }
+                self.refresh_meta();
+                self.prewarm_acp();
+                self.push_system(
+                    "forked session",
+                    format!("{old_tab} -> {}{dump_note}\nUse /tree to switch back anytime.", self.tab),
+                    SystemTone::Success,
+                );
+            }
+            "tree" => {
+                self.tree_modal = Some(TreeModal { selected: 0 });
+            }
+            "settings" | "config" => {
+                self.settings_modal = Some(SettingsModal { selected: 0 });
+            }
+            "copy" => {
+                let last_reply = self.entries.iter().rev().find_map(|e| match e {
+                    EntryKind::Assistant { text, .. } => Some(text.as_str()),
+                    _ => None,
+                });
+                let Some(text) = last_reply else {
+                    self.push_system("copy", "no assistant reply to copy yet", SystemTone::Warning);
+                    return;
+                };
+                let chars = text.chars().count();
+                match copy_to_clipboard(text) {
+                    Ok(method) => {
+                        self.role_toast = Some(format!("copied {chars} chars via {method}"));
+                    }
+                    Err(err) => {
+                        self.push_system("copy failed", err, SystemTone::Error);
+                    }
+                }
+            }
+            "export" => {
+                let target = if rest.is_empty() {
+                    self.dir.join(format!("morpheus-{}.md", self.tab))
+                } else {
+                    let p = PathBuf::from(rest.join(" "));
+                    if p.is_absolute() { p } else { self.dir.join(p) }
+                };
+                let md = export_transcript_markdown(&self.tab, &self.harness, &self.model, &self.entries);
+                match std::fs::write(&target, md) {
+                    Ok(()) => {
+                        self.push_system(
+                            "exported",
+                            format!("saved transcript to {}", target.display()),
+                            SystemTone::Success,
+                        );
+                    }
+                    Err(err) => {
+                        self.push_system("export failed", err.to_string(), SystemTone::Error);
+                    }
+                }
+            }
+            "name" | "rename" => {
+                let raw_name = rest.join("-");
+                if raw_name.trim().is_empty() {
+                    self.push_system(
+                        "usage",
+                        format!("/name <tab-name>  (current: {})", self.tab),
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
+                let prev = self.tab.clone();
+                self.tab = crate::sanitize_segment(&raw_name, "main");
+                self.refresh_meta();
+                self.role_toast = Some(format!("tab renamed: {prev} -> {}", self.tab));
+            }
+            "compact" => {
+                let focus = rest.join(" ");
+                let Some((compacted, turns, before_chars)) =
+                    build_compacted_context(&self.entries, &self.harness, &focus)
+                else {
+                    self.push_system("compact", "no conversation turns to compact yet", SystemTone::Warning);
+                    return;
+                };
+                let after_chars = compacted.len();
+                self.resumed_context = Some(compacted);
+                self.reset_cli_session();
+                if let Ok(mut guard) = self.warm_acp.lock() {
+                    *guard = None;
+                }
+                self.prewarm_acp();
+                self.push_system(
+                    "context compacted",
+                    format!(
+                        "{turns} turns compacted ({before_chars} -> {after_chars} chars) · warm session reset.\nYour next message will carry the compacted summary forward."
+                    ),
+                    SystemTone::Success,
+                );
+            }
+            "reload" => {
+                if let Ok(palette) = TuiPalette::resolve(&self.dir, Some(&self.palette.name)) {
+                    self.palette = palette;
+                }
+                self.rebuild_rendered_entries();
+                self.model_catalog.refresh();
+                self.refresh_meta();
+                self.role_toast = Some("reloaded profiles, theme, and model catalog".into());
+            }
+            "login" | "auth" => {
+                let target = rest.first().copied().unwrap_or(self.harness.as_str());
+                let Some((program, args)) = login_command_for_harness(target) else {
+                    self.push_system(
+                        "login",
+                        format!(
+                            "no interactive login command for '{target}'.\nSupported: claude, codex, pi, agy, opencode (for morpheus/reasonix set API keys in env or ~/.config/reasonix/config.toml)."
+                        ),
+                        SystemTone::Warning,
+                    );
+                    return;
+                };
+                self.pending_login = Some((program, args));
             }
             "clear" => {
                 self.clear_entries();
@@ -2930,6 +3115,17 @@ pub fn run(
             suspend_terminal(&mut terminal)?;
             dirty = true;
         }
+        if let Some((program, args)) = state.pending_login.take() {
+            let outcome = run_foreground_command(&mut terminal, &program, &args, &state.dir)?;
+            state.model_catalog.refresh();
+            state.prewarm_acp();
+            state.push_system(
+                format!("login · {program}"),
+                outcome.0,
+                if outcome.1 { SystemTone::Success } else { SystemTone::Warning },
+            );
+            dirty = true;
+        }
 
         let prev_busy = state.is_busy();
         let prev_len = state.entries.len();
@@ -3012,6 +3208,14 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
     }
     if state.resume_picker.is_some() {
         handle_resume_key(state, key);
+        return;
+    }
+    if state.tree_modal.is_some() {
+        handle_tree_key(state, key);
+        return;
+    }
+    if state.settings_modal.is_some() {
+        handle_settings_key(state, key);
         return;
     }
 
@@ -3263,6 +3467,10 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         draw_model_picker(frame, area, picker, &state.harness, &state.model, &p);
     } else if let Some(picker) = &state.resume_picker {
         draw_resume_picker(frame, area, picker, &state.session_index, &state.tab, &p);
+    } else if let Some(tree) = &state.tree_modal {
+        draw_tree_modal(frame, area, tree, state, &p);
+    } else if let Some(settings) = &state.settings_modal {
+        draw_settings_modal(frame, area, settings, state, &p);
     }
 }
 
@@ -4394,6 +4602,570 @@ fn suspend_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
     terminal.clear()?;
     Ok(())
+}
+
+fn run_foreground_command(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    program: &str,
+    args: &[String],
+    dir: &PathBuf,
+) -> io::Result<(String, bool)> {
+    disable_raw_mode()?;
+    execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste)?;
+    let result = Command::new(program).args(args).current_dir(dir).status();
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    terminal.clear()?;
+    let (msg, ok) = match result {
+        Ok(status) if status.success() => (
+            format!("`{} {}` completed successfully.", program, args.join(" ")),
+            true,
+        ),
+        Ok(status) => (
+            format!(
+                "`{} {}` exited with code {}.",
+                program,
+                args.join(" "),
+                status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into())
+            ),
+            false,
+        ),
+        Err(err) => (format!("failed to launch `{program}`: {err}"), false),
+    };
+    Ok((msg, ok))
+}
+
+fn login_command_for_harness(harness: &str) -> Option<(String, Vec<String>)> {
+    match harness {
+        "claude" => Some(("claude".into(), vec!["login".into()])),
+        "codex" => Some(("codex".into(), vec!["login".into()])),
+        "pi" => Some(("pi".into(), vec!["auth".into(), "login".into()])),
+        "agy" => Some(("agy".into(), vec!["acp".into(), "--login".into()])),
+        "opencode" => Some(("opencode".into(), vec!["auth".into(), "login".into()])),
+        _ => None,
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
+    use std::io::Write;
+    for (cmd, args, label) in [
+        ("wl-copy", &[][..], "wl-copy"),
+        ("xclip", &["-selection", "clipboard"][..], "xclip"),
+        ("xsel", &["--clipboard", "--input"][..], "xsel"),
+    ] {
+        if let Ok(mut child) = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return Ok(label);
+            }
+        }
+    }
+    Err("no clipboard tool found (install wl-copy, xclip, or xsel)".into())
+}
+
+fn export_transcript_markdown(
+    tab: &str,
+    harness: &str,
+    model: &str,
+    entries: &[EntryKind],
+) -> String {
+    let mut out = format!("# Morpheus Session: {tab}\n\n- Harness: `{harness}`\n- Model: `{model}`\n\n---\n\n");
+    for entry in entries {
+        match entry {
+            EntryKind::User { text } => {
+                out.push_str("## User\n\n");
+                out.push_str(text.trim());
+                out.push_str("\n\n");
+            }
+            EntryKind::Assistant { harness, text, footer, .. } => {
+                out.push_str(&format!("## Assistant (`{harness}`)\n\n"));
+                out.push_str(text.trim());
+                out.push_str(&format!("\n\n_{footer}_\n\n"));
+            }
+            EntryKind::Refusal { reason, detail, .. } => {
+                out.push_str(&format!("> **Refused (`{reason}`):** {detail}\n\n"));
+            }
+            EntryKind::System { .. } => {}
+        }
+    }
+    out
+}
+
+fn build_compacted_context(
+    entries: &[EntryKind],
+    harness: &str,
+    focus: &str,
+) -> Option<(String, usize, usize)> {
+    let mut turns = 0usize;
+    let mut before_chars = 0usize;
+    let mut bullets = Vec::new();
+    for entry in entries {
+        match entry {
+            EntryKind::User { text } => {
+                turns += 1;
+                before_chars += text.len();
+                let one_line: String = text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(240)
+                    .collect();
+                bullets.push(format!("- USER: {one_line}"));
+            }
+            EntryKind::Assistant { text, .. } => {
+                turns += 1;
+                before_chars += text.len();
+                let one_line: String = text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(240)
+                    .collect();
+                bullets.push(format!("- ASSISTANT: {one_line}"));
+            }
+            _ => {}
+        }
+    }
+    if turns == 0 {
+        return None;
+    }
+    let focus_line = if focus.trim().is_empty() {
+        String::new()
+    } else {
+        format!("Focus: {}\n", focus.trim())
+    };
+    let compacted = format!(
+        "[MORPHEUS COMPACTED CONTEXT · {harness} · {turns} turns]\n{focus_line}{}\n---\n",
+        bullets.join("\n")
+    );
+    Some((compacted, turns, before_chars))
+}
+
+enum TreeRow {
+    Turn { entry_idx: usize, role: String, preview: String },
+    Branch { branch_idx: usize, tab: String, turns: usize },
+}
+
+fn build_tree_rows(state: &TuiState) -> Vec<TreeRow> {
+    let mut rows = Vec::new();
+    for (idx, entry) in state.entries.iter().enumerate() {
+        match entry {
+            EntryKind::User { text } => {
+                let preview: String = text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(64)
+                    .collect();
+                rows.push(TreeRow::Turn {
+                    entry_idx: idx,
+                    role: "you".into(),
+                    preview,
+                });
+            }
+            EntryKind::Assistant { harness, text, .. } => {
+                let preview: String = text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(64)
+                    .collect();
+                rows.push(TreeRow::Turn {
+                    entry_idx: idx,
+                    role: harness.clone(),
+                    preview,
+                });
+            }
+            _ => {}
+        }
+    }
+    for (b_idx, branch) in state.branches.iter().enumerate() {
+        let turns = branch
+            .entries
+            .iter()
+            .filter(|e| matches!(e, EntryKind::User { .. } | EntryKind::Assistant { .. }))
+            .count();
+        rows.push(TreeRow::Branch {
+            branch_idx: b_idx,
+            tab: branch.tab.clone(),
+            turns,
+        });
+    }
+    rows
+}
+
+fn handle_tree_key(state: &mut TuiState, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && key.code == KeyCode::Char('c') {
+        state.tree_modal = None;
+        return;
+    }
+    let rows = build_tree_rows(state);
+    match key.code {
+        KeyCode::Esc => {
+            state.tree_modal = None;
+        }
+        KeyCode::Up => {
+            if let Some(m) = state.tree_modal.as_mut() {
+                m.selected = m.selected.saturating_sub(1);
+            }
+        }
+        KeyCode::Down => {
+            if let Some(m) = state.tree_modal.as_mut() {
+                if !rows.is_empty() && m.selected + 1 < rows.len() {
+                    m.selected += 1;
+                }
+            }
+        }
+        KeyCode::Enter => {
+            let selected = state.tree_modal.as_ref().map(|m| m.selected).unwrap_or(0);
+            state.tree_modal = None;
+            let Some(row) = rows.get(selected) else {
+                return;
+            };
+            match row {
+                TreeRow::Turn { entry_idx, .. } => {
+                    state.branches.push(SavedBranch {
+                        tab: state.tab.clone(),
+                        entries: state.entries.clone(),
+                    });
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    state.tab = format!("{}-b{:x}", state.tab, secs & 0xfff);
+                    state.entries.truncate(*entry_idx + 1);
+                    state.rebuild_rendered_entries();
+                    if let Some((dump, _)) =
+                        state.build_full_context_dump(&state.harness, &state.harness)
+                    {
+                        state.resumed_context = Some(dump);
+                    }
+                    state.reset_cli_session();
+                    if let Ok(mut guard) = state.warm_acp.lock() {
+                        *guard = None;
+                    }
+                    state.refresh_meta();
+                    state.prewarm_acp();
+                    state.role_toast = Some(format!(
+                        "branched to {} at turn #{}",
+                        state.tab,
+                        entry_idx + 1
+                    ));
+                }
+                TreeRow::Branch { branch_idx, .. } => {
+                    if *branch_idx < state.branches.len() {
+                        let target = state.branches.remove(*branch_idx);
+                        state.branches.push(SavedBranch {
+                            tab: state.tab.clone(),
+                            entries: state.entries.clone(),
+                        });
+                        state.tab = target.tab;
+                        state.entries = target.entries;
+                        state.rebuild_rendered_entries();
+                        if let Some((dump, _)) =
+                            state.build_full_context_dump(&state.harness, &state.harness)
+                        {
+                            state.resumed_context = Some(dump);
+                        }
+                        state.reset_cli_session();
+                        if let Ok(mut guard) = state.warm_acp.lock() {
+                            *guard = None;
+                        }
+                        state.refresh_meta();
+                        state.prewarm_acp();
+                        state.role_toast = Some(format!("switched to branch {}", state.tab));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn draw_tree_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    modal: &TreeModal,
+    state: &TuiState,
+    p: &TuiPalette,
+) {
+    let rows = build_tree_rows(state);
+    let modal_w = ((area.width as f32 * 0.72) as u16).clamp(48, 92).min(area.width);
+    let modal_h = ((area.height as f32 * 0.68) as u16).clamp(12, 26).min(area.height);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default().style(Style::default().bg(p.surface));
+    frame.render_widget(block, rect);
+    let inner = Rect {
+        x: rect.x.saturating_add(2),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(2),
+    };
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("SESSION TREE · {}", state.tab),
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "   ↑/↓ navigate · Enter rewind/branch · Esc close",
+                Style::default().fg(p.muted),
+            ),
+        ]),
+        Line::default(),
+    ];
+    if rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No turns yet. Start chatting, then use /tree or /fork to branch.",
+            Style::default().fg(p.muted),
+        )));
+    } else {
+        let max_vis = inner.height.saturating_sub(2) as usize;
+        let start = modal.selected.saturating_sub(max_vis.saturating_sub(1));
+        for (i, row) in rows.iter().enumerate().skip(start).take(max_vis) {
+            let is_sel = i == modal.selected;
+            let row_bg = if is_sel { p.surface_alt } else { p.surface };
+            let prefix = if is_sel { "▸ " } else { "  " };
+            match row {
+                TreeRow::Turn { role, preview, .. } => {
+                    lines.push(Line::from(vec![
+                        Span::styled(prefix, Style::default().fg(p.accent).bg(row_bg)),
+                        Span::styled("├─ ", Style::default().fg(p.muted).bg(row_bg)),
+                        Span::styled(
+                            format!("{:<10} ", role),
+                            Style::default()
+                                .fg(if role == "you" { p.accent } else { p.accent_alt })
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            preview.clone(),
+                            Style::default()
+                                .fg(if is_sel { p.text } else { p.text_dim })
+                                .bg(row_bg),
+                        ),
+                    ]));
+                }
+                TreeRow::Branch { tab, turns, .. } => {
+                    lines.push(Line::from(vec![
+                        Span::styled(prefix, Style::default().fg(p.success).bg(row_bg)),
+                        Span::styled("⎇  branch ", Style::default().fg(p.success).bg(row_bg)),
+                        Span::styled(
+                            format!("{tab} ({turns} turns)"),
+                            Style::default()
+                                .fg(if is_sel { p.text } else { p.text_dim })
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                }
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+const SETTINGS_COUNT: usize = 9;
+
+fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && key.code == KeyCode::Char('c') {
+        state.settings_modal = None;
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            state.settings_modal = None;
+        }
+        KeyCode::Up => {
+            if let Some(m) = state.settings_modal.as_mut() {
+                m.selected = m.selected.saturating_sub(1);
+            }
+        }
+        KeyCode::Down => {
+            if let Some(m) = state.settings_modal.as_mut() {
+                if m.selected + 1 < SETTINGS_COUNT {
+                    m.selected += 1;
+                }
+            }
+        }
+        KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left => {
+            let idx = state.settings_modal.as_ref().map(|m| m.selected).unwrap_or(0);
+            match idx {
+                0 => {
+                    let available: Vec<&'static str> = HARNESS_REGISTRY
+                        .iter()
+                        .filter(|h| h.name != "hashmal-py" && harness_is_available(h.name))
+                        .map(|h| h.name)
+                        .collect();
+                    if !available.is_empty() {
+                        let pos = available.iter().position(|&h| h == state.harness).unwrap_or(0);
+                        let next = available[(pos + 1) % available.len()];
+                        if let Ok(spec) = adapter_for(next) {
+                            state.harness = spec.name.to_string();
+                            state.adapter_tier = spec.tier;
+                            if let Some(m) = default_model_for_harness(spec.name) {
+                                state.model = m.id;
+                                state.model_tier = m.tier;
+                            }
+                            state.reset_cli_session();
+                            state.save_prefs();
+                            state.prewarm_acp();
+                        }
+                    }
+                }
+                1 => state.cycle_role(),
+                2 => state.cycle_thinking(),
+                3 => {
+                    if !state.naked_mode {
+                        state.naked_mode = true;
+                        state.naked_archive = false;
+                    } else if !state.naked_archive {
+                        state.naked_archive = true;
+                    } else {
+                        state.naked_mode = false;
+                        state.naked_archive = false;
+                    }
+                    state.save_prefs();
+                }
+                4 => {
+                    let next = match state.effective_freehand() {
+                        FreehandMode::On => FreehandMode::Off,
+                        FreehandMode::Off => FreehandMode::On,
+                    };
+                    state.freehand_override = Some(next);
+                    state.save_prefs();
+                }
+                5 => {
+                    state.model_tier = match state.model_tier {
+                        ModelTier::Frontier => ModelTier::Lower,
+                        ModelTier::Lower => ModelTier::Frontier,
+                    };
+                    state.save_prefs();
+                }
+                6 => {
+                    let themes = available_themes(&state.dir);
+                    if !themes.is_empty() {
+                        let pos = themes.iter().position(|t| t == &state.palette.name).unwrap_or(0);
+                        let next = &themes[(pos + 1) % themes.len()];
+                        if let Ok(pal) = TuiPalette::resolve(&state.dir, Some(next)) {
+                            state.palette = pal;
+                            state.rebuild_rendered_entries();
+                            state.save_prefs();
+                        }
+                    }
+                }
+                7 => {
+                    state.dry_run = !state.dry_run;
+                }
+                8 => {
+                    state.show_inspector = !state.show_inspector;
+                    if state.show_inspector {
+                        state.refresh_meta();
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn draw_settings_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    modal: &SettingsModal,
+    state: &TuiState,
+    p: &TuiPalette,
+) {
+    let modal_w = ((area.width as f32 * 0.62) as u16).clamp(48, 76).min(area.width);
+    let modal_h = 15u16.min(area.height);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), rect);
+    let inner = Rect {
+        x: rect.x.saturating_add(2),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(2),
+    };
+    let naked_val = if state.naked_archive {
+        "archive (O(N^2) disk)"
+    } else if state.naked_mode {
+        "on (in-memory)"
+    } else {
+        "off"
+    };
+    let items: [(&str, String); SETTINGS_COUNT] = [
+        ("Harness", format!("{} ({})", state.harness, execution_mode_label(&state.harness))),
+        ("Role", state.role.clone()),
+        ("Thinking effort", state.thinking_level.clone().unwrap_or_else(|| "off".into())),
+        ("Naked mode", naked_val.into()),
+        ("Freehand mode", if state.effective_freehand() == FreehandMode::On { "on (bash-only)".into() } else { "off".into() }),
+        ("Model tier", theme::model_tier_label(state.model_tier).into()),
+        ("Theme", state.palette.name.clone()),
+        ("Dry-run preview", if state.dry_run { "on".into() } else { "off".into() }),
+        ("Inspector drawer", if state.show_inspector { "on".into() } else { "off".into() }),
+    ];
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled(
+                "SETTINGS",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "   ↑/↓ select · Space/Enter cycle · Esc close",
+                Style::default().fg(p.muted),
+            ),
+        ]),
+        Line::default(),
+    ];
+    for (i, (label, val)) in items.iter().enumerate() {
+        let is_sel = i == modal.selected;
+        let row_bg = if is_sel { p.surface_alt } else { p.surface };
+        lines.push(Line::from(vec![
+            Span::styled(
+                if is_sel { "▸ " } else { "  " },
+                Style::default().fg(p.accent).bg(row_bg),
+            ),
+            Span::styled(
+                format!("{:<20}", label),
+                Style::default()
+                    .fg(if is_sel { p.text } else { p.text_dim })
+                    .bg(row_bg)
+                    .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled(
+                val.clone(),
+                Style::default().fg(p.accent_alt).bg(row_bg),
+            ),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn new_req_id() -> String {
