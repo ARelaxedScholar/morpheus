@@ -324,6 +324,7 @@ enum WorkerMsg {
     ThoughtChunk(String),
     ToolStart { tool: String, summary: String },
     ToolEnd { tool: String, is_error: bool },
+    HarnessCommands { harness: String, commands: Vec<(String, String)> },
     Finished(Box<WorkerResult>),
 }
 
@@ -753,6 +754,10 @@ struct TuiPrefs {
     naked: Option<bool>,
     #[serde(default)]
     naked_archive: Option<bool>,
+    #[serde(default)]
+    show_hints: Option<bool>,
+    #[serde(default)]
+    auto_failover: Option<bool>,
     thinking: Option<String>,
 }
 
@@ -810,6 +815,10 @@ struct TuiState {
     inspector: InspectorSnapshot,
     naked_mode: bool,
     naked_archive: bool,
+    show_hints: bool,
+    auto_failover: bool,
+    failover_used_for_turn: bool,
+    harness_commands: Vec<(String, String)>,
     thinking_level: Option<String>,
     dry_run: bool,
     show_inspector: bool,
@@ -933,6 +942,9 @@ impl TuiState {
         });
         let naked_mode = prefs.naked.unwrap_or(false);
         let naked_archive = prefs.naked_archive.unwrap_or(false);
+        let show_hints = prefs.show_hints.unwrap_or(true);
+        let auto_failover = prefs.auto_failover.unwrap_or(false);
+        let harness_commands = discover_harness_commands(&app.dir, spec.name);
         let thinking_level = prefs.thinking;
         let host = crate::sanitize_segment(&crate::host_name(), "local");
         let session_index = SessionIndex::start(&app.dir, &host);
@@ -958,6 +970,10 @@ impl TuiState {
             inspector: InspectorSnapshot::default(),
             naked_mode,
             naked_archive,
+            show_hints,
+            auto_failover,
+            failover_used_for_turn: false,
+            harness_commands,
             thinking_level,
             dry_run: false,
             show_inspector: false,
@@ -1235,6 +1251,8 @@ impl TuiState {
             freehand: self.freehand_override.map(|fh| fh == FreehandMode::On),
             naked: Some(self.naked_mode),
             naked_archive: Some(self.naked_archive),
+            show_hints: Some(self.show_hints),
+            auto_failover: Some(self.auto_failover),
             thinking: self.thinking_level.clone(),
         };
         prefs.save();
@@ -1249,6 +1267,119 @@ impl TuiState {
     fn set_cli_session(&self, harness: &str, session_id: &str) {
         if let Ok(mut guard) = self.cli_session.lock() {
             *guard = Some((harness.to_string(), session_id.to_string()));
+        }
+    }
+
+    fn refresh_harness_commands(&mut self) {
+        self.harness_commands = discover_harness_commands(&self.dir, &self.harness);
+    }
+
+    fn merge_acp_commands(&mut self, harness: &str, commands: Vec<(String, String)>) {
+        if harness != self.harness {
+            return;
+        }
+        let mut merged = discover_harness_commands(&self.dir, harness);
+        for (name, desc) in commands {
+            let slash = format!("/{name}");
+            if is_morpheus_command(&slash) {
+                continue;
+            }
+            if !merged.iter().any(|(existing, _)| existing == &name) {
+                merged.push((name, desc));
+            }
+        }
+        self.harness_commands = merged;
+    }
+
+    fn try_quota_failover(&mut self, failed_harness: &str) -> bool {
+        if !self.auto_failover || self.failover_used_for_turn {
+            return false;
+        }
+        let Some(prompt) = self.last_prompt.clone() else {
+            return false;
+        };
+        let candidates: Vec<&'static str> = HARNESS_REGISTRY
+            .iter()
+            .filter(|h| {
+                h.name != "hashmal-py"
+                    && h.name != failed_harness
+                    && harness_is_available(h.name)
+            })
+            .map(|h| h.name)
+            .collect();
+        let Some(&next_harness) = candidates.first() else {
+            return false;
+        };
+        let Ok(spec) = adapter_for(next_harness) else {
+            return false;
+        };
+        self.failover_used_for_turn = true;
+        if self.naked_mode {
+            if let Some((dump, _)) = self.build_full_context_dump(failed_harness, spec.name) {
+                self.resumed_context = Some(dump);
+            }
+        }
+        self.harness = spec.name.to_string();
+        self.adapter_tier = spec.tier;
+        if let Some(m) = default_model_for_harness(spec.name) {
+            self.model = m.id;
+            self.model_tier = m.tier;
+            if let Some(prov) = m.provider {
+                self.provider = Some(prov);
+            }
+        }
+        self.reset_cli_session();
+        self.refresh_harness_commands();
+        self.save_prefs();
+        self.prewarm_acp();
+        self.push_system(
+            "⚡ quota failover",
+            format!(
+                "{failed_harness} -> {} ({}) · retrying automatically",
+                theme::harness_display(&self.harness),
+                self.model
+            ),
+            SystemTone::Warning,
+        );
+        self.dispatch_prompt(prompt);
+        true
+    }
+
+    fn maybe_emit_failure_hint(&mut self, harness: &str, text: &str, footer_failed: bool) -> bool {
+        let Some(kind) = classify_harness_failure(text, footer_failed) else {
+            return false;
+        };
+        match kind {
+            HarnessFailure::Auth => {
+                if self.show_hints {
+                    let hint = if login_command_for_harness(harness).is_some() {
+                        format!(
+                            "auth issue on {harness} · run /login {harness} to fix without leaving Morpheus"
+                        )
+                    } else {
+                        format!(
+                            "auth issue on {harness} · check API key env var or run /provider"
+                        )
+                    };
+                    self.push_system("hint", hint, SystemTone::Warning);
+                }
+                false
+            }
+            HarnessFailure::Quota => {
+                if self.try_quota_failover(harness) {
+                    return true;
+                }
+                if self.show_hints {
+                    self.push_system(
+                        "hint",
+                        format!(
+                            "quota/rate-limit on {harness} · press Ctrl+P to switch harness, or enable Auto-failover in /settings"
+                        ),
+                        SystemTone::Warning,
+                    );
+                }
+                false
+            }
         }
     }
 
@@ -1402,6 +1533,7 @@ impl TuiState {
     fn poll_worker(&mut self) {
         let mut done: Option<WorkerResult> = None;
         let mut disconnected = false;
+        let mut pending_cmds: Vec<(String, Vec<(String, String)>)> = Vec::new();
 
         if let Some(rx) = &self.worker_rx {
             loop {
@@ -1483,6 +1615,9 @@ impl TuiState {
                         }
                         self.auto_scroll = true;
                     }
+                    Ok(WorkerMsg::HarnessCommands { harness, commands }) => {
+                        pending_cmds.push((harness, commands));
+                    }
                     Ok(WorkerMsg::Finished(res)) => {
                         done = Some(*res);
                         break;
@@ -1496,6 +1631,10 @@ impl TuiState {
             }
         }
 
+        for (h, cmds) in pending_cmds {
+            self.merge_acp_commands(&h, cmds);
+        }
+
         if let Some(result) = done {
             self.worker_rx = None;
             self.busy_since = None;
@@ -1503,6 +1642,7 @@ impl TuiState {
             self.live_text.clear();
             self.live_thought.clear();
             let streamed_tools = std::mem::take(&mut self.live_tools);
+            let mut failovered = false;
             match result {
                 WorkerResult::Assistant {
                     harness,
@@ -1514,6 +1654,9 @@ impl TuiState {
                     if let Some(f) = next_fuel {
                         self.fuel = f;
                     }
+                    let footer_failed = footer.starts_with("exit ") || footer.starts_with("terminated");
+                    let check_text = text.clone();
+                    let check_harness = harness.clone();
                     let final_tools = if tools.is_empty() { streamed_tools } else { tools };
                     self.push_entry(EntryKind::Assistant {
                         harness,
@@ -1521,6 +1664,13 @@ impl TuiState {
                         tools: final_tools,
                         footer,
                     });
+                    if !check_harness.starts_with("$ ") {
+                        failovered = self.maybe_emit_failure_hint(
+                            &check_harness,
+                            &check_text,
+                            footer_failed,
+                        );
+                    }
                 }
                 WorkerResult::DryRun { title, body } => {
                     self.push_system(title, body, SystemTone::Warning);
@@ -1538,12 +1688,18 @@ impl TuiState {
                     });
                 }
                 WorkerResult::Error(err) => {
+                    let check_err = err.clone();
+                    let active_harness = self.harness.clone();
                     self.push_system("error", err, SystemTone::Error);
+                    failovered = self.maybe_emit_failure_hint(&active_harness, &check_err, true);
                 }
             }
             self.refresh_meta();
-            if let Some(next_prompt) = self.queued_prompts.pop_front() {
-                self.dispatch_prompt(next_prompt);
+            if !failovered {
+                if let Some(next_prompt) = self.queued_prompts.pop_front() {
+                    self.failover_used_for_turn = false;
+                    self.dispatch_prompt(next_prompt);
+                }
             }
         } else if disconnected {
             self.worker_rx = None;
@@ -1578,6 +1734,7 @@ impl TuiState {
                 self.queued_prompts.len()
             ));
         } else {
+            self.failover_used_for_turn = false;
             self.dispatch_prompt(raw);
         }
     }
@@ -1743,6 +1900,7 @@ impl TuiState {
                 }
                 self.rebuild_rendered_entries();
                 self.model_catalog.refresh();
+                self.refresh_harness_commands();
                 self.refresh_meta();
                 self.role_toast = Some("reloaded profiles, theme, and model catalog".into());
             }
@@ -1959,6 +2117,7 @@ impl TuiState {
                     }
                 }
                 self.reset_cli_session();
+                self.refresh_harness_commands();
                 self.save_prefs();
                 self.prewarm_acp();
                 self.push_system(
@@ -2336,11 +2495,26 @@ impl TuiState {
                 self.push_system("commands & keys", body, SystemTone::Accent);
             }
             other => {
-                self.push_system(
-                    "unknown command",
-                    format!("/{other} is not a command; type /help to list commands"),
-                    SystemTone::Warning,
-                );
+                if self.harness_commands.iter().any(|(name, _)| name == other) {
+                    let passthrough = format!("/{raw}");
+                    if self.is_busy() {
+                        self.queued_prompts.push_back(passthrough);
+                        self.role_toast = Some(format!(
+                            "queued ({}) · /{other} -> {}",
+                            self.queued_prompts.len(),
+                            self.harness
+                        ));
+                    } else {
+                        self.failover_used_for_turn = false;
+                        self.dispatch_prompt(passthrough);
+                    }
+                } else {
+                    self.push_system(
+                        "unknown command",
+                        format!("/{other} is not a command; type /help to list commands"),
+                        SystemTone::Warning,
+                    );
+                }
             }
         }
     }
@@ -2495,6 +2669,7 @@ impl TuiState {
             self.provider = Some(prov);
         }
         self.reset_cli_session();
+        self.refresh_harness_commands();
         self.save_prefs();
         self.prewarm_acp();
 
@@ -2981,6 +3156,14 @@ fn execute_worker(
                     is_error: !ok,
                 });
             }
+            // Slash commands advertised by the harness: not surfaced in the
+            // TUI yet, but they must not disturb the streamed reply.
+            AcpEvent::Commands(commands) => {
+                let _ = stream_tx.send(WorkerMsg::HarnessCommands {
+                    harness: spec.name.to_string(),
+                    commands,
+                });
+            }
         }) {
             Ok(text) => {
                 let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
@@ -3346,24 +3529,26 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.cycle_role();
             } else if let Some(prefix) = state.input.strip_prefix('/') {
                 if !prefix.contains(' ') {
-                    if let Some((cmd, _)) = SLASH_COMMANDS
-                        .iter()
-                        .find(|(c, _)| c.starts_with(&state.input))
-                    {
-                        if *cmd == "/model" {
+                    let matches = matching_slash_commands(
+                        &state.input,
+                        &state.harness,
+                        &state.harness_commands,
+                    );
+                    if let Some(first) = matches.first() {
+                        if first.cmd == "/model" {
                             state.input.clear();
                             state.cursor = 0;
                             state.model_picker =
                                 Some(ModelPicker::open_from(&state.model_catalog, String::new()));
                             return;
                         }
-                        if *cmd == "/resume" {
+                        if first.cmd == "/resume" {
                             state.input.clear();
                             state.cursor = 0;
                             state.resume_picker = Some(ResumePicker::open(String::new()));
                             return;
                         }
-                        state.input = format!("{cmd} ");
+                        state.input = format!("{} ", first.cmd);
                         state.cursor = state.input.len();
                     }
                 }
@@ -3407,7 +3592,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     // Base canvas background
     frame.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
 
-    let slash_matches = matching_slash_commands(&state.input);
+    let slash_matches = matching_slash_commands(&state.input, &state.harness, &state.harness_commands);
     let slash_height = if !slash_matches.is_empty() {
         (slash_matches.len().min(6) as u16) + 1
     } else if state.role_toast.is_some() {
@@ -4171,24 +4356,40 @@ fn kv_line(k: &str, v: &str, p: &TuiPalette) -> Line<'static> {
     ])
 }
 
-fn draw_slash_hints(frame: &mut Frame, area: Rect, matches: &[(&str, &str)], p: &TuiPalette) {
+struct SlashMatch {
+    cmd: String,
+    desc: String,
+    harness: Option<String>,
+}
+
+fn draw_slash_hints(frame: &mut Frame, area: Rect, matches: &[SlashMatch], p: &TuiPalette) {
     frame.render_widget(Clear, area);
     let mut lines = Vec::new();
-    for (cmd, desc) in matches.iter().take(6) {
-        lines.push(Line::from(vec![
+    for m in matches.iter().take(6) {
+        let mut spans = vec![
             Span::styled("  ", Style::default().bg(p.surface_alt)),
             Span::styled(
-                format!("{cmd:<12}"),
+                format!("{:<14}", m.cmd),
                 Style::default()
-                    .fg(p.accent)
+                    .fg(if m.harness.is_some() { p.accent_alt } else { p.accent })
                     .bg(p.surface_alt)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!(" {desc}"),
-                Style::default().fg(p.text_dim).bg(p.surface_alt),
-            ),
-        ]));
+        ];
+        if let Some(h) = &m.harness {
+            spans.push(Span::styled(
+                format!("[{h}] "),
+                Style::default()
+                    .fg(p.accent_alt)
+                    .bg(p.surface_alt)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(
+            format!(" {}", m.desc),
+            Style::default().fg(p.text_dim).bg(p.surface_alt),
+        ));
+        lines.push(Line::from(spans));
     }
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(p.surface_alt)),
@@ -4280,15 +4481,145 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
     );
 }
 
-fn matching_slash_commands(input: &str) -> Vec<(&'static str, &'static str)> {
+fn is_morpheus_command(slash_cmd: &str) -> bool {
+    SLASH_COMMANDS.iter().any(|(c, _)| *c == slash_cmd)
+}
+
+fn matching_slash_commands(
+    input: &str,
+    harness: &str,
+    harness_commands: &[(String, String)],
+) -> Vec<SlashMatch> {
     if !input.starts_with('/') || input.contains(' ') {
         return Vec::new();
     }
-    SLASH_COMMANDS
+    let mut out: Vec<SlashMatch> = SLASH_COMMANDS
         .iter()
-        .copied()
         .filter(|(cmd, _)| cmd.starts_with(input))
-        .collect()
+        .map(|(cmd, desc)| SlashMatch {
+            cmd: (*cmd).to_string(),
+            desc: (*desc).to_string(),
+            harness: None,
+        })
+        .collect();
+    for (name, desc) in harness_commands {
+        let cmd = format!("/{name}");
+        if is_morpheus_command(&cmd) || !cmd.starts_with(input) {
+            continue;
+        }
+        out.push(SlashMatch {
+            cmd,
+            desc: desc.clone(),
+            harness: Some(harness.to_string()),
+        });
+    }
+    out
+}
+
+fn discover_harness_commands(dir: &std::path::Path, harness: &str) -> Vec<(String, String)> {
+    let mut cmds: Vec<(String, String)> = Vec::new();
+    let mut push_unique = |name: String, desc: String| {
+        let clean = name.trim().trim_start_matches('/').to_string();
+        if clean.is_empty() || is_morpheus_command(&format!("/{clean}")) {
+            return;
+        }
+        if !cmds.iter().any(|(n, _)| n == &clean) {
+            cmds.push((clean, desc));
+        }
+    };
+
+    if harness == "agy" {
+        for (name, desc) in [
+            ("goal", "Run until the specified goal is completely finished"),
+            ("plan", "Step-by-step planning before execution"),
+            ("grill-me", "Align on a plan through interactive Q&A"),
+            ("teamwork", "Coordinate a team of autonomous agents"),
+            ("learn", "Persist a lesson or behavior for future tasks"),
+            ("boost", "Deep thinking and rigorous verification mode"),
+            ("schedule", "Run an instruction on a timer or recurring schedule"),
+            ("browser", "Web browsing and web app interaction"),
+        ] {
+            push_unique(name.into(), desc.into());
+        }
+    }
+
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    let mut scan_dirs: Vec<PathBuf> = Vec::new();
+    match harness {
+        "claude" => {
+            scan_dirs.push(dir.join(".claude").join("commands"));
+            if let Some(h) = &home {
+                scan_dirs.push(h.join(".claude").join("commands"));
+            }
+        }
+        "opencode" => {
+            scan_dirs.push(dir.join(".opencode").join("command"));
+            if let Some(h) = &home {
+                scan_dirs.push(h.join(".config").join("opencode").join("command"));
+            }
+        }
+        "pi" => {
+            if let Some(h) = &home {
+                scan_dirs.push(h.join(".pi").join("agent").join("prompts"));
+            }
+        }
+        _ => {}
+    }
+    for sd in scan_dirs {
+        let Ok(entries) = std::fs::read_dir(&sd) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let first_line = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| {
+                        s.lines()
+                            .find(|l| !l.trim().is_empty() && !l.trim().starts_with("---"))
+                            .map(|l| l.trim().trim_start_matches('#').trim().chars().take(60).collect::<String>())
+                    })
+                    .unwrap_or_else(|| format!("{harness} custom command"));
+                push_unique(stem.to_string(), first_line);
+            }
+        }
+    }
+    cmds
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HarnessFailure {
+    Auth,
+    Quota,
+}
+
+fn classify_harness_failure(text: &str, footer_failed: bool) -> Option<HarnessFailure> {
+    let lower = text.to_lowercase();
+    let is_quota = lower.contains("resource_exhausted")
+        || lower.contains("insufficient_quota")
+        || lower.contains("quota exceeded")
+        || lower.contains("out of quota")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || (footer_failed && (lower.contains("429") || lower.contains("quota") || lower.contains("overloaded")));
+    if is_quota {
+        return Some(HarnessFailure::Quota);
+    }
+    let is_auth = lower.contains("unauthenticated")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid_api_key")
+        || lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("expired token")
+        || lower.contains("authentication failed")
+        || (footer_failed && (lower.contains("401") || lower.contains("unauthorized") || lower.contains("please login")));
+    if is_auth {
+        return Some(HarnessFailure::Auth);
+    }
+    None
 }
 
 fn compact_tool_args(tool: &str, args: &serde_json::Value) -> String {
@@ -4984,7 +5315,7 @@ fn draw_tree_modal(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-const SETTINGS_COUNT: usize = 9;
+const SETTINGS_COUNT: usize = 11;
 
 fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -5028,6 +5359,7 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                                 state.model_tier = m.tier;
                             }
                             state.reset_cli_session();
+                            state.refresh_harness_commands();
                             state.save_prefs();
                             state.prewarm_acp();
                         }
@@ -5083,6 +5415,14 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                         state.refresh_meta();
                     }
                 }
+                9 => {
+                    state.show_hints = !state.show_hints;
+                    state.save_prefs();
+                }
+                10 => {
+                    state.auto_failover = !state.auto_failover;
+                    state.save_prefs();
+                }
                 _ => {}
             }
         }
@@ -5098,7 +5438,7 @@ fn draw_settings_modal(
     p: &TuiPalette,
 ) {
     let modal_w = ((area.width as f32 * 0.62) as u16).clamp(48, 76).min(area.width);
-    let modal_h = 15u16.min(area.height);
+    let modal_h = 17u16.min(area.height);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(modal_w) / 2,
         y: area.y + area.height.saturating_sub(modal_h) / 2,
@@ -5130,6 +5470,8 @@ fn draw_settings_modal(
         ("Theme", state.palette.name.clone()),
         ("Dry-run preview", if state.dry_run { "on".into() } else { "off".into() }),
         ("Inspector drawer", if state.show_inspector { "on".into() } else { "off".into() }),
+        ("Smart hints", if state.show_hints { "on".into() } else { "off".into() }),
+        ("Quota auto-failover", if state.auto_failover { "on".into() } else { "off".into() }),
     ];
     let mut lines: Vec<Line<'static>> = vec![
         Line::from(vec![
@@ -5871,5 +6213,38 @@ mod tests {
             Some("ses_42")
         );
         assert_eq!(extract_cli_session_id("plain text"), None);
+    }
+
+    #[test]
+    fn absorbed_harness_commands_exclude_morpheus_overlap_and_tag_harness() {
+        let harness_cmds = vec![
+            ("grill-me".into(), "Interactive Q&A".into()),
+            ("compact".into(), "Overlaps with Morpheus".into()),
+        ];
+        let matches = matching_slash_commands("/gr", "agy", &harness_cmds);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].cmd, "/grill-me");
+        assert_eq!(matches[0].harness.as_deref(), Some("agy"));
+
+        // Morpheus's own /compact wins; absorbed /compact is filtered out.
+        let compact = matching_slash_commands("/compact", "agy", &harness_cmds);
+        assert_eq!(compact.len(), 1);
+        assert_eq!(compact[0].harness, None);
+    }
+
+    #[test]
+    fn failure_classifier_detects_auth_and_quota_cleanly() {
+        assert_eq!(
+            classify_harness_failure("Error 401: Unauthorized - not logged in", true),
+            Some(HarnessFailure::Auth)
+        );
+        assert_eq!(
+            classify_harness_failure("RESOURCE_EXHAUSTED: quota exceeded for model", false),
+            Some(HarnessFailure::Quota)
+        );
+        assert_eq!(
+            classify_harness_failure("Here is your refactored Rust function.", false),
+            None
+        );
     }
 }

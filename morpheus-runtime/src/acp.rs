@@ -56,12 +56,16 @@ const MAX_PERMISSION_REQUESTS: usize = 128;
 ///
 /// `Text` is the assistant's user-visible output; `Thought` is the agent's
 /// private reasoning stream and never contributes to the assembled reply.
+/// `Commands` carries slash commands advertised by the harness via
+/// `available_commands_update`, as `(name, description)` pairs (the name has
+/// any leading `/` stripped).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcpEvent {
     Text(String),
     Thought(String),
     ToolStart { name: String, title: String },
     ToolEnd { name: String, ok: bool },
+    Commands(Vec<(String, String)>),
 }
 
 /// Everything one ACP prompt run produced.
@@ -410,6 +414,36 @@ impl AcpSession {
                                 let name = tool_field(update, params, "name")
                                     .unwrap_or_else(|| "tool".to_string());
                                 on_event(AcpEvent::ToolEnd { name, ok });
+                            }
+                            continue;
+                        }
+                        Some("available_commands_update") => {
+                            if let Some(commands) =
+                                update.get("availableCommands").and_then(Value::as_array)
+                            {
+                                let cmds: Vec<(String, String)> = commands
+                                    .iter()
+                                    .filter_map(|command| {
+                                        let name = command
+                                            .get("name")
+                                            .and_then(Value::as_str)?
+                                            .trim()
+                                            .trim_start_matches('/')
+                                            .trim();
+                                        if name.is_empty() {
+                                            return None;
+                                        }
+                                        let description = command
+                                            .get("description")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_string();
+                                        Some((name.to_string(), description))
+                                    })
+                                    .collect();
+                                if !cmds.is_empty() {
+                                    on_event(AcpEvent::Commands(cmds));
+                                }
                             }
                             continue;
                         }
@@ -1312,6 +1346,73 @@ for raw in sys.stdin:
         script
     }
 
+    /// A mock that advertises slash commands before streaming a reply.
+    fn write_commands_mock(dir: &Path) -> PathBuf {
+        let script = dir.join("mock_commands_acp.py");
+        let source = r#"#!/usr/bin/env python3
+import json
+import sys
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def update(payload):
+    emit({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "sess_commands", "update": payload},
+    })
+
+
+def text_chunk(text):
+    update({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": text},
+    })
+
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        message = json.loads(raw)
+    except ValueError:
+        continue
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}},
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": "sess_commands"}})
+    elif method == "session/prompt":
+        update({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                {"name": "/goal", "description": "Set the goal"},
+                {"name": "  /grill-me  ", "description": "Grill the plan"},
+                {"name": "", "description": "no name, skipped"},
+                {"name": "/", "description": "slash only, skipped"},
+            ],
+        })
+        text_chunk("Hello")
+        text_chunk("!")
+        emit({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script, source).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        script
+    }
+
     fn reported_pid(text: &str) -> u32 {
         text.split("pid=")
             .nth(1)
@@ -1410,7 +1511,7 @@ for raw in sys.stdin:
         let dir = crate::test_support::temp_dir("acp-session");
         let script = write_multi_turn_mock(&dir);
 
-        let mut session = AcpSession::spawn(script.to_str().unwrap(), &[], &dir).unwrap();
+        let mut session = AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
         assert_eq!(session.session_id(), "sess_multi");
         assert!(session.is_alive(), "the session child must stay warm");
 
@@ -1477,7 +1578,7 @@ for raw in sys.stdin:
         let dir = crate::test_support::temp_dir("acp-set-model");
         let script = write_set_model_mock(&dir);
 
-        let mut session = AcpSession::spawn(script.to_str().unwrap(), &[], &dir).unwrap();
+        let mut session = AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
         assert!(session.set_model("good-model"), "acknowledged switch is true");
         assert!(
             !session.set_model("bad-model"),
@@ -1504,7 +1605,7 @@ for raw in sys.stdin:
         let dir = crate::test_support::temp_dir("acp-events");
         let script = write_events_mock(&dir);
 
-        let mut session = AcpSession::spawn(script.to_str().unwrap(), &[], &dir).unwrap();
+        let mut session = AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
         let mut events: Vec<AcpEvent> = Vec::new();
         let text = session
             .prompt_events("do it", |event| events.push(event))
@@ -1540,6 +1641,38 @@ for raw in sys.stdin:
         assert_eq!(
             text, "Hello, world!",
             "the reply assembles only Text chunks, never thoughts or tool activity"
+        );
+
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn available_commands_update_emits_commands_without_touching_reply() {
+        let dir = crate::test_support::temp_dir("acp-commands");
+        let script = write_commands_mock(&dir);
+
+        let mut session = AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
+        let mut events: Vec<AcpEvent> = Vec::new();
+        let text = session
+            .prompt_events("list commands", |event| events.push(event))
+            .unwrap();
+
+        assert_eq!(
+            events,
+            vec![
+                AcpEvent::Commands(vec![
+                    ("goal".into(), "Set the goal".into()),
+                    ("grill-me".into(), "Grill the plan".into()),
+                ]),
+                AcpEvent::Text("Hello".into()),
+                AcpEvent::Text("!".into()),
+            ],
+            "slash commands are discovered, empty names skipped, and event order preserved"
+        );
+        assert_eq!(
+            text, "Hello!",
+            "command discovery must not contribute to the assembled reply"
         );
 
         drop(session);
