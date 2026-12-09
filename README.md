@@ -51,6 +51,50 @@ Morpheus auto-discovers models from your local configs (`reasonix`, `pi`, `openc
 
 ---
 
+## Model discovery
+
+Morpheus reads each harness's own current catalog instead of shipping a stale
+snapshot:
+
+| Harness | Source |
+|---|---|
+| `codex` | `~/.codex/models_cache.json` (visible models) + `~/.codex/config.toml` default |
+| `claude` | `~/.claude/cache/model-catalog/*.json` (main section) + `~/.claude/settings.json` alias |
+| `opencode` | live `opencode models` (falls back to `~/.config/opencode/opencode.json`) |
+| `agy` | live `agy models` (falls back to a current-built-in list) |
+| `reasonix` | `~/.reasonix/config.toml` provider `models` (legacy `~/.config/reasonix/config.toml` last) |
+| `pi` | `~/.pi/agent/models.json` |
+| `morpheus` | built-in BYOK seed + `~/.config/morpheus/models.toml` / `<workspace>/.morpheus/models.toml` |
+
+`morpheus models list` prints every discovered model and whether it is usable
+right now (`needs OPENAI_API_KEY`, `local endpoint not reachable`, and so on).
+The TUI `/model` picker puts usable models first, marks no-key rows, and refuses
+to select them. `morpheus models list --json` returns the same data for scripts.
+
+Add or override a built-in BYOK model without recompiling:
+
+```sh
+morpheus models add openai gpt-6-luna --label "GPT-6 Luna"
+morpheus models add anthropic claude-opus-5-5 --tier frontier --workspace
+```
+
+That appends to `~/.config/morpheus/models.toml` (or
+`<workspace>/.morpheus/models.toml` with `--workspace`):
+
+```toml
+[[models]]
+id = "gpt-6-luna"
+provider = "openai"     # any provider preset: openai, anthropic, deepseek, gemini, ollama, ...
+label = "GPT-6 Luna"
+tier = "frontier"       # optional; otherwise inferred
+```
+
+Set `MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY=1` to keep discovery fully offline
+(configs/caches only). Live harness commands have a timeout and are cached for
+60 seconds.
+
+---
+
 ## Quick Start
 
 ### Install

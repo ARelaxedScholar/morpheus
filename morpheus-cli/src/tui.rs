@@ -27,7 +27,9 @@ use morpheus_core::{
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
 };
-use morpheus_runtime::models::{default_model_for_harness, discover_models_for_harness};
+use morpheus_runtime::models::{
+    default_model_for_harness, default_model_with, discover_models_with,
+};
 use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::sessions::{
@@ -41,7 +43,7 @@ use morpheus_runtime::{
     reload_custom_harnesses, run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent,
     AcpPermissionAnswer, AcpPermissionRequest, AcpSession, 
     HarnessManifest, HarnessPermissionsManifest, ImagePart, MorpheusEngine, PermissionPosture,
-    RowKind, RuntimeError, ShapeAccounting, HARNESS_REGISTRY, MAX_IMAGE_ATTACHMENT_BYTES,
+    RowKind, RuntimeError, ShapeAccounting, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -672,6 +674,9 @@ struct ModelChoice {
     provider: Option<String>,
     tier: ModelTier,
     source: String,
+    display_name: Option<String>,
+    available: bool,
+    note: Option<String>,
 }
 
 impl ModelChoice {
@@ -685,29 +690,75 @@ type ModelCatalogData = (Vec<ModelChoice>, Vec<String>);
 #[derive(Clone)]
 struct ModelCatalog {
     cache: Arc<Mutex<Option<ModelCatalogData>>>,
+    workspace: PathBuf,
 }
 
 impl ModelCatalog {
-    fn start() -> Self {
+    fn start(workspace: &Path) -> Self {
         let cache = Arc::new(Mutex::new(None));
         let bg = Arc::clone(&cache);
+        let workspace = workspace.to_path_buf();
+        let live_workspace = workspace.clone();
         std::thread::spawn(move || {
-            let built = Self::discover_sync();
+            let built = Self::discover_sync(&live_workspace, true);
             if let Ok(mut g) = bg.lock() {
                 *g = Some(built);
             }
         });
-        Self { cache }
+        Self { cache, workspace }
     }
 
-    fn discover_sync() -> (Vec<ModelChoice>, Vec<String>) {
+    fn discover_sync(workspace: &Path, live: bool) -> (Vec<ModelChoice>, Vec<String>) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let specs: Vec<_> = all_harness_specs()
+            .into_iter()
+            .filter(|spec| harness_is_available(spec.name))
+            .collect();
+
+        // Live harness commands (agy, opencode) are slow and independent.
+        // Run them concurrently so the catalog is ready after the slowest
+        // harness, not after the sum of all of them.
+        let mut results: Vec<(usize, Vec<_>)> = if live {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = specs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, spec)| {
+                        let home = home.clone();
+                        let workspace = workspace.to_path_buf();
+                        scope.spawn(move || {
+                            let models = discover_models_with(
+                                spec.name,
+                                Some(&workspace),
+                                home.as_deref(),
+                                true,
+                            );
+                            (index, models)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().ok())
+                    .collect()
+            })
+        } else {
+            specs
+                .iter()
+                .enumerate()
+                .map(|(index, spec)| {
+                    let models =
+                        discover_models_with(spec.name, Some(workspace), home.as_deref(), false);
+                    (index, models)
+                })
+                .collect()
+        };
+        results.sort_by_key(|(index, _)| *index);
+
         let mut all = Vec::new();
         let mut harnesses = Vec::new();
-        for spec in HARNESS_REGISTRY {
-            if !harness_is_available(spec.name) {
-                continue;
-            }
-            let models = discover_models_for_harness(spec.name);
+        for (index, models) in results {
+            let spec = specs[index];
             if models.is_empty() {
                 continue;
             }
@@ -720,6 +771,9 @@ impl ModelCatalog {
                     provider: m.provider,
                     tier: m.tier,
                     source: m.source,
+                    display_name: m.display_name,
+                    available: m.available,
+                    note: m.note,
                 });
             }
         }
@@ -732,11 +786,10 @@ impl ModelCatalog {
                 return cached.clone();
             }
         }
-        let built = Self::discover_sync();
-        if let Ok(mut g) = self.cache.lock() {
-            *g = Some(built.clone());
-        }
-        built
+        // Never block the UI on a live harness command. The background thread
+        // replaces the cache with the live catalog when it finishes; until
+        // then the picker shows the config/cache catalog immediately.
+        Self::discover_sync(&self.workspace, false)
     }
 
     fn models_for_harness(&self, harness: &str) -> Vec<String> {
@@ -749,7 +802,8 @@ impl ModelCatalog {
                     .collect();
             }
         }
-        discover_models_for_harness(harness)
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        discover_models_with(harness, Some(&self.workspace), home.as_deref(), false)
             .into_iter()
             .map(|m| m.id)
             .collect()
@@ -757,8 +811,9 @@ impl ModelCatalog {
 
     fn refresh(&self) {
         let bg = Arc::clone(&self.cache);
+        let workspace = self.workspace.clone();
         std::thread::spawn(move || {
-            let built = Self::discover_sync();
+            let built = Self::discover_sync(&workspace, true);
             if let Ok(mut g) = bg.lock() {
                 *g = Some(built);
             }
@@ -1053,12 +1108,24 @@ impl ModelPicker {
                 if q.is_empty() {
                     Some((0, c))
                 } else {
-                    fuzzy_score(q, &c.full_label()).map(|s| (s, c))
+                    let label = c.full_label();
+                    let candidate = c
+                        .display_name
+                        .as_ref()
+                        .map(|name| format!("{label} {name}"))
+                        .unwrap_or(label);
+                    fuzzy_score(q, &candidate).map(|s| (s, c))
                 }
             })
             .collect();
-        if !q.is_empty() {
-            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        if q.is_empty() {
+            // Keep the catalog order, but put usable models first so the
+            // picker opens on something the user can actually select.
+            scored.sort_by_key(|(_, choice)| std::cmp::Reverse(choice.available));
+        } else {
+            scored.sort_by_key(|(score, choice)| {
+                (std::cmp::Reverse(*score), std::cmp::Reverse(choice.available))
+            });
         }
         scored.into_iter().map(|(_, c)| c).collect()
     }
@@ -2315,6 +2382,7 @@ impl TuiState {
                 None
             }
         });
+        let discovery_home = std::env::var_os("HOME").map(PathBuf::from);
         let (model, model_tier) = if let Some(saved_model) = prefs.model.clone().filter(|_| same_saved_harness) {
             let tier = match prefs.model_tier.as_deref() {
                 Some("lower") => ModelTier::Lower,
@@ -2322,7 +2390,12 @@ impl TuiState {
                 _ => morpheus_runtime::models::resolve_model_tier(&saved_model, Some(&app.dir)),
             };
             (saved_model, tier)
-        } else if let Some(discovered) = default_model_for_harness(spec.name) {
+        } else if let Some(discovered) = default_model_with(
+            spec.name,
+            Some(&app.dir),
+            discovery_home.as_deref(),
+            false,
+        ) {
             (discovered.id, discovered.tier)
         } else {
             let tier = profile.model_tier();
@@ -2356,7 +2429,7 @@ impl TuiState {
         let dir_profiles = prefs.dir_profiles.clone();
         let (memory_profile, state_dir) = resolve_tui_profile_state_dir(&app.dir, &prefs);
         let session_index = SessionIndex::start(&state_dir, &host);
-        let model_catalog = ModelCatalog::start();
+        let model_catalog = ModelCatalog::start(&app.dir);
         let cached_profiles = engine.profiles().to_vec();
         let profile_freehand = profile
             .policy_axes()
@@ -4321,6 +4394,9 @@ impl TuiState {
                 .map(|m| m.tier)
                 .unwrap_or(self.model_tier),
             source: "auth-hub".to_string(),
+            display_name: default_m.as_ref().and_then(|m| m.display_name.clone()),
+            available: default_m.as_ref().is_none_or(|m| m.available),
+            note: default_m.as_ref().and_then(|m| m.note.clone()),
         };
         self.apply_model_choice(choice);
         self.auth_hub.startup_notified = false;
@@ -5277,6 +5353,9 @@ impl TuiState {
                             provider: exact.provider.clone(),
                             tier: exact.tier,
                             source: exact.source.clone(),
+                            display_name: exact.display_name.clone(),
+                            available: exact.available,
+                            note: exact.note.clone(),
                         };
                         self.apply_model_choice(choice);
                         return;
@@ -5290,6 +5369,9 @@ impl TuiState {
                             provider: m.provider.clone(),
                             tier: m.tier,
                             source: m.source.clone(),
+                            display_name: m.display_name.clone(),
+                            available: m.available,
+                            note: m.note.clone(),
                         };
                         self.apply_model_choice(choice);
                         return;
@@ -5965,6 +6047,18 @@ impl TuiState {
     }
 
     fn apply_model_choice(&mut self, choice: ModelChoice) {
+        if !choice.available {
+            self.push_system(
+                "model unavailable",
+                format!(
+                    "{} is not usable: {}. Fix the provider key/endpoint or add a model in ~/.config/morpheus/models.toml.",
+                    choice.full_label(),
+                    choice.note.as_deref().unwrap_or("provider unavailable")
+                ),
+                SystemTone::Warning,
+            );
+            return;
+        }
         let from_harness = self.harness.clone();
         let harness_changed = from_harness != choice.harness;
         let handoff_note = if harness_changed && self.last_prompt.is_some() {
@@ -15328,6 +15422,9 @@ fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
                     provider: m.provider.clone(),
                     tier: m.tier,
                     source: m.source.clone(),
+                    display_name: m.display_name.clone(),
+                    available: m.available,
+                    note: m.note.clone(),
                 })
             });
             state.model_picker = None;
@@ -15474,11 +15571,16 @@ fn draw_model_picker(
 
     // Fuzzy search input line
     hit.modal_search_inner = Some(chunks[1]);
+    let placeholder = if picker.all.iter().any(|choice| !choice.available) {
+        "type to fuzzy-find · Tab filters · unavailable rows show the missing key/endpoint"
+    } else {
+        "type to fuzzy-find (e.g. opus, pi/, kimi) · Tab/click filters harness"
+    };
     let search_line = Line::from(vec![
         Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
         if picker.query.is_empty() {
             Span::styled(
-                "type to fuzzy-find (e.g. opus, pi/, kimi) · Tab/click filters harness",
+                placeholder,
                 Style::default().fg(p.muted).bg(p.surface_alt),
             )
         } else {
@@ -15523,6 +15625,23 @@ fn draw_model_picker(
             } else {
                 p.warning
             };
+            let availability = if item.available {
+                let base = item
+                    .display_name
+                    .as_deref()
+                    .map(|name| format!("{name} · {}", execution_mode_label(&item.harness)))
+                    .unwrap_or_else(|| execution_mode_label(&item.harness).to_string());
+                if item.source == "fallback" {
+                    format!("{base} · fallback")
+                } else {
+                    base
+                }
+            } else {
+                item.note
+                    .clone()
+                    .unwrap_or_else(|| "unavailable".to_string())
+            };
+            let availability_color = if item.available { p.muted } else { p.warning };
             let prefix = if is_sel {
                 "▸ "
             } else if is_cur {
@@ -15540,17 +15659,25 @@ fn draw_model_picker(
                 Span::styled(
                     format!("{:<44}", full),
                     Style::default()
-                        .fg(if is_sel { p.text } else { p.text_dim })
+                        .fg(if !item.available {
+                            p.muted
+                        } else if is_sel {
+                            p.text
+                        } else {
+                            p.text_dim
+                        })
                         .bg(row_bg)
                         .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
                 ),
                 Span::styled(
                     format!(" {:<8}", tier_label),
-                    Style::default().fg(tier_color).bg(row_bg),
+                    Style::default()
+                        .fg(if item.available { tier_color } else { p.muted })
+                        .bg(row_bg),
                 ),
                 Span::styled(
-                    format!("  {}", execution_mode_label(&item.harness)),
-                    Style::default().fg(p.muted).bg(row_bg),
+                    format!("  {availability}"),
+                    Style::default().fg(availability_color).bg(row_bg),
                 ),
             ]));
         }
@@ -16904,6 +17031,48 @@ mod tests {
         assert_eq!(mp.query, "gem-ini");
         mp.backspace();
         assert_eq!(mp.query, "gemini");
+    }
+
+    fn model_choice(
+        harness: &str,
+        id: &str,
+        display_name: Option<&str>,
+        available: bool,
+    ) -> ModelChoice {
+        ModelChoice {
+            harness: harness.into(),
+            adapter_tier: AdapterTier::WireOverlay,
+            model_id: id.into(),
+            provider: None,
+            tier: ModelTier::Frontier,
+            source: "test".into(),
+            display_name: display_name.map(str::to_string),
+            available,
+            note: (!available).then(|| "needs TEST_API_KEY".into()),
+        }
+    }
+
+    #[test]
+    fn model_picker_orders_usable_models_first_and_searches_display_names() {
+        let mut picker = ModelPicker {
+            all: vec![
+                model_choice("morpheus", "no-key", Some("No Key"), false),
+                model_choice("claude", "claude-opus-5-5", Some("Opus 5.5"), true),
+            ],
+            harnesses: vec!["morpheus".into(), "claude".into()],
+            harness_filter: None,
+            query: String::new(),
+            cursor: 0,
+            selected: 0,
+            target_slot: None,
+        };
+        let ordered = picker.filtered();
+        assert_eq!(ordered[0].model_id, "claude-opus-5-5");
+        assert_eq!(ordered[1].model_id, "no-key");
+
+        picker.query = "5.5".into();
+        let searched = picker.filtered();
+        assert!(searched.iter().any(|choice| choice.model_id == "claude-opus-5-5"));
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //! narrows inputs, calls the runtime, and renders the unified chrome.
 
 use crate::cli::{
-    CardsCmd, Command, HandlesCmd, LedgerCmd, ProfilesCmd, PromoteArgs, RunArgs, SwapArgs, VerifyCmd,
+    CardsCmd, Command, HandlesCmd, LedgerCmd, ModelsCmd, ProfilesCmd, PromoteArgs, RunArgs,
+    SwapArgs, VerifyCmd,
 };
 use crate::pane;
 use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
@@ -16,8 +17,10 @@ use morpheus_runtime::profiles::{
     default_profiles, prompt_section_names, toolset_names, workspace_mask, workspace_names,
 };
 use morpheus_runtime::{
-    adapter_for, harness_spec, now_unix_ms, sha256_hex, CardDraft, HandoffPacket, LedgerRow,
-    MorpheusEngine, PolicySnapshot, RoleProfile, RowKind, RuntimeError, VerificationReport,
+    adapter_for, all_harness_specs, discover_models_for_harness_in, harness_spec, now_unix_ms,
+    sha256_hex, CardDraft, HandoffPacket, LedgerRow,
+    MorpheusEngine, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
+    VerificationReport,
 };
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
@@ -74,6 +77,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Init) => cmd_init(app),
         Some(Command::Status) => cmd_status(app),
         Some(Command::Profiles { action }) => cmd_profiles(app, action),
+        Some(Command::Models { action }) => cmd_models(app, action),
         Some(Command::Run(args)) => cmd_run(app, args),
         Some(Command::Swap(args)) => cmd_swap(app, args),
         Some(Command::Verify { action }) => cmd_verify(app, action),
@@ -531,6 +535,212 @@ fn cmd_profiles(app: &App, action: Option<ProfilesCmd>) -> Result<i32, CliError>
         ProfilesCmd::List => profiles_list(app),
         ProfilesCmd::Show { role } => profiles_show(app, &role),
     }
+}
+
+// ---------------------------------------------------------------------------
+// models
+// ---------------------------------------------------------------------------
+
+fn cmd_models(app: &App, action: Option<ModelsCmd>) -> Result<i32, CliError> {
+    match action.unwrap_or(ModelsCmd::List { harness: None }) {
+        ModelsCmd::List { harness } => models_list(app, harness.as_deref()),
+        ModelsCmd::Add {
+            provider,
+            model,
+            label,
+            tier,
+            workspace,
+        } => models_add(
+            app,
+            &provider,
+            &model,
+            label.as_deref(),
+            tier.as_deref(),
+            workspace,
+        ),
+    }
+}
+
+fn harness_installed(name: &str) -> bool {
+    if name == "morpheus" {
+        return true;
+    }
+    let Some(spec) = adapter_for(name).ok() else {
+        return false;
+    };
+    let Some(cli) = spec.cli.as_ref() else {
+        return false;
+    };
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join(cli.program).is_file())
+        })
+        .unwrap_or(false)
+}
+
+fn models_list(app: &App, harness: Option<&str>) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let names: Vec<String> = if let Some(harness) = harness {
+        let spec = adapter_for(harness)?;
+        if !harness_installed(spec.name) {
+            return Err(CliError::Message(format!(
+                "{} is not installed (no `{}` on PATH)",
+                spec.name,
+                spec.cli
+                    .as_ref()
+                    .map(|cli| cli.program)
+                    .unwrap_or(spec.name)
+            )));
+        }
+        vec![spec.name.to_string()]
+    } else {
+        all_harness_specs()
+            .iter()
+            .filter(|spec| harness_installed(spec.name))
+            .map(|spec| spec.name.to_string())
+            .collect()
+    };
+
+    let mut rows = Vec::new();
+    let mut human = String::new();
+    for name in names {
+        let models = discover_models_for_harness_in(&name, Some(engine.workspace()));
+        if models.is_empty() {
+            continue;
+        }
+        if !human.is_empty() {
+            human.push('\n');
+        }
+        human.push_str(&format!("{}\n", app.theme.bold(&name)));
+        for model in &models {
+            rows.push(json!({
+                "harness": name,
+                "id": model.id,
+                "provider": model.provider,
+                "tier": theme::model_tier_label(model.tier),
+                "default": model.is_default,
+                "available": model.available,
+                "display_name": model.display_name,
+                "note": model.note,
+                "source": model.source,
+            }));
+            let marker = if model.is_default { "*" } else { " " };
+            let status = if model.available {
+                "ok".to_string()
+            } else {
+                model
+                    .note
+                    .clone()
+                    .unwrap_or_else(|| "unavailable".to_string())
+            };
+            let label = model.display_name.as_deref().unwrap_or("");
+            let source_marker = if model.source == "fallback" {
+                "  [fallback]"
+            } else {
+                ""
+            };
+            human.push_str(&format!(
+                "  {marker} {:<34} {:<8} {:<28} {label}{source_marker}\n",
+                model.id,
+                theme::model_tier_label(model.tier),
+                status
+            ));
+        }
+    }
+
+    if rows.is_empty() {
+        human = "no models discovered for the installed harnesses".to_string();
+    } else {
+        human.push_str("\nadd a built-in model: morpheus models add <provider> <model>");
+    }
+    let value = json!({"status": "ok", "models": rows});
+    app.emit(&human, value);
+    Ok(0)
+}
+
+fn models_add(
+    app: &App,
+    provider: &str,
+    model: &str,
+    label: Option<&str>,
+    tier: Option<&str>,
+    workspace: bool,
+) -> Result<i32, CliError> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let model = model.trim();
+    if provider.is_empty() || model.is_empty() {
+        return Err(CliError::Message(
+            "provider and model must both be non-empty".into(),
+        ));
+    }
+    ProviderConfig::resolve(&provider, None)?;
+    let tier = match tier.map(str::trim) {
+        None | Some("") => None,
+        Some(label) => match label.to_ascii_lowercase().as_str() {
+            "frontier" => Some("frontier"),
+            "lower" => Some("lower"),
+            other => {
+                return Err(CliError::Message(format!(
+                    "unknown tier {other:?}; use frontier or lower"
+                )))
+            }
+        },
+    };
+
+    let engine = app.engine()?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let paths =
+        morpheus_runtime::models::user_model_paths(Some(engine.workspace()), home.as_deref());
+    let path = if workspace {
+        paths.last()
+    } else {
+        paths.first()
+    }
+    .cloned()
+    .ok_or_else(|| {
+        CliError::Message(
+            "cannot resolve a models.toml path; set HOME or pass --workspace".into(),
+        )
+    })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut block = String::new();
+    block.push_str("\n[[models]]\n");
+    block.push_str(&format!("id = {model:?}\n"));
+    block.push_str(&format!("provider = {provider:?}\n"));
+    if let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) {
+        block.push_str(&format!("label = {label:?}\n"));
+    }
+    if let Some(tier) = tier {
+        block.push_str(&format!("tier = {tier:?}\n"));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?
+        .write_all(block.as_bytes())?;
+
+    let (key_set, note) =
+        morpheus_runtime::models::model_availability(&provider, true);
+    let human = format!(
+        "[MORPHEUS] added {provider}/{model}\npath  {}\n{}",
+        path.display(),
+        note.as_deref()
+            .map(|note| format!("status {note}; the model is listed but not selectable until the provider is reachable"))
+            .unwrap_or_else(|| "status ok; restart the TUI or run /reload to refresh the picker".into())
+    );
+    let value = json!({
+        "status": "ok",
+        "path": path.display().to_string(),
+        "provider": provider,
+        "model": model,
+        "available": key_set,
+        "note": note,
+    });
+    app.emit(&human, value);
+    Ok(0)
 }
 
 fn profiles_list(app: &App) -> Result<i32, CliError> {

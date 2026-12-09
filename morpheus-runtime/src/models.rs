@@ -9,11 +9,17 @@
 //! values in local harness configs are never read into any stored structure,
 //! logged, or reported.
 
-use crate::adapters::adapter_for;
+use crate::adapters::{adapter_for, custom_harness_manifest};
+use crate::providers::ProviderConfig;
 use morpheus_core::ModelTier;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// One model a harness can route to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,9 +29,23 @@ pub struct DiscoveredModel {
     #[serde(with = "model_tier_serde")]
     pub tier: ModelTier,
     pub is_default: bool,
+    /// Human label when the harness exposes one (e.g. `Opus 5.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Whether this model can be routed right now. External harnesses report
+    /// their own catalog; the built-in BYOK catalog checks the provider key.
+    #[serde(default = "default_true")]
+    pub available: bool,
+    /// Actionable reason when `available` is false (e.g. a missing key env).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Where the entry came from: a config path, `curated`, `fallback`, or an
     /// environment-key presence note for the built-in BYOK catalog.
     pub source: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// `ModelTier` is owned by the verified core and deliberately carries no serde
@@ -177,35 +197,78 @@ pub fn discover_models_for_harness_in(
     harness: &str,
     workspace_dir: Option<&Path>,
 ) -> Vec<DiscoveredModel> {
+    let home = home_dir();
+    discover_models_with(
+        harness,
+        workspace_dir,
+        home.as_deref(),
+        live_discovery_enabled(),
+    )
+}
+
+/// Live harness discovery runs the harness's own model command when it has
+/// one. Set `MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY=1` to force config-only
+/// discovery (offline / deterministic runs).
+fn live_discovery_enabled() -> bool {
+    std::env::var_os("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY").is_none()
+}
+
+/// Discovery with an explicit home and live-command switch, used by tests and
+/// embedders that need deterministic, offline results.
+pub fn discover_models_with(
+    harness: &str,
+    workspace_dir: Option<&Path>,
+    home: Option<&Path>,
+    live: bool,
+) -> Vec<DiscoveredModel> {
+    // Respect the global offline switch for every caller, including the TUI's
+    // background catalog and `default_model_with`.
+    let live = live && live_discovery_enabled();
     let canonical = adapter_for(harness)
         .map(|spec| spec.name)
         .unwrap_or(harness);
     let mut models = match canonical {
-        "reasonix" => discover_reasonix(workspace_dir),
-        "pi" => discover_pi(),
-        "opencode" => discover_opencode(),
-        "claude" => curated(
-            "curated",
-            &[
-                ("claude-opus-4-6", false),
-                ("claude-sonnet-4-6", true),
-                ("claude-haiku-4-5", false),
-            ],
-        ),
-        "codex" => curated(
-            "curated",
-            &[("gpt-5.4", true), ("o3", false), ("o4-mini", false)],
-        ),
-        "agy" => curated(
-            "curated",
-            &[
-                ("gemini-4-neon", true),
-                ("gemini-4-pro", false),
-                ("gemini-4-flash", false),
-            ],
-        ),
-        "morpheus" => morpheus_models(),
-        _ => Vec::new(),
+        "reasonix" => discover_reasonix(workspace_dir, home),
+        "pi" => discover_pi(home),
+        "opencode" => discover_opencode(home, live),
+        "claude" => discover_claude(home),
+        "codex" => discover_codex(home),
+        "agy" => discover_agy(home, live),
+        "morpheus" => morpheus_models(workspace_dir, home, live),
+        other => {
+            if let Some(manifest) = custom_harness_manifest(other) {
+                if manifest.models.is_empty() {
+                    vec![DiscoveredModel {
+                        id: "default".to_string(),
+                        provider: Some(manifest.name.clone()),
+                        tier: ModelTier::Frontier,
+                        is_default: true,
+                        display_name: None,
+                        available: true,
+                        note: None,
+                        source: format!("harness-manifest:{}", manifest.name),
+                    }]
+                } else {
+                    manifest
+                        .models
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| DiscoveredModel {
+                            id: id.clone(),
+                            provider: Some(manifest.name.clone()),
+                            tier: infer_model_tier(id),
+                            is_default: i == 0,
+                            display_name: None,
+                            available: true,
+                            note: None,
+                            source: format!("harness-manifest:{}", manifest.name),
+                        })
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            }
+        }
     };
     if !models.is_empty() {
         let (workspace_table, home_table) = load_tier_tables(workspace_dir);
@@ -226,9 +289,52 @@ pub fn discover_models_for_harness_in(
 /// The harness default model: the entry flagged `is_default`, else the first
 /// discovered entry.
 pub fn default_model_for_harness(harness: &str) -> Option<DiscoveredModel> {
-    let models = discover_models_for_harness(harness);
-    let flagged = models.iter().find(|model| model.is_default).cloned();
-    flagged.or_else(|| models.into_iter().next())
+    // Default selection must never block on a live harness command. The model
+    // picker uses `discover_models_for_harness` on a background thread for the
+    // current live catalog; this path is config/cache-only. The built-in
+    // catalog is the exception: its "live" check is a 150 ms local TCP probe,
+    // so it can avoid defaulting to a local server that is not running.
+    let canonical = adapter_for(harness)
+        .map(|spec| spec.name)
+        .unwrap_or(harness);
+    let workspace = std::env::current_dir().ok();
+    let home = home_dir();
+    pick_default(discover_models_with(
+        harness,
+        workspace.as_deref(),
+        home.as_deref(),
+        canonical == "morpheus",
+    ))
+}
+
+/// Deterministic default resolution for a supplied catalog. Prefer an
+/// explicitly flagged model that is usable, then any usable model, then the
+/// flagged entry, then the first entry.
+fn pick_default(models: Vec<DiscoveredModel>) -> Option<DiscoveredModel> {
+    if let Some(model) = models
+        .iter()
+        .find(|model| model.is_default && model.available)
+    {
+        return Some(model.clone());
+    }
+    if let Some(model) = models.iter().find(|model| model.available) {
+        return Some(model.clone());
+    }
+    if let Some(model) = models.iter().find(|model| model.is_default) {
+        return Some(model.clone());
+    }
+    models.into_iter().next()
+}
+
+/// Discovery + default selection with explicit home/live controls, used by
+/// tests and embedders that need deterministic, offline results.
+pub fn default_model_with(
+    harness: &str,
+    workspace_dir: Option<&Path>,
+    home: Option<&Path>,
+    live: bool,
+) -> Option<DiscoveredModel> {
+    pick_default(discover_models_with(harness, workspace_dir, home, live))
 }
 
 fn make(
@@ -244,15 +350,11 @@ fn make(
         provider,
         tier,
         is_default,
+        display_name: None,
+        available: true,
+        note: None,
         source: source.into(),
     }
-}
-
-fn curated(source: &str, entries: &[(&str, bool)]) -> Vec<DiscoveredModel> {
-    entries
-        .iter()
-        .map(|(id, is_default)| make(*id, None, *is_default, source))
-        .collect()
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -269,17 +371,27 @@ fn read_config(path: &Path) -> Option<String> {
 // reasonix
 // ---------------------------------------------------------------------------
 
-fn discover_reasonix(workspace_dir: Option<&Path>) -> Vec<DiscoveredModel> {
+fn discover_reasonix(workspace_dir: Option<&Path>, home: Option<&Path>) -> Vec<DiscoveredModel> {
     let mut candidates = Vec::new();
     if let Some(ws) = workspace_dir {
         let path = ws.join("reasonix.toml");
         candidates.push((path.clone(), path.display().to_string()));
-    } else {
-        candidates.push((PathBuf::from("reasonix.toml"), "reasonix.toml".to_string()));
     }
-    if let Some(home) = home_dir() {
-        let path = home.join(".config/reasonix/config.toml");
-        candidates.push((path.clone(), path.display().to_string()));
+    if let Some(home) = home {
+        // Reasonix's real home is `~/.reasonix`; the legacy
+        // `~/.config/reasonix/config.toml` is ignored when the former exists.
+        for (path, label) in [
+            (
+                home.join(".reasonix/config.toml"),
+                "~/.reasonix/config.toml",
+            ),
+            (
+                home.join(".config/reasonix/config.toml"),
+                "~/.config/reasonix/config.toml",
+            ),
+        ] {
+            candidates.push((path, label.to_string()));
+        }
     }
     for (path, source) in candidates {
         if let Some(text) = read_config(&path) {
@@ -292,7 +404,9 @@ fn discover_reasonix(workspace_dir: Option<&Path>) -> Vec<DiscoveredModel> {
     reasonix_fallback()
 }
 
-/// `default_model` plus one entry per `[[providers]]` table's `name`.
+/// `default_model` plus every `providers[].models[]` entry. Model ids are
+/// normalized to `provider/model`; a provider without an explicit `models`
+/// list still contributes its provider name for legacy configs.
 fn parse_reasonix_config(text: &str, source: &str) -> Vec<DiscoveredModel> {
     let Ok(value) = toml::from_str::<toml::Value>(text) else {
         return Vec::new();
@@ -301,31 +415,53 @@ fn parse_reasonix_config(text: &str, source: &str) -> Vec<DiscoveredModel> {
     let Some(providers) = value.get("providers").and_then(toml::Value::as_array) else {
         return Vec::new();
     };
-    providers
-        .iter()
-        .filter_map(|provider| {
-            let name = provider.get("name").and_then(toml::Value::as_str)?;
-            Some(make(
-                name,
-                Some(name.to_string()),
-                default_model == Some(name),
-                source,
-            ))
-        })
-        .collect()
+    let mut models = Vec::new();
+    for provider in providers {
+        let Some(name) = provider.get("name").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let entries = provider
+            .get("models")
+            .and_then(toml::Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if entries.is_empty() {
+            let is_default = default_model == Some(name);
+            models.push(make(name, Some(name.to_string()), is_default, source));
+            continue;
+        }
+        for entry in entries {
+            let prefix = format!("{name}/");
+            let id = if entry.starts_with(&prefix) {
+                entry.to_string()
+            } else {
+                format!("{prefix}{entry}")
+            };
+            let is_default = default_model == Some(id.as_str()) || default_model == Some(entry);
+            models.push(make(id, Some(name.to_string()), is_default, source));
+        }
+    }
+    models
 }
 
 fn reasonix_fallback() -> Vec<DiscoveredModel> {
     vec![
         make(
-            "deepseek-flash",
+            "deepseek-flash/deepseek-v4-flash",
             Some("deepseek-flash".into()),
             true,
             "fallback",
         ),
         make(
-            "deepseek-pro",
-            Some("deepseek-pro".into()),
+            "deepseek-flash/deepseek-v4-flash-vision-exp",
+            Some("deepseek-flash".into()),
             false,
             "fallback",
         ),
@@ -336,8 +472,8 @@ fn reasonix_fallback() -> Vec<DiscoveredModel> {
 // pi
 // ---------------------------------------------------------------------------
 
-fn discover_pi() -> Vec<DiscoveredModel> {
-    if let Some(home) = home_dir() {
+fn discover_pi(home: Option<&Path>) -> Vec<DiscoveredModel> {
+    if let Some(home) = home {
         let path = home.join(".pi/agent/models.json");
         if let Some(text) = read_config(&path) {
             let models = parse_pi_config(&text, &path.display().to_string());
@@ -349,7 +485,8 @@ fn discover_pi() -> Vec<DiscoveredModel> {
     pi_fallback()
 }
 
-/// `providers.<name>.models[].id` becomes `name/id`.
+/// `providers.<name>.models[].id` becomes `name/id`; the first entry is the
+/// default when the harness does not flag one.
 fn parse_pi_config(text: &str, source: &str) -> Vec<DiscoveredModel> {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
@@ -369,7 +506,7 @@ fn parse_pi_config(text: &str, source: &str) -> Vec<DiscoveredModel> {
             models.push(make(
                 format!("{provider_name}/{id}"),
                 Some(provider_name.clone()),
-                false,
+                models.is_empty(),
                 source,
             ));
         }
@@ -404,9 +541,32 @@ fn pi_fallback() -> Vec<DiscoveredModel> {
 // opencode
 // ---------------------------------------------------------------------------
 
-fn discover_opencode() -> Vec<DiscoveredModel> {
-    if let Some(home) = home_dir() {
-        let path = home.join(".config/opencode/opencode.json");
+fn discover_opencode(home: Option<&Path>, live: bool) -> Vec<DiscoveredModel> {
+    let config_path = home.map(|home| home.join(".config/opencode/opencode.json"));
+    let config = config_path.as_ref().and_then(|path| read_config(path));
+    let default = config
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|value| {
+            value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+
+    if live {
+        if let Some(out) =
+            run_live_models("opencode", "opencode", &["models"], Duration::from_secs(12))
+        {
+            let mut models = parse_opencode_models_output(&out, "opencode models");
+            if !models.is_empty() {
+                mark_default(&mut models, default.as_deref());
+                return models;
+            }
+        }
+    }
+
+    if let Some(path) = config_path {
         if let Some(text) = read_config(&path) {
             let models = parse_opencode_config(&text, &path.display().to_string());
             if !models.is_empty() {
@@ -415,6 +575,49 @@ fn discover_opencode() -> Vec<DiscoveredModel> {
         }
     }
     opencode_fallback()
+}
+
+/// `opencode models` prints one `provider/model` per line.
+fn parse_opencode_models_output(text: &str, source: &str) -> Vec<DiscoveredModel> {
+    let mut models = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.contains(char::is_whitespace) {
+            continue;
+        }
+        let Some((provider, _)) = line.split_once('/') else {
+            continue;
+        };
+        if provider.is_empty() {
+            continue;
+        }
+        models.push(make(
+            line.to_string(),
+            Some(provider.to_string()),
+            false,
+            source,
+        ));
+    }
+    models
+}
+
+/// Mark `default` as the default entry (accepting either a full id or a bare
+/// model id); if absent, mark the first entry.
+fn mark_default(models: &mut [DiscoveredModel], default: Option<&str>) {
+    if let Some(default) = default {
+        let suffix = format!("/{default}");
+        if let Some(model) = models
+            .iter_mut()
+            .find(|model| model.id == default || model.id.ends_with(&suffix))
+        {
+            model.is_default = true;
+        }
+    }
+    if !models.iter().any(|model| model.is_default) {
+        if let Some(model) = models.first_mut() {
+            model.is_default = true;
+        }
+    }
 }
 
 /// Optional top-level `model` is the default; each `provider.<p>.models` key
@@ -444,15 +647,20 @@ fn parse_opencode_config(text: &str, source: &str) -> Vec<DiscoveredModel> {
 fn opencode_fallback() -> Vec<DiscoveredModel> {
     vec![
         make(
-            "anthropic/claude-sonnet-4-6",
-            Some("anthropic".into()),
+            "openai/gpt-5.6-luna",
+            Some("openai".into()),
             true,
             "fallback",
         ),
-        make("openai/gpt-5.4", Some("openai".into()), false, "fallback"),
         make(
-            "google/gemini-2.5-pro",
+            "google/gemini-4-neon",
             Some("google".into()),
+            false,
+            "fallback",
+        ),
+        make(
+            "deepseek/deepseek-v4-pro",
+            Some("deepseek".into()),
             false,
             "fallback",
         ),
@@ -460,36 +668,612 @@ fn opencode_fallback() -> Vec<DiscoveredModel> {
 }
 
 // ---------------------------------------------------------------------------
+// codex
+// ---------------------------------------------------------------------------
+
+fn discover_codex(home: Option<&Path>) -> Vec<DiscoveredModel> {
+    let config_model = home
+        .map(|home| home.join(".codex/config.toml"))
+        .and_then(|path| read_config(&path))
+        .and_then(|text| parse_toml_string(&text, "model"));
+
+    if let Some(home) = home {
+        let path = home.join(".codex/models_cache.json");
+        if let Some(text) = read_config(&path) {
+            let mut models = parse_codex_models_cache(&text, &path.display().to_string());
+            if !models.is_empty() {
+                mark_default(&mut models, config_model.as_deref());
+                if let Some(config_model) = config_model.as_ref() {
+                    if !models.iter().any(|model| model.id == *config_model) {
+                        for model in &mut models {
+                            model.is_default = false;
+                        }
+                        let model = make(config_model.clone(), None, true, "config.toml");
+                        models.insert(0, model);
+                    }
+                }
+                return models;
+            }
+        }
+    }
+    if let Some(model) = config_model {
+        return vec![make(model, None, true, "config.toml")];
+    }
+    codex_fallback()
+}
+
+fn parse_toml_string(text: &str, key: &str) -> Option<String> {
+    let value = toml::from_str::<toml::Value>(text).ok()?;
+    value
+        .get(key)
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Codex's own cache is the authoritative recent catalog. `visibility = hide`
+/// entries are internal/experimental and are not shown in the UI.
+fn parse_codex_models_cache(text: &str, source: &str) -> Vec<DiscoveredModel> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let Some(entries) = value.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for entry in entries {
+        let Some(slug) = entry.get("slug").and_then(Value::as_str) else {
+            continue;
+        };
+        if entry
+            .get("visibility")
+            .and_then(Value::as_str)
+            .is_some_and(|visibility| visibility == "hide")
+        {
+            continue;
+        }
+        let mut model = make(slug, None, false, source);
+        model.display_name = entry
+            .get("display_name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        models.push(model);
+    }
+    models
+}
+
+fn codex_fallback() -> Vec<DiscoveredModel> {
+    vec![
+        make("gpt-6-luna", None, true, "fallback"),
+        make("gpt-5.6-luna", None, false, "fallback"),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// claude
+// ---------------------------------------------------------------------------
+
+fn discover_claude(home: Option<&Path>) -> Vec<DiscoveredModel> {
+    let settings_model = home
+        .map(|home| home.join(".claude/settings.json"))
+        .and_then(|path| read_config(&path))
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+
+    let mut main = Vec::new();
+    let mut overflow = Vec::new();
+    let mut aliases: HashMap<String, String> = HashMap::new();
+    let mut state_model = None;
+    if let Some(home) = home {
+        let dir = home.join(".claude/cache/model-catalog");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(text) = read_config(&path) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(catalog) = value.get("catalog") else {
+                    continue;
+                };
+                let Some(config) = catalog.get("config") else {
+                    continue;
+                };
+                let Some(models) = config.get("models").and_then(Value::as_array) else {
+                    continue;
+                };
+                if state_model.is_none() {
+                    state_model = catalog
+                        .get("state")
+                        .and_then(|state| state.get("model"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+                if let Some(targets) = config
+                    .get("provider_alias_targets")
+                    .and_then(Value::as_object)
+                {
+                    for (alias, target) in targets {
+                        if let Some(default) = target.get("default").and_then(Value::as_str) {
+                            aliases
+                                .entry(alias.clone())
+                                .or_insert_with(|| default.to_string());
+                        }
+                    }
+                }
+                for entry in models {
+                    let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let mut model = make(id, None, false, path.display().to_string());
+                    model.display_name = entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if entry
+                        .get("section")
+                        .and_then(Value::as_str)
+                        .is_some_and(|section| section == "main")
+                    {
+                        main.push(model);
+                    } else {
+                        overflow.push(model);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut models = if main.is_empty() { overflow } else { main };
+    models = dedupe_models(models);
+    if !models.is_empty() {
+        let default = settings_model
+            .as_deref()
+            .and_then(|model| {
+                aliases
+                    .get(model)
+                    .cloned()
+                    .or_else(|| Some(model.to_string()))
+            })
+            .or(state_model);
+        mark_default(&mut models, default.as_deref());
+        return models;
+    }
+    claude_fallback(settings_model.as_deref())
+}
+
+fn claude_fallback(settings_model: Option<&str>) -> Vec<DiscoveredModel> {
+    let entries = [
+        ("claude-opus-5-5", "Opus 5.5", "opus"),
+        ("claude-sonnet-5-5", "Sonnet 5.5", "sonnet"),
+        ("claude-fable-5-2", "Fable 5.2", "fable"),
+        ("claude-haiku-5-5", "Haiku 5.5", "haiku"),
+    ];
+    let mut models: Vec<DiscoveredModel> = entries
+        .iter()
+        .map(|(id, name, _)| {
+            let mut model = make(*id, None, false, "fallback");
+            model.display_name = Some((*name).to_string());
+            model
+        })
+        .collect();
+    let preferred = settings_model.and_then(|model| {
+        entries
+            .iter()
+            .find(|(_, _, alias)| *alias == model)
+            .map(|(id, _, _)| *id)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|(id, _, _)| *id == model)
+                    .map(|(id, _, _)| *id)
+            })
+    });
+    mark_default(&mut models, preferred.or(settings_model));
+    models
+}
+
+// ---------------------------------------------------------------------------
+// agy / antigravity
+// ---------------------------------------------------------------------------
+
+fn discover_agy(home: Option<&Path>, live: bool) -> Vec<DiscoveredModel> {
+    let preferred = home
+        .map(|home| home.join(".gemini/antigravity-cli/settings.json"))
+        .and_then(|path| read_config(&path))
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+
+    if live {
+        if let Some(output) = run_live_models("agy", "agy", &["models"], Duration::from_secs(20)) {
+            let mut models = parse_agy_models_output(&output, "agy models");
+            if !models.is_empty() {
+                mark_default_by_display(&mut models, preferred.as_deref());
+                return models;
+            }
+        }
+    }
+    let mut models = agy_fallback();
+    mark_default_by_display(&mut models, preferred.as_deref());
+    models
+}
+
+/// `agy models` prints `id<TAB>Display Name` after a short fetch banner.
+fn parse_agy_models_output(text: &str, source: &str) -> Vec<DiscoveredModel> {
+    let mut models = Vec::new();
+    for line in text.lines() {
+        let line = line
+            .strip_prefix("Fetching available models...")
+            .unwrap_or(line)
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((id, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let id = id.trim();
+        let name = name.trim();
+        if id.is_empty() || name.is_empty() || id.contains(char::is_whitespace) {
+            continue;
+        }
+        let mut model = make(id, None, false, source);
+        model.display_name = Some(name.to_string());
+        models.push(model);
+    }
+    dedupe_models(models)
+}
+
+fn mark_default_by_display(models: &mut [DiscoveredModel], preferred: Option<&str>) {
+    if let Some(preferred) = preferred.map(str::trim).filter(|value| !value.is_empty()) {
+        if let Some(model) = models
+            .iter_mut()
+            .find(|model| model.id == preferred || model.display_name.as_deref() == Some(preferred))
+        {
+            model.is_default = true;
+        }
+    }
+    if !models.iter().any(|model| model.is_default) {
+        if let Some(model) = models.first_mut() {
+            model.is_default = true;
+        }
+    }
+}
+
+fn agy_fallback() -> Vec<DiscoveredModel> {
+    let entries = [
+        ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+        ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+        ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+        ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+        ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+        ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+        ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+    ];
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name))| {
+            let mut model = make(*id, None, index == 0, "fallback");
+            model.display_name = Some((*name).to_string());
+            model
+        })
+        .collect()
+}
+
+fn dedupe_models(models: Vec<DiscoveredModel>) -> Vec<DiscoveredModel> {
+    let mut seen = std::collections::HashSet::new();
+    let mut output = Vec::new();
+    for model in models {
+        let key = (model.provider.clone(), model.id.clone());
+        if seen.insert(key) {
+            output.push(model);
+        }
+    }
+    output
+}
+
+// ---------------------------------------------------------------------------
+// live harness commands
+// ---------------------------------------------------------------------------
+
+static LIVE_MODEL_CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+const LIVE_MODEL_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn run_live_models(
+    harness: &str,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    let cache = LIVE_MODEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, output)) = guard.get(harness) {
+            if at.elapsed() < LIVE_MODEL_CACHE_TTL {
+                return Some(output.clone());
+            }
+        }
+    }
+    let output = run_capture(program, args, timeout)?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(harness.to_string(), (Instant::now(), output.clone()));
+    }
+    Some(output)
+}
+
+fn run_capture(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let cap = 2 * 1024 * 1024usize;
+        let mut output = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if output.len() < cap {
+                        let take = (cap - output.len()).min(n);
+                        output.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        output
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let output = reader.join().unwrap_or_default();
+    match status {
+        Some(status) if status.success() => Some(String::from_utf8_lossy(&output).into_owned()),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // built-in morpheus loop (BYOK presets)
 // ---------------------------------------------------------------------------
 
-/// `(model id, provider name, API key env var)` across the BYOK presets. An
-/// empty env var marks a local endpoint that runs without a key.
+/// Seed models for the built-in BYOK loop. This is only a starting point:
+/// users add or override models in `~/.config/morpheus/models.toml` or
+/// `<workspace>/.morpheus/models.toml` without recompiling Morpheus.
 const MORPHEUS_CATALOG: &[(&str, &str, &str)] = &[
-    ("deepseek-chat", "deepseek", "DEEPSEEK_API_KEY"),
-    ("deepseek-reasoner", "deepseek", "DEEPSEEK_API_KEY"),
-    ("claude-sonnet-4-6", "anthropic", "ANTHROPIC_API_KEY"),
-    ("gpt-5.4", "openai", "OPENAI_API_KEY"),
-    ("gemini-2.5-pro", "gemini", "GEMINI_API_KEY"),
-    ("ollama/qwen3.5:cloud", "ollama", ""),
+    ("deepseek-v4.1-pro", "deepseek", "DeepSeek V4.1 Pro"),
+    ("deepseek-chat", "deepseek", "DeepSeek Chat"),
+    ("deepseek-reasoner", "deepseek", "DeepSeek Reasoner"),
+    ("claude-opus-5-5", "anthropic", "Claude Opus 5.5"),
+    ("claude-sonnet-5-5", "anthropic", "Claude Sonnet 5.5"),
+    ("claude-haiku-5-5", "anthropic", "Claude Haiku 5.5"),
+    ("gpt-6-luna", "openai", "GPT-6 Luna"),
+    ("gpt-5.6-luna", "openai", "GPT-5.6 Luna"),
+    ("gemini-4-neon", "gemini", "Gemini 4 Neon"),
+    ("qwen3.5:cloud", "ollama", "Qwen 3.5 Cloud"),
 ];
 
-fn morpheus_models() -> Vec<DiscoveredModel> {
-    MORPHEUS_CATALOG
+#[derive(Debug, Default, Deserialize)]
+struct UserModelsFile {
+    #[serde(default)]
+    models: Vec<UserModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserModelEntry {
+    id: String,
+    provider: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    tier: Option<String>,
+}
+
+fn parse_tier_label(label: &str) -> Option<ModelTier> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "frontier" => Some(ModelTier::Frontier),
+        "lower" => Some(ModelTier::Lower),
+        _ => None,
+    }
+}
+
+fn morpheus_models(
+    workspace_dir: Option<&Path>,
+    home: Option<&Path>,
+    live: bool,
+) -> Vec<DiscoveredModel> {
+    let mut models: Vec<DiscoveredModel> = MORPHEUS_CATALOG
         .iter()
         .enumerate()
-        .map(|(index, (id, provider, env))| {
-            // Only presence is checked; key values are never read or stored.
-            let source = if env.is_empty() {
-                "local".to_string()
-            } else if std::env::var_os(env).is_some() {
-                format!("env:{env} set")
-            } else {
-                format!("env:{env} unset")
-            };
-            make(*id, Some((*provider).to_string()), index == 0, source)
+        .map(|(index, (id, provider, label))| {
+            let mut model = make(*id, Some((*provider).to_string()), index == 0, "builtin");
+            model.display_name = Some((*label).to_string());
+            model
         })
-        .collect()
+        .collect();
+
+    // Home config first, workspace config second, so a project can override a
+    // user-wide model entry.
+    let mut paths = Vec::new();
+    if let Some(home) = home {
+        paths.push(home.join(".config/morpheus/models.toml"));
+    }
+    if let Some(workspace) = workspace_dir {
+        paths.push(workspace.join(".morpheus/models.toml"));
+    }
+    for path in paths {
+        let Some(text) = read_config(&path) else {
+            continue;
+        };
+        let Ok(file) = toml::from_str::<UserModelsFile>(&text) else {
+            continue;
+        };
+        let source = format!("models.toml:{}", path.display());
+        for entry in file.models {
+            let id = entry.id.trim();
+            let provider = entry.provider.trim();
+            if id.is_empty() || provider.is_empty() {
+                continue;
+            }
+            if let Some(existing) = models
+                .iter_mut()
+                .find(|model| model.id == id && model.provider.as_deref() == Some(provider))
+            {
+                if let Some(label) = entry
+                    .label
+                    .as_deref()
+                    .filter(|label| !label.trim().is_empty())
+                {
+                    existing.display_name = Some(label.to_string());
+                }
+                if let Some(tier) = entry.tier.as_deref().and_then(parse_tier_label) {
+                    existing.tier = tier;
+                }
+                existing.source = source.clone();
+            } else {
+                let mut model = make(id, Some(provider.to_string()), false, source.as_str());
+                model.display_name = entry
+                    .label
+                    .as_deref()
+                    .filter(|label| !label.trim().is_empty())
+                    .map(str::to_string);
+                if let Some(tier) = entry.tier.as_deref().and_then(parse_tier_label) {
+                    model.tier = tier;
+                }
+                models.push(model);
+            }
+        }
+    }
+
+    for model in &mut models {
+        apply_builtin_availability(model, live);
+    }
+    if !models.iter().any(|model| model.is_default) {
+        if let Some(model) = models.first_mut() {
+            model.is_default = true;
+        }
+    }
+    models
+}
+
+/// The built-in catalog is honest about BYOK availability: a model whose
+/// provider key is missing is still listed (so the user can see what to
+/// configure) but `available` is false and `note` says exactly what is missing.
+/// Whether a BYOK provider can be routed right now. The key is never read;
+/// only its presence is checked. `probe_local` controls the cheap TCP probe for
+/// local endpoints (Ollama, vLLM, a local proxy).
+pub fn model_availability(provider: &str, probe_local: bool) -> (bool, Option<String>) {
+    match ProviderConfig::resolve(provider, None) {
+        Ok(config) => {
+            let key_set = config.api_key_env.trim().is_empty()
+                || std::env::var_os(&config.api_key_env).is_some();
+            let available = if config.key_optional {
+                !probe_local || local_endpoint_reachable(&config.base_url)
+            } else {
+                key_set
+            };
+            let note = if available {
+                None
+            } else if config.key_optional {
+                Some(format!(
+                    "local endpoint not reachable at {}",
+                    config.base_url
+                ))
+            } else {
+                Some(format!("needs {}", config.api_key_env))
+            };
+            (available, note)
+        }
+        Err(_) => (false, Some(format!("unknown provider {provider}"))),
+    }
+}
+
+fn apply_builtin_availability(model: &mut DiscoveredModel, live: bool) {
+    let Some(provider) = model.provider.as_deref() else {
+        model.available = false;
+        model.note = Some("no provider configured".into());
+        return;
+    };
+    let (available, note) = model_availability(provider, live);
+    model.available = available;
+    model.note = note;
+}
+
+/// A cheap TCP probe for local BYOK endpoints (Ollama, vLLM, a local proxy).
+/// Only called during live discovery; tests pass `live = false`.
+fn local_endpoint_reachable(base_url: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let Some(rest) = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    let default_port = if base_url.starts_with("https://") {
+        443
+    } else {
+        80
+    };
+    let address = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:{default_port}")
+    };
+    let Ok(addrs) = address.to_socket_addrs() else {
+        return false;
+    };
+    addrs
+        .into_iter()
+        .any(|addr| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok())
+}
+
+/// Paths the built-in catalog reads for user-added models, in override order.
+pub fn user_model_paths(workspace_dir: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = home {
+        paths.push(home.join(".config/morpheus/models.toml"));
+    }
+    if let Some(workspace) = workspace_dir {
+        paths.push(workspace.join(".morpheus/models.toml"));
+    }
+    paths
 }
 
 #[cfg(test)]
@@ -558,6 +1342,35 @@ name = "deepseek-pro"
     }
 
     #[test]
+    fn reasonix_provider_models_are_provider_qualified_and_defaulted() {
+        let text = r#"
+default_model = "deepseek-flash/deepseek-v4-flash-vision-exp"
+
+[[providers]]
+name = "deepseek-flash"
+models = ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"]
+
+[[providers]]
+name = "other"
+models = ["vendor/model"]
+"#;
+        let models = parse_reasonix_config(text, "test");
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "deepseek-flash/deepseek-v4-flash",
+                "deepseek-flash/deepseek-v4-flash-vision-exp",
+                "other/vendor/model"
+            ]
+        );
+        assert!(!models[0].is_default);
+        assert!(models[1].is_default);
+        assert_eq!(models[0].provider.as_deref(), Some("deepseek-flash"));
+        assert_eq!(models[0].tier, ModelTier::Lower);
+    }
+
+    #[test]
     fn pi_json_parses_provider_qualified_ids() {
         let text = r#"{
             "providers": {
@@ -612,24 +1425,285 @@ name = "deepseek-pro"
     }
 
     #[test]
-    fn curated_harnesses_report_their_documented_defaults() {
+    fn codex_cache_skips_hidden_models_and_keeps_labels() {
+        let text = r#"{"models":[
+            {"slug":"gpt-6-luna","display_name":"GPT-6 Luna","visibility":"list"},
+            {"slug":"gpt-5.6-luna","display_name":"GPT-5.6 Luna","visibility":"list"},
+            {"slug":"gpt-reserve","display_name":"GPT-Reserve","visibility":"hide"}
+        ]}"#;
+        let models = parse_codex_models_cache(text, "test");
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, vec!["gpt-6-luna", "gpt-5.6-luna"]);
+        assert_eq!(models[0].display_name.as_deref(), Some("GPT-6 Luna"));
+    }
+
+    #[test]
+    fn opencode_live_output_parses_provider_qualified_ids() {
+        let text = "openai/gpt-5.6-luna\ngoogle/gemini-4-neon\n\ntrailing log line\n";
+        let models = parse_opencode_models_output(text, "opencode models");
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, vec!["openai/gpt-5.6-luna", "google/gemini-4-neon"]);
+        assert_eq!(models[0].provider.as_deref(), Some("openai"));
+    }
+
+    #[test]
+    fn agy_live_output_parses_tab_separated_labels() {
+        let text = "Fetching available models...\n\
+                    gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+                    claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n";
+        let models = parse_agy_models_output(text, "agy models");
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, vec!["gemini-4-neon-medium", "claude-opus-5-5-medium"]);
         assert_eq!(
-            default_model_for_harness("claude").map(|model| model.id),
-            Some("claude-sonnet-4-6".to_string())
+            models[1].display_name.as_deref(),
+            Some("Claude Opus 5.5 (Medium)")
+        );
+    }
+
+    #[test]
+    fn builtin_catalog_marks_unknown_providers_unavailable() {
+        let home = crate::test_support::temp_dir("models-builtin-home");
+        let workspace = crate::test_support::temp_dir("models-builtin-workspace");
+        std::fs::create_dir_all(workspace.join(".morpheus")).unwrap();
+        std::fs::write(
+            workspace.join(".morpheus/models.toml"),
+            r#"
+[[models]]
+id = "mystery"
+provider = "no-such-provider"
+
+[[models]]
+id = "local-model"
+provider = "ollama"
+label = "Local Model"
+tier = "lower"
+"#,
+        )
+        .unwrap();
+
+        let models = discover_models_with("morpheus", Some(&workspace), Some(&home), false);
+        let mystery = models
+            .iter()
+            .find(|model| model.id == "mystery")
+            .expect("unknown-provider entry is still listed");
+        assert!(!mystery.available);
+        assert!(mystery
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("unknown provider")));
+
+        let local = models
+            .iter()
+            .find(|model| model.id == "local-model")
+            .expect("local model from models.toml");
+        assert!(local.available);
+        assert_eq!(local.display_name.as_deref(), Some("Local Model"));
+        assert_eq!(local.tier, ModelTier::Lower);
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    fn write_fake_home(home: &Path) {
+        std::fs::create_dir_all(home.join(".claude/cache/model-catalog")).unwrap();
+        std::fs::write(home.join(".claude/settings.json"), r#"{"model":"opus"}"#).unwrap();
+        std::fs::write(
+            home.join(".claude/cache/model-catalog/cc.json"),
+            r#"{
+                "catalog": {
+                    "config": {
+                        "models": [
+                            {"id":"claude-opus-5-5","name":"Opus 5.5","section":"main"},
+                            {"id":"claude-sonnet-5-5","name":"Sonnet 5.5","section":"main"},
+                            {"id":"claude-fable-5-2","name":"Fable 5.2","section":"main"},
+                            {"id":"claude-haiku-5-5","name":"Haiku 5.5","section":"main"},
+                            {"id":"claude-sonnet-4-6","name":"Sonnet 4.6","section":"overflow"}
+                        ],
+                        "provider_alias_targets": {
+                            "opus": {"default": "claude-opus-5-5"},
+                            "sonnet": {"default": "claude-sonnet-5-5"}
+                        }
+                    },
+                    "state": {"model": "claude-sonnet-4-6"}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(home.join(".codex/config.toml"), "model = \"gpt-6-luna\"\n").unwrap();
+        std::fs::write(
+            home.join(".codex/models_cache.json"),
+            r#"{"models":[
+                {"slug":"gpt-6-luna","display_name":"GPT-6 Luna","visibility":"list"},
+                {"slug":"gpt-5.6-luna","display_name":"GPT-5.6 Luna","visibility":"list"},
+                {"slug":"gpt-reserve","display_name":"GPT-Reserve","visibility":"hide"}
+            ]}"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(home.join(".reasonix")).unwrap();
+        std::fs::write(
+            home.join(".reasonix/config.toml"),
+            r#"
+default_model = "deepseek-flash/deepseek-v4-flash-vision-exp"
+
+[[providers]]
+name = "deepseek-flash"
+models = ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"]
+"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        std::fs::write(
+            home.join(".pi/agent/models.json"),
+            r#"{"providers":{"deepseek":{"models":[{"id":"deepseek-v4-flash"}]}}}"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        std::fs::write(
+            home.join(".config/opencode/opencode.json"),
+            r#"{
+                "model": "openai/gpt-5.6-luna",
+                "provider": {
+                    "openai": {"models": {"gpt-5.6-luna": {}, "gpt-5.6": {}}},
+                    "google": {"models": {"gemini-4-neon": {}}}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        std::fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"model":"Gemini 4 Neon (Medium)"}"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(home.join(".config/morpheus")).unwrap();
+        std::fs::write(
+            home.join(".config/morpheus/models.toml"),
+            r#"
+[[models]]
+id = "my-local"
+provider = "ollama"
+label = "My Local"
+tier = "lower"
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cache_and_config_discovery_reports_current_models() {
+        let home = crate::test_support::temp_dir("models-home");
+        let workspace = crate::test_support::temp_dir("models-workspace");
+        write_fake_home(&home);
+
+        let claude = discover_models_with("claude", Some(&workspace), Some(&home), false);
+        let claude_ids: Vec<&str> = claude.iter().map(|model| model.id.as_str()).collect();
+        assert!(claude_ids.contains(&"claude-opus-5-5"));
+        assert!(claude_ids.contains(&"claude-sonnet-5-5"));
+        assert!(claude_ids.contains(&"claude-fable-5-2"));
+        assert!(claude_ids.contains(&"claude-haiku-5-5"));
+        assert!(!claude_ids.contains(&"claude-sonnet-4-6"));
+        assert_eq!(
+            claude
+                .iter()
+                .find(|model| model.id == "claude-sonnet-5-5")
+                .and_then(|model| model.display_name.as_deref()),
+            Some("Sonnet 5.5")
         );
         assert_eq!(
-            default_model_for_harness("codex").map(|model| model.id),
-            Some("gpt-5.4".to_string())
+            default_model_with("claude", Some(&workspace), Some(&home), false)
+                .map(|model| model.id),
+            Some("claude-opus-5-5".to_string())
+        );
+
+        let codex = discover_models_with("codex", Some(&workspace), Some(&home), false);
+        let codex_ids: Vec<&str> = codex.iter().map(|model| model.id.as_str()).collect();
+        assert!(codex_ids.contains(&"gpt-6-luna"));
+        assert!(codex_ids.contains(&"gpt-5.6-luna"));
+        assert!(!codex_ids.contains(&"gpt-reserve"));
+        assert_eq!(
+            default_model_with("codex", Some(&workspace), Some(&home), false).map(|model| model.id),
+            Some("gpt-6-luna".to_string())
+        );
+
+        let reasonix = discover_models_with("reasonix", Some(&workspace), Some(&home), false);
+        let reasonix_ids: Vec<&str> = reasonix.iter().map(|model| model.id.as_str()).collect();
+        assert!(reasonix_ids.contains(&"deepseek-flash/deepseek-v4-flash"));
+        assert!(reasonix_ids.contains(&"deepseek-flash/deepseek-v4-flash-vision-exp"));
+        assert_eq!(
+            default_model_with("reasonix", Some(&workspace), Some(&home), false)
+                .map(|model| model.id),
+            Some("deepseek-flash/deepseek-v4-flash-vision-exp".to_string())
+        );
+
+        let pi = discover_models_with("pi", Some(&workspace), Some(&home), false);
+        assert!(pi
+            .iter()
+            .any(|model| model.id == "deepseek/deepseek-v4-flash"));
+        assert_eq!(
+            default_model_with("pi", Some(&workspace), Some(&home), false).map(|model| model.id),
+            Some("deepseek/deepseek-v4-flash".to_string())
+        );
+
+        let opencode = discover_models_with("opencode", Some(&workspace), Some(&home), false);
+        let opencode_ids: Vec<&str> = opencode.iter().map(|model| model.id.as_str()).collect();
+        assert!(opencode_ids.contains(&"openai/gpt-5.6-luna"));
+        assert!(opencode_ids.contains(&"google/gemini-4-neon"));
+        assert_eq!(
+            default_model_with("opencode", Some(&workspace), Some(&home), false)
+                .map(|model| model.id),
+            Some("openai/gpt-5.6-luna".to_string())
+        );
+
+        let agy = discover_models_with("agy", Some(&workspace), Some(&home), false);
+        let agy_ids: Vec<&str> = agy.iter().map(|model| model.id.as_str()).collect();
+        assert!(agy_ids.contains(&"gemini-4-neon-medium"));
+        assert!(agy_ids.contains(&"claude-opus-5-5-medium"));
+        assert_eq!(
+            default_model_with("agy", Some(&workspace), Some(&home), false).map(|model| model.id),
+            Some("gemini-4-neon-medium".to_string())
+        );
+
+        let builtin = discover_models_with("morpheus", Some(&workspace), Some(&home), false);
+        let user_model = builtin
+            .iter()
+            .find(|model| model.id == "my-local")
+            .expect("user model from models.toml");
+        assert_eq!(user_model.provider.as_deref(), Some("ollama"));
+        assert_eq!(user_model.display_name.as_deref(), Some("My Local"));
+        assert_eq!(user_model.tier, ModelTier::Lower);
+        assert!(
+            user_model.available,
+            "local ollama models run without a key"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn default_pick_prefers_available_models() {
+        let mut unavailable_default = make("a", None, true, "test");
+        unavailable_default.available = false;
+        let available = make("b", None, false, "test");
+        let mut preferred = make("c", None, true, "test");
+        preferred.available = true;
+        assert_eq!(
+            pick_default(vec![unavailable_default.clone(), available, preferred])
+                .map(|model| model.id),
+            Some("c".to_string())
         );
         assert_eq!(
-            default_model_for_harness("agy").map(|model| model.id),
-            Some("gemini-4-neon".to_string())
+            pick_default(vec![unavailable_default, make("b", None, false, "test")])
+                .map(|model| model.id),
+            Some("b".to_string())
         );
-        assert_eq!(
-            default_model_for_harness("builtin").map(|model| model.id),
-            Some("deepseek-chat".to_string())
-        );
-        assert!(default_model_for_harness("not-a-harness").is_none());
     }
 
     #[test]
@@ -726,8 +1800,19 @@ name = "deepseek-pro"
             ModelTier::Frontier
         );
 
-        // Discovery applies the same override table.
-        let models = discover_models_for_harness_in("claude", Some(&dir));
+        // Discovery applies the same override table. Use a synthetic Claude
+        // catalog so the test never depends on the host's installed harnesses.
+        let home = crate::test_support::temp_dir("models-tier-home");
+        std::fs::create_dir_all(home.join(".claude/cache/model-catalog")).unwrap();
+        std::fs::write(
+            home.join(".claude/cache/model-catalog/cc.json"),
+            r#"{"catalog":{"config":{"models":[
+                {"id":"claude-haiku-4-5","name":"Haiku 4.5","section":"main"},
+                {"id":"claude-opus-4-6","name":"Opus 4.6","section":"main"}
+            ]}}}"#,
+        )
+        .unwrap();
+        let models = discover_models_with("claude", Some(&dir), Some(&home), false);
         let haiku = models
             .iter()
             .find(|model| model.id == "claude-haiku-4-5")
@@ -739,6 +1824,7 @@ name = "deepseek-pro"
             .unwrap();
         assert_eq!(opus.tier, ModelTier::Frontier);
 
+        let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -749,6 +1835,9 @@ name = "deepseek-pro"
             provider: Some("deepseek".into()),
             tier: ModelTier::Lower,
             is_default: true,
+            display_name: Some("DeepSeek V4 Flash".into()),
+            available: false,
+            note: Some("needs DEEPSEEK_API_KEY".into()),
             source: "test".into(),
         };
         let json = serde_json::to_string(&model).unwrap();

@@ -1428,3 +1428,91 @@ fn unpinned_cli_uses_isolated_default_profile_state() {
             .ends_with("morpheus/profiles/default")
     );
 }
+fn base_isolated_models(dir: &Path) -> Command {
+    let mut command = base(dir);
+    command
+        .env("HOME", dir.join(".home"))
+        .env("OPENAI_API_KEY", "test-key")
+        .env("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY", "1");
+    command
+}
+
+fn run_models_json(dir: &Path, args: &[&str]) -> Output {
+    base_isolated_models(dir)
+        .arg("--json")
+        .arg("models")
+        .args(args)
+        .output()
+        .expect("spawn morpheus models")
+}
+
+#[test]
+fn models_list_reports_discovered_models_and_availability() {
+    let dir = temp_dir("models-list");
+    let output = run_models_json(&dir, &["list"]);
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["status"], "ok");
+    let models = value["models"].as_array().expect("models array");
+    assert!(!models.is_empty());
+    for model in models {
+        assert!(model["harness"].is_string());
+        assert!(model["id"].is_string());
+        assert!(model["available"].is_boolean());
+        assert!(model["source"].is_string());
+        assert!(model["tier"].is_string());
+    }
+    assert!(
+        models.iter().any(|model| model["harness"] == "morpheus"),
+        "built-in catalog must always be listed"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn models_add_writes_a_workspace_catalog_entry_and_it_is_discovered() {
+    let dir = temp_dir("models-add");
+    let added = run_models_json(
+        &dir,
+        &[
+            "add",
+            "openai",
+            "my-model",
+            "--label",
+            "My Model",
+            "--tier",
+            "lower",
+            "--workspace",
+        ],
+    );
+    assert!(added.status.success(), "{}", stdout(&added));
+    let value = json_of(&added);
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["provider"], "openai");
+    assert_eq!(value["model"], "my-model");
+    assert_eq!(value["available"], true);
+
+    let path = dir.join(".morpheus").join("models.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("id = \"my-model\""));
+    assert!(text.contains("provider = \"openai\""));
+    assert!(text.contains("label = \"My Model\""));
+    assert!(text.contains("tier = \"lower\""));
+
+    let listed = run_models_json(&dir, &["list", "--harness", "morpheus"]);
+    assert!(listed.status.success(), "{}", stdout(&listed));
+    let value = json_of(&listed);
+    let model = value["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["id"] == "my-model")
+        .expect("added model is discovered");
+    assert_eq!(model["provider"], "openai");
+    assert_eq!(model["display_name"], "My Model");
+    assert_eq!(model["tier"], "lower");
+    assert_eq!(model["available"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

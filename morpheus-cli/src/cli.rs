@@ -80,6 +80,12 @@ pub enum Command {
         action: Option<ProfilesCmd>,
     },
 
+    /// Inspect discovered harness models and add built-in BYOK models.
+    Models {
+        #[command(subcommand)]
+        action: Option<ModelsCmd>,
+    },
+
     /// Narrow a grant, gate the sighting, then preview or dispatch.
     Run(RunArgs),
 
@@ -138,6 +144,34 @@ pub enum ProfilesCmd {
     Show {
         #[arg(value_name = "ROLE")]
         role: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelsCmd {
+    /// List discovered models and whether each is usable right now.
+    List {
+        /// Limit the listing to one harness.
+        #[arg(long, value_name = "HARNESS")]
+        harness: Option<String>,
+    },
+    /// Add or override a built-in BYOK model in models.toml.
+    Add {
+        /// Provider preset (openai, anthropic, deepseek, gemini, ollama, ...).
+        #[arg(value_name = "PROVIDER")]
+        provider: String,
+        /// Provider model id.
+        #[arg(value_name = "MODEL")]
+        model: String,
+        /// Optional display label.
+        #[arg(long, value_name = "LABEL")]
+        label: Option<String>,
+        /// Optional tier: frontier or lower.
+        #[arg(long, value_name = "TIER")]
+        tier: Option<String>,
+        /// Write to <workspace>/.morpheus/models.toml instead of the home config.
+        #[arg(long)]
+        workspace: bool,
     },
 }
 
