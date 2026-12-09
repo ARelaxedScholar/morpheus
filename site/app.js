@@ -334,7 +334,7 @@
 
     return {
       w, h, aspect, isPortrait, S, baseCx, baseCy, scrollShift, yawS, pitchS,
-      camYaw, dpr,
+      camYaw, dpr: 1,
       tendrilDx: -yawS * S * 0.145,
       tendrilDy: -pitchS * S * 0.085 - scrollShift * 0.65,
       bodyDx: -yawS * S * 0.082,
@@ -350,61 +350,68 @@
   // 1A. Calligraphic Tapered Cosmic Tendrils (FMAB Truth ink-wash tendrils)
   //     Smooth tapered ribbons + smoky violet aura + curling tips (zero stick forks!)
   // -----------------------------------------------------------------------
+  const TENDRIL_STEPS_2D = 12;
+  const _spineX = new Float32Array(TENDRIL_STEPS_2D + 1);
+  const _spineY = new Float32Array(TENDRIL_STEPS_2D + 1);
+  const _leftX = new Float32Array(TENDRIL_STEPS_2D + 1);
+  const _leftY = new Float32Array(TENDRIL_STEPS_2D + 1);
+  const _rightX = new Float32Array(TENDRIL_STEPS_2D + 1);
+  const _rightY = new Float32Array(TENDRIL_STEPS_2D + 1);
+
   function drawEntityTendrils2D(ctx, f, t) {
     const { S, baseCx, baseCy, tendrilDx, tendrilDy } = f;
+    const steps = TENDRIL_STEPS_2D;
     ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
     for (let ti = 0; ti < TENDRILS.length; ti++) {
       const tr = TENDRILS[ti];
       const ox = baseCx + tendrilDx + tr.ox * S;
       const oy = baseCy + tendrilDy + tr.oy * S;
       const len = tr.len * S;
 
-      const steps = 22;
-      const spine = new Array(steps + 1);
       for (let s = 0; s <= steps; s++) {
-        spine[s] = evalTendrilSpine(tr, s / steps, ox, oy, len, t, S);
+        const sp = evalTendrilSpine(tr, s / steps, ox, oy, len, t, S);
+        _spineX[s] = sp[0];
+        _spineY[s] = sp[1];
       }
 
-      // Build smoothly tapered calligraphic polygon (wide smoky root -> razor wisp tip)
-      const leftEdge = new Array(steps + 1);
-      const rightEdge = new Array(steps + 1);
       for (let s = 0; s <= steps; s++) {
-        const f = s / steps;
-        const pPrev = spine[Math.max(0, s - 1)];
-        const pNext = spine[Math.min(steps, s + 1)];
-        const tx = pNext[0] - pPrev[0];
-        const ty = pNext[1] - pPrev[1];
+        const u = s / steps;
+        const iPrev = s > 0 ? s - 1 : 0;
+        const iNext = s < steps ? s + 1 : steps;
+        const tx = _spineX[iNext] - _spineX[iPrev];
+        const ty = _spineY[iNext] - _spineY[iPrev];
         const tLen = Math.hypot(tx, ty) || 1;
         const nx = -ty / tLen;
         const ny = tx / tLen;
-        // Organic taper with subtle calligraphic swell before fading to a fine tip
-        const halfW = tr.w * S * 0.58 * Math.pow(1.0 - f, 0.85) * (0.85 + 0.25 * Math.sin(f * Math.PI * 1.4));
-        leftEdge[s] = [spine[s][0] + nx * halfW, spine[s][1] + ny * halfW];
-        rightEdge[s] = [spine[s][0] - nx * halfW, spine[s][1] - ny * halfW];
+        const halfW = tr.w * S * 0.58 * Math.pow(1.0 - u, 0.85) * (0.85 + 0.25 * Math.sin(u * Math.PI * 1.4));
+        _leftX[s] = _spineX[s] + nx * halfW;
+        _leftY[s] = _spineY[s] + ny * halfW;
+        _rightX[s] = _spineX[s] - nx * halfW;
+        _rightY[s] = _spineY[s] - ny * halfW;
       }
 
       // Soft atmospheric smoky outer veil
       ctx.beginPath();
-      ctx.moveTo(spine[0][0], spine[0][1]);
-      for (let s = 1; s <= steps; s++) ctx.lineTo(spine[s][0], spine[s][1]);
-      const veilGrad = ctx.createLinearGradient(ox, oy, spine[steps][0], spine[steps][1]);
+      ctx.moveTo(_spineX[0], _spineY[0]);
+      for (let s = 1; s <= steps; s++) ctx.lineTo(_spineX[s], _spineY[s]);
+      const veilGrad = ctx.createLinearGradient(ox, oy, _spineX[steps], _spineY[steps]);
       veilGrad.addColorStop(0.0, "rgba(116, 98, 200, 0.14)");
       veilGrad.addColorStop(0.55, "rgba(155, 138, 236, 0.11)");
       veilGrad.addColorStop(0.85, "rgba(231, 246, 59, 0.06)");
       veilGrad.addColorStop(1.0, "rgba(231, 246, 59, 0.0)");
       ctx.strokeStyle = veilGrad;
       ctx.lineWidth = tr.w * S * 1.55;
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
       ctx.stroke();
 
       // Tapered ink-obsidian ribbon body
       ctx.beginPath();
-      ctx.moveTo(leftEdge[0][0], leftEdge[0][1]);
-      for (let s = 1; s <= steps; s++) ctx.lineTo(leftEdge[s][0], leftEdge[s][1]);
-      for (let s = steps; s >= 0; s--) ctx.lineTo(rightEdge[s][0], rightEdge[s][1]);
+      ctx.moveTo(_leftX[0], _leftY[0]);
+      for (let s = 1; s <= steps; s++) ctx.lineTo(_leftX[s], _leftY[s]);
+      for (let s = steps; s >= 0; s--) ctx.lineTo(_rightX[s], _rightY[s]);
       ctx.closePath();
-      const bodyGrad = ctx.createLinearGradient(ox, oy, spine[steps][0], spine[steps][1]);
+      const bodyGrad = ctx.createLinearGradient(ox, oy, _spineX[steps], _spineY[steps]);
       bodyGrad.addColorStop(0.0, "rgba(6, 5, 11, 0.95)");
       bodyGrad.addColorStop(0.72, "rgba(14, 12, 24, 0.84)");
       bodyGrad.addColorStop(1.0, "rgba(196, 181, 253, 0.0)");
@@ -412,11 +419,12 @@
       ctx.fill();
 
       // Whisper-thin luminous rim catchlight along upper/inner edge
-      const litEdge = tr.side > 0 ? leftEdge : rightEdge;
+      const litX = tr.side > 0 ? _leftX : _rightX;
+      const litY = tr.side > 0 ? _leftY : _rightY;
       ctx.beginPath();
-      ctx.moveTo(litEdge[0][0], litEdge[0][1]);
-      for (let s = 1; s <= steps; s++) ctx.lineTo(litEdge[s][0], litEdge[s][1]);
-      const rimGrad = ctx.createLinearGradient(ox, oy, spine[steps][0], spine[steps][1]);
+      ctx.moveTo(litX[0], litY[0]);
+      for (let s = 1; s <= steps; s++) ctx.lineTo(litX[s], litY[s]);
+      const rimGrad = ctx.createLinearGradient(ox, oy, _spineX[steps], _spineY[steps]);
       rimGrad.addColorStop(0.0, "rgba(196, 181, 253, 0.0)");
       rimGrad.addColorStop(0.32, "rgba(196, 181, 253, 0.24)");
       rimGrad.addColorStop(0.75, "rgba(231, 246, 59, 0.16)");
@@ -680,8 +688,46 @@
   // 1E. Ultra-Fine Sculptural Particle Rim & Shoulder Mist
   //     Replaces vector outlines with fine cosmic dust matching the 3D hand!
   // -----------------------------------------------------------------------
-  function drawEntityParticles2D(ctx, f, t) {
-    const { S, baseCx, baseCy, bodyDx, bodyDy, tendrilDx, tendrilDy } = f;
+  // Offscreen cache for static 2D entity layers (halo, obsidian silhouette,
+  // eyes, and 2,050 head/shoulder dust particles) so the fallback never re-runs
+  // 2,500+ Canvas2D draw calls or radial gradients every frame.
+  let bakedEntityW = 0;
+  let bakedEntityH = 0;
+  let bakedBodyCanvas = null;
+  let bakedEyesCanvas = null;
+  let bakedRimCanvas = null;
+
+  function ensureBakedEntity2D(w, h) {
+    if (bakedEntityW === w && bakedEntityH === h && bakedBodyCanvas && bakedEyesCanvas && bakedRimCanvas) {
+      return;
+    }
+    bakedEntityW = w;
+    bakedEntityH = h;
+    if (!bakedBodyCanvas) bakedBodyCanvas = document.createElement("canvas");
+    if (!bakedEyesCanvas) bakedEyesCanvas = document.createElement("canvas");
+    if (!bakedRimCanvas) bakedRimCanvas = document.createElement("canvas");
+    for (const c of [bakedBodyCanvas, bakedEyesCanvas, bakedRimCanvas]) {
+      c.width = w;
+      c.height = h;
+    }
+    const neutral = computeEntityFrame(w, h, 0, 0, 0, 0);
+
+    const bCtx = bakedBodyCanvas.getContext("2d");
+    bCtx.clearRect(0, 0, w, h);
+    drawEntityHalo2D(bCtx, neutral);
+    drawEntityBase2D(bCtx, neutral, 0);
+
+    const eCtx = bakedEyesCanvas.getContext("2d");
+    eCtx.clearRect(0, 0, w, h);
+    drawEntityEyes2D(eCtx, neutral, 0);
+
+    const rCtx = bakedRimCanvas.getContext("2d");
+    rCtx.clearRect(0, 0, w, h);
+    drawEntityStaticRim2D(rCtx, neutral);
+  }
+
+  function drawEntityStaticRim2D(ctx, f) {
+    const { S, baseCx, baseCy, bodyDx, bodyDy } = f;
     const bx = baseCx + bodyDx;
     const by = baseCy + bodyDy;
 
@@ -689,11 +735,9 @@
     ctx.globalCompositeOperation = "lighter";
     for (let i = 0; i < ENTITY_RIM_PTS.length; i++) {
       const p = ENTITY_RIM_PTS[i];
-      const shimmer = 0.62 + 0.38 * Math.sin(t * 1.45 + p.phase);
+      if (p.zone === 2) continue;
       let px, py, alpha, r, g, b, sz;
-
       if (p.zone === 0) {
-        // Fine mist tracing cranium, temples & sleek tapered jawline (smooth, even, never clumpy!)
         const ca = Math.cos(p.u), sa = Math.sin(p.u);
         const rx = (sa > 0 ? 0.095 * (1 - sa * 0.32) : 0.098) * S * p.v;
         const ry = 0.123 * S * p.v;
@@ -701,13 +745,12 @@
         py = by + 0.218 * S + sa * ry + p.jitterY * S;
         const chinProx = Math.max(0, sa);
         const rimSharp = Math.pow(Math.max(0, (p.v - 0.88) / 0.15), 1.4);
-        alpha = (0.05 + rimSharp * 0.20 + chinProx * rimSharp * 0.22) * shimmer;
+        alpha = 0.05 + rimSharp * 0.20 + chinProx * rimSharp * 0.22;
         r = Math.round(186 + chinProx * 48);
         g = Math.round(176 + chinProx * 68);
         b = Math.round(255 - chinProx * 115);
         sz = p.size * f.dpr;
-      } else if (p.zone === 1) {
-        // Fine cosmic dust hugging shoulder silhouette & dissolving warmly into the dark void
+      } else {
         const ax = Math.abs(p.u);
         const topY = 0.332 + Math.pow(ax, 1.38) * 0.175;
         const yNorm = topY + p.v * (0.34 - ax * 0.06);
@@ -716,31 +759,44 @@
         const edgeBoost = Math.exp(-p.v * 6.5);
         const fadeOut = Math.max(0, 1.0 - Math.max(0, (yNorm - 0.52) / 0.22));
         const warmMix = Math.min(1, p.v * 1.15 + ax * 0.35);
-        alpha = (0.025 + edgeBoost * 0.24 + (1 - edgeBoost) * 0.065 * warmMix) * fadeOut * shimmer;
+        alpha = (0.025 + edgeBoost * 0.24 + (1 - edgeBoost) * 0.065 * warmMix) * fadeOut;
         if (alpha < 0.015) continue;
         r = Math.round(186 + warmMix * 46);
         g = Math.round(176 + warmMix * 70);
         b = Math.round(255 - warmMix * 192);
         sz = p.size * f.dpr * (0.75 + warmMix * 0.55);
-      } else {
-        // Starlight embers & ink sparks drifting smoothly off the curling tendril ribbons
+      }
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(px, py, sz, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawEntityTendrilSparks2D(ctx, f, t) {
+    const { S, baseCx, baseCy, tendrilDx, tendrilDy } = f;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    // Batch all tendril embers into two fixed fills (zero per-particle string allocs).
+    for (let pass = 0; pass < 2; pass++) {
+      ctx.fillStyle = pass === 0 ? "rgba(198, 186, 255, 0.24)" : "rgba(231, 246, 59, 0.26)";
+      ctx.beginPath();
+      for (let i = 0; i < ENTITY_RIM_PTS.length; i += 2) {
+        const p = ENTITY_RIM_PTS[i];
+        if (p.zone !== 2) continue;
+        const isGold = p.warm > 0.65 ? 1 : 0;
+        if (isGold !== pass) continue;
         const tr = TENDRILS[p.u];
         const ox = baseCx + tendrilDx + tr.ox * S;
         const oy = baseCy + tendrilDy + tr.oy * S;
         const sp = evalTendrilSpine(tr, Math.min(1.08, p.v), ox, oy, tr.len * S, t, S);
-        px = sp[0] + p.jitterX * S;
-        py = sp[1] + p.jitterY * S;
-        alpha = (0.08 + 0.20 * Math.pow(Math.min(1, p.v), 1.4)) * shimmer;
-        const wGold = p.warm > 0.65 ? 1 : 0;
-        r = wGold ? 231 : 198;
-        g = wGold ? 246 : 186;
-        b = wGold ? 59 : 255;
-        sz = p.size * f.dpr;
+        const cx = sp[0] + p.jitterX * S;
+        const cy = sp[1] + p.jitterY * S;
+        const sz = p.size * f.dpr;
+        ctx.moveTo(cx + sz, cy);
+        ctx.arc(cx, cy, sz, 0, Math.PI * 2);
       }
-
-      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(px, py, sz, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
@@ -753,13 +809,18 @@
     const h = entityCanvas.height;
     if (!w || !h) return;
 
+    ensureBakedEntity2D(w, h);
     ctx.clearRect(0, 0, w, h);
     const f = computeEntityFrame(w, h, camYaw, camPitch, scroll, t);
     drawEntityTendrils2D(ctx, f, t);
-    drawEntityHalo2D(ctx, f);
-    drawEntityBase2D(ctx, f, t);
-    drawEntityEyes2D(ctx, f, t);
-    drawEntityParticles2D(ctx, f, t);
+    ctx.drawImage(bakedBodyCanvas, f.bodyDx, f.bodyDy);
+    ctx.drawImage(bakedEyesCanvas, f.faceDx, f.faceDy);
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.78 + 0.22 * Math.sin(t * 1.35);
+    ctx.drawImage(bakedRimCanvas, f.bodyDx, f.bodyDy);
+    ctx.restore();
+    drawEntityTendrilSparks2D(ctx, f, t);
   }
 
   // Decode clean sculpted 3D cupped right hand point cloud (hand-cloud.bin)
@@ -973,7 +1034,8 @@
   let rafId = 0;
   let onScreen = true;
   let pageVisible = !document.hidden;
-  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  let lastWordmarkTransform = "";
 
   let ptrNdcX = 9.0, ptrNdcY = 9.0;
   let smoothPtrX = 9.0, smoothPtrY = 9.0;
@@ -1037,8 +1099,12 @@
     const wy = -Math.sin(pitchTotal) * cssH * 0.030 - scrollNorm * cssH * 0.09;
     const rotY = (yawTotal * 180 / Math.PI) * 0.58;
     const rotX = -(pitchTotal * 180 / Math.PI) * 0.55;
-    wordmarkEl.style.transform =
-      `perspective(1100px) translate3d(${wx.toFixed(2)}px, ${wy.toFixed(2)}px, 0) rotateY(${rotY.toFixed(2)}deg) rotateX(${rotX.toFixed(2)}deg)`;
+    const nextTransform =
+      `perspective(1100px) translate3d(${wx.toFixed(1)}px, ${wy.toFixed(1)}px, 0) rotateY(${rotY.toFixed(2)}deg) rotateX(${rotX.toFixed(2)}deg)`;
+    if (nextTransform !== lastWordmarkTransform) {
+      lastWordmarkTransform = nextTransform;
+      wordmarkEl.style.transform = nextTransform;
+    }
   }
 
   function updateScrollNorm() {
@@ -1113,7 +1179,7 @@
   });
 
   function syncCanvasSize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(1, Math.round(rect.width * dpr));
     const h = Math.max(1, Math.round(rect.height * dpr));
@@ -1121,9 +1187,13 @@
       canvas.width = w;
       canvas.height = h;
     }
-    if (entityCanvas && (entityCanvas.width !== w || entityCanvas.height !== h)) {
-      entityCanvas.width = w;
-      entityCanvas.height = h;
+    // Entity backdrop is soft atmospheric silhouettes + glowing mist, so 1x CSS
+    // resolution looks identical while cutting fillrate 2.25x-4x on HiDPI.
+    const ew = Math.max(1, Math.round(rect.width));
+    const eh = Math.max(1, Math.round(rect.height));
+    if (entityCanvas && (entityCanvas.width !== ew || entityCanvas.height !== eh)) {
+      entityCanvas.width = ew;
+      entityCanvas.height = eh;
     }
   }
 
@@ -1255,7 +1325,7 @@
         baseCol = mix(baseCol, mix(iceWhite, acidGold, 0.44), pentaLit * pentaLit * 0.66);
 
         float handAlpha = (0.068 + frontFill * 0.095 + fresnel * 0.245 + pentaLit * 0.305)
-                        * (0.48 + 0.52 * frontFace) * wristFade;
+                        * (0.48 + 0.52 * frontFace) * wristFade * 1.65;
         float auraAlpha = (0.028 + pentaLit * 0.065) * wristFade;
 
         float ptSize = (0.90 + aMeta.z * 0.72 + fresnel * 0.34) * uDpr * (2.55 / zView) * portraitZoom;
@@ -1402,19 +1472,31 @@
     const handNormBuf = gl.createBuffer();
     const handMetaBuf = gl.createBuffer();
 
-    const totalPentaPts = PENTA_SAMPLES.length + RIBBON_COUNT + MOTE_COUNT;
+    const PENTA_STEP = 2;
+    const pentaFallbackCount = Math.ceil(PENTA_SAMPLES.length / PENTA_STEP);
+    const totalPentaPts = pentaFallbackCount + RIBBON_COUNT + MOTE_COUNT;
     const pentaPosArr = new Float32Array(totalPentaPts * 3);
     const pentaColArr = new Float32Array(totalPentaPts * 4);
     const pentaSizeArr = new Float32Array(totalPentaPts);
 
     const pentaPosBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pentaPosBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, pentaPosArr.byteLength, gl.DYNAMIC_DRAW);
     const pentaColBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pentaColBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, pentaColArr.byteLength, gl.DYNAMIC_DRAW);
     const pentaSizeBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pentaSizeBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, pentaSizeArr.byteLength, gl.DYNAMIC_DRAW);
 
     const linePosArr = new Float32Array(PENTA_EDGES.length * 2 * 3);
     const lineColArr = new Float32Array(PENTA_EDGES.length * 2 * 4);
     const linePosBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, linePosBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, linePosArr.byteLength, gl.DYNAMIC_DRAW);
     const lineColBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, lineColBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, lineColArr.byteLength, gl.DYNAMIC_DRAW);
 
     const hLoc = {
       aPos: gl.getAttribLocation(handProg, "aPos"),
@@ -1516,23 +1598,11 @@
         gl.enableVertexAttribArray(hLoc.aMeta);
         gl.vertexAttribPointer(hLoc.aMeta, 3, gl.FLOAT, false, 0, 0);
 
-        // Depth-defined front pass: the near surface stays solid instead of
-        // letting the far wall of the palm bleed through it.
-        gl.enable(gl.DEPTH_TEST);
-        gl.depthFunc(gl.LEQUAL);
-        gl.depthMask(true);
-        gl.drawArrays(gl.POINTS, 0, handSurfCount);
-
-        // Additive x-ray pass: redraw the cloud without depth so fingertips and
-        // the far side still glow through the cup, preserving the spectral look.
+        // Single additive surface pass (boosted in vertex shader) halves fragment
+        // overdraw vs drawing the 17.5k hand cloud twice every frame.
         gl.disable(gl.DEPTH_TEST);
         gl.depthMask(false);
-        gl.drawArrays(gl.POINTS, 0, handSurfCount);
-
-        // Soft bokeh aura stays untouched by depth; it is additive halo, not skin.
-        if (handCount > handSurfCount) {
-          gl.drawArrays(gl.POINTS, handSurfCount, handCount - handSurfCount);
-        }
+        gl.drawArrays(gl.POINTS, 0, handCount);
 
         gl.disableVertexAttribArray(hLoc.aNorm);
         gl.disableVertexAttribArray(hLoc.aMeta);
@@ -1572,12 +1642,12 @@
       gl.uniform1f(lLoc.uTime, t);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, linePosBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, linePosArr, gl.DYNAMIC_DRAW);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, linePosArr);
       gl.enableVertexAttribArray(lLoc.aPos);
       gl.vertexAttribPointer(lLoc.aPos, 3, gl.FLOAT, false, 0, 0);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, lineColBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, lineColArr, gl.DYNAMIC_DRAW);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, lineColArr);
       gl.enableVertexAttribArray(lLoc.aCol);
       gl.vertexAttribPointer(lLoc.aCol, 4, gl.FLOAT, false, 0, 0);
 
@@ -1586,7 +1656,7 @@
 
       // 3. Update & Draw 4D Pentachoron Particles + Swirling Orbital Ribbons + Palm Motes
       let pi = 0;
-      for (let i = 0; i < PENTA_SAMPLES.length; i++) {
+      for (let i = 0; i < PENTA_SAMPLES.length; i += PENTA_STEP) {
         const s = PENTA_SAMPLES[i];
         const va = verts3D[s.a], vb = verts3D[s.b], vc = verts3D[s.c];
         const px = va[0] * s.u + vb[0] * s.v + vc[0] * s.w + s.jitter[0];
@@ -1704,21 +1774,21 @@
       gl.uniform1f(pLoc.uTime, t);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, pentaPosBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, pentaPosArr, gl.DYNAMIC_DRAW);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, pentaPosArr);
       gl.enableVertexAttribArray(pLoc.aPos);
       gl.vertexAttribPointer(pLoc.aPos, 3, gl.FLOAT, false, 0, 0);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, pentaColBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, pentaColArr, gl.DYNAMIC_DRAW);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, pentaColArr);
       gl.enableVertexAttribArray(pLoc.aCol);
       gl.vertexAttribPointer(pLoc.aCol, 4, gl.FLOAT, false, 0, 0);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, pentaSizeBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, pentaSizeArr, gl.DYNAMIC_DRAW);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, pentaSizeArr);
       gl.enableVertexAttribArray(pLoc.aSize);
       gl.vertexAttribPointer(pLoc.aSize, 1, gl.FLOAT, false, 0, 0);
 
-      gl.drawArrays(gl.POINTS, 0, totalPentaPts);
+      gl.drawArrays(gl.POINTS, 0, pi);
       gl.disableVertexAttribArray(pLoc.aCol);
       gl.disableVertexAttribArray(pLoc.aSize);
     };
@@ -1895,8 +1965,20 @@
 
   syncCanvasSize();
 
+  function initFallbackNow() {
+    startFallback();
+    syncCanvasSize();
+    renderScene(elapsed);
+    if (shouldAnimate()) scheduleFrame();
+  }
+
   if (navigator.gpu) {
-    import("./gpu-scene.js")
+    navigator.gpu
+      .requestAdapter({ powerPreference: "high-performance" })
+      .then((adapter) => {
+        if (!adapter) throw new Error("No suitable WebGPU adapter");
+        return import("./gpu-scene.js");
+      })
       .then(({ createGpuScene }) =>
         createGpuScene({
           entityCanvas,
@@ -1933,14 +2015,9 @@
       })
       .catch((err) => {
         console.warn("WebGPU unavailable, using WebGL/2D fallback:", err);
-        startFallback();
-        syncCanvasSize();
-        renderScene(elapsed);
-        if (shouldAnimate()) scheduleFrame();
+        initFallbackNow();
       });
   } else {
-    startFallback();
-    renderScene(elapsed);
-    scheduleFrame();
+    initFallbackNow();
   }
 })();

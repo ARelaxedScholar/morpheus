@@ -9,7 +9,7 @@
     <title>Morpheus | Terminal-First Control Plane for Every Coding Harness</title>
     <meta
       name="description"
-      content="One fast native Rust terminal UI (~10 MB, zero Electron, zero telemetry) absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, with built-in 4-tool loop, cross-harness MCP/skills, and terminal Git safety."
+      content="One fast native Rust terminal UI (~11 MB, zero Electron, zero telemetry) absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, with built-in 4-tool loop, cross-harness MCP/skills, and terminal Git safety."
     />
     <link rel="canonical" href="https://getmorpheus.dev/" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -135,7 +135,7 @@
             <div class="hero-meta-row">
               <span class="meta-pill">
                 <i aria-hidden="true"></i>
-                Rust TUI &middot; ~10 MB
+                Rust TUI &middot; ~11 MB
               </span>
               <span class="meta-spec">0 Electron &middot; 0 telemetry &middot; &#x221E; harnesses</span>
             </div>
@@ -209,8 +209,8 @@
               Everything your harnesses know, inside one native Rust binary.
             </h2>
             <p class="sec-lead">
-              Built for engineers who live in <code>tmux</code>, Neovim, SSH, and NixOS. One ~10 MB
-              binary boots in ~4 ms with zero Electron and zero telemetry, absorbing Claude Code,
+              Built for engineers who live in <code>tmux</code>, Neovim, SSH, and NixOS. One ~11 MB
+              binary boots in ~3.6 ms with zero Electron and zero telemetry, absorbing Claude Code,
               Codex, Antigravity, Pi, OpenCode, and Reasonix alongside a standalone 4-tool loop.
             </p>
           </div>
@@ -277,6 +277,29 @@
               </p>
             </li>
           </ol>
+
+          <dl class="footprint-bar reveal" aria-label="Measured release binary metrics">
+            <div class="footprint-cell">
+              <dt class="footprint-label">Stripped binary</dt>
+              <dd class="footprint-val accent">11.3 MB</dd>
+            </div>
+            <div class="footprint-cell">
+              <dt class="footprint-label">Gzipped tarball</dt>
+              <dd class="footprint-val">5.0 MB</dd>
+            </div>
+            <div class="footprint-cell">
+              <dt class="footprint-label">CLI boot median</dt>
+              <dd class="footprint-val accent">3.6 ms</dd>
+            </div>
+            <div class="footprint-cell">
+              <dt class="footprint-label">Electron / Node</dt>
+              <dd class="footprint-val">0</dd>
+            </div>
+            <div class="footprint-cell">
+              <dt class="footprint-label">Telemetry</dt>
+              <dd class="footprint-val">0</dd>
+            </div>
+          </dl>
         </div>
       </section>
 
@@ -327,6 +350,9 @@
               <video
                 id="tui-demo-video"
                 class="pane-video"
+                width="1448"
+                height="880"
+                loading="lazy"
                 autoplay
                 loop
                 muted
@@ -602,6 +628,7 @@
         </div>
         <nav class="footer-links" aria-label="Footer">
           <a href="https://github.com/ARelaxedScholar/morpheus" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://github.com/ARelaxedScholar/morpheus/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
           <a href="https://getmorpheus.dev/install.sh">install.sh</a>
           <a href="https://github.com/ARelaxedScholar/morpheus/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
         </nav>

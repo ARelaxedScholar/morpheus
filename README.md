@@ -12,7 +12,7 @@
 
 **The terminal-first control plane for every coding harness.**
 
-One fast native Rust binary (~10 MB stripped, ~4.6 MB tarball, ~4 ms CLI startup, zero Electron, zero telemetry) that runs anywhere you have a shell (local terminal, `tmux`, Neovim `:terminal`, SSH, NixOS):
+One fast native Rust binary (~11 MB stripped, ~5 MB tarball, ~3.6 ms CLI startup, zero Electron, zero telemetry) that runs anywhere you have a shell (local terminal, `tmux`, Neovim `:terminal`, SSH, NixOS):
 
 1. **A unified terminal pane that absorbs your existing setup**: models, sessions, auth, skills, MCP servers, and project rules across Claude Code, Codex, OpenCode, Pi, Reasonix, and Antigravity (`agy`).
 2. **A standalone built-in coding agent** with a lean 4-tool loop (`read`, `write`, `edit`, `bash`), BYOK providers, and an optional `/freehand` bash-only mode with zero external installs required.
@@ -25,7 +25,7 @@ Switch models and harnesses mid-conversation with `Ctrl+P`, resume conversations
 
 GUI control planes are great when you want a desktop or mobile inbox. Morpheus is built for engineers who live in the terminal and want none of the Electron overhead:
 
-- **Instant and tiny:** single Rust binary (~10 MB stripped, ~4.6 MB tarball), lazy transcript rendering, bounded memory, zero Node/Chromium daemon, zero telemetry. Runs over SSH and inside `tmux` with OSC 52 clipboard passthrough, `Ctrl+Z`/`fg`, and inline `!<cmd>` streaming shell.
+- **Instant and tiny:** single Rust binary (~11 MB stripped, ~5 MB tarball), lazy transcript rendering, bounded memory, zero Node/Chromium daemon, zero telemetry. Runs over SSH and inside `tmux` with OSC 52 clipboard passthrough, `Ctrl+Z`/`fg`, and inline `!<cmd>` streaming shell.
 - **Absorbs everything you already configured:** open Morpheus in a repo and it immediately picks up your local harness model catalogs, foreign conversation sessions (`/resume`), PTY login/logout (`/auth`), Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and workspace instruction files (`/rules`).
 - **Git safety without leaving the terminal:** automatic per-turn lightweight Git checkpoints (stored under `refs/morpheus/checkpoints/*` without touching `HEAD`, `.git/index`, or `git stash`), reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
 - **No downside with `/naked`:** if Morpheus's default context shaping or policy layer ever gets in the way, run `/naked on` to attach straight to native harness sessions and pass full verbatim history on hotswaps.

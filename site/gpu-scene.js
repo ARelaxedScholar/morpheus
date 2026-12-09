@@ -12,8 +12,8 @@
  * a handful of uniforms. CPU cost is one uniform write and ~15 draw calls.
  */
 
-const TENDRILL_STEPS = 22;
-const ENTITY_MSAA = 4;
+const TENDRILL_STEPS = 16;
+const ENTITY_MSAA = 1;
 
 const sourceOver = {
   color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
@@ -520,7 +520,7 @@ fn vs_hand(
   baseCol = mix(baseCol, mix(iceWhite, acidGold, 0.44), pentaLit * pentaLit * 0.66);
 
   let handAlpha = (0.068 + frontFill * 0.095 + fresnel * 0.245 + pentaLit * 0.305)
-                * (0.48 + 0.52 * frontFace) * wristFade;
+                * (0.48 + 0.52 * frontFace) * wristFade * 1.75;
   let auraAlpha = (0.028 + pentaLit * 0.065) * wristFade;
 
   var ptSize = (0.90 + aMeta.z * 0.72 + fresnel * 0.34) * DU.res.z * (2.55 / zView) * portraitZoom;
@@ -1204,13 +1204,18 @@ export async function createGpuScene(config) {
   }
 
   function ensureMsaa(w, h) {
-    if (entityMsaa) entityMsaa.destroy();
-    entityMsaa = device.createTexture({
-      size: [w, h],
-      format,
-      sampleCount: ENTITY_MSAA,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT,
-    });
+    if (entityMsaa) {
+      entityMsaa.destroy();
+      entityMsaa = null;
+    }
+    if (ENTITY_MSAA > 1) {
+      entityMsaa = device.createTexture({
+        size: [w, h],
+        format,
+        sampleCount: ENTITY_MSAA,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+    }
   }
 
   // ---- Canvas setup (last, so a failure above can still fall back) ---------
@@ -1254,7 +1259,7 @@ export async function createGpuScene(config) {
   function render(state) {
     resizeIfNeeded();
     if (!dirW || !dirH) return;
-    const canEntity = !!(entityW && entityH && bodyBindGroup && entityMsaa);
+    const canEntity = !!(entityW && entityH && bodyBindGroup && (ENTITY_MSAA === 1 || entityMsaa));
 
     if (canEntity) {
       const f = state.frame;
@@ -1310,14 +1315,22 @@ export async function createGpuScene(config) {
     // ---- Cosmic entity -----------------------------------------------------
     if (canEntity) {
       const entityView = entityContext.getCurrentTexture().createView();
+      const colorAttachment = ENTITY_MSAA > 1
+        ? {
+            view: entityMsaa.createView(),
+            resolveTarget: entityView,
+            clearValue: { r: 0, g: 0, b: 0, a: 0 },
+            loadOp: "clear",
+            storeOp: "store",
+          }
+        : {
+            view: entityView,
+            clearValue: { r: 0, g: 0, b: 0, a: 0 },
+            loadOp: "clear",
+            storeOp: "store",
+          };
       const entityPass = encoder.beginRenderPass({
-        colorAttachments: [{
-          view: entityMsaa.createView(),
-          resolveTarget: entityView,
-          clearValue: { r: 0, g: 0, b: 0, a: 0 },
-          loadOp: "clear",
-          storeOp: "store",
-        }],
+        colorAttachments: [colorAttachment],
       });
       entityPass.setBindGroup(0, entityBindGroupVeil);
 
@@ -1371,7 +1384,6 @@ export async function createGpuScene(config) {
       dirPass.setVertexBuffer(0, handPosBuf);
       dirPass.setVertexBuffer(1, handNormBuf);
       dirPass.setVertexBuffer(2, handMetaBuf);
-      dirPass.draw(6, handSurfCount);
       dirPass.draw(6, handSurfCount);
       if (handCount > handSurfCount) {
         const offset = handSurfCount * 12;
