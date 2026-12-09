@@ -15,6 +15,7 @@ pub mod barricade;
 pub mod builtin_loop;
 pub mod engine;
 pub mod error;
+pub mod git_safety;
 pub mod handoff;
 pub mod hash;
 pub mod ledger;
@@ -47,6 +48,11 @@ pub use adapters::{
 pub use barricade::{BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
 pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
+pub use git_safety::{
+    create_checkpoint, create_worktree, git_branch_label, git_diff, git_repo_root,
+    list_checkpoints, list_worktrees, remove_worktree, resolve_worktree, restore_checkpoint,
+    DiffMode, DiffReport, GitCheckpoint, RestoreOutcome, WorktreeInfo,
+};
 pub use handoff::{HandoffMessage, HandoffPacket};
 pub use skills::{Skill, SkillRegistry};
 pub use trust::{is_workspace_trusted, trust_workspace, trusted_workspaces, untrust_workspace};

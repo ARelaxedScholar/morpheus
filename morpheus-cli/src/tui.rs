@@ -95,6 +95,9 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/team", "[slot] [harness/model|clear]  configure orchestrator team in modal (Ctrl+G / Alt+T)"),
     ("/skills", "[query] · show <name> · use <name> · clear  list/borrow harness skills"),
     ("/mcp", "[list|tools|show|add|remove|import|enable|disable|reload]  MCP servers from every harness"),
+    ("/diff", "[staged|stat|checkpoint [id]|<ref>]  colorized git diff in-pane"),
+    ("/undo", "[list|<id|n>]  restore working tree to a per-turn git checkpoint (reversible)"),
+    ("/worktree", "[list|new <name> [base]|switch <name|main>|remove <name> [--force]]  isolated git worktree tabs"),
     ("/auth", "manage harness accounts, live quota, login & logout in one UI"),
     ("/login", "[harness]  sign in or switch to another account for a harness (or open /auth)"),
     ("/logout", "[harness]  sign out of a harness without leaving Morpheus"),
@@ -5189,6 +5192,233 @@ impl TuiState {
         }
     }
 
+    fn handle_diff(&mut self, rest: &[&str]) {
+        use morpheus_runtime::DiffMode;
+        let mode = match rest.first().copied() {
+            None | Some("") => DiffMode::WorkingTree,
+            Some("staged") | Some("--staged") | Some("cached") | Some("--cached") => {
+                DiffMode::Staged
+            }
+            Some("stat") | Some("--stat") => DiffMode::Stat,
+            Some("checkpoint") | Some("cp") => {
+                let target = rest.get(1).map(|s| (*s).to_string());
+                DiffMode::Checkpoint(target)
+            }
+            Some(other) => DiffMode::Ref(other.to_string()),
+        };
+        match morpheus_runtime::git_diff(&self.dir, &self.tab, mode) {
+            Ok(report) => {
+                let tone = if report.empty {
+                    SystemTone::Success
+                } else {
+                    SystemTone::Accent
+                };
+                self.push_system(report.title, report.body, tone);
+            }
+            Err(err) => {
+                self.push_system("git diff", err.to_string(), SystemTone::Error);
+            }
+        }
+    }
+
+    fn handle_undo(&mut self, rest: &[&str]) {
+        if rest.first().copied() == Some("list") {
+            match morpheus_runtime::list_checkpoints(&self.dir, &self.tab) {
+                Ok(cps) if cps.is_empty() => {
+                    self.push_system(
+                        "checkpoints",
+                        "no checkpoints recorded for this tab yet (checkpoints are captured automatically before each non-read-only turn)",
+                        SystemTone::Accent,
+                    );
+                }
+                Ok(cps) => {
+                    let lines: Vec<String> = cps
+                        .iter()
+                        .take(20)
+                        .enumerate()
+                        .map(|(idx, cp)| {
+                            let short = &cp.commit_oid[..8.min(cp.commit_oid.len())];
+                            format!("{:>2}. {}  {}  {}", idx + 1, short, cp.id, cp.label)
+                        })
+                        .collect();
+                    let body = format!(
+                        "{}\n\nUse `/undo` for the latest, or `/undo <n|sha>` to jump to any checkpoint. `/diff checkpoint [n]` previews changes first.",
+                        lines.join("\n")
+                    );
+                    self.push_system(
+                        format!("checkpoints ({}, tab {})", cps.len(), self.tab),
+                        body,
+                        SystemTone::Accent,
+                    );
+                }
+                Err(err) => {
+                    self.push_system("undo", err.to_string(), SystemTone::Error);
+                }
+            }
+            return;
+        }
+        let target = rest.first().copied();
+        match morpheus_runtime::restore_checkpoint(&self.dir, &self.tab, target) {
+            Ok(outcome) => {
+                let short = &outcome.restored.commit_oid[..8.min(outcome.restored.commit_oid.len())];
+                let mut body = format!(
+                    "restored   {} ({})\nremoved    {} newer file(s)\nlabel      {}",
+                    short, outcome.restored.id, outcome.files_removed, outcome.restored.label
+                );
+                if let Some(safety) = outcome.safety_checkpoint {
+                    let s_short = &safety.commit_oid[..8.min(safety.commit_oid.len())];
+                    body.push_str(&format!(
+                        "\nsafety     saved pre-undo checkpoint {s_short} (run `/undo {s_short}` to redo)"
+                    ));
+                }
+                self.push_system("undo complete", body, SystemTone::Success);
+                self.role_toast = Some(format!("restored checkpoint {short}"));
+            }
+            Err(err) => {
+                self.push_system("undo failed", err.to_string(), SystemTone::Error);
+            }
+        }
+    }
+
+    fn switch_workspace_dir(&mut self, next_dir: PathBuf, next_tab: String) {
+        self.dir = next_dir;
+        self.tab = next_tab;
+        self.reset_cli_session();
+        self.reset_warm_acp();
+        self.refresh_meta();
+        self.prewarm_acp();
+    }
+
+    fn handle_worktree(&mut self, rest: &[&str]) {
+        let sub = rest.first().copied().unwrap_or("list");
+        match sub {
+            "" | "list" => match morpheus_runtime::list_worktrees(&self.dir) {
+                Ok(worktrees) => {
+                    let cur = std::fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone());
+                    let lines: Vec<String> = worktrees
+                        .iter()
+                        .map(|w| {
+                            let w_canon = std::fs::canonicalize(&w.path).unwrap_or_else(|_| w.path.clone());
+                            let marker = if w_canon == cur { "▸ " } else { "  " };
+                            let role = if w.is_main { "main" } else { "worktree" };
+                            let branch = w.branch.as_deref().unwrap_or("(detached)");
+                            format!("{marker}{branch:<24} [{role:<8}]  {}", w.path.display())
+                        })
+                        .collect();
+                    let body = format!(
+                        "{}\n\nCommands:\n  /worktree new <name> [base]     create & switch to isolated branch morpheus/<name>\n  /worktree switch <name|main>    switch active workspace directory\n  /worktree remove <name> [--force]",
+                        lines.join("\n")
+                    );
+                    self.push_system(
+                        format!("git worktrees ({})", worktrees.len()),
+                        body,
+                        SystemTone::Accent,
+                    );
+                }
+                Err(err) => self.push_system("worktree", err.to_string(), SystemTone::Error),
+            },
+            "new" | "add" | "create" => {
+                let Some(name) = rest.get(1).copied().filter(|s| !s.trim().is_empty()) else {
+                    self.push_system(
+                        "usage: /worktree new <name> [base]",
+                        "creates an isolated git worktree on branch morpheus/<name>",
+                        SystemTone::Warning,
+                    );
+                    return;
+                };
+                let base = rest.get(2).copied();
+                match morpheus_runtime::create_worktree(&self.dir, &self.state_dir, name, base) {
+                    Ok(wt) => {
+                        let tab = crate::sanitize_segment(&format!("wt-{name}"), "wt");
+                        let branch = wt.branch.clone().unwrap_or_else(|| format!("morpheus/{name}"));
+                        let path_display = wt.path.display().to_string();
+                        self.switch_workspace_dir(wt.path, tab);
+                        self.push_system(
+                            format!("worktree active: {branch}"),
+                            format!(
+                                "path   {path_display}\ntab    {}\n\nActive workspace switched. Use `/worktree switch main` to return.",
+                                self.tab
+                            ),
+                            SystemTone::Success,
+                        );
+                        self.role_toast = Some(format!("worktree {branch} active"));
+                    }
+                    Err(err) => self.push_system("worktree new failed", err.to_string(), SystemTone::Error),
+                }
+            }
+            "switch" | "use" | "cd" => {
+                let Some(target) = rest.get(1).copied().filter(|s| !s.trim().is_empty()) else {
+                    self.push_system(
+                        "usage: /worktree switch <name|main>",
+                        "run `/worktree` to list worktrees",
+                        SystemTone::Warning,
+                    );
+                    return;
+                };
+                match morpheus_runtime::resolve_worktree(&self.dir, target) {
+                    Ok(wt) => {
+                        let next_tab = if wt.is_main {
+                            "main".to_string()
+                        } else {
+                            crate::sanitize_segment(
+                                &format!("wt-{}", wt.path.file_name().and_then(|n| n.to_str()).unwrap_or(target)),
+                                "wt",
+                            )
+                        };
+                        let branch = wt.branch.clone().unwrap_or_else(|| "(detached)".into());
+                        let path_display = wt.path.display().to_string();
+                        self.switch_workspace_dir(wt.path, next_tab);
+                        self.push_system(
+                            format!("switched worktree: {branch}"),
+                            format!("path   {path_display}\ntab    {}", self.tab),
+                            SystemTone::Success,
+                        );
+                        self.role_toast = Some(format!("workspace -> {branch}"));
+                    }
+                    Err(err) => self.push_system("worktree switch", err.to_string(), SystemTone::Error),
+                }
+            }
+            "remove" | "rm" | "delete" => {
+                let Some(target) = rest.get(1).copied().filter(|s| !s.trim().is_empty()) else {
+                    self.push_system(
+                        "usage: /worktree remove <name> [--force]",
+                        "refuses dirty worktrees unless --force is passed",
+                        SystemTone::Warning,
+                    );
+                    return;
+                };
+                let force = rest.iter().skip(2).any(|a| *a == "--force" || *a == "-f");
+                // If currently standing inside the worktree being removed, step back to main first.
+                if let Ok(resolved) = morpheus_runtime::resolve_worktree(&self.dir, target) {
+                    let cur = std::fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone());
+                    let tgt = std::fs::canonicalize(&resolved.path).unwrap_or(resolved.path);
+                    if cur == tgt {
+                        if let Ok(main_wt) = morpheus_runtime::resolve_worktree(&self.dir, "main") {
+                            self.switch_workspace_dir(main_wt.path, "main".into());
+                        }
+                    }
+                }
+                match morpheus_runtime::remove_worktree(&self.dir, target, force) {
+                    Ok(removed) => {
+                        self.push_system(
+                            "worktree removed",
+                            format!("removed {}", removed.display()),
+                            SystemTone::Success,
+                        );
+                    }
+                    Err(err) => self.push_system("worktree remove failed", err.to_string(), SystemTone::Error),
+                }
+            }
+            other => {
+                self.push_system(
+                    format!("unknown /worktree subcommand: {other}"),
+                    "use /worktree [list|new <name> [base]|switch <name|main>|remove <name> [--force]]",
+                    SystemTone::Warning,
+                );
+            }
+        }
+    }
+
     fn handle_mcp(&mut self, rest: &[&str]) {
         let sub = rest.first().copied().unwrap_or("list");
         match sub {
@@ -6033,6 +6263,15 @@ impl TuiState {
             }
             "mcp" => {
                 self.handle_mcp(&rest);
+            }
+            "diff" => {
+                self.handle_diff(&rest);
+            }
+            "undo" => {
+                self.handle_undo(&rest);
+            }
+            "worktree" | "wt" => {
+                self.handle_worktree(&rest);
             }
             "copy" => {
                 let last_reply = self.entries.iter().rev().find_map(|e| match e {
@@ -7610,7 +7849,11 @@ impl TuiState {
         let active_cancel = Arc::clone(&self.active_cancel);
         let cli_session = Arc::clone(&self.cli_session);
 
+        let checkpoint_label = prompt.clone();
         std::thread::spawn(move || {
+            if !dry_run && permission != PermissionPosture::Reject {
+                let _ = morpheus_runtime::create_checkpoint(&dir, &tab, &checkpoint_label);
+            }
             let result = execute_worker(
                 &dir,
                 &state_dir,
@@ -10538,10 +10781,30 @@ fn render_entry(
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
+            let is_diff_card = title.starts_with("git diff");
             for line in body.lines() {
+                let style = if is_diff_card {
+                    if line.starts_with("diff --git ")
+                        || line.starts_with("index ")
+                        || line.starts_with("--- ")
+                        || line.starts_with("+++ ")
+                    {
+                        Style::default().fg(p.text).add_modifier(Modifier::BOLD)
+                    } else if line.starts_with("@@ ") {
+                        Style::default().fg(p.accent_alt)
+                    } else if line.starts_with('+') {
+                        Style::default().fg(p.success)
+                    } else if line.starts_with('-') {
+                        Style::default().fg(p.error)
+                    } else {
+                        Style::default().fg(p.text_dim)
+                    }
+                } else {
+                    Style::default().fg(p.text_dim)
+                };
                 lines.push(Line::from(vec![
                     Span::styled("▎ ", Style::default().fg(p.muted)),
-                    Span::styled(line.to_string(), Style::default().fg(p.text_dim)),
+                    Span::styled(line.to_string(), style),
                 ]));
             }
         }
