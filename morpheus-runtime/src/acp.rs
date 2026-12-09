@@ -26,6 +26,7 @@
 //! the ACP session alive, so every turn after the first reuses a warm process.
 
 use crate::error::{Result, RuntimeError};
+use crate::providers::ImagePart;
 use morpheus_core::ShapedMetrics;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -205,6 +206,7 @@ pub struct AcpSession {
     stderr: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,
     permission_requests: usize,
+    supports_images: bool,
 }
 
 impl AcpSession {
@@ -266,6 +268,7 @@ impl AcpSession {
             stderr: stderr_text,
             stderr_thread: Some(stderr_thread),
             permission_requests: 0,
+            supports_images: false,
         };
 
         session.send(&json!({
@@ -281,7 +284,8 @@ impl AcpSession {
                 },
             },
         }))?;
-        session.expect_response(INITIALIZE_ID, "initialize")?;
+        let init_response = session.expect_response(INITIALIZE_ID, "initialize")?;
+        session.supports_images = extract_supports_images(&init_response);
 
         let abs_cwd = absolute(cwd)?;
         session.send(&json!({
@@ -322,6 +326,11 @@ impl AcpSession {
         })
     }
 
+    /// Whether the ACP agent advertised `promptCapabilities.image == true` during `initialize`.
+    pub fn supports_images(&self) -> bool {
+        self.supports_images
+    }
+
     /// Run one prompt turn on the live session, invoking `on_event` for every
     /// structured live event as it arrives: assistant text, agent thoughts,
     /// and tool-call start/end markers.
@@ -331,7 +340,22 @@ impl AcpSession {
     ///
     /// Permission requests are answered with a cancelled outcome so a headless
     /// caller never hangs waiting for an operator that is not there.
-    pub fn prompt_events<F>(&mut self, prompt: &str, mut on_event: F) -> Result<String>
+    pub fn prompt_events<F>(&mut self, prompt: &str, on_event: F) -> Result<String>
+    where
+        F: FnMut(AcpEvent),
+    {
+        self.prompt_events_with_images(prompt, &[], on_event)
+    }
+
+    /// Run one multimodal prompt turn on the live session, attaching ACP
+    /// `{"type": "image", "data": ..., "mimeType": ...}` content blocks
+    /// alongside the prompt text.
+    pub fn prompt_events_with_images<F>(
+        &mut self,
+        prompt: &str,
+        images: &[ImagePart],
+        mut on_event: F,
+    ) -> Result<String>
     where
         F: FnMut(AcpEvent),
     {
@@ -339,13 +363,15 @@ impl AcpSession {
         self.next_id += 1;
         self.permission_requests = 0;
 
+        let blocks = build_acp_prompt_blocks(prompt, images);
+
         self.send(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "session/prompt",
             "params": {
                 "sessionId": self.session_id,
-                "prompt": [{"type": "text", "text": prompt}],
+                "prompt": blocks,
             },
         }))?;
 
@@ -701,6 +727,40 @@ fn extract_session_id(response: &Value) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_supports_images(response: &Value) -> bool {
+    let Some(result) = response.get("result") else {
+        return false;
+    };
+    let caps = result
+        .get("agentCapabilities")
+        .or_else(|| result.get("agent_capabilities"));
+    let Some(caps) = caps else {
+        return false;
+    };
+    let prompt_caps = caps
+        .get("promptCapabilities")
+        .or_else(|| caps.get("prompt_capabilities"));
+    prompt_caps
+        .and_then(|pc| pc.get("image"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn build_acp_prompt_blocks(prompt: &str, images: &[ImagePart]) -> Vec<Value> {
+    let mut blocks = Vec::with_capacity(images.len() + 1);
+    if !prompt.is_empty() || images.is_empty() {
+        blocks.push(json!({"type": "text", "text": prompt}));
+    }
+    for image in images {
+        blocks.push(json!({
+            "type": "image",
+            "data": image.base64_data,
+            "mimeType": image.media_type,
+        }));
+    }
+    blocks
 }
 
 /// The text of one streaming update, across the shapes seen in the wild:
@@ -1780,5 +1840,34 @@ for raw in sys.stdin:
         // The refused path never spawns the script, so no session exists.
         assert!(!dir.join("permission_ack").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_image_capabilities_and_prompt_blocks_match_spec() {
+        let init = json!({
+            "result": {
+                "agentCapabilities": {
+                    "promptCapabilities": {"image": true, "audio": false}
+                }
+            }
+        });
+        assert!(extract_supports_images(&init));
+        assert!(!extract_supports_images(&json!({"result": {}})));
+
+        let img = ImagePart::new("image/png", "iVBORw0KGgo=");
+        let blocks = build_acp_prompt_blocks("what is this?", std::slice::from_ref(&img));
+        assert_eq!(
+            blocks,
+            vec![
+                json!({"type": "text", "text": "what is this?"}),
+                json!({"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}),
+            ]
+        );
+
+        let image_only = build_acp_prompt_blocks("", &[img]);
+        assert_eq!(
+            image_only,
+            vec![json!({"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"})]
+        );
     }
 }

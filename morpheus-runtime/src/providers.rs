@@ -95,6 +95,60 @@ pub struct ImagePart {
     pub handle: Option<String>,
 }
 
+/// Maximum size (20 MiB) accepted when loading an image attachment from disk or clipboard.
+pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+/// Standard RFC 4648 base64 encoder with `=` padding.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Identify an image's MIME type from its magic header bytes.
+pub fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Map an image MIME type to a canonical file extension.
+pub fn image_extension_for_mime(media_type: &str) -> &'static str {
+    match media_type.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    }
+}
+
 impl ImagePart {
     pub fn new(media_type: impl Into<String>, base64_data: impl Into<String>) -> Self {
         Self {
@@ -102,6 +156,36 @@ impl ImagePart {
             base64_data: base64_data.into(),
             handle: None,
         }
+    }
+
+    /// Encode raw image bytes into a base64 [`ImagePart`].
+    pub fn from_bytes(media_type: impl Into<String>, bytes: &[u8]) -> Self {
+        Self::new(media_type, encode_base64(bytes))
+    }
+
+    /// Load an image file from disk, verify its magic header, and base64-encode it.
+    pub fn from_path(path: &std::path::Path) -> Result<Self> {
+        let meta = std::fs::metadata(path).map_err(|e| {
+            RuntimeError::Adapter(format!("cannot read image {}: {e}", path.display()))
+        })?;
+        if meta.len() as usize > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(RuntimeError::Adapter(format!(
+                "image {} is {} bytes (max {} bytes)",
+                path.display(),
+                meta.len(),
+                MAX_IMAGE_ATTACHMENT_BYTES
+            )));
+        }
+        let bytes = std::fs::read(path).map_err(|e| {
+            RuntimeError::Adapter(format!("cannot read image {}: {e}", path.display()))
+        })?;
+        let media_type = detect_image_media_type(&bytes).ok_or_else(|| {
+            RuntimeError::Adapter(format!(
+                "unsupported or unrecognized image format: {}",
+                path.display()
+            ))
+        })?;
+        Ok(Self::from_bytes(media_type, &bytes))
     }
 }
 
@@ -1165,5 +1249,24 @@ mod tests {
         assert_eq!(provider.call_count(), 2);
         assert_eq!(provider.remaining(), 0);
         assert!(provider.complete(&request()).is_err());
+    }
+
+    #[test]
+    fn encode_base64_and_image_magic_detection_match_rfc_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+
+        assert_eq!(detect_image_media_type(b"\x89PNG\r\n\x1a\nxxxx"), Some("image/png"));
+        assert_eq!(detect_image_media_type(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(detect_image_media_type(b"GIF89a..."), Some("image/gif"));
+        assert_eq!(detect_image_media_type(b"RIFF\x00\x00\x00\x00WEBP"), Some("image/webp"));
+        assert_eq!(detect_image_media_type(b"plain text"), None);
+
+        let part = ImagePart::from_bytes("image/png", b"foo");
+        assert_eq!(part.media_type, "image/png");
+        assert_eq!(part.base64_data, "Zm9v");
     }
 }

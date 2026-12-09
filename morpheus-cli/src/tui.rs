@@ -31,8 +31,9 @@ use morpheus_runtime::sessions::{
     discover_resumable_sessions_streaming, resume_foreign_session, ResumableSession, SessionSource,
 };
 use morpheus_runtime::{
-    adapter_for, AcpEvent, AcpSession, MorpheusEngine, RowKind, RuntimeError, ShapeAccounting,
-    HARNESS_REGISTRY,
+    adapter_for, detect_image_media_type, encode_base64, image_extension_for_mime, AcpEvent,
+    AcpSession, ImagePart, MorpheusEngine, RowKind, RuntimeError, ShapeAccounting,
+    HARNESS_REGISTRY, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -58,6 +59,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/tree", "browse turns & saved branches; rewind or switch branches"),
     ("/compact", "[focus]  compact context & reset warm session to free tokens"),
     ("/copy", "copy last assistant reply to clipboard"),
+    ("/image", "[path|clear]  attach an image file (or press Ctrl+V to paste from clipboard)"),
     ("/export", "[path]  export conversation transcript to Markdown"),
     ("/name", "<name>  rename the current session tab"),
     ("/settings", "interactive TUI settings editor"),
@@ -833,6 +835,28 @@ struct PastedBlock {
     content: String,
 }
 
+#[derive(Debug, Clone)]
+struct AttachedImage {
+    tag: String,
+    path: PathBuf,
+    media_type: String,
+    base64_data: String,
+    bytes: usize,
+}
+
+impl AttachedImage {
+    fn to_image_part(&self) -> ImagePart {
+        ImagePart::new(&self.media_type, &self.base64_data)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct QueuedPrompt {
+    display: String,
+    text: String,
+    images: Vec<AttachedImage>,
+}
+
 struct TuiState {
     dir: PathBuf,
     state_dir: PathBuf,
@@ -878,7 +902,7 @@ struct TuiState {
     mark: MarkState,
     entries: Vec<EntryKind>,
     rendered_entries: Vec<Vec<Line<'static>>>,
-    queued_prompts: VecDeque<String>,
+    queued_prompts: VecDeque<QueuedPrompt>,
     live_tools: Vec<ToolPill>,
     live_text: String,
     live_thought: String,
@@ -889,9 +913,12 @@ struct TuiState {
     cursor: usize,
     pasted_blocks: Vec<PastedBlock>,
     next_paste_id: usize,
+    attached_images: Vec<AttachedImage>,
+    next_image_id: usize,
     history: Vec<String>,
     history_idx: Option<usize>,
     last_prompt: Option<String>,
+    last_prompt_images: Vec<AttachedImage>,
     scroll: u16,
     auto_scroll: bool,
     busy_since: Option<Instant>,
@@ -1063,9 +1090,12 @@ impl TuiState {
             cursor: 0,
             pasted_blocks: Vec::new(),
             next_paste_id: 1,
+            attached_images: Vec::new(),
+            next_image_id: 1,
             history: Vec::new(),
             history_idx: None,
             last_prompt: None,
+            last_prompt_images: Vec::new(),
             scroll: 0,
             auto_scroll: true,
             busy_since: None,
@@ -1273,6 +1303,23 @@ impl TuiState {
 
     fn handle_paste(&mut self, raw: String) {
         let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        if let Some(paths) = extract_pasted_image_paths(&normalized, &self.dir) {
+            let mut attached_any = false;
+            let mut last_err = None;
+            for path in paths {
+                match self.attach_image_from_path(&path) {
+                    Ok(()) => attached_any = true,
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            if attached_any {
+                return;
+            }
+            if let Some(err) = last_err {
+                self.role_toast = Some(err);
+                return;
+            }
+        }
         let line_count = normalized.lines().count();
         if line_count > 10 || normalized.chars().count() > 600 {
             let id = self.next_paste_id;
@@ -1286,6 +1333,104 @@ impl TuiState {
         } else {
             self.insert_str(&normalized);
         }
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        match read_clipboard_image() {
+            Ok(Some((media_type, bytes))) => {
+                match persist_clipboard_image(&self.state_dir, &media_type, &bytes) {
+                    Ok(path) => {
+                        self.attach_image_bytes(media_type, bytes, path);
+                    }
+                    Err(err) => {
+                        self.role_toast = Some(format!("clipboard image error: {err}"));
+                    }
+                }
+                return;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if let Some(text) = read_clipboard_text() {
+                    if !text.is_empty() {
+                        self.handle_paste(text);
+                        return;
+                    }
+                }
+                self.role_toast = Some(err);
+                return;
+            }
+        }
+
+        if let Some(text) = read_clipboard_text() {
+            if !text.is_empty() {
+                self.handle_paste(text);
+                return;
+            }
+        }
+        self.role_toast = Some("clipboard is empty (copy an image or text, or drag an image file)".into());
+    }
+
+    fn attach_image_bytes(&mut self, media_type: String, bytes: Vec<u8>, path: PathBuf) {
+        let id = self.next_image_id;
+        self.next_image_id += 1;
+        let ext = image_extension_for_mime(&media_type);
+        let size_label = format_image_bytes(bytes.len());
+        let tag = format!("[image #{id} · {ext} · {size_label}]");
+        let base64_data = encode_base64(&bytes);
+        let byte_len = bytes.len();
+        self.attached_images.push(AttachedImage {
+            tag: tag.clone(),
+            path,
+            media_type,
+            base64_data,
+            bytes: byte_len,
+        });
+        let needs_leading_space = self.cursor > 0
+            && self.input[..self.cursor]
+                .chars()
+                .last()
+                .is_some_and(|c| !c.is_whitespace());
+        if needs_leading_space {
+            self.insert_str(" ");
+        }
+        self.insert_str(&tag);
+        self.insert_str(" ");
+        self.role_toast = Some(format!("attached image #{id} ({ext} · {size_label})"));
+    }
+
+    fn attach_image_from_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("cannot read image {}: {e}", path.display()))?;
+        if meta.len() as usize > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(format!(
+                "image {} is too large ({} > {} max)",
+                path.display(),
+                format_image_bytes(meta.len() as usize),
+                format_image_bytes(MAX_IMAGE_ATTACHMENT_BYTES),
+            ));
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("cannot read image {}: {e}", path.display()))?;
+        let Some(media_type) = detect_image_media_type(&bytes) else {
+            return Err(format!(
+                "not a supported image (png/jpg/webp/gif): {}",
+                path.display()
+            ));
+        };
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.attach_image_bytes(media_type.to_string(), bytes, canonical);
+        Ok(())
+    }
+
+    fn extract_attached_images(&mut self, mut text: String) -> (String, Vec<AttachedImage>) {
+        let mut active = Vec::new();
+        for img in self.attached_images.drain(..) {
+            if text.contains(&img.tag) {
+                text = text.replacen(&img.tag, "", 1);
+                active.push(img);
+            }
+        }
+        (text.trim().to_string(), active)
     }
 
     fn expand_pasted_blocks(&mut self, mut text: String) -> String {
@@ -1463,7 +1608,8 @@ impl TuiState {
             ),
             SystemTone::Warning,
         );
-        self.dispatch_prompt(prompt);
+        let images = self.last_prompt_images.clone();
+        self.dispatch_prompt_with_images(prompt.clone(), prompt, images);
         true
     }
 
@@ -1820,7 +1966,11 @@ impl TuiState {
             if !failovered {
                 if let Some(next_prompt) = self.queued_prompts.pop_front() {
                     self.failover_used_for_turn = false;
-                    self.dispatch_prompt(next_prompt);
+                    self.dispatch_prompt_with_images(
+                        next_prompt.display,
+                        next_prompt.text,
+                        next_prompt.images,
+                    );
                 }
             }
         } else if disconnected {
@@ -1840,24 +1990,36 @@ impl TuiState {
             return;
         }
         let raw = self.expand_pasted_blocks(raw_display.clone());
-        self.history.push(raw_display);
+        let (clean_prompt, images) = self.extract_attached_images(raw.clone());
+        self.history.push(raw_display.clone());
         self.history_idx = None;
         self.input.clear();
         self.cursor = 0;
 
-        if let Some(cmd) = raw.strip_prefix('/') {
-            self.handle_slash(cmd);
-        } else if let Some(shell_cmd) = raw.strip_prefix('!') {
-            self.run_shell_passthrough(shell_cmd.trim());
-        } else if self.is_busy() {
-            self.queued_prompts.push_back(raw);
+        if images.is_empty() {
+            if let Some(cmd) = raw.strip_prefix('/') {
+                self.handle_slash(cmd);
+                return;
+            }
+            if let Some(shell_cmd) = raw.strip_prefix('!') {
+                self.run_shell_passthrough(shell_cmd.trim());
+                return;
+            }
+        }
+
+        if self.is_busy() {
+            self.queued_prompts.push_back(QueuedPrompt {
+                display: raw_display,
+                text: clean_prompt,
+                images,
+            });
             self.role_toast = Some(format!(
                 "queued ({}) · will dispatch automatically when current turn finishes",
                 self.queued_prompts.len()
             ));
         } else {
             self.failover_used_for_turn = false;
-            self.dispatch_prompt(raw);
+            self.dispatch_prompt_with_images(raw_display, clean_prompt, images);
         }
     }
 
@@ -1885,6 +2047,8 @@ impl TuiState {
                 self.clear_entries();
                 self.resumed_context = None;
                 self.last_prompt = None;
+                self.last_prompt_images.clear();
+                self.attached_images.clear();
                 self.queued_prompts.clear();
                 self.reset_cli_session();
                 if let Ok(mut guard) = self.warm_acp.lock() {
@@ -2108,6 +2272,37 @@ impl TuiState {
                     Err(err) => {
                         self.push_system("copy failed", err, SystemTone::Error);
                     }
+                }
+            }
+            "image" | "attach" => {
+                let arg = rest.join(" ");
+                let trimmed = arg.trim();
+                if trimmed.is_empty() {
+                    self.push_system(
+                        "attach image",
+                        "Press Ctrl+V (or Alt+V) to paste an image directly from the clipboard,\ndrag-and-drop an image file into the terminal, or run:\n  /image <path>   attach a PNG/JPG/WebP/GIF file\n  /image clear    clear pending attached images",
+                        SystemTone::Accent,
+                    );
+                    return;
+                }
+                if trimmed.eq_ignore_ascii_case("clear") {
+                    for img in self.attached_images.drain(..) {
+                        self.input = self.input.replace(&img.tag, "");
+                    }
+                    self.cursor = self.cursor.min(self.input.len());
+                    self.role_toast = Some("cleared attached images".into());
+                    return;
+                }
+                let Some(path) = resolve_user_path(trimmed, &self.dir) else {
+                    self.push_system(
+                        "attach image failed",
+                        format!("file not found: {trimmed}"),
+                        SystemTone::Error,
+                    );
+                    return;
+                };
+                if let Err(err) = self.attach_image_from_path(&path) {
+                    self.push_system("attach image failed", err, SystemTone::Error);
                 }
             }
             "export" => {
@@ -2774,7 +2969,11 @@ impl TuiState {
                 if self.harness_commands.iter().any(|(name, _)| name == other) {
                     let passthrough = format!("/{raw}");
                     if self.is_busy() {
-                        self.queued_prompts.push_back(passthrough);
+                        self.queued_prompts.push_back(QueuedPrompt {
+                            display: passthrough.clone(),
+                            text: passthrough,
+                            images: Vec::new(),
+                        });
                         self.role_toast = Some(format!(
                             "queued ({}) · /{other} -> {}",
                             self.queued_prompts.len(),
@@ -3081,10 +3280,18 @@ impl TuiState {
     }
 
     fn dispatch_prompt(&mut self, prompt: String) {
+        self.dispatch_prompt_with_images(prompt.clone(), prompt, Vec::new());
+    }
+
+    fn dispatch_prompt_with_images(
+        &mut self,
+        display: String,
+        prompt: String,
+        images: Vec<AttachedImage>,
+    ) {
         self.last_prompt = Some(prompt.clone());
-        self.push_entry(EntryKind::User {
-            text: prompt.clone(),
-        });
+        self.last_prompt_images = images.clone();
+        self.push_entry(EntryKind::User { text: display });
         let mut effective_prompt = if let Some(ctx) = self.resumed_context.take() {
             format!("{ctx}{prompt}")
         } else {
@@ -3157,6 +3364,7 @@ impl TuiState {
                 dry_run,
                 fuel,
                 &effective_prompt,
+                &images,
                 warm_acp,
                 cli_session,
                 tx.clone(),
@@ -3183,6 +3391,7 @@ fn execute_worker(
     dry_run: bool,
     current_fuel: u64,
     prompt: &str,
+    images: &[AttachedImage],
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     cli_session: Arc<Mutex<Option<(String, String)>>>,
     tx: Sender<WorkerMsg>,
@@ -3264,23 +3473,28 @@ fn execute_worker(
         Err(e) => return WorkerResult::Error(e.to_string()),
     };
 
+    let image_parts: Vec<ImagePart> = images.iter().map(AttachedImage::to_image_part).collect();
+    let image_bytes_total: u64 = images.iter().map(|i| i.bytes as u64).sum();
+
     if spec.name == "morpheus" {
         if dry_run {
             let mut preview_ctx = ctx.clone();
             preview_ctx.remaining_fuel = grant.max_fuel;
-            let preview_req = BuiltinLoopRequest::new(&profile, preview_ctx.clone(), grant, prompt);
+            let preview_req = BuiltinLoopRequest::new(&profile, preview_ctx.clone(), grant, prompt)
+                .with_images(image_parts.clone());
             match preview_builtin_turn(&engine, preview_req) {
                 Ok(preview) => {
                     return WorkerResult::DryRun {
                         title: "dry-run · morpheus (built-in)".into(),
                         body: format!(
-                            "provider  {}\nmodel     {} ({})\nfreehand  {}\ntools     {} ({})\nprefix    {} tokens · {} bytes\nfuel      {} -> {}",
+                            "provider  {}\nmodel     {} ({})\nfreehand  {}\ntools     {} ({})\nimages    {}\nprefix    {} tokens · {} bytes\nfuel      {} -> {}",
                             ctx.provider,
                             ctx.model,
                             theme::model_tier_label(ctx.tier),
                             if ctx.policy.freehand == FreehandMode::On { "on" } else { "off" },
                             preview.tools.join(", "),
                             preview.tools_count,
+                            image_parts.len(),
                             preview.metrics.output_prefix_tokens,
                             preview.prefix_bytes,
                             preview_ctx.remaining_fuel,
@@ -3300,7 +3514,8 @@ fn execute_worker(
             Ok(p) => p,
             Err(e) => return WorkerResult::Error(e.to_string()),
         };
-        let req = BuiltinLoopRequest::new(&profile, ctx.clone(), grant, prompt);
+        let req = BuiltinLoopRequest::new(&profile, ctx.clone(), grant, prompt)
+            .with_images(image_parts);
         let mut sink = ChannelSink { tx };
         let started = Instant::now();
         match run_builtin_loop(&engine, req, provider.as_ref(), &mut sink) {
@@ -3373,12 +3588,18 @@ fn execute_worker(
 
     // Warm persistent ACP path for `reasonix` and `agy` (0ms cold spawn after turn 1 + live streaming!).
     if matches!(spec.name, "reasonix" | "agy") {
+        let mut hash_buf = prompt.as_bytes().to_vec();
+        for img in images {
+            hash_buf.extend_from_slice(img.media_type.as_bytes());
+            hash_buf.extend_from_slice(img.base64_data.as_bytes());
+        }
+        let total_prefix_bytes = (prompt.len() as u64).saturating_add(image_bytes_total);
         let shape = ShapeAccounting {
-            prefix_bytes: prompt.len() as u64,
+            prefix_bytes: total_prefix_bytes,
             prefix_tokens: ctx.input_prefix_tokens,
             tools_count: allowed_tools.len() as u64,
             tools_bytes: allowed_tools.iter().map(|t| t.len() as u64).sum(),
-            request_sha256: morpheus_runtime::sha256_hex(prompt.as_bytes()),
+            request_sha256: morpheus_runtime::sha256_hex(&hash_buf),
         };
         let metrics = match engine.gate_sight(&ctx, grant, spec.name, shape, Vec::new()) {
             Ok(m) => m,
@@ -3441,7 +3662,13 @@ fn execute_worker(
         }
         let stream_tx = tx.clone();
         let _ = tx.send(WorkerMsg::Status(format!("{} thinking…", spec.name)));
-        match warm.session.prompt_events(prompt, |ev| match ev {
+        let (acp_prompt, acp_images): (String, &[ImagePart]) =
+            if !image_parts.is_empty() && !warm.session.supports_images() {
+                (append_image_file_refs(prompt, images), &[])
+            } else {
+                (prompt.to_string(), &image_parts)
+            };
+        match warm.session.prompt_events_with_images(&acp_prompt, acp_images, |ev| match ev {
             AcpEvent::Text(chunk) => {
                 let _ = stream_tx.send(WorkerMsg::TextChunk(chunk));
             }
@@ -3512,12 +3739,13 @@ fn execute_worker(
     let stream_tx = tx.clone();
     let sid_store = Arc::clone(&cli_session);
     let harness_owned = spec.name.to_string();
+    let cli_prompt = append_image_file_refs(prompt, images);
     let _ = tx.send(WorkerMsg::Status(format!("running {}…", spec.name)));
     match engine.run_native_cli_streaming(
         &ctx,
         grant,
         spec.name,
-        prompt,
+        &cli_prompt,
         &allowed_tools,
         dir,
         existing_sid.as_deref(),
@@ -3769,6 +3997,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.delete_word_back();
                 return;
             }
+            KeyCode::Char('v') | KeyCode::Char('V') => {
+                state.paste_from_clipboard();
+                return;
+            }
             KeyCode::Left => {
                 state.move_word_left();
                 return;
@@ -3795,6 +4027,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.delete_word_back();
                 return;
             }
+            KeyCode::Char('v') | KeyCode::Char('V') => {
+                state.paste_from_clipboard();
+                return;
+            }
             _ => {}
         }
     }
@@ -3816,9 +4052,11 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.push_system("cancelled", "detached active request", SystemTone::Warning);
             } else if state.role_toast.is_some() {
                 state.role_toast = None;
-            } else if !state.input.is_empty() {
+            } else if !state.input.is_empty() || !state.attached_images.is_empty() {
                 state.input.clear();
                 state.cursor = 0;
+                state.attached_images.clear();
+                state.pasted_blocks.clear();
             }
         }
         KeyCode::Enter => {
@@ -4784,7 +5022,7 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
     } else if state.dry_run {
         " [DRY-RUN] Enter preview · Ctrl+P models · Ctrl+I inspector · /dry-run · /theme · Ctrl+C quit"
     } else {
-        " Enter send · Tab role · !cmd shell · Ctrl+P models · Ctrl+I xray · Ctrl+Z suspend · Ctrl+C quit"
+        " Enter send · Ctrl+V image · Tab role · !cmd shell · Ctrl+P models · Ctrl+I xray · Ctrl+C quit"
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -5471,6 +5709,381 @@ fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
         }
     }
     Err("no clipboard tool found (install wl-copy, xclip, or xsel)".into())
+}
+
+const CLIPBOARD_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+fn pick_supported_image_mime(types_output: &str) -> Option<&'static str> {
+    let offered: Vec<&str> = types_output.lines().map(str::trim).collect();
+    CLIPBOARD_IMAGE_MIMES
+        .iter()
+        .copied()
+        .find(|mime| offered.iter().any(|o| o.eq_ignore_ascii_case(mime)))
+}
+
+fn try_wl_paste_image() -> Result<Option<(String, Vec<u8>)>, bool> {
+    let Ok(list) = Command::new("wl-paste")
+        .arg("--list-types")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Err(false);
+    };
+    if !list.status.success() {
+        return Ok(None);
+    }
+    let offered = String::from_utf8_lossy(&list.stdout);
+    let Some(mime) = pick_supported_image_mime(&offered) else {
+        return Ok(None);
+    };
+    let Ok(data) = Command::new("wl-paste")
+        .args(["--type", mime])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Ok(None);
+    };
+    if !data.status.success() || data.stdout.is_empty() {
+        return Ok(None);
+    }
+    let actual_mime = detect_image_media_type(&data.stdout).unwrap_or(mime);
+    Ok(Some((actual_mime.to_string(), data.stdout)))
+}
+
+fn try_xclip_image() -> Result<Option<(String, Vec<u8>)>, bool> {
+    let Ok(list) = Command::new("xclip")
+        .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Err(false);
+    };
+    if !list.status.success() {
+        return Ok(None);
+    }
+    let offered = String::from_utf8_lossy(&list.stdout);
+    let Some(mime) = pick_supported_image_mime(&offered) else {
+        return Ok(None);
+    };
+    let Ok(data) = Command::new("xclip")
+        .args(["-selection", "clipboard", "-t", mime, "-o"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Ok(None);
+    };
+    if !data.status.success() || data.stdout.is_empty() {
+        return Ok(None);
+    }
+    let actual_mime = detect_image_media_type(&data.stdout).unwrap_or(mime);
+    Ok(Some((actual_mime.to_string(), data.stdout)))
+}
+
+fn try_pngpaste_image() -> Result<Option<(String, Vec<u8>)>, bool> {
+    let Ok(data) = Command::new("pngpaste")
+        .arg("-")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Err(false);
+    };
+    if !data.status.success() || data.stdout.is_empty() {
+        return Ok(None);
+    }
+    let Some(mime) = detect_image_media_type(&data.stdout) else {
+        return Ok(None);
+    };
+    Ok(Some((mime.to_string(), data.stdout)))
+}
+
+type ClipboardImageAttempt = fn() -> Result<Option<(String, Vec<u8>)>, bool>;
+
+fn read_clipboard_image() -> Result<Option<(String, Vec<u8>)>, String> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let mut any_tool_found = false;
+
+    let attempts: [ClipboardImageAttempt; 3] = if wayland {
+        [try_wl_paste_image, try_xclip_image, try_pngpaste_image]
+    } else {
+        [try_xclip_image, try_wl_paste_image, try_pngpaste_image]
+    };
+
+    for attempt in attempts {
+        match attempt() {
+            Ok(Some((mime, bytes))) => {
+                if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+                    return Err(format!(
+                        "clipboard image is too large ({} > {} max)",
+                        format_image_bytes(bytes.len()),
+                        format_image_bytes(MAX_IMAGE_ATTACHMENT_BYTES),
+                    ));
+                }
+                return Ok(Some((mime, bytes)));
+            }
+            Ok(None) => {
+                any_tool_found = true;
+            }
+            Err(_) => {}
+        }
+    }
+
+    if any_tool_found {
+        Ok(None)
+    } else {
+        Err("no clipboard image tool found (install wl-clipboard, xclip, or pngpaste)".into())
+    }
+}
+
+fn read_clipboard_text() -> Option<String> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let commands: &[(&str, &[&str])] = if wayland {
+        &[
+            ("wl-paste", &["--no-newline", "--type", "text/plain"]),
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+            ("pbpaste", &[]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+            ("wl-paste", &["--no-newline"]),
+            ("pbpaste", &[]),
+        ]
+    };
+    for (cmd, args) in commands {
+        if let Ok(out) = Command::new(cmd)
+            .args(*args)
+            .stdin(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(text) = String::from_utf8(out.stdout) {
+                    if !text.is_empty() {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn persist_clipboard_image(
+    state_dir: &std::path::Path,
+    media_type: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let dir = state_dir.join("attachments");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create attachments dir {}: {e}", dir.display()))?;
+    let hash = morpheus_runtime::sha256_hex(bytes);
+    let short = &hash[..hash.len().min(16)];
+    let ext = image_extension_for_mime(media_type);
+    let path = dir.join(format!("clip-{short}.{ext}"));
+    if !path.exists() {
+        std::fs::write(&path, bytes)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    Ok(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+fn format_image_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn unescape_shell_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            || (trimmed.starts_with('"') && trimmed.ends_with('"')))
+    {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+        return percent_decode_uri_path(path_part);
+    }
+    // Unescape backslash-escaped spaces/chars from terminal drag-and-drop.
+    let mut out = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn resolve_user_path(raw: &str, cwd: &std::path::Path) -> Option<PathBuf> {
+    let cleaned = unescape_shell_path(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let expanded = if let Some(rest) = cleaned.strip_prefix("~/") {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(rest))
+            .unwrap_or_else(|| PathBuf::from(&cleaned))
+    } else {
+        let p = PathBuf::from(&cleaned);
+        if p.is_absolute() { p } else { cwd.join(p) }
+    };
+    if expanded.is_file() {
+        Some(expanded)
+    } else {
+        None
+    }
+}
+
+fn has_image_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn split_dragged_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in raw.chars() {
+        if escaped {
+            current.push('\\');
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            current.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' | '"' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn extract_pasted_image_paths(raw: &str, cwd: &std::path::Path) -> Option<Vec<PathBuf>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // First try treating the whole trimmed string as one path (handles unescaped spaces).
+    if !trimmed.contains('\n') {
+        if let Some(path) = resolve_user_path(trimmed, cwd) {
+            if has_image_extension(&path) {
+                return Some(vec![path]);
+            }
+        }
+    }
+    // Next try newline-separated paths (e.g. file manager copy / text/uri-list).
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.len() > 1 {
+        let mut paths = Vec::with_capacity(lines.len());
+        let mut all_images = true;
+        for line in &lines {
+            if let Some(path) = resolve_user_path(line, cwd) {
+                if has_image_extension(&path) {
+                    paths.push(path);
+                    continue;
+                }
+            }
+            all_images = false;
+            break;
+        }
+        if all_images && !paths.is_empty() {
+            return Some(paths);
+        }
+    }
+    // Finally try shell-tokenized multi-file drag-and-drop on a single line.
+    let tokens = split_dragged_tokens(trimmed);
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut paths = Vec::with_capacity(tokens.len());
+    for token in &tokens {
+        let path = resolve_user_path(token, cwd)?;
+        if !has_image_extension(&path) {
+            return None;
+        }
+        paths.push(path);
+    }
+    Some(paths)
+}
+
+fn append_image_file_refs(prompt: &str, images: &[AttachedImage]) -> String {
+    if images.is_empty() {
+        return prompt.to_string();
+    }
+    let refs: Vec<String> = images
+        .iter()
+        .map(|img| format!("[Attached image: {}]", img.path.display()))
+        .collect();
+    if prompt.trim().is_empty() {
+        refs.join("\n")
+    } else {
+        format!("{}\n\n{}", prompt.trim_end(), refs.join("\n"))
+    }
 }
 
 fn export_transcript_markdown(
@@ -6718,5 +7331,69 @@ mod tests {
             classify_harness_failure("Here is your refactored Rust function.", false),
             None
         );
+    }
+
+    #[test]
+    fn pasted_image_paths_and_clipboard_persistence_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "morpheus-tui-img-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+        let shot = dir.join("my screenshot.png");
+        let second = dir.join("diagram.webp");
+        let txt = dir.join("notes.txt");
+        std::fs::write(&shot, png_bytes).unwrap();
+        std::fs::write(&second, b"RIFF\x00\x00\x00\x00WEBPdata").unwrap();
+        std::fs::write(&txt, b"hello").unwrap();
+
+        // Quoted, file:// URI with %20, escaped spaces, and multi-line paste all resolve.
+        let quoted = format!("'{}'", shot.display());
+        assert_eq!(
+            extract_pasted_image_paths(&quoted, &dir),
+            Some(vec![shot.clone()])
+        );
+        let uri = format!(
+            "file://{}",
+            shot.display().to_string().replace(' ', "%20")
+        );
+        assert_eq!(
+            extract_pasted_image_paths(&uri, &dir),
+            Some(vec![shot.clone()])
+        );
+        let multi = format!("{}\n{}", shot.display(), second.display());
+        assert_eq!(
+            extract_pasted_image_paths(&multi, &dir),
+            Some(vec![shot.clone(), second.clone()])
+        );
+        // Non-image files are ignored so normal text/path pasting is untouched.
+        assert_eq!(
+            extract_pasted_image_paths(&txt.display().to_string(), &dir),
+            None
+        );
+
+        // Clipboard persistence deduplicates by SHA-256 and formats refs cleanly.
+        let saved1 = persist_clipboard_image(&dir, "image/png", png_bytes).unwrap();
+        let saved2 = persist_clipboard_image(&dir, "image/png", png_bytes).unwrap();
+        assert_eq!(saved1, saved2);
+        assert_eq!(std::fs::read(&saved1).unwrap(), png_bytes);
+
+        let attached = AttachedImage {
+            tag: "[image #1 · png · 24 B]".into(),
+            path: saved1.clone(),
+            media_type: "image/png".into(),
+            base64_data: encode_base64(png_bytes),
+            bytes: png_bytes.len(),
+        };
+        let refs = append_image_file_refs("what is broken here?", &[attached]);
+        assert!(refs.contains("what is broken here?"));
+        assert!(refs.contains(&format!("[Attached image: {}]", saved1.display())));
+        assert_eq!(format_image_bytes(512), "512 B");
+        assert_eq!(format_image_bytes(2048), "2.0 KB");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

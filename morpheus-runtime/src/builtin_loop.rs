@@ -19,7 +19,7 @@ use crate::hash::sha256_hex;
 use crate::ledger::{ElidedRef, LedgerRow, ShapeAccounting};
 use crate::memory::MemoryStore;
 use crate::profiles::{RoleProfile, PROMPT_SECTIONS};
-use crate::providers::{Message, Provider, ProviderRequest};
+use crate::providers::{ImagePart, Message, Provider, ProviderRequest};
 use crate::tools::{active_tools, tool_names, ToolCall, ToolDefinition, ToolExecutor, ToolOutcome};
 use morpheus_core::{
     FreehandMode, Grant, ModelTier, PolicyAxes, ReceiptsMode, RefusalReason, ShapedMetrics,
@@ -107,6 +107,8 @@ pub struct BuiltinLoopRequest<'a> {
     pub grant: Grant,
     /// The verbatim user prompt. It is never rewritten.
     pub user_prompt: String,
+    /// Optional images attached to the user's opening prompt.
+    pub images: Vec<ImagePart>,
     pub max_output_tokens: u64,
     pub temperature: Option<f32>,
 }
@@ -123,9 +125,16 @@ impl<'a> BuiltinLoopRequest<'a> {
             ctx,
             grant,
             user_prompt: user_prompt.into(),
+            images: Vec::new(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             temperature: None,
         }
+    }
+
+    /// Attach images to the user's initial turn.
+    pub fn with_images(mut self, images: Vec<ImagePart>) -> Self {
+        self.images = images;
+        self
     }
 }
 
@@ -401,7 +410,7 @@ impl<'a> LoopState<'a> {
             active_tools: active,
             expanded_tools,
             executor,
-            messages: vec![Message::user_text(request.user_prompt)],
+            messages: vec![Message::user_text(request.user_prompt).with_images(request.images)],
             pending: PendingElision::empty(),
             elided_bytes: 0,
             turns: 0,
@@ -863,6 +872,25 @@ mod tests {
             b"already anchored"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_loop_request_with_images_attaches_images_to_opening_user_turn() {
+        let dir = crate::test_support::temp_dir("builtin-images-request");
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_img", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "inspect screenshot")
+            .with_images(vec![ImagePart::new("image/png", "iVBORw0KGgo=")]);
+        let preview = preview_builtin_turn(&engine, req).unwrap();
+        assert_eq!(preview.request.messages.len(), 1);
+        assert_eq!(preview.request.messages[0].images.len(), 1);
+        assert_eq!(preview.request.messages[0].images[0].media_type, "image/png");
+        assert_eq!(preview.request.messages[0].images[0].base64_data, "iVBORw0KGgo=");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
