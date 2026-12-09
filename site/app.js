@@ -586,6 +586,37 @@
     ctx.fillStyle = chestLight;
     ctx.fillRect(bx - 0.44 * S, by + 0.28 * S, 0.88 * S, 0.78 * S);
 
+    // Recessed FMAB Truth concentric Gate / Eye sigil dead-centered on the obsidian chest
+    // so it stays locked to the torso across every orbit angle (WebGL + WebGPU).
+    const gateX = bx;
+    const gateY = by + 0.525 * S;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(gateX, gateY - 0.162 * S);
+    ctx.quadraticCurveTo(gateX + 0.088 * S, gateY, gateX, gateY + 0.162 * S);
+    ctx.quadraticCurveTo(gateX - 0.088 * S, gateY, gateX, gateY - 0.162 * S);
+    ctx.closePath();
+    const gateFill = ctx.createRadialGradient(gateX, gateY, S * 0.006, gateX, gateY, S * 0.145);
+    gateFill.addColorStop(0.0, "rgba(18, 15, 32, 0.90)");
+    gateFill.addColorStop(0.45, "rgba(6, 5, 14, 0.88)");
+    gateFill.addColorStop(1.0, "rgba(2, 2, 5, 0.84)");
+    ctx.fillStyle = gateFill;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(196, 181, 253, 0.24)";
+    ctx.lineWidth = Math.max(1.1, 1.25 * f.dpr);
+    ctx.stroke();
+    ctx.clip();
+    for (let ri = 1; ri <= 5; ri++) {
+      ctx.beginPath();
+      ctx.arc(gateX, gateY, ri * 0.0175 * S, 0, Math.PI * 2);
+      ctx.strokeStyle = ri === 1
+        ? "rgba(231, 246, 59, 0.34)"
+        : `rgba(196, 181, 253, ${(0.24 - ri * 0.032).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.9, 1.05 * f.dpr);
+      ctx.stroke();
+    }
+    ctx.restore();
+
     // Seamless bottom & side dissolution into pure #000000 (eliminates any bottom cutoff seam!)
     const bottomMelt = ctx.createLinearGradient(bx, by + 0.52 * S, bx, by + 0.80 * S);
     bottomMelt.addColorStop(0.0, "rgba(0, 0, 0, 0.0)");
@@ -688,33 +719,6 @@
       ctx.fill();
       ctx.restore();
     }
-
-    // Recessed chest Truth Gate sigil on the front surface layer so it turns in 3D
-    // parallax alongside the eyes across both WebGL and WebGPU paths.
-    const gateX = fx;
-    const gateY = fy + 0.485 * S;
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(gateX, gateY - 0.112 * S);
-    ctx.quadraticCurveTo(gateX + 0.056 * S, gateY, gateX, gateY + 0.112 * S);
-    ctx.quadraticCurveTo(gateX - 0.056 * S, gateY, gateX, gateY - 0.112 * S);
-    ctx.closePath();
-    ctx.fillStyle = "rgba(2, 2, 5, 0.78)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(196, 181, 253, 0.18)";
-    ctx.lineWidth = Math.max(0.9, 1.0 * f.dpr);
-    ctx.stroke();
-    ctx.clip();
-    for (let ri = 1; ri <= 4; ri++) {
-      ctx.beginPath();
-      ctx.arc(gateX, gateY, ri * 0.0135 * S, 0, Math.PI * 2);
-      ctx.strokeStyle = ri === 1
-        ? "rgba(231, 246, 59, 0.25)"
-        : `rgba(196, 181, 253, ${(0.19 - ri * 0.03).toFixed(3)})`;
-      ctx.lineWidth = Math.max(0.8, 0.95 * f.dpr);
-      ctx.stroke();
-    }
-    ctx.restore();
   }
 
   // -----------------------------------------------------------------------
