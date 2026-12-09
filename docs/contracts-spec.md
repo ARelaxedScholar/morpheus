@@ -148,9 +148,10 @@ verified through its own gate — same pattern, separate implementation.
 Durable truth is separated from disposable search indexes so multi-machine
 operation stays conflict-free and deterministic:
 
-- **Per-host, per-tab append-only logs:** each machine and tab appends only to
-  `logs/<host>-<tab>.jsonl`. Because no two writers share a log file, local tabs
-  and remote Hermes instances never hit write contention or merge conflicts.
+- **Per-host, per-tab append-only logs:** each profile appends only to
+  `profiles/<profile>/logs/<host>-<tab>.jsonl`. Appends hold an exclusive file
+  lock, so tabs — even in different workspaces sharing the same `default`
+  profile — keep one valid hash chain instead of interleaving rows.
 - **Mark-promoted immutable cards:** only facts and skills backed by a passing
   deterministic Mark (Section 3) are promoted into `cards/<slug>.md` with YAML
   frontmatter (`handle`, `sha256`, `scope`, `mark_ref`, `summary`). No

@@ -78,7 +78,7 @@ morpheus
 |---|---|
 | Fuzzy-switch model across all harnesses | `Ctrl+P` or `/model` (`Tab` filters by harness) |
 | Start a fresh conversation tab (resets context & warm ACP) | `/new` (or `/new <name>`) |
-| Fork, browse, or rewind conversation branches | `/fork [name]`, `/tree` |
+| Fork, browse, or rewind conversation branches | `/fork [name]`, `/tree` (full history incl. resumed turns & tool calls) |
 | Compact context & reset warm session | `/compact [focus]` |
 | Copy last reply / export transcript / rename tab | `/copy`, `/export [path]`, `/name <name>` |
 | Interactive settings editor / harness auth login | `/settings`, `/login [harness]` |
@@ -101,7 +101,7 @@ morpheus
 Everything in the TUI also works scriptably (with `--json` support):
 
 ```sh
-morpheus init                                        # Create .morpheus/ and default role profiles
+morpheus init                                        # Write role profiles and open the isolated profile store
 morpheus status                                      # Show workspace, harnesses, roles, and ledger health
 morpheus run --harness morpheus --dry-run "check"    # Preview gated request without calling an API
 morpheus swap --from agy --to claude --intent "..."  # Seal a SHA-256 handoff packet between harnesses
@@ -109,13 +109,20 @@ morpheus verify cmd --task t1 --claim "tests" -- cargo test
 morpheus ledger verify                               # Verify the SHA-256 hash chain
 ```
 
+The TUI and CLI share one isolated profile store outside the repo:
+`$XDG_DATA_HOME/morpheus/profiles/<profile>/` (normally
+`~/.local/share/morpheus/profiles/<profile>/`). `MORPHEUS_PROFILE` wins, then
+the directory's `/profile` pin, then `default`. Role definitions and plugins
+still come from `<workspace>/profiles/*.toml` and
+`<workspace>/.morpheus/plugins/`.
+
 ---
 
 ## How Memory & Verification Work
 
-- **Tamper-evident log:** Every request, response, refusal, and verified checkpoint is appended to a SHA-256 hash-chained JSONL log (`.morpheus/ledger/`). Refusals are recorded as rows, never silently dropped.
-- **Verified checkpoints (not LLM opinions):** Knowledge cards in `.morpheus/cards/` (indexed with SQLite FTS5) can only be promoted after a real deterministic check passes (a command exit code, a content hash, or a Verus/Edelweiss proof). An LLM saying "looks good" does not count.
-- **Large output handles:** Large tool outputs can be stored as SHA-256 blobs under `.morpheus/receipts/` and recalled on demand instead of bloating your prompt.
+- **Tamper-evident log:** Every request, response, refusal, and verified checkpoint is appended to a SHA-256 hash-chained JSONL log under `profiles/<profile>/logs/`. Refusals are recorded as rows, never silently dropped.
+- **Verified checkpoints (not LLM opinions):** Knowledge cards under `profiles/<profile>/cards/` (indexed with SQLite FTS5) can only be promoted after a real deterministic check passes (a command exit code, a content hash, or a Verus/Edelweiss proof). An LLM saying "looks good" does not count.
+- **Large output handles:** Large tool outputs can be stored as SHA-256 blobs under `profiles/<profile>/handles/` and recalled on demand instead of bloating your prompt.
 - **Persistent preferences:** Your last harness, model, provider, role, theme, thinking effort, and `/naked` preference are saved to `~/.config/morpheus/prefs.json`.
 
 ---
