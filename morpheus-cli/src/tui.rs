@@ -1485,8 +1485,14 @@ impl TuiState {
 
                 let naked_note = if self.naked_mode && from != spec.name {
                     if let Some((dump, turns)) = self.build_full_context_dump(&from, spec.name) {
+                        let receipt_note = self
+                            .open_engine()
+                            .ok()
+                            .and_then(|e| e.memory().put_receipt(dump.as_bytes()).ok())
+                            .map(|h| format!(" · saved sha256:{}", theme::short_hash(&h.sha256)))
+                            .unwrap_or_default();
                         self.resumed_context = Some(dump);
-                        format!("\nnaked   full context queued ({turns} turns verbatim)")
+                        format!("\nnaked   full context queued ({turns} turns verbatim{receipt_note})")
                     } else {
                         String::new()
                     }
@@ -1937,8 +1943,14 @@ impl TuiState {
 
         let naked_note = if self.naked_mode && harness_changed {
             if let Some((dump, turns)) = self.build_full_context_dump(&from_harness, &choice.harness) {
+                let receipt_note = self
+                    .open_engine()
+                    .ok()
+                    .and_then(|e| e.memory().put_receipt(dump.as_bytes()).ok())
+                    .map(|h| format!(" · saved sha256:{}", theme::short_hash(&h.sha256)))
+                    .unwrap_or_default();
                 self.resumed_context = Some(dump);
-                format!("\nnaked   full context queued ({turns} turns verbatim)")
+                format!("\nnaked   full context queued ({turns} turns verbatim{receipt_note})")
             } else {
                 String::new()
             }
