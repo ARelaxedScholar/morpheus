@@ -343,19 +343,27 @@ impl SightLedger {
     }
 
     /// Append one row, assigning `seq` and the hash-chain link.
+    ///
+    /// Writers take an exclusive lock on the ledger file for the whole
+    /// read-head/seal/append sequence, and the serialized row plus its trailing
+    /// newline is written with a single `write_all`. This keeps the chain valid
+    /// even when several Morpheus processes share one profile state directory
+    /// (for example two unpinned TUI windows on the `default` profile).
     pub fn append(&self, row: LedgerRow) -> Result<LedgerRow> {
-        let (seq, prev) = match self.last_row()? {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        file.lock()?;
+        let (seq, prev) = match Self::read_last_row(&mut file)? {
             Some(last) => (last.seq + 1, last.row_sha256),
             None => (1, GENESIS_SHA256.to_string()),
         };
         let sealed = row.seal(seq, prev);
-        let line = serde_json::to_string(&sealed)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
+        let mut line = serde_json::to_vec(&sealed)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
         file.sync_all()?;
         Ok(sealed)
     }
@@ -365,11 +373,17 @@ impl SightLedger {
     /// The window starts at [`TAIL_WINDOW_BYTES`] and doubles until it reaches
     /// a newline boundary preceding the final row (or covers the whole file),
     /// so a single row larger than the window is still parsed faithfully.
+    /// Readers take a shared lock so a concurrent append is never observed
+    /// halfway through its row.
     pub fn last_row(&self) -> Result<Option<LedgerRow>> {
-        if !self.path.exists() {
+        let Some(mut file) = self.open_for_read()? else {
             return Ok(None);
-        }
-        let mut file = File::open(&self.path)?;
+        };
+        file.lock_shared()?;
+        Self::read_last_row(&mut file)
+    }
+
+    fn read_last_row(file: &mut File) -> Result<Option<LedgerRow>> {
         let len = file.metadata()?.len();
         if len == 0 {
             return Ok(None);
@@ -416,12 +430,18 @@ impl SightLedger {
         }
     }
 
-    /// Read every row in order.
+    /// Read every row in order, under a shared lock.
     pub fn rows(&self) -> Result<Vec<LedgerRow>> {
-        if !self.path.exists() {
+        let Some(mut file) = self.open_for_read()? else {
             return Ok(Vec::new());
-        }
-        let text = std::fs::read_to_string(&self.path)?;
+        };
+        file.lock_shared()?;
+        Self::read_rows(&mut file)
+    }
+
+    fn read_rows(file: &mut File) -> Result<Vec<LedgerRow>> {
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
         let mut rows = Vec::new();
         for (idx, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
@@ -433,6 +453,14 @@ impl SightLedger {
             rows.push(row);
         }
         Ok(rows)
+    }
+
+    fn open_for_read(&self) -> Result<Option<File>> {
+        match File::open(&self.path) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Verify the whole file: monotonic seq, previous-hash linkage, and the
@@ -534,6 +562,51 @@ mod tests {
         assert!(report.verified);
         assert_eq!(report.rows, 3);
         assert_eq!(report.head_sha256, third.row_sha256);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_appends_keep_one_valid_chain() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = crate::test_support::temp_dir("ledger-concurrent");
+        let writers = 8;
+        let barrier = Arc::new(Barrier::new(writers));
+        std::thread::scope(|scope| {
+            for writer in 0..writers {
+                let barrier = Arc::clone(&barrier);
+                let dir = dir.clone();
+                scope.spawn(move || {
+                    let ledger = SightLedger::open(&dir, "host-concurrent", "tab-1").unwrap();
+                    barrier.wait();
+                    for turn in 0..5 {
+                        ledger
+                            .append(sample_request_row(&format!("req_{writer}_{turn}")))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        // Every row from every writer must be present exactly once, in a single
+        // unbroken chain, with no interleaved or partially written lines.
+        let ledger = SightLedger::open(&dir, "host-concurrent", "tab-1").unwrap();
+        let report = ledger.verify_chain().unwrap();
+        assert!(report.verified);
+        assert_eq!(report.rows, (writers * 5) as u64);
+        let rows = ledger.rows().unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            (1..=(writers * 5) as u64).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.request_id.clone())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            (writers * 5) as usize
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -11,6 +11,7 @@ use crate::handoff::HandoffPacket;
 use crate::ledger::{ElidedRef, LedgerRow, MarkRow, PolicySnapshot, ShapeAccounting, SightLedger};
 use crate::mark::{self, Mark, VerificationReport};
 use crate::memory::{Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
+use crate::plugins::{discover_plugins_for_profile, notify_hooks, PluginKind, PluginManifest};
 use crate::profiles::{self, RoleProfile};
 use morpheus_core::{
     DefaultGrantPolicy, DefaultSightPolicy, Grant, GrantPolicy, MarkState, ModelTier,
@@ -31,12 +32,15 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct MorpheusEngine {
     workspace: PathBuf,
+    state_dir: PathBuf,
+    profile_name: Option<String>,
     host: String,
     tab: String,
     policy_epoch: u64,
     ledger: SightLedger,
     memory: MemoryStore,
     profiles: Vec<RoleProfile>,
+    plugins: Vec<PluginManifest>,
 }
 
 impl MorpheusEngine {
@@ -83,19 +87,69 @@ impl MorpheusEngine {
         } else {
             profiles::default_profiles()
         };
+        let plugins = discover_plugins_for_profile(&workspace, &state_dir, None);
         Ok(Self {
             workspace,
+            state_dir,
+            profile_name: None,
             host: ledger.host().to_string(),
             tab: ledger.tab().to_string(),
             policy_epoch: 0,
             ledger,
             memory,
             profiles,
+            plugins,
         })
+    }
+
+    /// Open a workspace with an isolated memory-profile state root and active
+    /// `/profile` name (so profile-scoped plugins activate deterministically).
+    pub fn open_with_profile(
+        workspace: impl AsRef<Path>,
+        state_dir: impl AsRef<Path>,
+        profile_name: impl Into<String>,
+        host: impl Into<String>,
+        tab: impl Into<String>,
+    ) -> Result<Self> {
+        let mut engine = Self::open_with_state_dir(workspace, state_dir, host, tab)?;
+        engine.set_profile_name(profile_name);
+        Ok(engine)
+    }
+
+    pub fn set_profile_name(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        self.plugins =
+            discover_plugins_for_profile(&self.workspace, &self.state_dir, Some(&name));
+        self.profile_name = Some(name);
     }
 
     pub fn workspace(&self) -> &Path {
         &self.workspace
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn profile_name(&self) -> Option<&str> {
+        self.profile_name.as_deref()
+    }
+
+    /// Discovered plugins active for this workspace, state dir, and profile.
+    pub fn plugins(&self) -> &[PluginManifest] {
+        &self.plugins
+    }
+
+    fn append_and_notify(&self, row: LedgerRow) -> Result<LedgerRow> {
+        let sealed = self.ledger.append(row)?;
+        if self
+            .plugins
+            .iter()
+            .any(|manifest| manifest.kind == PluginKind::Hook)
+        {
+            let _ = notify_hooks(&self.plugins, &sealed, &self.workspace);
+        }
+        Ok(sealed)
     }
 
     pub fn host(&self) -> &str {
@@ -201,7 +255,7 @@ impl MorpheusEngine {
         reason: RefusalReason,
         detail: impl Into<String>,
     ) -> Result<()> {
-        self.ledger.append(LedgerRow::delivery_refused(
+        self.append_and_notify(LedgerRow::delivery_refused(
             request_id, harness, reason, detail,
         ))?;
         Ok(())
@@ -278,7 +332,7 @@ impl MorpheusEngine {
                     shape,
                 );
                 row.elided = elided;
-                self.ledger.append(row)?;
+                self.append_and_notify(row)?;
                 Ok(metrics)
             }
             SightDecision::Refused(reason) => {
@@ -286,7 +340,7 @@ impl MorpheusEngine {
                     "{reason:?} while shaping built-in turn {} on {}",
                     ctx.request_id, spec.name
                 );
-                self.ledger.append(LedgerRow::delivery_refused(
+                self.append_and_notify(LedgerRow::delivery_refused(
                     ctx.request_id.clone(),
                     spec.name,
                     reason,
@@ -306,7 +360,7 @@ impl MorpheusEngine {
         turn_count: u64,
     ) -> Result<()> {
         let spec = adapter_for(harness)?;
-        self.ledger.append(LedgerRow::response_observed(
+        self.append_and_notify(LedgerRow::response_observed(
             request_id, spec.name, turn_count,
         ))?;
         Ok(())
