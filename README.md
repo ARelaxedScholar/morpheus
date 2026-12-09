@@ -77,6 +77,7 @@ morpheus
 | Action | Shortcut / Command |
 |---|---|
 | Fuzzy-switch model across all harnesses | `Ctrl+P` or `/model` (`Tab` filters by harness) |
+| Start a fresh conversation tab (resets context & warm ACP) | `/new` (or `/new <name>`) |
 | Resume a session from Morpheus, `agy`, `pi`, `claude`, `codex`, `reasonix` | `/resume` (`Tab` filters by source) |
 | Toggle naked mode (full-context hotswap + native session reuse) | `/naked` (`/naked on`, `/naked off`, `/naked archive`) |
 | Cycle reasoning / thinking effort | `Shift+Tab` or `/thinking` |

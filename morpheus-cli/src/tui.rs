@@ -52,6 +52,7 @@ const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦
 
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "[name|#]  fuzzy-find models across all harnesses"),
+    ("/new", "[name]  start a fresh session / tab (clears context & warm ACP)"),
     ("/resume", "[query]  resume a Morpheus tab or foreign session (agy/pi/claude/codex/reasonix)"),
     ("/thinking", "[off|low|medium|high|xhigh]  cycle or set reasoning effort"),
     ("/role", "<role>  switch role profile (or press Tab when empty)"),
@@ -1548,6 +1549,31 @@ impl TuiState {
         match cmd {
             "quit" | "exit" | "q" => {
                 self.should_quit = true;
+            }
+            "new" => {
+                let raw_name = rest.join("-");
+                let next_tab = if raw_name.trim().is_empty() {
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    format!("tab-{:x}", secs & 0xfffff)
+                } else {
+                    crate::sanitize_segment(&raw_name, "tab")
+                };
+                self.tab = next_tab;
+                self.clear_entries();
+                self.resumed_context = None;
+                self.last_prompt = None;
+                self.queued_prompts.clear();
+                self.reset_cli_session();
+                if let Ok(mut guard) = self.warm_acp.lock() {
+                    *guard = None;
+                }
+                self.fuel = self.max_fuel;
+                self.refresh_meta();
+                self.prewarm_acp();
+                self.role_toast = Some(format!("new session · tab {}", self.tab));
             }
             "clear" => {
                 self.clear_entries();
