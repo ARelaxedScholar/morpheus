@@ -622,60 +622,51 @@
     ctx.fillRect(bx - 0.45 * S, by + 0.50 * S, 0.90 * S, 0.56 * S);
     ctx.restore();
 
-    // Feathered reaching forearms curving softly from both flanks into the wrist
+    // Feathered reaching right forearm curving softly from the entity's left flank into the wrist
     // (baked once per resize so blur costs 0 per frame).
-    for (const side of [-1, 1]) {
-      const intensity = side === -1 ? 1.0 : 0.72;
-      ctx.save();
-      ctx.filter = `blur(${Math.round(14 * f.dpr)}px)`;
-      ctx.beginPath();
-      ctx.moveTo(bx + side * 0.240 * S, by + 0.560 * S);
-      ctx.bezierCurveTo(
-        bx + side * 0.190 * S, by + 0.675 * S,
-        bx + side * 0.095 * S, by + 0.725 * S,
-        bx + side * 0.010 * S, by + 0.750 * S
-      );
-      ctx.lineTo(bx - side * 0.035 * S, by + 0.775 * S);
-      ctx.bezierCurveTo(
-        bx + side * 0.075 * S, by + 0.805 * S,
-        bx + side * 0.215 * S, by + 0.785 * S,
-        bx + side * 0.295 * S, by + 0.655 * S
-      );
-      ctx.closePath();
-      const armGrad = ctx.createLinearGradient(
-        bx + side * 0.26 * S, by + 0.60 * S,
-        bx - side * 0.02 * S, by + 0.76 * S
-      );
-      armGrad.addColorStop(0.0, `rgba(130, 112, 210, ${(0.04 * intensity).toFixed(3)})`);
-      armGrad.addColorStop(0.45, `rgba(165, 148, 240, ${(0.14 * intensity).toFixed(3)})`);
-      armGrad.addColorStop(0.88, `rgba(206, 194, 255, ${(0.24 * intensity).toFixed(3)})`);
-      armGrad.addColorStop(1.0, `rgba(231, 246, 59, ${(0.08 * intensity).toFixed(3)})`);
-      ctx.fillStyle = armGrad;
-      ctx.fill();
-      ctx.restore();
+    ctx.save();
+    ctx.filter = `blur(${Math.round(14 * f.dpr)}px)`;
+    ctx.beginPath();
+    ctx.moveTo(bx - 0.240 * S, by + 0.560 * S);
+    ctx.bezierCurveTo(
+      bx - 0.190 * S, by + 0.675 * S,
+      bx - 0.095 * S, by + 0.725 * S,
+      bx - 0.010 * S, by + 0.750 * S
+    );
+    ctx.lineTo(bx + 0.035 * S, by + 0.775 * S);
+    ctx.bezierCurveTo(
+      bx - 0.075 * S, by + 0.805 * S,
+      bx - 0.215 * S, by + 0.785 * S,
+      bx - 0.295 * S, by + 0.655 * S
+    );
+    ctx.closePath();
+    const armGrad = ctx.createLinearGradient(bx - 0.26 * S, by + 0.60 * S, bx + 0.02 * S, by + 0.76 * S);
+    armGrad.addColorStop(0.0, "rgba(130, 112, 210, 0.04)");
+    armGrad.addColorStop(0.45, "rgba(165, 148, 240, 0.14)");
+    armGrad.addColorStop(0.88, "rgba(206, 194, 255, 0.24)");
+    armGrad.addColorStop(1.0, "rgba(231, 246, 59, 0.08)");
+    ctx.fillStyle = armGrad;
+    ctx.fill();
+    ctx.restore();
 
-      ctx.save();
-      ctx.filter = `blur(${Math.round(5 * f.dpr)}px)`;
-      ctx.beginPath();
-      ctx.moveTo(bx + side * 0.235 * S, by + 0.565 * S);
-      ctx.bezierCurveTo(
-        bx + side * 0.185 * S, by + 0.678 * S,
-        bx + side * 0.095 * S, by + 0.730 * S,
-        bx + side * 0.010 * S, by + 0.758 * S
-      );
-      const armRim = ctx.createLinearGradient(
-        bx + side * 0.235 * S, by + 0.565 * S,
-        bx + side * 0.01 * S, by + 0.758 * S
-      );
-      armRim.addColorStop(0.0, "rgba(196, 181, 253, 0.0)");
-      armRim.addColorStop(0.50, `rgba(196, 181, 253, ${(0.16 * intensity).toFixed(3)})`);
-      armRim.addColorStop(0.88, `rgba(224, 214, 255, ${(0.24 * intensity).toFixed(3)})`);
-      armRim.addColorStop(1.0, "rgba(231, 246, 59, 0.0)");
-      ctx.strokeStyle = armRim;
-      ctx.lineWidth = Math.max(2.0, 3.0 * f.dpr);
-      ctx.stroke();
-      ctx.restore();
-    }
+    ctx.save();
+    ctx.filter = `blur(${Math.round(5 * f.dpr)}px)`;
+    ctx.beginPath();
+    ctx.moveTo(bx - 0.235 * S, by + 0.565 * S);
+    ctx.bezierCurveTo(
+      bx - 0.185 * S, by + 0.678 * S,
+      bx - 0.095 * S, by + 0.730 * S,
+      bx - 0.010 * S, by + 0.758 * S
+    );
+    const armRim = ctx.createLinearGradient(bx - 0.235 * S, by + 0.565 * S, bx - 0.01 * S, by + 0.758 * S);
+    armRim.addColorStop(0.0, "rgba(196, 181, 253, 0.0)");
+    armRim.addColorStop(0.50, "rgba(196, 181, 253, 0.16)");
+    armRim.addColorStop(0.88, "rgba(224, 214, 255, 0.24)");
+    armRim.addColorStop(1.0, "rgba(231, 246, 59, 0.0)");
+    ctx.strokeStyle = armRim;
+    ctx.lineWidth = Math.max(2.0, 3.0 * f.dpr);
+    ctx.stroke();
+    ctx.restore();
 
     // Fill Head with pure obsidian core + directional Orb under-chin chiaroscuro shading (NO vector outline!)
     ctx.save();
@@ -859,39 +850,36 @@
       ctx.arc(px, py, sz, 0, Math.PI * 2);
       ctx.fill();
     }
-    // Luminous dust bridge dissolving both feathered forearms into the hand wrist
-    for (const side of [-1, 1]) {
-      const count = side === -1 ? 200 : 140;
-      for (let i = 0; i < count; i++) {
-        const u = i / count;
-        const spread = (Math.sin((i + (side > 0 ? 500 : 0)) * 12.9898) * 43758.5453) % 1;
-        const spread2 = (Math.sin((i + (side > 0 ? 500 : 0)) * 78.233) * 19341.123) % 1;
-        const jitter = (spread - Math.floor(spread)) - 0.5;
-        const jitter2 = (spread2 - Math.floor(spread2)) - 0.5;
-        const t1 = 1 - u;
-        const x =
-          t1 * t1 * t1 * (bx + side * 0.250 * S) +
-          3 * t1 * t1 * u * (bx + side * 0.215 * S) +
-          3 * t1 * u * u * (bx + side * 0.105 * S) +
-          u * u * u * (bx + side * 0.005 * S) +
-          jitter * (0.048 + u * 0.032) * S;
-        const y =
-          t1 * t1 * t1 * (by + 0.600 * S) +
-          3 * t1 * t1 * u * (by + 0.735 * S) +
-          3 * t1 * u * u * (by + 0.775 * S) +
-          u * u * u * (by + 0.785 * S) +
-          jitter2 * (0.042 - u * 0.010) * S;
-        const alpha = (0.05 + u * 0.22) * (1 - Math.abs(jitter) * 1.4) * (side === -1 ? 1.0 : 0.72);
-        if (alpha <= 0.02) continue;
-        const sz = (0.65 + u * 0.82) * f.dpr;
-        const r = Math.round(182 + u * 54);
-        const g = Math.round(170 + u * 64);
-        const b = 255;
-        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(x, y, sz, 0, Math.PI * 2);
-        ctx.fill();
-      }
+    // Luminous dust bridge dissolving the feathered right forearm into the hand wrist
+    for (let i = 0; i < 200; i++) {
+      const u = i / 200;
+      const spread = (Math.sin(i * 12.9898) * 43758.5453) % 1;
+      const spread2 = (Math.sin(i * 78.233) * 19341.123) % 1;
+      const jitter = (spread - Math.floor(spread)) - 0.5;
+      const jitter2 = (spread2 - Math.floor(spread2)) - 0.5;
+      const t1 = 1 - u;
+      const x =
+        t1 * t1 * t1 * (bx - 0.250 * S) +
+        3 * t1 * t1 * u * (bx - 0.215 * S) +
+        3 * t1 * u * u * (bx - 0.105 * S) +
+        u * u * u * (bx - 0.005 * S) +
+        jitter * (0.048 + u * 0.032) * S;
+      const y =
+        t1 * t1 * t1 * (by + 0.600 * S) +
+        3 * t1 * t1 * u * (by + 0.735 * S) +
+        3 * t1 * u * u * (by + 0.775 * S) +
+        u * u * u * (by + 0.785 * S) +
+        jitter2 * (0.042 - u * 0.010) * S;
+      const alpha = (0.05 + u * 0.22) * (1 - Math.abs(jitter) * 1.4);
+      if (alpha <= 0.02) continue;
+      const sz = (0.65 + u * 0.82) * f.dpr;
+      const r = Math.round(182 + u * 54);
+      const g = Math.round(170 + u * 64);
+      const b = 255;
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(x, y, sz, 0, Math.PI * 2);
+      ctx.fill();
     }
     ctx.restore();
   }
@@ -1422,17 +1410,23 @@
         p += n * breathe;
         p.y += sin(uTime * 0.65) * 0.012 - uScroll * 0.18;
 
-        // Unified 3D vantage rotation synced with Cosmic Entity & MORPHEUS wordmark
+        // Unified 3D vantage rotation synced with Cosmic Entity & MORPHEUS wordmark.
+        // For yaw >= 0 (viewing his right arm side), keep the exact left-side orbit.
+        // For yaw < 0 (viewing his left flank / right side of screen), pivot around
+        // the torso center to the right of his right hand so the hand recedes farther
+        // away and shrinks naturally in perspective while staying anchored to his right side.
         float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
         float pitch = uTilt.y + uScroll * 0.08;
-        float pivZ = mix(0.08, -0.44, smoothstep(0.0, 0.45, -yaw));
-        vec3 pivot = vec3(0.0, -0.22, pivZ);
+        float far = smoothstep(0.0, 0.58, -yaw);
+        vec3 pivot = vec3(0.72 * far, -0.22, mix(0.08, -0.18, far));
         vec3 rel = p - pivot;
         float cy = cos(yaw), sy = sin(yaw);
         float cp = cos(pitch), sp = sin(pitch);
 
         vec3 pr = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
         vec3 p2 = vec3(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
+        p2.y -= 0.09 * far;
+        p2.z -= 0.16 * far;
 
         vec3 nr = vec3(n.x * cy + n.z * sy, n.y, -n.x * sy + n.z * cy);
         vec3 n2 = normalize(vec3(nr.x, nr.y * cp - nr.z * sp, nr.y * sp + nr.z * cp));
@@ -1484,9 +1478,10 @@
           ptSize = (3.2 + aMeta.z * 3.4) * uDpr * (2.55 / zView) * portraitZoom;
         }
 
+        float depthDim = 1.0 - 0.14 * far;
         vColor = baseCol;
         vSoft = isAura;
-        vAlpha = mix(handAlpha, auraAlpha, isAura) * (1.0 - repel * 0.28);
+        vAlpha = mix(handAlpha, auraAlpha, isAura) * (1.0 - repel * 0.28) * depthDim;
 
         gl_Position = vec4(ndc, 0.0, 1.0);
         gl_PointSize = clamp(ptSize, 1.0, 22.0 * uDpr);
@@ -1532,14 +1527,16 @@
 
         float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
         float pitch = uTilt.y + uScroll * 0.08;
-        float pivZ = mix(0.08, -0.44, smoothstep(0.0, 0.45, -yaw));
-        vec3 pivot = vec3(0.0, -0.22, pivZ);
+        float far = smoothstep(0.0, 0.58, -yaw);
+        vec3 pivot = vec3(0.72 * far, -0.22, mix(0.08, -0.18, far));
         vec3 rel = p - pivot;
         float cy = cos(yaw), sy = sin(yaw);
         float cp = cos(pitch), sp = sin(pitch);
 
         vec3 pr = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
         vec3 p2 = vec3(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
+        p2.y -= 0.09 * far;
+        p2.z -= 0.16 * far;
 
         float camDist = 2.94;
         float zView = camDist - p2.z;
@@ -1593,13 +1590,15 @@
         p.y -= uScroll * 0.10;
         float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
         float pitch = uTilt.y + uScroll * 0.08;
-        float pivZ = mix(0.08, -0.44, smoothstep(0.0, 0.45, -yaw));
-        vec3 pivot = vec3(0.0, -0.22, pivZ);
+        float far = smoothstep(0.0, 0.58, -yaw);
+        vec3 pivot = vec3(0.72 * far, -0.22, mix(0.08, -0.18, far));
         vec3 rel = p - pivot;
         float cy = cos(yaw), sy = sin(yaw);
         float cp = cos(pitch), sp = sin(pitch);
         vec3 pr = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
         vec3 p2 = vec3(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
+        p2.y -= 0.09 * far;
+        p2.z -= 0.16 * far;
         float zView = 2.94 - p2.z;
         float portraitZoom = clamp(uAspect * 1.12, 0.52, 1.0);
         vec2 ndc = vec2(p2.x / (zView * uAspect), p2.y / zView) * (1.48 * portraitZoom);

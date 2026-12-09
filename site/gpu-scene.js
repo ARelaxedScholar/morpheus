@@ -428,15 +428,17 @@ fn project3(p: vec3f) -> Projected {
   q.y -= DU.cam.z * 0.10;
   let yaw = DU.cam.x + sin(DU.res.w * 0.30) * 0.022;
   let pitch = DU.cam.y + DU.cam.z * 0.08;
-  let pivZ = mix(0.08, -0.44, smoothstep(0.0, 0.45, -yaw));
-  let pivot = vec3f(0.0, -0.22, pivZ);
+  let far = smoothstep(0.0, 0.58, -yaw);
+  let pivot = vec3f(0.72 * far, -0.22, mix(0.08, -0.18, far));
   let rel = q - pivot;
   let cy = cos(yaw);
   let sy = sin(yaw);
   let cp = cos(pitch);
   let sp = sin(pitch);
   let pr = vec3f(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
-  let p2 = vec3f(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
+  var p2 = vec3f(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
+  p2.y -= 0.09 * far;
+  p2.z -= 0.16 * far;
   let zView = 2.94 - p2.z;
   let portraitZoom = clamp(DU.cam.w * 1.12, 0.52, 1.0);
   let fovScale = 1.48 * portraitZoom;
@@ -476,15 +478,17 @@ fn vs_hand(
 
   let yaw = DU.cam.x + sin(t * 0.30) * 0.022;
   let pitch = DU.cam.y + DU.cam.z * 0.08;
-  let pivZ = mix(0.08, -0.44, smoothstep(0.0, 0.45, -yaw));
-  let pivot = vec3f(0.0, -0.22, pivZ);
+  let far = smoothstep(0.0, 0.58, -yaw);
+  let pivot = vec3f(0.72 * far, -0.22, mix(0.08, -0.18, far));
   let rel = p - pivot;
   let cy = cos(yaw);
   let sy = sin(yaw);
   let cp = cos(pitch);
   let sp = sin(pitch);
   let pr = vec3f(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
-  let p2 = vec3f(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
+  var p2 = vec3f(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
+  p2.y -= 0.09 * far;
+  p2.z -= 0.16 * far;
 
   let nr = vec3f(n.x * cy + n.z * sy, n.y, -n.x * sy + n.z * cy);
   let n2 = normalize(vec3f(nr.x, nr.y * cp - nr.z * sp, nr.y * sp + nr.z * cp));
@@ -532,10 +536,11 @@ fn vs_hand(
   }
   ptSize = clamp(ptSize, 1.0, 22.0 * DU.res.z);
 
+  let depthDim = 1.0 - 0.14 * far;
   var o: HandOut;
   o.pos = vec4f(quad_ndc(ndc, ptSize, vi), 0.0, 1.0);
   o.color = baseCol;
-  o.alpha = mix(handAlpha, auraAlpha, isAura) * (1.0 - repel * 0.28);
+  o.alpha = mix(handAlpha, auraAlpha, isAura) * (1.0 - repel * 0.28) * depthDim;
   o.soft = isAura;
   o.local = quad_corner(vi);
   return o;
