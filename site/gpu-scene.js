@@ -428,17 +428,14 @@ fn project3(p: vec3f) -> Projected {
   q.y -= DU.cam.z * 0.10;
   let yaw = DU.cam.x + sin(DU.res.w * 0.30) * 0.022;
   let pitch = DU.cam.y + DU.cam.z * 0.08;
-  let far = smoothstep(0.0, 0.58, -yaw);
-  let pivot = vec3f(0.72 * far, -0.22, mix(0.08, -0.18, far));
+  let pivot = vec3f(0.0, -0.22, -0.68);
   let rel = q - pivot;
   let cy = cos(yaw);
   let sy = sin(yaw);
   let cp = cos(pitch);
   let sp = sin(pitch);
   let pr = vec3f(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
-  var p2 = vec3f(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
-  p2.y -= 0.09 * far;
-  p2.z -= 0.16 * far;
+  let p2 = vec3f(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
   let zView = 2.94 - p2.z;
   let portraitZoom = clamp(DU.cam.w * 1.12, 0.52, 1.0);
   let fovScale = 1.48 * portraitZoom;
@@ -468,7 +465,9 @@ fn vs_hand(
   @builtin(vertex_index) vi: u32,
 ) -> HandOut {
   let t = DU.res.w;
-  let isAura = aMeta.x;
+  let isAura = step(0.5, aMeta.x);
+  let isArm = select(0.0, 1.0, aMeta.x < -0.0005);
+  let armFade = clamp(-aMeta.x, 0.0, 1.0);
   var p = aPos;
   let n = aNorm;
 
@@ -478,17 +477,14 @@ fn vs_hand(
 
   let yaw = DU.cam.x + sin(t * 0.30) * 0.022;
   let pitch = DU.cam.y + DU.cam.z * 0.08;
-  let far = smoothstep(0.0, 0.58, -yaw);
-  let pivot = vec3f(0.72 * far, -0.22, mix(0.08, -0.18, far));
+  let pivot = vec3f(0.0, -0.22, -0.68);
   let rel = p - pivot;
   let cy = cos(yaw);
   let sy = sin(yaw);
   let cp = cos(pitch);
   let sp = sin(pitch);
   let pr = vec3f(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
-  var p2 = vec3f(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
-  p2.y -= 0.09 * far;
-  p2.z -= 0.16 * far;
+  let p2 = vec3f(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
 
   let nr = vec3f(n.x * cy + n.z * sy, n.y, -n.x * sy + n.z * cy);
   let n2 = normalize(vec3f(nr.x, nr.y * cp - nr.z * sp, nr.y * sp + nr.z * cp));
@@ -520,15 +516,18 @@ fn vs_hand(
   let shadowViolet = vec3f(0.30, 0.24, 0.56);
   let acidGold = vec3f(0.92, 0.97, 0.30);
 
-  let wristFade = smoothstep(-0.28, 0.14, aPos.z);
+  let wristFade = smoothstep(-0.22, 0.02, aPos.z);
+  let surfFade = mix(wristFade, armFade * 0.74, isArm);
+  let auraFade = smoothstep(-0.92, 0.10, aPos.z);
 
   var baseCol = mix(shadowViolet, lavender, clamp(frontFill * 0.48 + pentaLit * 0.85, 0.0, 1.0));
   baseCol = mix(baseCol, iceWhite, clamp(pentaLit * 0.88 + fresnel * 0.44, 0.0, 1.0));
   baseCol = mix(baseCol, mix(iceWhite, acidGold, 0.44), pentaLit * pentaLit * 0.66);
+  baseCol = mix(baseCol, mix(shadowViolet, lavender, 0.72), isArm * 0.38);
 
   let handAlpha = (0.068 + frontFill * 0.095 + fresnel * 0.245 + pentaLit * 0.305)
-                * (0.48 + 0.52 * frontFace) * wristFade * 1.75;
-  let auraAlpha = (0.028 + pentaLit * 0.065) * wristFade;
+                * (0.48 + 0.52 * frontFace) * surfFade * 1.75;
+  let auraAlpha = (0.028 + pentaLit * 0.065) * auraFade;
 
   var ptSize = (0.90 + aMeta.z * 0.72 + fresnel * 0.34) * DU.res.z * (2.55 / zView) * portraitZoom;
   if (isAura > 0.5) {
@@ -536,11 +535,10 @@ fn vs_hand(
   }
   ptSize = clamp(ptSize, 1.0, 22.0 * DU.res.z);
 
-  let depthDim = 1.0 - 0.14 * far;
   var o: HandOut;
   o.pos = vec4f(quad_ndc(ndc, ptSize, vi), 0.0, 1.0);
   o.color = baseCol;
-  o.alpha = mix(handAlpha, auraAlpha, isAura) * (1.0 - repel * 0.28) * depthDim;
+  o.alpha = mix(handAlpha, auraAlpha, isAura) * (1.0 - repel * 0.28);
   o.soft = isAura;
   o.local = quad_corner(vi);
   return o;

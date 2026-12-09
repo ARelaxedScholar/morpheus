@@ -336,13 +336,13 @@
     return {
       w, h, aspect, isPortrait, S, baseCx, baseCy, scrollShift, yawS, pitchS,
       camYaw, dpr: 1,
-      tendrilDx: -yawS * S * 0.145,
-      tendrilDy: -pitchS * S * 0.085 - scrollShift * 0.65 + breathY,
-      bodyDx: -yawS * S * 0.082,
-      bodyDy: -pitchS * S * 0.052 - scrollShift * 0.85 + breathY,
-      faceDx: -yawS * S * 0.030,
-      faceDy: -pitchS * S * 0.022 - scrollShift * 0.88 + breathY,
-      glowX: baseCx + yawS * S * 0.045,
+      tendrilDx: -yawS * S * 0.128,
+      tendrilDy: -pitchS * S * 0.082 - scrollShift * 0.65 + breathY,
+      bodyDx: -yawS * S * 0.060,
+      bodyDy: -pitchS * S * 0.044 - scrollShift * 0.85 + breathY,
+      faceDx: yawS * S * 0.002,
+      faceDy: -pitchS * S * 0.018 - scrollShift * 0.88 + breathY,
+      glowX: baseCx + yawS * S * 0.055,
       glowY: baseCy + S * (isPortrait ? 0.50 : 0.53) + pitchS * S * 0.04 - scrollShift + breathY,
     };
   }
@@ -586,33 +586,6 @@
     ctx.fillStyle = chestLight;
     ctx.fillRect(bx - 0.44 * S, by + 0.28 * S, 0.88 * S, 0.78 * S);
 
-    // Subtle FMAB Truth concentric Gate / Eye sigil recessed deep in the obsidian chest void
-    const gateX = bx + (faceDx - bodyDx) * 0.35;
-    const gateY = by + 0.485 * S;
-    const gatePulse = 0.86 + 0.14 * Math.sin(t * 1.6);
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(gateX, gateY - 0.115 * S);
-    ctx.quadraticCurveTo(gateX + 0.060 * S, gateY, gateX, gateY + 0.115 * S);
-    ctx.quadraticCurveTo(gateX - 0.060 * S, gateY, gateX, gateY - 0.115 * S);
-    ctx.closePath();
-    ctx.fillStyle = "rgba(2, 2, 5, 0.78)";
-    ctx.fill();
-    ctx.strokeStyle = `rgba(196, 181, 253, ${(0.18 * gatePulse).toFixed(3)})`;
-    ctx.lineWidth = Math.max(0.9, 1.0 * f.dpr);
-    ctx.stroke();
-    ctx.clip();
-    for (let ri = 1; ri <= 4; ri++) {
-      ctx.beginPath();
-      ctx.arc(gateX, gateY, ri * 0.0135 * S, 0, Math.PI * 2);
-      ctx.strokeStyle = ri === 1
-        ? `rgba(231, 246, 59, ${(0.26 * gatePulse).toFixed(3)})`
-        : `rgba(196, 181, 253, ${((0.20 - ri * 0.03) * gatePulse).toFixed(3)})`;
-      ctx.lineWidth = Math.max(0.8, 0.95 * f.dpr);
-      ctx.stroke();
-    }
-    ctx.restore();
-
     // Seamless bottom & side dissolution into pure #000000 (eliminates any bottom cutoff seam!)
     const bottomMelt = ctx.createLinearGradient(bx, by + 0.52 * S, bx, by + 0.80 * S);
     bottomMelt.addColorStop(0.0, "rgba(0, 0, 0, 0.0)");
@@ -620,52 +593,6 @@
     bottomMelt.addColorStop(1.0, "rgba(0, 0, 0, 1.0)");
     ctx.fillStyle = bottomMelt;
     ctx.fillRect(bx - 0.45 * S, by + 0.50 * S, 0.90 * S, 0.56 * S);
-    ctx.restore();
-
-    // Feathered reaching right forearm curving softly from the entity's left flank into the wrist
-    // (baked once per resize so blur costs 0 per frame).
-    ctx.save();
-    ctx.filter = `blur(${Math.round(14 * f.dpr)}px)`;
-    ctx.beginPath();
-    ctx.moveTo(bx - 0.240 * S, by + 0.560 * S);
-    ctx.bezierCurveTo(
-      bx - 0.190 * S, by + 0.675 * S,
-      bx - 0.095 * S, by + 0.725 * S,
-      bx - 0.010 * S, by + 0.750 * S
-    );
-    ctx.lineTo(bx + 0.035 * S, by + 0.775 * S);
-    ctx.bezierCurveTo(
-      bx - 0.075 * S, by + 0.805 * S,
-      bx - 0.215 * S, by + 0.785 * S,
-      bx - 0.295 * S, by + 0.655 * S
-    );
-    ctx.closePath();
-    const armGrad = ctx.createLinearGradient(bx - 0.26 * S, by + 0.60 * S, bx + 0.02 * S, by + 0.76 * S);
-    armGrad.addColorStop(0.0, "rgba(130, 112, 210, 0.04)");
-    armGrad.addColorStop(0.45, "rgba(165, 148, 240, 0.14)");
-    armGrad.addColorStop(0.88, "rgba(206, 194, 255, 0.24)");
-    armGrad.addColorStop(1.0, "rgba(231, 246, 59, 0.08)");
-    ctx.fillStyle = armGrad;
-    ctx.fill();
-    ctx.restore();
-
-    ctx.save();
-    ctx.filter = `blur(${Math.round(5 * f.dpr)}px)`;
-    ctx.beginPath();
-    ctx.moveTo(bx - 0.235 * S, by + 0.565 * S);
-    ctx.bezierCurveTo(
-      bx - 0.185 * S, by + 0.678 * S,
-      bx - 0.095 * S, by + 0.730 * S,
-      bx - 0.010 * S, by + 0.758 * S
-    );
-    const armRim = ctx.createLinearGradient(bx - 0.235 * S, by + 0.565 * S, bx - 0.01 * S, by + 0.758 * S);
-    armRim.addColorStop(0.0, "rgba(196, 181, 253, 0.0)");
-    armRim.addColorStop(0.50, "rgba(196, 181, 253, 0.16)");
-    armRim.addColorStop(0.88, "rgba(224, 214, 255, 0.24)");
-    armRim.addColorStop(1.0, "rgba(231, 246, 59, 0.0)");
-    ctx.strokeStyle = armRim;
-    ctx.lineWidth = Math.max(2.0, 3.0 * f.dpr);
-    ctx.stroke();
     ctx.restore();
 
     // Fill Head with pure obsidian core + directional Orb under-chin chiaroscuro shading (NO vector outline!)
@@ -761,6 +688,33 @@
       ctx.fill();
       ctx.restore();
     }
+
+    // Recessed chest Truth Gate sigil on the front surface layer so it turns in 3D
+    // parallax alongside the eyes across both WebGL and WebGPU paths.
+    const gateX = fx;
+    const gateY = fy + 0.485 * S;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(gateX, gateY - 0.112 * S);
+    ctx.quadraticCurveTo(gateX + 0.056 * S, gateY, gateX, gateY + 0.112 * S);
+    ctx.quadraticCurveTo(gateX - 0.056 * S, gateY, gateX, gateY - 0.112 * S);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(2, 2, 5, 0.78)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(196, 181, 253, 0.18)";
+    ctx.lineWidth = Math.max(0.9, 1.0 * f.dpr);
+    ctx.stroke();
+    ctx.clip();
+    for (let ri = 1; ri <= 4; ri++) {
+      ctx.beginPath();
+      ctx.arc(gateX, gateY, ri * 0.0135 * S, 0, Math.PI * 2);
+      ctx.strokeStyle = ri === 1
+        ? "rgba(231, 246, 59, 0.25)"
+        : `rgba(196, 181, 253, ${(0.19 - ri * 0.03).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.8, 0.95 * f.dpr);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   // -----------------------------------------------------------------------
@@ -850,37 +804,6 @@
       ctx.arc(px, py, sz, 0, Math.PI * 2);
       ctx.fill();
     }
-    // Luminous dust bridge dissolving the feathered right forearm into the hand wrist
-    for (let i = 0; i < 200; i++) {
-      const u = i / 200;
-      const spread = (Math.sin(i * 12.9898) * 43758.5453) % 1;
-      const spread2 = (Math.sin(i * 78.233) * 19341.123) % 1;
-      const jitter = (spread - Math.floor(spread)) - 0.5;
-      const jitter2 = (spread2 - Math.floor(spread2)) - 0.5;
-      const t1 = 1 - u;
-      const x =
-        t1 * t1 * t1 * (bx - 0.250 * S) +
-        3 * t1 * t1 * u * (bx - 0.215 * S) +
-        3 * t1 * u * u * (bx - 0.105 * S) +
-        u * u * u * (bx - 0.005 * S) +
-        jitter * (0.048 + u * 0.032) * S;
-      const y =
-        t1 * t1 * t1 * (by + 0.600 * S) +
-        3 * t1 * t1 * u * (by + 0.735 * S) +
-        3 * t1 * u * u * (by + 0.775 * S) +
-        u * u * u * (by + 0.785 * S) +
-        jitter2 * (0.042 - u * 0.010) * S;
-      const alpha = (0.05 + u * 0.22) * (1 - Math.abs(jitter) * 1.4);
-      if (alpha <= 0.02) continue;
-      const sz = (0.65 + u * 0.82) * f.dpr;
-      const r = Math.round(182 + u * 54);
-      const g = Math.round(170 + u * 64);
-      const b = 255;
-      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(x, y, sz, 0, Math.PI * 2);
-      ctx.fill();
-    }
     ctx.restore();
   }
 
@@ -924,7 +847,15 @@
     const f = computeEntityFrame(w, h, camYaw, camPitch, scroll, t);
     drawEntityTendrils2D(ctx, f, t);
     ctx.drawImage(bakedBodyCanvas, f.bodyDx, f.bodyDy);
-    ctx.drawImage(bakedEyesCanvas, f.faceDx, f.faceDy);
+    // Project front-surface eyes & chest Gate with subtle cylindrical foreshortening
+    const fxPivot = f.baseCx + f.faceDx;
+    const cosFace = Math.cos(camYaw * 0.68);
+    ctx.save();
+    ctx.translate(fxPivot, 0);
+    ctx.scale(cosFace, 1);
+    ctx.translate(-f.baseCx, 0);
+    ctx.drawImage(bakedEyesCanvas, 0, f.faceDy);
+    ctx.restore();
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
     ctx.globalAlpha = 0.80 + 0.20 * Math.sin(t * 0.95);
@@ -947,10 +878,14 @@
     const qpos = new Uint16Array(buf, 28, surfCount * 3);
     const qnrm = new Int8Array(buf, 28 + surfCount * 6, surfCount * 3);
 
-    const total = surfCount + auraCount;
+    // Sculpted 3D right arm (shoulder -> elbow -> wrist cuff) directly in the
+    // same 3D point cloud so the arm foreshortens and orbits truthfully at every angle.
+    const armCount = 5200;
+    const totalSurf = surfCount + armCount;
+    const total = totalSurf + auraCount;
     const pos = new Float32Array(total * 3);
     const norm = new Float32Array(total * 3);
-    // aMeta: x=layer (0=hand surface, 1=soft aura), y=phase, z=sizeJitter
+    // aMeta: x=layer (0=hand surface, <0=-armFade for 3D right arm, 1=soft aura), y=phase, z=sizeJitter
     const meta = new Float32Array(total * 3);
 
     for (let i = 0; i < surfCount; i++) {
@@ -977,10 +912,79 @@
       meta[i3 + 2] = 0.62 + rand() * 0.88;
     }
 
-    // Soft chartreuse-lavender bokeh halo drifting gently around the cupped palm & wrist
-    let out = surfCount;
+    // Generate 3D right forearm & upper arm smoothly joining shoulder (-1.32,-0.25,-0.98)
+    // into the exact wrist cuff (0.036,-0.957,-0.05) of hand-cloud.bin.
+    const P0 = [-1.32, -0.25, -0.98];
+    const P1 = [-1.28, -1.08, -0.82];
+    const P2 = [-0.34, -1.16, -0.56];
+    const P3 = [ 0.036, -0.957, -0.05];
+    const sstep = (e0, e1, x) => {
+      const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+      return t * t * (3 - 2 * t);
+    };
+    for (let i = 0; i < armCount; i++) {
+      const u = Math.pow(rand(), 0.85);
+      const theta = rand() * Math.PI * 2;
+      const t1 = 1 - u;
+      const b0 = t1 * t1 * t1;
+      const b1 = 3 * t1 * t1 * u;
+      const b2 = 3 * t1 * u * u;
+      const b3 = u * u * u;
+      const cx = b0 * P0[0] + b1 * P1[0] + b2 * P2[0] + b3 * P3[0];
+      const cy = b0 * P0[1] + b1 * P1[1] + b2 * P2[1] + b3 * P3[1];
+      const cz = b0 * P0[2] + b1 * P1[2] + b2 * P2[2] + b3 * P3[2];
+
+      let tx = 3 * t1 * t1 * (P1[0] - P0[0]) + 6 * t1 * u * (P2[0] - P1[0]) + 3 * u * u * (P3[0] - P2[0]);
+      let ty = 3 * t1 * t1 * (P1[1] - P0[1]) + 6 * t1 * u * (P2[1] - P1[1]) + 3 * u * u * (P3[1] - P2[1]);
+      let tz = 3 * t1 * t1 * (P1[2] - P0[2]) + 6 * t1 * u * (P2[2] - P1[2]) + 3 * u * u * (P3[2] - P2[2]);
+      const tLen = Math.hypot(tx, ty, tz) || 1;
+      tx /= tLen; ty /= tLen; tz /= tLen;
+
+      // Cross(tang, worldUp=(0,1,0)) = (-tz, 0, tx)
+      let sx = -tz, sy = 0, sz = tx;
+      const sLen = Math.hypot(sx, sy, sz) || 1;
+      sx /= sLen; sz /= sLen;
+      // up2 = Cross(side, tang)
+      const ux = -sz * ty;
+      const uy = sz * tx - sx * tz;
+      const uz = sx * ty;
+
+      const radX = 0.27 * (1 - u) + 0.165 * u + 0.024 * Math.sin(u * Math.PI);
+      const radY = 0.26 * (1 - u) + 0.125 * u + 0.018 * Math.sin(u * Math.PI);
+      const ct = Math.cos(theta), st = Math.sin(theta);
+
+      let nx = ct * sx + st * ux;
+      let ny = ct * sy + st * uy;
+      let nz = ct * sz + st * uz;
+      const nLen = Math.hypot(nx, ny, nz) || 1;
+      nx /= nLen; ny /= nLen; nz /= nLen;
+
+      const micro = (rand() - 0.5) * 0.010;
+      const o3 = (surfCount + i) * 3;
+      pos[o3] = cx + ct * radX * sx + st * radY * ux + nx * micro;
+      pos[o3 + 1] = cy + ct * radX * sy + st * radY * uy + ny * micro;
+      pos[o3 + 2] = cz + ct * radX * sz + st * radY * uz + nz * micro;
+
+      norm[o3] = nx;
+      norm[o3 + 1] = ny;
+      norm[o3 + 2] = nz;
+
+      // Smooth fade from obsidian shoulder -> luminous forearm -> soft overlap into wrist cuff
+      const shFade = Math.pow(sstep(0.06, 0.58, u), 1.35);
+      const wrFade = 1.0 - 0.62 * sstep(0.86, 1.0, u);
+      const armFade = Math.max(0.004, shFade * wrFade);
+      meta[o3] = -armFade;
+      meta[o3 + 1] = rand() * Math.PI * 2;
+      meta[o3 + 2] = 0.58 + rand() * 0.85;
+    }
+
+    // Soft chartreuse-lavender bokeh halo drifting gently around the cupped palm, wrist & forearm
+    let out = totalSurf;
     for (let i = 0; i < auraCount; i++) {
-      const srcIdx = Math.floor(rand() * surfCount);
+      const fromArm = rand() < 0.18;
+      const srcIdx = fromArm
+        ? surfCount + Math.floor(rand() * armCount)
+        : Math.floor(rand() * surfCount);
       const src = srcIdx * 3;
       const sx = pos[src], sy = pos[src + 1], sz = pos[src + 2];
       const nx = norm[src], ny = norm[src + 1], nz = norm[src + 2];
@@ -999,7 +1003,7 @@
       out++;
     }
 
-    return { pos, norm, meta, count: total, surfCount };
+    return { pos, norm, meta, count: total, surfCount: totalSurf };
   }
 
   // ---- 4D Pentachoron (Regular 5-Cell in R^4) Particle & Filament Geometry ----
@@ -1401,7 +1405,9 @@
       varying float vSoft;
 
       void main() {
-        float isAura = aMeta.x;
+        float isAura = step(0.5, aMeta.x);
+        float isArm = step(aMeta.x, -0.0005);
+        float armFade = clamp(-aMeta.x, 0.0, 1.0);
         vec3 p = aPos;
         vec3 n = aNorm;
 
@@ -1410,23 +1416,18 @@
         p += n * breathe;
         p.y += sin(uTime * 0.65) * 0.012 - uScroll * 0.18;
 
-        // Unified 3D vantage rotation synced with Cosmic Entity & MORPHEUS wordmark.
-        // For yaw >= 0 (viewing his right arm side), keep the exact left-side orbit.
-        // For yaw < 0 (viewing his left flank / right side of screen), pivot around
-        // the torso center to the right of his right hand so the hand recedes farther
-        // away and shrinks naturally in perspective while staying anchored to his right side.
+        // True symmetric 3D torso-centered orbital pivot shared across right arm,
+        // cupped hand, pentachoron, and entity backdrop so both left & right orbits
+        // obey real perspective and foreshortening.
         float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
         float pitch = uTilt.y + uScroll * 0.08;
-        float far = smoothstep(0.0, 0.58, -yaw);
-        vec3 pivot = vec3(0.72 * far, -0.22, mix(0.08, -0.18, far));
+        vec3 pivot = vec3(0.0, -0.22, -0.68);
         vec3 rel = p - pivot;
         float cy = cos(yaw), sy = sin(yaw);
         float cp = cos(pitch), sp = sin(pitch);
 
         vec3 pr = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
         vec3 p2 = vec3(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
-        p2.y -= 0.09 * far;
-        p2.z -= 0.16 * far;
 
         vec3 nr = vec3(n.x * cy + n.z * sy, n.y, -n.x * sy + n.z * cy);
         vec3 n2 = normalize(vec3(nr.x, nr.y * cp - nr.z * sp, nr.y * sp + nr.z * cp));
@@ -1463,25 +1464,27 @@
         vec3 shadowViolet = vec3(0.30, 0.24, 0.56);
         vec3 acidGold = vec3(0.92, 0.97, 0.30);
 
-        float wristFade = smoothstep(-0.28, 0.14, aPos.z);
+        float wristFade = smoothstep(-0.22, 0.02, aPos.z);
+        float surfFade = mix(wristFade, armFade * 0.74, isArm);
+        float auraFade = smoothstep(-0.92, 0.10, aPos.z);
 
         vec3 baseCol = mix(shadowViolet, lavender, clamp(frontFill * 0.48 + pentaLit * 0.85, 0.0, 1.0));
         baseCol = mix(baseCol, iceWhite, clamp(pentaLit * 0.88 + fresnel * 0.44, 0.0, 1.0));
         baseCol = mix(baseCol, mix(iceWhite, acidGold, 0.44), pentaLit * pentaLit * 0.66);
+        baseCol = mix(baseCol, mix(shadowViolet, lavender, 0.72), isArm * 0.38);
 
         float handAlpha = (0.068 + frontFill * 0.095 + fresnel * 0.245 + pentaLit * 0.305)
-                        * (0.48 + 0.52 * frontFace) * wristFade * 1.65;
-        float auraAlpha = (0.028 + pentaLit * 0.065) * wristFade;
+                        * (0.48 + 0.52 * frontFace) * surfFade * 1.65;
+        float auraAlpha = (0.028 + pentaLit * 0.065) * auraFade;
 
         float ptSize = (0.90 + aMeta.z * 0.72 + fresnel * 0.34) * uDpr * (2.55 / zView) * portraitZoom;
         if (isAura > 0.5) {
           ptSize = (3.2 + aMeta.z * 3.4) * uDpr * (2.55 / zView) * portraitZoom;
         }
 
-        float depthDim = 1.0 - 0.14 * far;
         vColor = baseCol;
         vSoft = isAura;
-        vAlpha = mix(handAlpha, auraAlpha, isAura) * (1.0 - repel * 0.28) * depthDim;
+        vAlpha = mix(handAlpha, auraAlpha, isAura) * (1.0 - repel * 0.28);
 
         gl_Position = vec4(ndc, 0.0, 1.0);
         gl_PointSize = clamp(ptSize, 1.0, 22.0 * uDpr);
@@ -1527,16 +1530,13 @@
 
         float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
         float pitch = uTilt.y + uScroll * 0.08;
-        float far = smoothstep(0.0, 0.58, -yaw);
-        vec3 pivot = vec3(0.72 * far, -0.22, mix(0.08, -0.18, far));
+        vec3 pivot = vec3(0.0, -0.22, -0.68);
         vec3 rel = p - pivot;
         float cy = cos(yaw), sy = sin(yaw);
         float cp = cos(pitch), sp = sin(pitch);
 
         vec3 pr = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
         vec3 p2 = vec3(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
-        p2.y -= 0.09 * far;
-        p2.z -= 0.16 * far;
 
         float camDist = 2.94;
         float zView = camDist - p2.z;
@@ -1590,15 +1590,12 @@
         p.y -= uScroll * 0.10;
         float yaw = uTilt.x + sin(uTime * 0.30) * 0.022;
         float pitch = uTilt.y + uScroll * 0.08;
-        float far = smoothstep(0.0, 0.58, -yaw);
-        vec3 pivot = vec3(0.72 * far, -0.22, mix(0.08, -0.18, far));
+        vec3 pivot = vec3(0.0, -0.22, -0.68);
         vec3 rel = p - pivot;
         float cy = cos(yaw), sy = sin(yaw);
         float cp = cos(pitch), sp = sin(pitch);
         vec3 pr = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
         vec3 p2 = vec3(pr.x, pr.y * cp - pr.z * sp, pr.y * sp + pr.z * cp) + pivot;
-        p2.y -= 0.09 * far;
-        p2.z -= 0.16 * far;
         float zView = 2.94 - p2.z;
         float portraitZoom = clamp(uAspect * 1.12, 0.52, 1.0);
         vec2 ndc = vec2(p2.x / (zView * uAspect), p2.y / zView) * (1.48 * portraitZoom);
@@ -1975,11 +1972,11 @@
       const cyw = Math.cos(orbitYaw), syw = Math.sin(orbitYaw);
       const cpi = Math.cos(orbitPitch), spi = Math.sin(orbitPitch);
       const project2d = (x, y, z) => {
-        const rx = x, ry = y + 0.22, rz = z - 0.08;
+        const rx = x, ry = y + 0.22, rz = z + 0.68;
         const x1 = rx * cyw + rz * syw;
         const z1 = -rx * syw + rz * cyw;
         const y2 = ry * cpi - z1 * spi - 0.22;
-        const z2 = ry * spi + z1 * cpi + 0.08;
+        const z2 = ry * spi + z1 * cpi - 0.68;
         const zView = 2.94 - z2;
         return { x: cx + (x1 / zView) * scale, y: cy - (y2 / zView) * scale };
       };
@@ -2134,7 +2131,7 @@
       .requestAdapter({ powerPreference: "high-performance" })
       .then((adapter) => {
         if (!adapter) throw new Error("No suitable WebGPU adapter");
-        return import("./gpu-scene.js?v=3");
+        return import("./gpu-scene.js?v=8");
       })
       .then(({ createGpuScene }) =>
         createGpuScene({
