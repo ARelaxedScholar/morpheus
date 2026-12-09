@@ -293,6 +293,10 @@ pub struct RunArgs {
     #[arg(long, value_name = "off|visible")]
     pub budget_meter: Option<BudgetMeterArg>,
 
+    /// Override per-turn max output tokens for the built-in loop (default 16384).
+    #[arg(long = "max-output-tokens", value_name = "TOKENS")]
+    pub max_output_tokens: Option<u64>,
+
     /// Gate and preview without spawning a harness.
     #[arg(long)]
     pub dry_run: bool,

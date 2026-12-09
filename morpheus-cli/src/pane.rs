@@ -319,6 +319,7 @@ fn dispatch_text(
         receipts: None,
         edg: None,
         budget_meter: None,
+        max_output_tokens: None,
         dry_run: state.dry_run,
         prompt: prompt.to_string(),
         interactive: true,

@@ -326,10 +326,23 @@ fn receipts_handle_elides_large_output_and_read_handle_recovers_it() {
                 10,
                 2,
             ),
+            // Two small turns age the 4000-byte receipt past the 2-turn inline window.
+            ProviderResponse::tool_use(
+                "",
+                vec![ToolCall::new("c2", "bash", json!({"command": "echo step2"}))],
+                12,
+                2,
+            ),
+            ProviderResponse::tool_use(
+                "",
+                vec![ToolCall::new("c3", "bash", json!({"command": "echo step3"}))],
+                12,
+                2,
+            ),
             ProviderResponse::tool_use(
                 "",
                 vec![ToolCall::new(
-                    "c2",
+                    "c4",
                     "read_handle",
                     json!({"handle": expected_handle}),
                 )],
@@ -352,41 +365,54 @@ fn receipts_handle_elides_large_output_and_read_handle_recovers_it() {
     assert_eq!(result.elided_bytes, 4000);
     assert!(result.tools.contains(&"read_handle".to_string()));
 
-    // The first tool result was replaced by a handle stub in history.
+    // Immediately after turn 1, the 4000-byte result stays inline so the model
+    // can read it without wasting a round-trip on read_handle.
     let second = &provider.requests()[1];
+    let inline_on_turn_2 = second.messages.iter().flat_map(|m| &m.content).any(|b| {
+        matches!(
+            b,
+            morpheus_runtime::providers::ContentBlock::ToolResult { content, .. } if content == &big
+        )
+    });
+    assert!(inline_on_turn_2, "fresh 4000-byte receipt must remain inline on turn 2");
+
+    // Once two newer logical turns arrive, the older 4000-byte receipt is
+    // folded into a handle stub before turn 4.
+    let fourth = &provider.requests()[3];
     let mut found_stub = false;
-    let mut found_recovered = false;
-    for message in &second.messages {
+    let mut found_raw = false;
+    for message in &fourth.messages {
         for block in &message.content {
             if let morpheus_runtime::providers::ContentBlock::ToolResult { content, .. } = block {
                 if content.contains("receipt elided") && content.contains(&expected_handle) {
                     found_stub = true;
                 }
                 if content == &big {
-                    found_recovered = true;
+                    found_raw = true;
                 }
             }
         }
     }
-    assert!(found_stub, "history must carry the handle stub");
+    assert!(found_stub, "aged receipt must fold to a handle stub");
     assert!(
-        !found_recovered,
-        "the raw 4000-byte body must not be re-sent on the next turn"
+        !found_raw,
+        "the raw 4000-byte body must not be re-sent once aged past the recent window"
     );
 
     // The recovery turn appended the full body via read_handle.
-    let third = &provider.requests()[2];
-    let recovered = third.messages.iter().flat_map(|message| &message.content).any(
+    let fifth = &provider.requests()[4];
+    let recovered = fifth.messages.iter().flat_map(|message| &message.content).any(
         |block| matches!(block,
             morpheus_runtime::providers::ContentBlock::ToolResult { content, .. } if content == &big),
     );
     assert!(recovered, "read_handle must return the original bytes");
 
-    let elisions = sink.events.iter().filter(|event| matches!(
-        event,
-        BuiltinEvent::ToolResult { elided: Some(_), .. }
-    ));
-    assert_eq!(elisions.count(), 1);
+    let ledger_elisions: usize = result
+        .ledger_rows
+        .iter()
+        .map(|row| row.elided.len())
+        .sum();
+    assert_eq!(ledger_elisions, 1);
     assert!(engine
         .read_handle(&expected_handle)
         .unwrap()

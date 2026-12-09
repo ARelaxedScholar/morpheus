@@ -21,7 +21,7 @@ use crate::memory::MemoryStore;
 use crate::plugins::{PluginFilterChain, PluginKind};
 use crate::profiles::{RoleProfile, PROMPT_SECTIONS};
 use crate::providers::{
-    decode_base64, ImagePart, Message, MessageRole, Provider, ProviderRequest,
+    decode_base64, ContentBlock, ImagePart, Message, MessageRole, Provider, ProviderRequest,
 };
 use crate::tools::{
     active_tools_with_plugins, tool_names, ToolCall, ToolDefinition, ToolExecutor, ToolOutcome,
@@ -32,7 +32,23 @@ use morpheus_core::{
 use serde_json::Value;
 
 /// Default cap on provider output tokens per turn.
-pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 4096;
+///
+/// Reasoning models (DeepSeek, Claude extended thinking, etc.) count internal
+/// reasoning tokens inside `max_tokens`, so 4096 frequently truncates before
+/// any visible text or tool call is emitted.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
+
+/// Maximum consecutive truncated turns (`finish_reason == "length"` or
+/// `stop_reason == "max_tokens"`) nudged to continue before failing loudly.
+pub const MAX_CONSECUTIVE_TRUNCATIONS: u32 = 3;
+
+/// True when a provider's stop/finish reason signals output-token truncation.
+pub fn is_truncated_stop_reason(stop_reason: Option<&str>) -> bool {
+    stop_reason.is_some_and(|reason| {
+        let trimmed = reason.trim();
+        trimmed.eq_ignore_ascii_case("length") || trimmed.eq_ignore_ascii_case("max_tokens")
+    })
+}
 
 /// Rough but deterministic token estimate used only for shape accounting.
 /// Bytes are counted rather than Unicode scalar values so JSON framing counts.
@@ -71,6 +87,12 @@ pub enum BuiltinEvent {
     Fuel {
         turn: u64,
         remaining_fuel: u64,
+    },
+    Truncated {
+        turn: u64,
+        stop_reason: String,
+        retry: u32,
+        max_retries: u32,
     },
     Refused {
         turn: u64,
@@ -125,15 +147,27 @@ impl<'a> BuiltinLoopRequest<'a> {
         grant: Grant,
         user_prompt: impl Into<String>,
     ) -> Self {
+        let max_output_tokens = role
+            .max_output_tokens
+            .filter(|&tokens| tokens > 0)
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
         Self {
             role,
             ctx,
             grant,
             user_prompt: user_prompt.into(),
             images: Vec::new(),
-            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            max_output_tokens,
             temperature: None,
         }
+    }
+
+    /// Override the per-turn output token limit sent to the provider.
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
+        if max_output_tokens > 0 {
+            self.max_output_tokens = max_output_tokens;
+        }
+        self
     }
 
     /// Attach images to the user's initial turn.
@@ -233,6 +267,17 @@ fn request_bytes(request: &ProviderRequest) -> Result<Vec<u8>> {
 /// `(Assistant, Tool)` call-and-result pair.
 pub const IMAGE_EVICTION_KEEP_RECENT_TURNS: usize = 2;
 
+/// How many trailing logical turns keep oversized tool results inline before
+/// folding them to SHA-256 receipt handles. Keeping the latest 2 turns inline
+/// lets the model read fresh tool outputs (such as an initial 5–13 KB state
+/// summary) without burning a round-trip on `read_handle`, while older turns
+/// still collapse to compact handles.
+pub const RECEIPT_ELISION_KEEP_RECENT_TURNS: usize = 2;
+
+/// Safety ceiling above which a single tool result is elided immediately rather
+/// than kept inline for the recent-turn window.
+pub const IMMEDIATE_RECEIPT_ELISION_BYTES: usize = 64 * 1024;
+
 /// Accounting produced by one pass of [`evict_stale_images_with_accounting`].
 #[derive(Debug, Default, Clone)]
 pub struct ImageEvictionReport {
@@ -242,10 +287,30 @@ pub struct ImageEvictionReport {
     pub elided_refs: Vec<ElidedRef>,
 }
 
+/// Accounting produced by one pass of [`elide_stale_receipts_with_accounting`].
+#[derive(Debug, Default, Clone)]
+pub struct ReceiptElisionReport {
+    pub elided: usize,
+    pub elided_bytes: u64,
+    pub removed_tokens: u64,
+    pub elided_refs: Vec<ElidedRef>,
+}
+
+fn format_elided_receipt_stub(bytes: usize, handle: &str) -> String {
+    format!(
+        "[receipt elided: {bytes} bytes at {handle}. Call read_handle with this handle to retrieve the full output.]"
+    )
+}
+
+fn is_elided_receipt_stub(content: &str) -> bool {
+    content.starts_with("[receipt elided: ")
+        && content.contains("Call read_handle with this handle to retrieve the full output.]")
+}
+
 /// Find the message-index split before the last `keep_recent_turns` logical
 /// turns. An `(Assistant, Tool)` pair counts as one turn so a single tool call
-/// never prematurely evicts the opening user screenshot.
-fn image_eviction_split_index(messages: &[Message], keep_recent_turns: usize) -> usize {
+/// never prematurely evicts the opening user screenshot or fresh tool output.
+fn recent_turn_split_index(messages: &[Message], keep_recent_turns: usize) -> usize {
     if keep_recent_turns == 0 {
         return messages.len();
     }
@@ -262,6 +327,57 @@ fn image_eviction_split_index(messages: &[Message], keep_recent_turns: usize) ->
         turns_kept += 1;
     }
     idx
+}
+
+/// Fold oversized [`ContentBlock::ToolResult`] payloads from logical turns
+/// older than the last `keep_recent_turns` into SHA-256 receipt stubs.
+///
+/// Every elided payload is written to `memory` before replacement so
+/// `read_handle` can always recover the exact bytes. Already-elided stubs and
+/// payloads at or below `threshold_bytes` are left untouched.
+pub fn elide_stale_receipts_with_accounting(
+    messages: &mut [Message],
+    memory: &MemoryStore,
+    keep_recent_turns: usize,
+    threshold_bytes: usize,
+    turn: u64,
+) -> ReceiptElisionReport {
+    let split = recent_turn_split_index(messages, keep_recent_turns);
+    let mut report = ReceiptElisionReport::default();
+    for (msg_idx, message) in messages.iter_mut().take(split).enumerate() {
+        if message.role != MessageRole::Tool {
+            continue;
+        }
+        for block in &mut message.content {
+            let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            if content.len() <= threshold_bytes || is_elided_receipt_stub(content) {
+                continue;
+            }
+            let raw_len = content.len();
+            let Ok(receipt) = memory.put_receipt(content.as_bytes()) else {
+                continue;
+            };
+            let stub = format_elided_receipt_stub(raw_len, &receipt.handle);
+            let removed = sat_sub(estimate_tokens(raw_len), estimate_tokens(stub.len()));
+            *content = stub;
+            report.elided_bytes = report.elided_bytes.saturating_add(receipt.bytes);
+            report.removed_tokens = report.removed_tokens.saturating_add(removed);
+            report.elided_refs.push(ElidedRef::new(
+                format!("t{turn}:m{msg_idx}:{tool_use_id}"),
+                receipt.handle,
+                receipt.bytes,
+            ));
+            report.elided += 1;
+        }
+    }
+    report
 }
 
 /// Evict images from logical turns older than the last `keep_recent_turns`.
@@ -288,7 +404,7 @@ pub fn evict_stale_images_with_accounting(
     keep_recent_turns: usize,
     turn: u64,
 ) -> ImageEvictionReport {
-    let split = image_eviction_split_index(messages, keep_recent_turns);
+    let split = recent_turn_split_index(messages, keep_recent_turns);
     let mut report = ImageEvictionReport::default();
     for (msg_idx, message) in messages.iter_mut().take(split).enumerate() {
         if message.images.is_empty() {
@@ -599,9 +715,14 @@ impl<'a> LoopState<'a> {
         call: &ToolCall,
         outcome: &ToolOutcome,
     ) -> Result<Option<String>> {
+        // Keep moderate tool outputs (<= IMMEDIATE_RECEIPT_ELISION_BYTES)
+        // inline for the recent-turn window so the model can actually read
+        // them on the very next turn; `elide_stale_receipts_with_accounting`
+        // folds them once they age past RECEIPT_ELISION_KEEP_RECENT_TURNS.
+        // Only truly huge outputs elide immediately.
         if self.policy.receipts != ReceiptsMode::Handle
             || outcome.tool == "read_handle"
-            || outcome.content.len() <= RECEIPT_ELISION_THRESHOLD_BYTES
+            || outcome.content.len() <= IMMEDIATE_RECEIPT_ELISION_BYTES
         {
             return Ok(None);
         }
@@ -609,9 +730,10 @@ impl<'a> LoopState<'a> {
             .engine
             .memory()
             .put_receipt(outcome.content.as_bytes())?;
+        let stub = format_elided_receipt_stub(outcome.content.len(), &receipt.handle);
         let removed = sat_sub(
             estimate_tokens(outcome.content.len()),
-            estimate_tokens(outcome.content.len().min(256)),
+            estimate_tokens(stub.len()),
         );
         let reference = ElidedRef::new(
             format!("{turn}:{}", call.id),
@@ -640,6 +762,7 @@ pub fn run_builtin_loop(
         .unwrap_or(0);
     let request_id = request.ctx.request_id.clone();
     let mut state = LoopState::new(engine, request)?;
+    let mut consecutive_truncations: u32 = 0;
 
     loop {
         let turn = state.turns + 1;
@@ -647,9 +770,9 @@ pub fn run_builtin_loop(
             turn,
             remaining_fuel: state.remaining_fuel,
         });
-        // Older screenshots collapse to SHA-256 visual anchors only when
-        // handle receipts are enabled (so `read_handle` is available to
-        // recover them); the newest logical turns stay inline.
+        // Older screenshots and oversized tool receipts collapse to SHA-256
+        // handles only when handle receipts are enabled (so `read_handle` is
+        // available to recover them); the newest logical turns stay inline.
         if state.policy.receipts == ReceiptsMode::Handle {
             let img_eviction = evict_stale_images_with_accounting(
                 &mut state.messages,
@@ -666,6 +789,23 @@ pub fn run_builtin_loop(
                 state.elided_bytes = state
                     .elided_bytes
                     .saturating_add(img_eviction.elided_bytes);
+            }
+            let receipt_elision = elide_stale_receipts_with_accounting(
+                &mut state.messages,
+                state.engine.memory(),
+                RECEIPT_ELISION_KEEP_RECENT_TURNS,
+                RECEIPT_ELISION_THRESHOLD_BYTES,
+                turn,
+            );
+            if receipt_elision.elided > 0 {
+                state.pending.refs.extend(receipt_elision.elided_refs);
+                state.pending.tokens = state
+                    .pending
+                    .tokens
+                    .saturating_add(receipt_elision.removed_tokens);
+                state.elided_bytes = state
+                    .elided_bytes
+                    .saturating_add(receipt_elision.elided_bytes);
             }
         }
         let plan = state.plan_turn()?;
@@ -719,10 +859,58 @@ pub fn run_builtin_loop(
             output_tokens: response.output_tokens,
         });
 
+        let truncated = is_truncated_stop_reason(response.stop_reason.as_deref());
         if response.tool_calls.is_empty() {
+            if truncated {
+                let stop_reason = response
+                    .stop_reason
+                    .clone()
+                    .unwrap_or_else(|| "length".into());
+                if consecutive_truncations >= MAX_CONSECUTIVE_TRUNCATIONS {
+                    return Err(RuntimeError::Provider(format!(
+                        "model response truncated at max_output_tokens={} on turn {} after {} continuation attempts (stop_reason={:?})",
+                        state.max_output_tokens,
+                        turn,
+                        consecutive_truncations,
+                        stop_reason,
+                    )));
+                }
+                consecutive_truncations += 1;
+                sink.emit(&BuiltinEvent::Truncated {
+                    turn,
+                    stop_reason: stop_reason.clone(),
+                    retry: consecutive_truncations,
+                    max_retries: MAX_CONSECUTIVE_TRUNCATIONS,
+                });
+                // Always record a non-empty assistant turn before the user
+                // continuation nudge so Anthropic/OpenAI never see consecutive
+                // user turns when reasoning exhausted max_tokens with `content: ""`.
+                let assistant_stub = if response.text.trim().is_empty() {
+                    "[response truncated at max_tokens before visible output]"
+                } else {
+                    response.text.as_str()
+                };
+                state.messages.push(Message::assistant_text(assistant_stub));
+                let nudge = if state.role.barricade {
+                    format!(
+                        "Your previous response was truncated at the output token limit (stop_reason={stop_reason}). Keep reasoning concise and either call your next tool or emit the complete, schema-valid JSON artifact now."
+                    )
+                } else if response.text.trim().is_empty() {
+                    format!(
+                        "Your previous response hit the output token limit (stop_reason={stop_reason}) before producing visible output or tool calls. Keep your reasoning brief and either invoke your next tool call or provide your final answer now."
+                    )
+                } else {
+                    format!(
+                        "Your previous response was truncated at the output token limit (stop_reason={stop_reason}). Continue by invoking your next tool call, or provide your complete final answer concisely."
+                    )
+                };
+                state.messages.push(Message::user_text(nudge));
+                continue;
+            }
             let final_text = finalize(&mut state, turn, &turn_request_id, response.text, sink)?;
             return finish(&state, request_id, start_seq, final_text);
         }
+        consecutive_truncations = 0;
 
         if let Some(unauthorized) = response
             .tool_calls
@@ -769,14 +957,23 @@ pub fn run_builtin_loop(
                 tool: call.name.clone(),
                 arguments: call.input.clone(),
             });
-            let outcome = state.executor.execute(call);
+            let outcome = if truncated && !call.input.is_object() {
+                ToolOutcome {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    content: format!(
+                        "error: tool call `{}` arguments were truncated at max_output_tokens={} (invalid JSON); re-issue the tool call with concise, valid JSON arguments.",
+                        call.name, state.max_output_tokens
+                    ),
+                    is_error: true,
+                    images: Vec::new(),
+                }
+            } else {
+                state.executor.execute(call)
+            };
             let handle = state.elide_outcome(turn, call, &outcome)?;
             let content = match &handle {
-                Some(handle) => format!(
-                    "[receipt elided: {} bytes at {}. Call read_handle with this handle to retrieve the full output.]",
-                    outcome.content.len(),
-                    handle
-                ),
+                Some(handle) => format_elided_receipt_stub(outcome.content.len(), handle),
                 None => outcome.content.clone(),
             };
             sink.emit(&BuiltinEvent::ToolResult {
@@ -1250,6 +1447,264 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         assert_eq!(preview.request.messages[0].images.len(), 1);
         assert_eq!(preview.request.messages[0].images[0].media_type, "image/png");
         assert_eq!(preview.request.messages[0].images[0].base64_data, "iVBORw0KGgo=");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_empty_length_response_nudges_and_continues_instead_of_silent_ok() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use crate::tools::ToolCall;
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("truncation-nudge");
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        std::fs::write(dir.join("note.txt"), "hello").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_trunc", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                // Exact DeepSeek failure mode: reasoning exhausts max_tokens,
+                // returns empty content + no tool calls + finish_reason="length".
+                ProviderResponse {
+                    text: String::new(),
+                    tool_calls: Vec::new(),
+                    input_tokens: 200,
+                    output_tokens: 4096,
+                    stop_reason: Some("length".into()),
+                },
+                // After continuation nudge, model calls a tool and then finishes.
+                ProviderResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall::new("c1", "read", json!({"path": "note.txt"}))],
+                    input_tokens: 250,
+                    output_tokens: 40,
+                    stop_reason: Some("tool_calls".into()),
+                },
+                ProviderResponse {
+                    text: "read note: hello".into(),
+                    tool_calls: Vec::new(),
+                    input_tokens: 300,
+                    output_tokens: 20,
+                    stop_reason: Some("stop".into()),
+                },
+            ],
+        );
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "read note.txt");
+        assert_eq!(req.max_output_tokens, DEFAULT_MAX_OUTPUT_TOKENS);
+        assert_eq!(DEFAULT_MAX_OUTPUT_TOKENS, 16_384);
+        let mut sink = CollectingSink::default();
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+
+        assert_eq!(run.final_text, "read note: hello");
+        assert_eq!(run.turns, 3);
+        assert_eq!(run.total_output_tokens, 4096 + 40 + 20);
+        assert!(sink.events.iter().any(|ev| matches!(
+            ev,
+            BuiltinEvent::Truncated {
+                turn: 1,
+                retry: 1,
+                ..
+            }
+        )));
+
+        // Verify valid message alternation on turn 2: User -> Assistant (non-empty) -> User (nudge)
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].max_tokens, 16_384);
+        assert_eq!(reqs[1].messages.len(), 3);
+        assert_eq!(reqs[1].messages[0].role, MessageRole::User);
+        assert_eq!(reqs[1].messages[1].role, MessageRole::Assistant);
+        assert!(!message_text(&reqs[1].messages[1]).trim().is_empty());
+        assert_eq!(reqs[1].messages[2].role, MessageRole::User);
+        assert!(message_text(&reqs[1].messages[2]).contains("output token limit"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_truncation_fails_loudly_after_max_retries() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+
+        let dir = crate::test_support::temp_dir("truncation-exhausted");
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_trunc_fail", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let truncated = || ProviderResponse {
+            text: String::new(),
+            tool_calls: Vec::new(),
+            input_tokens: 100,
+            output_tokens: 16384,
+            stop_reason: Some("max_tokens".into()),
+        };
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![truncated(), truncated(), truncated(), truncated()],
+        );
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "impossible reasoning");
+        let mut sink = CollectingSink::default();
+        let err = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("truncated"), "unexpected error: {msg}");
+        assert!(msg.contains("3 continuation attempts"), "unexpected error: {msg}");
+        assert_eq!(provider.call_count(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_receipt_elision_keeps_recent_two_turns_inline_then_folds() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use crate::tools::ToolCall;
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("deferred-receipts");
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let summary = "S".repeat(8192);
+        std::fs::write(dir.join("summary.txt"), &summary).unwrap();
+        std::fs::write(dir.join("tiny.txt"), "ok").unwrap();
+        let expected_handle = format!("sha256:{}", sha256_hex(summary.as_bytes()));
+
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_def", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                // Turn 1: read 8 KB summary
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new("c1", "read", json!({"path": "summary.txt"}))],
+                    10,
+                    5,
+                ),
+                // Turn 2: model sees 8 KB inline, reads tiny.txt
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new("c2", "read", json!({"path": "tiny.txt"}))],
+                    20,
+                    5,
+                ),
+                // Turn 3: 8 KB is still in the latest 2 turns, reads tiny.txt again
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new("c3", "read", json!({"path": "tiny.txt"}))],
+                    20,
+                    5,
+                ),
+                // Turn 4: 8 KB has now aged past 2 logical turns and MUST be folded!
+                // Model re-hydrates via read_handle.
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new(
+                        "c4",
+                        "read_handle",
+                        json!({"handle": expected_handle}),
+                    )],
+                    15,
+                    5,
+                ),
+                ProviderResponse::final_text("done", 15, 5),
+            ],
+        );
+
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "inspect summary");
+        let mut sink = CollectingSink::default();
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(run.final_text, "done");
+        assert_eq!(run.elided_bytes, 8192);
+
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 5);
+
+        let tool_contents = |r: &ProviderRequest| -> Vec<String> {
+            r.messages
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Turn 2 (right after reading summary.txt): full 8 KB MUST be inline!
+        assert!(
+            tool_contents(&reqs[1]).iter().any(|c| c == &summary),
+            "turn 2 must keep 8 KB summary inline"
+        );
+        // Turn 3 (still within latest 2 logical turns): full 8 KB MUST stay inline!
+        assert!(
+            tool_contents(&reqs[2]).iter().any(|c| c == &summary),
+            "turn 3 must still keep 8 KB summary inline"
+        );
+        // Turn 4 (aged past latest 2 logical turns): 8 KB MUST be folded to handle stub!
+        let t4_tools = tool_contents(&reqs[3]);
+        assert!(
+            !t4_tools.iter().any(|c| c == &summary),
+            "turn 4 must fold aged 8 KB summary"
+        );
+        assert!(
+            t4_tools
+                .iter()
+                .any(|c| c.contains("receipt elided") && c.contains(&expected_handle)),
+            "turn 4 must carry the SHA-256 handle stub"
+        );
+        // Turn 5 (after read_handle): full 8 KB recovered verbatim!
+        assert!(
+            tool_contents(&reqs[4]).iter().any(|c| c == &summary),
+            "read_handle must recover the full 8 KB summary"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_output_above_immediate_ceiling_elides_immediately() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use crate::tools::ToolCall;
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("immediate-huge-receipt");
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let huge = "H".repeat(IMMEDIATE_RECEIPT_ELISION_BYTES + 1024);
+        std::fs::write(dir.join("huge.txt"), &huge).unwrap();
+        let expected_handle = format!("sha256:{}", sha256_hex(huge.as_bytes()));
+
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_huge", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new("c1", "read", json!({"path": "huge.txt"}))],
+                    10,
+                    5,
+                ),
+                ProviderResponse::final_text("seen handle", 10, 5),
+            ],
+        );
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "read huge.txt");
+        let mut sink = CollectingSink::default();
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(run.elided_bytes, huge.len() as u64);
+        let second = &provider.requests()[1];
+        let has_stub = second.messages.iter().flat_map(|m| m.content.iter()).any(|b| {
+            matches!(b, ContentBlock::ToolResult { content, .. }
+                if content.contains("receipt elided") && content.contains(&expected_handle))
+        });
+        assert!(has_stub, "output above 64 KiB must elide immediately");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

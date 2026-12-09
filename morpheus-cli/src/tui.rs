@@ -4464,6 +4464,16 @@ impl TuiState {
                             BuiltinEvent::Fuel { remaining_fuel, .. } => {
                                 self.fuel = remaining_fuel;
                             }
+                            BuiltinEvent::Truncated {
+                                turn,
+                                stop_reason,
+                                retry,
+                                max_retries,
+                            } => {
+                                self.live_status = Some(format!(
+                                    "turn {turn} truncated ({stop_reason}) · continuing {retry}/{max_retries}"
+                                ));
+                            }
                             BuiltinEvent::AssistantText { .. } | BuiltinEvent::Refused { .. } => {}
                         }
                     }

@@ -1428,6 +1428,123 @@ fn unpinned_cli_uses_isolated_default_profile_state() {
             .ends_with("morpheus/profiles/default")
     );
 }
+
+#[test]
+fn builtin_run_supports_max_output_tokens_and_preserves_telemetry_on_error() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let dir = temp_dir("builtin-max-tokens-and-error-telemetry");
+
+    // 1. Default max_tokens is 16384; --max-output-tokens overrides it cleanly.
+    let default_dry = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "ollama",
+            "--dry-run",
+            "check default max tokens",
+        ],
+    );
+    assert!(default_dry.status.success(), "{}", stdout(&default_dry));
+    let v = json_of(&default_dry);
+    assert_eq!(v["request"]["max_tokens"], 16384);
+
+    let custom_dry = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "ollama",
+            "--max-output-tokens",
+            "24576",
+            "--dry-run",
+            "check override",
+        ],
+    );
+    assert!(custom_dry.status.success(), "{}", stdout(&custom_dry));
+    let v = json_of(&custom_dry);
+    assert_eq!(v["request"]["max_tokens"], 24576);
+
+    // 2. Live mock server: turn 1 returns a tool call (with usage), turn 2 fails
+    // with non-retryable HTTP 400. Error JSON MUST preserve turns & token totals.
+    std::fs::write(dir.join("probe.txt"), "hello").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let t1_body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read", "arguments": "{\"path\":\"probe.txt\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 321, "completion_tokens": 45}
+        })
+        .to_string();
+        let responses = vec![
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                t1_body.len(),
+                t1_body
+            ),
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 10\r\nConnection: close\r\n\r\nbad-turn-2"
+                .to_string(),
+        ];
+        for resp in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let base_url = format!("http://{addr}/v1");
+    let failed = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "ollama",
+            "--base-url",
+            &base_url,
+            "read probe.txt",
+        ],
+    );
+    let _ = server.join();
+    assert!(!failed.status.success());
+    let err_json = json_of(&failed);
+    assert_eq!(err_json["status"], "error");
+    assert!(err_json["error"].as_str().unwrap().contains("HTTP 400"));
+    assert_eq!(err_json["turns"], 2);
+    assert_eq!(err_json["input_tokens"], 321);
+    assert_eq!(err_json["output_tokens"], 45);
+}
+
 fn base_isolated_models(dir: &Path) -> Command {
     let mut command = base(dir);
     command

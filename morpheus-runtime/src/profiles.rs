@@ -182,6 +182,9 @@ pub struct RoleProfile {
     pub allow_budget_meter: bool,
     #[serde(default)]
     pub max_fuel: u64,
+    /// Optional per-turn output token cap override for the built-in loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     #[serde(default)]
     pub policy: PolicyConfig,
     #[serde(default)]
@@ -336,6 +339,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
             allow_edg: false,
             allow_budget_meter: true,
             max_fuel: 50,
+            max_output_tokens: None,
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
                 toolsets: Vec::new(),
@@ -369,6 +373,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
             allow_edg: true,
             allow_budget_meter: true,
             max_fuel: 200,
+            max_output_tokens: None,
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
                 toolsets: Vec::new(),
@@ -400,6 +405,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
             allow_edg: false,
             allow_budget_meter: false,
             max_fuel: 100,
+            max_output_tokens: None,
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
                 toolsets: vec!["file".into(), "search".into(), "terminal".into()],
@@ -426,6 +432,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
             allow_edg: false,
             allow_budget_meter: false,
             max_fuel: 20,
+            max_output_tokens: None,
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
                 toolsets: Vec::new(),
@@ -463,6 +470,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
             allow_edg: true,
             allow_budget_meter: true,
             max_fuel: 500,
+            max_output_tokens: None,
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
                 toolsets: Vec::new(),

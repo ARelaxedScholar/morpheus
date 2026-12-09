@@ -983,6 +983,7 @@ pub struct RunSpec {
     pub receipts: Option<ReceiptsMode>,
     pub edg: Option<EdgMode>,
     pub budget_meter: Option<BudgetMeterMode>,
+    pub max_output_tokens: Option<u64>,
     pub dry_run: bool,
     pub prompt: String,
     /// Pane turns render quiet: assistant text plus one muted footer, with no
@@ -1003,6 +1004,7 @@ impl RunSpec {
             receipts: args.receipts.map(Into::into),
             edg: args.edg.map(Into::into),
             budget_meter: args.budget_meter.map(Into::into),
+            max_output_tokens: args.max_output_tokens,
             dry_run: args.dry_run,
             prompt: args.prompt.join(" "),
             interactive: false,
@@ -1321,14 +1323,39 @@ fn run_builtin(
     }
 
     let provider = provider_for(&config)?;
+    let start_seq = engine
+        .ledger()
+        .last_row()?
+        .map(|row| row.seq)
+        .unwrap_or(0);
     let mut sink = BuiltinCliSink {
         app,
         enabled: !app.json,
+        turns: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        remaining_fuel: grant.max_fuel,
     };
     let started = Instant::now();
     let result = match run_builtin_loop(engine, request, provider.as_ref(), &mut sink) {
         Ok(result) => result,
-        Err(error) => return refuse_run(app, engine, ctx, error),
+        Err(error) => {
+            if error.refusal_reason().is_some() {
+                return refuse_run(app, engine, ctx, error);
+            }
+            return render_builtin_error(
+                app,
+                engine,
+                ctx,
+                &config,
+                spec,
+                &sink,
+                grant.max_fuel,
+                start_seq,
+                started.elapsed().as_millis() as u64,
+                error,
+            );
+        }
     };
     render_builtin_result(
         app,
@@ -1343,15 +1370,107 @@ fn run_builtin(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_builtin_error(
+    app: &App,
+    engine: &MorpheusEngine,
+    ctx: &morpheus_runtime::CallContext,
+    config: &ProviderConfig,
+    spec: &RunSpec,
+    sink: &BuiltinCliSink<'_>,
+    fuel_initial: u64,
+    start_seq: u64,
+    elapsed_ms: u64,
+    error: RuntimeError,
+) -> Result<i32, CliError> {
+    let point = last_row_point(engine)?;
+    let turn_prefix = format!("{}/t", ctx.request_id);
+    let mut elided_bytes: u64 = 0;
+    let mut handles: Vec<String> = Vec::new();
+    if let Ok(rows) = engine.ledger().rows() {
+        for row in rows.into_iter().filter(|row| {
+            row.seq > start_seq
+                && (row.request_id == ctx.request_id || row.request_id.starts_with(&turn_prefix))
+        }) {
+            for reference in row.elided {
+                elided_bytes = elided_bytes.saturating_add(reference.bytes);
+                if !handles.contains(&reference.handle) {
+                    handles.push(reference.handle);
+                }
+            }
+        }
+    }
+    if app.json {
+        let value = json!({
+            "status": "error",
+            "mode": "builtin_loop",
+            "error": error.to_string(),
+            "role": spec.role,
+            "request_id": ctx.request_id,
+            "harness": "morpheus",
+            "provider": config.name,
+            "base_url": config.base_url,
+            "model": ctx.model,
+            "turns": sink.turns,
+            "input_tokens": sink.input_tokens,
+            "output_tokens": sink.output_tokens,
+            "elided_bytes": elided_bytes,
+            "elided_handles": handles,
+            "fuel": {"initial": fuel_initial, "remaining": sink.remaining_fuel},
+            "elapsed_ms": elapsed_ms,
+            "ledger": ledger_point_json(point.as_ref()),
+        });
+        app.emit("", value);
+    } else {
+        eprintln!(
+            "{} {} (turns={}, tokens={} in / {} out, elided={} bytes, fuel={}/{})",
+            app.theme.red("error:"),
+            error,
+            sink.turns,
+            sink.input_tokens,
+            sink.output_tokens,
+            elided_bytes,
+            sink.remaining_fuel,
+            fuel_initial,
+        );
+    }
+    Ok(1)
+}
+
 /// Live turn renderer. In JSON mode it stays silent so stdout remains one
-/// machine-readable document.
+/// machine-readable document, while still accumulating partial telemetry so
+/// errors never lose turn or token accounting.
 struct BuiltinCliSink<'a> {
     app: &'a App,
     enabled: bool,
+    turns: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    remaining_fuel: u64,
 }
 
 impl EventSink for BuiltinCliSink<'_> {
     fn emit(&mut self, event: &BuiltinEvent) {
+        match event {
+            BuiltinEvent::AssistantText {
+                turn,
+                input_tokens,
+                output_tokens,
+                ..
+            } => {
+                self.turns = self.turns.max(*turn);
+                self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
+                self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
+            }
+            BuiltinEvent::Fuel {
+                turn,
+                remaining_fuel,
+            } => {
+                self.turns = self.turns.max(*turn);
+                self.remaining_fuel = *remaining_fuel;
+            }
+            _ => {}
+        }
         if !self.enabled {
             return;
         }
@@ -1402,6 +1521,19 @@ impl EventSink for BuiltinCliSink<'_> {
                 None => println!("  {} {} · {}", theme.green("ok"), theme.cyan(tool), bytes),
             },
             BuiltinEvent::AssistantText { .. } | BuiltinEvent::Fuel { .. } => {}
+            BuiltinEvent::Truncated {
+                stop_reason,
+                retry,
+                max_retries,
+                ..
+            } => {
+                println!(
+                    "  {} {} {}",
+                    theme.amber("truncated"),
+                    theme.dim(format!("stop_reason={stop_reason}")),
+                    theme.dim(format!("continuing ({retry}/{max_retries})")),
+                );
+            }
             BuiltinEvent::Refused { reason, detail, .. } => {
                 println!(
                     "  {} {} {}",
