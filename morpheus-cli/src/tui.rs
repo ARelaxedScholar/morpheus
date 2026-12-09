@@ -4761,6 +4761,20 @@ impl TuiState {
                                         last.started_at.map(|s| s.elapsed().as_millis() as u64);
                                 }
                             }
+                            BuiltinEvent::AssistantDelta { text, .. } => {
+                                if self.live_text.is_empty() {
+                                    reap_stale_running_tools(&mut self.live_tools);
+                                }
+                                self.live_stream_chars = self
+                                    .live_stream_chars
+                                    .saturating_add(text.chars().count());
+                                self.live_text.push_str(&text);
+                                self.live_text_version =
+                                    self.live_text_version.wrapping_add(1);
+                                self.live_phase_thought = false;
+                                self.live_last_event_at = Some(Instant::now());
+                                self.live_status = Some("streaming".into());
+                            }
                             BuiltinEvent::Fuel { remaining_fuel, .. } => {
                                 self.fuel = remaining_fuel;
                             }

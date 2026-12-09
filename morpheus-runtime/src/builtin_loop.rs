@@ -85,6 +85,11 @@ pub enum BuiltinEvent {
         input_tokens: u64,
         output_tokens: u64,
     },
+    /// A streamed fragment of the assistant's visible text for this turn.
+    AssistantDelta {
+        turn: u64,
+        text: String,
+    },
     Fuel {
         turn: u64,
         remaining_fuel: u64,
@@ -882,7 +887,12 @@ pub fn run_builtin_loop(
             remaining_fuel: state.remaining_fuel,
         });
 
-        let response = provider.complete(&plan.request)?;
+        let response = provider.complete_streaming(&plan.request, &mut |delta| {
+            sink.emit(&BuiltinEvent::AssistantDelta {
+                turn,
+                text: delta.to_string(),
+            });
+        })?;
         let turn_request_id = format!("{}/t{turn}", state.request_id);
         state
             .engine
@@ -1510,6 +1520,62 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn streaming_provider_emits_visible_deltas_before_the_final_turn() {
+        use crate::providers::{Provider, ProviderResponse};
+        use std::sync::Mutex;
+
+        struct DeltaProvider {
+            response: Mutex<Option<ProviderResponse>>,
+        }
+        impl Provider for DeltaProvider {
+            fn name(&self) -> &str {
+                "delta"
+            }
+            fn complete(&self, _request: &crate::providers::ProviderRequest) -> crate::Result<ProviderResponse> {
+                self.response
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| crate::RuntimeError::Provider("exhausted".into()))
+            }
+            fn complete_streaming(
+                &self,
+                request: &crate::providers::ProviderRequest,
+                on_delta: &mut dyn FnMut(&str),
+            ) -> crate::Result<ProviderResponse> {
+                on_delta("streamed ");
+                on_delta("answer");
+                self.complete(request)
+            }
+        }
+
+        let dir = crate::test_support::temp_dir("streaming-deltas");
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_delta", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let provider = DeltaProvider {
+            response: Mutex::new(Some(ProviderResponse::final_text("streamed answer", 11, 4))),
+        };
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "stream please");
+        let mut sink = CollectingSink::default();
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(run.final_text, "streamed answer");
+        let deltas: Vec<&str> = sink
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                BuiltinEvent::AssistantDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["streamed ", "answer"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn truncated_empty_length_response_nudges_and_continues_instead_of_silent_ok() {
         use crate::providers::{ProviderResponse, ScriptedProvider};

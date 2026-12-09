@@ -18,7 +18,8 @@ use crate::error::{Result, RuntimeError};
 use crate::tools::{ToolCall, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -390,6 +391,16 @@ impl ProviderResponse {
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     fn complete(&self, request: &ProviderRequest) -> Result<ProviderResponse>;
+
+    /// Complete a turn while forwarding assistant text deltas. Providers that
+    /// cannot stream fall back to a single non-streaming completion.
+    fn complete_streaming(
+        &self,
+        request: &ProviderRequest,
+        _on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ProviderResponse> {
+        self.complete(request)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -794,6 +805,66 @@ impl Provider for HttpProvider {
             }
         }
     }
+
+    fn complete_streaming(
+        &self,
+        request: &ProviderRequest,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ProviderResponse> {
+        let endpoint = self.config.endpoint();
+        let body = match self.config.kind {
+            ProviderKind::OpenAiCompatible => {
+                let mut body = openai_body(request);
+                body["stream"] = Value::Bool(true);
+                body
+            }
+            ProviderKind::Anthropic => {
+                let mut body = anthropic_body(request);
+                body["stream"] = Value::Bool(true);
+                body
+            }
+        };
+        let mut http = self
+            .agent
+            .post(&endpoint)
+            .set("content-type", "application/json");
+        match self.config.kind {
+            ProviderKind::OpenAiCompatible => {
+                if !self.api_key.is_empty() {
+                    http = http.set("authorization", &format!("Bearer {}", self.api_key));
+                }
+            }
+            ProviderKind::Anthropic => {
+                http = http
+                    .set("x-api-key", &self.api_key)
+                    .set("anthropic-version", "2023-06-01");
+            }
+        }
+        let response = match http.send_json(&body) {
+            Ok(response) => response,
+            Err(ureq::Error::Status(code, response)) => {
+                let detail = response
+                    .into_string()
+                    .unwrap_or_else(|_| "(unreadable error body)".into());
+                return Err(RuntimeError::Provider(format!(
+                    "{} returned HTTP {code}: {}",
+                    self.config.name,
+                    truncate(&detail, 800)
+                )));
+            }
+            Err(error) => {
+                // A streaming request that never started is safe to retry as a
+                // normal completion.
+                let _ = error;
+                return self.complete(request);
+            }
+        };
+        let reader = BufReader::new(response.into_reader());
+        match self.config.kind {
+            ProviderKind::OpenAiCompatible => parse_openai_stream(reader, on_delta),
+            ProviderKind::Anthropic => parse_anthropic_stream(reader, on_delta),
+        }
+    }
 }
 
 /// Deterministic offline provider for tests. Replays scripted responses and
@@ -994,6 +1065,261 @@ fn openai_body(request: &ProviderRequest) -> Value {
         body.insert("reasoning_effort".into(), Value::String(effort.to_string()));
     }
     Value::Object(body)
+}
+
+/// Iterate Server-Sent Events, calling `on_event(event_name, data)` for each
+/// complete event. Handles multi-line `data:` fields and a trailing event.
+fn read_sse_events<R: BufRead>(
+    reader: R,
+    mut on_event: impl FnMut(Option<&str>, &str) -> Result<bool>,
+) -> Result<()> {
+    let mut event_name: Option<String> = None;
+    let mut data = String::new();
+    for line in reader.lines() {
+        let line = line.map_err(|error| {
+            RuntimeError::Provider(format!("read streaming response: {error}"))
+        })?;
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if !data.is_empty() {
+                let keep_going = on_event(event_name.take().as_deref(), &data)?;
+                data.clear();
+                if !keep_going {
+                    return Ok(());
+                }
+            }
+            event_name = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            event_name = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    if !data.is_empty() {
+        let _ = on_event(event_name.as_deref(), &data)?;
+    }
+    Ok(())
+}
+
+fn tool_calls_from_stream(
+    tools: BTreeMap<usize, (String, String, String)>,
+) -> Vec<ToolCall> {
+    tools
+        .into_values()
+        .filter(|(_, name, _)| !name.trim().is_empty())
+        .map(|(id, name, arguments)| {
+            let input = serde_json::from_str(&arguments).unwrap_or(Value::Null);
+            ToolCall::new(id, name, input)
+        })
+        .collect()
+}
+
+fn parse_openai_stream<R: BufRead>(
+    reader: R,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<ProviderResponse> {
+    let mut text = String::new();
+    let mut tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut stop_reason = None;
+    let mut done = false;
+
+    read_sse_events(reader, |_event, data| {
+        let data = data.trim();
+        if data.is_empty() {
+            return Ok(true);
+        }
+        if data == "[DONE]" {
+            done = true;
+            return Ok(false);
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            return Ok(true);
+        };
+        if let Some(usage) = value.get("usage") {
+            input_tokens = usage
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(input_tokens);
+            output_tokens = usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(output_tokens);
+        }
+        let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+            return Ok(true);
+        };
+        for choice in choices {
+            if let Some(delta) = choice.get("delta") {
+                if let Some(chunk) = delta.get("content").and_then(Value::as_str) {
+                    if !chunk.is_empty() {
+                        text.push_str(chunk);
+                        on_delta(chunk);
+                    }
+                }
+                if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        let index = call
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        let entry = tools.entry(index).or_default();
+                        if let Some(id) = call.get("id").and_then(Value::as_str) {
+                            if !id.is_empty() {
+                                entry.0 = id.to_string();
+                            }
+                        }
+                        if let Some(function) = call.get("function") {
+                            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                                if !name.is_empty() {
+                                    entry.1.push_str(name);
+                                }
+                            }
+                            if let Some(arguments) =
+                                function.get("arguments").and_then(Value::as_str)
+                            {
+                                entry.2.push_str(arguments);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                if !reason.is_empty() {
+                    stop_reason = Some(reason.to_string());
+                }
+            }
+        }
+        Ok(true)
+    })?;
+    if !done && stop_reason.is_none() && text.is_empty() && tools.is_empty() {
+        return Err(RuntimeError::Provider(
+            "streaming response ended without content".into(),
+        ));
+    }
+    Ok(ProviderResponse {
+        text,
+        tool_calls: tool_calls_from_stream(tools),
+        input_tokens,
+        output_tokens,
+        stop_reason,
+    })
+}
+
+fn parse_anthropic_stream<R: BufRead>(
+    reader: R,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<ProviderResponse> {
+    let mut text = String::new();
+    let mut tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut stop_reason = None;
+
+    read_sse_events(reader, |event, data| {
+        let data = data.trim();
+        if data.is_empty() {
+            return Ok(true);
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            return Ok(true);
+        };
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .or(event)
+            .unwrap_or_default();
+        match kind {
+            "message_start" => {
+                input_tokens = value
+                    .pointer("/message/usage/input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(input_tokens);
+            }
+            "content_block_start" => {
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let Some(block) = value.get("content_block") else {
+                    return Ok(true);
+                };
+                match block.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => {
+                        let entry = tools.entry(index).or_default();
+                        if let Some(id) = block.get("id").and_then(Value::as_str) {
+                            entry.0 = id.to_string();
+                        }
+                        if let Some(name) = block.get("name").and_then(Value::as_str) {
+                            entry.1 = name.to_string();
+                        }
+                    }
+                    Some("text") => {
+                        if let Some(chunk) = block.get("text").and_then(Value::as_str) {
+                            if !chunk.is_empty() {
+                                text.push_str(chunk);
+                                on_delta(chunk);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_delta" => {
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let Some(delta) = value.get("delta") else {
+                    return Ok(true);
+                };
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(chunk) = delta.get("text").and_then(Value::as_str) {
+                            if !chunk.is_empty() {
+                                text.push_str(chunk);
+                                on_delta(chunk);
+                            }
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(partial) =
+                            delta.get("partial_json").and_then(Value::as_str)
+                        {
+                            tools.entry(index).or_default().2.push_str(partial);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str)
+                {
+                    stop_reason = Some(reason.to_string());
+                }
+                output_tokens = value
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(output_tokens);
+            }
+            "message_stop" => return Ok(false),
+            "error" => {
+                return Err(RuntimeError::Provider(format!(
+                    "streaming error: {}",
+                    truncate(data, 400)
+                )));
+            }
+            _ => {}
+        }
+        Ok(true)
+    })?;
+    Ok(ProviderResponse {
+        text,
+        tool_calls: tool_calls_from_stream(tools),
+        input_tokens,
+        output_tokens,
+        stop_reason,
+    })
 }
 
 fn parse_openai_response(value: &Value) -> Result<ProviderResponse> {
@@ -1590,6 +1916,70 @@ mod tests {
         assert!(is_provider_secret_env("ANTHROPIC_API_KEY"));
         assert!(!is_provider_secret_env("TAVILY_API_KEY"));
         assert!(!is_provider_secret_env("PATH"));
+    }
+
+
+    #[test]
+    fn openai_sse_stream_accumulates_text_tools_and_usage() {
+        let events = [
+            json!({"choices":[{"delta":{"content":"Hel"}}]}),
+            json!({"choices":[{"delta":{"content":"lo"}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\"path\":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"note.txt\"}"}}]},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":7}}),
+        ];
+        let mut raw = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        raw.push_str("data: [DONE]\n\n");
+
+        let mut deltas = String::new();
+        let response = parse_openai_stream(
+            std::io::Cursor::new(raw.as_bytes()),
+            &mut |delta| deltas.push_str(delta),
+        )
+        .unwrap();
+        assert_eq!(deltas, "Hello");
+        assert_eq!(response.text, "Hello");
+        assert_eq!(response.input_tokens, 12);
+        assert_eq!(response.output_tokens, 7);
+        assert_eq!(response.stop_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].name, "read");
+        assert_eq!(response.tool_calls[0].input["path"], "note.txt");
+    }
+
+    #[test]
+    fn anthropic_sse_stream_accumulates_text_and_tool_input() {
+        let events = [
+            ("message_start", json!({"type":"message_start","message":{"usage":{"input_tokens":21}}})),
+            ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hi "}})),
+            ("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"there"}})),
+            ("content_block_start", json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read"}})),
+            ("content_block_delta", json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}})),
+            ("content_block_delta", json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"x.txt\"}"}})),
+            ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}})),
+            ("message_stop", json!({"type":"message_stop"})),
+        ];
+        let raw = events
+            .iter()
+            .map(|(name, event)| format!("event: {name}\ndata: {event}\n\n"))
+            .collect::<String>();
+
+        let mut deltas = String::new();
+        let response = parse_anthropic_stream(
+            std::io::Cursor::new(raw.as_bytes()),
+            &mut |delta| deltas.push_str(delta),
+        )
+        .unwrap();
+        assert_eq!(deltas, "Hi there");
+        assert_eq!(response.text, "Hi there");
+        assert_eq!(response.input_tokens, 21);
+        assert_eq!(response.output_tokens, 9);
+        assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].input["path"], "x.txt");
     }
 
     fn spawn_mock_http_server(

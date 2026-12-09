@@ -1433,7 +1433,7 @@ fn unpinned_cli_uses_isolated_default_profile_state() {
 fn builtin_run_supports_max_output_tokens_and_preserves_telemetry_on_error() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let dir = temp_dir("builtin-max-tokens-and-error-telemetry");
 
@@ -1482,33 +1482,57 @@ fn builtin_run_supports_max_output_tokens_and_preserves_telemetry_on_error() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let t1_body = serde_json::json!({
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [{
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "read", "arguments": "{\"path\":\"probe.txt\"}"}
-                    }]
-                },
-                "finish_reason": "tool_calls"
-            }],
-            "usage": {"prompt_tokens": 321, "completion_tokens": 45}
-        })
-        .to_string();
+        // Turn 1 is a real SSE stream (the built-in loop now streams), including
+        // a tool call and final usage; turn 2 is a non-retryable HTTP 400.
+        let t1_events = [
+            serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "function": {"name": "read", "arguments": "{\"path\":\"probe.txt\"}"}
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+            serde_json::json!({
+                "choices": [],
+                "usage": {"prompt_tokens": 321, "completion_tokens": 45}
+            }),
+        ];
+        let mut t1_body = t1_events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        t1_body.push_str("data: [DONE]\n\n");
         let responses = vec![
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 t1_body.len(),
                 t1_body
             ),
             "HTTP/1.1 400 Bad Request\r\nContent-Length: 10\r\nConnection: close\r\n\r\nbad-turn-2"
                 .to_string(),
         ];
+        listener.set_nonblocking(true).unwrap();
         for resp in responses {
-            let Ok((mut stream, _)) = listener.accept() else {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut accepted = None;
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok(pair) => {
+                        accepted = Some(pair);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            let Some((mut stream, _)) = accepted else {
                 break;
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));

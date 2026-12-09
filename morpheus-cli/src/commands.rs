@@ -1698,7 +1698,9 @@ impl EventSink for BuiltinCliSink<'_> {
                 ),
                 None => println!("  {} {} · {}", theme.green("ok"), theme.cyan(tool), bytes),
             },
-            BuiltinEvent::AssistantText { .. } | BuiltinEvent::Fuel { .. } => {}
+            BuiltinEvent::AssistantText { .. }
+            | BuiltinEvent::AssistantDelta { .. }
+            | BuiltinEvent::Fuel { .. } => {}
             BuiltinEvent::Truncated {
                 stop_reason,
                 retry,
