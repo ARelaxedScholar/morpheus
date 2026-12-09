@@ -34,8 +34,11 @@ pub fn run(
 
     let engine = app.engine()?;
     let profiles = engine.profiles();
+    // `free.toml` sorts first on disk; skip it so the implicit default role is unchanged.
     let default_role = profiles
-        .first()
+        .iter()
+        .find(|profile| profile.role != "free")
+        .or_else(|| profiles.first())
         .map(|profile| profile.role.clone())
         .unwrap_or_else(|| "orchestrator".to_string());
     let role = role.unwrap_or(default_role);

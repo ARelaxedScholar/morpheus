@@ -99,7 +99,13 @@ fn init_creates_profiles_and_workspace_layout() {
     assert!(text.contains("[MORPHEUS] initialized"));
     assert!(text.contains("profiles"));
 
-    for role in ["orchestrator", "implementer", "reviewer", "verifier"] {
+    for role in [
+        "orchestrator",
+        "implementer",
+        "reviewer",
+        "verifier",
+        "free",
+    ] {
         assert!(
             dir.join("profiles").join(format!("{role}.toml")).is_file(),
             "missing profile {role}"
@@ -116,7 +122,7 @@ fn init_creates_profiles_and_workspace_layout() {
     let value = json_of(&again);
     assert_eq!(value["status"], "initialized");
     assert_eq!(value["profiles"]["kept_existing"], true);
-    assert_eq!(value["profiles"]["count"], 4);
+    assert_eq!(value["profiles"]["count"], 5);
 }
 
 #[test]
@@ -130,7 +136,7 @@ fn status_reports_workspace_harnesses_profiles_and_chain() {
     assert_eq!(value["status"], "ok");
     assert_eq!(value["tab"], "main");
     assert!(value["workspace"].as_str().unwrap().contains("morpheus-cli-status"));
-    assert_eq!(value["profiles"].as_array().unwrap().len(), 4);
+    assert_eq!(value["profiles"].as_array().unwrap().len(), 5);
     assert_eq!(value["harnesses"].as_array().unwrap().len(), 7);
     let builtin = value["harnesses"]
         .as_array()
@@ -418,7 +424,13 @@ fn profiles_list_and_show_expose_policy_and_narrowed_grant() {
         .iter()
         .map(|profile| profile["role"].as_str().unwrap())
         .collect();
-    for role in ["orchestrator", "implementer", "reviewer", "verifier"] {
+    for role in [
+        "orchestrator",
+        "implementer",
+        "reviewer",
+        "verifier",
+        "free",
+    ] {
         assert!(roles.contains(&role), "missing role {role}");
     }
 

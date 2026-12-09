@@ -13,7 +13,7 @@ use morpheus_core::{
     ReceiptsMode, RefusalReason,
 };
 use morpheus_runtime::profiles::{
-    prompt_section_names, toolset_names, workspace_mask, workspace_names,
+    default_profiles, prompt_section_names, toolset_names, workspace_mask, workspace_names,
 };
 use morpheus_runtime::{
     adapter_for, harness_spec, now_unix_ms, sha256_hex, CardDraft, HandoffPacket, LedgerRow,
@@ -196,6 +196,7 @@ fn overview(app: &App) -> Result<i32, CliError> {
     let workspace = display_path(&app.dir);
     let profiles_dir = app.dir.join("profiles");
     let profile_count = count_toml(&profiles_dir);
+    let builtin_profile_count = default_profiles().len();
     let initialized = app.dir.join("logs").is_dir()
         || app.dir.join("cards").is_dir()
         || profiles_dir.is_dir();
@@ -249,7 +250,7 @@ fn overview(app: &App) -> Result<i32, CliError> {
             &app.theme,
             "profiles",
             if profile_count == 0 {
-                app.theme.dim("4 built in")
+                app.theme.dim(format!("{builtin_profile_count} built in"))
             } else {
                 format!("{profile_count} on disk")
             }
@@ -291,7 +292,7 @@ fn overview(app: &App) -> Result<i32, CliError> {
         "workspace": workspace,
         "tab": tab,
         "initialized": initialized,
-        "profiles": if profile_count == 0 { 4 } else { profile_count },
+        "profiles": if profile_count == 0 { builtin_profile_count } else { profile_count },
         "profiles_on_disk": profile_count,
         "cards": cards,
         "ledger_rows": ledger_rows,

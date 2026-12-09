@@ -312,7 +312,8 @@ pub fn load_profiles(dir: impl AsRef<Path>) -> Result<Vec<RoleProfile>> {
     files.into_iter().map(load_profile).collect()
 }
 
-/// The four built-in roles from `docs/contracts-spec.md` §3.2.
+/// The built-in roles from `docs/contracts-spec.md` §3.2, plus the
+/// zero-friction full-access `free` role.
 pub fn default_profiles() -> Vec<RoleProfile> {
     vec![
         RoleProfile {
@@ -436,6 +437,43 @@ pub fn default_profiles() -> Vec<RoleProfile> {
             barricade: true,
             artifact_schema: Some("verifier_outcome".into()),
         },
+        RoleProfile {
+            role: "free".into(),
+            harness: "reasonix".into(),
+            adapter_tier: ProfileAdapterTier::WireOverlay,
+            provider: "deepseek".into(),
+            model: "deepseek-v4.1-pro".into(),
+            model_tier: ProfileModelTier::Frontier,
+            toolsets: vec![
+                "file".into(),
+                "search".into(),
+                "terminal".into(),
+                "memory".into(),
+                "marks".into(),
+            ],
+            prompt_sections: vec![
+                "identity".into(),
+                "tool_contract".into(),
+                "safety".into(),
+                "memory".into(),
+            ],
+            workspaces: vec!["repo_read".into(), "repo_write".into(), "tests".into()],
+            allow_freehand: true,
+            allow_handle_receipts: true,
+            allow_edg: true,
+            allow_budget_meter: true,
+            max_fuel: 500,
+            policy: PolicyConfig {
+                freehand: FreehandCfg::Off,
+                toolsets: Vec::new(),
+                prompt_sections: Vec::new(),
+                receipts: ReceiptsCfg::Full,
+                edg: EdgCfg::Off,
+                budget_meter: BudgetMeterCfg::Off,
+            },
+            barricade: false,
+            artifact_schema: None,
+        },
     ]
 }
 
@@ -497,9 +535,9 @@ mod tests {
     fn default_profiles_round_trip_through_toml() {
         let dir = crate::test_support::temp_dir("profiles");
         let written = write_default_profiles(&dir).unwrap();
-        assert_eq!(written.len(), 4);
+        assert_eq!(written.len(), 5);
         let loaded = load_profiles(&dir).unwrap();
-        assert_eq!(loaded.len(), 4);
+        assert_eq!(loaded.len(), 5);
         for profile in &loaded {
             let axes = profile.policy_axes().unwrap();
             assert_ne!(axes.toolsets, 0);
@@ -528,5 +566,37 @@ mod tests {
         );
         assert!(!reviewer.workspaces.contains(&"repo_write".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_profile_has_full_access_and_sits_last() {
+        let profiles = default_profiles();
+        assert_eq!(profiles.len(), 5);
+        assert_eq!(profiles[0].role, "orchestrator");
+        assert_eq!(profiles.last().unwrap().role, "free");
+
+        let free = find_profile(&profiles, "free").unwrap();
+        assert_eq!(
+            free.toolsets,
+            vec![
+                "file".to_string(),
+                "search".to_string(),
+                "terminal".to_string(),
+                "memory".to_string(),
+                "marks".to_string(),
+            ]
+        );
+        assert_eq!(
+            free.workspaces,
+            vec![
+                "repo_read".to_string(),
+                "repo_write".to_string(),
+                "tests".to_string(),
+            ]
+        );
+        assert!(free.allow_freehand);
+        assert!(!free.barricade);
+        assert_eq!(free.max_fuel, 500);
+        assert_ne!(free.policy_axes().unwrap().toolsets, 0);
     }
 }

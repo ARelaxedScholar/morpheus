@@ -40,7 +40,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -61,6 +61,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/export", "[path]  export conversation transcript to Markdown"),
     ("/name", "<name>  rename the current session tab"),
     ("/settings", "interactive TUI settings editor"),
+    ("/team", "[supervisor|implementer|reviewer] [harness/model]  configure orchestrator team"),
+    ("/skills", "[query]  list installed skills across all harnesses"),
     ("/login", "[harness]  run interactive harness auth without leaving Morpheus"),
     ("/reload", "hot-reload profiles, tiers, themes, and model catalog"),
     ("/thinking", "[off|low|medium|high|xhigh]  cycle or set reasoning effort"),
@@ -741,6 +743,31 @@ impl ResumePicker {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct RoleBinding {
+    harness: String,
+    model: String,
+    model_tier: String,
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+impl RoleBinding {
+    fn label(&self) -> String {
+        format!("{}/{}", self.harness, self.model)
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct OrchestratorTeam {
+    #[serde(default)]
+    supervisor: Option<RoleBinding>,
+    #[serde(default)]
+    implementer: Option<RoleBinding>,
+    #[serde(default)]
+    reviewer: Option<RoleBinding>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct TuiPrefs {
     harness: Option<String>,
     model: Option<String>,
@@ -748,6 +775,10 @@ struct TuiPrefs {
     #[serde(default)]
     provider: Option<String>,
     role: Option<String>,
+    #[serde(default)]
+    role_models: HashMap<String, RoleBinding>,
+    #[serde(default)]
+    orchestrator_team: OrchestratorTeam,
     theme: Option<String>,
     freehand: Option<bool>,
     #[serde(default)]
@@ -805,6 +836,8 @@ struct TuiState {
     tab: String,
     palette: TuiPalette,
     role: String,
+    role_models: HashMap<String, RoleBinding>,
+    orchestrator_team: OrchestratorTeam,
     harness: String,
     provider: Option<String>,
     base_url: Option<String>,
@@ -881,11 +914,15 @@ impl TuiState {
         let palette = TuiPalette::resolve(&app.dir, requested_theme)
             .unwrap_or_else(|_| TuiPalette::morpheus());
 
+        // Default interactive TUI role is `free` (full access, zero friction);
+        // `Tab` cycles through stricter roles (`orchestrator`, `implementer`, `reviewer`).
         let default_role = engine
             .profiles()
-            .first()
+            .iter()
+            .find(|profile| profile.role == "free")
+            .or_else(|| engine.profiles().first())
             .map(|p| p.role.clone())
-            .unwrap_or_else(|| "orchestrator".to_string());
+            .unwrap_or_else(|| "free".to_string());
         let role = role
             .or_else(|| {
                 prefs
@@ -954,12 +991,16 @@ impl TuiState {
             .policy_axes()
             .map(|a| a.freehand)
             .unwrap_or(FreehandMode::Off);
+        let role_models = prefs.role_models.clone();
+        let orchestrator_team = prefs.orchestrator_team.clone();
         let mut state = Self {
             dir: app.dir.clone(),
             host,
             tab: crate::sanitize_segment(&app.tab, "main"),
             palette,
             role,
+            role_models,
+            orchestrator_team,
             harness: spec.name.to_string(),
             provider,
             base_url,
@@ -1029,15 +1070,59 @@ impl TuiState {
         self.freehand_override.unwrap_or(self.profile_freehand)
     }
 
+    fn current_binding(&self) -> RoleBinding {
+        RoleBinding {
+            harness: self.harness.clone(),
+            model: self.model.clone(),
+            model_tier: theme::model_tier_label(self.model_tier).to_string(),
+            provider: self.provider.clone(),
+        }
+    }
+
+    fn apply_role_binding(&mut self, binding: &RoleBinding) {
+        if let Ok(spec) = adapter_for(&binding.harness) {
+            let changed = self.harness != spec.name || self.model != binding.model;
+            self.harness = spec.name.to_string();
+            self.adapter_tier = spec.tier;
+            self.model = binding.model.clone();
+            self.model_tier = match binding.model_tier.as_str() {
+                "lower" => ModelTier::Lower,
+                "frontier" => ModelTier::Frontier,
+                _ => morpheus_runtime::models::resolve_model_tier(&binding.model, Some(&self.dir)),
+            };
+            if binding.provider.is_some() {
+                self.provider = binding.provider.clone();
+            }
+            if changed {
+                self.reset_cli_session();
+                self.refresh_harness_commands();
+                self.prewarm_acp();
+            }
+        }
+    }
+
+    fn record_current_role_binding(&mut self) {
+        // Saves the active harness/model for the current role only; never
+        // mutates `orchestrator_team` when working in another role.
+        let binding = self.current_binding();
+        self.role_models.insert(self.role.clone(), binding);
+    }
+
     fn cycle_role(&mut self) {
-        // Only cycle interactive LLM roles; `verifier` is a non-LLM
-        // deterministic Mark runner invoked via `/verify`.
-        let profiles: Vec<_> = self
+        // Order interactive roles cleanly: free -> orchestrator -> implementer -> reviewer
+        const ORDER: &[&str] = &["free", "orchestrator", "implementer", "reviewer"];
+        let mut profiles: Vec<RoleProfile> = self
             .cached_profiles
             .iter()
             .filter(|p| p.role != "verifier")
             .cloned()
             .collect();
+        profiles.sort_by_key(|p| {
+            ORDER
+                .iter()
+                .position(|&name| name == p.role)
+                .unwrap_or(ORDER.len())
+        });
         if profiles.is_empty() {
             return;
         }
@@ -1053,6 +1138,17 @@ impl TuiState {
             .policy_axes()
             .map(|a| a.freehand)
             .unwrap_or(FreehandMode::Off);
+        // Restore this role's independent binding (if configured) without
+        // touching `orchestrator_team` or any other role's binding.
+        if self.role == "orchestrator" {
+            if let Some(sup) = self.orchestrator_team.supervisor.clone() {
+                self.apply_role_binding(&sup);
+            } else if let Some(saved) = self.role_models.get("orchestrator").cloned() {
+                self.apply_role_binding(&saved);
+            }
+        } else if let Some(saved) = self.role_models.get(&self.role).cloned() {
+            self.apply_role_binding(&saved);
+        }
         self.save_prefs();
         if self.show_inspector {
             self.refresh_meta();
@@ -1247,6 +1343,8 @@ impl TuiState {
             model_tier: Some(theme::model_tier_label(self.model_tier).to_string()),
             provider: self.provider.clone(),
             role: Some(self.role.clone()),
+            role_models: self.role_models.clone(),
+            orchestrator_team: self.orchestrator_team.clone(),
             theme: Some(self.palette.name.clone()),
             freehand: self.freehand_override.map(|fh| fh == FreehandMode::On),
             naked: Some(self.naked_mode),
@@ -1330,6 +1428,7 @@ impl TuiState {
         }
         self.reset_cli_session();
         self.refresh_harness_commands();
+        self.record_current_role_binding();
         self.save_prefs();
         self.prewarm_acp();
         self.push_system(
@@ -1816,6 +1915,118 @@ impl TuiState {
             "settings" | "config" => {
                 self.settings_modal = Some(SettingsModal { selected: 0 });
             }
+            "team" => {
+                let Some(slot) = rest.first().copied() else {
+                    let sup = self
+                        .orchestrator_team
+                        .supervisor
+                        .as_ref()
+                        .map(RoleBinding::label)
+                        .unwrap_or_else(|| format!("{}/{} (current)", self.harness, self.model));
+                    let imp = self
+                        .orchestrator_team
+                        .implementer
+                        .as_ref()
+                        .map(RoleBinding::label)
+                        .unwrap_or_else(|| "(unset · uses active harness/model)".into());
+                    let rev = self
+                        .orchestrator_team
+                        .reviewer
+                        .as_ref()
+                        .map(RoleBinding::label)
+                        .unwrap_or_else(|| "(unset · uses active harness/model)".into());
+                    self.push_system(
+                        "orchestrator team",
+                        format!(
+                            "supervisor   {sup}\nimplementer  {imp}\nreviewer     {rev}\n\nSet a slot to your current model:  /team <supervisor|implementer|reviewer>\nOr set explicitly:                 /team implementer reasonix/deepseek-flash\nSwitching roles (free/implementer/reviewer) never changes this team config."
+                        ),
+                        SystemTone::Accent,
+                    );
+                    return;
+                };
+                if !matches!(slot, "supervisor" | "orchestrator" | "implementer" | "reviewer") {
+                    self.push_system(
+                        "usage",
+                        "/team [supervisor|implementer|reviewer] [harness/model]",
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
+                let binding = if let Some(spec_str) = rest.get(1) {
+                    let Some((h, m)) = spec_str.split_once('/') else {
+                        self.push_system(
+                            "team",
+                            "expected <harness>/<model>, e.g. /team implementer reasonix/deepseek-flash",
+                            SystemTone::Warning,
+                        );
+                        return;
+                    };
+                    let Ok(spec) = adapter_for(h) else {
+                        self.push_system("team", format!("unknown harness '{h}'"), SystemTone::Error);
+                        return;
+                    };
+                    let tier = morpheus_runtime::models::resolve_model_tier(m, Some(&self.dir));
+                    RoleBinding {
+                        harness: spec.name.to_string(),
+                        model: m.to_string(),
+                        model_tier: theme::model_tier_label(tier).to_string(),
+                        provider: None,
+                    }
+                } else {
+                    self.current_binding()
+                };
+                let label = binding.label();
+                match slot {
+                    "supervisor" | "orchestrator" => self.orchestrator_team.supervisor = Some(binding),
+                    "implementer" => self.orchestrator_team.implementer = Some(binding),
+                    "reviewer" => self.orchestrator_team.reviewer = Some(binding),
+                    _ => {}
+                }
+                self.save_prefs();
+                self.push_system(
+                    "orchestrator team updated",
+                    format!("{slot} -> {label}"),
+                    SystemTone::Success,
+                );
+            }
+            "skills" => {
+                let query = rest.join(" ").to_lowercase();
+                let skills = discover_installed_skills(&self.dir);
+                let filtered: Vec<&(String, String, String)> = skills
+                    .iter()
+                    .filter(|(name, desc, src)| {
+                        query.is_empty()
+                            || name.to_lowercase().contains(&query)
+                            || desc.to_lowercase().contains(&query)
+                            || src.to_lowercase().contains(&query)
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    self.push_system(
+                        "skills",
+                        if query.is_empty() {
+                            "no SKILL.md skills found in ~/.agents/skills, ~/.claude/skills, ~/.pi/agent/skills, or ~/.gemini/".into()
+                        } else {
+                            format!("no skills matched '{query}'")
+                        },
+                        SystemTone::Warning,
+                    );
+                } else {
+                    let mut lines: Vec<String> = filtered
+                        .iter()
+                        .take(30)
+                        .map(|(name, desc, src)| format!("{name:<28} [{src}]  {desc}"))
+                        .collect();
+                    if filtered.len() > 30 {
+                        lines.push(format!("... and {} more (filter with /skills <query>)", filtered.len() - 30));
+                    }
+                    self.push_system(
+                        format!("skills ({})", filtered.len()),
+                        lines.join("\n"),
+                        SystemTone::Accent,
+                    );
+                }
+            }
             "copy" => {
                 let last_reply = self.entries.iter().rev().find_map(|e| match e {
                     EntryKind::Assistant { text, .. } => Some(text.as_str()),
@@ -2118,6 +2329,7 @@ impl TuiState {
                 }
                 self.reset_cli_session();
                 self.refresh_harness_commands();
+                self.record_current_role_binding();
                 self.save_prefs();
                 self.prewarm_acp();
                 self.push_system(
@@ -2670,6 +2882,7 @@ impl TuiState {
         }
         self.reset_cli_session();
         self.refresh_harness_commands();
+        self.record_current_role_binding();
         self.save_prefs();
         self.prewarm_acp();
 
@@ -2808,11 +3021,35 @@ impl TuiState {
         self.push_entry(EntryKind::User {
             text: prompt.clone(),
         });
-        let effective_prompt = if let Some(ctx) = self.resumed_context.take() {
+        let mut effective_prompt = if let Some(ctx) = self.resumed_context.take() {
             format!("{ctx}{prompt}")
         } else {
             prompt
         };
+        if self.role == "orchestrator" {
+            let imp = self.orchestrator_team.implementer.as_ref();
+            let rev = self.orchestrator_team.reviewer.as_ref();
+            if imp.is_some() || rev.is_some() {
+                let mut team_lines = vec![
+                    "[MORPHEUS ORCHESTRATOR TEAM]".to_string(),
+                    "You are acting as the supervisor. Delegate implementation and adversarial review using:".to_string(),
+                ];
+                if let Some(i) = imp {
+                    team_lines.push(format!(
+                        "- implementer ({}): `morpheus run --role implementer --harness {} --model {} \"<task>\"`",
+                        i.label(), i.harness, i.model
+                    ));
+                }
+                if let Some(r) = rev {
+                    team_lines.push(format!(
+                        "- reviewer/red-team ({}): `morpheus run --role reviewer --harness {} --model {} \"<audit>\"`",
+                        r.label(), r.harness, r.model
+                    ));
+                }
+                team_lines.push("---".to_string());
+                effective_prompt = format!("{}\n{effective_prompt}", team_lines.join("\n"));
+            }
+        }
 
         let (tx, rx) = mpsc::channel();
         self.worker_rx = Some(rx);
@@ -3594,7 +3831,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
 
     let slash_matches = matching_slash_commands(&state.input, &state.harness, &state.harness_commands);
     let slash_height = if !slash_matches.is_empty() {
-        (slash_matches.len().min(6) as u16) + 1
+        (slash_matches.len().min(10) as u16) + 1
     } else if state.role_toast.is_some() {
         1
     } else {
@@ -4365,7 +4602,7 @@ struct SlashMatch {
 fn draw_slash_hints(frame: &mut Frame, area: Rect, matches: &[SlashMatch], p: &TuiPalette) {
     frame.render_widget(Clear, area);
     let mut lines = Vec::new();
-    for m in matches.iter().take(6) {
+    for m in matches.iter().take(10) {
         let mut spans = vec![
             Span::styled("  ", Style::default().bg(p.surface_alt)),
             Span::styled(
@@ -4528,19 +4765,67 @@ fn discover_harness_commands(dir: &std::path::Path, harness: &str) -> Vec<(Strin
         }
     };
 
-    if harness == "agy" {
-        for (name, desc) in [
-            ("goal", "Run until the specified goal is completely finished"),
-            ("plan", "Step-by-step planning before execution"),
-            ("grill-me", "Align on a plan through interactive Q&A"),
-            ("teamwork", "Coordinate a team of autonomous agents"),
-            ("learn", "Persist a lesson or behavior for future tasks"),
-            ("boost", "Deep thinking and rigorous verification mode"),
-            ("schedule", "Run an instruction on a timer or recurring schedule"),
-            ("browser", "Web browsing and web app interaction"),
-        ] {
-            push_unique(name.into(), desc.into());
+    match harness {
+        "agy" => {
+            for (name, desc) in [
+                ("goal", "Run until the specified goal is completely finished"),
+                ("plan", "Step-by-step planning before execution"),
+                ("grill-me", "Align on a plan through interactive Q&A"),
+                ("teamwork", "Coordinate a team of autonomous agents"),
+                ("learn", "Persist a lesson or behavior for future tasks"),
+                ("boost", "Deep thinking and rigorous verification mode"),
+                ("schedule", "Run an instruction on a timer or recurring schedule"),
+                ("browser", "Web browsing and web app interaction"),
+            ] {
+                push_unique(name.into(), desc.into());
+            }
         }
+        "claude" => {
+            for (name, desc) in [
+                ("mcp", "Manage Claude Code MCP servers"),
+                ("agents", "Manage custom Claude Code subagents"),
+                ("review", "Request a code review"),
+                ("cost", "Show Claude Code token usage and cost"),
+                ("doctor", "Check Claude Code installation health"),
+                ("permissions", "Inspect or update tool permissions"),
+                ("memory", "Edit CLAUDE.md memory files"),
+                ("init", "Initialize CLAUDE.md in workspace"),
+            ] {
+                push_unique(name.into(), desc.into());
+            }
+        }
+        "codex" => {
+            for (name, desc) in [
+                ("review", "Run Codex code review against repository"),
+                ("diff", "Show git diff in Codex"),
+                ("approvals", "Inspect Codex approval policy"),
+                ("mcp", "Inspect Codex MCP servers"),
+            ] {
+                push_unique(name.into(), desc.into());
+            }
+        }
+        "opencode" => {
+            for (name, desc) in [
+                ("agents", "Switch or list OpenCode agents"),
+                ("mcp", "Manage OpenCode MCP servers"),
+                ("connect", "Connect an OpenCode provider"),
+                ("undo", "Undo last OpenCode edit"),
+                ("redo", "Redo last OpenCode edit"),
+                ("share", "Share current OpenCode session"),
+            ] {
+                push_unique(name.into(), desc.into());
+            }
+        }
+        "pi" => {
+            for (name, desc) in [
+                ("mcp", "Manage Pi MCP servers"),
+                ("extensions", "List Pi extensions"),
+                ("share", "Share Pi session"),
+            ] {
+                push_unique(name.into(), desc.into());
+            }
+        }
+        _ => {}
     }
 
     let home = std::env::var("HOME").ok().map(PathBuf::from);
@@ -4588,6 +4873,65 @@ fn discover_harness_commands(dir: &std::path::Path, harness: &str) -> Vec<(Strin
         }
     }
     cmds
+}
+
+fn discover_installed_skills(dir: &std::path::Path) -> Vec<(String, String, String)> {
+    let mut roots: Vec<(PathBuf, &'static str)> = vec![
+        (dir.join(".agents").join("skills"), "workspace"),
+        (dir.join(".claude").join("skills"), "workspace"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        roots.push((h.join(".agents").join("skills"), "agents"));
+        roots.push((h.join(".claude").join("skills"), "claude"));
+        roots.push((h.join(".pi").join("agent").join("skills"), "pi"));
+        roots.push((h.join(".gemini").join("antigravity-cli").join("skills"), "agy"));
+        roots.push((h.join(".gemini").join("antigravity-cli").join("builtin").join("skills"), "agy"));
+        let plugins_dir = h.join(".gemini").join("config").join("plugins");
+        if let Ok(plugins) = std::fs::read_dir(&plugins_dir) {
+            for p in plugins.flatten() {
+                let sdir = p.path().join("skills");
+                if sdir.is_dir() {
+                    roots.push((sdir, "agy-plugin"));
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (root, src) in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let skill_md = path.join("SKILL.md");
+            if !skill_md.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let desc = std::fs::read_to_string(&skill_md)
+                .ok()
+                .and_then(|raw| {
+                    raw.lines()
+                        .take(30)
+                        .find_map(|l| l.trim().strip_prefix("description:"))
+                        .map(|d| d.trim().trim_matches('"').trim_matches('\'').chars().take(72).collect::<String>())
+                })
+                .unwrap_or_default();
+            out.push((name, desc, src.to_string()));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4686,6 +5030,7 @@ fn role_description(role: &str) -> &'static str {
         "implementer" => "scoped write, edit, and shell/test execution",
         "reviewer" => "adversarial audit & test repro (no repo writes; barricaded JSON verdict)",
         "verifier" => "deterministic non-LLM checks only; sole Mark issuer",
+        "free" => "zero-friction full access: every toolset, repo write, and tests",
         _ => "custom role profile",
     }
 }
@@ -5360,6 +5705,7 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                             }
                             state.reset_cli_session();
                             state.refresh_harness_commands();
+                            state.record_current_role_binding();
                             state.save_prefs();
                             state.prewarm_acp();
                         }
