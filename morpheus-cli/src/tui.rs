@@ -3458,6 +3458,10 @@ impl TuiState {
         for block in self.pasted_blocks.drain(..) {
             if text.contains(&block.tag) {
                 text = text.replacen(&block.tag, &block.content, 1);
+            } else {
+                // The tag was edited or deleted; never drop the pasted payload.
+                text.push_str("\n\n");
+                text.push_str(&block.content);
             }
         }
         text
@@ -4172,6 +4176,7 @@ impl TuiState {
                 ),
                 SystemTone::Warning,
             );
+            self.team_modal = Some(TeamModal::open_at(slot));
             return;
         }
         let binding = RoleBinding {
@@ -6261,12 +6266,26 @@ impl TuiState {
                 }
             }
             "help" | "?" => {
-                let body = SLASH_COMMANDS
+                let commands = SLASH_COMMANDS
                     .iter()
                     .map(|(c, d)| format!("{c:<12} {d}"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                self.push_system("commands & keys", body, SystemTone::Accent);
+                let keys = [
+                    "KEYS",
+                    "  Enter send · Ctrl+J / Shift+Enter newline · Tab role or complete",
+                    "  ↑/↓ history (or move between lines) · ←/→ / Alt+←/→ caret/word",
+                    "  Ctrl+A/E line start/end · Ctrl+K/U kill · Ctrl+W/Alt+⌫ word delete",
+                    "  Ctrl+P models · Ctrl+G team · Ctrl+I xray · Ctrl+O tools · Ctrl+T view",
+                    "  Ctrl+V paste image · Ctrl+S/Alt+Enter force-send · Ctrl+X drop queue",
+                    "  Esc dismiss/cancel · Ctrl+C quit (while idle) · /mouse off for native copy",
+                ]
+                .join("\n");
+                self.push_system(
+                    "commands & keys",
+                    format!("{commands}\n\n{keys}"),
+                    SystemTone::Accent,
+                );
             }
             other => {
                 if self.harness_commands.iter().any(|(name, _)| name == other) {
@@ -8416,9 +8435,14 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.insert_char('\n');
             } else if let Some(cmd) = state.selected_slash_command() {
                 // Enter accepts the highlighted palette row. If the typed
-                // input is already exactly that command, fall through to the
-                // normal submit path.
-                if state.input.trim_end() == cmd {
+                // input is the command itself (or already carries arguments),
+                // fall through to the normal submit path so `/model opus`,
+                // `/resume query`, and `/profile name` work.
+                let typed = state.input.trim_end();
+                let carries_arguments = typed
+                    .strip_prefix(cmd.as_str())
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+                if typed == cmd || carries_arguments {
                     state.submit();
                 } else {
                     state.complete_slash_command(&cmd);
@@ -8458,16 +8482,6 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         }
         KeyCode::Char(c) if !ctrl && !alt => {
             state.insert_char(c);
-            if state.input == "/model" {
-                state.input.clear();
-                state.cursor = 0;
-                state.model_picker =
-                    Some(ModelPicker::open_from(&state.model_catalog, String::new()));
-            } else if state.input == "/resume" {
-                state.input.clear();
-                state.cursor = 0;
-                state.open_resume_picker(String::new());
-            }
         }
         _ => {}
     }
@@ -8583,10 +8597,11 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
             chunks[1],
         );
     } else if let Some(toast) = &state.role_toast {
+        let toast = truncate_single_line(toast, chunks[1].width.saturating_sub(3) as usize);
         let line = Line::from(vec![
             Span::styled(" ▸ ", Style::default().fg(p.accent).bg(p.surface_alt)),
             Span::styled(
-                toast.clone(),
+                toast,
                 Style::default().fg(p.text_dim).bg(p.surface_alt),
             ),
         ]);
@@ -8615,7 +8630,20 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         draw_auth_modal(frame, area, state, &p);
     } else if let Some(picker) = &state.model_picker {
         let mut hit = UiHitMap::default();
-        draw_model_picker(frame, area, picker, &state.harness, &state.model, &p, &mut hit);
+        let (current_harness, current_model) = picker
+            .target_slot
+            .and_then(|slot| state.orchestrator_team.get(slot))
+            .map(|binding| (binding.harness.as_str(), binding.model.as_str()))
+            .unwrap_or((state.harness.as_str(), state.model.as_str()));
+        draw_model_picker(
+            frame,
+            area,
+            picker,
+            current_harness,
+            current_model,
+            &p,
+            &mut hit,
+        );
         state.hit_map.modal_rect = hit.modal_rect;
         state.hit_map.modal_search_inner = hit.modal_search_inner;
         state.hit_map.modal_filter_pills = hit.modal_filter_pills;
@@ -16130,7 +16158,7 @@ fn draw_team_modal(
         ])
     } else {
         Line::from(Span::styled(
-            "↑/↓ or 1-3 select slot · Enter pick model · c current · x clear · Ctrl+G / Esc close",
+            "↑/↓ / Tab / 1-3 slot · Enter pick model · c current · x clear · a activate · Esc close",
             Style::default().fg(p.muted).bg(p.surface),
         ))
     };
@@ -18414,6 +18442,48 @@ mod tests {
         assert!(state.resumed_context.is_none());
         assert!(state.pending_handoff.is_none());
         assert!(state.last_prompt.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slash_arguments_submit_and_help_lists_keys() {
+        let dir = std::env::temp_dir().join(format!("morpheus-slash-args-{}", new_req_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App {
+            dir: dir.clone(),
+            tab: "main".into(),
+            json: false,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        };
+        let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+        let mut state =
+            TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+
+        state.input = "/model opus".into();
+        state.cursor = state.input.len();
+        handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let picker = state.model_picker.as_ref().expect("model picker opens");
+        assert_eq!(picker.query, "opus", "arguments reach the picker query");
+
+        state.model_picker = None;
+        state.input.clear();
+        state.handle_slash("help");
+        let help = state
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                EntryKind::System { title, body, .. } if title == "commands & keys" => {
+                    Some(body.clone())
+                }
+                _ => None,
+            })
+            .expect("help entry");
+        assert!(help.contains("KEYS"));
+        assert!(help.contains("Ctrl+G team"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
