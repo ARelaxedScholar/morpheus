@@ -469,9 +469,9 @@ fn vs_hand(
   var p = aPos;
   let n = aNorm;
 
-  let breathe = sin(t * 0.92 + aMeta.y) * 0.0034;
+  let breathe = sin(t * 0.72 + aMeta.y) * 0.0030;
   p += n * breathe;
-  p.y += sin(t * 0.70) * 0.010 - DU.cam.z * 0.18;
+  p.y += sin(t * 0.65) * 0.012 - DU.cam.z * 0.18;
 
   let pivot = vec3f(0.0, -0.22, 0.08);
   let rel = p - pivot;

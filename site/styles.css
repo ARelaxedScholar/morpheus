@@ -264,15 +264,14 @@ input:focus-visible,
   overflow: clip;
 }
 
-/* Soft volumetric glow anchoring the cosmic entity and cupped hand */
+/* Soft volumetric glow centered behind the entity and pentachoron (fades cleanly to #000 at edges) */
 .hero-aura {
   position: absolute;
   inset: 0;
   z-index: 0;
   pointer-events: none;
   background:
-    radial-gradient(ellipse 36% 32% at 50% 54%, rgba(231, 246, 59, 0.14), rgba(196, 181, 253, 0.10) 44%, transparent 74%),
-    radial-gradient(ellipse 52% 26% at 50% 96%, rgba(231, 246, 59, 0.14), rgba(196, 181, 253, 0.04) 48%, transparent 76%);
+    radial-gradient(ellipse 38% 34% at 50% 52%, rgba(231, 246, 59, 0.13), rgba(196, 181, 253, 0.09) 46%, transparent 74%);
 }
 
 /* Layer 1: Cosmic Entity backdrop canvas (coupled parallax depth behind wordmark) */
@@ -580,9 +579,14 @@ input:focus-visible,
    EDITORIAL SECTIONS (HAIRLINE ARCHITECTURE)
    ========================================================================== */
 .editorial-section {
-  padding-block: clamp(3.2rem, 6vw, 5.4rem);
+  padding-block: clamp(3rem, 5.5vw, 5rem);
   border-block-start: 1px solid var(--hairline);
   background: var(--bg);
+}
+
+.hero-stage + .editorial-section {
+  padding-block-start: clamp(2.2rem, 4vw, 3.4rem);
+  border-block-start: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 /* Exact proximity below the fixed top HUD dock when clicking nav links */
