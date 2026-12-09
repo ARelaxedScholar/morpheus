@@ -27,6 +27,98 @@ use std::process::{Command, Stdio};
 /// Receipts larger than this are elided to handles when handle mode is active.
 pub const RECEIPT_ELISION_THRESHOLD_BYTES: usize = 1024;
 
+/// How much tool authority Morpheus grants a wrapped harness.
+///
+/// The posture is translated into each harness's *own* documented flag (never a
+/// re-implemented policy). ACP harnesses additionally receive a client-side
+/// answer for `session/request_permission`: `Ask` surfaces the card in the TUI,
+/// `Allow` selects the first allow option automatically, and `Reject` refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PermissionPosture {
+    /// Read-only / no-approval work only. Anything that would need approval is
+    /// refused.
+    Reject,
+    /// Let the harness run what its own policy allows without a prompt. The TUI
+    /// shows ACP requests as a card; native CLIs have no prompt bridge, so
+    /// their gated calls fail closed.
+    #[default]
+    Ask,
+    /// Pre-approve everything: ACP answers the first allow option and native
+    /// CLIs receive their documented bypass flag. This is YOLO authority — pair
+    /// it with an external sandbox before relying on it. An `ask` question is
+    /// not an approval, so interactive clients (the TUI) still surface it to
+    /// the operator instead of inventing an answer.
+    Allow,
+}
+
+impl PermissionPosture {
+    /// Accept the CLI spelling and the common aliases.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "reject" | "safe" | "read-only" | "readonly" => Some(Self::Reject),
+            "ask" | "manual" => Some(Self::Ask),
+            "allow" | "yolo" | "bypass" => Some(Self::Allow),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::Ask => "ask",
+            Self::Allow => "allow",
+        }
+    }
+
+    pub fn permits_everything(self) -> bool {
+        self == Self::Allow
+    }
+}
+
+/// Documented permission flags for a native CLI harness under `posture`.
+///
+/// `Ask` deliberately stays close to the harness default: Morpheus has no
+/// out-of-band prompt bridge for a non-interactive CLI, so it at least prevents
+/// a prompt that nobody can answer (Claude `--permission-prompts none`, Codex
+/// `--ask-for-approval never`).
+pub fn cli_permission_args(
+    harness: &str,
+    posture: PermissionPosture,
+) -> &'static [&'static str] {
+    use PermissionPosture::{Allow, Ask, Reject};
+    match (harness, posture) {
+        ("reasonix", Reject) => &["--permission-mode", "read-only"],
+        ("reasonix", Allow) => &["--permission-mode", "bypassPermissions"],
+        ("claude", Reject) => &[
+            "--permission-mode",
+            "dontAsk",
+            "--permission-prompts",
+            "none",
+        ],
+        ("claude", Ask) => &["--permission-prompts", "none"],
+        ("claude", Allow) => &["--dangerously-skip-permissions"],
+        ("codex", Reject) => &["--sandbox", "read-only", "--ask-for-approval", "never"],
+        ("codex", Ask) => &["--ask-for-approval", "never"],
+        ("codex", Allow) => &["--dangerously-bypass-approvals-and-sandbox"],
+        ("opencode", Allow) => &["--auto"],
+        _ => &[],
+    }
+}
+
+/// Documented permission flags for an ACP harness (`reasonix acp`, `agy acp`).
+pub fn acp_permission_args(
+    harness: &str,
+    posture: PermissionPosture,
+) -> &'static [&'static str] {
+    use PermissionPosture::{Allow, Ask, Reject};
+    match (harness, posture) {
+        ("reasonix", Reject) => &["-permission-mode", "read-only"],
+        ("reasonix", Ask | Allow) => &["-permission-mode", "auto"],
+        ("agy", Allow) => &["--dangerously-skip-permissions"],
+        _ => &[],
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliPrompt {
     Positional,
@@ -155,12 +247,19 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
         tier: AdapterTier::NativeCli,
         capabilities: CLAUDE_CAPS,
         // `claude -p --output-format stream-json` refuses to run without
-        // `--verbose`, and `--effort` is the documented reasoning level flag.
+        // `--verbose`, `--include-partial-messages` streams token deltas in
+        // real time instead of buffering until turn completion, and `--effort`
+        // is the documented reasoning level flag.
         cli: Some(NativeCliSpec {
             program: "claude",
             prefix_args: &["-p"],
             prompt_mode: CliPrompt::Positional,
-            suffix_args: &["--output-format", "stream-json", "--verbose"],
+            suffix_args: &[
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+            ],
             allowed_tools_flag: Some("--allowedTools"),
             model_flag: Some("--model"),
             thinking_flag: Some("--effort"),
@@ -207,15 +306,12 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
         aliases: &[],
         tier: AdapterTier::WireOverlay,
         capabilities: FULL_WIRE_CAPS,
-        // Official headless interface from `opencode run --help`:
-        // `run` sends one message, `--format json` emits JSONL events,
-        // `--auto` approves permissions that are not explicitly denied, and
-        // `--archived` keeps scripted sessions out of session lists.
-        // There is no official CLI tool-allowlist flag, so a profile that
-        // requests toolset restriction is refused rather than emulated.
+        // The prefix is the harness's documented headless mode. Permission
+        // flags are appended separately from the configured posture (opencode
+        // is the only CLI here with an explicit auto-approve flag).
         cli: Some(NativeCliSpec {
             program: "opencode",
-            prefix_args: &["run", "--format", "json", "--auto", "--archived"],
+            prefix_args: &["run", "--format", "json", "--archived"],
             prompt_mode: CliPrompt::Positional,
             suffix_args: &[],
             allowed_tools_flag: None,
@@ -275,6 +371,8 @@ pub struct CallContext {
     pub prompt_strip_tokens: u64,
     /// Optional thinking/reasoning effort level passed through to the adapter.
     pub thinking_effort: Option<String>,
+    /// Tool-authority posture translated into the harness's documented flags.
+    pub permission: PermissionPosture,
 }
 
 impl CallContext {
@@ -302,6 +400,7 @@ impl CallContext {
             tool_strip_tokens: 0,
             prompt_strip_tokens: 0,
             thinking_effort: None,
+            permission: PermissionPosture::Ask,
         }
     }
 
@@ -523,6 +622,7 @@ impl<'a> WireOverlay<'a> {
             tool_strip_tokens: shaped.sight.tool_strip_tokens,
             prompt_strip_tokens: shaped.sight.prompt_strip_tokens,
             thinking_effort: None,
+            permission: PermissionPosture::default(),
         };
         if let Err(reason) = evaluate(&ctx, shaped.grant, shaped.spec, shaped.current_epoch)? {
             let detail = format!(
@@ -724,6 +824,7 @@ impl<'a> NativeCli<'a> {
             model,
             thinking_effort,
             None,
+            PermissionPosture::Ask,
         )
     }
 
@@ -747,6 +848,7 @@ impl<'a> NativeCli<'a> {
         model: Option<&str>,
         thinking_effort: Option<&str>,
         session_id: Option<&str>,
+        permission: PermissionPosture,
     ) -> Result<Command> {
         // A harness may expose an official CLI even when its primary adapter
         // tier is `wire_overlay` (e.g. `reasonix -p --output-format json`). Using
@@ -805,6 +907,16 @@ impl<'a> NativeCli<'a> {
 
         let mut args: Vec<String> = Vec::new();
         args.extend(prefix);
+        // Permission flags sit before the prompt positional so CLIs that parse
+        // the prompt as trailing free text still see their own options.
+        let permission_args: Vec<String> = if cli.prompt_mode == CliPrompt::Acp {
+            acp_permission_args(spec.name, permission)
+        } else {
+            cli_permission_args(spec.name, permission)
+        }
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
 
         // `codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]` wants the session
         // id and prompt as trailing positionals, after options.
@@ -816,6 +928,7 @@ impl<'a> NativeCli<'a> {
             if let Some(effort) = effort {
                 args.extend(["-c".to_string(), format!("model_reasoning_effort={effort}")]);
             }
+            args.extend(permission_args);
             if let Some(sid) = session_id {
                 args.push(sid.to_string());
             }
@@ -825,6 +938,7 @@ impl<'a> NativeCli<'a> {
             args.extend(cli.suffix_args.iter().map(|arg| (*arg).to_string()));
         } else {
             args.extend(session_args);
+            args.extend(permission_args);
             if cli.prompt_mode == CliPrompt::Positional {
                 args.push(prompt.to_string());
             }
@@ -891,13 +1005,15 @@ impl<'a> NativeCli<'a> {
             }
         };
 
-        let command = Self::build_command_with_effort(
+        let command = Self::build_command_with_options(
             spec,
             prompt,
             allowed_tools,
             cwd,
             Some(ctx.model.as_str()),
             ctx.thinking_effort.as_deref(),
+            None,
+            ctx.permission,
         )?;
         let shape = ShapeAccounting {
             prefix_bytes: prompt.len() as u64,
@@ -954,13 +1070,15 @@ impl<'a> NativeCli<'a> {
             }
         };
 
-        let mut command = Self::build_command_with_effort(
+        let mut command = Self::build_command_with_options(
             spec,
             prompt,
             allowed_tools,
             cwd,
             Some(ctx.model.as_str()),
             ctx.thinking_effort.as_deref(),
+            None,
+            ctx.permission,
         )?;
         let stdin_piped = spec
             .cli
@@ -999,8 +1117,15 @@ impl<'a> NativeCli<'a> {
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
-            let acp =
-                crate::acp::run_acp_prompt(&program, &args, cwd, prompt, &ctx.request_id, metrics)?;
+            let acp = crate::acp::run_acp_prompt(
+                &program,
+                &args,
+                cwd,
+                prompt,
+                &ctx.request_id,
+                metrics,
+                ctx.permission,
+            )?;
             self.ledger.append(LedgerRow::response_observed(
                 ctx.request_id.clone(),
                 ctx.harness.clone(),
@@ -1089,6 +1214,7 @@ impl<'a> NativeCli<'a> {
             Some(ctx.model.as_str()),
             ctx.thinking_effort.as_deref(),
             session_id,
+            ctx.permission,
         )?;
         let stdin_piped = spec
             .cli
@@ -1127,8 +1253,15 @@ impl<'a> NativeCli<'a> {
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
-            let acp =
-                crate::acp::run_acp_prompt(&program, &args, cwd, prompt, &ctx.request_id, metrics)?;
+            let acp = crate::acp::run_acp_prompt(
+                &program,
+                &args,
+                cwd,
+                prompt,
+                &ctx.request_id,
+                metrics,
+                ctx.permission,
+            )?;
             for line in acp.text.lines() {
                 on_stdout_line(line);
             }
@@ -1254,6 +1387,57 @@ mod tests {
     }
 
     #[test]
+    fn permission_postures_translate_to_documented_flags() {
+        use PermissionPosture::{Allow, Ask, Reject};
+        assert_eq!(PermissionPosture::parse("yolo"), Some(Allow));
+        assert_eq!(PermissionPosture::parse("safe"), Some(Reject));
+        assert_eq!(PermissionPosture::parse("manual"), Some(Ask));
+        assert_eq!(PermissionPosture::parse("nonsense"), None);
+
+        assert_eq!(
+            cli_permission_args("claude", Reject),
+            &["--permission-mode", "dontAsk", "--permission-prompts", "none"]
+        );
+        assert_eq!(
+            cli_permission_args("claude", Ask),
+            &["--permission-prompts", "none"]
+        );
+        assert_eq!(
+            cli_permission_args("claude", Allow),
+            &["--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            cli_permission_args("codex", Reject),
+            &["--sandbox", "read-only", "--ask-for-approval", "never"]
+        );
+        assert_eq!(
+            cli_permission_args("codex", Allow),
+            &["--dangerously-bypass-approvals-and-sandbox"]
+        );
+        assert_eq!(
+            cli_permission_args("reasonix", Allow),
+            &["--permission-mode", "bypassPermissions"]
+        );
+        assert_eq!(cli_permission_args("opencode", Allow), &["--auto"]);
+        assert!(cli_permission_args("opencode", Ask).is_empty());
+        assert!(cli_permission_args("pi", Allow).is_empty());
+
+        assert_eq!(
+            acp_permission_args("agy", Allow),
+            &["--dangerously-skip-permissions"]
+        );
+        assert!(acp_permission_args("agy", Ask).is_empty());
+        assert_eq!(
+            acp_permission_args("reasonix", Reject),
+            &["-permission-mode", "read-only"]
+        );
+        assert_eq!(
+            acp_permission_args("reasonix", Allow),
+            &["-permission-mode", "auto"]
+        );
+    }
+
+    #[test]
     fn registry_has_explicit_tiers_and_capabilities() {
         for name in [
             "reasonix",
@@ -1321,7 +1505,7 @@ mod tests {
         assert_eq!(opencode_cli.program, "opencode");
         assert_eq!(
             opencode_cli.prefix_args,
-            &["run", "--format", "json", "--auto", "--archived"]
+            &["run", "--format", "json", "--archived"]
         );
         assert_eq!(opencode_cli.allowed_tools_flag, None);
         assert!(
@@ -1576,10 +1760,13 @@ mod tests {
             args,
             vec![
                 "-p",
+                "--permission-prompts",
+                "none",
                 "do the thing",
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--include-partial-messages",
                 "--model",
                 "claude-opus",
                 "--effort",
@@ -1606,6 +1793,8 @@ mod tests {
             vec![
                 "exec",
                 "--json",
+                "--ask-for-approval",
+                "never",
                 "do the thing",
                 "-m",
                 "gpt-5.4",
@@ -1623,6 +1812,7 @@ mod tests {
             Some("gpt-5.4"),
             Some("high"),
             Some("sess_123"),
+            PermissionPosture::Ask,
         )
         .unwrap();
         let args = args_of(&resumed);
@@ -1636,6 +1826,8 @@ mod tests {
                 "gpt-5.4",
                 "-c",
                 "model_reasoning_effort=high",
+                "--ask-for-approval",
+                "never",
                 "sess_123",
                 "next turn"
             ]
@@ -1653,6 +1845,7 @@ mod tests {
             Some("provider/model"),
             Some("high"),
             Some("sess_abc"),
+            PermissionPosture::Ask,
         )
         .unwrap();
         let args = args_of(&command);
@@ -1662,7 +1855,6 @@ mod tests {
                 "run",
                 "--format",
                 "json",
-                "--auto",
                 "--archived",
                 "--session",
                 "sess_abc",
@@ -1681,6 +1873,7 @@ mod tests {
             Some("provider/model#low"),
             Some("high"),
             None,
+            PermissionPosture::Ask,
         )
         .unwrap();
         let args = args_of(&explicit);
@@ -1699,6 +1892,7 @@ mod tests {
             None,
             None,
             Some("sess_pi"),
+            PermissionPosture::Ask,
         )
         .unwrap();
         let args = args_of(&command);
@@ -1797,10 +1991,13 @@ mod tests {
             args,
             vec![
                 "-p",
+                "--permission-prompts",
+                "none",
                 "do the thing",
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--include-partial-messages",
                 "--allowedTools",
                 "Bash,Read"
             ]
@@ -1811,7 +2008,10 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args, vec!["exec", "--json", "prompt"]);
+        assert_eq!(
+            args,
+            vec!["exec", "--json", "--ask-for-approval", "never", "prompt"]
+        );
 
         let agy = NativeCli::build_command(spec("agy"), "prompt", &[], &cwd, None).unwrap();
         let args: Vec<String> = agy
@@ -1884,7 +2084,6 @@ mod tests {
                 "run",
                 "--format",
                 "json",
-                "--auto",
                 "--archived",
                 "do the thing"
             ]

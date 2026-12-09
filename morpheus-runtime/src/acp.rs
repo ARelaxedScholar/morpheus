@@ -25,10 +25,12 @@
 //! serve many turns should use [`AcpSession`] instead: it keeps the child and
 //! the ACP session alive, so every turn after the first reuses a warm process.
 
+use crate::adapters::PermissionPosture;
 use crate::error::{Result, RuntimeError};
 use crate::providers::ImagePart;
 use morpheus_core::ShapedMetrics;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -69,6 +71,72 @@ pub enum AcpEvent {
     Commands(Vec<(String, String)>),
 }
 
+/// A `session/request_permission` request from the agent.
+///
+/// ACP uses the same request for tool approvals and for user questions (the
+/// `ask` tool), so the caller decides what to render. `options` are the agent's
+/// answer choices; selecting one is the only way to approve a tool or answer a
+/// question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpPermissionRequest {
+    pub title: String,
+    /// The requesting tool's own name (`bash`, `ask`, ...). Informational.
+    pub tool_name: Option<String>,
+    pub tool_kind: Option<String>,
+    pub options: Vec<AcpPermissionOption>,
+}
+
+impl AcpPermissionRequest {
+    /// Whether the request is a user question (`ask`) rather than a tool
+    /// approval. Reasonix names the tool `ask` for question cards.
+    pub fn is_question(&self) -> bool {
+        self.tool_name.as_deref() == Some("ask")
+    }
+
+    /// The answer an `allow` posture gives without a human: the first option
+    /// that grants the call. Questions are never auto-answered — headless
+    /// callers cancel them, while interactive callers surface them.
+    pub fn first_allow_answer(&self) -> AcpPermissionAnswer {
+        if self.is_question() {
+            return AcpPermissionAnswer::Cancelled;
+        }
+        self.options
+            .iter()
+            .find(|option| option.is_allow())
+            .map(|option| AcpPermissionAnswer::Selected(option.option_id.clone()))
+            .unwrap_or(AcpPermissionAnswer::Cancelled)
+    }
+}
+
+/// One selectable answer on an [`AcpPermissionRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpPermissionOption {
+    pub option_id: String,
+    pub name: String,
+    /// ACP option kind: `allow_once`, `allow_session`, `allow_always`,
+    /// `reject_once`, `reject_always`, ...
+    pub kind: Option<String>,
+}
+
+impl AcpPermissionOption {
+    /// Whether choosing this option grants the agent the tool call.
+    pub fn is_allow(&self) -> bool {
+        self.kind
+            .as_deref()
+            .is_some_and(|kind| kind.starts_with("allow"))
+    }
+}
+
+/// How the client answers an [`AcpPermissionRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpPermissionAnswer {
+    /// Choose one of the request's `options` by id.
+    Selected(String),
+    /// Refuse the request. For a tool this is a declined call; for a question
+    /// the agent dismisses it (and may end the turn).
+    Cancelled,
+}
+
 /// Everything one ACP prompt run produced.
 #[derive(Debug, Clone)]
 pub struct AcpRunResult {
@@ -96,6 +164,7 @@ pub fn run_acp_prompt(
     prompt: &str,
     request_id: &str,
     metrics: ShapedMetrics,
+    permission: PermissionPosture,
 ) -> Result<AcpRunResult> {
     let mut guard = ChildGuard::spawn(program, args, cwd)?;
     let child = guard
@@ -118,7 +187,7 @@ pub fn run_acp_prompt(
     // deadlock the session.
     let stderr_handle = std::thread::spawn(move || read_to_string(stderr));
 
-    let mut wire = Wire::new(stdin, stdout);
+    let mut wire = Wire::new(stdin, stdout, permission);
 
     wire.send(&json!({
         "jsonrpc": "2.0",
@@ -187,6 +256,112 @@ pub fn run_acp_prompt(
     })
 }
 
+/// Spawn an ACP agent (for example `agy acp`), complete `initialize`, and
+/// invoke the ACP `logout` JSON-RPC method so the user can sign out cleanly
+/// without leaving Morpheus.
+pub fn run_acp_logout(program: &str, args: &[String], cwd: &Path) -> Result<()> {
+    let mut guard = ChildGuard::spawn(program, args, cwd)?;
+    let child = guard
+        .child_mut()
+        .ok_or_else(|| RuntimeError::Adapter("ACP child was already reaped".into()))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| RuntimeError::Adapter("ACP child has no stdin pipe".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| RuntimeError::Adapter("ACP child has no stdout pipe".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| RuntimeError::Adapter("ACP child has no stderr pipe".into()))?;
+
+    let stderr_handle = std::thread::spawn(move || read_to_string(stderr));
+    let mut wire = Wire::new(stdin, stdout, PermissionPosture::Ask);
+
+    wire.send(&json!({
+        "jsonrpc": "2.0",
+        "id": INITIALIZE_ID,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": ACP_PROTOCOL_VERSION,
+            "clientCapabilities": {},
+            "clientInfo": {
+                "name": ACP_CLIENT_NAME,
+                "version": ACP_CLIENT_VERSION,
+            },
+        },
+    }))?;
+    wire.expect_response(INITIALIZE_ID, "initialize")?;
+
+    wire.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "logout",
+        "params": {},
+    }))?;
+    wire.expect_response(2, "logout")?;
+
+    wire.close_stdin();
+    let _ = guard.wait();
+    let _ = stderr_handle.join();
+    Ok(())
+}
+
+/// Thread-safe handle for cancelling an in-flight [`AcpSession`] turn without
+/// blocking on the session's stdout reader.
+#[derive(Clone)]
+pub struct AcpCancelHandle {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    session_id: String,
+    child_pid: u32,
+}
+
+impl AcpCancelHandle {
+    /// Send an ACP `session/cancel` JSON-RPC notification so the agent aborts
+    /// the current turn cleanly while keeping the warm session alive.
+    pub fn cancel(&self) -> bool {
+        if self.session_id.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.stdin.lock() else {
+            return false;
+        };
+        let Some(stdin) = guard.as_mut() else {
+            return false;
+        };
+        write_message(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {
+                    "sessionId": self.session_id,
+                },
+            }),
+        )
+        .is_ok()
+    }
+
+    /// Close stdin and terminate the underlying child process if it ignored
+    /// `session/cancel` so any blocked reader unblocks immediately.
+    pub fn terminate(&self) {
+        if let Ok(mut guard) = self.stdin.lock() {
+            guard.take();
+        }
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &self.child_pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 /// A persistent, multi-turn ACP client.
 ///
 /// [`AcpSession::spawn`] starts the agent once and performs the
@@ -200,7 +375,7 @@ pub struct AcpSession {
     child: Child,
     reader: BufReader<ChildStdout>,
     /// `None` once stdin is intentionally closed (including from [`Drop`]).
-    stdin: Option<ChildStdin>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     session_id: String,
     next_id: u64,
     stderr: Arc<Mutex<String>>,
@@ -262,7 +437,7 @@ impl AcpSession {
         let mut session = Self {
             child,
             reader: BufReader::new(stdout),
-            stdin: Some(stdin),
+            stdin: Arc::new(Mutex::new(Some(stdin))),
             session_id: String::new(),
             next_id: SESSION_PROMPT_ID,
             stderr: stderr_text,
@@ -331,6 +506,16 @@ impl AcpSession {
         self.supports_images
     }
 
+    /// Obtain a thread-safe cancellation handle that can send `session/cancel`
+    /// while a prompt turn is in flight.
+    pub fn cancel_handle(&self) -> AcpCancelHandle {
+        AcpCancelHandle {
+            stdin: Arc::clone(&self.stdin),
+            session_id: self.session_id.clone(),
+            child_pid: self.child.id(),
+        }
+    }
+
     /// Run one prompt turn on the live session, invoking `on_event` for every
     /// structured live event as it arrives: assistant text, agent thoughts,
     /// and tool-call start/end markers.
@@ -350,14 +535,40 @@ impl AcpSession {
     /// Run one multimodal prompt turn on the live session, attaching ACP
     /// `{"type": "image", "data": ..., "mimeType": ...}` content blocks
     /// alongside the prompt text.
+    ///
+    /// Permission requests are answered with a cancelled outcome so a headless
+    /// caller never hangs waiting for an operator that is not there. Interactive
+    /// callers use [`Self::prompt_events_with_images_answering`] instead.
     pub fn prompt_events_with_images<F>(
         &mut self,
         prompt: &str,
         images: &[ImagePart],
-        mut on_event: F,
+        on_event: F,
     ) -> Result<String>
     where
         F: FnMut(AcpEvent),
+    {
+        self.prompt_events_with_images_answering(prompt, images, on_event, |_| {
+            AcpPermissionAnswer::Cancelled
+        })
+    }
+
+    /// Run one multimodal prompt turn while letting `answer_permission` decide
+    /// every `session/request_permission` the agent raises — tool approvals and
+    /// `ask` questions alike.
+    ///
+    /// `answer_permission` runs on the turn's own thread while the ACP prompt
+    /// stays open, so it may block waiting for an operator (the TUI does).
+    pub fn prompt_events_with_images_answering<F, A>(
+        &mut self,
+        prompt: &str,
+        images: &[ImagePart],
+        mut on_event: F,
+        mut answer_permission: A,
+    ) -> Result<String>
+    where
+        F: FnMut(AcpEvent),
+        A: FnMut(AcpPermissionRequest) -> AcpPermissionAnswer,
     {
         let id = self.next_id;
         self.next_id += 1;
@@ -376,6 +587,7 @@ impl AcpSession {
         }))?;
 
         let mut text = String::new();
+        let mut active_tools: HashMap<String, String> = HashMap::new();
         loop {
             let event = self.next_event()?.ok_or_else(|| {
                 RuntimeError::Adapter(format!(
@@ -409,7 +621,7 @@ impl AcpSession {
                 continue;
             };
             if event.get("id").is_some() {
-                self.answer_server_request(&event, method_name)?;
+                self.answer_server_request_with(&event, method_name, Some(&mut answer_permission))?;
             } else if method_name == "session/update" {
                 let Some(params) = event.get("params") else {
                     continue;
@@ -423,21 +635,45 @@ impl AcpSession {
                             continue;
                         }
                         Some("tool_call") => {
+                            let call_id = tool_call_id(update, params);
                             let name = tool_field(update, params, "name")
+                                .or_else(|| tool_field(update, params, "kind"))
                                 .unwrap_or_else(|| "tool".to_string());
                             let title = tool_field(update, params, "title")
                                 .unwrap_or_else(|| name.clone());
-                            on_event(AcpEvent::ToolStart { name, title });
+                            let terminal_ok = tool_terminal_status(update);
+                            let already_started = call_id
+                                .as_deref()
+                                .is_some_and(|cid| active_tools.contains_key(cid));
+                            if !already_started {
+                                if let Some(cid) = call_id.clone() {
+                                    active_tools.insert(cid, name.clone());
+                                }
+                                on_event(AcpEvent::ToolStart {
+                                    name: name.clone(),
+                                    title,
+                                });
+                            }
+                            if let Some(ok) = terminal_ok {
+                                let resolved = call_id
+                                    .as_deref()
+                                    .and_then(|cid| active_tools.remove(cid))
+                                    .unwrap_or(name);
+                                on_event(AcpEvent::ToolEnd {
+                                    name: resolved,
+                                    ok,
+                                });
+                            }
                             continue;
                         }
                         Some("tool_call_update") => {
-                            let ok = match update.get("status").and_then(Value::as_str) {
-                                Some("completed" | "done" | "success") => Some(true),
-                                Some("failed" | "error" | "cancelled") => Some(false),
-                                _ => None,
-                            };
-                            if let Some(ok) = ok {
-                                let name = tool_field(update, params, "name")
+                            if let Some(ok) = tool_terminal_status(update) {
+                                let call_id = tool_call_id(update, params);
+                                let name = call_id
+                                    .as_deref()
+                                    .and_then(|cid| active_tools.remove(cid))
+                                    .or_else(|| tool_field(update, params, "name"))
+                                    .or_else(|| tool_field(update, params, "kind"))
                                     .unwrap_or_else(|| "tool".to_string());
                                 on_event(AcpEvent::ToolEnd { name, ok });
                             }
@@ -548,8 +784,11 @@ impl AcpSession {
     }
 
     fn send(&mut self, message: &Value) -> Result<()> {
-        let stdin = self
+        let mut guard = self
             .stdin
+            .lock()
+            .map_err(|_| RuntimeError::Adapter("ACP stdin mutex poisoned".into()))?;
+        let stdin = guard
             .as_mut()
             .ok_or_else(|| RuntimeError::Adapter("ACP stdin is closed".into()))?;
         write_message(stdin, message)
@@ -593,18 +832,38 @@ impl AcpSession {
     }
 
     fn answer_server_request(&mut self, event: &Value, method: &str) -> Result<()> {
-        let stdin = self
+        self.answer_server_request_with(event, method, None)
+    }
+
+    fn answer_server_request_with(
+        &mut self,
+        event: &Value,
+        method: &str,
+        answer_permission: Option<&mut dyn FnMut(AcpPermissionRequest) -> AcpPermissionAnswer>,
+    ) -> Result<()> {
+        let mut guard = self
             .stdin
+            .lock()
+            .map_err(|_| RuntimeError::Adapter("ACP stdin mutex poisoned".into()))?;
+        let stdin = guard
             .as_mut()
             .ok_or_else(|| RuntimeError::Adapter("ACP stdin is closed".into()))?;
-        answer_server_request(stdin, &mut self.permission_requests, event, method)
+        answer_server_request(
+            stdin,
+            &mut self.permission_requests,
+            event,
+            method,
+            answer_permission,
+        )
     }
 }
 
 impl Drop for AcpSession {
     fn drop(&mut self) {
         // Close stdin first: a well-behaved agent sees EOF and exits cleanly.
-        self.stdin.take();
+        if let Ok(mut guard) = self.stdin.lock() {
+            guard.take();
+        }
 
         let mut exited = false;
         for _ in 0..20 {
@@ -656,14 +915,16 @@ fn read_json_event(reader: &mut BufReader<ChildStdout>) -> Result<Option<Value>>
     }
 }
 
-/// Answer a server-to-client JSON-RPC request. Permission requests are always
-/// refused with the ACP `cancelled` outcome; unknown methods get a JSON-RPC
-/// error so the agent can continue instead of hanging.
+/// Answer a server-to-client JSON-RPC request. Permission requests go to
+/// `answer_permission` when a resolver is installed, and are otherwise refused
+/// with the ACP `cancelled` outcome; unknown methods get a JSON-RPC error so the
+/// agent can continue instead of hanging.
 fn answer_server_request(
     stdin: &mut ChildStdin,
     permission_requests: &mut usize,
     event: &Value,
     method: &str,
+    answer_permission: Option<&mut dyn FnMut(AcpPermissionRequest) -> AcpPermissionAnswer>,
 ) -> Result<()> {
     let id = event.get("id").cloned().unwrap_or(Value::Null);
     match method {
@@ -674,17 +935,20 @@ fn answer_server_request(
                     "ACP agent exceeded {MAX_PERMISSION_REQUESTS} permission requests"
                 )));
             }
-            // Headless Morpheus never auto-approves a tool. Cancelling is the
-            // ACP-defined refusal outcome; the agent decides whether to
-            // continue without the tool or end the turn.
+            let request = parse_permission_request(event);
+            let answer = match answer_permission {
+                Some(resolve) => resolve(request),
+                // Headless Morpheus never auto-approves a tool. Cancelling is
+                // the ACP-defined refusal outcome; the agent decides whether to
+                // continue without the tool or end the turn.
+                None => AcpPermissionAnswer::Cancelled,
+            };
             write_message(
                 stdin,
                 &json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": {
-                        "outcome": {"outcome": "cancelled"},
-                    },
+                    "result": permission_outcome(&answer),
                 }),
             )
         }
@@ -699,6 +963,60 @@ fn answer_server_request(
                 },
             }),
         ),
+    }
+}
+
+fn permission_outcome(answer: &AcpPermissionAnswer) -> Value {
+    match answer {
+        AcpPermissionAnswer::Selected(option_id) => json!({
+            "outcome": {"outcome": "selected", "optionId": option_id},
+        }),
+        AcpPermissionAnswer::Cancelled => json!({
+            "outcome": {"outcome": "cancelled"},
+        }),
+    }
+}
+
+/// Parse the `session/request_permission` payload into the small shape the TUI
+/// renders. Agents have shipped slightly different nesting over time, so the
+/// parser accepts the fields on `params.toolCall` first and falls back to
+/// `params`.
+fn parse_permission_request(event: &Value) -> AcpPermissionRequest {
+    let params = event.get("params").unwrap_or(&Value::Null);
+    let tool_call = params.get("toolCall").unwrap_or(params);
+    let field = |source: &Value, key: &str| {
+        source
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let title = field(tool_call, "title")
+        .or_else(|| field(params, "title"))
+        .unwrap_or_else(|| "permission requested".to_string());
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|option| {
+                    let option_id = field(option, "optionId")?;
+                    Some(AcpPermissionOption {
+                        name: field(option, "name").unwrap_or_else(|| option_id.clone()),
+                        kind: field(option, "kind"),
+                        option_id,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    AcpPermissionRequest {
+        title,
+        tool_name: field(tool_call, "name").or_else(|| field(params, "toolName")),
+        tool_kind: field(tool_call, "kind"),
+        options,
     }
 }
 
@@ -810,6 +1128,25 @@ fn update_text(update: &Value) -> Option<String> {
     update.get("text").and_then(Value::as_str).map(str::to_string)
 }
 
+fn tool_call_id(update: &Value, params: &Value) -> Option<String> {
+    for key in ["toolCallId", "tool_call_id", "id"] {
+        if let Some(id) = tool_field(update, params, key) {
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn tool_terminal_status(update: &Value) -> Option<bool> {
+    match update.get("status").and_then(Value::as_str) {
+        Some("completed" | "done" | "success") => Some(true),
+        Some("failed" | "error" | "cancelled") => Some(false),
+        _ => None,
+    }
+}
+
 /// A string field carried by a tool-call update, falling back to the same
 /// field on `params` for agents that flatten the payload.
 fn tool_field(update: &Value, params: &Value, key: &str) -> Option<String> {
@@ -881,16 +1218,22 @@ struct Wire {
     raw_events: Vec<Value>,
     text: String,
     permission_requests: usize,
+    permission: PermissionPosture,
 }
 
 impl Wire {
-    fn new(stdin: ChildStdin, stdout: std::process::ChildStdout) -> Self {
+    fn new(
+        stdin: ChildStdin,
+        stdout: std::process::ChildStdout,
+        permission: PermissionPosture,
+    ) -> Self {
         Self {
             reader: BufReader::new(stdout),
             stdin: Some(stdin),
             raw_events: Vec::new(),
             text: String::new(),
             permission_requests: 0,
+            permission,
         }
     }
 
@@ -956,7 +1299,18 @@ impl Wire {
             .stdin
             .as_mut()
             .ok_or_else(|| RuntimeError::Adapter("ACP stdin is closed".into()))?;
-        answer_server_request(stdin, &mut self.permission_requests, event, method)
+        if self.permission == PermissionPosture::Allow {
+            let mut resolve = |request: AcpPermissionRequest| request.first_allow_answer();
+            answer_server_request(
+                stdin,
+                &mut self.permission_requests,
+                event,
+                method,
+                Some(&mut resolve),
+            )
+        } else {
+            answer_server_request(stdin, &mut self.permission_requests, event, method, None)
+        }
     }
 
     fn collect_notification(&mut self, method: &str, event: &Value) {
@@ -1544,6 +1898,7 @@ for raw in sys.stdin:
             "say hello",
             "req_acp_mock",
             metrics(),
+            PermissionPosture::Ask,
         )
         .unwrap();
 
@@ -1563,6 +1918,281 @@ for raw in sys.stdin:
             wait_for(&dir.join("permission_ack")),
             "the client must answer permission requests instead of hanging"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_permission_resolver_answers_with_selected_option() {
+        let dir = crate::test_support::temp_dir("acp-permission-selected");
+        let script = dir.join("mock_permission_acp.py");
+        let reply_path = dir.join("permission_reply.json");
+        let source = r#"#!/usr/bin/env python3
+import json
+import sys
+
+REPLY_PATH = __REPLY_PATH__
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        message = json.loads(raw)
+    except ValueError:
+        continue
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": request_id,
+              "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": request_id,
+              "result": {"sessionId": "sess_permission"}})
+    elif method == "session/prompt":
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_permission",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "checking"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "sess_permission",
+                "toolCall": {
+                    "toolCallId": "tc_1",
+                    "name": "ask",
+                    "title": "What should \"check the site\" cover?",
+                    "kind": "other",
+                },
+                "options": [
+                    {"optionId": "opt-live", "name": "Live site", "kind": "allow_once"},
+                    {"optionId": "opt-local", "name": "Local render", "kind": "allow_once"},
+                ],
+            },
+        })
+        reply = sys.stdin.readline()
+        with open(REPLY_PATH, "w", encoding="utf-8") as handle:
+            handle.write(reply)
+        emit({"jsonrpc": "2.0", "id": request_id,
+              "result": {"stopReason": "end_turn"}})
+"#
+        .replace(
+            "__REPLY_PATH__",
+            &format!("{:?}", reply_path.to_string_lossy().as_ref()),
+        );
+        std::fs::write(&script, source).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let mut session =
+            AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
+        let mut seen: Option<AcpPermissionRequest> = None;
+        let text = session
+            .prompt_events_with_images_answering(
+                "check the site",
+                &[],
+                |_| {},
+                |request| {
+                    seen = Some(request);
+                    AcpPermissionAnswer::Selected("opt-local".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(text, "checking");
+
+        let request = seen.expect("the resolver must see the permission request");
+        assert_eq!(request.title, "What should \"check the site\" cover?");
+        assert_eq!(request.tool_name.as_deref(), Some("ask"));
+        assert!(request.is_question());
+        assert_eq!(request.options.len(), 2);
+        assert_eq!(request.options[1].name, "Local render");
+        assert!(request.options.iter().all(AcpPermissionOption::is_allow));
+
+        let reply: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&reply_path).unwrap()).unwrap();
+        assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(reply["result"]["outcome"]["optionId"], "opt-local");
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_permission_request_parser_accepts_flat_fallback_fields() {
+        let request = parse_permission_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "session/request_permission",
+            "params": {
+                "title": "Allow network?",
+                "toolName": "bash",
+                "options": [
+                    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                ],
+            },
+        }));
+        assert_eq!(request.title, "Allow network?");
+        assert_eq!(request.tool_name.as_deref(), Some("bash"));
+        assert!(!request.is_question());
+        assert_eq!(request.options.len(), 2);
+        assert!(request.options[0].is_allow());
+        assert!(!request.options[1].is_allow());
+    }
+
+    #[test]
+    fn acp_permission_outcome_serializes_both_answers() {
+        assert_eq!(
+            permission_outcome(&AcpPermissionAnswer::Cancelled),
+            json!({"outcome": {"outcome": "cancelled"}})
+        );
+        assert_eq!(
+            permission_outcome(&AcpPermissionAnswer::Selected("allow-once".into())),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}})
+        );
+    }
+
+    #[test]
+    fn allow_posture_picks_first_allow_option_but_never_answers_questions() {
+        let approval = AcpPermissionRequest {
+            title: "Run curl?".into(),
+            tool_name: Some("bash".into()),
+            tool_kind: Some("execute".into()),
+            options: vec![
+                AcpPermissionOption {
+                    option_id: "deny".into(),
+                    name: "Deny".into(),
+                    kind: Some("reject_once".into()),
+                },
+                AcpPermissionOption {
+                    option_id: "allow-once".into(),
+                    name: "Allow once".into(),
+                    kind: Some("allow_once".into()),
+                },
+            ],
+        };
+        assert_eq!(
+            approval.first_allow_answer(),
+            AcpPermissionAnswer::Selected("allow-once".into())
+        );
+
+        let question = AcpPermissionRequest {
+            title: "Which site?".into(),
+            tool_name: Some("ask".into()),
+            tool_kind: Some("other".into()),
+            options: vec![AcpPermissionOption {
+                option_id: "a".into(),
+                name: "Live".into(),
+                kind: Some("allow_once".into()),
+            }],
+        };
+        assert_eq!(
+            question.first_allow_answer(),
+            AcpPermissionAnswer::Cancelled
+        );
+    }
+
+    #[test]
+    fn run_acp_prompt_allow_posture_answers_permission_requests() {
+        let dir = crate::test_support::temp_dir("acp-permission-allow");
+        let script = dir.join("mock_allow_acp.py");
+        let reply_path = dir.join("allow_reply.json");
+        let source = r#"#!/usr/bin/env python3
+import json
+import sys
+
+REPLY_PATH = __REPLY_PATH__
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    message = json.loads(raw)
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": request_id,
+              "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": request_id,
+              "result": {"sessionId": "sess_allow"}})
+    elif method == "session/prompt":
+        emit({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "sess_allow",
+                "toolCall": {"toolCallId": "tc_1", "name": "bash",
+                             "title": "Run curl?", "kind": "execute"},
+                "options": [
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                ],
+            },
+        })
+        reply = sys.stdin.readline()
+        with open(REPLY_PATH, "w", encoding="utf-8") as handle:
+            handle.write(reply)
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_allow",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "done"},
+                },
+            },
+        })
+        emit({"jsonrpc": "2.0", "id": request_id,
+              "result": {"stopReason": "end_turn"}})
+"#
+        .replace(
+            "__REPLY_PATH__",
+            &format!("{:?}", reply_path.to_string_lossy().as_ref()),
+        );
+        std::fs::write(&script, source).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let result = run_acp_prompt(
+            "python3",
+            &[script.to_string_lossy().into_owned()],
+            &dir,
+            "check the site",
+            "req_allow",
+            metrics(),
+            PermissionPosture::Allow,
+        )
+        .unwrap();
+
+        assert_eq!(result.text, "done");
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&reply_path).unwrap()).unwrap();
+        assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(reply["result"]["outcome"]["optionId"], "allow-once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1869,5 +2499,109 @@ for raw in sys.stdin:
             image_only,
             vec![json!({"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"})]
         );
+    }
+
+    #[test]
+    fn acp_resolves_tool_end_by_tool_call_id_and_supports_cancel_notification() {
+        let dir = crate::test_support::temp_dir("acp-tool-id-cancel");
+        let script = dir.join("mock_acp.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"ses_tool"}}), flush=True)
+    elif method == "session/prompt":
+        # Two parallel read_file calls whose tool_call_update omits `name` and only carries `toolCallId`.
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc_1","name":"read_file","title":"a.rs"}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc_2","name":"read_file","title":"b.rs"}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc_1","status":"completed"}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc_2","status":"failed"}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":"done"}]}}), flush=True)
+    elif method == "session/cancel":
+        with open("cancel_seen", "w") as f:
+            f.write(msg.get("params", {}).get("sessionId", ""))
+"#,
+        )
+        .unwrap();
+
+        let mut session =
+            AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
+        let cancel = session.cancel_handle();
+        let mut events = Vec::new();
+        let reply = session
+            .prompt_events("check tools", |ev| events.push(ev))
+            .unwrap();
+        assert_eq!(reply, "done");
+        assert_eq!(
+            events,
+            vec![
+                AcpEvent::ToolStart {
+                    name: "read_file".into(),
+                    title: "a.rs".into(),
+                },
+                AcpEvent::ToolStart {
+                    name: "read_file".into(),
+                    title: "b.rs".into(),
+                },
+                AcpEvent::ToolEnd {
+                    name: "read_file".into(),
+                    ok: true,
+                },
+                AcpEvent::ToolEnd {
+                    name: "read_file".into(),
+                    ok: false,
+                },
+            ]
+        );
+        assert!(cancel.cancel());
+        drop(session);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("cancel_seen")).unwrap(),
+            "ses_tool"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_acp_logout_completes_initialize_and_logout_rpc() {
+        let dir = crate::test_support::temp_dir("acp-logout-rpc");
+        let script = dir.join("mock_acp_logout.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"auth":{"logout":{}}}}}), flush=True)
+    elif method == "logout":
+        with open("logout_called", "w") as f:
+            f.write("yes")
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+        )
+        .unwrap();
+
+        run_acp_logout("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("logout_called")).unwrap(),
+            "yes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
