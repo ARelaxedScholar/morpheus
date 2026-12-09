@@ -50,6 +50,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const LIVE_TOOL_WINDOW: usize = 4;
+const FOLD_TOOL_THRESHOLD: usize = 2;
 
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "[name|#]  fuzzy-find models across all harnesses"),
@@ -320,6 +322,9 @@ struct ToolPill {
     summary: String,
     elided: Option<String>,
     is_error: bool,
+    running: bool,
+    started_at: Option<Instant>,
+    duration_ms: Option<u64>,
 }
 
 enum WorkerMsg {
@@ -885,6 +890,7 @@ struct TuiState {
     thinking_level: Option<String>,
     dry_run: bool,
     show_inspector: bool,
+    expand_tools: bool,
     model_picker: Option<ModelPicker>,
     resume_picker: Option<ResumePicker>,
     tree_modal: Option<TreeModal>,
@@ -1062,6 +1068,7 @@ impl TuiState {
             thinking_level,
             dry_run: false,
             show_inspector: false,
+            expand_tools: false,
             model_picker: None,
             resume_picker: None,
             tree_modal: None,
@@ -1265,7 +1272,7 @@ impl TuiState {
 
     fn push_entry(&mut self, entry: EntryKind) {
         let mut rendered = Vec::new();
-        render_entry(&mut rendered, &entry, &self.palette);
+        render_entry(&mut rendered, &entry, &self.palette, self.expand_tools);
         self.rendered_entries.push(rendered);
         self.entries.push(entry);
         self.auto_scroll = true;
@@ -1275,7 +1282,7 @@ impl TuiState {
         self.rendered_entries.clear();
         for entry in &self.entries {
             let mut rendered = Vec::new();
-            render_entry(&mut rendered, entry, &self.palette);
+            render_entry(&mut rendered, entry, &self.palette, self.expand_tools);
             self.rendered_entries.push(rendered);
         }
     }
@@ -1824,6 +1831,9 @@ impl TuiState {
                                 summary,
                                 elided: None,
                                 is_error: false,
+                                running: true,
+                                started_at: Some(Instant::now()),
+                                duration_ms: None,
                             });
                             self.auto_scroll = true;
                         }
@@ -1833,9 +1843,18 @@ impl TuiState {
                             elided,
                             ..
                         } => {
-                            if let Some(last) = self.live_tools.iter_mut().rev().find(|t| t.tool == tool) {
+                            let target_idx = self
+                                .live_tools
+                                .iter()
+                                .rposition(|t| t.tool == tool && t.running)
+                                .or_else(|| self.live_tools.iter().rposition(|t| t.tool == tool));
+                            if let Some(idx) = target_idx {
+                                let last = &mut self.live_tools[idx];
+                                last.running = false;
                                 last.is_error = is_error;
                                 last.elided = elided;
+                                last.duration_ms =
+                                    last.started_at.map(|s| s.elapsed().as_millis() as u64);
                             }
                             self.auto_scroll = true;
                         }
@@ -1874,12 +1893,24 @@ impl TuiState {
                             summary,
                             elided: None,
                             is_error: false,
+                            running: true,
+                            started_at: Some(Instant::now()),
+                            duration_ms: None,
                         });
                         self.auto_scroll = true;
                     }
                     Ok(WorkerMsg::ToolEnd { tool, is_error }) => {
-                        if let Some(last) = self.live_tools.iter_mut().rev().find(|t| t.tool == tool) {
+                        let target_idx = self
+                            .live_tools
+                            .iter()
+                            .rposition(|t| t.tool == tool && t.running)
+                            .or_else(|| self.live_tools.iter().rposition(|t| t.tool == tool));
+                        if let Some(idx) = target_idx {
+                            let last = &mut self.live_tools[idx];
+                            last.running = false;
                             last.is_error = is_error;
+                            last.duration_ms =
+                                last.started_at.map(|s| s.elapsed().as_millis() as u64);
                         }
                         self.auto_scroll = true;
                     }
@@ -1909,7 +1940,15 @@ impl TuiState {
             self.live_status = None;
             self.live_text.clear();
             self.live_thought.clear();
-            let streamed_tools = std::mem::take(&mut self.live_tools);
+            let mut streamed_tools = std::mem::take(&mut self.live_tools);
+            for tool in &mut streamed_tools {
+                if tool.running {
+                    tool.running = false;
+                    if tool.duration_ms.is_none() {
+                        tool.duration_ms = tool.started_at.map(|s| s.elapsed().as_millis() as u64);
+                    }
+                }
+            }
             let mut failovered = false;
             match result {
                 WorkerResult::Assistant {
@@ -3966,6 +4005,16 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 }
                 return;
             }
+            KeyCode::Char('o') => {
+                state.expand_tools = !state.expand_tools;
+                state.rebuild_rendered_entries();
+                state.role_toast = Some(if state.expand_tools {
+                    "tools: expanded (Ctrl+O to collapse)".into()
+                } else {
+                    "tools: compact (Ctrl+O to expand)".into()
+                });
+                return;
+            }
             KeyCode::Char('l') => {
                 state.entries.clear();
                 state.scroll = 0;
@@ -4430,20 +4479,41 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         lines.push(Line::default());
     }
 
-    // Live streamed thinking preview, tool pills, streaming text, + braille spinner while busy
+    // Bounded live tool window, rolling thinking ticker, streaming text, + braille spinner while busy
     if state.is_busy() {
+        let max_w = inner.width.max(20) as usize;
+        if !state.live_tools.is_empty() {
+            if state.expand_tools {
+                if state.live_tools.len() > LIVE_TOOL_WINDOW {
+                    let all_refs: Vec<&ToolPill> = state.live_tools.iter().collect();
+                    lines.push(render_expanded_tools_header(&all_refs, p));
+                }
+                for tool in &state.live_tools {
+                    lines.push(render_tool_pill(tool, p, state.tick, None));
+                }
+            } else {
+                let (hidden, visible) = select_live_tools(&state.live_tools, LIVE_TOOL_WINDOW);
+                if !hidden.is_empty() {
+                    lines.push(render_collapsed_tools_header(&hidden, p, true, max_w));
+                }
+                for tool in visible {
+                    lines.push(render_tool_pill(tool, p, state.tick, Some(max_w)));
+                }
+            }
+        }
         if !state.live_thought.is_empty() && state.live_text.is_empty() {
             let trimmed = state.live_thought.trim();
             let preview_lines: Vec<&str> = trimmed
                 .lines()
                 .filter(|l| !l.trim().is_empty())
                 .rev()
-                .take(3)
+                .take(2)
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
                 .collect();
             if !preview_lines.is_empty() {
+                let thought_w = max_w.saturating_sub(4).max(16);
                 lines.push(Line::from(vec![
                     Span::styled("▎ ", Style::default().fg(p.muted)),
                     Span::styled(
@@ -4452,7 +4522,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                     ),
                 ]));
                 for pl in preview_lines {
-                    let clipped: String = pl.trim().chars().take(120).collect();
+                    let clipped = truncate_single_line(pl.trim(), thought_w);
                     lines.push(Line::from(vec![
                         Span::styled("  ", Style::default().fg(p.muted)),
                         Span::styled(
@@ -4462,9 +4532,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                     ]));
                 }
             }
-        }
-        for tool in &state.live_tools {
-            lines.push(render_tool_pill(tool, p));
         }
         if !state.live_text.is_empty() {
             lines.push(Line::from(vec![
@@ -4487,11 +4554,23 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             .live_status
             .as_deref()
             .unwrap_or("working");
-        lines.push(Line::from(vec![
+        let mut status_spans = vec![
             Span::styled(format!("{frame_ch} "), Style::default().fg(p.accent)),
             Span::styled(status.to_string(), Style::default().fg(p.text_dim)),
-            Span::styled(format!("  {elapsed}"), Style::default().fg(p.muted)),
-        ]));
+        ];
+        if !state.live_tools.is_empty() {
+            let done_count = state.live_tools.iter().filter(|t| !t.running).count();
+            let total_count = state.live_tools.len();
+            status_spans.push(Span::styled(
+                format!(" · {done_count}/{total_count} tools"),
+                Style::default().fg(p.muted),
+            ));
+        }
+        status_spans.push(Span::styled(
+            format!("  {elapsed}"),
+            Style::default().fg(p.muted),
+        ));
+        lines.push(Line::from(status_spans));
     }
 
     let total_lines = wrapped_line_count(&lines, inner.width);
@@ -4519,7 +4598,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
     }
 }
 
-fn render_entry(lines: &mut Vec<Line<'static>>, entry: &EntryKind, p: &TuiPalette) {
+fn render_entry(
+    lines: &mut Vec<Line<'static>>,
+    entry: &EntryKind,
+    p: &TuiPalette,
+    expand_tools: bool,
+) {
     match entry {
         EntryKind::User { text } => {
             for (idx, line) in text.lines().enumerate() {
@@ -4563,8 +4647,23 @@ fn render_entry(lines: &mut Vec<Line<'static>>, entry: &EntryKind, p: &TuiPalett
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
-            for tool in tools {
-                lines.push(render_tool_pill(tool, p));
+            if !tools.is_empty() {
+                if !expand_tools && tools.len() > FOLD_TOOL_THRESHOLD {
+                    let all_refs: Vec<&ToolPill> = tools.iter().collect();
+                    lines.push(render_collapsed_tools_header(&all_refs, p, false, 120));
+                    for tool in tools.iter().filter(|t| t.is_error) {
+                        lines.push(render_tool_pill(tool, p, 0, Some(120)));
+                    }
+                } else {
+                    if expand_tools && tools.len() > FOLD_TOOL_THRESHOLD {
+                        let all_refs: Vec<&ToolPill> = tools.iter().collect();
+                        lines.push(render_expanded_tools_header(&all_refs, p));
+                    }
+                    let clamp = if expand_tools { None } else { Some(120) };
+                    for tool in tools {
+                        lines.push(render_tool_pill(tool, p, 0, clamp));
+                    }
+                }
             }
             render_markdown(lines, text, p);
             lines.push(Line::from(vec![
@@ -4629,10 +4728,213 @@ fn render_entry(lines: &mut Vec<Line<'static>>, entry: &EntryKind, p: &TuiPalett
     }
 }
 
-fn render_tool_pill(tool: &ToolPill, p: &TuiPalette) -> Line<'static> {
-    let dot_color = if tool.is_error { p.error } else { p.success };
+fn truncate_single_line(raw: &str, max_chars: usize) -> String {
+    let single: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = single.chars().count();
+    if count <= max_chars {
+        return single;
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = single.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn summarize_tool_counts(tools: &[&ToolPill]) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for tool in tools {
+        if let Some((_, count)) = counts.iter_mut().find(|(name, _)| *name == tool.tool.as_str()) {
+            *count += 1;
+        } else {
+            counts.push((tool.tool.as_str(), 1));
+        }
+    }
+    let max_groups = 4;
+    let mut parts: Vec<String> = counts
+        .iter()
+        .take(max_groups)
+        .map(|(name, count)| {
+            if *count > 1 {
+                format!("{name}×{count}")
+            } else {
+                (*name).to_string()
+            }
+        })
+        .collect();
+    if counts.len() > max_groups {
+        parts.push(format!("+{} more", counts.len() - max_groups));
+    }
+    parts.join(", ")
+}
+
+/// Partition live tools into `(hidden, visible)` while preserving chronological
+/// order. Active (`running`) tools always stay visible, then the most recent
+/// errors and trailing completed calls fill up to `window` visible rows.
+fn select_live_tools(
+    tools: &[ToolPill],
+    window: usize,
+) -> (Vec<&ToolPill>, Vec<&ToolPill>) {
+    if tools.len() <= window {
+        return (Vec::new(), tools.iter().collect());
+    }
+    let mut keep = vec![false; tools.len()];
+    let mut kept = 0usize;
+
+    // 1. All currently running tools stay pinned so active work is never hidden.
+    for (idx, tool) in tools.iter().enumerate() {
+        if tool.running {
+            keep[idx] = true;
+            kept += 1;
+        }
+    }
+    // 2. Fill remaining slots from the newest tools backwards.
+    for idx in (0..tools.len()).rev() {
+        if kept >= window {
+            break;
+        }
+        if !keep[idx] {
+            keep[idx] = true;
+            kept += 1;
+        }
+    }
+    // 3. If an earlier error would be hidden, keep the most recent error visible too.
+    if let Some(err_idx) = tools
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(idx, t)| t.is_error && !keep[*idx])
+        .map(|(idx, _)| idx)
+    {
+        keep[err_idx] = true;
+    }
+
+    let mut hidden = Vec::new();
+    let mut visible = Vec::new();
+    for (idx, tool) in tools.iter().enumerate() {
+        if keep[idx] {
+            visible.push(tool);
+        } else {
+            hidden.push(tool);
+        }
+    }
+    (hidden, visible)
+}
+
+fn render_collapsed_tools_header(
+    tools: &[&ToolPill],
+    p: &TuiPalette,
+    is_live: bool,
+    max_width: usize,
+) -> Line<'static> {
+    let total = tools.len();
+    let errors = tools.iter().filter(|t| t.is_error).count();
+    let grouped = summarize_tool_counts(tools);
+    let total_ms: u64 = tools.iter().filter_map(|t| t.duration_ms).sum();
+
+    let lead = if is_live {
+        format!("  ▸ +{total} earlier {}", if total == 1 { "tool" } else { "tools" })
+    } else {
+        format!("  ▸ {total} {}", if total == 1 { "tool" } else { "tools" })
+    };
+    let hint = " · Ctrl+O expand";
+    let err_part = if errors > 0 {
+        format!(" · {errors} {}", if errors == 1 { "error" } else { "errors" })
+    } else {
+        String::new()
+    };
+    let dur_part = if !is_live && total_ms > 0 {
+        format!(" · {}", format_duration_ms(total_ms))
+    } else {
+        String::new()
+    };
+
+    let fixed_len = lead.chars().count()
+        + err_part.chars().count()
+        + dur_part.chars().count()
+        + hint.chars().count()
+        + 3;
+    let group_budget = max_width.saturating_sub(fixed_len);
+
+    let mut spans = vec![Span::styled(lead, Style::default().fg(p.muted))];
+    if !grouped.is_empty() && group_budget >= 6 {
+        spans.push(Span::styled(
+            format!(" · {}", truncate_single_line(&grouped, group_budget)),
+            Style::default().fg(p.text_dim),
+        ));
+    }
+    if !dur_part.is_empty() {
+        spans.push(Span::styled(dur_part, Style::default().fg(p.muted)));
+    }
+    if !err_part.is_empty() {
+        spans.push(Span::styled(err_part, Style::default().fg(p.error)));
+    }
+    spans.push(Span::styled(hint, Style::default().fg(p.muted)));
+    Line::from(spans)
+}
+
+fn render_expanded_tools_header(tools: &[&ToolPill], p: &TuiPalette) -> Line<'static> {
+    let total = tools.len();
+    Line::from(vec![
+        Span::styled(
+            format!("  ▾ {total} tools"),
+            Style::default().fg(p.text_dim),
+        ),
+        Span::styled(" · Ctrl+O collapse", Style::default().fg(p.muted)),
+    ])
+}
+
+fn render_tool_pill(
+    tool: &ToolPill,
+    p: &TuiPalette,
+    tick: usize,
+    max_width: Option<usize>,
+) -> Line<'static> {
+    let (icon, icon_color) = if tool.running {
+        let frame = SPINNER_FRAMES[(tick / 2) % SPINNER_FRAMES.len()];
+        (format!("  {frame} "), p.accent)
+    } else if tool.is_error {
+        ("  ✗ ".to_string(), p.error)
+    } else {
+        ("  ✓ ".to_string(), p.success)
+    };
+
+    let dur_label = if tool.running {
+        tool.started_at
+            .map(|s| format!("  {}", format_duration_ms(s.elapsed().as_millis() as u64)))
+            .unwrap_or_default()
+    } else {
+        tool.duration_ms
+            .map(|ms| format!("  {}", format_duration_ms(ms)))
+            .unwrap_or_default()
+    };
+
+    let elided_label = tool
+        .elided
+        .as_ref()
+        .map(|h| format!("  ◆ elided -> {}", theme::short_hash(h)))
+        .unwrap_or_default();
+
     let mut spans = vec![
-        Span::styled("  ● ", Style::default().fg(dot_color)),
+        Span::styled(icon, Style::default().fg(icon_color)),
         Span::styled(
             tool.tool.clone(),
             Style::default()
@@ -4640,17 +4942,35 @@ fn render_tool_pill(tool: &ToolPill, p: &TuiPalette) -> Line<'static> {
                 .add_modifier(Modifier::BOLD),
         ),
     ];
+
     if !tool.summary.is_empty() {
-        spans.push(Span::styled(
-            format!("  {}", tool.summary),
-            Style::default().fg(p.text_dim),
-        ));
+        let summary_text = if let Some(limit) = max_width {
+            let overhead = 4
+                + tool.tool.chars().count()
+                + 2
+                + elided_label.chars().count()
+                + dur_label.chars().count();
+            let avail = limit.saturating_sub(overhead);
+            if avail >= 4 {
+                truncate_single_line(&tool.summary, avail)
+            } else {
+                String::new()
+            }
+        } else {
+            tool.summary.clone()
+        };
+        if !summary_text.is_empty() {
+            spans.push(Span::styled(
+                format!("  {summary_text}"),
+                Style::default().fg(p.text_dim),
+            ));
+        }
     }
-    if let Some(handle) = &tool.elided {
-        spans.push(Span::styled(
-            format!("  ◆ elided -> {}", theme::short_hash(handle)),
-            Style::default().fg(p.warning),
-        ));
+    if !elided_label.is_empty() {
+        spans.push(Span::styled(elided_label, Style::default().fg(p.warning)));
+    }
+    if !dur_label.is_empty() {
+        spans.push(Span::styled(dur_label, Style::default().fg(p.muted)));
     }
     Line::from(spans)
 }
@@ -5018,11 +5338,11 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
     let hints = if state.model_picker.is_some() {
         " Type to fuzzy-find · Tab filter harness · ↑/↓ select · Enter apply · Esc close"
     } else if state.is_busy() {
-        " Esc cancel · Ctrl+P models · Ctrl+I inspector · PgUp/Dn scroll · Ctrl+C quit"
+        " Esc cancel · Ctrl+O tools · Ctrl+P models · Ctrl+I inspector · PgUp/Dn scroll · Ctrl+C quit"
     } else if state.dry_run {
-        " [DRY-RUN] Enter preview · Ctrl+P models · Ctrl+I inspector · /dry-run · /theme · Ctrl+C quit"
+        " [DRY-RUN] Enter preview · Ctrl+O tools · Ctrl+P models · Ctrl+I inspector · /dry-run · Ctrl+C quit"
     } else {
-        " Enter send · Ctrl+V image · Tab role · !cmd shell · Ctrl+P models · Ctrl+I xray · Ctrl+C quit"
+        " Enter send · Ctrl+V image · Ctrl+O tools · Tab role · Ctrl+P models · Ctrl+I xray · Ctrl+C quit"
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -7395,5 +7715,52 @@ mod tests {
         assert_eq!(format_image_bytes(2048), "2.0 KB");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_live_tool_window_and_post_turn_folding_work() {
+        let mk = |tool: &str, running: bool, is_error: bool, ms: Option<u64>| ToolPill {
+            tool: tool.into(),
+            summary: "arg".into(),
+            elided: None,
+            is_error,
+            running,
+            started_at: None,
+            duration_ms: ms,
+        };
+        let tools = vec![
+            mk("read", false, false, Some(120)),
+            mk("read", false, true, Some(200)),
+            mk("edit", false, false, Some(300)),
+            mk("bash", false, false, Some(1400)),
+            mk("read", false, false, Some(80)),
+            mk("bash", true, false, None),
+        ];
+        let (hidden, visible) = select_live_tools(&tools, 3);
+        // Active running tool, recent trailing tools, AND the earlier error all stay visible.
+        assert!(visible.iter().any(|t| t.running));
+        assert!(visible.iter().any(|t| t.is_error));
+        assert_eq!(hidden.len() + visible.len(), tools.len());
+        assert_eq!(summarize_tool_counts(&tools.iter().collect::<Vec<_>>()), "read×3, edit, bash×2");
+
+        // Width clamping collapses multi-line summaries into one bounded line.
+        assert_eq!(truncate_single_line("line1\n  line2   line3", 12), "line1 line2…");
+        assert_eq!(format_duration_ms(450), "450ms");
+        assert_eq!(format_duration_ms(2400), "2.4s");
+        assert_eq!(format_duration_ms(65_000), "1m05s");
+
+        // Finished entry folds >2 tools into 1 summary line + errored tools, and expands on Ctrl+O.
+        let p = TuiPalette::morpheus();
+        let entry = EntryKind::Assistant {
+            harness: "agy".into(),
+            text: "Done.".into(),
+            tools: tools.clone(),
+            footer: "ok".into(),
+        };
+        let mut folded = Vec::new();
+        render_entry(&mut folded, &entry, &p, false);
+        let mut expanded = Vec::new();
+        render_entry(&mut expanded, &entry, &p, true);
+        assert!(folded.len() < expanded.len());
     }
 }
