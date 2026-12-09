@@ -44,7 +44,7 @@ pub use adapters::{
 pub use barricade::{BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
 pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
-pub use handoff::HandoffPacket;
+pub use handoff::{HandoffMessage, HandoffPacket};
 pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
 pub use ledger::{
     ChainReport, ElidedRef, LedgerRow, MarkRow, PolicySnapshot, RowKind, ShapeAccounting,

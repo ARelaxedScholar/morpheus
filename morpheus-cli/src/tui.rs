@@ -42,7 +42,8 @@ use morpheus_runtime::{
     detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
     reload_custom_harnesses, run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent,
     AcpPermissionAnswer, AcpPermissionRequest, AcpSession, DispatchConfig, DispatchTarget,
-    HarnessManifest, HarnessPermissionsManifest, ImagePart, MorpheusEngine, PermissionPosture,
+    HandoffMessage, HarnessManifest, HarnessPermissionsManifest, ImagePart, MorpheusEngine,
+    PermissionPosture,
     RowKind, RuntimeError, ShapeAccounting, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use ratatui::backend::CrosstermBackend;
@@ -5625,26 +5626,9 @@ impl TuiState {
                 let from = self.harness.clone();
                 let next_model = default_model_for_harness(spec.name);
 
-                let handoff_note = if self.last_prompt.is_some() {
-                    if let Ok(engine) = self.open_engine() {
-                        let handles = recent_handles(&engine);
-                        let intent = self.last_prompt.clone().unwrap_or_default();
-                        commands::handoff_packet(&engine, &from, spec.name, &intent, handles)
-                            .ok()
-                            .map(|pkt| {
-                                format!(
-                                    "\npacket  sha256:{} · {} handles · mark {}",
-                                    theme::short_hash(&pkt.packet_sha256),
-                                    pkt.memory_and_artifact_handles.len(),
-                                    pkt.latest_mark_state,
-                                )
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
+                let handoff_note = match self.open_engine() {
+                    Ok(engine) => self.queue_switch_handoff(&engine, &from, spec.name),
+                    Err(_) => String::new(),
                 };
 
                 let naked_note = if self.naked_mode && from != spec.name {
@@ -6191,6 +6175,37 @@ impl TuiState {
         });
     }
 
+    /// Seal a handoff for a harness switch, queue its wire block for the next
+    /// prompt, and return a one-line display note. Empty when there is nothing
+    /// to hand off yet.
+    fn queue_switch_handoff(
+        &mut self,
+        engine: &MorpheusEngine,
+        from: &str,
+        to: &str,
+    ) -> String {
+        if self.last_prompt.is_none() {
+            return String::new();
+        }
+        let handles = recent_handles(engine);
+        let intent = self.last_prompt.clone().unwrap_or_default();
+        let messages = handoff_messages_from_entries(&self.entries);
+        match commands::handoff_packet(engine, from, to, &intent, handles, messages) {
+            Ok(packet) => {
+                let note = format!(
+                    "\npacket  sha256:{} · {} handles · mark {} · {} verbatim msgs",
+                    theme::short_hash(&packet.packet_sha256),
+                    packet.memory_and_artifact_handles.len(),
+                    packet.latest_mark_state,
+                    packet.recent_messages.len(),
+                );
+                self.resumed_context = Some(packet.render_prompt_block(None));
+                note
+            }
+            Err(_) => String::new(),
+        }
+    }
+
     fn apply_model_choice(&mut self, choice: ModelChoice) {
         if !choice.available {
             self.push_system(
@@ -6206,23 +6221,12 @@ impl TuiState {
         }
         let from_harness = self.harness.clone();
         let harness_changed = from_harness != choice.harness;
-        let handoff_note = if harness_changed && self.last_prompt.is_some() {
-            if let Ok(engine) = self.open_engine() {
-                let handles = recent_handles(&engine);
-                let intent = self.last_prompt.clone().unwrap_or_default();
-                commands::handoff_packet(&engine, &from_harness, &choice.harness, &intent, handles)
-                    .ok()
-                    .map(|pkt| {
-                        format!(
-                            "\npacket  sha256:{} · {} handles · mark {}",
-                            theme::short_hash(&pkt.packet_sha256),
-                            pkt.memory_and_artifact_handles.len(),
-                            pkt.latest_mark_state,
-                        )
-                    })
-                    .unwrap_or_default()
-            } else {
-                String::new()
+        let handoff_note = if harness_changed {
+            match self.open_engine() {
+                Ok(engine) => {
+                    self.queue_switch_handoff(&engine, &from_harness, &choice.harness)
+                }
+                Err(_) => String::new(),
             }
         } else {
             String::new()
@@ -6571,14 +6575,8 @@ impl TuiState {
             Ok(packet) => {
                 self.clear_entries();
                 let (turns, tools, source_bytes) = self.push_resume_replay(&session, true);
-                let handoff_block = format!(
-                    "[MORPHEUS RESUMED HANDOFF from {} · packet sha256:{} · mark {} · source {}]\nVerbatim prior user intent:\n{}\n---\n",
-                    packet.source_harness,
-                    theme::short_hash(&packet.packet_sha256),
-                    packet.latest_mark_state,
-                    session.path.display(),
-                    packet.verbatim_user_intent_and_rules,
-                );
+                let handoff_block =
+                    packet.render_prompt_block(Some(&session.path.display().to_string()));
                 let wire_payload_chars = handoff_block.chars().count();
                 let short_hash = theme::short_hash(&packet.packet_sha256);
                 let handle_count = packet.memory_and_artifact_handles.len();
@@ -11239,6 +11237,35 @@ fn native_session_harness(source: &SessionSource) -> Option<&'static str> {
         SessionSource::Codex => Some("codex"),
         SessionSource::MorpheusTab | SessionSource::Agy | SessionSource::Reasonix => None,
     }
+}
+
+/// Trailing user/assistant turns for a handoff. Replayed turns are included
+/// deliberately: a handoff is the one place where display-only history is
+/// carried onto the wire, because the receiving agent needs to see what was
+/// actually asked.
+fn handoff_messages_from_entries(entries: &[EntryKind]) -> Vec<HandoffMessage> {
+    let mut messages: Vec<HandoffMessage> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            EntryKind::User { text } => Some(HandoffMessage::new("user", text)),
+            EntryKind::Assistant { harness, text, .. } => {
+                Some(HandoffMessage::new(format!("assistant ({harness})"), text))
+            }
+            EntryKind::ReplayedUser { text, .. } => {
+                Some(HandoffMessage::new("user", text))
+            }
+            EntryKind::ReplayedAssistant { harness, text, .. } => {
+                Some(HandoffMessage::new(format!("assistant ({harness})"), text))
+            }
+            _ => None,
+        })
+        .filter(|message| !message.text.trim().is_empty())
+        .collect();
+    let limit = morpheus_runtime::handoff::HANDOFF_RECENT_MESSAGES;
+    if messages.len() > limit {
+        messages.drain(..messages.len() - limit);
+    }
+    messages
 }
 
 fn build_full_context_dump_from_entries(
@@ -17942,5 +17969,51 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_messages_keep_last_five_turns_including_replayed_history() {
+        let mut entries: Vec<EntryKind> = (0..7)
+            .map(|i| {
+                if i % 2 == 0 {
+                    EntryKind::User {
+                        text: format!("user {i}"),
+                    }
+                } else {
+                    EntryKind::Assistant {
+                        harness: "agy".into(),
+                        text: format!("assistant {i}"),
+                        tools: Vec::new(),
+                        footer: String::new(),
+                    }
+                }
+            })
+            .collect();
+        entries.push(EntryKind::ReplayedUser {
+            text: "replayed question".into(),
+            in_handoff: false,
+        });
+        entries.push(EntryKind::System {
+            title: "note".into(),
+            body: "system text is not a conversation turn".into(),
+            tone: SystemTone::Accent,
+        });
+
+        let messages = handoff_messages_from_entries(&entries);
+        let texts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "assistant 3",
+                "user 4",
+                "assistant 5",
+                "user 6",
+                "replayed question",
+            ]
+        );
+        assert_eq!(messages.len(), 5, "system entries are skipped");
+        assert_eq!(messages.last().unwrap().role, "user");
+        assert_eq!(messages[0].role, "assistant (agy)");
+        assert_eq!(messages[1].role, "user");
     }
 }

@@ -5,7 +5,7 @@ use crate::cli::{CardsCmd, Command, LedgerCmd, ProfilesCmd};
 use crate::commands::{self, CliError, RunSpec};
 use crate::theme::{self, Cell, Tone};
 use crate::App;
-use morpheus_runtime::{adapter_for, MorpheusEngine, RowKind};
+use morpheus_runtime::{adapter_for, HandoffMessage, MorpheusEngine, RowKind};
 use serde_json::json;
 use std::io::{IsTerminal, Write};
 
@@ -16,6 +16,8 @@ struct PaneState {
     base_url: Option<String>,
     dry_run: bool,
     last_prompt: Option<String>,
+    /// Handoff block queued for the next prompt after `/swap`.
+    resumed_context: Option<String>,
 }
 
 /// Start the interactive pane. Interactive TTYs launch the full-screen
@@ -54,6 +56,7 @@ pub fn run(
         base_url,
         dry_run: false,
         last_prompt: None,
+        resumed_context: None,
     };
 
     if !app.json {
@@ -179,8 +182,21 @@ fn handle_slash(
             let intent = state.last_prompt.clone().unwrap_or_else(|| {
                 format!("Continue role {} under Morpheus after the swap.", state.role)
             });
-            let packet = commands::handoff_packet(engine, &state.harness, target, &intent, handles)?;
+            let recent = state
+                .last_prompt
+                .clone()
+                .map(|prompt| vec![HandoffMessage::new("user", prompt)])
+                .unwrap_or_default();
+            let packet = commands::handoff_packet(
+                engine,
+                &state.harness,
+                target,
+                &intent,
+                handles,
+                recent,
+            )?;
             commands::render_handoff(app, &packet)?;
+            state.resumed_context = Some(packet.render_prompt_block(None));
             state.harness = (*target).to_string();
             return Ok(true);
         }
@@ -308,6 +324,10 @@ fn dispatch_text(
     prompt: &str,
 ) -> Result<(), CliError> {
     state.last_prompt = Some(prompt.to_string());
+    let prompt = match state.resumed_context.take() {
+        Some(context) => format!("{context}{prompt}"),
+        None => prompt.to_string(),
+    };
     let spec = RunSpec {
         role: state.role.clone(),
         harness: Some(state.harness.clone()),
@@ -321,7 +341,7 @@ fn dispatch_text(
         budget_meter: None,
         max_output_tokens: None,
         dry_run: state.dry_run,
-        prompt: prompt.to_string(),
+        prompt,
         interactive: true,
     };
     commands::execute_run(app, engine, &spec)?;

@@ -7,7 +7,7 @@ use crate::adapters::{
 };
 use crate::barricade;
 use crate::error::{Result, RuntimeError};
-use crate::handoff::HandoffPacket;
+use crate::handoff::{HandoffMessage, HandoffPacket};
 use crate::ledger::{ElidedRef, LedgerRow, MarkRow, PolicySnapshot, ShapeAccounting, SightLedger};
 use crate::mark::{self, Mark, VerificationReport};
 use crate::memory::{Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
@@ -599,6 +599,28 @@ impl MorpheusEngine {
             source_harness,
             target_harness,
         )
+    }
+
+    /// Seal a handoff packet that also carries the trailing conversation
+    /// messages verbatim, so the target agent can continue without replaying
+    /// the whole transcript.
+    pub fn handoff_with_recent(
+        &self,
+        verbatim_user_intent_and_rules: impl Into<String>,
+        memory_and_artifact_handles: Vec<String>,
+        latest_mark_state: MarkState,
+        source_harness: impl Into<String>,
+        target_harness: impl Into<String>,
+        recent_messages: Vec<HandoffMessage>,
+    ) -> HandoffPacket {
+        HandoffPacket::new(
+            verbatim_user_intent_and_rules,
+            memory_and_artifact_handles,
+            latest_mark_state,
+            source_harness,
+            target_harness,
+        )
+        .with_recent_messages(recent_messages)
     }
 }
 

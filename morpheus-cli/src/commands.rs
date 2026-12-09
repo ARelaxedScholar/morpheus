@@ -18,7 +18,7 @@ use morpheus_runtime::profiles::{
 };
 use morpheus_runtime::{
     adapter_for, all_harness_specs, discover_models_for_harness_in, harness_spec, now_unix_ms,
-    sha256_hex, CardDraft, DispatchConfig, DispatchTarget, HandoffPacket, LedgerRow,
+    sha256_hex, CardDraft, DispatchConfig, DispatchTarget, HandoffMessage, HandoffPacket, LedgerRow,
     MorpheusEngine, PermissionPosture, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
     VerificationReport,
 };
@@ -3135,9 +3135,10 @@ pub(crate) fn handoff_packet(
     to: &str,
     intent: &str,
     handles: Vec<String>,
+    recent_messages: Vec<HandoffMessage>,
 ) -> Result<HandoffPacket, CliError> {
     let state = engine.latest_mark_state()?;
-    let packet = engine.handoff(intent, handles, state, from, to);
+    let packet = engine.handoff_with_recent(intent, handles, state, from, to, recent_messages);
     packet.verify()?;
     Ok(packet)
 }

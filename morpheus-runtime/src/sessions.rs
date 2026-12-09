@@ -12,7 +12,7 @@
 
 use crate::engine::MorpheusEngine;
 use crate::error::Result;
-use crate::handoff::HandoffPacket;
+use crate::handoff::{HandoffMessage, HandoffPacket, HANDOFF_RECENT_MESSAGES};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1992,8 +1992,40 @@ pub fn resume_foreign_session(
         latest_mark,
         session.source_label.clone(),
         target_harness,
-    );
+    )
+    .with_recent_messages(recent_verbatim_messages(&session.path, session.source.clone()));
     Ok(packet)
+}
+
+/// The trailing user/assistant turns exactly as the source transcript stores
+/// them (best effort; empty when the transcript cannot be replayed).
+fn recent_verbatim_messages(
+    path: &Path,
+    source: SessionSource,
+) -> Vec<HandoffMessage> {
+    let Ok(replay) = extract_conversation_replay(path, source) else {
+        return Vec::new();
+    };
+    let mut messages: Vec<HandoffMessage> = replay
+        .messages
+        .into_iter()
+        .filter_map(|message| {
+            let text = message.text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            match message.role {
+                PreviewRole::User => Some(HandoffMessage::new("user", text)),
+                PreviewRole::Assistant => {
+                    Some(HandoffMessage::new("assistant", text))
+                }
+            }
+        })
+        .collect();
+    if messages.len() > HANDOFF_RECENT_MESSAGES {
+        messages.drain(..messages.len() - HANDOFF_RECENT_MESSAGES);
+    }
+    messages
 }
 
 #[cfg(test)]
@@ -2132,6 +2164,24 @@ mod tests {
             packet.memory_and_artifact_handles.contains(&receipt.handle),
             "recent workspace handles are carried into the packet"
         );
+        let recent_texts: Vec<&str> = packet
+            .recent_messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            recent_texts,
+            vec![
+                "Implement universal resume exactly as specified.",
+                "Working on it.",
+                "Never edit morpheus-core or its lockfile.",
+            ],
+            "the handoff carries the trailing turns verbatim, including assistant replies"
+        );
+        assert_eq!(packet.recent_messages[1].role, "assistant");
+        let block = packet.render_prompt_block(Some("/tmp/pi.jsonl"));
+        assert!(block.contains("Working on it."));
+        assert!(block.contains(&format!("packet sha256:{}", packet.packet_sha256)));
 
         let claude_packet = resume_foreign_session(&engine, claude, "codex").unwrap();
         claude_packet.verify().expect("claude packet verifies");
