@@ -54,7 +54,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/thinking", "[off|low|medium|high|xhigh]  cycle or set reasoning effort"),
     ("/role", "<role>  switch role profile (or press Tab when empty)"),
     ("/freehand", "[on|off]  toggle Freehand A2 bash-only collapse"),
-    ("/naked", "[on|off]  full-context hotswap dump + direct native session reuse"),
+    ("/naked", "[on|off|archive]  full-context hotswap dump + direct native session reuse"),
     ("/tier", "frontier|lower  override active model tier"),
     ("/theme", "[name]  list or hot-swap color theme"),
     ("/swap", "<harness>  switch harness (seals HandoffPacket mid-thread)"),
@@ -643,6 +643,8 @@ struct TuiPrefs {
     freehand: Option<bool>,
     #[serde(default)]
     naked: Option<bool>,
+    #[serde(default)]
+    naked_archive: Option<bool>,
     thinking: Option<String>,
 }
 
@@ -695,6 +697,7 @@ struct TuiState {
     base_url: Option<String>,
     freehand_override: Option<FreehandMode>,
     naked_mode: bool,
+    naked_archive: bool,
     thinking_level: Option<String>,
     dry_run: bool,
     show_inspector: bool,
@@ -810,6 +813,7 @@ impl TuiState {
             }
         });
         let naked_mode = prefs.naked.unwrap_or(false);
+        let naked_archive = prefs.naked_archive.unwrap_or(false);
         let thinking_level = prefs.thinking;
         let host = crate::sanitize_segment(&crate::host_name(), "local");
         let session_index = SessionIndex::start(&app.dir, &host);
@@ -824,6 +828,7 @@ impl TuiState {
             base_url,
             freehand_override,
             naked_mode,
+            naked_archive,
             thinking_level,
             dry_run: false,
             show_inspector: false,
@@ -1047,6 +1052,7 @@ impl TuiState {
             theme: Some(self.palette.name.clone()),
             freehand: self.freehand_override.map(|fh| fh == FreehandMode::On),
             naked: Some(self.naked_mode),
+            naked_archive: Some(self.naked_archive),
             thinking: self.thinking_level.clone(),
         };
         prefs.save();
@@ -1485,12 +1491,15 @@ impl TuiState {
 
                 let naked_note = if self.naked_mode && from != spec.name {
                     if let Some((dump, turns)) = self.build_full_context_dump(&from, spec.name) {
-                        let receipt_note = self
-                            .open_engine()
-                            .ok()
-                            .and_then(|e| e.memory().put_receipt(dump.as_bytes()).ok())
-                            .map(|h| format!(" · saved sha256:{}", theme::short_hash(&h.sha256)))
-                            .unwrap_or_default();
+                        let receipt_note = if self.naked_archive {
+                            self.open_engine()
+                                .ok()
+                                .and_then(|e| e.memory().put_receipt(dump.as_bytes()).ok())
+                                .map(|h| format!(" · archived sha256:{}", theme::short_hash(&h.sha256)))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
                         self.resumed_context = Some(dump);
                         format!("\nnaked   full context queued ({turns} turns verbatim{receipt_note})")
                     } else {
@@ -1606,26 +1615,50 @@ impl TuiState {
                 }
             }
             "naked" => {
-                let next = match rest.first().copied() {
-                    Some("on") => true,
-                    Some("off") => false,
-                    None => !self.naked_mode,
+                match rest.first().copied() {
+                    Some("on") => {
+                        self.naked_mode = true;
+                        self.naked_archive = false;
+                    }
+                    Some("off") => {
+                        self.naked_mode = false;
+                        self.naked_archive = false;
+                    }
+                    Some("archive") => {
+                        self.naked_mode = true;
+                        self.naked_archive = true;
+                    }
+                    None => {
+                        self.naked_mode = !self.naked_mode;
+                        if !self.naked_mode {
+                            self.naked_archive = false;
+                        }
+                    }
                     _ => {
-                        self.push_system("usage", "/naked [on|off]", SystemTone::Warning);
+                        self.push_system("usage", "/naked [on|off|archive]", SystemTone::Warning);
                         return;
                     }
-                };
-                self.naked_mode = next;
+                }
                 self.save_prefs();
-                self.push_system(
-                    if self.naked_mode { "naked mode on" } else { "naked mode off" },
-                    if self.naked_mode {
-                        "⚡ full-context verbatim dump on harness hotswap + direct native session reuse on /resume (ledger still active)"
-                    } else {
-                        "standard lean SHA-256 HandoffPacket mode active"
-                    },
-                    if self.naked_mode { SystemTone::Success } else { SystemTone::Accent },
-                );
+                if self.naked_archive {
+                    self.push_system(
+                        "naked mode on (archive opt-in)",
+                        "⚡ full-context verbatim dump on hotswap + direct native session reuse.\nWarning: archiving full dumps to .morpheus/receipts/ grows disk O(N^2) across repeated swaps. Run /naked on to keep dumps in-memory only (Sight ledger still records every turn).",
+                        SystemTone::Warning,
+                    );
+                } else if self.naked_mode {
+                    self.push_system(
+                        "naked mode on",
+                        "⚡ in-memory full-context verbatim dump on hotswap + direct native session reuse (Sight ledger & Marks still active; no quadratic dump writes)",
+                        SystemTone::Success,
+                    );
+                } else {
+                    self.push_system(
+                        "naked mode off",
+                        "standard lean SHA-256 HandoffPacket mode active",
+                        SystemTone::Accent,
+                    );
+                }
             }
             "tier" => {
                 let next = match rest.first().copied() {
@@ -1943,12 +1976,15 @@ impl TuiState {
 
         let naked_note = if self.naked_mode && harness_changed {
             if let Some((dump, turns)) = self.build_full_context_dump(&from_harness, &choice.harness) {
-                let receipt_note = self
-                    .open_engine()
-                    .ok()
-                    .and_then(|e| e.memory().put_receipt(dump.as_bytes()).ok())
-                    .map(|h| format!(" · saved sha256:{}", theme::short_hash(&h.sha256)))
-                    .unwrap_or_default();
+                let receipt_note = if self.naked_archive {
+                    self.open_engine()
+                        .ok()
+                        .and_then(|e| e.memory().put_receipt(dump.as_bytes()).ok())
+                        .map(|h| format!(" · archived sha256:{}", theme::short_hash(&h.sha256)))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 self.resumed_context = Some(dump);
                 format!("\nnaked   full context queued ({turns} turns verbatim{receipt_note})")
             } else {
