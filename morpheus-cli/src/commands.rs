@@ -1063,11 +1063,31 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     )?;
     let harness = adapter_for(&ctx.harness)?;
     // `dispatch` is a Morpheus-internal tool (it runs a child `morpheus run`);
-    // never leak it into an external harness's `--allowed-tools` list.
+    // never leak it into an external harness's `--allowed-tools` list. Native
+    // `file` tools are read-plus-write, so a shell-less read-only role (the
+    // orchestrator) must not receive one just because Morpheus's own built-in
+    // `read` tool is granted; it keeps read access through `read_handle` and
+    // delegated results instead. Reviewer/verifier roles keep `file` because
+    // they already hold `terminal` for test reproduction.
+    let builtin_harness = matches!(ctx.harness.as_str(), "morpheus" | "builtin");
+    let role_may_write = profile
+        .workspaces
+        .iter()
+        .any(|workspace| workspace == "repo_write");
+    let role_can_run_shell = profile
+        .effective_toolset_names()
+        .iter()
+        .any(|tool| tool == "terminal");
     let allowed_tools: Vec<String> = profile
         .effective_toolset_names()
         .iter()
         .filter(|tool| tool.as_str() != "dispatch")
+        .filter(|tool| {
+            builtin_harness
+                || role_may_write
+                || role_can_run_shell
+                || tool.as_str() != "file"
+        })
         .cloned()
         .collect();
     let mark = engine.latest_mark_state()?;

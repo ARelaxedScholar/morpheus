@@ -569,7 +569,15 @@ mod tests {
         assert!(!orchestrator
             .effective_toolset_names()
             .iter()
-            .any(|tool| tool == "terminal" || tool == "file"));
+            .any(|tool| tool == "terminal"));
+        assert!(
+            orchestrator
+                .effective_toolset_names()
+                .iter()
+                .any(|tool| tool == "file"),
+            "the read-only orchestrator keeps `read` through the file toolset; \
+             write/edit are gated by the repo_write workspace bit"
+        );
         let reviewer = find_profile(&loaded, "reviewer").unwrap();
         assert!(reviewer.barricade);
         assert_eq!(
