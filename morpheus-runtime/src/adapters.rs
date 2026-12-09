@@ -840,6 +840,7 @@ impl<'a> NativeCli<'a> {
     /// - `pi`: drops `--no-session` and passes `--session-id <sid>`
     /// - `claude`: `--resume <sid>`
     /// - `codex`: `exec resume --json ... <sid> <prompt>`
+    #[allow(clippy::too_many_arguments)]
     pub fn build_command_with_options(
         spec: &HarnessSpec,
         prompt: &str,

@@ -605,7 +605,7 @@ mod tests {
                 .map(|row| row.request_id.clone())
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
-            (writers * 5) as usize
+            writers * 5
         );
 
         let _ = std::fs::remove_dir_all(&dir);
