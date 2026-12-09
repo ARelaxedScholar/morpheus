@@ -20,10 +20,13 @@
 use crate::error::{Result, RuntimeError};
 use crate::hash::sha256_hex;
 use crate::memory::MemoryStore;
+use crate::plugins::{active_plugin_tools, invoke_plugin_json, PluginManifest};
 use crate::profiles::TOOLSETS;
+use crate::providers::{detect_image_media_type, ImagePart, MAX_IMAGE_ATTACHMENT_BYTES};
 use morpheus_core::{FreehandMode, Grant, MarkState, PolicyAxes, ReceiptsMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -60,12 +63,39 @@ impl ToolCall {
 /// The stable schema of one exposed tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: Cow<'static, str>,
+    pub description: Cow<'static, str>,
     pub parameters: Value,
 }
 
 impl ToolDefinition {
+    pub fn builtin(
+        name: &'static str,
+        description: &'static str,
+        parameters: Value,
+    ) -> Self {
+        Self {
+            name: Cow::Borrowed(name),
+            description: Cow::Borrowed(description),
+            parameters,
+        }
+    }
+
+    pub fn from_plugin(manifest: &PluginManifest) -> Self {
+        Self {
+            name: Cow::Owned(manifest.name.clone()),
+            description: Cow::Owned(if manifest.description.trim().is_empty() {
+                format!("Plugin tool `{}`.", manifest.name)
+            } else {
+                manifest.description.clone()
+            }),
+            parameters: manifest
+                .parameters
+                .clone()
+                .unwrap_or_else(|| json!({"type": "object", "additionalProperties": true})),
+        }
+    }
+
     /// OpenAI Chat Completions `tools` entry.
     pub fn to_openai(&self) -> Value {
         json!({
@@ -95,6 +125,10 @@ pub struct ToolOutcome {
     pub tool: String,
     pub content: String,
     pub is_error: bool,
+    /// Optional multimodal images recovered or produced by this tool call
+    /// (for example `read_handle` re-hydrating an evicted screenshot, or a
+    /// plugin tool returning visual crops).
+    pub images: Vec<ImagePart>,
 }
 
 impl ToolOutcome {
@@ -108,6 +142,7 @@ impl ToolOutcome {
             tool: tool.to_string(),
             content: message.into(),
             is_error: true,
+            images: Vec::new(),
         }
     }
 }
@@ -137,10 +172,10 @@ pub fn toolset_granted(mask: u64, name: &str) -> bool {
 }
 
 fn read_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "read",
-        description: "Read a UTF-8 text file inside the workspace. Optional 1-based start_line/end_line select a range.",
-        parameters: json!({
+    ToolDefinition::builtin(
+        "read",
+        "Read a UTF-8 text file inside the workspace. Optional 1-based start_line/end_line select a range.",
+        json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Workspace-relative file path."},
@@ -150,14 +185,14 @@ fn read_tool() -> ToolDefinition {
             "required": ["path"],
             "additionalProperties": false
         }),
-    }
+    )
 }
 
 fn write_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "write",
-        description: "Write a UTF-8 text file inside the workspace, creating parent directories. Returns the SHA-256 of the written bytes.",
-        parameters: json!({
+    ToolDefinition::builtin(
+        "write",
+        "Write a UTF-8 text file inside the workspace, creating parent directories. Returns the SHA-256 of the written bytes.",
+        json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Workspace-relative file path."},
@@ -166,14 +201,14 @@ fn write_tool() -> ToolDefinition {
             "required": ["path", "content"],
             "additionalProperties": false
         }),
-    }
+    )
 }
 
 fn edit_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "edit",
-        description: "Replace exactly one occurrence of old_string with new_string in a workspace file. Fails if the match is absent or ambiguous.",
-        parameters: json!({
+    ToolDefinition::builtin(
+        "edit",
+        "Replace exactly one occurrence of old_string with new_string in a workspace file. Fails if the match is absent or ambiguous.",
+        json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Workspace-relative file path."},
@@ -183,14 +218,14 @@ fn edit_tool() -> ToolDefinition {
             "required": ["path", "old_string", "new_string"],
             "additionalProperties": false
         }),
-    }
+    )
 }
 
 fn bash_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "bash",
-        description: "Run a shell command with `sh -c` inside the workspace. Output is stdout then stderr; non-zero exits are reported as errors.",
-        parameters: json!({
+    ToolDefinition::builtin(
+        "bash",
+        "Run a shell command with `sh -c` inside the workspace. Output is stdout then stderr; non-zero exits are reported as errors.",
+        json!({
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Shell command to run."},
@@ -200,14 +235,14 @@ fn bash_tool() -> ToolDefinition {
             "required": ["command"],
             "additionalProperties": false
         }),
-    }
+    )
 }
 
 fn edelweiss_verify_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "edelweiss_verify",
-        description: "Formally verify a pure-Verus Rust crate against a frozen Edelweiss lockfile in-process. Returns Marked or VerificationFailed plus the Verus diagnostics.",
-        parameters: json!({
+    ToolDefinition::builtin(
+        "edelweiss_verify",
+        "Formally verify a pure-Verus Rust crate against a frozen Edelweiss lockfile in-process. Returns Marked or VerificationFailed plus the Verus diagnostics.",
+        json!({
             "type": "object",
             "properties": {
                 "crate_dir": {"type": "string", "description": "Crate directory, workspace-relative or absolute."},
@@ -216,14 +251,14 @@ fn edelweiss_verify_tool() -> ToolDefinition {
             "required": ["crate_dir", "lockfile"],
             "additionalProperties": false
         }),
-    }
+    )
 }
 
 fn read_handle_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: "read_handle",
-        description: "Recover an elided receipt blob by its sha256: handle. Large tool results are offloaded to these handles when receipts=handle.",
-        parameters: json!({
+    ToolDefinition::builtin(
+        "read_handle",
+        "Recover an elided receipt blob or evicted image by its sha256: handle. Image receipts are re-hydrated directly as visual attachments.",
+        json!({
             "type": "object",
             "properties": {
                 "handle": {"type": "string", "description": "Handle of the form sha256:<64 hex>."}
@@ -231,7 +266,7 @@ fn read_handle_tool() -> ToolDefinition {
             "required": ["handle"],
             "additionalProperties": false
         }),
-    }
+    )
 }
 
 /// The tools exposed for one narrowed grant and policy snapshot.
@@ -245,6 +280,17 @@ fn read_handle_tool() -> ToolDefinition {
 /// `edelweiss_verify` is appended in every mode and needs no toolset: formal
 /// verification is read-only and must stay reachable for the agent.
 pub fn active_tools(grant: Grant, policy: PolicyAxes) -> Vec<ToolDefinition> {
+    active_tools_with_plugins(grant, policy, &[])
+}
+
+/// Built-in tools plus any granted [`PluginManifest`] tool plugins.
+///
+/// Built-in tool names are reserved and cannot be shadowed by plugins.
+pub fn active_tools_with_plugins(
+    grant: Grant,
+    policy: PolicyAxes,
+    plugins: &[PluginManifest],
+) -> Vec<ToolDefinition> {
     let handle = policy.receipts == ReceiptsMode::Handle;
     let mut tools = Vec::new();
     if policy.freehand == FreehandMode::On {
@@ -265,6 +311,11 @@ pub fn active_tools(grant: Grant, policy: PolicyAxes) -> Vec<ToolDefinition> {
     if handle {
         tools.push(read_handle_tool());
     }
+    for manifest in active_plugin_tools(plugins, grant, policy) {
+        if !tools.iter().any(|existing| existing.name.as_ref() == manifest.name) {
+            tools.push(ToolDefinition::from_plugin(manifest));
+        }
+    }
     tools
 }
 
@@ -278,6 +329,7 @@ pub struct ToolExecutor<'a> {
     root: PathBuf,
     memory: &'a MemoryStore,
     tools: Vec<ToolDefinition>,
+    plugin_tools: Vec<PluginManifest>,
     filter: Box<dyn OutputFilter + 'a>,
 }
 
@@ -293,8 +345,16 @@ impl<'a> ToolExecutor<'a> {
             root,
             memory,
             tools,
+            plugin_tools: Vec::new(),
             filter: Box::new(PassThroughFilter),
         }
+    }
+
+    /// Register discovered tool plugins that may be dispatched when present in
+    /// the active shaped tool surface.
+    pub fn with_plugin_tools(mut self, plugins: Vec<PluginManifest>) -> Self {
+        self.plugin_tools = plugins;
+        self
     }
 
     /// Install a different tool-result filter. The loop itself does not change.
@@ -312,7 +372,7 @@ impl<'a> ToolExecutor<'a> {
     }
 
     pub fn allows(&self, name: &str) -> bool {
-        self.tools.iter().any(|tool| tool.name == name)
+        self.tools.iter().any(|tool| tool.name.as_ref() == name)
     }
 
     /// Execute one tool call. Never panics: bad arguments and I/O failures are
@@ -329,29 +389,88 @@ impl<'a> ToolExecutor<'a> {
                 ),
             );
         }
-        let result = match call.name.as_str() {
-            "read" => self.read(&call.input),
-            "write" => self.write(&call.input),
-            "edit" => self.edit(&call.input),
-            "bash" => self.bash(&call.input),
-            "edelweiss_verify" => self.edelweiss_verify(&call.input),
+        let result: Result<(String, bool, Vec<ImagePart>)> = match call.name.as_str() {
+            "read" => self.read(&call.input).map(|(c, e)| (c, e, Vec::new())),
+            "write" => self.write(&call.input).map(|(c, e)| (c, e, Vec::new())),
+            "edit" => self.edit(&call.input).map(|(c, e)| (c, e, Vec::new())),
+            "bash" => self.bash(&call.input).map(|(c, e)| (c, e, Vec::new())),
+            "edelweiss_verify" => self
+                .edelweiss_verify(&call.input)
+                .map(|(c, e)| (c, e, Vec::new())),
             "read_handle" => self.read_handle(&call.input),
-            other => Err(RuntimeError::Tool(format!("unknown tool {other:?}"))),
+            other => {
+                if let Some(manifest) = self
+                    .plugin_tools
+                    .iter()
+                    .find(|m| m.name == other)
+                {
+                    self.execute_plugin_tool(manifest, &call.input)
+                } else {
+                    Err(RuntimeError::Tool(format!("unknown tool {other:?}")))
+                }
+            }
         };
         match result {
-            Ok((content, is_error)) => ToolOutcome {
+            Ok((content, is_error, images)) => ToolOutcome {
                 call_id: call.id.clone(),
                 tool: call.name.clone(),
                 content: self.filter.filter(&call.name, &content),
                 is_error,
+                images,
             },
             Err(error) => ToolOutcome {
                 call_id: call.id.clone(),
                 tool: call.name.clone(),
                 content: self.filter.filter(&call.name, &format!("error: {error}")),
                 is_error: true,
+                images: Vec::new(),
             },
         }
+    }
+
+    fn execute_plugin_tool(
+        &self,
+        manifest: &PluginManifest,
+        input: &Value,
+    ) -> Result<(String, bool, Vec<ImagePart>)> {
+        let value = invoke_plugin_json(manifest, input, &self.root)?;
+        let is_error = value
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut images = Vec::new();
+        if let Some(arr) = value.get("images").and_then(Value::as_array) {
+            for item in arr {
+                if let (Some(media_type), Some(b64)) = (
+                    item.get("media_type").and_then(Value::as_str),
+                    item.get("base64_data").and_then(Value::as_str),
+                ) {
+                    let mut part = ImagePart::new(media_type, b64);
+                    if let Some(h) = item.get("handle").and_then(Value::as_str) {
+                        part = part.with_handle(h);
+                    }
+                    images.push(part);
+                } else if let Some(path_str) = item.get("path").and_then(Value::as_str) {
+                    if let Ok(resolved) = self.resolve(path_str) {
+                        if let Ok(part) = ImagePart::from_path(&resolved) {
+                            images.push(part);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(path_str) = value.get("image_path").and_then(Value::as_str) {
+            if let Ok(resolved) = self.resolve(path_str) {
+                if let Ok(part) = ImagePart::from_path(&resolved) {
+                    images.push(part);
+                }
+            }
+        }
+        let text = match value.get("output").and_then(Value::as_str) {
+            Some(s) => s.to_string(),
+            None => value.to_string(),
+        };
+        Ok((truncate_output(text), is_error, images))
     }
 
     fn resolve(&self, raw: &str) -> Result<PathBuf> {
@@ -594,12 +713,28 @@ impl<'a> ToolExecutor<'a> {
         Ok((payload.to_string(), false))
     }
 
-    fn read_handle(&self, input: &Value) -> Result<(String, bool)> {
+    fn read_handle(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
         let handle = required_str(input, "handle")?;
         let bytes = self.memory.read_handle(handle)?;
+        if let Some(media_type) = detect_image_media_type(&bytes) {
+            if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+                return Err(RuntimeError::Tool(format!(
+                    "image handle {handle} is {} bytes (max {} bytes)",
+                    bytes.len(),
+                    MAX_IMAGE_ATTACHMENT_BYTES
+                )));
+            }
+            let part = ImagePart::from_bytes(media_type, &bytes).with_handle(handle);
+            let note = format!(
+                "[recovered image · {media_type} · {} bytes · handle {handle}]",
+                bytes.len()
+            );
+            return Ok((note, false, vec![part]));
+        }
         Ok((
             truncate_output(String::from_utf8_lossy(&bytes).into_owned()),
             false,
+            Vec::new(),
         ))
     }
 }

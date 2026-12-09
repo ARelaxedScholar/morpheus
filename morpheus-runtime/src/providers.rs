@@ -123,6 +123,57 @@ pub fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Standard RFC 4648 base64 decoder ignoring ASCII whitespace.
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return Some(Vec::new());
+    }
+    if !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    let (chunks, _) = clean.as_chunks::<4>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let is_last = (ci + 1) * 4 == clean.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            let c = val(chunk[2])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
 /// Identify an image's MIME type from its magic header bytes.
 pub fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -161,6 +212,12 @@ impl ImagePart {
     /// Encode raw image bytes into a base64 [`ImagePart`].
     pub fn from_bytes(media_type: impl Into<String>, bytes: &[u8]) -> Self {
         Self::new(media_type, encode_base64(bytes))
+    }
+
+    /// Attach a pre-bound `sha256:` receipt handle to this image part.
+    pub fn with_handle(mut self, handle: impl Into<String>) -> Self {
+        self.handle = Some(handle.into());
+        self
     }
 
     /// Load an image file from disk, verify its magic header, and base64-encode it.
@@ -725,6 +782,8 @@ fn openai_body(request: &ProviderRequest) -> Value {
                 }
             }
             MessageRole::Tool => {
+                let extra_text = message.text();
+                let mut pushed_tool_indices: Vec<usize> = Vec::new();
                 for block in &message.content {
                     if let ContentBlock::ToolResult {
                         tool_use_id,
@@ -737,6 +796,7 @@ fn openai_body(request: &ProviderRequest) -> Value {
                         } else {
                             content.clone()
                         };
+                        pushed_tool_indices.push(messages.len());
                         messages.push(json!({
                             "role": "tool",
                             "tool_call_id": tool_use_id,
@@ -746,8 +806,28 @@ fn openai_body(request: &ProviderRequest) -> Value {
                 }
                 if !message.images.is_empty() {
                     // The OpenAI `tool` role only carries a string, so images
-                    // ride along as a follow-up user turn.
+                    // (and any accompanying text notes) ride along as a
+                    // follow-up user turn.
                     messages.push(json!({"role": "user", "content": openai_content(message)}));
+                } else if !extra_text.is_empty() {
+                    // Preserve evicted visual-anchor notes attached to Tool
+                    // messages instead of dropping ContentBlock::Text on the wire.
+                    if let Some(&last_idx) = pushed_tool_indices.last() {
+                        if let Some(existing) = messages[last_idx]
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                        {
+                            let merged = if existing.is_empty() {
+                                extra_text
+                            } else {
+                                format!("{existing}\n{extra_text}")
+                            };
+                            messages[last_idx]["content"] = Value::String(merged);
+                        }
+                    } else {
+                        messages.push(json!({"role": "user", "content": extra_text}));
+                    }
                 }
             }
             MessageRole::System | MessageRole::User => {
@@ -885,6 +965,8 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
     for message in &request.messages {
         match message.role {
             MessageRole::Tool => {
+                let extra_text = message.text();
+                let mut pushed_tool = false;
                 for block in &message.content {
                     if let ContentBlock::ToolResult {
                         tool_use_id,
@@ -892,6 +974,7 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
                         is_error,
                     } = block
                     {
+                        pushed_tool = true;
                         pending_tool_results.push(json!({
                             "type": "tool_result",
                             "tool_use_id": tool_use_id,
@@ -902,12 +985,36 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
                 }
                 if !message.images.is_empty() {
                     // Tool results must stay in their own user turn; the
-                    // attached images follow as a separate image-bearing turn.
+                    // attached images (plus any text notes) follow as a
+                    // separate image-bearing turn.
                     flush_tools(&mut messages, &mut pending_tool_results);
                     messages.push(json!({
                         "role": "user",
                         "content": anthropic_content(message)
                     }));
+                } else if !extra_text.is_empty() {
+                    // Preserve evicted visual-anchor notes attached to Tool
+                    // messages instead of dropping ContentBlock::Text on the wire.
+                    if pushed_tool {
+                        if let Some(last) = pending_tool_results.last_mut() {
+                            if let Some(existing) =
+                                last.get("content").and_then(Value::as_str).map(str::to_string)
+                            {
+                                let merged = if existing.is_empty() {
+                                    extra_text
+                                } else {
+                                    format!("{existing}\n{extra_text}")
+                                };
+                                last["content"] = Value::String(merged);
+                            }
+                        }
+                    } else {
+                        flush_tools(&mut messages, &mut pending_tool_results);
+                        messages.push(json!({
+                            "role": "user",
+                            "content": [{"type": "text", "text": extra_text}]
+                        }));
+                    }
                 }
             }
             MessageRole::Assistant => {
@@ -1065,11 +1172,11 @@ mod tests {
                 ),
                 Message::tool_results(&[("c1".into(), "file body".into(), false)]),
             ],
-            tools: vec![ToolDefinition {
-                name: "read",
-                description: "read a file",
-                parameters: json!({"type": "object"}),
-            }],
+            tools: vec![ToolDefinition::builtin(
+                "read",
+                "read a file",
+                json!({"type": "object"}),
+            )],
             max_tokens: 512,
             temperature: Some(0.0),
             thinking_effort: None,
@@ -1268,5 +1375,50 @@ mod tests {
         let part = ImagePart::from_bytes("image/png", b"foo");
         assert_eq!(part.media_type, "image/png");
         assert_eq!(part.base64_data, "Zm9v");
+
+        assert_eq!(decode_base64(""), Some(Vec::new()));
+        assert_eq!(decode_base64("Zg=="), Some(b"f".to_vec()));
+        assert_eq!(decode_base64("Zm8="), Some(b"fo".to_vec()));
+        assert_eq!(decode_base64("Zm9v"), Some(b"foo".to_vec()));
+        assert_eq!(decode_base64("Zm9vYmFy"), Some(b"foobar".to_vec()));
+        assert_eq!(decode_base64("not-valid!"), None);
+    }
+
+    #[test]
+    fn tool_message_evicted_image_anchor_text_survives_on_both_wires() {
+        let mut tool_msg = Message::tool_results(&[("c1".into(), "crop ok".into(), false)]);
+        tool_msg.append_text("[evicted image · image/png · handle sha256:abcd]");
+
+        let mut req = request();
+        req.messages = vec![
+            Message::user_text("inspect"),
+            Message::assistant_turn("", &[ToolCall::new("c1", "crop", json!({}))]),
+            tool_msg,
+        ];
+
+        let oa = openai_body(&req);
+        let oa_tool = oa["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap();
+        assert!(
+            oa_tool["content"]
+                .as_str()
+                .unwrap()
+                .contains("[evicted image · image/png · handle sha256:abcd]"),
+            "OpenAI tool wire must retain evicted image anchor: {oa_tool}"
+        );
+
+        let an = anthropic_body(&req);
+        let an_tool = &an["messages"][2]["content"][0];
+        assert!(
+            an_tool["content"]
+                .as_str()
+                .unwrap()
+                .contains("[evicted image · image/png · handle sha256:abcd]"),
+            "Anthropic tool_result wire must retain evicted image anchor: {an_tool}"
+        );
     }
 }

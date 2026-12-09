@@ -891,6 +891,7 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
 
     let mut blocks: Vec<String> = Vec::new();
     let mut stream = String::new();
+    let mut last_streamed: Option<String> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -903,15 +904,26 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
                     match piece {
                         Piece::Delta(text) => stream.push_str(&text),
                         Piece::Text(text) => {
-                            flush_stream(&mut stream, &mut blocks);
-                            push_block(&mut blocks, text);
+                            if let Some(flushed) = flush_stream(&mut stream, &mut blocks) {
+                                last_streamed = Some(flushed);
+                            }
+                            if last_streamed.as_deref() == Some(text.trim()) {
+                                last_streamed = None;
+                            } else {
+                                last_streamed = None;
+                                push_block(&mut blocks, text);
+                            }
                         }
                         Piece::Tool(description) => {
-                            flush_stream(&mut stream, &mut blocks);
+                            if let Some(flushed) = flush_stream(&mut stream, &mut blocks) {
+                                last_streamed = Some(flushed);
+                            }
                             push_block(&mut blocks, format!("· {description}"));
                         }
                         Piece::Final(text) => {
-                            flush_stream(&mut stream, &mut blocks);
+                            if let Some(flushed) = flush_stream(&mut stream, &mut blocks) {
+                                last_streamed = Some(flushed);
+                            }
                             // A streaming harness often repeats the final answer
                             // in a `result` event; never print it twice.
                             if !blocks.iter().any(|block| !block.starts_with("· ")) {
@@ -922,12 +934,13 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
                 }
             }
             Err(_) => {
-                flush_stream(&mut stream, &mut blocks);
+                let _ = flush_stream(&mut stream, &mut blocks);
+                last_streamed = None;
                 push_block(&mut blocks, trimmed.to_string());
             }
         }
     }
-    flush_stream(&mut stream, &mut blocks);
+    let _ = flush_stream(&mut stream, &mut blocks);
 
     if blocks.is_empty() {
         // Every line was structured JSON but carried no assistant text (for
@@ -938,6 +951,113 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
     blocks.join("\n")
 }
 
+/// Stateful per-line normalizer for live CLI streaming in the TUI.
+///
+/// Unlike calling [`normalize_harness_output`] on one line at a time, this
+/// preserves exact leading/trailing spaces and newlines on `Delta` tokens,
+/// separates discrete `Text` blocks cleanly, skips tool summary lines (the TUI
+/// renders live tool pills separately), and suppresses post-delta duplicate
+/// `assistant` / `result` / `message_end` echoes.
+#[derive(Default)]
+pub struct StreamNormalizer {
+    stream_buf: String,
+    last_streamed: Option<String>,
+    emitted_prose: bool,
+    ends_with_newline: bool,
+}
+
+impl StreamNormalizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_line(&mut self, line: &str) -> Option<String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(value) => {
+                for piece in extract_pieces(&value) {
+                    match piece {
+                        Piece::Delta(text) => {
+                            if !text.is_empty() {
+                                self.stream_buf.push_str(&text);
+                                out.push_str(&text);
+                                self.emitted_prose = true;
+                                self.ends_with_newline = text.ends_with('\n');
+                            }
+                        }
+                        Piece::Text(text) => {
+                            if !self.stream_buf.is_empty() {
+                                let flushed = self.stream_buf.trim().to_string();
+                                if !flushed.is_empty() {
+                                    self.last_streamed = Some(flushed);
+                                }
+                                self.stream_buf.clear();
+                            }
+                            let clean = text.trim();
+                            if clean.is_empty() {
+                                continue;
+                            }
+                            if self.last_streamed.as_deref() == Some(clean) {
+                                self.last_streamed = None;
+                                continue;
+                            }
+                            self.last_streamed = None;
+                            if self.emitted_prose && !self.ends_with_newline {
+                                out.push('\n');
+                            }
+                            out.push_str(text.trim_end());
+                            out.push('\n');
+                            self.emitted_prose = true;
+                            self.ends_with_newline = true;
+                        }
+                        Piece::Tool(_) => {
+                            if !self.stream_buf.is_empty() {
+                                let flushed = self.stream_buf.trim().to_string();
+                                if !flushed.is_empty() {
+                                    self.last_streamed = Some(flushed);
+                                }
+                                self.stream_buf.clear();
+                            }
+                        }
+                        Piece::Final(text) => {
+                            if !self.stream_buf.is_empty() {
+                                let flushed = self.stream_buf.trim().to_string();
+                                if !flushed.is_empty() {
+                                    self.last_streamed = Some(flushed);
+                                }
+                                self.stream_buf.clear();
+                            }
+                            if !self.emitted_prose && !text.trim().is_empty() {
+                                out.push_str(text.trim_end());
+                                self.emitted_prose = true;
+                                self.ends_with_newline = false;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                if !self.stream_buf.is_empty() {
+                    self.stream_buf.clear();
+                }
+                self.last_streamed = None;
+                if self.emitted_prose && !self.ends_with_newline {
+                    out.push('\n');
+                }
+                out.push_str(line);
+                out.push('\n');
+                self.emitted_prose = true;
+                self.ends_with_newline = true;
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
 fn push_block(blocks: &mut Vec<String>, text: String) {
     let text = text.trim_end();
     if !text.trim().is_empty() {
@@ -945,11 +1065,16 @@ fn push_block(blocks: &mut Vec<String>, text: String) {
     }
 }
 
-fn flush_stream(stream: &mut String, blocks: &mut Vec<String>) {
-    if !stream.trim().is_empty() {
-        blocks.push(stream.trim().to_string());
-    }
+fn flush_stream(stream: &mut String, blocks: &mut Vec<String>) -> Option<String> {
+    let flushed = if !stream.trim().is_empty() {
+        let clean = stream.trim().to_string();
+        blocks.push(clean.clone());
+        Some(clean)
+    } else {
+        None
+    };
     stream.clear();
+    flushed
 }
 
 fn extract_pieces(value: &Value) -> Vec<Piece> {
@@ -1140,7 +1265,9 @@ fn extract_stream_event(event: &Value) -> Vec<Piece> {
             .get("content_block")
             .map(extract_content)
             .unwrap_or_default(),
-        Some("message_delta") => Vec::new(),
+        Some("message_delta" | "message_start" | "message_stop" | "content_block_stop" | "ping") => {
+            Vec::new()
+        }
         _ => extract_generic(object),
     }
 }
@@ -1632,5 +1759,29 @@ mod tests {
         assert!(short.starts_with("d612e5480fb5"));
         assert!(short.ends_with("1502ee0"));
         assert!(short.contains('…'));
+    }
+
+    #[test]
+    fn stream_normalizer_preserves_whitespace_and_deduplicates_claude_partial_messages() {
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":" world"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"\nSecond line."}}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello world\nSecond line."}]}}"#,
+            r#"{"type":"result","result":"Hello world\nSecond line."}"#,
+        ];
+
+        let mut live = StreamNormalizer::new();
+        let mut streamed = String::new();
+        for line in lines {
+            if let Some(chunk) = live.push_line(line) {
+                streamed.push_str(&chunk);
+            }
+        }
+        assert_eq!(streamed, "Hello world\nSecond line.");
+
+        let full = normalize_harness_output("claude", &lines.join("\n"));
+        assert_eq!(full, "Hello world\nSecond line.");
     }
 }

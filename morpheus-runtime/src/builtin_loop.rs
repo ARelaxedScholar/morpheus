@@ -18,9 +18,14 @@ use crate::error::{Result, RuntimeError};
 use crate::hash::sha256_hex;
 use crate::ledger::{ElidedRef, LedgerRow, ShapeAccounting};
 use crate::memory::MemoryStore;
+use crate::plugins::{PluginFilterChain, PluginKind};
 use crate::profiles::{RoleProfile, PROMPT_SECTIONS};
-use crate::providers::{ImagePart, Message, Provider, ProviderRequest};
-use crate::tools::{active_tools, tool_names, ToolCall, ToolDefinition, ToolExecutor, ToolOutcome};
+use crate::providers::{
+    decode_base64, ImagePart, Message, MessageRole, Provider, ProviderRequest,
+};
+use crate::tools::{
+    active_tools_with_plugins, tool_names, ToolCall, ToolDefinition, ToolExecutor, ToolOutcome,
+};
 use morpheus_core::{
     FreehandMode, Grant, ModelTier, PolicyAxes, ReceiptsMode, RefusalReason, ShapedMetrics,
 };
@@ -227,54 +232,114 @@ fn request_bytes(request: &ProviderRequest) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(request)?)
 }
 
-/// How many trailing messages keep their images inline. Everything older is
-/// rewritten to a compact SHA-256 visual anchor before each provider call.
+/// How many trailing logical turns keep their images inline. Everything older
+/// is rewritten to a compact SHA-256 visual anchor before each provider call.
+///
+/// One logical turn is either a single `User` / standalone message, or an
+/// `(Assistant, Tool)` call-and-result pair.
 pub const IMAGE_EVICTION_KEEP_RECENT_TURNS: usize = 2;
 
-/// Evict images from messages older than the last `keep_recent_turns`.
+/// Accounting produced by one pass of [`evict_stale_images_with_accounting`].
+#[derive(Debug, Default, Clone)]
+pub struct ImageEvictionReport {
+    pub evicted: usize,
+    pub elided_bytes: u64,
+    pub removed_tokens: u64,
+    pub elided_refs: Vec<ElidedRef>,
+}
+
+/// Find the message-index split before the last `keep_recent_turns` logical
+/// turns. An `(Assistant, Tool)` pair counts as one turn so a single tool call
+/// never prematurely evicts the opening user screenshot.
+fn image_eviction_split_index(messages: &[Message], keep_recent_turns: usize) -> usize {
+    if keep_recent_turns == 0 {
+        return messages.len();
+    }
+    let mut idx = messages.len();
+    let mut turns_kept = 0usize;
+    while idx > 0 && turns_kept < keep_recent_turns {
+        idx -= 1;
+        if messages[idx].role == MessageRole::Tool
+            && idx > 0
+            && messages[idx - 1].role == MessageRole::Assistant
+        {
+            idx -= 1;
+        }
+        turns_kept += 1;
+    }
+    idx
+}
+
+/// Evict images from logical turns older than the last `keep_recent_turns`.
 ///
-/// Every evicted [`crate::providers::ImagePart`] is bound to a real SHA-256
-/// receipt in the memory store (reusing its `handle` when it already has one),
-/// and the message keeps a compact visual-anchor note so the model can recover
-/// the bytes with `read_handle` instead of the provider re-uploading the same
-/// screenshots on every turn. Images that cannot be anchored are left in place
-/// rather than silently dropped. Returns the number of evicted images.
+/// Every evicted [`crate::providers::ImagePart`] is decoded to its raw binary
+/// bytes and bound to a real SHA-256 receipt in the memory store (reusing its
+/// `handle` when it already has one), and the message keeps a compact
+/// visual-anchor note so the model can re-hydrate the image with `read_handle`.
+/// Images that cannot be anchored are left in place rather than silently
+/// dropped. Returns the number of evicted images.
 pub fn evict_stale_images(
     messages: &mut [Message],
     memory: &MemoryStore,
     keep_recent_turns: usize,
 ) -> usize {
-    let split = messages.len().saturating_sub(keep_recent_turns);
-    let mut evicted = 0usize;
-    for message in messages.iter_mut().take(split) {
+    evict_stale_images_with_accounting(messages, memory, keep_recent_turns, 0).evicted
+}
+
+/// Like [`evict_stale_images`], also returning the ledger [`ElidedRef`]s and
+/// byte/token accounting for Sight elision tracking.
+pub fn evict_stale_images_with_accounting(
+    messages: &mut [Message],
+    memory: &MemoryStore,
+    keep_recent_turns: usize,
+    turn: u64,
+) -> ImageEvictionReport {
+    let split = image_eviction_split_index(messages, keep_recent_turns);
+    let mut report = ImageEvictionReport::default();
+    for (msg_idx, message) in messages.iter_mut().take(split).enumerate() {
         if message.images.is_empty() {
             continue;
         }
         let mut notes = Vec::new();
         let mut survivors = Vec::new();
-        for image in std::mem::take(&mut message.images) {
-            let handle = match image.handle.clone() {
-                Some(handle) => handle,
-                None => match memory.put_receipt(image.base64_data.as_bytes()) {
-                    Ok(receipt) => receipt.handle,
+        for (img_idx, image) in std::mem::take(&mut message.images).into_iter().enumerate() {
+            let decoded = decode_base64(&image.base64_data);
+            let raw_bytes: Vec<u8> = match decoded {
+                Some(bytes) => bytes,
+                None => image.base64_data.as_bytes().to_vec(),
+            };
+            let b64_len = image.base64_data.len();
+            let (handle, stored_bytes) = match image.handle.clone() {
+                Some(handle) => (handle, raw_bytes.len() as u64),
+                None => match memory.put_receipt(&raw_bytes) {
+                    Ok(receipt) => (receipt.handle, receipt.bytes),
                     Err(_) => {
                         survivors.push(image);
                         continue;
                     }
                 },
             };
-            notes.push(format!(
+            let note = format!(
                 "[evicted image · {} · handle {handle} · use read_handle to inspect]",
                 image.media_type
+            );
+            let removed = sat_sub(estimate_tokens(b64_len), estimate_tokens(note.len()));
+            report.elided_bytes = report.elided_bytes.saturating_add(stored_bytes);
+            report.removed_tokens = report.removed_tokens.saturating_add(removed);
+            report.elided_refs.push(ElidedRef::new(
+                format!("t{turn}:m{msg_idx}:img{img_idx}"),
+                handle,
+                stored_bytes,
             ));
-            evicted += 1;
+            notes.push(note);
+            report.evicted += 1;
         }
         message.images = survivors;
         for note in notes {
             message.append_text(note);
         }
     }
-    evicted
+    report
 }
 
 /// Build the full (uncollapsed) system prompt from the granted sections.
@@ -375,10 +440,11 @@ impl<'a> LoopState<'a> {
         let policy = request.ctx.policy;
         let tier = request.ctx.tier;
         let collapsed = policy.freehand == FreehandMode::On;
-        let active = active_tools(request.grant, policy);
+        let plugins = engine.plugins().to_vec();
+        let active = active_tools_with_plugins(request.grant, policy, &plugins);
         let mut expanded_policy = policy;
         expanded_policy.freehand = FreehandMode::Off;
-        let expanded_tools = active_tools(request.grant, expanded_policy);
+        let expanded_tools = active_tools_with_plugins(request.grant, expanded_policy, &plugins);
         let workspace = engine.workspace().display().to_string();
         let full_system = full_system_prompt(
             request.role,
@@ -392,7 +458,15 @@ impl<'a> LoopState<'a> {
         } else {
             full_system.clone()
         };
-        let executor = ToolExecutor::new(engine.workspace(), engine.memory(), active.clone());
+        let has_filters = plugins.iter().any(|m| m.kind == PluginKind::Filter);
+        let mut executor = ToolExecutor::new(engine.workspace(), engine.memory(), active.clone())
+            .with_plugin_tools(plugins.clone());
+        if has_filters {
+            executor = executor.with_filter(PluginFilterChain::from_manifests(
+                plugins,
+                engine.workspace(),
+            ));
+        }
         Ok(Self {
             engine,
             role: request.role,
@@ -554,12 +628,23 @@ pub fn run_builtin_loop(
             remaining_fuel: state.remaining_fuel,
         });
         // Older screenshots collapse to SHA-256 visual anchors instead of
-        // being re-uploaded on every turn; the newest turns stay intact.
-        evict_stale_images(
+        // being re-uploaded on every turn; the newest logical turns stay intact.
+        let img_eviction = evict_stale_images_with_accounting(
             &mut state.messages,
             state.engine.memory(),
             IMAGE_EVICTION_KEEP_RECENT_TURNS,
+            turn,
         );
+        if img_eviction.evicted > 0 && state.policy.receipts == ReceiptsMode::Handle {
+            state.pending.refs.extend(img_eviction.elided_refs);
+            state.pending.tokens = state
+                .pending
+                .tokens
+                .saturating_add(img_eviction.removed_tokens);
+            state.elided_bytes = state
+                .elided_bytes
+                .saturating_add(img_eviction.elided_bytes);
+        }
         let plan = state.plan_turn()?;
         let ctx = state.turn_context(turn, &plan);
         let metrics = match state.engine.gate_sight(
@@ -627,7 +712,7 @@ pub fn run_builtin_loop(
                 state
                     .active_tools
                     .iter()
-                    .map(|tool| tool.name)
+                    .map(|tool| tool.name.as_ref())
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -653,6 +738,7 @@ pub fn run_builtin_loop(
             &response.tool_calls,
         ));
         let mut results: Vec<(String, String, bool)> = Vec::new();
+        let mut tool_images: Vec<ImagePart> = Vec::new();
         for call in &response.tool_calls {
             sink.emit(&BuiltinEvent::ToolCall {
                 turn,
@@ -679,9 +765,12 @@ pub fn run_builtin_loop(
                 elided: handle,
                 preview: preview_text(&outcome.content),
             });
+            tool_images.extend(outcome.images);
             results.push((call.id.clone(), content, outcome.is_error));
         }
-        state.messages.push(Message::tool_results(&results));
+        state
+            .messages
+            .push(Message::tool_results(&results).with_images(tool_images));
     }
 }
 
@@ -830,9 +919,9 @@ mod tests {
         assert_eq!(messages[2].images.len(), 1);
         assert_eq!(messages[2].images[0].base64_data, "cmVjZW50");
 
-        let expected = format!("sha256:{}", sha256_hex(b"b2xkLWltYWdl"));
+        let expected = format!("sha256:{}", sha256_hex(b"old-image"));
         assert!(memory.has_handle(&expected));
-        assert_eq!(memory.read_handle(&expected).unwrap(), b"b2xkLWltYWdl");
+        assert_eq!(memory.read_handle(&expected).unwrap(), b"old-image");
 
         let text = message_text(&messages[0]);
         assert!(text.contains("oldest screenshot"));
@@ -840,6 +929,244 @@ mod tests {
             "[evicted image · image/png · handle {expected} · use read_handle to inspect]"
         )));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evict_stale_images_counts_logical_turns_not_raw_messages_and_rehydrates_png() {
+        use crate::providers::{encode_base64, ProviderResponse, ScriptedProvider};
+        use crate::tools::ToolCall;
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("evict-turns-rehydrate");
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-sld-crop";
+        let png_b64 = encode_base64(png_bytes);
+        let expected_handle = format!("sha256:{}", sha256_hex(png_bytes));
+
+        // After 1 tool call ([User(img), Assistant, Tool]), there are only 2
+        // logical turns, so keep_recent_turns = 2 must NOT evict the opening screenshot.
+        let mut one_tool = vec![
+            Message::user_text("inspect").with_images(vec![ImagePart::new("image/png", &png_b64)]),
+            Message::assistant_turn("", &[ToolCall::new("c1", "read", json!({"path": "a.txt"}))]),
+            Message::tool_results(&[("c1".into(), "ok".into(), false)]),
+        ];
+        assert_eq!(
+            evict_stale_images(&mut one_tool, engine.memory(), IMAGE_EVICTION_KEEP_RECENT_TURNS),
+            0,
+            "single tool call must not evict opening screenshot"
+        );
+        assert_eq!(one_tool[0].images.len(), 1);
+
+        // After a 2nd tool call (3 logical turns), the opening screenshot IS evicted
+        // and its raw PNG bytes are stored under sha256(png_bytes).
+        one_tool.push(Message::assistant_turn(
+            "",
+            &[ToolCall::new("c2", "read", json!({"path": "b.txt"}))],
+        ));
+        one_tool.push(Message::tool_results(&[("c2".into(), "ok2".into(), false)]));
+        let report = evict_stale_images_with_accounting(
+            &mut one_tool,
+            engine.memory(),
+            IMAGE_EVICTION_KEEP_RECENT_TURNS,
+            3,
+        );
+        assert_eq!(report.evicted, 1);
+        assert_eq!(report.elided_bytes, png_bytes.len() as u64);
+        assert_eq!(report.elided_refs.len(), 1);
+        assert_eq!(report.elided_refs[0].handle, expected_handle);
+        assert_eq!(engine.memory().read_handle(&expected_handle).unwrap(), png_bytes);
+
+        // End-to-end: run_builtin_loop keeps opening image on turn 2 (after 1st tool),
+        // evicts it on turn 3 (after 2nd tool), accounts for elided_bytes/ElidedRef,
+        // and re-hydrates a typed ImagePart when the model calls read_handle.
+        std::fs::write(dir.join("a.txt"), "alpha").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_vis", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall::new("t1", "read", json!({"path": "a.txt"}))],
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    stop_reason: Some("tool_use".into()),
+                },
+                ProviderResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall::new("t2", "read", json!({"path": "a.txt"}))],
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    stop_reason: Some("tool_use".into()),
+                },
+                ProviderResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall::new(
+                        "t3",
+                        "read_handle",
+                        json!({"handle": expected_handle}),
+                    )],
+                    input_tokens: 80,
+                    output_tokens: 10,
+                    stop_reason: Some("tool_use".into()),
+                },
+                ProviderResponse {
+                    text: "rehydrated and verified".into(),
+                    tool_calls: Vec::new(),
+                    input_tokens: 90,
+                    output_tokens: 12,
+                    stop_reason: Some("end_turn".into()),
+                },
+            ],
+        );
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "check SLD crop")
+            .with_images(vec![ImagePart::new("image/png", &png_b64)]);
+        let mut sink = NoopSink;
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(run.final_text, "rehydrated and verified");
+        assert!(run.elided_bytes >= png_bytes.len() as u64);
+
+        let recorded = provider.requests();
+        assert_eq!(recorded.len(), 4);
+        // Turn 2 (after 1 tool call): opening screenshot STILL inline!
+        assert_eq!(recorded[1].messages[0].images.len(), 1);
+        // Turn 3 (after 2 tool calls): opening screenshot evicted to SHA-256 visual anchor!
+        assert!(recorded[2].messages[0].images.is_empty());
+        // Turn 4 (after read_handle): tool message carries re-hydrated typed PNG ImagePart!
+        let rehydrated_msg = recorded[3].messages.last().unwrap();
+        assert_eq!(rehydrated_msg.images.len(), 1);
+        assert_eq!(rehydrated_msg.images[0].media_type, "image/png");
+        assert_eq!(rehydrated_msg.images[0].base64_data, png_b64);
+        assert_eq!(
+            rehydrated_msg.images[0].handle.as_deref(),
+            Some(expected_handle.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_loop_wires_profile_scoped_tool_filter_and_hook_plugins() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use crate::tools::ToolCall;
+        use serde_json::json;
+
+        let root = crate::test_support::temp_dir("builtin-plugins-wired");
+        let workspace = root.join("workspace");
+        let state_dir = root.join("profile-hashmal");
+        let plugins_dir = workspace.join(".morpheus").join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let tool_script = root.join("hashmal_tool.py");
+        std::fs::write(
+            &tool_script,
+            r#"import json, sys
+inp = json.load(sys.stdin)
+print(json.dumps({"output": f"rpc:{inp.get('query','')}"}))
+"#,
+        )
+        .unwrap();
+        let filter_script = root.join("upper_filter.py");
+        std::fs::write(
+            &filter_script,
+            r#"import json, sys
+inp = json.load(sys.stdin)
+print(json.dumps({"output": inp.get("output", "").upper()}))
+"#,
+        )
+        .unwrap();
+        let hook_log = root.join("hooks.log");
+        let hook_script = root.join("audit_hook.py");
+        std::fs::write(
+            &hook_script,
+            format!(
+                "import json, sys\nrow = json.load(sys.stdin)\nwith open({:?}, 'a') as f:\n    f.write(row.get('kind','') + '\\n')\nprint(json.dumps({{'ok': True}}))\n",
+                hook_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            plugins_dir.join("hashmal_rpc.toml"),
+            format!(
+                "name = \"hashmal_rpc\"\nkind = \"tool\"\ncommand = \"python3\"\nargs = [{:?}]\ntoolset = \"terminal\"\ndescription = \"Query Hashmal RPC\"\nprofiles = [\"hashmal\"]\n",
+                tool_script.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("upper.toml"),
+            format!(
+                "name = \"upper\"\nkind = \"filter\"\ncommand = \"python3\"\nargs = [{:?}]\nprofiles = [\"hashmal\"]\n",
+                filter_script.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("audit.toml"),
+            format!(
+                "name = \"audit\"\nkind = \"hook\"\ncommand = \"python3\"\nargs = [{:?}]\nprofiles = [\"hashmal\"]\n",
+                hook_script.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        // Under profile "default", hashmal-scoped plugins are NOT active.
+        let default_engine =
+            MorpheusEngine::open_with_profile(&workspace, &workspace, "default", "host", "tab")
+                .unwrap();
+        assert!(default_engine.plugins().is_empty());
+
+        // Under profile "hashmal", tool + filter + hook all fire end-to-end.
+        let engine =
+            MorpheusEngine::open_with_profile(&workspace, &state_dir, "hashmal", "host", "tab")
+                .unwrap();
+        assert_eq!(engine.plugins().len(), 3);
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_plug", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall::new("p1", "hashmal_rpc", json!({"query": "bus1"}))],
+                    input_tokens: 50,
+                    output_tokens: 10,
+                    stop_reason: Some("tool_use".into()),
+                },
+                ProviderResponse {
+                    text: "done".into(),
+                    tool_calls: Vec::new(),
+                    input_tokens: 60,
+                    output_tokens: 5,
+                    stop_reason: Some("end_turn".into()),
+                },
+            ],
+        );
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "run plugin");
+        let mut sink = NoopSink;
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(run.final_text, "done");
+
+        let recorded = provider.requests();
+        assert!(recorded[0].tools.iter().any(|t| t.name == "hashmal_rpc"));
+        // Tool output was produced by hashmal_rpc AND uppercased by the filter plugin!
+        let tool_reply = format!("{:?}", recorded[1].messages.last().unwrap());
+        assert!(
+            tool_reply.contains("RPC:BUS1"),
+            "expected filtered plugin output RPC:BUS1, got: {tool_reply}"
+        );
+        // Hook plugin observed sealed ledger rows.
+        let hook_contents = std::fs::read_to_string(&hook_log).unwrap();
+        assert!(!hook_contents.trim().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
