@@ -502,7 +502,7 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
     );
 
     let value = json!({
-        "status": "ok",
+        "status": if chain_ok { "ok" } else { "broken" },
         "workspace": workspace,
         "state_dir": state_dir,
         "profile": profile_name,
@@ -523,7 +523,7 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
         "latest_mark": theme::mark_label(latest_mark),
     });
     app.emit(out.trim_end(), value);
-    Ok(0)
+    Ok(if chain_ok { 0 } else { 1 })
 }
 
 // ---------------------------------------------------------------------------
