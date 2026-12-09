@@ -433,19 +433,31 @@ impl RunStats {
 /// Compatible harnesses that emit usage in a `result` event are handled the
 /// same way. Returns only the compact numbers, never the raw JSON.
 pub fn parse_run_stats(raw: &str) -> Option<RunStats> {
-    let parsed: Vec<Map<String, Value>> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|value| value.as_object().cloned())
-        .collect();
-    parsed
-        .iter()
-        .rev()
-        .find(|object| object.get("type").and_then(Value::as_str) == Some("result"))
-        .and_then(stats_from_object)
-        .or_else(|| parsed.iter().rev().find_map(stats_from_object))
+    // Scan backwards: the `result` event is normally the last line, so this
+    // parses one or two lines instead of the whole multi-megabyte stream.
+    let mut fallback = None;
+    for line in raw.lines().rev() {
+        let line = line.trim();
+        if line.is_empty() || !line.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(object) = value.as_object() else {
+            continue;
+        };
+        let Some(stats) = stats_from_object(object) else {
+            continue;
+        };
+        if object.get("type").and_then(Value::as_str) == Some("result") {
+            return Some(stats);
+        }
+        if fallback.is_none() {
+            fallback = Some(stats);
+        }
+    }
+    fallback
 }
 
 fn stats_from_object(object: &Map<String, Value>) -> Option<RunStats> {

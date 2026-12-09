@@ -703,6 +703,13 @@ impl ModelCatalog {
         let workspace = workspace.to_path_buf();
         let live_workspace = workspace.clone();
         std::thread::spawn(move || {
+            // Publish the cheap config/cache catalog first so the picker is
+            // usable immediately, then replace it with the live harness
+            // catalog once the slow model commands return.
+            let built = Self::discover_sync(&live_workspace, false);
+            if let Ok(mut g) = bg.lock() {
+                *g = Some(built);
+            }
             let built = Self::discover_sync(&live_workspace, true);
             if let Ok(mut g) = bg.lock() {
                 *g = Some(built);
@@ -789,10 +796,10 @@ impl ModelCatalog {
                 return cached.clone();
             }
         }
-        // Never block the UI on a live harness command. The background thread
-        // replaces the cache with the live catalog when it finishes; until
-        // then the picker shows the config/cache catalog immediately.
-        Self::discover_sync(&self.workspace, false)
+        // Never block the UI thread on config reads or live harness commands.
+        // The startup thread publishes the config catalog first (then live),
+        // so an empty result only means "still scanning".
+        (Vec::new(), Vec::new())
     }
 
     fn models_for_harness(&self, harness: &str) -> Vec<String> {
@@ -949,6 +956,8 @@ struct InspectorSnapshot {
     models: Vec<String>,
 }
 
+type ModelFilterCache = std::cell::RefCell<Option<(String, Option<String>, Vec<usize>)>>;
+
 struct ModelPicker {
     all: Vec<ModelChoice>,
     harnesses: Vec<String>,
@@ -959,6 +968,9 @@ struct ModelPicker {
     /// When `Some`, selecting a model binds that orchestrator team slot
     /// instead of switching the active chat model.
     target_slot: Option<TeamSlot>,
+    /// `(query, harness filter, matching indices)` memo so rendering does not
+    /// re-score and re-allocate every model on every frame.
+    filter_cache: ModelFilterCache,
 }
 
 impl ModelPicker {
@@ -973,6 +985,7 @@ impl ModelPicker {
             cursor,
             selected: 0,
             target_slot: None,
+            filter_cache: std::cell::RefCell::new(None),
         }
     }
 
@@ -1102,35 +1115,60 @@ impl ModelPicker {
 
     fn filtered(&self) -> Vec<&ModelChoice> {
         let filter_h = self.active_harness_filter();
-        let q = self.query.trim();
-        let mut scored: Vec<(i32, &ModelChoice)> = self
+        let query = self.query.trim().to_string();
+        let harness_key = filter_h.map(str::to_string);
+
+        let cached = self.filter_cache.borrow();
+        if let Some((cached_query, cached_harness, indices)) = cached.as_ref() {
+            if *cached_query == query && *cached_harness == harness_key {
+                return indices
+                    .iter()
+                    .filter_map(|index| self.all.get(*index))
+                    .collect();
+            }
+        }
+        drop(cached);
+
+        let mut scored: Vec<(i32, usize)> = self
             .all
             .iter()
-            .filter(|c| filter_h.is_none_or(|h| c.harness == h))
-            .filter_map(|c| {
-                if q.is_empty() {
-                    Some((0, c))
+            .enumerate()
+            .filter(|(_, choice)| filter_h.is_none_or(|h| choice.harness == h))
+            .filter_map(|(index, choice)| {
+                if query.is_empty() {
+                    Some((0, index))
                 } else {
-                    let label = c.full_label();
-                    let candidate = c
+                    let label = choice.full_label();
+                    let candidate = choice
                         .display_name
                         .as_ref()
                         .map(|name| format!("{label} {name}"))
                         .unwrap_or(label);
-                    fuzzy_score(q, &candidate).map(|s| (s, c))
+                    fuzzy_score(&query, &candidate).map(|score| (score, index))
                 }
             })
             .collect();
-        if q.is_empty() {
+        if query.is_empty() {
             // Keep the catalog order, but put usable models first so the
             // picker opens on something the user can actually select.
-            scored.sort_by_key(|(_, choice)| std::cmp::Reverse(choice.available));
+            scored.sort_by_key(|(_, index)| {
+                std::cmp::Reverse(self.all[*index].available)
+            });
         } else {
-            scored.sort_by_key(|(score, choice)| {
-                (std::cmp::Reverse(*score), std::cmp::Reverse(choice.available))
+            scored.sort_by_key(|(score, index)| {
+                (
+                    std::cmp::Reverse(*score),
+                    std::cmp::Reverse(self.all[*index].available),
+                )
             });
         }
-        scored.into_iter().map(|(_, c)| c).collect()
+        let indices: Vec<usize> = scored.into_iter().map(|(_, index)| index).collect();
+        *self.filter_cache.borrow_mut() =
+            Some((query, harness_key, indices.clone()));
+        indices
+            .iter()
+            .filter_map(|index| self.all.get(*index))
+            .collect()
     }
 
     fn clamp_selection(&mut self) {
@@ -4835,8 +4873,11 @@ impl TuiState {
                     failovered = self.maybe_emit_failure_hint(&active_harness, &check_err, true);
                 }
             }
-            self.refresh_meta();
-            self.session_index.refresh(&self.state_dir, &self.host);
+            if self.show_inspector {
+                self.refresh_meta();
+            }
+            // The resume picker refreshes on open; don't rescan every harness
+            // home after every single turn.
             if !failovered {
                 if let Some(next_prompt) = self.queued_prompts.pop_front() {
                     self.role_toast = None;
@@ -17551,6 +17592,7 @@ mod tests {
             cursor: 6,
             selected: 0,
             target_slot: None,
+            filter_cache: std::cell::RefCell::new(None),
         };
         mp.set_cursor_col(3);
         mp.insert_char('-');
@@ -17591,6 +17633,7 @@ mod tests {
             cursor: 0,
             selected: 0,
             target_slot: None,
+            filter_cache: std::cell::RefCell::new(None),
         };
         let ordered = picker.filtered();
         assert_eq!(ordered[0].model_id, "claude-opus-5-5");
