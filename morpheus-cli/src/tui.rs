@@ -55,12 +55,12 @@ use ratatui::{Frame, Terminal};
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -643,12 +643,45 @@ impl EventSink for ChannelSink {
     }
 }
 
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TERMINAL_ENHANCED_KEYS: AtomicBool = AtomicBool::new(false);
+static TERMINAL_PANIC_HOOK: Once = Once::new();
+
+fn restore_terminal_state(enhanced_keys: bool) {
+    let mut stdout = io::stdout();
+    if enhanced_keys {
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+    }
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        stdout,
+        cursor::Show,
+        LeaveAlternateScreen,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    );
+    let _ = stdout.flush();
+}
+
+fn install_terminal_panic_hook() {
+    TERMINAL_PANIC_HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+                restore_terminal_state(TERMINAL_ENHANCED_KEYS.load(Ordering::SeqCst));
+            }
+            prev(info);
+        }));
+    });
+}
+
 struct TerminalGuard {
     enhanced_keys: bool,
 }
 
 impl TerminalGuard {
     fn enter(mouse_capture: bool) -> io::Result<Self> {
+        install_terminal_panic_hook();
         enable_raw_mode()?;
         let enhanced_keys = supports_keyboard_enhancement().unwrap_or(false);
         let mut stdout = io::stdout();
@@ -664,24 +697,17 @@ impl TerminalGuard {
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             );
         }
+        TERMINAL_ENHANCED_KEYS.store(enhanced_keys, Ordering::SeqCst);
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         Ok(Self { enhanced_keys })
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let mut stdout = io::stdout();
-        if self.enhanced_keys {
-            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+            restore_terminal_state(self.enhanced_keys);
         }
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            stdout,
-            cursor::Show,
-            LeaveAlternateScreen,
-            DisableBracketedPaste,
-            DisableMouseCapture
-        );
     }
 }
 
@@ -13251,13 +13277,85 @@ fn probe_harness_auth(
     entry
 }
 
+/// Conservative raw-byte cap for OSC 52 clipboard writes (many terminals drop >100 KiB).
+const MAX_OSC52_RAW_BYTES: usize = 100 * 1024;
+
+fn osc52_sequence(text: &str, in_tmux: bool) -> Result<String, String> {
+    if text.len() > MAX_OSC52_RAW_BYTES {
+        return Err(format!(
+            "selection too large for OSC 52 clipboard ({} bytes > {} byte limit); use /export",
+            text.len(),
+            MAX_OSC52_RAW_BYTES
+        ));
+    }
+    let encoded = encode_base64(text.as_bytes());
+    if in_tmux {
+        Ok(format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\"))
+    } else {
+        Ok(format!("\x1b]52;c;{encoded}\x07"))
+    }
+}
+
+fn is_remote_ssh_without_display() -> bool {
+    let in_ssh = ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
+        .iter()
+        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()));
+    if !in_ssh {
+        return false;
+    }
+    let has_display = ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()));
+    !has_display
+}
+
+fn write_osc52_clipboard(text: &str) -> Result<&'static str, String> {
+    if !io::stdout().is_terminal() {
+        return Err("stdout is not a terminal for OSC 52 clipboard".into());
+    }
+    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    let seq = osc52_sequence(text, in_tmux)?;
+    let mut stdout = io::stdout();
+    stdout
+        .write_all(seq.as_bytes())
+        .and_then(|_| stdout.flush())
+        .map_err(|err| format!("OSC 52 clipboard write failed: {err}"))?;
+    Ok(if in_tmux { "osc52 (tmux)" } else { "osc52" })
+}
+
+fn clipboard_commands(wayland: bool, macos: bool) -> [(&'static str, &'static [&'static str], &'static str); 4] {
+    if macos {
+        [
+            ("pbcopy", &[][..], "pbcopy"),
+            ("wl-copy", &[][..], "wl-copy"),
+            ("xclip", &["-selection", "clipboard"][..], "xclip"),
+            ("xsel", &["--clipboard", "--input"][..], "xsel"),
+        ]
+    } else if wayland {
+        [
+            ("wl-copy", &[][..], "wl-copy"),
+            ("xclip", &["-selection", "clipboard"][..], "xclip"),
+            ("xsel", &["--clipboard", "--input"][..], "xsel"),
+            ("pbcopy", &[][..], "pbcopy"),
+        ]
+    } else {
+        [
+            ("xclip", &["-selection", "clipboard"][..], "xclip"),
+            ("xsel", &["--clipboard", "--input"][..], "xsel"),
+            ("wl-copy", &[][..], "wl-copy"),
+            ("pbcopy", &[][..], "pbcopy"),
+        ]
+    }
+}
+
 fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
-    use std::io::Write;
-    for (cmd, args, label) in [
-        ("wl-copy", &[][..], "wl-copy"),
-        ("xclip", &["-selection", "clipboard"][..], "xclip"),
-        ("xsel", &["--clipboard", "--input"][..], "xsel"),
-    ] {
+    if is_remote_ssh_without_display() {
+        if let Ok(label) = write_osc52_clipboard(text) {
+            return Ok(label);
+        }
+    }
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    for (cmd, args, label) in clipboard_commands(wayland, cfg!(target_os = "macos")) {
         if let Ok(mut child) = Command::new(cmd)
             .args(args)
             .stdin(Stdio::piped())
@@ -13273,7 +13371,9 @@ fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
             }
         }
     }
-    Err("no clipboard tool found (install wl-copy, xclip, or xsel)".into())
+    write_osc52_clipboard(text).map_err(|osc_err| {
+        format!("no clipboard tool found (install pbcopy, wl-copy, xclip, or xsel; {osc_err})")
+    })
 }
 
 const CLIPBOARD_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
@@ -19429,5 +19529,21 @@ mod tests {
         assert_eq!(messages.last().unwrap().role, "user");
         assert_eq!(messages[0].role, "assistant (agy)");
         assert_eq!(messages[1].role, "user");
+    }
+
+    #[test]
+    fn osc52_sequence_formats_plain_tmux_and_rejects_oversized() {
+        let plain = osc52_sequence("hello", false).unwrap();
+        assert_eq!(plain, "\x1b]52;c;aGVsbG8=\x07");
+
+        let tmux = osc52_sequence("hello", true).unwrap();
+        assert_eq!(tmux, "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\");
+
+        let huge = "a".repeat(MAX_OSC52_RAW_BYTES + 1);
+        assert!(osc52_sequence(&huge, false).is_err());
+
+        assert_eq!(clipboard_commands(false, true)[0].0, "pbcopy");
+        assert_eq!(clipboard_commands(true, false)[0].0, "wl-copy");
+        assert_eq!(clipboard_commands(false, false)[0].0, "xclip");
     }
 }
