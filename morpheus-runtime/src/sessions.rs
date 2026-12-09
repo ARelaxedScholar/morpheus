@@ -1994,6 +1994,8 @@ pub fn resume_foreign_session(
         target_harness,
     )
     .with_recent_messages(recent_verbatim_messages(&session.path, session.source.clone()));
+    let mut packet = packet;
+    engine.seal_handoff_reference(&mut packet)?;
     Ok(packet)
 }
 
@@ -2181,7 +2183,17 @@ mod tests {
         assert_eq!(packet.recent_messages[1].role, "assistant");
         let block = packet.render_prompt_block(Some("/tmp/pi.jsonl"));
         assert!(block.contains("Working on it."));
-        assert!(block.contains(&format!("packet sha256:{}", packet.packet_sha256)));
+        let receipt = packet
+            .packet_receipt
+            .clone()
+            .expect("resume persists a reference document");
+        let stored = String::from_utf8_lossy(
+            &engine.read_handle(&receipt).expect("packet reference is readable"),
+        )
+        .into_owned();
+        assert!(stored.contains("Working on it."));
+        assert!(stored.contains("Never edit morpheus-core"));
+        assert!(block.contains(&format!("packet reference: {receipt}")));
 
         let claude_packet = resume_foreign_session(&engine, claude, "codex").unwrap();
         claude_packet.verify().expect("claude packet verifies");

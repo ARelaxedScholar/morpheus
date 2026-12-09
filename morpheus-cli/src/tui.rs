@@ -435,15 +435,17 @@ enum EntryKind {
         body: String,
         tone: SystemTone,
     },
-    /// Display-only historical user turn replayed natively from a `.jsonl`
-    /// session. Never included in context dumps, `/compact`, or model prompts.
+    /// Historical user turn replayed natively from a `.jsonl` session.
+    /// Display-only for ordinary prompts, but explicitly carried by handoffs,
+    /// `/compact`, naked switches, and branch context dumps.
     ReplayedUser {
         text: String,
         in_handoff: bool,
     },
-    /// Display-only historical assistant turn replayed natively from a `.jsonl`
-    /// session (with full markdown, collapsible tool pills, and metadata footer).
-    /// Never included in context dumps, `/compact`, or model prompts.
+    /// Historical assistant turn replayed natively from a `.jsonl` session
+    /// (with full markdown, collapsible tool pills, and metadata footer).
+    /// Display-only for ordinary prompts, but explicitly carried by handoffs,
+    /// `/compact`, naked switches, and branch context dumps.
     ReplayedAssistant {
         harness: String,
         text: String,
@@ -2253,6 +2255,9 @@ struct TuiState {
     hit_map: UiHitMap,
     session_index: SessionIndex,
     resumed_context: Option<String>,
+    /// Handoff block taken for the in-flight turn; restored when nothing was
+    /// actually dispatched (dry-run, refusal, error).
+    pending_handoff: Option<String>,
     role_toast: Option<String>,
     toast_seen: Option<(String, Instant)>,
     fuel: u64,
@@ -2541,6 +2546,7 @@ impl TuiState {
             hit_map: UiHitMap::default(),
             session_index,
             resumed_context: None,
+            pending_handoff: None,
             role_toast: None,
             toast_seen: None,
             fuel: profile.max_fuel,
@@ -3009,6 +3015,21 @@ impl TuiState {
         self.scroll = 0;
         self.last_max_scroll = 0;
         self.auto_scroll = true;
+    }
+
+    /// Clear every pending resume/swap artifact when the session scope changes.
+    fn reset_pending_session_context(&mut self) {
+        self.resumed_context = None;
+        self.pending_handoff = None;
+        self.last_prompt = None;
+        self.last_prompt_images.clear();
+        self.queued_prompts.clear();
+    }
+
+    fn restore_pending_handoff(&mut self) {
+        if let Some(context) = self.pending_handoff.take() {
+            self.resumed_context = Some(context);
+        }
     }
 
     fn reset_live_stream(&mut self) {
@@ -4772,6 +4793,8 @@ impl TuiState {
                         tools: final_tools,
                         footer,
                     });
+                    self.pending_handoff = None;
+                    self.mark_resumed_handoff_delivered();
                     if !check_harness.starts_with("$ ") {
                         self.record_visual_transcript(
                             PreviewRole::Assistant,
@@ -4788,6 +4811,7 @@ impl TuiState {
                     }
                 }
                 WorkerResult::DryRun { title, body } => {
+                    self.restore_pending_handoff();
                     self.push_system(title, body, SystemTone::Warning);
                 }
                 WorkerResult::Refused {
@@ -4795,6 +4819,7 @@ impl TuiState {
                     detail,
                     ledger,
                 } => {
+                    self.restore_pending_handoff();
                     self.push_entry(EntryKind::Refusal {
                         reason: refusal_code(reason).to_string(),
                         detail,
@@ -4803,6 +4828,7 @@ impl TuiState {
                     });
                 }
                 WorkerResult::Error(err) => {
+                    self.restore_pending_handoff();
                     let check_err = err.clone();
                     let active_harness = self.harness.clone();
                     self.push_system("error", err, SystemTone::Error);
@@ -4837,6 +4863,7 @@ impl TuiState {
             self.approval_modal = None;
             self.reset_live_stream();
             self.live_tools.clear();
+            self.restore_pending_handoff();
             self.push_system("cancelled", "worker stopped", SystemTone::Warning);
         }
         changed
@@ -6218,12 +6245,22 @@ impl TuiState {
         from: &str,
         to: &str,
     ) -> String {
-        if self.last_prompt.is_none() {
+        let messages = handoff_messages_from_entries(&self.entries);
+        let intent = self
+            .last_prompt
+            .clone()
+            .or_else(|| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "user")
+                    .map(|message| message.text.clone())
+            })
+            .unwrap_or_default();
+        if intent.trim().is_empty() && messages.is_empty() {
             return String::new();
         }
         let handles = recent_handles(engine);
-        let intent = self.last_prompt.clone().unwrap_or_default();
-        let messages = handoff_messages_from_entries(&self.entries);
         match commands::handoff_packet(engine, from, to, &intent, handles, messages) {
             Ok(packet) => {
                 let note = format!(
@@ -6447,6 +6484,9 @@ impl TuiState {
     }
 
     fn apply_resume_session(&mut self, session: ResumableSession) {
+        // A resume starts a new scope: never carry a queued handoff, draft
+        // prompt, or queued prompt from the tab we are leaving.
+        self.reset_pending_session_context();
         if session.source == SessionSource::MorpheusTab {
             self.tab = session.id.clone();
             self.clear_entries();
@@ -6678,7 +6718,7 @@ impl TuiState {
         self.record_visual_transcript(PreviewRole::User, None, display.clone(), Vec::new(), None);
         self.push_entry(EntryKind::User { text: display });
         let effective_prompt = if let Some(ctx) = self.resumed_context.take() {
-            self.mark_resumed_handoff_delivered();
+            self.pending_handoff = Some(ctx.clone());
             format!("{ctx}{prompt}")
         } else {
             if self.resumed_meta.as_ref().is_some_and(|m| m.is_native && !m.delivered) {
@@ -11349,10 +11389,11 @@ fn build_full_context_dump_from_entries(
     let mut blocks = Vec::new();
     for entry in entries {
         match entry {
-            EntryKind::User { text } => {
+            EntryKind::User { text } | EntryKind::ReplayedUser { text, .. } => {
                 blocks.push(format!("USER:\n{}", text.trim()));
             }
-            EntryKind::Assistant { harness, text, .. } => {
+            EntryKind::Assistant { harness, text, .. }
+            | EntryKind::ReplayedAssistant { harness, text, .. } => {
                 blocks.push(format!("ASSISTANT ({harness}):\n{}", text.trim()));
             }
             _ => {}
@@ -12741,7 +12782,7 @@ fn build_compacted_context(
     let mut bullets = Vec::new();
     for entry in entries {
         match entry {
-            EntryKind::User { text } => {
+            EntryKind::User { text } | EntryKind::ReplayedUser { text, .. } => {
                 turns += 1;
                 before_chars += text.len();
                 let one_line: String = text
@@ -12753,7 +12794,8 @@ fn build_compacted_context(
                     .collect();
                 bullets.push(format!("- USER: {one_line}"));
             }
-            EntryKind::Assistant { text, .. } => {
+            EntryKind::Assistant { text, .. }
+            | EntryKind::ReplayedAssistant { text, .. } => {
                 turns += 1;
                 before_chars += text.len();
                 let one_line: String = text
@@ -13121,6 +13163,7 @@ fn branch_tree_at(state: &mut TuiState, entry_idx: usize) {
         .unwrap_or(0);
     state.tab = format!("{}-b{:x}", state.tab, secs & 0xfff);
     state.entries.truncate(entry_idx + 1);
+    state.pending_handoff = None;
     state.rebuild_rendered_entries();
     if let Some((dump, _)) = state.build_full_context_dump(&state.harness, &state.harness) {
         state.resumed_context = Some(dump);
@@ -13148,6 +13191,7 @@ fn switch_tree_branch(state: &mut TuiState, branch_idx: usize) {
     });
     state.tab = target.tab;
     state.entries = target.entries;
+    state.pending_handoff = None;
     state.rebuild_rendered_entries();
     if let Some((dump, _)) = state.build_full_context_dump(&state.harness, &state.harness) {
         state.resumed_context = Some(dump);
@@ -16963,7 +17007,7 @@ mod tests {
     }
 
     #[test]
-    fn replayed_turns_render_natively_toggle_agent_view_and_never_enter_model_context() {
+    fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
         let p = TuiPalette::morpheus();
         let tools = vec![
             ToolPill {
@@ -17072,9 +17116,16 @@ mod tests {
         assert!(flat_agent.contains("Prior question"));
         assert!(!flat_agent.contains("Prior answer"));
 
-        // Strictly excluded from full context dumps and compaction.
-        assert!(build_full_context_dump_from_entries(&entries, "agy", "claude").is_none());
-        assert!(build_compacted_context(&entries, "agy", "").is_none());
+        // Explicit context dumps (naked switch, branch, /compact) now carry the
+        // replayed turns; ordinary prompts still do not.
+        let (dump, _turns) = build_full_context_dump_from_entries(&entries, "agy", "claude")
+            .expect("replayed turns carry into explicit context dumps");
+        assert!(dump.contains("Prior question"));
+        assert!(dump.contains("Prior **answer**"));
+        let (compact, turns, _) = build_compacted_context(&entries, "agy", "")
+            .expect("replayed turns are compactable");
+        assert!(turns >= 2);
+        assert!(compact.contains("Prior question"));
     }
 
     #[test]
@@ -17890,6 +17941,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
+
+
+    #[test]
+    fn switch_handoff_queues_recent_turns_and_survives_a_retry() {
+        let dir = std::env::temp_dir().join(format!("morpheus-switch-handoff-{}", new_req_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App {
+            dir: dir.clone(),
+            tab: "main".into(),
+            json: false,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        };
+        let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+        let mut state =
+            TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+        state.entries.push(EntryKind::User {
+            text: "fix the parser bug".into(),
+        });
+        state.entries.push(EntryKind::Assistant {
+            harness: "reasonix".into(),
+            text: "I found the tokenizer edge case.".into(),
+            tools: Vec::new(),
+            footer: String::new(),
+        });
+        // Simulate restored history: no last_prompt, but entries exist.
+        state.last_prompt = None;
+
+        let note = state.queue_switch_handoff(&engine, "reasonix", "claude");
+        assert!(note.contains("verbatim msgs"), "note: {note}");
+        let block = state
+            .resumed_context
+            .clone()
+            .expect("switch queues a handoff block");
+        assert!(block.contains("[MORPHEUS HANDOFF"));
+        assert!(block.contains("fix the parser bug"));
+        assert!(block.contains("tokenizer edge case"));
+        assert!(block.contains("packet reference:"));
+
+        // A dry-run/refused turn must put the block back for the next prompt.
+        state.pending_handoff = state.resumed_context.take();
+        assert!(state.resumed_context.is_none());
+        state.restore_pending_handoff();
+        assert!(state.resumed_context.is_some());
+
+        // Resuming a different session clears every pending artifact.
+        state.pending_handoff = state.resumed_context.take();
+        state.last_prompt = Some("stale".into());
+        state.reset_pending_session_context();
+        assert!(state.resumed_context.is_none());
+        assert!(state.pending_handoff.is_none());
+        assert!(state.last_prompt.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn composer_ignores_unbound_chords_and_preserves_a_normal_draft_on_esc() {
         let dir = std::env::temp_dir().join(format!("morpheus-input-{}", new_req_id()));
         std::fs::create_dir_all(&dir).unwrap();

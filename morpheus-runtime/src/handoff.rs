@@ -61,6 +61,10 @@ pub struct HandoffPacket {
     /// continue immediately instead of reconstructing intent from a summary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_messages: Vec<HandoffMessage>,
+    /// Receipt handle for the persisted reference document, when the engine
+    /// stored it. This is a real `read_handle` target, unlike the packet hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_receipt: Option<String>,
     pub source_harness: String,
     pub target_harness: String,
     pub created_at_unix_ms: u64,
@@ -89,6 +93,7 @@ impl HandoffPacket {
             memory_and_artifact_handles,
             latest_mark_state: mark_state_str(latest_mark_state).into(),
             recent_messages: Vec::new(),
+            packet_receipt: None,
             source_harness: source_harness.into(),
             target_harness: target_harness.into(),
             created_at_unix_ms: crate::now_unix_ms(),
@@ -125,6 +130,47 @@ impl HandoffPacket {
         self.seal();
     }
 
+    /// Record the receipt handle for the persisted reference document and
+    /// reseal the packet over it.
+    pub fn set_packet_receipt(&mut self, handle: impl Into<String>) {
+        self.packet_receipt = Some(handle.into());
+        self.seal();
+    }
+
+    /// The plain-text document persisted as `packet_receipt`: everything the
+    /// receiving agent may want to retrieve later, without any self-referential
+    /// hash claims.
+    pub fn render_reference_document(&self) -> String {
+        let mut out = format!(
+            "[MORPHEUS HANDOFF REFERENCE · {} -> {} · mark {}]\n",
+            self.source_harness, self.target_harness, self.latest_mark_state
+        );
+        if !self.recent_messages.is_empty() {
+            out.push_str("Verbatim trailing messages (oldest first):\n");
+            for message in &self.recent_messages {
+                out.push_str(&format!(
+                    "\n{}:\n{}\n",
+                    message.role.to_ascii_uppercase(),
+                    message.text.trim_end()
+                ));
+            }
+        }
+        if !self.verbatim_user_intent_and_rules.trim().is_empty() {
+            out.push_str("\nEarlier verbatim user intent and rules:\n");
+            out.push_str(self.verbatim_user_intent_and_rules.trim_end());
+            out.push('\n');
+        }
+        if self.memory_and_artifact_handles.is_empty() {
+            out.push_str("\nHandles: none\n");
+        } else {
+            out.push_str("\nHandles:\n");
+            for handle in &self.memory_and_artifact_handles {
+                out.push_str(&format!("- {handle}\n"));
+            }
+        }
+        out
+    }
+
     /// The exact block Morpheus prepends to the receiving agent's next prompt:
     /// the trailing turns verbatim, plus references to the compacted handoff
     /// for anything older.
@@ -155,7 +201,19 @@ impl HandoffPacket {
         }
 
         out.push_str("\nThe full compacted handoff remains available by reference if you need anything older:\n");
-        out.push_str(&format!("- packet sha256:{}\n", self.packet_sha256));
+        match self.packet_receipt.as_deref() {
+            Some(handle) => {
+                out.push_str(&format!(
+                    "- packet reference: {handle} (retrieve with read_handle)\n"
+                ));
+            }
+            None => {
+                out.push_str(&format!(
+                    "- packet sha256:{} (integrity id; the reference document was not persisted)\n",
+                    self.packet_sha256
+                ));
+            }
+        }
         out.push_str(&format!("- latest mark: {}\n", self.latest_mark_state));
         if self.memory_and_artifact_handles.is_empty() {
             out.push_str("- handles: none\n");
@@ -166,13 +224,20 @@ impl HandoffPacket {
             }
         }
         let intent = self.verbatim_user_intent_and_rules.trim();
-        let intent_already_verbatim = self
-            .recent_messages
-            .iter()
-            .any(|message| message.text.trim() == intent);
-        if !intent.is_empty() && !intent_already_verbatim {
+        let remaining: Vec<&str> = intent
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|paragraph| !paragraph.is_empty())
+            .filter(|paragraph| {
+                !self
+                    .recent_messages
+                    .iter()
+                    .any(|message| message.text.contains(*paragraph))
+            })
+            .collect();
+        if !remaining.is_empty() {
             out.push_str("\nEarlier verbatim user intent and rules captured in the packet:\n");
-            out.push_str(intent);
+            out.push_str(&remaining.join("\n\n"));
             out.push('\n');
         }
         out.push_str("---\n");
@@ -281,6 +346,14 @@ mod tests {
         assert!(block.contains(&format!("packet sha256:{}", packet.packet_sha256)));
         assert!(block.contains("read_handle"));
         assert!(block.contains("Earlier verbatim user intent and rules"));
+
+        // A persisted reference is advertised by its real receipt handle.
+        let mut packet = packet;
+        packet.set_packet_receipt("sha256:feed");
+        packet.verify().expect("receipt handle is covered by the seal");
+        let block = packet.render_prompt_block(None);
+        assert!(block.contains("packet reference: sha256:feed (retrieve with read_handle)"));
+        assert!(!block.contains("the reference document was not persisted"));
 
         let long = HandoffMessage::new(
             "user",

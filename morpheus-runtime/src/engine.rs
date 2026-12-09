@@ -622,6 +622,19 @@ impl MorpheusEngine {
         )
         .with_recent_messages(recent_messages)
     }
+
+    /// Persist the packet's reference document as a receipt and record the
+    /// resolvable handle on the packet. The reference document is a plain-text
+    /// copy of what the receiving agent may want to retrieve later.
+    pub fn seal_handoff_reference(&self, packet: &mut HandoffPacket) -> Result<()> {
+        if packet.packet_receipt.is_some() {
+            return Ok(());
+        }
+        let document = packet.render_reference_document();
+        let receipt = self.memory().put_receipt(document.as_bytes())?;
+        packet.set_packet_receipt(receipt.handle);
+        Ok(())
+    }
 }
 
 fn mark_row(mark: &Mark) -> MarkRow {
