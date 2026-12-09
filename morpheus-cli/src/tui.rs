@@ -917,12 +917,16 @@ struct TuiState {
     cli_session: Arc<Mutex<Option<(String, String)>>>,
     input: String,
     cursor: usize,
+    composer_scroll: usize,
+    composer_wrap_width: usize,
+    desired_col: Option<usize>,
     pasted_blocks: Vec<PastedBlock>,
     next_paste_id: usize,
     attached_images: Vec<AttachedImage>,
     next_image_id: usize,
     history: Vec<String>,
     history_idx: Option<usize>,
+    history_draft: Option<String>,
     last_prompt: Option<String>,
     last_prompt_images: Vec<AttachedImage>,
     scroll: u16,
@@ -1095,12 +1099,16 @@ impl TuiState {
             cli_session: Arc::new(Mutex::new(None)),
             input: String::new(),
             cursor: 0,
+            composer_scroll: 0,
+            composer_wrap_width: 76,
+            desired_col: None,
             pasted_blocks: Vec::new(),
             next_paste_id: 1,
             attached_images: Vec::new(),
             next_image_id: 1,
             history: Vec::new(),
             history_idx: None,
+            history_draft: None,
             last_prompt: None,
             last_prompt_images: Vec::new(),
             scroll: 0,
@@ -1304,6 +1312,8 @@ impl TuiState {
 
     fn insert_str(&mut self, s: &str) {
         self.role_toast = None;
+        self.desired_col = None;
+        self.history_idx = None;
         self.input.insert_str(self.cursor, s);
         self.cursor += s.len();
     }
@@ -1725,11 +1735,15 @@ impl TuiState {
 
     fn insert_char(&mut self, c: char) {
         self.role_toast = None;
+        self.desired_col = None;
+        self.history_idx = None;
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
     }
 
     fn backspace(&mut self) {
+        self.desired_col = None;
+        self.history_idx = None;
         if self.cursor == 0 {
             return;
         }
@@ -1743,6 +1757,8 @@ impl TuiState {
     }
 
     fn delete_word_back(&mut self) {
+        self.desired_col = None;
+        self.history_idx = None;
         if self.cursor == 0 {
             return;
         }
@@ -1757,6 +1773,7 @@ impl TuiState {
     }
 
     fn move_left(&mut self) {
+        self.desired_col = None;
         if self.cursor == 0 {
             return;
         }
@@ -1768,6 +1785,7 @@ impl TuiState {
     }
 
     fn move_right(&mut self) {
+        self.desired_col = None;
         if self.cursor >= self.input.len() {
             return;
         }
@@ -1776,9 +1794,83 @@ impl TuiState {
         }
     }
 
+    fn move_line_start(&mut self) {
+        self.desired_col = None;
+        let lines = layout_input(&self.input, self.composer_wrap_width);
+        let (row, _) = cursor_to_visual(&lines, &self.input, self.cursor);
+        let line_start = lines[row].start;
+        if self.cursor == line_start {
+            self.cursor = 0;
+        } else {
+            self.cursor = line_start;
+        }
+    }
+
+    fn move_line_end(&mut self) {
+        self.desired_col = None;
+        let lines = layout_input(&self.input, self.composer_wrap_width);
+        let (row, _) = cursor_to_visual(&lines, &self.input, self.cursor);
+        let line = &lines[row];
+        let line_end = if line.soft_wrapped && line.end > line.start {
+            self.input[line.start..line.end]
+                .char_indices()
+                .next_back()
+                .map(|(rel, _)| line.start + rel)
+                .unwrap_or(line.start)
+        } else {
+            line.end
+        };
+        if self.cursor == line_end {
+            self.cursor = self.input.len();
+        } else {
+            self.cursor = line_end;
+        }
+    }
+
+    fn move_up(&mut self) {
+        let lines = layout_input(&self.input, self.composer_wrap_width);
+        let (row, col) = cursor_to_visual(&lines, &self.input, self.cursor);
+        if row > 0 {
+            let target_col = self.desired_col.unwrap_or(col);
+            self.desired_col = Some(target_col);
+            self.cursor = visual_to_cursor(&lines, &self.input, row - 1, target_col);
+            return;
+        }
+        // On visual row 0: browse history if input is empty, already browsing
+        // history, or a single-line prompt; never clobber a multi-line draft.
+        if self.input.is_empty() || self.history_idx.is_some() || lines.len() == 1 {
+            self.desired_col = None;
+            self.history_up();
+        } else {
+            self.desired_col = None;
+            self.cursor = 0;
+        }
+    }
+
+    fn move_down(&mut self) {
+        let lines = layout_input(&self.input, self.composer_wrap_width);
+        let (row, col) = cursor_to_visual(&lines, &self.input, self.cursor);
+        if row + 1 < lines.len() {
+            let target_col = self.desired_col.unwrap_or(col);
+            self.desired_col = Some(target_col);
+            self.cursor = visual_to_cursor(&lines, &self.input, row + 1, target_col);
+            return;
+        }
+        if self.history_idx.is_some() {
+            self.desired_col = None;
+            self.history_down();
+        } else {
+            self.desired_col = None;
+            self.cursor = self.input.len();
+        }
+    }
+
     fn history_up(&mut self) {
         if self.history.is_empty() {
             return;
+        }
+        if self.history_idx.is_none() {
+            self.history_draft = Some(self.input.clone());
         }
         let next = match self.history_idx {
             None => self.history.len() - 1,
@@ -1788,6 +1880,7 @@ impl TuiState {
         self.history_idx = Some(next);
         self.input = self.history[next].clone();
         self.cursor = self.input.len();
+        self.composer_scroll = 0;
     }
 
     fn history_down(&mut self) {
@@ -1796,12 +1889,14 @@ impl TuiState {
         };
         if idx + 1 >= self.history.len() {
             self.history_idx = None;
-            self.input.clear();
-            self.cursor = 0;
+            self.input = self.history_draft.take().unwrap_or_default();
+            self.cursor = self.input.len();
+            self.composer_scroll = 0;
         } else {
             self.history_idx = Some(idx + 1);
             self.input = self.history[idx + 1].clone();
             self.cursor = self.input.len();
+            self.composer_scroll = 0;
         }
     }
 
@@ -2032,8 +2127,11 @@ impl TuiState {
         let (clean_prompt, images) = self.extract_attached_images(raw.clone());
         self.history.push(raw_display.clone());
         self.history_idx = None;
+        self.history_draft = None;
         self.input.clear();
         self.cursor = 0;
+        self.composer_scroll = 0;
+        self.desired_col = None;
 
         if images.is_empty() {
             if let Some(cmd) = raw.strip_prefix('/') {
@@ -4022,11 +4120,11 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 return;
             }
             KeyCode::Char('a') => {
-                state.cursor = 0;
+                state.move_line_start();
                 return;
             }
             KeyCode::Char('e') => {
-                state.cursor = state.input.len();
+                state.move_line_end();
                 return;
             }
             KeyCode::Char('k') => {
@@ -4058,6 +4156,15 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.move_word_right();
                 return;
             }
+            KeyCode::Up => {
+                state.auto_scroll = false;
+                state.scroll = state.scroll.saturating_sub(3);
+                return;
+            }
+            KeyCode::Down => {
+                state.scroll = state.scroll.saturating_add(3);
+                return;
+            }
             _ => {}
         }
     }
@@ -4070,6 +4177,15 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
             }
             KeyCode::Char('f') | KeyCode::Right => {
                 state.move_word_right();
+                return;
+            }
+            KeyCode::Up => {
+                state.auto_scroll = false;
+                state.scroll = state.scroll.saturating_sub(3);
+                return;
+            }
+            KeyCode::Down => {
+                state.scroll = state.scroll.saturating_add(3);
                 return;
             }
             KeyCode::Backspace => {
@@ -4104,6 +4220,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
             } else if !state.input.is_empty() || !state.attached_images.is_empty() {
                 state.input.clear();
                 state.cursor = 0;
+                state.composer_scroll = 0;
+                state.desired_col = None;
+                state.history_idx = None;
+                state.history_draft = None;
                 state.attached_images.clear();
                 state.pasted_blocks.clear();
             }
@@ -4148,10 +4268,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         KeyCode::Backspace => state.backspace(),
         KeyCode::Left => state.move_left(),
         KeyCode::Right => state.move_right(),
-        KeyCode::Home => state.cursor = 0,
-        KeyCode::End => state.cursor = state.input.len(),
-        KeyCode::Up => state.history_up(),
-        KeyCode::Down => state.history_down(),
+        KeyCode::Home => state.move_line_start(),
+        KeyCode::End => state.move_line_end(),
+        KeyCode::Up => state.move_up(),
+        KeyCode::Down => state.move_down(),
         KeyCode::PageUp => {
             state.auto_scroll = false;
             state.scroll = state.scroll.saturating_sub(10);
@@ -4191,9 +4311,15 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     } else {
         0
     };
-    let avail_w = (area.width.saturating_sub(4).max(1)) as usize;
-    let wrapped_input_rows = wrap_input_lines(&state.input, avail_w).len().max(1);
-    let max_composer_rows = (area.height / 2).max(6);
+    // Reserve 1 col left pad + 2 cols accent bar + 1 col cursor headroom + 1 col right pad = 5.
+    let composer_wrap_w = (area.width.saturating_sub(5).max(1)) as usize;
+    state.composer_wrap_width = composer_wrap_w;
+    let wrapped_input_rows = layout_input(&state.input, composer_wrap_w).len().max(1);
+    let max_composer_rows = area
+        .height
+        .saturating_sub(slash_height.saturating_add(9))
+        .min((area.height / 2).max(4))
+        .clamp(1, 10);
     let input_lines = (wrapped_input_rows as u16).min(max_composer_rows);
     let composer_height = input_lines + 2;
 
@@ -5269,7 +5395,7 @@ fn draw_slash_hints(frame: &mut Frame, area: Rect, matches: &[SlashMatch], p: &T
     );
 }
 
-fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette) {
+fn draw_composer(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
     let bar_color = if state.is_busy() {
         p.muted
     } else if state.dry_run {
@@ -5287,9 +5413,11 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette
         height: area.height.saturating_sub(2).max(1),
     };
 
-    let avail_w = (inner.width.saturating_sub(2).max(1)) as usize;
+    let wrap_w = (inner.width.saturating_sub(3).max(1)) as usize;
+    state.composer_wrap_width = wrap_w;
 
-    let (text_lines, cursor_row, cursor_col) = if state.input.is_empty() {
+    let (text_lines, total_rows, cursor_row, cursor_col) = if state.input.is_empty() {
+        state.composer_scroll = 0;
         (
             vec![Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(bar_color).bg(p.surface)),
@@ -5302,33 +5430,85 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette
                     Style::default().fg(p.muted).bg(p.surface),
                 ),
             ])],
+            1usize,
             0usize,
             0usize,
         )
     } else {
-        let wrapped = wrap_input_lines(&state.input, avail_w);
-        let (cr, cc) = wrapped_cursor_pos(&state.input, state.cursor, avail_w);
-        let lines: Vec<Line<'static>> = wrapped
+        let visual = layout_input(&state.input, wrap_w);
+        let total = visual.len().max(1);
+        let (cr, cc) = cursor_to_visual(&visual, &state.input, state.cursor);
+        let lines: Vec<Line<'static>> = visual
             .into_iter()
-            .map(|l| {
+            .map(|vl| {
                 Line::from(vec![
                     Span::styled("▎ ", Style::default().fg(bar_color).bg(p.surface)),
-                    Span::styled(l, Style::default().fg(p.text).bg(p.surface)),
+                    Span::styled(vl.text, Style::default().fg(p.text).bg(p.surface)),
                 ])
             })
             .collect();
-        (lines, cr, cc)
+        (lines, total, cr, cc)
     };
 
     let visible_h = inner.height as usize;
-    let scroll_y = if cursor_row >= visible_h {
-        (cursor_row + 1 - visible_h) as u16
-    } else {
-        0
-    };
-    frame.render_widget(Paragraph::new(text_lines).scroll((scroll_y, 0)), inner);
+    let max_scroll = total_rows.saturating_sub(visible_h);
+    if state.composer_scroll > max_scroll {
+        state.composer_scroll = max_scroll;
+    }
+    if cursor_row < state.composer_scroll {
+        state.composer_scroll = cursor_row;
+    } else if cursor_row >= state.composer_scroll + visible_h {
+        state.composer_scroll = cursor_row + 1 - visible_h;
+    }
+    let scroll_y = state.composer_scroll;
 
-    let vis_row = cursor_row.saturating_sub(scroll_y as usize) as u16;
+    // Show subtle top/bottom scroll indicators in the padding rows when input overflows.
+    if area.height >= 3 && scroll_y > 0 {
+        let top_row = Rect {
+            x: area.x.saturating_add(1),
+            y: area.y,
+            width: area.width.saturating_sub(2),
+            height: 1,
+        };
+        let label = format!(
+            "  ▲ {scroll_y} more {} above (↑ to scroll)",
+            if scroll_y == 1 { "line" } else { "lines" }
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                label,
+                Style::default().fg(p.muted).bg(p.surface),
+            ))),
+            top_row,
+        );
+    }
+    let below = total_rows.saturating_sub(scroll_y + visible_h);
+    if area.height >= 3 && below > 0 {
+        let bot_row = Rect {
+            x: area.x.saturating_add(1),
+            y: area.y.saturating_add(area.height.saturating_sub(1)),
+            width: area.width.saturating_sub(2),
+            height: 1,
+        };
+        let label = format!(
+            "  ▼ {below} more {} below (↓ to scroll)",
+            if below == 1 { "line" } else { "lines" }
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                label,
+                Style::default().fg(p.muted).bg(p.surface),
+            ))),
+            bot_row,
+        );
+    }
+
+    frame.render_widget(
+        Paragraph::new(text_lines).scroll((scroll_y.min(u16::MAX as usize) as u16, 0)),
+        inner,
+    );
+
+    let vis_row = cursor_row.saturating_sub(scroll_y) as u16;
     let cx = inner.x.saturating_add(2).saturating_add(cursor_col as u16);
     let cy = inner.y.saturating_add(vis_row.min(inner.height.saturating_sub(1)));
     frame.set_cursor_position((cx.min(inner.x + inner.width.saturating_sub(1)), cy));
@@ -6923,66 +7103,248 @@ fn new_req_id() -> String {
     format!("req_{:x}", (nanos as u64) & 0x00ff_ffff_ffff)
 }
 
-fn wrap_input_lines(input: &str, width: usize) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VisualLine {
+    start: usize,
+    end: usize,
+    text: String,
+    cols: usize,
+    soft_wrapped: bool,
+}
+
+fn char_display_width(ch: char) -> usize {
+    if ch == '\t' {
+        return 4;
+    }
+    let cp = ch as u32;
+    // Combining marks and zero-width joiners/variation selectors.
+    if (0x0300..=0x036F).contains(&cp)
+        || (0x1AB0..=0x1AFF).contains(&cp)
+        || (0x1DC0..=0x1DFF).contains(&cp)
+        || (0x20D0..=0x20FF).contains(&cp)
+        || (0xFE00..=0xFE0F).contains(&cp)
+        || (0xFE20..=0xFE2F).contains(&cp)
+        || cp == 0x200D
+    {
+        return 0;
+    }
+    // Wide East Asian, Fullwidth, and common Emoji codepoints.
+    if (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0x303E).contains(&cp)
+        || (0x3041..=0x33FF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0x4E00..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE10..=0xFE19).contains(&cp)
+        || (0xFE30..=0xFE6F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp)
+        || (0x1F300..=0x1FAFF).contains(&cp)
+        || (0x20000..=0x2FFFD).contains(&cp)
+    {
+        return 2;
+    }
+    1
+}
+
+fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+/// Word-aware visual line layout shared by composer height sizing, rendering,
+/// cursor placement, and Up/Down movement. Every line's display width is
+/// strictly `<= width` (except a single 2-col glyph when `width == 1`), so
+/// `cursor_to_visual` is always in bounds with zero boundary jitter.
+fn layout_input(input: &str, width: usize) -> Vec<VisualLine> {
     let w = width.max(1);
     let mut out = Vec::new();
+    let mut seg_start = 0usize;
+
     for hard_line in input.split('\n') {
+        let seg_end = seg_start + hard_line.len();
         if hard_line.is_empty() {
-            out.push(String::new());
+            out.push(VisualLine {
+                start: seg_start,
+                end: seg_start,
+                text: String::new(),
+                cols: 0,
+                soft_wrapped: false,
+            });
+            seg_start = seg_end + 1;
             continue;
         }
-        let mut cur = String::new();
-        let mut count = 0usize;
-        for ch in hard_line.chars() {
-            if count >= w {
-                out.push(std::mem::take(&mut cur));
-                count = 0;
+
+        let mut line_start = seg_start;
+        let mut cur_cols = 0usize;
+        let mut last_break: Option<usize> = None;
+
+        for (rel_idx, ch) in hard_line.char_indices() {
+            let abs_idx = seg_start + rel_idx;
+            let ch_w = char_display_width(ch);
+
+            if cur_cols + ch_w > w && cur_cols > 0 {
+                if !ch.is_whitespace() {
+                    if let Some(break_byte) = last_break {
+                        if break_byte > line_start && break_byte <= abs_idx {
+                            let slice = &input[line_start..break_byte];
+                            out.push(VisualLine {
+                                start: line_start,
+                                end: break_byte,
+                                text: slice.replace('\t', "    "),
+                                cols: str_display_width(slice),
+                                soft_wrapped: true,
+                            });
+                            line_start = break_byte;
+                            cur_cols = str_display_width(&input[line_start..abs_idx]);
+                            last_break = None;
+                        } else {
+                            let slice = &input[line_start..abs_idx];
+                            out.push(VisualLine {
+                                start: line_start,
+                                end: abs_idx,
+                                text: slice.replace('\t', "    "),
+                                cols: str_display_width(slice),
+                                soft_wrapped: true,
+                            });
+                            line_start = abs_idx;
+                            cur_cols = 0;
+                            last_break = None;
+                        }
+                    } else {
+                        let slice = &input[line_start..abs_idx];
+                        out.push(VisualLine {
+                            start: line_start,
+                            end: abs_idx,
+                            text: slice.replace('\t', "    "),
+                            cols: str_display_width(slice),
+                            soft_wrapped: true,
+                        });
+                        line_start = abs_idx;
+                        cur_cols = 0;
+                        last_break = None;
+                    }
+                } else {
+                    let slice = &input[line_start..abs_idx];
+                    out.push(VisualLine {
+                        start: line_start,
+                        end: abs_idx,
+                        text: slice.replace('\t', "    "),
+                        cols: str_display_width(slice),
+                        soft_wrapped: true,
+                    });
+                    line_start = abs_idx;
+                    cur_cols = 0;
+                    last_break = None;
+                }
             }
-            cur.push(ch);
-            count += 1;
+
+            cur_cols += ch_w;
+            if ch.is_whitespace() {
+                last_break = Some(abs_idx + ch.len_utf8());
+            }
         }
-        out.push(cur);
+
+        let slice = &input[line_start..seg_end];
+        out.push(VisualLine {
+            start: line_start,
+            end: seg_end,
+            text: slice.replace('\t', "    "),
+            cols: str_display_width(slice),
+            soft_wrapped: false,
+        });
+        seg_start = seg_end + 1;
     }
+
     if out.is_empty() {
-        out.push(String::new());
+        out.push(VisualLine {
+            start: 0,
+            end: 0,
+            text: String::new(),
+            cols: 0,
+            soft_wrapped: false,
+        });
     }
     out
 }
 
-fn wrapped_cursor_pos(input: &str, cursor_byte: usize, width: usize) -> (usize, usize) {
-    let w = width.max(1);
-    let safe_byte = cursor_byte.min(input.len());
-    let before = &input[..safe_byte];
-    let mut row = 0usize;
-    let mut col = 0usize;
-    for ch in before.chars() {
-        if ch == '\n' {
-            row += 1;
-            col = 0;
+/// Map a UTF-8 byte offset in `input` to `(visual_row, visual_col)` using the
+/// exact [`VisualLine`] layout returned by [`layout_input`].
+fn cursor_to_visual(lines: &[VisualLine], input: &str, cursor_byte: usize) -> (usize, usize) {
+    let mut safe = cursor_byte.min(input.len());
+    while safe > 0 && !input.is_char_boundary(safe) {
+        safe -= 1;
+    }
+    for (row, line) in lines.iter().enumerate() {
+        let on_line = if line.soft_wrapped {
+            safe >= line.start && safe < line.end
         } else {
-            if col >= w {
-                row += 1;
-                col = 0;
-            }
-            col += 1;
+            safe >= line.start && safe <= line.end
+        };
+        if on_line {
+            let col = str_display_width(&input[line.start..safe]);
+            return (row, col);
         }
     }
-    if col >= w {
-        row += 1;
-        col = 0;
-    }
-    (row, col)
+    let last_row = lines.len().saturating_sub(1);
+    let last_col = lines.last().map(|l| l.cols).unwrap_or(0);
+    (last_row, last_col)
 }
 
+/// Map `(target_row, target_col)` back to the closest valid UTF-8 byte offset
+/// in `input`.
+fn visual_to_cursor(
+    lines: &[VisualLine],
+    input: &str,
+    target_row: usize,
+    target_col: usize,
+) -> usize {
+    let Some(line) = lines.get(target_row) else {
+        return input.len();
+    };
+    let slice = &input[line.start..line.end];
+    let mut cols = 0usize;
+    let mut last_valid = line.start;
+    for (rel_idx, ch) in slice.char_indices() {
+        let abs_idx = line.start + rel_idx;
+        if cols >= target_col {
+            return abs_idx;
+        }
+        let ch_w = char_display_width(ch);
+        cols += ch_w;
+        last_valid = abs_idx;
+        if cols > target_col {
+            return abs_idx;
+        }
+    }
+    if line.soft_wrapped && line.end > line.start {
+        // Stay on `target_row` instead of spilling onto `target_row + 1`.
+        last_valid
+    } else {
+        line.end
+    }
+}
+
+/// Word-wrap-aware line count matching `Paragraph::wrap(Wrap { trim: false })`
+/// so transcript auto-scroll never under-scrolls and clips the bottom lines.
 fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> u16 {
-    let w = width.max(1) as usize;
-    let total: usize = lines
-        .iter()
-        .map(|line| {
-            let len: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
-            len.max(1).div_ceil(w)
-        })
-        .sum();
+    let w = (width.max(1)) as usize;
+    let mut total = 0usize;
+    for line in lines {
+        if line.spans.is_empty() {
+            total += 1;
+            continue;
+        }
+        let mut flat = String::new();
+        for span in &line.spans {
+            flat.push_str(span.content.as_ref());
+        }
+        if flat.is_empty() {
+            total += 1;
+        } else {
+            total += layout_input(&flat, w).len().max(1);
+        }
+    }
     total.min(u16::MAX as usize) as u16
 }
 
@@ -7762,5 +8124,58 @@ mod tests {
         let mut expanded = Vec::new();
         render_entry(&mut expanded, &entry, &p, true);
         assert!(folded.len() < expanded.len());
+    }
+
+    #[test]
+    fn composer_layout_has_zero_boundary_jitter_and_accurate_vertical_navigation() {
+        // Exact boundary (len == width): stays on row 0 with cursor at col == width
+        // (strictly inside avail_w = width + 1), never creating a phantom row.
+        let exact = "abcdefghij";
+        let lines = layout_input(exact, 10);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(cursor_to_visual(&lines, exact, exact.len()), (0, 10));
+
+        // One char past boundary: wraps onto row 1 smoothly.
+        let over = "abcdefghijk";
+        let lines_over = layout_input(over, 10);
+        assert_eq!(lines_over.len(), 2);
+        assert_eq!(cursor_to_visual(&lines_over, over, over.len()), (1, 1));
+
+        // Word-boundary wrapping keeps words intact instead of mid-word chopping.
+        let phrase = "hello world again";
+        let wrapped = layout_input(phrase, 8);
+        assert_eq!(wrapped[0].text, "hello ");
+        assert_eq!(wrapped[1].text, "world ");
+        assert_eq!(wrapped[2].text, "again");
+
+        // Every byte boundary maps strictly inside `0..wrapped.len()`.
+        for (byte_idx, _) in phrase.char_indices() {
+            let (r, c) = cursor_to_visual(&wrapped, phrase, byte_idx);
+            assert!(r < wrapped.len());
+            assert!(c <= 8);
+        }
+        let (end_r, end_c) = cursor_to_visual(&wrapped, phrase, phrase.len());
+        assert_eq!((end_r, end_c), (2, 5));
+
+        // Moving up from row 2 col 3 lands on row 1 col 3 ("wor|ld ").
+        let up_byte = visual_to_cursor(&wrapped, phrase, 1, 3);
+        assert_eq!(&phrase[up_byte..up_byte + 2], "ld");
+        assert_eq!(cursor_to_visual(&wrapped, phrase, up_byte), (1, 3));
+
+        // Moving up to row 0 with a large desired column stays on row 0 (never spills to row 1).
+        let clamp_byte = visual_to_cursor(&wrapped, phrase, 0, 50);
+        let (r0, _) = cursor_to_visual(&wrapped, phrase, clamp_byte);
+        assert_eq!(r0, 0);
+
+        // Hard newlines and multi-byte UTF-8 stay invariant-safe.
+        let multi = "first line\nsecond 🚀 line\n";
+        let mlines = layout_input(multi, 12);
+        assert!(mlines.len() >= 3);
+        let (mr, mc) = cursor_to_visual(&mlines, multi, multi.len());
+        assert_eq!((mr, mc), (mlines.len() - 1, 0));
+
+        // Transcript wrapped_line_count accounts for word boundaries (not naive div_ceil).
+        let chat_lines = vec![Line::from("aaaa bbbb ccccc")];
+        assert_eq!(wrapped_line_count(&chat_lines, 8), 3);
     }
 }
