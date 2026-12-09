@@ -6,3 +6,4 @@ handles/
 *.sqlite*
 result
 result-*
+/dist/
