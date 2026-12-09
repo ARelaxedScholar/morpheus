@@ -36,7 +36,7 @@ Every PR is evaluated against these non-negotiable rules:
    * Zero blocking network calls, heavy subprocesses, or unbounded file reads on the render/input loop.
    * Preserve DEC 2026 synchronized frames, lazy transcript rendering, bounded in-memory history, and panic-safe terminal restoration.
    * Preserve SSH, `tmux`, macOS, and Linux ergonomics (including OSC 52 + `pbcopy` + Wayland/X11 clipboard support).
-6. **Lean native footprint:** Zero telemetry, zero Electron/Node runtime dependencies, and avoid adding heavy dependencies to `Cargo.toml` without a strong reason.
+6. **Lean native footprint:** Local-first with zero Electron/Node runtime dependencies, and avoid adding heavy dependencies to `Cargo.toml` without a strong reason.
 
 ---
 

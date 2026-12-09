@@ -101,11 +101,11 @@ fn vs_tendril(
   let n = spine_normal(tr, f);
   var halfW = 0.0;
   if (EU.extra.x < 0.5) {
-    // Soft smoky veil: constant-width stroke, feathered across the ribbon.
-    halfW = tr.w * EU.res.z * 0.775;
+    // Soft atmospheric smoky outer veil
+    halfW = tr.w * EU.res.z * 0.75 * pow(1.0 - f, 0.7);
   } else {
-    // Tapered ink body: wide root, razor tip.
-    halfW = tr.w * EU.res.z * 0.58 * pow(1.0 - f, 0.85) * (0.85 + 0.25 * sin(f * PI * 1.4));
+    // Graceful organic tapered ink wisp dissolving smoothly to a hairline tip
+    halfW = tr.w * EU.res.z * 0.72 * pow(1.0 - f, 1.35);
   }
   var o: TendrilOut;
   o.pos = vec4f(to_ndc(p + n * (halfW * side)), 0.0, 1.0);
@@ -123,27 +123,28 @@ fn fs_tendril(in: TendrilOut) -> @location(0) vec4f {
     if (f < 0.55) {
       let u = f / 0.55;
       col = mix(vec3f(116.0, 98.0, 200.0) / 255.0, vec3f(155.0, 138.0, 236.0) / 255.0, u);
-      a = mix(0.14, 0.11, u);
+      a = mix(0.08, 0.06, u);
     } else if (f < 0.85) {
       let u = (f - 0.55) / 0.30;
       col = mix(vec3f(155.0, 138.0, 236.0) / 255.0, vec3f(231.0, 246.0, 59.0) / 255.0, u);
-      a = mix(0.11, 0.06, u);
+      a = mix(0.06, 0.03, u);
     } else {
       let u = (f - 0.85) / 0.15;
       col = vec3f(231.0, 246.0, 59.0) / 255.0;
-      a = mix(0.06, 0.0, u);
+      a = mix(0.03, 0.0, u);
     }
-    a *= 1.0 - pow(abs(in.side), 3.0);
+    a *= 1.0 - pow(abs(in.side), 2.2);
   } else {
     if (f < 0.72) {
       let u = f / 0.72;
-      col = mix(vec3f(6.0, 5.0, 11.0) / 255.0, vec3f(14.0, 12.0, 24.0) / 255.0, u);
-      a = mix(0.95, 0.84, u);
+      col = mix(vec3f(8.0, 7.0, 15.0) / 255.0, vec3f(16.0, 13.0, 28.0) / 255.0, u);
+      a = mix(0.84, 0.62, u);
     } else {
       let u = (f - 0.72) / 0.28;
-      col = mix(vec3f(14.0, 12.0, 24.0) / 255.0, vec3f(196.0, 181.0, 253.0) / 255.0, u);
-      a = mix(0.84, 0.0, u);
+      col = mix(vec3f(16.0, 13.0, 28.0) / 255.0, vec3f(196.0, 181.0, 253.0) / 255.0, u);
+      a = mix(0.62, 0.0, u);
     }
+    a *= 1.0 - pow(abs(in.side), 2.8);
   }
   return vec4f(col * a, a);
 }
@@ -513,7 +514,7 @@ fn vs_hand(
   let shadowViolet = vec3f(0.30, 0.24, 0.56);
   let acidGold = vec3f(0.92, 0.97, 0.30);
 
-  let wristFade = smoothstep(-0.18, 0.18, aPos.z);
+  let wristFade = smoothstep(-0.28, 0.14, aPos.z);
 
   var baseCol = mix(shadowViolet, lavender, clamp(frontFill * 0.48 + pentaLit * 0.85, 0.0, 1.0));
   baseCol = mix(baseCol, iceWhite, clamp(pentaLit * 0.88 + fresnel * 0.44, 0.0, 1.0));

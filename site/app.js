@@ -242,22 +242,22 @@
   }
 
   // ---- Pre-seeded Cosmic Entity (FMAB Truth + Orb Framing) Geometry ----
-  // 12 organic calligraphic shadow-ink tendrils radiating behind the entity (devoured harnesses)
+  // 12 graceful, asymmetrical rising ink-wash wisps radiating behind the entity
   const TENDRILS = [
-    // Left side (6 tendrils: upper halo -> wide sweeping Void ribbons)
-    { side: -1, ox: -0.045, oy: 0.34, ang: -2.38, len: 0.36, w: 0.024, amp: 0.042, freq: 1.55, spd: 0.42, ph: 0.4, curl: 0.55 },
-    { side: -1, ox: -0.088, oy: 0.39, ang: -2.74, len: 0.46, w: 0.030, amp: 0.052, freq: 1.35, spd: 0.36, ph: 1.8, curl: -0.45 },
-    { side: -1, ox: -0.130, oy: 0.47, ang: -3.00, len: 0.50, w: 0.032, amp: 0.056, freq: 1.20, spd: 0.31, ph: 3.1, curl: 0.48 },
-    { side: -1, ox: -0.165, oy: 0.56, ang: 2.86,  len: 0.44, w: 0.027, amp: 0.044, freq: 1.40, spd: 0.38, ph: 4.5, curl: -0.40 },
-    { side: -1, ox: -0.105, oy: 0.28, ang: -2.06, len: 0.31, w: 0.018, amp: 0.032, freq: 1.75, spd: 0.48, ph: 2.3, curl: 0.62 },
-    { side: -1, ox: -0.185, oy: 0.65, ang: 2.58,  len: 0.36, w: 0.022, amp: 0.036, freq: 1.30, spd: 0.33, ph: 5.4, curl: -0.35 },
-    // Right side (6 tendrils: asymmetric organic sweep)
-    { side: 1, ox: 0.045, oy: 0.34, ang: -0.76, len: 0.35, w: 0.024, amp: 0.041, freq: 1.50, spd: 0.40, ph: 1.1, curl: -0.52 },
-    { side: 1, ox: 0.088, oy: 0.39, ang: -0.40, len: 0.47, w: 0.030, amp: 0.053, freq: 1.30, spd: 0.34, ph: 2.7, curl: 0.46 },
-    { side: 1, ox: 0.130, oy: 0.47, ang: -0.14, len: 0.51, w: 0.032, amp: 0.054, freq: 1.25, spd: 0.29, ph: 4.0, curl: -0.50 },
-    { side: 1, ox: 0.165, oy: 0.56, ang: 0.28,  len: 0.43, w: 0.027, amp: 0.043, freq: 1.45, spd: 0.37, ph: 5.2, curl: 0.38 },
-    { side: 1, ox: 0.105, oy: 0.27, ang: -1.08, len: 0.30, w: 0.018, amp: 0.030, freq: 1.70, spd: 0.46, ph: 0.8, curl: -0.60 },
-    { side: 1, ox: 0.185, oy: 0.65, ang: 0.56,  len: 0.36, w: 0.022, amp: 0.037, freq: 1.35, spd: 0.32, ph: 3.6, curl: 0.36 },
+    // Left plumes (softer organic upward/outward drift, varied lengths & widths)
+    { side: -1, ox: -0.052, oy: 0.36, ang: -2.28, len: 0.34, w: 0.020, amp: 0.058, freq: 1.15, spd: 0.28, ph: 0.4, curl: 0.72 },
+    { side: -1, ox: -0.092, oy: 0.42, ang: -2.62, len: 0.44, w: 0.026, amp: 0.068, freq: 1.00, spd: 0.24, ph: 1.8, curl: -0.58 },
+    { side: -1, ox: -0.135, oy: 0.49, ang: -2.92, len: 0.48, w: 0.028, amp: 0.072, freq: 0.92, spd: 0.21, ph: 3.1, curl: 0.65 },
+    { side: -1, ox: -0.170, oy: 0.57, ang: 2.94,  len: 0.39, w: 0.021, amp: 0.052, freq: 1.10, spd: 0.26, ph: 4.5, curl: -0.52 },
+    { side: -1, ox: -0.080, oy: 0.31, ang: -1.96, len: 0.28, w: 0.013, amp: 0.044, freq: 1.30, spd: 0.32, ph: 2.3, curl: 0.78 },
+    { side: -1, ox: -0.195, oy: 0.64, ang: 2.66,  len: 0.30, w: 0.015, amp: 0.042, freq: 1.05, spd: 0.23, ph: 5.4, curl: -0.46 },
+    // Right plumes (asymmetric counterpoint)
+    { side: 1, ox: 0.052, oy: 0.36, ang: -0.86, len: 0.33, w: 0.020, amp: 0.056, freq: 1.12, spd: 0.27, ph: 1.1, curl: -0.70 },
+    { side: 1, ox: 0.092, oy: 0.42, ang: -0.52, len: 0.45, w: 0.026, amp: 0.066, freq: 0.98, spd: 0.23, ph: 2.7, curl: 0.60 },
+    { side: 1, ox: 0.135, oy: 0.49, ang: -0.22, len: 0.49, w: 0.028, amp: 0.070, freq: 0.95, spd: 0.20, ph: 4.0, curl: -0.64 },
+    { side: 1, ox: 0.170, oy: 0.57, ang: 0.20,  len: 0.38, w: 0.021, amp: 0.050, freq: 1.14, spd: 0.25, ph: 5.2, curl: 0.50 },
+    { side: 1, ox: 0.080, oy: 0.30, ang: -1.18, len: 0.27, w: 0.013, amp: 0.042, freq: 1.28, spd: 0.31, ph: 0.8, curl: -0.76 },
+    { side: 1, ox: 0.195, oy: 0.64, ang: 0.48,  len: 0.29, w: 0.015, amp: 0.040, freq: 1.08, spd: 0.22, ph: 3.6, curl: 0.48 },
   ];
 
   // Fine sculptural point-cloud rim & shoulder mist particles (matching the 3D hand's exact particle language!)
@@ -347,16 +347,34 @@
   }
 
   // -----------------------------------------------------------------------
-  // 1A. Calligraphic Tapered Cosmic Tendrils (FMAB Truth ink-wash tendrils)
-  //     Smooth tapered ribbons + smoky violet aura + curling tips (zero stick forks!)
+  // 1A. Silky Atmospheric Ink-Wash Tendrils (quadraticCurveTo smoothing,
+  //     zero per-frame gradient allocations, no harsh wireframe pipe outlines)
   // -----------------------------------------------------------------------
-  const TENDRIL_STEPS_2D = 12;
+  const TENDRIL_STEPS_2D = 10;
   const _spineX = new Float32Array(TENDRIL_STEPS_2D + 1);
   const _spineY = new Float32Array(TENDRIL_STEPS_2D + 1);
   const _leftX = new Float32Array(TENDRIL_STEPS_2D + 1);
   const _leftY = new Float32Array(TENDRIL_STEPS_2D + 1);
   const _rightX = new Float32Array(TENDRIL_STEPS_2D + 1);
   const _rightY = new Float32Array(TENDRIL_STEPS_2D + 1);
+
+  function traceSmooth(ctx, xs, ys, steps, reverse) {
+    if (!reverse) {
+      for (let s = 1; s < steps; s++) {
+        const mx = (xs[s] + xs[s + 1]) * 0.5;
+        const my = (ys[s] + ys[s + 1]) * 0.5;
+        ctx.quadraticCurveTo(xs[s], ys[s], mx, my);
+      }
+      ctx.lineTo(xs[steps], ys[steps]);
+    } else {
+      for (let s = steps - 1; s > 0; s--) {
+        const mx = (xs[s] + xs[s - 1]) * 0.5;
+        const my = (ys[s] + ys[s - 1]) * 0.5;
+        ctx.quadraticCurveTo(xs[s], ys[s], mx, my);
+      }
+      ctx.lineTo(xs[0], ys[0]);
+    }
+  }
 
   function drawEntityTendrils2D(ctx, f, t) {
     const { S, baseCx, baseCy, tendrilDx, tendrilDy } = f;
@@ -385,53 +403,67 @@
         const tLen = Math.hypot(tx, ty) || 1;
         const nx = -ty / tLen;
         const ny = tx / tLen;
-        const halfW = tr.w * S * 0.58 * Math.pow(1.0 - u, 0.85) * (0.85 + 0.25 * Math.sin(u * Math.PI * 1.4));
+        // Smooth organic taper: broad smoky base dissolving to a hairline wisp
+        const taper = Math.pow(1.0 - u, 1.35);
+        const halfW = tr.w * S * 0.72 * taper;
         _leftX[s] = _spineX[s] + nx * halfW;
         _leftY[s] = _spineY[s] + ny * halfW;
         _rightX[s] = _spineX[s] - nx * halfW;
         _rightY[s] = _spineY[s] - ny * halfW;
       }
 
-      // Soft atmospheric smoky outer veil
+      // Tapered smoky outer aura polygon (tapering cleanly to 0 at tip, zero blunt sausage ends!)
       ctx.beginPath();
-      ctx.moveTo(_spineX[0], _spineY[0]);
-      for (let s = 1; s <= steps; s++) ctx.lineTo(_spineX[s], _spineY[s]);
-      const veilGrad = ctx.createLinearGradient(ox, oy, _spineX[steps], _spineY[steps]);
-      veilGrad.addColorStop(0.0, "rgba(116, 98, 200, 0.14)");
-      veilGrad.addColorStop(0.55, "rgba(155, 138, 236, 0.11)");
-      veilGrad.addColorStop(0.85, "rgba(231, 246, 59, 0.06)");
-      veilGrad.addColorStop(1.0, "rgba(231, 246, 59, 0.0)");
-      ctx.strokeStyle = veilGrad;
-      ctx.lineWidth = tr.w * S * 1.55;
-      ctx.stroke();
-
-      // Tapered ink-obsidian ribbon body
-      ctx.beginPath();
-      ctx.moveTo(_leftX[0], _leftY[0]);
-      for (let s = 1; s <= steps; s++) ctx.lineTo(_leftX[s], _leftY[s]);
-      for (let s = steps; s >= 0; s--) ctx.lineTo(_rightX[s], _rightY[s]);
+      ctx.moveTo(_spineX[0] + (_leftX[0] - _spineX[0]) * 1.8, _spineY[0] + (_leftY[0] - _spineY[0]) * 1.8);
+      for (let s = 1; s < steps; s++) {
+        const ax = _spineX[s] + (_leftX[s] - _spineX[s]) * 1.8;
+        const ay = _spineY[s] + (_leftY[s] - _spineY[s]) * 1.8;
+        const nx = _spineX[s + 1] + (_leftX[s + 1] - _spineX[s + 1]) * 1.8;
+        const ny = _spineY[s + 1] + (_leftY[s + 1] - _spineY[s + 1]) * 1.8;
+        ctx.quadraticCurveTo(ax, ay, (ax + nx) * 0.5, (ay + ny) * 0.5);
+      }
+      ctx.lineTo(_spineX[steps], _spineY[steps]);
+      for (let s = steps - 1; s > 0; s--) {
+        const ax = _spineX[s] + (_rightX[s] - _spineX[s]) * 1.8;
+        const ay = _spineY[s] + (_rightY[s] - _spineY[s]) * 1.8;
+        const px = _spineX[s - 1] + (_rightX[s - 1] - _spineX[s - 1]) * 1.8;
+        const py = _spineY[s - 1] + (_rightY[s - 1] - _spineY[s - 1]) * 1.8;
+        ctx.quadraticCurveTo(ax, ay, (ax + px) * 0.5, (ay + py) * 0.5);
+      }
       ctx.closePath();
-      const bodyGrad = ctx.createLinearGradient(ox, oy, _spineX[steps], _spineY[steps]);
-      bodyGrad.addColorStop(0.0, "rgba(6, 5, 11, 0.95)");
-      bodyGrad.addColorStop(0.72, "rgba(14, 12, 24, 0.84)");
-      bodyGrad.addColorStop(1.0, "rgba(196, 181, 253, 0.0)");
-      ctx.fillStyle = bodyGrad;
+      ctx.fillStyle = ti % 3 === 0 ? "rgba(182, 168, 248, 0.05)" : "rgba(128, 108, 214, 0.055)";
       ctx.fill();
 
-      // Whisper-thin luminous rim catchlight along upper/inner edge
-      const litX = tr.side > 0 ? _leftX : _rightX;
-      const litY = tr.side > 0 ? _leftY : _rightY;
+      // Smooth tapered obsidian-violet ink wisp (razor-fine tip dissolving into void)
       ctx.beginPath();
-      ctx.moveTo(litX[0], litY[0]);
-      for (let s = 1; s <= steps; s++) ctx.lineTo(litX[s], litY[s]);
-      const rimGrad = ctx.createLinearGradient(ox, oy, _spineX[steps], _spineY[steps]);
-      rimGrad.addColorStop(0.0, "rgba(196, 181, 253, 0.0)");
-      rimGrad.addColorStop(0.32, "rgba(196, 181, 253, 0.24)");
-      rimGrad.addColorStop(0.75, "rgba(231, 246, 59, 0.16)");
-      rimGrad.addColorStop(1.0, "rgba(231, 246, 59, 0.0)");
-      ctx.strokeStyle = rimGrad;
-      ctx.lineWidth = Math.max(0.8, 0.95 * f.dpr);
-      ctx.stroke();
+      ctx.moveTo(_leftX[0], _leftY[0]);
+      traceSmooth(ctx, _leftX, _leftY, steps, false);
+      traceSmooth(ctx, _rightX, _rightY, steps, true);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(14, 12, 26, 0.72)";
+      ctx.fill();
+
+      // Whisper-fine tapered inner core wisp (fades cleanly to razor point)
+      ctx.beginPath();
+      ctx.moveTo(_spineX[0] + (_leftX[0] - _spineX[0]) * 0.22, _spineY[0] + (_leftY[0] - _spineY[0]) * 0.22);
+      for (let s = 1; s < steps; s++) {
+        const ax = _spineX[s] + (_leftX[s] - _spineX[s]) * 0.22;
+        const ay = _spineY[s] + (_leftY[s] - _spineY[s]) * 0.22;
+        const nx = _spineX[s + 1] + (_leftX[s + 1] - _spineX[s + 1]) * 0.22;
+        const ny = _spineY[s + 1] + (_leftY[s + 1] - _spineY[s + 1]) * 0.22;
+        ctx.quadraticCurveTo(ax, ay, (ax + nx) * 0.5, (ay + ny) * 0.5);
+      }
+      ctx.lineTo(_spineX[steps], _spineY[steps]);
+      for (let s = steps - 1; s > 0; s--) {
+        const ax = _spineX[s] + (_rightX[s] - _spineX[s]) * 0.22;
+        const ay = _spineY[s] + (_rightY[s] - _spineY[s]) * 0.22;
+        const px = _spineX[s - 1] + (_rightX[s - 1] - _spineX[s - 1]) * 0.22;
+        const py = _spineY[s - 1] + (_rightY[s - 1] - _spineY[s - 1]) * 0.22;
+        ctx.quadraticCurveTo(ax, ay, (ax + px) * 0.5, (ay + py) * 0.5);
+      }
+      ctx.closePath();
+      ctx.fillStyle = ti % 2 === 0 ? "rgba(196, 181, 253, 0.09)" : "rgba(231, 246, 59, 0.06)";
+      ctx.fill();
     }
     ctx.restore();
   }
@@ -581,12 +613,60 @@
     ctx.restore();
 
     // Seamless bottom & side dissolution into pure #000000 (eliminates any bottom cutoff seam!)
-    const bottomMelt = ctx.createLinearGradient(bx, by + 0.52 * S, bx, by + 0.78 * S);
+    const bottomMelt = ctx.createLinearGradient(bx, by + 0.52 * S, bx, by + 0.80 * S);
     bottomMelt.addColorStop(0.0, "rgba(0, 0, 0, 0.0)");
-    bottomMelt.addColorStop(0.65, "rgba(0, 0, 0, 0.76)");
+    bottomMelt.addColorStop(0.68, "rgba(0, 0, 0, 0.72)");
     bottomMelt.addColorStop(1.0, "rgba(0, 0, 0, 1.0)");
     ctx.fillStyle = bottomMelt;
     ctx.fillRect(bx - 0.45 * S, by + 0.50 * S, 0.90 * S, 0.56 * S);
+    ctx.restore();
+
+    // Reaching foreshortened forearm emerging organically from the entity's
+    // right flank into the cupped hand wrist (feathered with baked-once blur so
+    // it melts seamlessly into the dark torso with zero hard crescent edge).
+    ctx.save();
+    ctx.filter = `blur(${Math.round(14 * f.dpr)}px)`;
+    ctx.beginPath();
+    ctx.moveTo(bx - 0.240 * S, by + 0.560 * S);
+    ctx.bezierCurveTo(
+      bx - 0.190 * S, by + 0.675 * S,
+      bx - 0.095 * S, by + 0.725 * S,
+      bx - 0.010 * S, by + 0.750 * S
+    );
+    ctx.lineTo(bx + 0.035 * S, by + 0.775 * S);
+    ctx.bezierCurveTo(
+      bx - 0.075 * S, by + 0.805 * S,
+      bx - 0.215 * S, by + 0.785 * S,
+      bx - 0.295 * S, by + 0.655 * S
+    );
+    ctx.closePath();
+    const armGrad = ctx.createLinearGradient(bx - 0.26 * S, by + 0.60 * S, bx + 0.02 * S, by + 0.76 * S);
+    armGrad.addColorStop(0.0, "rgba(130, 112, 210, 0.04)");
+    armGrad.addColorStop(0.45, "rgba(165, 148, 240, 0.14)");
+    armGrad.addColorStop(0.88, "rgba(206, 194, 255, 0.24)");
+    armGrad.addColorStop(1.0, "rgba(231, 246, 59, 0.08)");
+    ctx.fillStyle = armGrad;
+    ctx.fill();
+    ctx.restore();
+
+    // Soft upper-forearm catchlight guiding the eye from shoulder into wrist
+    ctx.save();
+    ctx.filter = `blur(${Math.round(5 * f.dpr)}px)`;
+    ctx.beginPath();
+    ctx.moveTo(bx - 0.235 * S, by + 0.565 * S);
+    ctx.bezierCurveTo(
+      bx - 0.185 * S, by + 0.678 * S,
+      bx - 0.095 * S, by + 0.730 * S,
+      bx - 0.010 * S, by + 0.758 * S
+    );
+    const armRim = ctx.createLinearGradient(bx - 0.235 * S, by + 0.565 * S, bx - 0.01 * S, by + 0.758 * S);
+    armRim.addColorStop(0.0, "rgba(196, 181, 253, 0.0)");
+    armRim.addColorStop(0.50, "rgba(196, 181, 253, 0.16)");
+    armRim.addColorStop(0.88, "rgba(224, 214, 255, 0.24)");
+    armRim.addColorStop(1.0, "rgba(231, 246, 59, 0.0)");
+    ctx.strokeStyle = armRim;
+    ctx.lineWidth = Math.max(2.0, 3.0 * f.dpr);
+    ctx.stroke();
     ctx.restore();
 
     // Fill Head with pure obsidian core + directional Orb under-chin chiaroscuro shading (NO vector outline!)
@@ -769,6 +849,38 @@
       ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
       ctx.beginPath();
       ctx.arc(px, py, sz, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Luminous dust bridge dissolving the reaching forearm into the 3D hand wrist
+    for (let i = 0; i < 240; i++) {
+      const u = i / 240;
+      const spread = (Math.sin(i * 12.9898) * 43758.5453) % 1;
+      const spread2 = (Math.sin(i * 78.233) * 19341.123) % 1;
+      const jitter = (spread - Math.floor(spread)) - 0.5;
+      const jitter2 = (spread2 - Math.floor(spread2)) - 0.5;
+      const t1 = 1 - u;
+      // Cubic bezier along the reaching forearm from shoulder -> wrist
+      const x =
+        t1 * t1 * t1 * (bx - 0.250 * S) +
+        3 * t1 * t1 * u * (bx - 0.215 * S) +
+        3 * t1 * u * u * (bx - 0.105 * S) +
+        u * u * u * (bx - 0.005 * S) +
+        jitter * (0.048 + u * 0.032) * S;
+      const y =
+        t1 * t1 * t1 * (by + 0.600 * S) +
+        3 * t1 * t1 * u * (by + 0.735 * S) +
+        3 * t1 * u * u * (by + 0.775 * S) +
+        u * u * u * (by + 0.785 * S) +
+        jitter2 * (0.042 - u * 0.010) * S;
+      const alpha = (0.06 + u * 0.26) * (1 - Math.abs(jitter) * 1.4);
+      if (alpha <= 0.02) continue;
+      const sz = (0.65 + u * 0.85) * f.dpr;
+      const r = Math.round(182 + u * 54);
+      const g = Math.round(170 + u * 64);
+      const b = 255;
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(x, y, sz, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
@@ -1074,15 +1186,17 @@
     hoverTiltX += (targetHoverX - hoverTiltX) * 0.08;
     hoverTiltY += (targetHoverY - hoverTiltY) * 0.08;
     if (!dragging) {
-      if (Math.abs(velYaw) > 0.0001 || Math.abs(velPitch) > 0.0001) {
-        targetOrbitYaw = clampYaw(targetOrbitYaw + velYaw);
-        targetOrbitPitch = clampPitch(targetOrbitPitch + velPitch);
-        velYaw *= 0.88;
-        velPitch *= 0.86;
-      }
+      targetOrbitYaw = 0.0;
+      targetOrbitPitch = 0.0;
+      velYaw = 0.0;
+      velPitch = 0.0;
+      dragX *= 0.90;
+      dragY *= 0.90;
+      if (Math.abs(dragX) < 0.0005) dragX = 0.0;
+      if (Math.abs(dragY) < 0.0005) dragY = 0.0;
     }
-    orbitYaw += (targetOrbitYaw - orbitYaw) * 0.14;
-    orbitPitch += (targetOrbitPitch - orbitPitch) * 0.14;
+    orbitYaw += (targetOrbitYaw - orbitYaw) * (dragging ? 0.22 : 0.10);
+    orbitPitch += (targetOrbitPitch - orbitPitch) * (dragging ? 0.22 : 0.10);
     return {
       camYaw: clampYaw(orbitYaw + hoverTiltX),
       camPitch: clampPitch(orbitPitch + hoverTiltY),
@@ -1162,7 +1276,13 @@
     canvas.setPointerCapture(e.pointerId);
   });
 
-  const endDrag = () => { dragging = false; };
+  const endDrag = () => {
+    dragging = false;
+    targetOrbitYaw = 0.0;
+    targetOrbitPitch = 0.0;
+    velYaw = 0.0;
+    velPitch = 0.0;
+  };
   canvas.addEventListener("pointerup", endDrag);
   canvas.addEventListener("pointercancel", endDrag);
 
@@ -1318,7 +1438,7 @@
         vec3 shadowViolet = vec3(0.30, 0.24, 0.56);
         vec3 acidGold = vec3(0.92, 0.97, 0.30);
 
-        float wristFade = smoothstep(-0.18, 0.18, aPos.z);
+        float wristFade = smoothstep(-0.28, 0.14, aPos.z);
 
         vec3 baseCol = mix(shadowViolet, lavender, clamp(frontFill * 0.48 + pentaLit * 0.85, 0.0, 1.0));
         baseCol = mix(baseCol, iceWhite, clamp(pentaLit * 0.88 + fresnel * 0.44, 0.0, 1.0));
@@ -1473,8 +1593,12 @@
     const handMetaBuf = gl.createBuffer();
 
     const PENTA_STEP = 2;
+    const RIBBON_STEP = 2;
+    const MOTE_STEP = 2;
     const pentaFallbackCount = Math.ceil(PENTA_SAMPLES.length / PENTA_STEP);
-    const totalPentaPts = pentaFallbackCount + RIBBON_COUNT + MOTE_COUNT;
+    const ribbonFallbackCount = Math.ceil(RIBBON_COUNT / RIBBON_STEP);
+    const moteFallbackCount = Math.ceil(MOTE_COUNT / MOTE_STEP);
+    const totalPentaPts = pentaFallbackCount + ribbonFallbackCount + moteFallbackCount;
     const pentaPosArr = new Float32Array(totalPentaPts * 3);
     const pentaColArr = new Float32Array(totalPentaPts * 4);
     const pentaSizeArr = new Float32Array(totalPentaPts);
@@ -1692,7 +1816,7 @@
         pi++;
       }
 
-      for (let i = 0; i < RIBBON_COUNT; i++) {
+      for (let i = 0; i < RIBBON_COUNT; i += RIBBON_STEP) {
         const r = RIBBONS[i];
         const ang = r.theta + t * r.speed;
         const rad = r.radius + Math.sin(ang * 3.0 + t * 1.4) * 0.024;
@@ -1742,7 +1866,7 @@
         pi++;
       }
 
-      for (let i = 0; i < MOTE_COUNT; i++) {
+      for (let i = 0; i < MOTE_COUNT; i += MOTE_STEP) {
         const m = MOTES[i];
         const prog = (t * m.speed + m.offset) % 1.0;
         const ang = m.angle + prog * 1.9 + t * 0.18;
@@ -1977,7 +2101,7 @@
       .requestAdapter({ powerPreference: "high-performance" })
       .then((adapter) => {
         if (!adapter) throw new Error("No suitable WebGPU adapter");
-        return import("./gpu-scene.js");
+        return import("./gpu-scene.js?v=3");
       })
       .then(({ createGpuScene }) =>
         createGpuScene({

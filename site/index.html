@@ -9,7 +9,7 @@
     <title>Morpheus | Terminal-First Control Plane for Every Coding Harness</title>
     <meta
       name="description"
-      content="One fast native Rust terminal UI (~11 MB, zero Electron, zero telemetry) absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, with built-in 4-tool loop, cross-harness MCP/skills, and terminal Git safety."
+      content="One fast native Rust terminal UI (~11 MB, zero Electron, local-first) absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, with built-in 4-tool loop, cross-harness MCP/skills, and terminal Git safety."
     />
     <link rel="canonical" href="https://getmorpheus.dev/" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -20,7 +20,7 @@
     <meta property="og:title" content="Morpheus | Terminal-First Control Plane for Every Coding Harness" />
     <meta
       property="og:description"
-      content="Fast single-binary Rust TUI and scriptable CLI absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix. Zero Electron, zero telemetry, built-in /diff, /undo, /worktree, /mcp, and /skills."
+      content="Fast single-binary Rust TUI and scriptable CLI absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix. Zero Electron, local-first, built-in /diff, /undo, /worktree, /mcp, and /skills."
     />
     <meta property="og:url" content="https://getmorpheus.dev/" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -38,7 +38,7 @@
       rel="stylesheet"
     />
 
-    <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./styles.css?v=4" />
 
     <script type="application/ld+json">
       {
@@ -81,7 +81,7 @@
 
         <span class="hud-status">
           <span class="hud-dot" aria-hidden="true"></span>
-          <span>Native Rust &middot; 0 telemetry</span>
+          <span>Native Rust &middot; Local-first</span>
         </span>
 
         <span class="hud-divider hud-hide-sm" aria-hidden="true"></span>
@@ -137,7 +137,7 @@
                 <i aria-hidden="true"></i>
                 Rust TUI &middot; ~11 MB
               </span>
-              <span class="meta-spec">0 Electron &middot; 0 telemetry &middot; &#x221E; harnesses</span>
+              <span class="meta-spec">0 Electron &middot; Local-first &middot; &#x221E; harnesses</span>
             </div>
 
             <h1 class="hero-statement">
@@ -193,7 +193,7 @@
             </div>
 
             <div class="hero-controls">
-              <span class="control-hint">Drag to shift vantage &middot; Double-click to reset</span>
+              <span class="control-hint">Drag to shift vantage</span>
               <button type="button" class="motion-btn" id="sculpture-toggle">Pause</button>
             </div>
           </div>
@@ -210,7 +210,7 @@
             </h2>
             <p class="sec-lead">
               Built for engineers who live in <code>tmux</code>, Neovim, SSH, and NixOS. One ~11 MB
-              binary boots in ~3.6 ms with zero Electron and zero telemetry, absorbing Claude Code,
+              binary boots in ~3.6 ms with zero Electron and zero daemon bloat, absorbing Claude Code,
               Codex, Antigravity, Pi, OpenCode, and Reasonix alongside a standalone 4-tool loop.
             </p>
           </div>
@@ -296,8 +296,8 @@
               <dd class="footprint-val">0</dd>
             </div>
             <div class="footprint-cell">
-              <dt class="footprint-label">Telemetry</dt>
-              <dd class="footprint-val">0</dd>
+              <dt class="footprint-label">License</dt>
+              <dd class="footprint-val">MIT</dd>
             </div>
           </dl>
         </div>
@@ -635,6 +635,6 @@
       </div>
     </footer>
 
-    <script type="module" src="./app.js"></script>
+    <script type="module" src="./app.js?v=4"></script>
   </body>
 </html>

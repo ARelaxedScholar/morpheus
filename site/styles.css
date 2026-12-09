@@ -580,7 +580,7 @@ input:focus-visible,
    EDITORIAL SECTIONS (HAIRLINE ARCHITECTURE)
    ========================================================================== */
 .editorial-section {
-  padding-block: clamp(4.5rem, 9vw, 8rem);
+  padding-block: clamp(3.2rem, 6vw, 5.4rem);
   border-block-start: 1px solid var(--hairline);
   background: var(--bg);
 }
@@ -636,13 +636,13 @@ input:focus-visible,
   border-radius: 4px;
 }
 
-/* Scroll-driven compositor reveals (progressive enhancement per modern-web-guidance) */
+/* Subtle scroll-driven reveal that stays visible during fast scrolling (no blank gaps) */
 @media (prefers-reduced-motion: no-preference) {
   @supports ((animation-timeline: view()) and (animation-range: entry)) {
     @keyframes rise-in {
       from {
-        opacity: 0.12;
-        translate: 0 18px;
+        opacity: 0.72;
+        translate: 0 8px;
       }
       to {
         opacity: 1;
@@ -653,7 +653,7 @@ input:focus-visible,
     .reveal {
       animation: rise-in auto linear both;
       animation-timeline: view();
-      animation-range: entry 0% cover 24%;
+      animation-range: entry 0% entry 60%;
     }
   }
 }
