@@ -27,11 +27,15 @@ pub mod providers;
 pub mod sessions;
 pub mod tools;
 
-pub use acp::{run_acp_prompt, AcpEvent, AcpRunResult, AcpSession};
+pub use acp::{
+    run_acp_logout, run_acp_prompt, AcpCancelHandle, AcpEvent, AcpPermissionAnswer,
+    AcpPermissionOption, AcpPermissionRequest, AcpRunResult, AcpSession,
+};
 pub use adapters::{
-    adapter_for, harness_names, harness_spec, CallContext, HarnessSpec, NativeCli,
-    NativeCliPreview, NativeCliResult, NativeCliSpec, ObservedResponse, ShapedRequest, WireOverlay,
-    HARNESS_REGISTRY, RECEIPT_ELISION_THRESHOLD_BYTES,
+    adapter_for, acp_permission_args, cli_permission_args, harness_names, harness_spec, CallContext,
+    HarnessSpec, NativeCli, NativeCliPreview, NativeCliResult, NativeCliSpec, ObservedResponse,
+    PermissionPosture, ShapedRequest, WireOverlay, HARNESS_REGISTRY,
+    RECEIPT_ELISION_THRESHOLD_BYTES,
 };
 pub use barricade::{BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
 pub use engine::MorpheusEngine;
@@ -49,21 +53,25 @@ pub use models::{
     infer_model_tier, resolve_model_tier, DiscoveredModel,
 };
 pub use plugins::{
-    active_plugin_tools, discover_plugins, invoke_plugin_json, notify_hooks, plugin_tool_active,
-    run_plugin_verifier, PluginFilterChain, PluginHookResult, PluginKind, PluginManifest,
-    DEFAULT_PLUGIN_TIMEOUT_MS, MAX_PLUGIN_TIMEOUT_MS,
+    active_plugin_tools, discover_plugins, discover_plugins_for_profile, invoke_plugin_json,
+    notify_hooks, plugin_tool_active, run_plugin_verifier, PluginFilterChain, PluginHookResult,
+    PluginKind, PluginManifest, DEFAULT_PLUGIN_TIMEOUT_MS, MAX_PLUGIN_TIMEOUT_MS,
 };
 pub use profiles::{
     default_profiles, find_profile, load_profile, load_profiles, write_default_profiles,
     PolicyConfig, RoleProfile,
 };
 pub use providers::{
-    detect_image_media_type, encode_base64, image_extension_for_mime, ContentBlock, ImagePart,
-    Message, MessageRole, MAX_IMAGE_ATTACHMENT_BYTES,
+    decode_base64, detect_image_media_type, encode_base64, image_extension_for_mime, ContentBlock,
+    ImagePart, Message, MessageRole, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 pub use sessions::{
-    discover_resumable_sessions, discover_resumable_sessions_streaming, extract_verbatim_intent,
-    resume_foreign_session, ResumableSession, SessionSource,
+    append_morpheus_transcript_turn, append_morpheus_transcript_turn_rich,
+    discover_resumable_sessions, discover_resumable_sessions_streaming,
+    extract_conversation_preview, extract_conversation_replay, extract_verbatim_intent,
+    morpheus_transcript_path, resume_foreign_session, ConversationPreview, ConversationReplay,
+    PreviewMessage, PreviewRole, ReplayToolCall, ResumableSession, SessionSource,
+    HANDOFF_MAX_USER_MESSAGES,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};
