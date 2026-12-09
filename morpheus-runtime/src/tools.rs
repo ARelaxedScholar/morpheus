@@ -489,6 +489,22 @@ impl<'a> ToolExecutor<'a> {
                 "path {raw:?} escapes the workspace root"
             )));
         }
+        // Check symlinks on the deepest existing ancestor (or the path itself)
+        // so symlinked directories/files inside the workspace cannot escape root.
+        let mut check = normalized.as_path();
+        while !check.exists() {
+            match check.parent() {
+                Some(parent) => check = parent,
+                None => break,
+            }
+        }
+        if let Ok(canonical) = std::fs::canonicalize(check) {
+            if !canonical.starts_with(&self.root) {
+                return Err(RuntimeError::Tool(format!(
+                    "path {raw:?} resolves outside the workspace root"
+                )));
+            }
+        }
         Ok(normalized)
     }
 
@@ -570,20 +586,24 @@ impl<'a> ToolExecutor<'a> {
             return Err(RuntimeError::Tool("old_string must not be empty".into()));
         }
         let text = std::fs::read_to_string(&path)?;
-        let matches = text.matches(old).count();
-        if matches == 0 {
+        let Some(first_pos) = text.find(old) else {
             return Err(RuntimeError::Tool(format!(
                 "old_string not found in {}",
                 display_relative(&self.root, &path)
             )));
-        }
-        if matches > 1 {
+        };
+        let rest_start = first_pos + old.len();
+        if text[rest_start..].contains(old) {
+            let matches = 1 + text[rest_start..].matches(old).count();
             return Err(RuntimeError::Tool(format!(
                 "old_string occurs {matches} times in {}; make the match unique",
                 display_relative(&self.root, &path)
             )));
         }
-        let updated = text.replacen(old, new, 1);
+        let mut updated = String::with_capacity(text.len() - old.len() + new.len());
+        updated.push_str(&text[..first_pos]);
+        updated.push_str(new);
+        updated.push_str(&text[rest_start..]);
         std::fs::write(&path, updated.as_bytes())?;
         Ok((
             format!(
@@ -634,6 +654,7 @@ impl<'a> ToolExecutor<'a> {
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut timed_out = false;
+        let mut poll_ms = 1u64;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
@@ -643,7 +664,8 @@ impl<'a> ToolExecutor<'a> {
                         let _ = child.kill();
                         break child.wait().ok();
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(poll_ms));
+                    poll_ms = (poll_ms * 2).min(10);
                 }
                 Err(error) => {
                     let _ = child.kill();
@@ -755,9 +777,24 @@ fn optional_u64(input: &Value, key: &str) -> Result<Option<u64>> {
     }
 }
 
+/// Drain a child stream while capping buffered bytes slightly above
+/// `MAX_TOOL_OUTPUT_BYTES` so a runaway command (e.g. `yes`) can never OOM
+/// Morpheus while still draining the pipe so the child never stalls.
 fn drain(mut handle: impl Read) -> Vec<u8> {
+    const CAP: usize = MAX_TOOL_OUTPUT_BYTES + 1024;
     let mut bytes = Vec::new();
-    let _ = handle.read_to_end(&mut bytes);
+    let mut chunk = [0u8; 8192];
+    loop {
+        match handle.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if bytes.len() < CAP {
+                    let take = (CAP - bytes.len()).min(n);
+                    bytes.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
     bytes
 }
 
@@ -1028,6 +1065,40 @@ mod tests {
         ));
         assert!(bad.is_error);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_outside_workspace_is_rejected() {
+        let dir = crate::test_support::temp_dir("tools-symlink-ws");
+        let outside = crate::test_support::temp_dir("tools-symlink-out");
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("escape_link")).unwrap();
+
+        let memory = MemoryStore::open(&dir).unwrap();
+        let tools = active_tools(
+            grant(0b11, 10),
+            axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
+        );
+        let executor = ToolExecutor::new(&dir, &memory, tools);
+
+        let read_out = executor.execute(&ToolCall::new(
+            "s1",
+            "read",
+            json!({"path": "escape_link/secret.txt"}),
+        ));
+        assert!(read_out.is_error, "symlink read escape should fail: {}", read_out.content);
+
+        let write_out = executor.execute(&ToolCall::new(
+            "s2",
+            "write",
+            json!({"path": "escape_link/pwn.txt", "content": "nope"}),
+        ));
+        assert!(write_out.is_error, "symlink write escape should fail: {}", write_out.content);
+        assert!(!outside.join("pwn.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

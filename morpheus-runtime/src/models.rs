@@ -80,24 +80,43 @@ pub fn infer_model_tier(model_id: &str) -> ModelTier {
 /// model id — exact (`deepseek-v4-flash`) or harness-qualified
 /// (`pi/deepseek/deepseek-v4-flash`) — to `"frontier"` or `"lower"`. When no
 /// explicit key matches, [`infer_model_tier`] decides.
-pub fn resolve_model_tier(model_id: &str, workspace_dir: Option<&Path>) -> ModelTier {
-    if let Some(workspace) = workspace_dir {
-        let path = workspace.join(".morpheus").join("tiers.toml");
-        if let Some(table) = load_tier_table(&path) {
-            if let Some(tier) = explicit_tier(&table, model_id) {
-                return tier;
-            }
+fn resolve_model_tier_with_tables(
+    model_id: &str,
+    harness: Option<&str>,
+    workspace_table: Option<&toml::Table>,
+    home_table: Option<&toml::Table>,
+) -> ModelTier {
+    if let Some(table) = workspace_table {
+        if let Some(tier) = explicit_tier_for(table, model_id, harness) {
+            return tier;
         }
     }
-    if let Some(home) = home_dir() {
-        let path = home.join(".config").join("morpheus").join("tiers.toml");
-        if let Some(table) = load_tier_table(&path) {
-            if let Some(tier) = explicit_tier(&table, model_id) {
-                return tier;
-            }
+    if let Some(table) = home_table {
+        if let Some(tier) = explicit_tier_for(table, model_id, harness) {
+            return tier;
         }
     }
     infer_model_tier(model_id)
+}
+
+fn load_tier_tables(workspace_dir: Option<&Path>) -> (Option<toml::Table>, Option<toml::Table>) {
+    let workspace_table = workspace_dir
+        .map(|workspace| workspace.join(".morpheus").join("tiers.toml"))
+        .and_then(|path| load_tier_table(&path));
+    let home_table = home_dir()
+        .map(|home| home.join(".config").join("morpheus").join("tiers.toml"))
+        .and_then(|path| load_tier_table(&path));
+    (workspace_table, home_table)
+}
+
+pub fn resolve_model_tier(model_id: &str, workspace_dir: Option<&Path>) -> ModelTier {
+    let (workspace_table, home_table) = load_tier_tables(workspace_dir);
+    resolve_model_tier_with_tables(
+        model_id,
+        None,
+        workspace_table.as_ref(),
+        home_table.as_ref(),
+    )
 }
 
 fn load_tier_table(path: &Path) -> Option<toml::Table> {
@@ -105,23 +124,39 @@ fn load_tier_table(path: &Path) -> Option<toml::Table> {
     toml::from_str::<toml::Table>(&text).ok()
 }
 
-/// A `harness/model` key matches when the harness prefix precedes the exact
-/// model id; anything else must match exactly. Unknown tier labels are ignored.
-fn explicit_tier(table: &toml::Table, model_id: &str) -> Option<ModelTier> {
-    table
-        .iter()
-        .find(|(key, _)| {
-            key.as_str() == model_id
-                || key
-                    .strip_suffix(model_id)
-                    .is_some_and(|prefix| prefix.ends_with('/'))
-        })
-        .and_then(|(_, value)| value.as_str())
+fn parse_tier_value(value: &toml::Value) -> Option<ModelTier> {
+    value
+        .as_str()
         .and_then(|label| match label.trim().to_ascii_lowercase().as_str() {
             "frontier" => Some(ModelTier::Frontier),
             "lower" => Some(ModelTier::Lower),
             _ => None,
         })
+}
+
+/// Prefer harness-qualified `harness/model`, then exact `model_id`, then any
+/// `*/model_id` suffix match (legacy compatibility). Unknown tier labels are ignored.
+fn explicit_tier_for(
+    table: &toml::Table,
+    model_id: &str,
+    harness: Option<&str>,
+) -> Option<ModelTier> {
+    if let Some(h) = harness {
+        let qualified = format!("{h}/{model_id}");
+        if let Some(tier) = table.get(&qualified).and_then(parse_tier_value) {
+            return Some(tier);
+        }
+    }
+    if let Some(tier) = table.get(model_id).and_then(parse_tier_value) {
+        return Some(tier);
+    }
+    table
+        .iter()
+        .find(|(key, _)| {
+            key.strip_suffix(model_id)
+                .is_some_and(|prefix| prefix.ends_with('/'))
+        })
+        .and_then(|(_, value)| parse_tier_value(value))
 }
 
 /// Discover the models a harness exposes, normalizing aliases to their
@@ -146,7 +181,7 @@ pub fn discover_models_for_harness_in(
         .map(|spec| spec.name)
         .unwrap_or(harness);
     let mut models = match canonical {
-        "reasonix" => discover_reasonix(),
+        "reasonix" => discover_reasonix(workspace_dir),
         "pi" => discover_pi(),
         "opencode" => discover_opencode(),
         "claude" => curated(
@@ -172,8 +207,18 @@ pub fn discover_models_for_harness_in(
         "morpheus" => morpheus_models(),
         _ => Vec::new(),
     };
-    for model in &mut models {
-        model.tier = resolve_model_tier(&model.id, workspace_dir);
+    if !models.is_empty() {
+        let (workspace_table, home_table) = load_tier_tables(workspace_dir);
+        if workspace_table.is_some() || home_table.is_some() {
+            for model in &mut models {
+                model.tier = resolve_model_tier_with_tables(
+                    &model.id,
+                    Some(canonical),
+                    workspace_table.as_ref(),
+                    home_table.as_ref(),
+                );
+            }
+        }
     }
     models
 }
@@ -224,8 +269,14 @@ fn read_config(path: &Path) -> Option<String> {
 // reasonix
 // ---------------------------------------------------------------------------
 
-fn discover_reasonix() -> Vec<DiscoveredModel> {
-    let mut candidates = vec![(PathBuf::from("reasonix.toml"), "reasonix.toml".to_string())];
+fn discover_reasonix(workspace_dir: Option<&Path>) -> Vec<DiscoveredModel> {
+    let mut candidates = Vec::new();
+    if let Some(ws) = workspace_dir {
+        let path = ws.join("reasonix.toml");
+        candidates.push((path.clone(), path.display().to_string()));
+    } else {
+        candidates.push((PathBuf::from("reasonix.toml"), "reasonix.toml".to_string()));
+    }
     if let Some(home) = home_dir() {
         let path = home.join(".config/reasonix/config.toml");
         candidates.push((path.clone(), path.display().to_string()));

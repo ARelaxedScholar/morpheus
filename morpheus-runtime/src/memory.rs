@@ -4,9 +4,30 @@
 use crate::error::{Result, RuntimeError};
 use crate::hash::{parse_handle, sha256_hex};
 use morpheus_core::{DefaultMarkPolicy, MarkPolicy, MarkState};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!(".{name}.tmp.{pid}.{seq}"));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
 
 /// A bound, content-addressed receipt handle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +112,7 @@ impl MemoryStore {
         let sha256 = sha256_hex(bytes);
         let path = self.handles_dir().join(format!("{sha256}.blob"));
         if !path.exists() {
-            std::fs::write(&path, bytes)?;
+            atomic_write_file(&path, bytes)?;
         }
         Ok(ReceiptHandle {
             handle: format!("sha256:{sha256}"),
@@ -103,12 +124,13 @@ impl MemoryStore {
     /// Retrieve a receipt by handle, verifying the content hash.
     pub fn read_handle(&self, handle: &str) -> Result<Vec<u8>> {
         let hex = parse_handle(handle)
-            .ok_or_else(|| RuntimeError::Memory(format!("invalid handle: {handle}")))?;
+            .ok_or_else(|| RuntimeError::Memory(format!("invalid handle: {handle}")))?
+            .to_ascii_lowercase();
         let path = self.handles_dir().join(format!("{hex}.blob"));
         let bytes = std::fs::read(&path)
             .map_err(|e| RuntimeError::Memory(format!("handle {handle} not readable: {e}")))?;
         let observed = sha256_hex(&bytes);
-        if observed != hex.to_ascii_lowercase() {
+        if observed != hex {
             return Err(RuntimeError::Memory(format!(
                 "handle {handle} content hash mismatch: {observed}"
             )));
@@ -118,7 +140,11 @@ impl MemoryStore {
 
     pub fn has_handle(&self, handle: &str) -> bool {
         parse_handle(handle)
-            .map(|hex| self.handles_dir().join(format!("{hex}.blob")).is_file())
+            .map(|hex| {
+                self.handles_dir()
+                    .join(format!("{}.blob", hex.to_ascii_lowercase()))
+                    .is_file()
+            })
             .unwrap_or(false)
     }
 
@@ -128,9 +154,11 @@ impl MemoryStore {
         if !DefaultMarkPolicy::can_promote(mark_state) {
             return Err(RuntimeError::PromotionRejected(mark_state));
         }
-        let hex = parse_handle(&draft.handle).ok_or_else(|| {
-            RuntimeError::Memory(format!("invalid card handle: {}", draft.handle))
-        })?;
+        let hex = parse_handle(&draft.handle)
+            .ok_or_else(|| {
+                RuntimeError::Memory(format!("invalid card handle: {}", draft.handle))
+            })?
+            .to_ascii_lowercase();
         let blob = self.handles_dir().join(format!("{hex}.blob"));
         let bytes = std::fs::read(&blob).map_err(|e| {
             RuntimeError::Memory(format!(
@@ -139,7 +167,7 @@ impl MemoryStore {
             ))
         })?;
         let observed = sha256_hex(&bytes);
-        if observed != hex.to_ascii_lowercase() {
+        if observed != hex {
             return Err(RuntimeError::Memory(format!(
                 "card artifact {} hash mismatch",
                 draft.handle
@@ -164,7 +192,7 @@ impl MemoryStore {
             body: draft.body,
         };
         let text = render_card(&card);
-        std::fs::write(self.cards_dir().join(format!("{slug}.md")), text)?;
+        atomic_write_file(&self.cards_dir().join(format!("{slug}.md")), text.as_bytes())?;
         Ok(card)
     }
 
@@ -198,53 +226,67 @@ impl MemoryStore {
     /// yield the same rows every time.
     pub fn rebuild_index(&self) -> Result<usize> {
         let index = self.index_path();
-        if let Some(parent) = index.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        for suffix in ["", "-wal", "-shm"] {
-            let path = PathBuf::from(format!("{}{suffix}", index.display()));
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let parent = index.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
 
         let cards = self.list_cards()?;
-        let conn = Connection::open(&index).map_err(sql_err)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = MEMORY;
-             CREATE VIRTUAL TABLE cards_fts USING fts5(
-                 slug UNINDEXED,
-                 scope,
-                 summary,
-                 body,
-                 handle UNINDEXED,
-                 sha256 UNINDEXED,
-                 mark_ref UNINDEXED
-             );",
-        )
-        .map_err(sql_err)?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_index = parent.join(format!(".index.sqlite.tmp.{}.{seq}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_index);
 
-        let tx = conn.unchecked_transaction().map_err(sql_err)?;
-        for card in &cards {
-            tx.execute(
-                "INSERT INTO cards_fts (slug, scope, summary, body, handle, sha256, mark_ref)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    card.slug,
-                    card.scope,
-                    card.summary,
-                    card.body,
-                    card.handle,
-                    card.sha256,
-                    card.mark_ref
-                ],
+        let result = (|| -> Result<usize> {
+            let conn = Connection::open(&tmp_index).map_err(sql_err)?;
+            conn.execute_batch(
+                "PRAGMA journal_mode = MEMORY;
+                 PRAGMA synchronous = OFF;
+                 CREATE VIRTUAL TABLE cards_fts USING fts5(
+                     slug UNINDEXED,
+                     scope,
+                     summary,
+                     body,
+                     handle UNINDEXED,
+                     sha256 UNINDEXED,
+                     mark_ref UNINDEXED
+                 );",
             )
             .map_err(sql_err)?;
+
+            let tx = conn.unchecked_transaction().map_err(sql_err)?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO cards_fts (slug, scope, summary, body, handle, sha256, mark_ref)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )
+                    .map_err(sql_err)?;
+                for card in &cards {
+                    stmt.execute(params![
+                        card.slug,
+                        card.scope,
+                        card.summary,
+                        card.body,
+                        card.handle,
+                        card.sha256,
+                        card.mark_ref
+                    ])
+                    .map_err(sql_err)?;
+                }
+            }
+            tx.commit().map_err(sql_err)?;
+            drop(conn);
+
+            for suffix in ["-wal", "-shm"] {
+                let path = PathBuf::from(format!("{}{suffix}", index.display()));
+                let _ = std::fs::remove_file(path);
+            }
+            std::fs::rename(&tmp_index, &index)?;
+            Ok(cards.len())
+        })();
+
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_index);
         }
-        tx.commit().map_err(sql_err)?;
-        Ok(cards.len())
+        result
     }
 
     /// Search the disposable index. An absent index simply yields no hits.
@@ -260,7 +302,12 @@ impl MemoryStore {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = Connection::open(self.index_path()).map_err(sql_err)?;
+        let conn = Connection::open_with_flags(
+            self.index_path(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(sql_err)?;
+        let _ = conn.busy_timeout(Duration::from_secs(2));
         let mut stmt = conn
             .prepare(
                 "SELECT slug, scope, summary,
@@ -329,16 +376,45 @@ fn sanitize_slug(input: &str) -> String {
 }
 
 fn yaml_quote(value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn yaml_unquote(value: &str) -> String {
     let value = value.trim();
     if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        value[1..value.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
+        let inner = &value[1..value.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     } else {
         value.to_string()
     }
@@ -488,6 +564,37 @@ mod tests {
         assert_eq!(store.rebuild_index().unwrap(), 1);
         assert_eq!(store.search_cards("ownership", 10).unwrap().len(), 1);
         assert!(store.search_cards("absent-term", 10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uppercase_hex_handles_and_multiline_frontmatter_round_trip() {
+        let dir = crate::test_support::temp_dir("memory-uppercase-yaml");
+        let store = MemoryStore::open(&dir).unwrap();
+        let receipt = store.put_receipt(b"case-insensitive-hex").unwrap();
+        let upper_handle = format!(
+            "sha256:{}",
+            receipt.handle.trim_start_matches("sha256:").to_ascii_uppercase()
+        );
+        assert!(store.has_handle(&upper_handle));
+        assert_eq!(store.read_handle(&upper_handle).unwrap(), b"case-insensitive-hex");
+
+        let card = store
+            .promote_card(
+                CardDraft {
+                    slug: Some("multiline-card".into()),
+                    handle: upper_handle,
+                    scope: "morpheus/runtime".into(),
+                    summary: "Line one\nLine two\r\n\"quoted\"".into(),
+                    mark_ref: "mark_0002".into(),
+                    body: "Body text".into(),
+                },
+                MarkState::Marked,
+            )
+            .unwrap();
+        let reread = store.read_card(&card.slug).unwrap();
+        assert_eq!(reread.summary, "Line one\nLine two\r\n\"quoted\"");
+        assert_eq!(reread.body, "Body text");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

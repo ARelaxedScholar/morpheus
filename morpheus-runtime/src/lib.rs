@@ -68,10 +68,10 @@ pub use providers::{
 pub use sessions::{
     append_morpheus_transcript_turn, append_morpheus_transcript_turn_rich,
     discover_resumable_sessions, discover_resumable_sessions_streaming,
-    extract_conversation_preview, extract_conversation_replay, extract_verbatim_intent,
-    morpheus_transcript_path, resume_foreign_session, ConversationPreview, ConversationReplay,
-    PreviewMessage, PreviewRole, ReplayToolCall, ResumableSession, SessionSource,
-    HANDOFF_MAX_USER_MESSAGES,
+    discover_resumable_sessions_streaming_with_cache, extract_conversation_preview,
+    extract_conversation_replay, extract_verbatim_intent, morpheus_transcript_path,
+    resume_foreign_session, ConversationPreview, ConversationReplay, PreviewMessage, PreviewRole,
+    ReplayToolCall, ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};

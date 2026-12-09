@@ -104,11 +104,11 @@ pub fn evaluate_artifact(
     barricade_enabled: bool,
 ) -> Result<BarricadeOutcome> {
     let value = parse_structured(raw);
+    let prose = value.is_none();
     let schema_valid = value
         .as_ref()
         .map(|value| validate_schema(value, schema))
         .unwrap_or(false);
-    let prose = has_raw_prose(raw);
 
     let decision =
         DefaultBarricadePolicy::evaluate_barricade(barricade_enabled, schema_valid, prose);

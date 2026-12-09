@@ -733,17 +733,26 @@ impl<'a> WireOverlay<'a> {
             .and_then(Value::as_str)
             .unwrap_or("receipt")
             .to_string();
-        let Some(content) = object.get(content_key).cloned() else {
+        let Some(content) = object.get(content_key) else {
             return Ok(None);
         };
-        let bytes = match &content {
-            Value::String(text) => text.as_bytes().to_vec(),
-            other => serde_json::to_vec(other)?,
+        let owned_bytes;
+        let bytes: &[u8] = match content {
+            Value::String(text) => {
+                if text.len() < threshold {
+                    return Ok(None);
+                }
+                text.as_bytes()
+            }
+            other => {
+                owned_bytes = serde_json::to_vec(other)?;
+                if owned_bytes.len() < threshold {
+                    return Ok(None);
+                }
+                &owned_bytes
+            }
         };
-        if bytes.len() < threshold {
-            return Ok(None);
-        }
-        let handle = self.memory.put_receipt(&bytes)?;
+        let handle = self.memory.put_receipt(bytes)?;
         let reference = ElidedRef::new(&receipt_id, &handle.handle, handle.bytes);
         object.insert(content_key.to_string(), Value::Null);
         object.insert("elided".into(), Value::Bool(true));
@@ -758,7 +767,12 @@ fn tool_allowed(tool: &Value, mask: u64) -> bool {
     let name = tool
         .get("toolset")
         .and_then(Value::as_str)
-        .or_else(|| tool.get("name").and_then(Value::as_str));
+        .or_else(|| tool.get("name").and_then(Value::as_str))
+        .or_else(|| {
+            tool.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+        });
     match name.and_then(|name| TOOLSETS.iter().position(|candidate| *candidate == name)) {
         Some(idx) => (mask & (1u64 << idx)) != 0,
         // A tool we cannot classify is not attributable to a granted toolset.
@@ -1144,14 +1158,22 @@ impl<'a> NativeCli<'a> {
         let mut child = command
             .spawn()
             .map_err(|e| RuntimeError::Adapter(format!("spawn {}: {e}", spec.name)))?;
-        if stdin_piped {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(prompt.as_bytes())?;
-            }
-        }
+        let stdin_handle = if stdin_piped {
+            child.stdin.take().map(|mut stdin| {
+                let bytes = prompt.as_bytes().to_vec();
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&bytes);
+                })
+            })
+        } else {
+            None
+        };
         let output = child
             .wait_with_output()
             .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?;
+        if let Some(handle) = stdin_handle {
+            let _ = handle.join();
+        }
 
         self.ledger.append(LedgerRow::response_observed(
             ctx.request_id.clone(),
@@ -1283,42 +1305,91 @@ impl<'a> NativeCli<'a> {
         let mut child = command
             .spawn()
             .map_err(|e| RuntimeError::Adapter(format!("spawn {}: {e}", spec.name)))?;
-        if stdin_piped {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(prompt.as_bytes())?;
+
+        // Write piped stdin concurrently so prompts larger than the OS pipe
+        // buffer can never deadlock if the child produces output before EOF.
+        let stdin_handle = if stdin_piped {
+            child.stdin.take().map(|mut stdin| {
+                let bytes = prompt.as_bytes().to_vec();
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&bytes);
+                })
+            })
+        } else {
+            None
+        };
+
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
             }
-        }
+            return Err(RuntimeError::Adapter(format!("{} has no stdout pipe", spec.name)));
+        };
+        let Some(stderr) = child.stderr.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
+            return Err(RuntimeError::Adapter(format!("{} has no stderr pipe", spec.name)));
+        };
 
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| RuntimeError::Adapter(format!("{} has no stdout pipe", spec.name)))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| RuntimeError::Adapter(format!("{} has no stderr pipe", spec.name)))?;
-
-        // Drain stderr concurrently so a chatty harness can never fill the pipe
-        // and deadlock the turn.
+        // Drain stderr concurrently (lossy UTF-8 so non-UTF-8 bytes never stall
+        // the pipe and deadlock the child).
         let stderr_handle = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
             let mut reader = BufReader::new(stderr);
-            let mut text = String::new();
-            let _ = reader.read_to_string(&mut text);
-            text
+            let _ = reader.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
         });
 
         let mut collected = String::new();
-        for line in BufReader::new(stdout).lines() {
-            let line =
-                line.map_err(|e| RuntimeError::Adapter(format!("read {} stdout: {e}", spec.name)))?;
-            on_stdout_line(&line);
-            collected.push_str(&line);
-            collected.push('\n');
+        let mut reader = BufReader::with_capacity(32 * 1024, stdout);
+        let mut raw_line = Vec::with_capacity(4096);
+        let mut read_err = None;
+        loop {
+            raw_line.clear();
+            match reader.read_until(b'\n', &mut raw_line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if raw_line.ends_with(b"\n") {
+                        raw_line.pop();
+                        if raw_line.ends_with(b"\r") {
+                            raw_line.pop();
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&raw_line);
+                    on_stdout_line(&line);
+                    collected.push_str(&line);
+                    collected.push('\n');
+                }
+                Err(e) => {
+                    read_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = read_err {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
+            let _ = stderr_handle.join();
+            return Err(RuntimeError::Adapter(format!(
+                "read {} stdout: {err}",
+                spec.name
+            )));
         }
 
         let status = child
             .wait()
             .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?;
+        if let Some(handle) = stdin_handle {
+            let _ = handle.join();
+        }
         let stderr = stderr_handle.join().unwrap_or_default();
 
         self.ledger.append(LedgerRow::response_observed(

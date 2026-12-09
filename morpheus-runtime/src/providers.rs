@@ -135,10 +135,16 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     }
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let owned_clean;
+    let clean: &[u8] = if input.bytes().any(|b| b.is_ascii_whitespace()) {
+        owned_clean = input
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<u8>>();
+        &owned_clean
+    } else {
+        input.as_bytes()
+    };
     if clean.is_empty() {
         return Some(Vec::new());
     }
@@ -570,9 +576,13 @@ impl ProviderConfig {
 }
 
 fn is_local_url(url: &str) -> bool {
-    url.starts_with("http://localhost")
-        || url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://[::1]")
+    let has_boundary = |prefix: &str| {
+        url.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
+    };
+    has_boundary("http://localhost")
+        || has_boundary("http://127.0.0.1")
+        || has_boundary("http://[::1]")
 }
 
 /// Build a live HTTP provider from a resolved config.
@@ -875,11 +885,22 @@ fn parse_openai_response(value: &Value) -> Result<ProviderResponse> {
         .and_then(|choices| choices.first())
         .ok_or_else(|| RuntimeError::Provider("response has no choices".into()))?;
     let message = choice.get("message").unwrap_or(&Value::Null);
-    let text = message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let text = match message.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let mut joined = String::new();
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    if !joined.is_empty() {
+                        joined.push('\n');
+                    }
+                    joined.push_str(t);
+                }
+            }
+            joined
+        }
+        _ => String::new(),
+    };
     let mut tool_calls = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         for (index, call) in calls.iter().enumerate() {
@@ -984,14 +1005,10 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
                     }
                 }
                 if !message.images.is_empty() {
-                    // Tool results must stay in their own user turn; the
-                    // attached images (plus any text notes) follow as a
-                    // separate image-bearing turn.
-                    flush_tools(&mut messages, &mut pending_tool_results);
-                    messages.push(json!({
-                        "role": "user",
-                        "content": anthropic_content(message)
-                    }));
+                    // Keep tool_result blocks and attached image/text blocks in
+                    // the same user turn so we never emit two consecutive
+                    // `"role": "user"` messages (which Anthropic rejects with HTTP 400).
+                    pending_tool_results.extend(anthropic_content(message));
                 } else if !extra_text.is_empty() {
                     // Preserve evicted visual-anchor notes attached to Tool
                     // messages instead of dropping ContentBlock::Text on the wire.
@@ -1148,12 +1165,15 @@ fn parse_anthropic_response(value: &Value) -> Result<ProviderResponse> {
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_none() {
+        head
+    } else {
+        let mut out = head;
+        out.push('…');
+        out
     }
-    let mut out: String = text.chars().take(max_chars).collect();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]
@@ -1420,5 +1440,29 @@ mod tests {
                 .contains("[evicted image · image/png · handle sha256:abcd]"),
             "Anthropic tool_result wire must retain evicted image anchor: {an_tool}"
         );
+    }
+
+    #[test]
+    fn anthropic_tool_message_with_images_never_emits_consecutive_user_roles() {
+        let tool_msg = Message::tool_results(&[("c1".into(), "ok".into(), false)])
+            .with_images(vec![ImagePart::new("image/png", "Zm9v")]);
+        let mut req = request();
+        req.messages = vec![
+            Message::user_text("look"),
+            Message::assistant_turn("", &[ToolCall::new("c1", "read_handle", json!({}))]),
+            tool_msg,
+        ];
+        let body = anthropic_body(&req);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "tool_result + image must merge into one user turn: {body}");
+        for pair in msgs.windows(2) {
+            assert_ne!(
+                pair[0]["role"], pair[1]["role"],
+                "Anthropic rejects consecutive messages with the same role: {body}"
+            );
+        }
+        let content = msgs[2]["content"].as_array().unwrap();
+        assert!(content.iter().any(|b| b["type"] == "tool_result"));
+        assert!(content.iter().any(|b| b["type"] == "image"));
     }
 }

@@ -222,12 +222,6 @@ fn section_granted(mask: u64, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn tools_tokens(tools: &[ToolDefinition]) -> u64 {
-    serde_json::to_vec(tools)
-        .map(|bytes| estimate_tokens(bytes.len()))
-        .unwrap_or(0)
-}
-
 fn request_bytes(request: &ProviderRequest) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(request)?)
 }
@@ -421,7 +415,12 @@ struct LoopState<'a> {
     full_system: String,
     shaped_system: String,
     active_tools: Vec<ToolDefinition>,
-    expanded_tools: Vec<ToolDefinition>,
+    active_tools_bytes: u64,
+    active_tools_tokens: u64,
+    expanded_tools_bytes: u64,
+    expanded_tools_tokens: u64,
+    shaped_system_json_bytes: u64,
+    full_system_json_bytes: u64,
     executor: ToolExecutor<'a>,
     messages: Vec<Message>,
     pending: PendingElision,
@@ -467,6 +466,20 @@ impl<'a> LoopState<'a> {
                 engine.workspace(),
             ));
         }
+        let active_tools_bytes = serde_json::to_vec(&active)
+            .map(|b| b.len() as u64)
+            .unwrap_or(0);
+        let active_tools_tokens = estimate_tokens(active_tools_bytes as usize);
+        let expanded_tools_bytes = serde_json::to_vec(&expanded_tools)
+            .map(|b| b.len() as u64)
+            .unwrap_or(0);
+        let expanded_tools_tokens = estimate_tokens(expanded_tools_bytes as usize);
+        let shaped_system_json_bytes = serde_json::to_vec(&shaped_system)
+            .map(|b| b.len() as u64)
+            .unwrap_or(0);
+        let full_system_json_bytes = serde_json::to_vec(&full_system)
+            .map(|b| b.len() as u64)
+            .unwrap_or(0);
         Ok(Self {
             engine,
             role: request.role,
@@ -482,7 +495,12 @@ impl<'a> LoopState<'a> {
             full_system,
             shaped_system,
             active_tools: active,
-            expanded_tools,
+            active_tools_bytes,
+            active_tools_tokens,
+            expanded_tools_bytes,
+            expanded_tools_tokens,
+            shaped_system_json_bytes,
+            full_system_json_bytes,
             executor,
             messages: vec![Message::user_text(request.user_prompt).with_images(request.images)],
             pending: PendingElision::empty(),
@@ -510,20 +528,18 @@ impl<'a> LoopState<'a> {
         let shaped_bytes = request_bytes(&request)?;
         let prefix_bytes = shaped_bytes.len() as u64;
         let request_sha256 = sha256_hex(&shaped_bytes);
-        let tools_bytes = serde_json::to_vec(&self.active_tools)
-            .map(|bytes| bytes.len() as u64)
-            .unwrap_or(0);
+        let tools_bytes = self.active_tools_bytes;
 
-        let full_request = ProviderRequest {
-            system: self.full_system.clone(),
-            tools: self.expanded_tools.clone(),
-            ..request.clone()
-        };
-        let full_tokens = estimate_tokens(request_bytes(&full_request)?.len());
-        let tool_strip_tokens = sat_sub(
-            tools_tokens(&self.expanded_tools),
-            tools_tokens(&self.active_tools),
-        );
+        // `full_request` differs from `request` solely in `system` and `tools`,
+        // so its exact serialized length is a pure O(1) delta without cloning
+        // or re-serializing the entire conversation history and images.
+        let full_bytes_len = prefix_bytes
+            .saturating_sub(self.shaped_system_json_bytes)
+            .saturating_add(self.full_system_json_bytes)
+            .saturating_sub(self.active_tools_bytes)
+            .saturating_add(self.expanded_tools_bytes);
+        let full_tokens = estimate_tokens(full_bytes_len as usize);
+        let tool_strip_tokens = sat_sub(self.expanded_tools_tokens, self.active_tools_tokens);
         let prompt_strip_tokens = sat_sub(
             estimate_tokens(self.full_system.len()),
             estimate_tokens(self.shaped_system.len()),
@@ -617,7 +633,11 @@ pub fn run_builtin_loop(
     provider: &dyn Provider,
     sink: &mut dyn EventSink,
 ) -> Result<BuiltinRunResult> {
-    let start_rows = engine.ledger().rows()?.len();
+    let start_seq = engine
+        .ledger()
+        .last_row()?
+        .map(|row| row.seq)
+        .unwrap_or(0);
     let request_id = request.ctx.request_id.clone();
     let mut state = LoopState::new(engine, request)?;
 
@@ -627,23 +647,26 @@ pub fn run_builtin_loop(
             turn,
             remaining_fuel: state.remaining_fuel,
         });
-        // Older screenshots collapse to SHA-256 visual anchors instead of
-        // being re-uploaded on every turn; the newest logical turns stay intact.
-        let img_eviction = evict_stale_images_with_accounting(
-            &mut state.messages,
-            state.engine.memory(),
-            IMAGE_EVICTION_KEEP_RECENT_TURNS,
-            turn,
-        );
-        if img_eviction.evicted > 0 && state.policy.receipts == ReceiptsMode::Handle {
-            state.pending.refs.extend(img_eviction.elided_refs);
-            state.pending.tokens = state
-                .pending
-                .tokens
-                .saturating_add(img_eviction.removed_tokens);
-            state.elided_bytes = state
-                .elided_bytes
-                .saturating_add(img_eviction.elided_bytes);
+        // Older screenshots collapse to SHA-256 visual anchors only when
+        // handle receipts are enabled (so `read_handle` is available to
+        // recover them); the newest logical turns stay inline.
+        if state.policy.receipts == ReceiptsMode::Handle {
+            let img_eviction = evict_stale_images_with_accounting(
+                &mut state.messages,
+                state.engine.memory(),
+                IMAGE_EVICTION_KEEP_RECENT_TURNS,
+                turn,
+            );
+            if img_eviction.evicted > 0 {
+                state.pending.refs.extend(img_eviction.elided_refs);
+                state.pending.tokens = state
+                    .pending
+                    .tokens
+                    .saturating_add(img_eviction.removed_tokens);
+                state.elided_bytes = state
+                    .elided_bytes
+                    .saturating_add(img_eviction.elided_bytes);
+            }
         }
         let plan = state.plan_turn()?;
         let ctx = state.turn_context(turn, &plan);
@@ -698,7 +721,7 @@ pub fn run_builtin_loop(
 
         if response.tool_calls.is_empty() {
             let final_text = finalize(&mut state, turn, &turn_request_id, response.text, sink)?;
-            return finish(&state, request_id, start_rows, final_text);
+            return finish(&state, request_id, start_seq, final_text);
         }
 
         if let Some(unauthorized) = response
@@ -839,11 +862,20 @@ fn finalize(
 fn finish(
     state: &LoopState<'_>,
     request_id: String,
-    start_rows: usize,
+    start_seq: u64,
     final_text: String,
 ) -> Result<BuiltinRunResult> {
-    let rows = state.engine.ledger().rows()?;
-    let ledger_rows = rows.into_iter().skip(start_rows).collect();
+    let turn_prefix = format!("{request_id}/t");
+    let ledger_rows = state
+        .engine
+        .ledger()
+        .rows()?
+        .into_iter()
+        .filter(|row| {
+            row.seq > start_seq
+                && (row.request_id == request_id || row.request_id.starts_with(&turn_prefix))
+        })
+        .collect();
     Ok(BuiltinRunResult {
         request_id,
         final_text,
@@ -865,17 +897,17 @@ fn finish(
 }
 
 fn preview_text(content: &str) -> String {
-    let flattened: String = content
-        .chars()
-        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
-        .collect();
-    let trimmed = flattened.trim();
-    if trimmed.chars().count() <= 120 {
-        trimmed.to_string()
-    } else {
-        let head: String = trimmed.chars().take(119).collect();
-        format!("{head}…")
+    let trimmed = content.trim();
+    let mut out = String::with_capacity(trimmed.len().min(128));
+    for (count, ch) in trimmed.chars().enumerate() {
+        if count == 120 {
+            out.pop();
+            out.push('…');
+            return out;
+        }
+        out.push(if ch == '\n' || ch == '\r' { ' ' } else { ch });
     }
+    out
 }
 
 #[cfg(test)]

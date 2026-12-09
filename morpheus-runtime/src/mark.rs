@@ -190,8 +190,8 @@ pub fn verify_file_hash(
         .map(|hex| hex.to_ascii_lowercase())
         .unwrap_or_else(|| expected_sha256.trim().to_ascii_lowercase());
 
-    let (artifact_sha256, artifact_hash_present) = match std::fs::read(artifact_path) {
-        Ok(bytes) => (sha256_hex(&bytes), true),
+    let (artifact_sha256, artifact_hash_present) = match sha256_file(artifact_path) {
+        Ok(hex) => (hex, true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
         Err(e) => {
             return Err(RuntimeError::Verification(format!(

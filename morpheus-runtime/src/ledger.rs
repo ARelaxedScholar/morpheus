@@ -11,8 +11,9 @@ use morpheus_core::{
     BudgetMeterMode, EdgMode, FreehandMode, PolicyAxes, ReceiptsMode, RefusalReason,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Previous-hash value for the first row of a log.
@@ -257,15 +258,27 @@ impl LedgerRow {
 
     /// SHA-256 over the row with `row_sha256` blanked, including the `prev` link.
     pub fn compute_sha256(&self) -> String {
+        if self.row_sha256.is_empty() {
+            let bytes = serde_json::to_vec(self).expect("ledger row is serializable");
+            return sha256_hex(&bytes);
+        }
         let mut clone = self.clone();
         clone.row_sha256.clear();
         let bytes = serde_json::to_vec(&clone).expect("ledger row is serializable");
         sha256_hex(&bytes)
     }
 
+    fn compute_sha256_mut(&mut self) -> String {
+        let saved = std::mem::take(&mut self.row_sha256);
+        let bytes = serde_json::to_vec(self).expect("ledger row is serializable");
+        self.row_sha256 = saved;
+        sha256_hex(&bytes)
+    }
+
     fn seal(mut self, seq: u64, prev_row_sha256: String) -> Self {
         self.seq = seq;
         self.prev_row_sha256 = prev_row_sha256;
+        self.row_sha256.clear();
         self.row_sha256 = self.compute_sha256();
         self
     }
@@ -430,25 +443,109 @@ impl SightLedger {
         }
     }
 
+    /// Find the most recent `MarkRecorded` or `VerificationFailed` row by
+    /// scanning backward from EOF in growing tail windows, avoiding a full-file
+    /// JSON parse on every startup or turn completion.
+    pub fn latest_mark_kind(&self) -> Result<Option<RowKind>> {
+        let Some(mut file) = self.open_for_read()? else {
+            return Ok(None);
+        };
+        file.lock_shared()?;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(None);
+        }
+        let mut window = TAIL_WINDOW_BYTES.min(len);
+        let mut checked_from = len;
+        loop {
+            let start = len - window;
+            let read_len = checked_from - start;
+            if read_len == 0 {
+                return Ok(None);
+            }
+            file.seek(SeekFrom::Start(start))?;
+            let mut buf = vec![0u8; read_len as usize];
+            file.read_exact(&mut buf)?;
+
+            // When starting mid-file, skip the first (possibly truncated) line
+            // and re-include it in the next larger window.
+            let slice = if start > 0 {
+                match buf.iter().position(|&b| b == b'\n') {
+                    Some(nl) => {
+                        checked_from = start + (nl as u64) + 1;
+                        &buf[nl + 1..]
+                    }
+                    None => {
+                        if window >= len {
+                            return Ok(None);
+                        }
+                        window = window.saturating_mul(2).min(len);
+                        continue;
+                    }
+                }
+            } else {
+                checked_from = 0;
+                &buf[..]
+            };
+
+            for raw_line in slice.rsplit(|&b| b == b'\n') {
+                let trimmed = raw_line.trim_ascii();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // Fast byte prefilter before JSON parsing: only mark rows carry these kinds.
+                let is_mark_candidate = trimmed
+                    .windows(12)
+                    .any(|w| w == b"MarkRecorded")
+                    || trimmed
+                        .windows(18)
+                        .any(|w| w == b"VerificationFailed");
+                if !is_mark_candidate {
+                    continue;
+                }
+                if let Ok(line_str) = std::str::from_utf8(trimmed) {
+                    if let Ok(row) = serde_json::from_str::<LedgerRow>(line_str) {
+                        if matches!(row.kind, RowKind::MarkRecorded | RowKind::VerificationFailed) {
+                            return Ok(Some(row.kind));
+                        }
+                    }
+                }
+            }
+
+            if checked_from == 0 || window >= len {
+                return Ok(None);
+            }
+            window = window.saturating_mul(2).min(len);
+        }
+    }
+
     /// Read every row in order, under a shared lock.
     pub fn rows(&self) -> Result<Vec<LedgerRow>> {
-        let Some(mut file) = self.open_for_read()? else {
+        let Some(file) = self.open_for_read()? else {
             return Ok(Vec::new());
         };
         file.lock_shared()?;
-        Self::read_rows(&mut file)
+        Self::read_rows(file)
     }
 
-    fn read_rows(file: &mut File) -> Result<Vec<LedgerRow>> {
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
+    fn read_rows(file: File) -> Result<Vec<LedgerRow>> {
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut rows = Vec::new();
-        for (idx, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
+        let mut line = String::new();
+        let mut line_no = 0usize;
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            line_no += 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            let row: LedgerRow = serde_json::from_str(line).map_err(|e| {
-                RuntimeError::Ledger(format!("invalid row at line {}: {e}", idx + 1))
+            let row: LedgerRow = serde_json::from_str(trimmed).map_err(|e| {
+                RuntimeError::Ledger(format!("invalid row at line {line_no}: {e}"))
             })?;
             rows.push(row);
         }
@@ -463,17 +560,49 @@ impl SightLedger {
         }
     }
 
-    /// Verify the whole file: monotonic seq, previous-hash linkage, and the
-    /// SHA-256 of every row against its stored `row_sha256`.
-    pub fn verify_chain(&self) -> Result<ChainReport> {
-        let rows = self.rows()?;
+    /// Verify the whole file in one streaming pass and also return up to
+    /// `tail_limit` most recent `(seq, kind)` pairs (newest first) without
+    /// buffering the entire ledger in memory.
+    pub fn verify_chain_with_recent(
+        &self,
+        tail_limit: usize,
+    ) -> Result<(ChainReport, Vec<(u64, RowKind)>)> {
+        let Some(file) = self.open_for_read()? else {
+            return Ok((
+                ChainReport {
+                    rows: 0,
+                    head_sha256: GENESIS_SHA256.to_string(),
+                    verified: true,
+                },
+                Vec::new(),
+            ));
+        };
+        file.lock_shared()?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut prev = GENESIS_SHA256.to_string();
-        for (idx, row) in rows.iter().enumerate() {
-            let expected_seq = idx as u64 + 1;
-            if row.seq != expected_seq {
+        let mut count = 0u64;
+        let mut recent: VecDeque<(u64, RowKind)> = VecDeque::with_capacity(tail_limit.saturating_add(1));
+        let mut line = String::new();
+        let mut line_no = 0usize;
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            line_no += 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut row: LedgerRow = serde_json::from_str(trimmed).map_err(|e| {
+                RuntimeError::Ledger(format!("invalid row at line {line_no}: {e}"))
+            })?;
+            count += 1;
+            if row.seq != count {
                 return Err(RuntimeError::ChainBroken {
                     seq: row.seq,
-                    detail: format!("expected seq {expected_seq}, found {}", row.seq),
+                    detail: format!("expected seq {count}, found {}", row.seq),
                 });
             }
             if row.prev_row_sha256 != prev {
@@ -482,20 +611,36 @@ impl SightLedger {
                     detail: "prev_row_sha256 does not match the previous row".into(),
                 });
             }
-            let recomputed = row.compute_sha256();
+            let recomputed = row.compute_sha256_mut();
             if recomputed != row.row_sha256 {
                 return Err(RuntimeError::ChainBroken {
                     seq: row.seq,
                     detail: "row_sha256 does not match row contents".into(),
                 });
             }
-            prev = row.row_sha256.clone();
+            prev = row.row_sha256;
+            if tail_limit > 0 {
+                if recent.len() == tail_limit {
+                    recent.pop_front();
+                }
+                recent.push_back((row.seq, row.kind));
+            }
         }
-        Ok(ChainReport {
-            rows: rows.len() as u64,
-            head_sha256: prev,
-            verified: true,
-        })
+        let recent_rev: Vec<(u64, RowKind)> = recent.into_iter().rev().collect();
+        Ok((
+            ChainReport {
+                rows: count,
+                head_sha256: prev,
+                verified: true,
+            },
+            recent_rev,
+        ))
+    }
+
+    /// Verify the whole file: monotonic seq, previous-hash linkage, and the
+    /// SHA-256 of every row against its stored `row_sha256`.
+    pub fn verify_chain(&self) -> Result<ChainReport> {
+        Ok(self.verify_chain_with_recent(0)?.0)
     }
 }
 
@@ -709,6 +854,72 @@ mod tests {
             chain.last_row().unwrap().unwrap().row_sha256
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_mark_kind_and_verify_chain_with_recent_match_full_scan() {
+        let dir = crate::test_support::temp_dir("ledger-mark-and-recent");
+        let ledger = SightLedger::open(&dir, "host-f", "tab-7").unwrap();
+        assert_eq!(ledger.latest_mark_kind().unwrap(), None);
+
+        let (empty_report, empty_recent) = ledger.verify_chain_with_recent(4).unwrap();
+        assert!(empty_report.verified);
+        assert_eq!(empty_report.rows, 0);
+        assert!(empty_recent.is_empty());
+
+        // Write a mark row followed by > 16 KiB of non-mark rows so the
+        // backward tail scanner must grow its window past TAIL_WINDOW_BYTES.
+        ledger
+            .append(LedgerRow::verification_failed("req_0", "checker", "initial failure"))
+            .unwrap();
+        for i in 1..=30u64 {
+            ledger
+                .append(LedgerRow::delivery_refused(
+                    format!("req_{i}"),
+                    "reasonix",
+                    RefusalReason::BudgetExhausted,
+                    "x".repeat(800),
+                ))
+                .unwrap();
+        }
+        assert_eq!(
+            ledger.latest_mark_kind().unwrap(),
+            Some(RowKind::VerificationFailed)
+        );
+
+        ledger
+            .append(LedgerRow::mark_recorded(
+                "req_31",
+                MarkRow {
+                    task_id: "task_31".into(),
+                    claim: "verified".into(),
+                    verifier: "edelweiss".into(),
+                    artifact_ref: "morpheus-core".into(),
+                    artifact_sha256: "a".repeat(64),
+                    mark_state: "Marked".into(),
+                },
+            ))
+            .unwrap();
+        ledger
+            .append(LedgerRow::response_observed("req_32", "reasonix", 1))
+            .unwrap();
+        assert_eq!(
+            ledger.latest_mark_kind().unwrap(),
+            Some(RowKind::MarkRecorded)
+        );
+
+        let (report, recent) = ledger.verify_chain_with_recent(3).unwrap();
+        assert!(report.verified);
+        assert_eq!(report.rows, 33);
+        assert_eq!(
+            recent,
+            vec![
+                (33, RowKind::ResponseObserved),
+                (32, RowKind::MarkRecorded),
+                (31, RowKind::DeliveryRefused),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

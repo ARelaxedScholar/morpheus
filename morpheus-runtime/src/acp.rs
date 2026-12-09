@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -316,6 +317,7 @@ pub struct AcpCancelHandle {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     session_id: String,
     child_pid: u32,
+    exited: Arc<AtomicBool>,
 }
 
 impl AcpCancelHandle {
@@ -350,6 +352,10 @@ impl AcpCancelHandle {
         if let Ok(mut guard) = self.stdin.lock() {
             guard.take();
         }
+        // Guard against PID reuse: never signal after the child was already reaped.
+        if self.exited.load(Ordering::Acquire) {
+            return;
+        }
         #[cfg(unix)]
         {
             let _ = Command::new("kill")
@@ -374,8 +380,10 @@ impl AcpCancelHandle {
 pub struct AcpSession {
     child: Child,
     reader: BufReader<ChildStdout>,
+    line_buf: Vec<u8>,
     /// `None` once stdin is intentionally closed (including from [`Drop`]).
     stdin: Arc<Mutex<Option<ChildStdin>>>,
+    exited: Arc<AtomicBool>,
     session_id: String,
     next_id: u64,
     stderr: Arc<Mutex<String>>,
@@ -413,20 +421,29 @@ impl AcpSession {
                 }
             };
 
-        // Drain stderr concurrently so a chatty agent can never fill the pipe
-        // and deadlock the session.
+        // Drain stderr concurrently into a bounded ring tail so a chatty
+        // long-running warm agent can neither deadlock the pipe nor leak RAM.
+        const MAX_STDERR_BYTES: usize = 64 * 1024;
         let stderr_text = Arc::new(Mutex::new(String::new()));
         let sink = Arc::clone(&stderr_text);
         let stderr_thread = std::thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
+            let mut buf = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
                     Ok(0) => break,
                     Ok(_) => {
+                        let chunk = String::from_utf8_lossy(&buf);
                         if let Ok(mut text) = sink.lock() {
-                            text.push_str(&line);
+                            text.push_str(&chunk);
+                            if text.len() > MAX_STDERR_BYTES {
+                                let mut cut = text.len() - (MAX_STDERR_BYTES * 3 / 4);
+                                while cut < text.len() && !text.is_char_boundary(cut) {
+                                    cut += 1;
+                                }
+                                text.drain(..cut);
+                            }
                         }
                     }
                     Err(_) => break,
@@ -436,8 +453,10 @@ impl AcpSession {
 
         let mut session = Self {
             child,
-            reader: BufReader::new(stdout),
+            reader: BufReader::with_capacity(32 * 1024, stdout),
+            line_buf: Vec::with_capacity(4096),
             stdin: Arc::new(Mutex::new(Some(stdin))),
+            exited: Arc::new(AtomicBool::new(false)),
             session_id: String::new(),
             next_id: SESSION_PROMPT_ID,
             stderr: stderr_text,
@@ -513,6 +532,7 @@ impl AcpSession {
             stdin: Arc::clone(&self.stdin),
             session_id: self.session_id.clone(),
             child_pid: self.child.id(),
+            exited: Arc::clone(&self.exited),
         }
     }
 
@@ -772,7 +792,13 @@ impl AcpSession {
 
     /// Whether the child process is still running.
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(None) => true,
+            _ => {
+                self.exited.store(true, Ordering::Release);
+                false
+            }
+        }
     }
 
     /// A snapshot of everything drained from the child's stderr so far.
@@ -795,7 +821,7 @@ impl AcpSession {
     }
 
     fn next_event(&mut self) -> Result<Option<Value>> {
-        read_json_event(&mut self.reader)
+        read_json_event_buf(&mut self.reader, &mut self.line_buf)
     }
 
     /// Read until the response whose `id` matches, answering any server-to-
@@ -880,6 +906,7 @@ impl Drop for AcpSession {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+        self.exited.store(true, Ordering::Release);
 
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
@@ -887,23 +914,28 @@ impl Drop for AcpSession {
     }
 }
 
-/// Write one JSON object followed by a newline, then flush.
+/// Write one JSON object followed by a newline in a single syscall, then flush.
 fn write_message(stdin: &mut ChildStdin, message: &Value) -> Result<()> {
-    serde_json::to_writer(&mut *stdin, message)?;
-    stdin.write_all(b"\n")?;
+    let mut payload = serde_json::to_vec(message)?;
+    payload.push(b'\n');
+    stdin.write_all(&payload)?;
     stdin.flush()?;
     Ok(())
 }
 
-/// Read the next parsed JSON-RPC message, skipping blank and non-JSON lines
-/// (some agents log progress to stdout).
-fn read_json_event(reader: &mut BufReader<ChildStdout>) -> Result<Option<Value>> {
+/// Read the next parsed JSON-RPC message using a reusable byte buffer,
+/// skipping blank, non-UTF-8, and non-JSON lines.
+fn read_json_event_buf(
+    reader: &mut BufReader<ChildStdout>,
+    buf: &mut Vec<u8>,
+) -> Result<Option<Value>> {
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
+        buf.clear();
+        let read = reader.read_until(b'\n', buf)?;
         if read == 0 {
             return Ok(None);
         }
+        let line = String::from_utf8_lossy(buf);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -913,6 +945,11 @@ fn read_json_event(reader: &mut BufReader<ChildStdout>) -> Result<Option<Value>>
             Err(_) => continue,
         }
     }
+}
+
+fn read_json_event(reader: &mut BufReader<ChildStdout>) -> Result<Option<Value>> {
+    let mut buf = Vec::with_capacity(4096);
+    read_json_event_buf(reader, &mut buf)
 }
 
 /// Answer a server-to-client JSON-RPC request. Permission requests go to

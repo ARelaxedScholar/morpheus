@@ -70,11 +70,39 @@ impl MorpheusEngine {
         host: impl Into<String>,
         tab: impl Into<String>,
     ) -> Result<Self> {
-        let workspace = workspace.as_ref().to_path_buf();
-        let state_dir = state_dir.as_ref().to_path_buf();
+        Self::open_inner(workspace.as_ref(), state_dir.as_ref(), None, host.into(), tab.into())
+    }
+
+    /// Open a workspace with an isolated memory-profile state root and active
+    /// `/profile` name (so profile-scoped plugins activate deterministically).
+    pub fn open_with_profile(
+        workspace: impl AsRef<Path>,
+        state_dir: impl AsRef<Path>,
+        profile_name: impl Into<String>,
+        host: impl Into<String>,
+        tab: impl Into<String>,
+    ) -> Result<Self> {
+        Self::open_inner(
+            workspace.as_ref(),
+            state_dir.as_ref(),
+            Some(profile_name.into()),
+            host.into(),
+            tab.into(),
+        )
+    }
+
+    fn open_inner(
+        workspace: &Path,
+        state_dir: &Path,
+        profile_name: Option<String>,
+        host: String,
+        tab: String,
+    ) -> Result<Self> {
+        let workspace = workspace.to_path_buf();
+        let state_dir = state_dir.to_path_buf();
         std::fs::create_dir_all(&workspace)?;
         std::fs::create_dir_all(&state_dir)?;
-        let ledger = SightLedger::open(state_dir.join("logs"), host.into(), tab.into())?;
+        let ledger = SightLedger::open(state_dir.join("logs"), host, tab)?;
         let memory = MemoryStore::open(&state_dir)?;
         let profiles_dir = workspace.join("profiles");
         let profiles = if profiles_dir.is_dir() {
@@ -87,11 +115,12 @@ impl MorpheusEngine {
         } else {
             profiles::default_profiles()
         };
-        let plugins = discover_plugins_for_profile(&workspace, &state_dir, None);
+        let plugins =
+            discover_plugins_for_profile(&workspace, &state_dir, profile_name.as_deref());
         Ok(Self {
             workspace,
             state_dir,
-            profile_name: None,
+            profile_name,
             host: ledger.host().to_string(),
             tab: ledger.tab().to_string(),
             policy_epoch: 0,
@@ -100,20 +129,6 @@ impl MorpheusEngine {
             profiles,
             plugins,
         })
-    }
-
-    /// Open a workspace with an isolated memory-profile state root and active
-    /// `/profile` name (so profile-scoped plugins activate deterministically).
-    pub fn open_with_profile(
-        workspace: impl AsRef<Path>,
-        state_dir: impl AsRef<Path>,
-        profile_name: impl Into<String>,
-        host: impl Into<String>,
-        tab: impl Into<String>,
-    ) -> Result<Self> {
-        let mut engine = Self::open_with_state_dir(workspace, state_dir, host, tab)?;
-        engine.set_profile_name(profile_name);
-        Ok(engine)
     }
 
     pub fn set_profile_name(&mut self, name: impl Into<String>) {
@@ -264,16 +279,11 @@ impl MorpheusEngine {
     /// The most recent Mark state recorded on this tab, or `Pending` when no
     /// verification has happened yet.
     pub fn latest_mark_state(&self) -> Result<MarkState> {
-        for row in self.ledger.rows()?.iter().rev() {
-            match row.kind {
-                crate::ledger::RowKind::MarkRecorded => return Ok(MarkState::Marked),
-                crate::ledger::RowKind::VerificationFailed => {
-                    return Ok(MarkState::VerificationFailed)
-                }
-                _ => {}
-            }
+        match self.ledger.latest_mark_kind()? {
+            Some(crate::ledger::RowKind::MarkRecorded) => Ok(MarkState::Marked),
+            Some(crate::ledger::RowKind::VerificationFailed) => Ok(MarkState::VerificationFailed),
+            _ => Ok(MarkState::Pending),
         }
-        Ok(MarkState::Pending)
     }
 
     /// Deterministic wire shaping via a `wire_overlay` adapter.

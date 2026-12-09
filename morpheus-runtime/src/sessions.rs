@@ -189,7 +189,7 @@ pub fn append_morpheus_transcript_turn_rich(
         .open(&path)?;
     file.lock()?;
     file.write_all(&line)?;
-    file.sync_all()?;
+    file.flush()?;
     Ok(())
 }
 
@@ -242,7 +242,27 @@ pub fn discover_resumable_sessions_streaming<F>(workspace_dir: &Path, host: &str
 where
     F: FnMut(ResumableSession) -> bool,
 {
-    stream_resumable_sessions(workspace_dir, host, home_dir().as_deref(), on_session);
+    stream_resumable_sessions(workspace_dir, host, home_dir().as_deref(), None, on_session);
+}
+
+/// Like [`discover_resumable_sessions_streaming`], but reuses entries from
+/// `cached` whenever a session file's path and `updated_unix_ms` match,
+/// avoiding thousands of redundant file opens and JSON parses on startup.
+pub fn discover_resumable_sessions_streaming_with_cache<F>(
+    workspace_dir: &Path,
+    host: &str,
+    cached: &HashMap<PathBuf, ResumableSession>,
+    on_session: F,
+) where
+    F: FnMut(ResumableSession) -> bool,
+{
+    stream_resumable_sessions(
+        workspace_dir,
+        host,
+        home_dir().as_deref(),
+        Some(cached),
+        on_session,
+    );
 }
 
 /// [`discover_resumable_sessions_streaming`] with an explicit home directory.
@@ -250,13 +270,24 @@ fn stream_resumable_sessions<F>(
     workspace_dir: &Path,
     host: &str,
     home: Option<&Path>,
+    cached: Option<&HashMap<PathBuf, ResumableSession>>,
     mut on_session: F,
 ) where
     F: FnMut(ResumableSession) -> bool,
 {
     for candidate in collect_candidates(workspace_dir, host, home) {
-        let Some(session) = candidate.into_resumable() else {
-            continue;
+        let session = if let Some(hit) = cached
+            .and_then(|map| map.get(&candidate.path))
+            .filter(|prev| {
+                prev.updated_unix_ms == candidate.updated_unix_ms
+                    && prev.source == candidate.source
+            }) {
+            hit.clone()
+        } else {
+            let Some(session) = candidate.into_resumable() else {
+                continue;
+            };
+            session
         };
         if !on_session(session) {
             break;
@@ -272,7 +303,7 @@ fn discover_resumable_sessions_in(
     home: &Path,
 ) -> Vec<ResumableSession> {
     let mut sessions = Vec::new();
-    stream_resumable_sessions(workspace_dir, host, Some(home), |session| {
+    stream_resumable_sessions(workspace_dir, host, Some(home), None, |session| {
         sessions.push(session);
         sessions.len() < COLLECTED_SESSION_LIMIT
     });
@@ -296,10 +327,6 @@ struct SessionCandidate {
 }
 
 impl SessionCandidate {
-    fn full_label(&self) -> String {
-        format!("{}/{}", self.source.prefix(), self.label)
-    }
-
     /// Phase C: read only the head of the file to build a picker row.
     fn into_resumable(self) -> Option<ResumableSession> {
         let scan = scan_session_head(&self.path, &self.source)?;
@@ -347,9 +374,24 @@ fn collect_candidates(
     candidates.sort_by(|a, b| {
         b.updated_unix_ms
             .cmp(&a.updated_unix_ms)
-            .then_with(|| a.full_label().cmp(&b.full_label()))
+            .then_with(|| a.source.prefix().cmp(b.source.prefix()))
+            .then_with(|| a.label.cmp(&b.label))
     });
     candidates
+}
+
+fn file_if_regular_mtime_ms(path: &Path) -> Option<u64> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    Some(mtime)
 }
 
 /// `<workspace>/logs/<host>-<tab>.jsonl` -> one candidate per tab.
@@ -374,11 +416,17 @@ fn collect_morpheus_candidates(
         let Some(tab) = stripped.strip_suffix(".jsonl").map(str::to_string) else {
             continue;
         };
-        if tab.is_empty() || !path.is_file() || !seen.insert(path.clone()) {
+        if tab.is_empty() {
+            continue;
+        }
+        let Some(updated_unix_ms) = file_if_regular_mtime_ms(&path) else {
+            continue;
+        };
+        if !seen.insert(path.clone()) {
             continue;
         }
         candidates.push(SessionCandidate {
-            updated_unix_ms: file_mtime_ms(&path),
+            updated_unix_ms,
             path,
             source: SessionSource::MorpheusTab,
             label: tab,
@@ -467,11 +515,14 @@ fn collect_agy_candidates(
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl");
-        if !path.is_file() || !seen.insert(path.clone()) {
+        let Some(updated_unix_ms) = file_if_regular_mtime_ms(&path) else {
+            continue;
+        };
+        if !seen.insert(path.clone()) {
             continue;
         }
         candidates.push(SessionCandidate {
-            updated_unix_ms: file_mtime_ms(&path),
+            updated_unix_ms,
             path,
             source: SessionSource::Agy,
             label,
@@ -584,22 +635,28 @@ struct HeadScan {
 }
 
 /// Read only the first [`HEAD_PREVIEW_BYTES`] of a session file to build the
-/// picker row. Never reads a long transcript end-to-end.
+/// picker row. Never reads a long transcript end-to-end, and handles mid-UTF-8
+/// truncation at the byte boundary cleanly.
 fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
-    let file = File::open(path).ok()?;
-    let reader = BufReader::new(file).take(HEAD_PREVIEW_BYTES);
+    let mut file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(HEAD_PREVIEW_BYTES as usize);
+    (&mut file)
+        .take(HEAD_PREVIEW_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
     let mut scan = HeadScan::default();
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            break;
-        };
-        if line.trim().is_empty() {
+    for raw_line in buf.split(|&b| b == b'\n') {
+        let trimmed_bytes = raw_line.trim_ascii();
+        if trimmed_bytes.is_empty() {
             continue;
         }
-        scan.rows += 1;
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+        let Ok(line) = std::str::from_utf8(trimmed_bytes) else {
             continue;
         };
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        scan.rows += 1;
         match source {
             SessionSource::MorpheusTab => {
                 let preview = preview_morpheus_row(&value);
@@ -903,6 +960,7 @@ fn replay_line_maybe_relevant(line: &str, source: &SessionSource) -> bool {
             if line.len() > MAX_TOOL_OUTPUT_PARSE_BYTES
                 && line.contains("\"tool_result\"")
                 && !line.contains("\"type\":\"text\"")
+                && !line.contains("\"type\": \"text\"")
             {
                 return false;
             }
@@ -936,7 +994,10 @@ fn replay_line_maybe_relevant(line: &str, source: &SessionSource) -> bool {
             true
         }
         SessionSource::Reasonix => {
-            if line.len() > MAX_TOOL_OUTPUT_PARSE_BYTES && line.contains("\"role\":\"tool\"") {
+            if line.len() > MAX_TOOL_OUTPUT_PARSE_BYTES
+                && (line.contains("\"role\":\"tool\"") || line.contains("\"role\": \"tool\""))
+                && !line.contains("\"replace\"")
+            {
                 return false;
             }
             line.contains("\"user\"")
@@ -1657,17 +1718,19 @@ fn summarize_tool_args(_tool_name: &str, raw: &Value) -> String {
 
 fn extract_morpheus_transcript_replay(path: &Path) -> Result<ConversationReplay> {
     let file = File::open(path)?;
+    file.lock_shared()?;
     let source_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut line = String::new();
+    let mut raw = Vec::with_capacity(4096);
     let mut turns: Vec<PreviewMessage> = Vec::new();
     let mut total_tools = 0usize;
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw)?;
         if n == 0 {
             break;
         }
+        let line = String::from_utf8_lossy(&raw);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1833,12 +1896,18 @@ fn collapse_whitespace(text: &str) -> String {
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
+    if max_chars == 0 {
+        return String::new();
     }
-    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_none() {
+        prefix
+    } else {
+        let mut out: String = prefix.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 /// Recent receipt/artifact handles already present in the workspace.
@@ -1917,15 +1986,13 @@ pub fn resume_foreign_session(
 
     let handles = recent_handles(engine);
     let latest_mark = engine.latest_mark_state()?;
-    let mut packet = HandoffPacket::new(
+    let packet = HandoffPacket::new(
         intent,
         handles,
         latest_mark,
         session.source_label.clone(),
         target_harness,
     );
-    packet.seal();
-    packet.verify()?;
     Ok(packet)
 }
 
@@ -2209,7 +2276,7 @@ mod tests {
         set_mtime(&tab, 4_000);
 
         let mut all = Vec::new();
-        stream_resumable_sessions(&workspace, "host", Some(&home), |session| {
+        stream_resumable_sessions(&workspace, "host", Some(&home), None, |session| {
             all.push(session);
             true
         });
@@ -2228,7 +2295,7 @@ mod tests {
         );
 
         let mut seen = Vec::new();
-        stream_resumable_sessions(&workspace, "host", Some(&home), |session| {
+        stream_resumable_sessions(&workspace, "host", Some(&home), None, |session| {
             seen.push(session.updated_unix_ms);
             false
         });

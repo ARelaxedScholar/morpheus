@@ -8,20 +8,33 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
 
-/// Lower-case hex SHA-256 of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
+const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
+
+fn encode_hex(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &byte in digest {
+        out.push(HEX_CHARS[(byte >> 4) as usize] as char);
+        out.push(HEX_CHARS[(byte & 0x0f) as usize] as char);
     }
     out
 }
 
+/// Lower-case hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    encode_hex(&digest)
+}
+
 /// Handle form: `sha256:<lower-case hex>`.
 pub fn sha256_handle(bytes: &[u8]) -> String {
-    format!("sha256:{}", sha256_hex(bytes))
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(7 + 64);
+    out.push_str("sha256:");
+    for &byte in digest.as_slice() {
+        out.push(HEX_CHARS[(byte >> 4) as usize] as char);
+        out.push(HEX_CHARS[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// SHA-256 of a file's contents, streamed so large artifacts stay cheap.
@@ -37,12 +50,7 @@ pub fn sha256_file(path: impl AsRef<Path>) -> std::io::Result<String> {
         hasher.update(&buf[..read]);
     }
     let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    Ok(out)
+    Ok(encode_hex(&digest))
 }
 
 /// Strip an optional `sha256:` prefix and validate the 64-char hex body.

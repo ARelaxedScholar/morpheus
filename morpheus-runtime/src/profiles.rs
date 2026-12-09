@@ -306,7 +306,7 @@ pub fn load_profiles(dir: impl AsRef<Path>) -> Result<Vec<RoleProfile>> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("toml"))
+        .filter(|path| path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("toml"))
         .collect();
     files.sort();
     files.into_iter().map(load_profile).collect()
