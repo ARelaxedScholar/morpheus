@@ -2308,6 +2308,8 @@ struct TuiState {
     pending_handoff: Option<String>,
     role_toast: Option<String>,
     toast_seen: Option<(String, Instant)>,
+    /// First Ctrl+C with a non-empty draft warns instead of discarding it.
+    quit_armed: bool,
     fuel: u64,
     max_fuel: u64,
     model: String,
@@ -2604,6 +2606,7 @@ impl TuiState {
             pending_handoff: None,
             role_toast: None,
             toast_seen: None,
+            quit_armed: false,
             fuel: profile.max_fuel,
             max_fuel: profile.max_fuel,
             model,
@@ -3811,6 +3814,7 @@ impl TuiState {
     }
 
     fn insert_char(&mut self, c: char) {
+        self.quit_armed = false;
         self.role_toast = None;
         self.desired_col = None;
         self.history_idx = None;
@@ -3821,6 +3825,7 @@ impl TuiState {
     }
 
     fn backspace(&mut self) {
+        self.quit_armed = false;
         self.desired_col = None;
         self.history_idx = None;
         self.history_nav_pure = false;
@@ -8233,6 +8238,13 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                     state.queued_prompts.clear();
                     state.cancel_active_turn(true, "cancelled");
                     state.push_system("cancelled", "cancelled active request", SystemTone::Warning);
+                } else if key.code == KeyCode::Char('c')
+                    && !state.input.is_empty()
+                    && !state.quit_armed
+                {
+                    state.quit_armed = true;
+                    state.role_toast =
+                        Some("Ctrl+C again to quit · your draft is still here".into());
                 } else {
                     state.should_quit = true;
                 }
@@ -18611,6 +18623,16 @@ mod tests {
         state.cursor = 4;
         handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(state.input.is_empty());
+
+        // A single Ctrl+C with a draft warns instead of quitting.
+        state.input = "unsent work".into();
+        state.cursor = state.input.len();
+        state.should_quit = false;
+        handle_key(&mut state, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!state.should_quit);
+        assert_eq!(state.input, "unsent work");
+        handle_key(&mut state, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(state.should_quit);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
