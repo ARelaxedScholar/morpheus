@@ -596,11 +596,60 @@ pub fn provider_from_name(name: &str, base_url: Option<&str>) -> Result<Box<dyn 
     provider_for(&config)
 }
 
+/// Default number of automatic retries on transient HTTP/transport errors.
+pub const DEFAULT_HTTP_MAX_RETRIES: usize = 3;
+/// Initial exponential backoff delay before the first retry.
+pub const DEFAULT_HTTP_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+/// Upper bound on any single retry delay (including `Retry-After` headers).
+pub const MAX_HTTP_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// True for transient HTTP statuses worth retrying (408, 429, 5xx, Cloudflare/Anthropic 52x).
+pub fn is_retryable_http_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500 | 502 | 503 | 504 | 520..=529)
+}
+
+fn is_retryable_transport_kind(kind: ureq::ErrorKind) -> bool {
+    matches!(
+        kind,
+        ureq::ErrorKind::Dns
+            | ureq::ErrorKind::ConnectionFailed
+            | ureq::ErrorKind::Io
+            | ureq::ErrorKind::ProxyConnect
+    )
+}
+
+fn is_retryable_io_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn parse_retry_after_header(value: Option<&str>) -> Option<Duration> {
+    let raw = value?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs).min(MAX_HTTP_RETRY_DELAY))
+}
+
+fn backoff_delay(base: Duration, retry_index: usize) -> Duration {
+    let shift = retry_index.min(5) as u32;
+    let multiplier = 1u32 << shift;
+    base.saturating_mul(multiplier).min(MAX_HTTP_RETRY_DELAY)
+}
+
 /// The ureq-backed live connector. Synchronous and tokio-free on purpose.
 pub struct HttpProvider {
     config: ProviderConfig,
     api_key: String,
     agent: ureq::Agent,
+    max_retries: usize,
+    retry_base_delay: Duration,
 }
 
 impl HttpProvider {
@@ -614,14 +663,22 @@ impl HttpProvider {
             config,
             api_key,
             agent,
+            max_retries: DEFAULT_HTTP_MAX_RETRIES,
+            retry_base_delay: DEFAULT_HTTP_RETRY_BASE_DELAY,
         })
     }
 
-    fn post_json(&self, body: &Value) -> Result<Value> {
-        let endpoint = self.config.endpoint();
+    /// Override retry count and base backoff delay (used by callers and tests).
+    pub fn with_retry_policy(mut self, max_retries: usize, base_delay: Duration) -> Self {
+        self.max_retries = max_retries;
+        self.retry_base_delay = base_delay;
+        self
+    }
+
+    fn post_json_once(&self, endpoint: &str, body: &Value) -> std::result::Result<Value, HttpAttemptError> {
         let mut request = self
             .agent
-            .post(&endpoint)
+            .post(endpoint)
             .set("content-type", "application/json");
         match self.config.kind {
             ProviderKind::OpenAiCompatible => {
@@ -636,25 +693,77 @@ impl HttpProvider {
             }
         }
         match request.send_json(body) {
-            Ok(response) => response
-                .into_json::<Value>()
-                .map_err(|e| RuntimeError::Provider(format!("decode response: {e}"))),
+            Ok(response) => {
+                let text = response.into_string().map_err(|err| HttpAttemptError {
+                    retryable: is_retryable_io_kind(err.kind()),
+                    retry_after: None,
+                    message: format!("{} read response body: {err}", self.config.name),
+                })?;
+                serde_json::from_str::<Value>(&text).map_err(|err| HttpAttemptError {
+                    retryable: err.is_eof(),
+                    retry_after: None,
+                    message: format!("{} decode response: {err}", self.config.name),
+                })
+            }
             Err(ureq::Error::Status(code, response)) => {
+                let retry_after = parse_retry_after_header(response.header("retry-after"));
                 let detail = response
                     .into_string()
                     .unwrap_or_else(|_| "(unreadable error body)".into());
-                Err(RuntimeError::Provider(format!(
-                    "{} returned HTTP {code}: {}",
-                    self.config.name,
-                    truncate(&detail, 800)
-                )))
+                Err(HttpAttemptError {
+                    retryable: is_retryable_http_status(code),
+                    retry_after,
+                    message: format!(
+                        "{} returned HTTP {code}: {}",
+                        self.config.name,
+                        truncate(&detail, 800)
+                    ),
+                })
             }
-            Err(ureq::Error::Transport(transport)) => Err(RuntimeError::Provider(format!(
-                "{} transport error: {transport}",
-                self.config.name
-            ))),
+            Err(ureq::Error::Transport(transport)) => Err(HttpAttemptError {
+                retryable: is_retryable_transport_kind(transport.kind()),
+                retry_after: None,
+                message: format!("{} transport error: {transport}", self.config.name),
+            }),
         }
     }
+
+    fn post_json(&self, body: &Value) -> Result<Value> {
+        let endpoint = self.config.endpoint();
+        let total_attempts = self.max_retries.saturating_add(1);
+        for attempt in 0..total_attempts {
+            match self.post_json_once(&endpoint, body) {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    if err.retryable && attempt + 1 < total_attempts {
+                        let delay = err
+                            .retry_after
+                            .unwrap_or_else(|| backoff_delay(self.retry_base_delay, attempt));
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        continue;
+                    }
+                    let msg = if attempt > 0 {
+                        format!("{} (after {} attempts)", err.message, attempt + 1)
+                    } else {
+                        err.message
+                    };
+                    return Err(RuntimeError::Provider(msg));
+                }
+            }
+        }
+        Err(RuntimeError::Provider(format!(
+            "{} request exhausted retries",
+            self.config.name
+        )))
+    }
+}
+
+struct HttpAttemptError {
+    retryable: bool,
+    retry_after: Option<Duration>,
+    message: String,
 }
 
 impl Provider for HttpProvider {
@@ -1464,5 +1573,138 @@ mod tests {
         let content = msgs[2]["content"].as_array().unwrap();
         assert!(content.iter().any(|b| b["type"] == "tool_result"));
         assert!(content.iter().any(|b| b["type"] == "image"));
+    }
+
+    fn spawn_mock_http_server(
+        responses: Vec<Vec<u8>>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        let handle = std::thread::spawn(move || {
+            for raw_response in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                if !raw_response.is_empty() {
+                    let _ = stream.write_all(&raw_response);
+                    let _ = stream.flush();
+                }
+                drop(stream);
+            }
+        });
+
+        (format!("http://{addr}/v1"), hits, handle)
+    }
+
+    fn ok_openai_http_response(text: &str) -> Vec<u8> {
+        let body = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+        })
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    fn local_http_provider(base_url: String) -> HttpProvider {
+        let config = ProviderConfig {
+            name: "test-local".into(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url,
+            api_key_env: String::new(),
+            key_optional: true,
+        };
+        HttpProvider::new(config)
+            .unwrap()
+            .with_retry_policy(3, Duration::from_millis(1))
+    }
+
+    #[test]
+    fn http_provider_retries_eof_and_transient_status_until_success() {
+        use std::sync::atomic::Ordering;
+
+        // 1) Abrupt EOF (empty response -> closed socket)
+        // 2) Truncated JSON body (mid-stream EOF)
+        // 3) HTTP 503 Service Unavailable
+        // 4) HTTP 200 OK
+        let truncated_body = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[".to_vec();
+        let err_503 = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 10\r\nConnection: close\r\n\r\noverloaded".to_vec();
+        let (base_url, hits, handle) = spawn_mock_http_server(vec![
+            Vec::new(),
+            truncated_body,
+            err_503,
+            ok_openai_http_response("recovered after retries"),
+        ]);
+
+        let provider = local_http_provider(base_url);
+        let resp = provider.complete(&request()).unwrap();
+        assert_eq!(resp.text, "recovered after retries");
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn http_provider_retries_429_and_does_not_retry_400() {
+        use std::sync::atomic::Ordering;
+
+        let err_429 = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwait".to_vec();
+        let (base_url, hits, handle) = spawn_mock_http_server(vec![
+            err_429,
+            ok_openai_http_response("ok after 429"),
+        ]);
+        let provider = local_http_provider(base_url);
+        let resp = provider.complete(&request()).unwrap();
+        assert_eq!(resp.text, "ok after 429");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let _ = handle.join();
+
+        let err_400 = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad payload".to_vec();
+        let (base_url, hits, handle) = spawn_mock_http_server(vec![err_400]);
+        let provider = local_http_provider(base_url);
+        let err = provider.complete(&request()).unwrap_err();
+        assert!(err.to_string().contains("HTTP 400"));
+        assert!(!err.to_string().contains("after"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "HTTP 400 must not be retried");
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn http_provider_reports_attempt_count_when_retries_exhausted() {
+        use std::sync::atomic::Ordering;
+
+        let err_502 = || {
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 7\r\nConnection: close\r\n\r\ngateway"
+                .to_vec()
+        };
+        let (base_url, hits, handle) =
+            spawn_mock_http_server(vec![err_502(), err_502(), err_502(), err_502()]);
+        let provider = local_http_provider(base_url);
+        let err = provider.complete(&request()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 502"), "unexpected error: {msg}");
+        assert!(msg.contains("4 attempts"), "unexpected error: {msg}");
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        let _ = handle.join();
     }
 }
