@@ -7,3 +7,4 @@ handles/
 result
 result-*
 /dist/
+.wrangler/
