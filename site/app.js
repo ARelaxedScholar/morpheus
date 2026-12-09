@@ -364,8 +364,10 @@
 
     const gateScreenX = baseCx + bodyDx;
     const gateScreenY = baseCy + bodyDy + 0.525 * S;
-    const chestPupilDx = Math.tanh((pentaScreenX - gateScreenX) / (0.14 * S)) * 0.036 * S;
-    const chestPupilDy = Math.tanh((pentaScreenY - gateScreenY) / (0.19 * S)) * 0.068 * S;
+    // Subtle micro-gaze: the pentachoron floats right in front of the chest, so the
+    // recessed concentric gate rings only need a gentle hypnotic drift to stay locked on it.
+    const chestPupilDx = Math.tanh((pentaScreenX - gateScreenX) / (0.28 * S)) * 0.012 * S;
+    const chestPupilDy = Math.tanh((pentaScreenY - gateScreenY) / (0.34 * S)) * 0.018 * S;
 
     return {
       w, h, aspect, isPortrait, S, baseCx, baseCy, scrollShift, yawS, pitchS,
@@ -871,7 +873,7 @@
     const gy = baseCy + bodyDy + 0.525 * S;
     const px = gx + chestPupilDx;
     const py = gy + chestPupilDy;
-    const pulse = 0.88 + 0.12 * Math.sin(t * 1.8);
+    const pulse = 0.88 + 0.12 * Math.sin(t * 1.6);
 
     ctx.save();
     // Clip cleanly inside the recessed vertical almond chest socket
@@ -882,37 +884,17 @@
     ctx.closePath();
     ctx.clip();
 
-    // Soft hypnotic iris aura following the 4D pentachoron
-    const irisGlow = ctx.createRadialGradient(px, py, 0, px, py, 0.072 * S);
-    irisGlow.addColorStop(0.0, `rgba(231, 246, 59, ${(0.44 * pulse).toFixed(3)})`);
-    irisGlow.addColorStop(0.32, `rgba(196, 181, 253, ${(0.28 * pulse).toFixed(3)})`);
-    irisGlow.addColorStop(0.75, "rgba(116, 94, 210, 0.08)");
-    irisGlow.addColorStop(1.0, "rgba(0, 0, 0, 0.0)");
-    ctx.fillStyle = irisGlow;
-    ctx.beginPath();
-    ctx.arc(px, py, 0.072 * S, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Concentric Truth-Gate iris rings locked to the tracking gaze
-    for (let ri = 1; ri <= 4; ri++) {
+    // Subtle recessed concentric Truth Gate rings (no obvious cartoon iris/glint)
+    // drifting gently to stay focused on the floating 4D pentachoron.
+    for (let ri = 1; ri <= 5; ri++) {
       ctx.beginPath();
-      ctx.arc(px, py, ri * 0.0155 * S, 0, Math.PI * 2);
+      ctx.arc(px, py, ri * 0.0175 * S, 0, Math.PI * 2);
       ctx.strokeStyle = ri === 1
-        ? `rgba(238, 250, 108, ${(0.58 * pulse).toFixed(3)})`
-        : `rgba(196, 181, 253, ${((0.32 - ri * 0.05) * pulse).toFixed(3)})`;
-      ctx.lineWidth = Math.max(0.95, 1.15 * f.dpr);
+        ? `rgba(231, 246, 59, ${(0.34 * pulse).toFixed(3)})`
+        : `rgba(196, 181, 253, ${((0.24 - ri * 0.032) * pulse).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.9, 1.05 * f.dpr);
       ctx.stroke();
     }
-
-    // Crisp dark dilated pupil core + tiny bright pentachoron reflection glint
-    ctx.beginPath();
-    ctx.ellipse(px, py, 0.0068 * S, 0.0145 * S, 0, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(4, 3, 10, 0.94)";
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(px + 0.0022 * S, py - 0.0038 * S, 0.0026 * S, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(248, 255, 188, ${(0.90 * pulse).toFixed(3)})`;
-    ctx.fill();
     ctx.restore();
   }
 
@@ -2245,7 +2227,7 @@
       .requestAdapter({ powerPreference: "high-performance" })
       .then((adapter) => {
         if (!adapter) throw new Error("No suitable WebGPU adapter");
-        return import("./gpu-scene.js?v=13");
+        return import("./gpu-scene.js?v=14");
       })
       .then(({ createGpuScene }) =>
         createGpuScene({

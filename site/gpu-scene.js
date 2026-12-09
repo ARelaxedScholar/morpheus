@@ -301,28 +301,23 @@ fn fs_eye_glow(in: GlowOut) -> @location(0) vec4f {
     if (ax > maxX) {
       discard;
     }
-    let pulse = 0.88 + 0.12 * sin(EU.res.w * 1.8);
-    // Aspect-corrected offset from tracking pupil in units of S
+    let pulse = 0.88 + 0.12 * sin(EU.res.w * 1.6);
+    // Aspect-corrected offset from subtle tracking center in units of S
     let dp = vec2f((in.local.x - in.pupil.x) * 0.088, (in.local.y - in.pupil.y) * 0.162);
     let r = length(dp);
-    let glow = exp(-r * r / (0.032 * 0.032)) * 0.42 * pulse;
-    var ring = 0.0;
-    for (var i: i32 = 1; i <= 4; i++) {
-      let ri = f32(i) * 0.0155;
-      let d = abs(r - ri);
-      let w = smoothstep(0.0026, 0.0004, d);
-      ring += w * select(0.28 - f32(i) * 0.045, 0.56, i == 1);
-    }
-    // Dark slit pupil cutout + bright glint
-    let slit = length(vec2f(dp.x / 0.0068, dp.y / 0.0145));
-    let slitMask = smoothstep(0.75, 1.15, slit);
-    let glint = smoothstep(0.0040, 0.0008, length(dp - vec2f(0.0022, -0.0038))) * 0.88 * pulse;
     let acid = vec3f(231.0, 246.0, 59.0) / 255.0;
     let lav = vec3f(196.0, 181.0, 253.0) / 255.0;
-    let col = mix(lav, acid, smoothstep(0.034, 0.008, r)) * (glow + ring * pulse) * slitMask
-            + vec3f(0.97, 1.0, 0.74) * glint;
-    let a = clamp((glow + ring * pulse) * slitMask + glint, 0.0, 1.0);
-    return vec4f(col, a);
+    var col = vec3f(0.0);
+    var a = 0.0;
+    for (var i: i32 = 1; i <= 5; i++) {
+      let ri = f32(i) * 0.0175;
+      let d = abs(r - ri);
+      let w = smoothstep(0.0022, 0.0004, d);
+      let ra = w * select(0.24 - f32(i) * 0.032, 0.34, i == 1) * pulse;
+      col += select(lav, acid, i == 1) * ra;
+      a += ra;
+    }
+    return vec4f(col, clamp(a, 0.0, 1.0));
   }
   let d2 = dot(in.local, in.local);
   let mask = exp(-d2 * 4.0);
