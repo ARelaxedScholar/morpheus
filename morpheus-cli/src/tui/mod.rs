@@ -8215,7 +8215,8 @@ pub fn run(
     let mut active_mouse_capture = state.mouse_capture;
     let guard = TerminalGuard::enter(active_mouse_capture)?;
     let enhanced_keys = guard.enhanced_keys;
-    let backend = CrosstermBackend::new(SyncFrameWriter::new(io::stdout()));
+    let (sync_writer, frame_gate) = SyncFrameWriter::new_with_gate(io::stdout());
+    let backend = CrosstermBackend::new(sync_writer);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
@@ -8367,10 +8368,16 @@ pub fn run(
         }
 
         if dirty {
-            // `SyncFrameWriter` brackets the entire frame in DEC 2026
-            // synchronized update and flushes it in one single syscall so
-            // modern terminals swap the screen atomically with zero tearing.
-            terminal.draw(|frame| draw(frame, &mut state))?;
+            // `SyncFrameWriter` brackets the entire frame (including ratatui's
+            // post-diff `execute!(Show)` and `execute!(MoveTo)`) in one single
+            // DEC 2026 synchronized update so the cursor never flashes on a
+            // diffed chrome cell before moving back to the composer.
+            frame_gate.set(true);
+            let draw_res = terminal.draw(|frame| draw(frame, &mut state)).map(|_| ());
+            frame_gate.set(false);
+            let flush_res = ratatui::backend::Backend::flush(terminal.backend_mut());
+            draw_res?;
+            flush_res?;
             last_draw = Instant::now();
             dirty = false;
             stream_dirty = false;

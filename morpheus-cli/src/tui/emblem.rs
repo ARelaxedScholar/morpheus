@@ -2,11 +2,14 @@
 //! synchronized frame writer.
 
 use crate::tui_theme::TuiPalette;
+use crossterm::cursor::Hide;
 use crossterm::queue;
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::cell::Cell;
 use std::io::{self, Write};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 // Real-time 60fps 4D Pentachoron (5-cell / hyperpyramid) renderer in Unicode Braille.
@@ -41,30 +44,36 @@ pub(super) fn advance_anim_clock(last: Instant, interval: Duration, now: Instant
 /// synchronized update (`BeginSynchronizedUpdate` .. `EndSynchronizedUpdate`),
 /// and flushes the entire frame in ONE single atomic `write_all` syscall
 /// instead of 10-30 fragmented `LineWriter` writes per frame.
+///
+/// Use [`Self::new_with_gate`] and set the shared gate to `true` before
+/// `terminal.draw(...)`, then `false` + `terminal.backend_mut().flush()?`
+/// immediately after. That keeps `CrosstermBackend`'s internal `execute!(Show)`
+/// and `execute!(MoveTo)` flushes coalesced inside the same synchronized frame
+/// (otherwise the terminal paints a visible frame with the cursor parked at the
+/// last diffed cell before `MoveTo` jumps it back to the composer).
 pub(super) struct SyncFrameWriter<W: Write> {
     pub(super) inner: W,
     frame_buf: Vec<u8>,
+    in_frame: Rc<Cell<bool>>,
 }
 
 impl<W: Write> SyncFrameWriter<W> {
+    #[cfg(test)]
     pub(super) fn new(writer: W) -> Self {
-        Self {
+        Self::new_with_gate(writer).0
+    }
+
+    pub(super) fn new_with_gate(writer: W) -> (Self, Rc<Cell<bool>>) {
+        let gate = Rc::new(Cell::new(false));
+        let this = Self {
             inner: writer,
             frame_buf: Vec::with_capacity(64 * 1024),
-        }
-    }
-}
-
-impl<W: Write> Write for SyncFrameWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.frame_buf.is_empty() && !buf.is_empty() {
-            queue!(&mut self.frame_buf, BeginSynchronizedUpdate)?;
-        }
-        self.frame_buf.extend_from_slice(buf);
-        Ok(buf.len())
+            in_frame: Rc::clone(&gate),
+        };
+        (this, gate)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush_buffer(&mut self) -> io::Result<()> {
         if self.frame_buf.is_empty() {
             return self.inner.flush();
         }
@@ -73,6 +82,27 @@ impl<W: Write> Write for SyncFrameWriter<W> {
         self.frame_buf.clear();
         res?;
         self.inner.flush()
+    }
+}
+
+impl<W: Write> Write for SyncFrameWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.frame_buf.is_empty() && !buf.is_empty() {
+            if self.in_frame.get() {
+                queue!(&mut self.frame_buf, BeginSynchronizedUpdate, Hide)?;
+            } else {
+                queue!(&mut self.frame_buf, BeginSynchronizedUpdate)?;
+            }
+        }
+        self.frame_buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.in_frame.get() {
+            return Ok(());
+        }
+        self.flush_buffer()
     }
 }
 

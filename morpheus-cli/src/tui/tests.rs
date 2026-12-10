@@ -1517,6 +1517,62 @@ fn sync_frame_writer_flushes_entire_frame_in_one_atomic_write() {
 }
 
 #[test]
+fn sync_frame_writer_coalesces_mid_frame_cursor_flushes() {
+    struct CountingWriter {
+        writes: usize,
+        bytes: Vec<u8>,
+    }
+    impl Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (mut writer, gate) = SyncFrameWriter::new_with_gate(CountingWriter {
+        writes: 0,
+        bytes: Vec::new(),
+    });
+    gate.set(true);
+    writer.write_all(b"diff-cells").unwrap();
+    // Simulate CrosstermBackend::show_cursor() calling execute!(Show) -> flush()
+    writer.write_all(b"\x1b[?25h").unwrap();
+    writer.flush().unwrap();
+    assert_eq!(
+        writer.inner.writes, 0,
+        "mid-frame flush from execute!(Show) must not split the DEC 2026 frame"
+    );
+    // Simulate CrosstermBackend::set_cursor_position() calling execute!(MoveTo) -> flush()
+    writer.write_all(b"\x1b[10;5H").unwrap();
+    writer.flush().unwrap();
+    assert_eq!(writer.inner.writes, 0);
+
+    gate.set(false);
+    writer.flush().unwrap();
+    assert_eq!(writer.inner.writes, 1);
+    let out = String::from_utf8_lossy(&writer.inner.bytes);
+    assert!(
+        out.starts_with("\x1b[?2026h\x1b[?25l"),
+        "frame must begin with BeginSynchronizedUpdate + Hide"
+    );
+    assert_eq!(
+        out.matches("\x1b[?2026h").count(),
+        1,
+        "must emit exactly one synchronized block"
+    );
+    assert_eq!(
+        out.matches("\x1b[?2026l").count(),
+        1,
+        "must end with exactly one synchronized block"
+    );
+    assert!(out.ends_with("\x1b[10;5H\x1b[?2026l"));
+}
+
+#[test]
 fn pentachoron_emblem_coalesces_spans_and_elides_blank_rows() {
     let p = TuiPalette::morpheus();
     let emblem = render_3d_morpheus_emblem(1.25, 80, 40, &p);
