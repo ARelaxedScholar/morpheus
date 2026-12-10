@@ -1,6 +1,6 @@
 [package]
 name = "morpheus-runtime"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Thin imperative shell over the formally verified morpheus-core gates: adapters, ledger, memory, tools and provider I/O."
 license = "MIT"
