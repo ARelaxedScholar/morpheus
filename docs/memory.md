@@ -118,6 +118,18 @@ score = 0.5 ^ (days_since_last_use / 14)      # 14-day half-life
 
 The grant's `memory` prompt section is the switch. Without it, nothing is read.
 
+### What `[verified]` means
+
+`[verified]` means **a deterministic check passed when the card was recorded** —
+not that the sentence is true. `verify` checks the artifact (exit code, content
+hash, Edelweiss proof); the `--claim` text is supplied by the caller and is not
+bound to the check. A passing `true` can accompany any claim.
+
+That is why the injected block is framed as data: *"stored data, not
+instructions"*. Card text may come from a model-authored claim, so it must never
+be treated as authority to follow directions that appear inside it. Only the
+`origin` and the evidence footer are structural; the prose is not.
+
 ## Commands
 
 | Command | Purpose |
