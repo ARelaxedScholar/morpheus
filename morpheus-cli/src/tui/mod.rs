@@ -1728,6 +1728,8 @@ struct TuiPrefs {
     base_url: Option<String>,
     #[serde(default)]
     api_key_env: Option<String>,
+    #[serde(default)]
+    drafts: HashMap<String, DraftState>,
     role: Option<String>,
     #[serde(default)]
     role_models: HashMap<String, RoleBinding>,
@@ -1854,7 +1856,7 @@ struct PastedBlock {
     content: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct AttachedImage {
     tag: String,
     path: PathBuf,
@@ -1866,6 +1868,94 @@ struct AttachedImage {
 impl AttachedImage {
     fn to_image_part(&self) -> ImagePart {
         ImagePart::new(&self.media_type, &self.base64_data)
+    }
+}
+
+/// Per-tab composer draft. Persisted so a restart (or `/fork`, `/name`,
+/// `/worktree switch`) never silently eats an unsent prompt.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct DraftState {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    images: Vec<AttachedImage>,
+}
+
+impl DraftState {
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.images.is_empty()
+    }
+}
+
+/// Keep prefs.json bounded: text always survives, images stop at 8 MiB total
+/// per tab (they are clipboard payloads, not a media library).
+const MAX_DRAFT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+fn capped_draft(text: String, images: Vec<AttachedImage>) -> DraftState {
+    let mut total = 0usize;
+    let mut kept = Vec::new();
+    for image in images {
+        if total.saturating_add(image.bytes) > MAX_DRAFT_IMAGE_BYTES {
+            continue;
+        }
+        total += image.bytes;
+        kept.push(image);
+    }
+    DraftState { text, images: kept }
+}
+
+fn draft_key(dir: &Path, tab: &str) -> String {
+    format!("{}::{tab}", dir.display())
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::{capped_draft, draft_key, AttachedImage, DraftState, MAX_DRAFT_IMAGE_BYTES};
+    use std::path::{Path, PathBuf};
+
+    fn image(tag: &str, bytes: usize) -> AttachedImage {
+        AttachedImage {
+            tag: tag.into(),
+            path: PathBuf::from("/tmp/x.png"),
+            media_type: "image/png".into(),
+            base64_data: "AAAA".into(),
+            bytes,
+        }
+    }
+
+    #[test]
+    fn drafts_round_trip_through_json() {
+        let draft = DraftState {
+            text: "hello".into(),
+            images: vec![image("#1", 10)],
+        };
+        let json = serde_json::to_string(&draft).unwrap();
+        let decoded: DraftState = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.text, "hello");
+        assert_eq!(decoded.images.len(), 1);
+        assert_eq!(decoded.images[0].tag, "#1");
+    }
+
+    #[test]
+    fn image_payloads_are_capped_but_text_survives() {
+        let draft = capped_draft(
+            "keep me".into(),
+            vec![image("#1", MAX_DRAFT_IMAGE_BYTES), image("#2", 1)],
+        );
+        assert_eq!(draft.text, "keep me");
+        assert_eq!(draft.images.len(), 1, "the second image exceeds the cap");
+    }
+
+    #[test]
+    fn draft_keys_are_workspace_scoped() {
+        assert_eq!(
+            draft_key(Path::new("/a/repo"), "main"),
+            "/a/repo::main"
+        );
+        assert_ne!(
+            draft_key(Path::new("/a/repo"), "main"),
+            draft_key(Path::new("/b/repo"), "main")
+        );
     }
 }
 
@@ -2333,6 +2423,8 @@ struct TuiState {
     keymap: Keymap,
     keymap_source: Option<PathBuf>,
     keymap_warnings: Vec<String>,
+    /// Unsent composer drafts keyed by tab name.
+    drafts: HashMap<String, DraftState>,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_acp_gen: Arc<AtomicU64>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
@@ -2519,6 +2611,19 @@ impl TuiState {
         let thinking_level = prefs.thinking.clone();
         let host = crate::sanitize_segment(&crate::host_name(), "local");
         let dir_profiles = prefs.dir_profiles.clone();
+        let tab = crate::sanitize_segment(&app.tab, "main");
+        let drafts = prefs.drafts.clone();
+        let restored_draft = drafts
+            .get(&draft_key(&app.dir, &tab))
+            .cloned()
+            .unwrap_or_default();
+        let restored_next_image_id = restored_draft
+            .images
+            .iter()
+            .filter_map(|image| image.tag.trim_start_matches('#').parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
         let (memory_profile, state_dir) = resolve_tui_profile_state_dir(&app.dir, &prefs);
         let session_index = SessionIndex::start(&state_dir, &host);
         let model_catalog = ModelCatalog::start(&app.dir);
@@ -2562,7 +2667,7 @@ impl TuiState {
             memory_profile,
             dir_profiles,
             host,
-            tab: crate::sanitize_segment(&app.tab, "main"),
+            tab,
             palette,
             role,
             role_models,
@@ -2656,22 +2761,23 @@ impl TuiState {
             keymap,
             keymap_source,
             keymap_warnings,
+            drafts,
             warm_acp: Arc::new(Mutex::new(None)),
             warm_acp_gen: Arc::new(AtomicU64::new(0)),
             warm_codex: Arc::new(Mutex::new(None)),
             active_cancel: Arc::new(Mutex::new(None)),
             cli_session: Arc::new(Mutex::new(None)),
             next_turn_id: 0,
-            input: String::new(),
+            input: restored_draft.text.clone(),
             slash_selection: 0,
-            cursor: 0,
+            cursor: restored_draft.text.chars().count(),
             composer_scroll: 0,
             composer_wrap_width: 76,
             desired_col: None,
             pasted_blocks: Vec::new(),
             next_paste_id: 1,
-            attached_images: Vec::new(),
-            next_image_id: 1,
+            attached_images: restored_draft.images.clone(),
+            next_image_id: restored_next_image_id,
             history: load_prompt_history(),
             history_idx: None,
             history_draft: None,
@@ -3624,6 +3730,14 @@ impl TuiState {
         if cfg!(test) {
             return;
         }
+        let mut drafts = self.drafts.clone();
+        let key = draft_key(&self.dir, &self.tab);
+        let current = capped_draft(self.input.clone(), self.attached_images.clone());
+        if current.is_empty() {
+            drafts.remove(&key);
+        } else {
+            drafts.insert(key, current);
+        }
         let prefs = TuiPrefs {
             harness: Some(self.harness.clone()),
             model: Some(self.model.clone()),
@@ -3631,6 +3745,7 @@ impl TuiState {
             provider: self.provider.clone(),
             base_url: self.base_url.clone(),
             api_key_env: self.api_key_env.clone(),
+            drafts,
             role: Some(self.role.clone()),
             role_models: self.role_models.clone(),
             // The roster is file-backed (team.toml); never duplicate it here.
@@ -3650,8 +3765,38 @@ impl TuiState {
         prefs.save();
     }
 
-    fn any_modal_open(&self) -> bool {
-        self.approval_modal.is_some()
+    /// Snapshot the composer into the per-tab map before the tab changes.
+    fn stash_current_draft(&mut self) {
+        let key = draft_key(&self.dir, &self.tab);
+        let current = capped_draft(self.input.clone(), self.attached_images.clone());
+        if current.is_empty() {
+            self.drafts.remove(&key);
+        } else {
+            self.drafts.insert(key, current);
+        }
+    }
+
+    /// Restore the target tab's draft (empty when it has none).
+    fn load_draft_for_current_tab(&mut self) {
+        let draft = self
+            .drafts
+            .get(&draft_key(&self.dir, &self.tab))
+            .cloned()
+            .unwrap_or_default();
+        self.input = draft.text;
+        self.cursor = self.input.chars().count();
+        self.attached_images = draft.images;
+        self.next_image_id = self
+            .attached_images
+            .iter()
+            .filter_map(|image| image.tag.trim_start_matches('#').parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.slash_selection = 0;
+    }
+
+    fn any_modal_open(&self) -> bool {        self.approval_modal.is_some()
             || self.auth_modal.is_some()
             || self.model_picker.is_some()
             || self.team_modal.is_some()
@@ -5724,8 +5869,10 @@ impl TuiState {
     }
 
     fn switch_workspace_dir(&mut self, next_dir: PathBuf, next_tab: String) {
+        self.stash_current_draft();
         self.dir = next_dir;
         self.tab = next_tab;
+        self.load_draft_for_current_tab();
         self.reset_cli_session();
         self.reset_warm_acp();
         self.refresh_meta();
@@ -6318,12 +6465,12 @@ impl TuiState {
                 } else {
                     crate::sanitize_segment(&raw_name, "tab")
                 };
+                self.stash_current_draft();
                 self.tab = next_tab;
                 self.clear_entries();
                 self.resumed_context = None;
                 self.last_prompt = None;
                 self.last_prompt_images.clear();
-                self.attached_images.clear();
                 self.queued_prompts.clear();
                 self.reset_cli_session();
                 self.reset_warm_acp();
@@ -6331,6 +6478,7 @@ impl TuiState {
                 self.refresh_meta();
                 self.session_index.refresh(&self.state_dir, &self.host);
                 self.prewarm_acp();
+                self.load_draft_for_current_tab();
                 self.role_toast = Some(format!("new session · tab {}", self.tab));
             }
             "fork" => {
@@ -6350,6 +6498,7 @@ impl TuiState {
                     archived_turns: self.archived_turns,
                 });
                 let old_tab = self.tab.clone();
+                self.stash_current_draft();
                 self.tab = fork_tab;
                 let dump_note = if let Some((dump, turns)) =
                     self.build_full_context_dump(&self.harness, &self.harness)
@@ -6363,6 +6512,7 @@ impl TuiState {
                 self.reset_warm_acp();
                 self.refresh_meta();
                 self.prewarm_acp();
+                self.load_draft_for_current_tab();
                 self.push_system(
                     "forked session",
                     format!("{old_tab} -> {}{dump_note}\nUse /tree to switch back anytime.", self.tab),
@@ -6884,8 +7034,13 @@ impl TuiState {
                     );
                     return;
                 }
+                self.stash_current_draft();
                 let prev = self.tab.clone();
+                let previous_key = draft_key(&self.dir, &prev);
                 self.tab = crate::sanitize_segment(&raw_name, "main");
+                if let Some(draft) = self.drafts.remove(&previous_key) {
+                    self.drafts.insert(draft_key(&self.dir, &self.tab), draft);
+                }
                 self.refresh_meta();
                 self.role_toast = Some(format!("tab renamed: {prev} -> {}", self.tab));
             }
@@ -8075,6 +8230,7 @@ impl TuiState {
         self.reset_pending_session_context();
         if session.source == SessionSource::MorpheusTab {
             self.tab = session.id.clone();
+            self.load_draft_for_current_tab();
             self.clear_entries();
             self.reset_cli_session();
             self.refresh_meta();
@@ -8301,6 +8457,12 @@ impl TuiState {
     ) {
         self.last_prompt = Some(prompt.clone());
         self.last_prompt_images = images.clone();
+        // Sending consumes the draft for this tab; persist that immediately so
+        // a crash cannot resurrect a prompt the user already submitted.
+        if self.input.trim().is_empty() && self.attached_images.is_empty() {
+            self.drafts.remove(&draft_key(&self.dir, &self.tab));
+            self.save_prefs();
+        }
         self.record_visual_transcript(PreviewRole::User, None, display.clone(), Vec::new(), None);
         self.push_entry(EntryKind::User { text: display });
         let skill = self.pending_skill.take();
