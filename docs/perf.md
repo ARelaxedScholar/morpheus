@@ -31,24 +31,36 @@ Set `MORPHEUS_PERF_BUDGETS=1` to enforce the reference budgets (currently
 
 | Metric | Value |
 |---|---|
-| status median | 8 ms |
-| status p95 | 8 ms |
-| first content | 769 ms |
-| turn total | 798 ms |
-| peak RSS | 148,568 KiB (~145 MiB) |
+| status median | 12 ms |
+| status p95 | 13 ms |
+| cold first content (first run, cache empty) | 1650 ms |
+| first content (warm cache) | 55 ms |
+| turn total (warm cache) | 57 ms |
+| peak RSS | 144,816 KiB (~141 MiB, cold run) |
 
-Debug binary for comparison: status 29 ms, first content 892 ms, total 925 ms.
+Debug binary before the cache for comparison: status 29 ms, first content
+892 ms, total 925 ms.
 
-## Finding: MCP startup dominates the turn
+## Finding: MCP startup dominated the turn
 
-`strace -f -e trace=execve` on a dry-run turn shows ~107 `execve` calls: the
-engine starts every MCP server configured across the user's harnesses before the
-provider request is made. The actual HTTP request is sent ~0.88 s after process
-start; `status` is single-digit milliseconds. The mock provider only accounts
-for 20 ms.
+`strace -f -e trace=execve` on a dry-run turn showed ~107 `execve` calls: the
+engine started every MCP server configured across the user's harnesses before
+the provider request. The HTTP request was sent ~0.88 s after process start;
+`status` was single-digit milliseconds and the mock provider only accounts for
+20 ms.
 
-That is the current lightspeed ceiling for a one-shot turn on a machine with
-several MCP servers. The next optimization is **lazy / disk-cached MCP tool
-schemas**: discover tool names from a cache, start a server only when a tool is
-actually called, and invalidate on config change or `/mcp reload`. Measuring
-that change against this harness is the acceptance test.
+## Fix: on-disk MCP tool schema cache
+
+`list_tools_cached` now checks `$XDG_CACHE_HOME/morpheus/mcp-tools/<fingerprint>.json`
+(6 h TTL) before starting a server. Config changes flip the fingerprint;
+`/mcp reload` removes the directory. A warm run therefore builds tool schemas
+without spawning anything, and a server starts only when one of its tools is
+actually called.
+
+Warm first content dropped **755 ms → 55 ms** and turn total **778 ms → 57 ms**.
+The cold first run still pays server startup (1650 ms here) because it
+populates the cache; that is the one-time cost per config change.
+
+`peak_rss_kb` is `RUSAGE_CHILDREN.ru_maxrss` across the whole test, so it
+reflects the cold run that spawned the servers; a warm run's RSS is not
+separately measured yet.

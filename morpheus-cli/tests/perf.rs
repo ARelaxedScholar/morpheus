@@ -43,6 +43,7 @@ fn base(dir: &Path) -> Command {
         .env("TERM", "dumb")
         .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
         .env("XDG_DATA_HOME", dir.join(".xdg-data"))
+        .env("XDG_CACHE_HOME", dir.join(".xdg-cache"))
         .env_remove("MORPHEUS_PROFILE");
     command
 }
@@ -216,6 +217,9 @@ fn lightspeed_report() {
     let status_p95 = p95(&mut statuses.clone());
 
     let (base_url, provider) = spawn_mock_provider();
+    // First turn populates the MCP tool-schema cache; later turns must not
+    // spawn servers just to list tools.
+    let (cold_first, _cold_total) = turn_once(&dir, &base_url);
     let mut firsts = Vec::new();
     let mut totals = Vec::new();
     for _ in 0..3 {
@@ -229,6 +233,7 @@ fn lightspeed_report() {
         "status_median_ms": status_median,
         "status_p95_ms": status_p95,
         "status_max_ms": statuses.iter().copied().max(),
+        "cold_first_content_ms": cold_first,
         "first_content_ms": median(&mut firsts.clone()),
         "first_content_p95_ms": p95(&mut firsts.clone()),
         "turn_total_ms": median(&mut totals.clone()),
@@ -236,8 +241,9 @@ fn lightspeed_report() {
         "peak_rss_kb": peak_rss_kb(),
         "budgets": {
             "status_median_ms": 1000,
-            "first_content_ms": 3000,
-            "turn_total_ms": 5000,
+            "cold_first_content_ms": 3000,
+            "first_content_ms": 1000,
+            "turn_total_ms": 2000,
             "peak_rss_kb": 150_000
         }
     });
@@ -245,13 +251,14 @@ fn lightspeed_report() {
 
     if std::env::var("MORPHEUS_PERF_BUDGETS").ok().as_deref() == Some("1") {
         assert!(status_median < 1000, "status median {status_median}ms");
+        assert!(cold_first < 3000, "cold first content {cold_first}ms");
         assert!(
-            report["first_content_ms"].as_u64().unwrap_or(u64::MAX) < 3000,
+            report["first_content_ms"].as_u64().unwrap_or(u64::MAX) < 1000,
             "first content {}ms",
             report["first_content_ms"]
         );
         assert!(
-            report["turn_total_ms"].as_u64().unwrap_or(u64::MAX) < 5000,
+            report["turn_total_ms"].as_u64().unwrap_or(u64::MAX) < 2000,
             "turn total {}ms",
             report["turn_total_ms"]
         );

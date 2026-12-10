@@ -36,6 +36,7 @@ fn base(dir: &Path) -> Command {
         // see each other's ledger, cards, or sessions.
         .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
         .env("XDG_DATA_HOME", dir.join(".xdg-data"))
+        .env("XDG_CACHE_HOME", dir.join(".xdg-cache"))
         .env_remove("MORPHEUS_PROFILE")
         .env_remove("CODEX_HOME");
     command
