@@ -29,9 +29,10 @@ pub fn run(
     harness: Option<String>,
     provider: Option<String>,
     base_url: Option<String>,
+    attach: Option<String>,
 ) -> Result<i32, CliError> {
     if !app.json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        return crate::tui::run(app, role, harness, provider, base_url);
+        return crate::tui::run(app, role, harness, provider, base_url, attach);
     }
 
     let engine = app.engine()?;

@@ -2436,6 +2436,8 @@ struct TuiState {
     keymap_warnings: Vec<String>,
     /// Unsent composer drafts keyed by tab name.
     drafts: HashMap<String, DraftState>,
+    /// Attached session host (url, token) when the pane was started with --attach.
+    session_host: Option<(String, String)>,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_acp_gen: Arc<AtomicU64>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
@@ -2515,6 +2517,7 @@ fn acp_command_args(harness: &str, posture: PermissionPosture) -> Vec<String> {
 }
 
 impl TuiState {
+    #[cfg(test)]
     fn new(
         app: &App,
         engine: &MorpheusEngine,
@@ -2522,6 +2525,18 @@ impl TuiState {
         harness: Option<String>,
         provider: Option<String>,
         base_url: Option<String>,
+    ) -> Result<Self, CliError> {
+        Self::new_with_attach(app, engine, role, harness, provider, base_url, None)
+    }
+
+    fn new_with_attach(
+        app: &App,
+        engine: &MorpheusEngine,
+        role: Option<String>,
+        harness: Option<String>,
+        provider: Option<String>,
+        base_url: Option<String>,
+        attach: Option<String>,
     ) -> Result<Self, CliError> {
         let prefs = TuiPrefs::load();
 
@@ -2671,6 +2686,10 @@ impl TuiState {
         let team_ignored_untrusted = team_load.workspace_ignored_untrusted;
         let team_fingerprint = team_file_fingerprint(&app.dir);
         let (keymap, keymap_source, keymap_warnings) = load_keymap(&app.dir);
+        let session_host = attach.map(|url| {
+            let token = std::env::var(morpheus_runtime::DEFAULT_TOKEN_ENV).unwrap_or_default();
+            (url, token)
+        });
         let (meta_tx, meta_rx) = mpsc::channel();
         let mut state = Self {
             dir: app.dir.clone(),
@@ -2773,6 +2792,7 @@ impl TuiState {
             keymap_source,
             keymap_warnings,
             drafts,
+            session_host,
             warm_acp: Arc::new(Mutex::new(None)),
             warm_acp_gen: Arc::new(AtomicU64::new(0)),
             warm_codex: Arc::new(Mutex::new(None)),
@@ -2813,6 +2833,37 @@ impl TuiState {
             state.provider.clone(),
             state.dir.clone(),
         );
+        if let Some((url, token)) = state.session_host.clone() {
+            match morpheus_runtime::serve_health(&url) {
+                Ok(health) => {
+                    let events =
+                        morpheus_runtime::serve_events(&url, &token, 0, 50).unwrap_or_default();
+                    let mut body = format!(
+                        "url    {url}\npid    {}\nevents {}\ntail   {}",
+                        health.get("pid").and_then(|value| value.as_u64()).unwrap_or(0),
+                        health
+                            .get("events")
+                            .and_then(|value| value.as_u64())
+                            .unwrap_or(0),
+                        events.len()
+                    );
+                    if token.trim().is_empty() {
+                        body.push_str(
+                            "\nwarning: MORPHEUS_SERVE_TOKEN is unset; turn events will not upload",
+                        );
+                    }
+                    state.push_system("attached", body, SystemTone::Success);
+                }
+                Err(error) => {
+                    state.session_host = None;
+                    state.push_system(
+                        "attach failed",
+                        format!("{url}: {error}"),
+                        SystemTone::Warning,
+                    );
+                }
+            }
+        }
         if let Some(error) = team_load_error {
             state.push_system(
                 "orchestrator team",
@@ -3816,8 +3867,38 @@ impl TuiState {
             || self.settings_modal.is_some()
     }
 
-    fn binding_context(&self) -> KeyContext {
-        KeyContext {
+    /// Upload one completed turn to the attached session host, off the UI
+    /// thread so a slow server can never stall the pane.
+    fn post_session_event(&self, result: &WorkerResult) {
+        let Some((url, token)) = self.session_host.as_ref() else {
+            return;
+        };
+        if token.trim().is_empty() {
+            return;
+        }
+        let (status, detail) = match result {
+            WorkerResult::Assistant { footer, .. } => ("ok", footer.clone()),
+            WorkerResult::Refused { detail, .. } => ("refused", detail.clone()),
+            WorkerResult::Error(error) => ("error", error.clone()),
+            WorkerResult::DryRun { title, .. } => ("dry", title.clone()),
+        };
+        let event = serde_json::json!({
+            "kind": "turn",
+            "harness": self.harness,
+            "model": self.model,
+            "role": self.role,
+            "tab": self.tab,
+            "status": status,
+            "detail": detail,
+        });
+        let url = url.clone();
+        let token = token.clone();
+        std::thread::spawn(move || {
+            let _ = morpheus_runtime::post_event(&url, &token, &event);
+        });
+    }
+
+    fn binding_context(&self) -> KeyContext {        KeyContext {
             modal_open: self.any_modal_open(),
             busy: self.is_busy(),
             dry_run: self.dry_run,
@@ -5333,6 +5414,7 @@ impl TuiState {
                         changed = true;
                     }
                     Ok(WorkerMsg::Finished(res)) => {
+                        self.post_session_event(&res);
                         done = Some(*res);
                         changed = true;
                         break;
@@ -9325,13 +9407,14 @@ pub fn run(
     harness: Option<String>,
     provider: Option<String>,
     base_url: Option<String>,
+    attach: Option<String>,
 ) -> Result<i32, CliError> {
     let prefs = TuiPrefs::load();
     let (memory_profile, state_dir) = resolve_tui_profile_state_dir(&app.dir, &prefs);
     let host = crate::sanitize_segment(&crate::host_name(), "local");
     let tab = crate::sanitize_segment(&app.tab, "main");
     let engine = MorpheusEngine::open_with_profile(&app.dir, &state_dir, &memory_profile, host, tab)?;
-    let mut state = TuiState::new(app, &engine, role, harness, provider, base_url)?;
+    let mut state = TuiState::new_with_attach(app, &engine, role, harness, provider, base_url, attach)?;
     // Warm DNS + TLS keep-alive sockets in the background while the user types.
     state.prewarm_provider_origin();
 

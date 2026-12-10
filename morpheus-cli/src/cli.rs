@@ -98,6 +98,31 @@ pub enum Command {
         action: SecretsCmd,
     },
 
+    /// Run the local session host (loopback HTTP + append-only event log).
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Env var holding the bearer token; generated and printed when unset.
+        #[arg(long = "token-env", default_value = "MORPHEUS_SERVE_TOKEN")]
+        token_env: String,
+    },
+
+    /// Inspect or feed a running session host.
+    Attach {
+        #[arg(value_name = "URL")]
+        url: String,
+        #[arg(long = "token-env", default_value = "MORPHEUS_SERVE_TOKEN")]
+        token_env: String,
+        /// Print events after this sequence number.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        /// Append a JSON object to the log instead of reading.
+        #[arg(long, value_name = "JSON")]
+        send: Option<String>,
+    },
+
     /// Trust or untrust this workspace's repo-scoped plugins, harnesses, and profiles.
     Trust {
         /// Workspace to trust (defaults to --dir).
@@ -158,6 +183,10 @@ pub enum Command {
         /// Initial provider base URL for the built-in loop.
         #[arg(long = "base-url", value_name = "URL")]
         base_url: Option<String>,
+
+        /// Attach to a running `morpheus serve` (token from MORPHEUS_SERVE_TOKEN).
+        #[arg(long, value_name = "URL")]
+        attach: Option<String>,
     },
 }
 

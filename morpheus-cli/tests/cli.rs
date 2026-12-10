@@ -4,7 +4,7 @@
 //! are gated previews or typed refusals, and verification is deterministic.
 
 use serde_json::Value;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1871,6 +1871,58 @@ fn secrets_set_list_and_remove_never_print_the_value() {
 
     let listed = run_json(&dir, &["secrets", "list"]);
     assert!(json_of(&listed)["keys"].as_array().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn serve_and_attach_round_trip_over_loopback() {
+    let dir = temp_dir("serve-attach");
+    let token = "test-token-123";
+    let mut command = base(&dir);
+    command
+        .args(["serve", "--port", "0"])
+        .env("MORPHEUS_SERVE_TOKEN", token)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn serve");
+    let serve_stdout = child.stdout.take().expect("serve stdout");
+    let mut reader = BufReader::new(serve_stdout);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("read ready line");
+    let ready: Value = serde_json::from_str(ready_line.trim()).expect("ready json");
+    assert_eq!(ready["status"], "ready");
+    let url = ready["url"].as_str().expect("ready url").to_string();
+
+    let attach = |args: &[&str]| {
+        base(&dir)
+            .arg("--json")
+            .args(args)
+            .env("MORPHEUS_SERVE_TOKEN", token)
+            .output()
+            .expect("run attach")
+    };
+
+    let health = attach(&["attach", &url]);
+    assert!(health.status.success(), "{}", stdout(&health));
+    assert_eq!(json_of(&health)["health"]["status"], "ok");
+
+    let sent = attach(&[
+        "attach",
+        &url,
+        "--send",
+        r#"{"kind":"turn","harness":"morpheus","status":"ok"}"#,
+    ]);
+    assert!(sent.status.success(), "{}", stdout(&sent));
+    assert_eq!(json_of(&sent)["event"]["seq"], 1);
+
+    let listed = attach(&["attach", &url]);
+    assert!(listed.status.success(), "{}", stdout(&listed));
+    let events = json_of(&listed)["events"].as_array().unwrap().clone();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "turn");
+
+    let _ = child.kill();
+    let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
