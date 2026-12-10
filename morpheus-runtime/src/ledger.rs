@@ -11,6 +11,7 @@ use morpheus_core::{
     BudgetMeterMode, EdgMode, FreehandMode, PolicyAxes, ReceiptsMode, RefusalReason,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -125,8 +126,14 @@ impl ElidedRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkRow {
     pub task_id: String,
+    /// Caller-authored description. Recorded for audit; never injected into a
+    /// prompt (verified cards use a verifier-generated summary).
     pub claim: String,
     pub verifier: String,
+    /// Verifier-specific evidence (command, args, exit code, expected hash,
+    /// crate dir). Missing on rows written before this field existed.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub verifier_params: Value,
     pub artifact_ref: String,
     pub artifact_sha256: String,
     pub mark_state: String,
@@ -895,6 +902,7 @@ mod tests {
                     task_id: "task_31".into(),
                     claim: "verified".into(),
                     verifier: "edelweiss".into(),
+                    verifier_params: serde_json::Value::Null,
                     artifact_ref: "morpheus-core".into(),
                     artifact_sha256: "a".repeat(64),
                     mark_state: "Marked".into(),

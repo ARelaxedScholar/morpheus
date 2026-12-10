@@ -491,6 +491,8 @@ pub enum VerifyCmd {
         lock: PathBuf,
         #[arg(long, value_name = "ID")]
         task: String,
+        /// Operator description recorded in the ledger. Cards use the
+        /// verifier's own generated summary, never this text.
         #[arg(long, value_name = "TEXT")]
         claim: String,
     },
@@ -499,6 +501,8 @@ pub enum VerifyCmd {
     Cmd {
         #[arg(long, value_name = "ID")]
         task: String,
+        /// Operator description recorded in the ledger. Cards use the
+        /// verifier's own generated summary, never this text.
         #[arg(long, value_name = "TEXT")]
         claim: String,
         #[arg(long, value_name = "PATH")]
@@ -512,6 +516,8 @@ pub enum VerifyCmd {
     Hash {
         #[arg(long, value_name = "ID")]
         task: String,
+        /// Operator description recorded in the ledger. Cards use the
+        /// verifier's own generated summary, never this text.
         #[arg(long, value_name = "TEXT")]
         claim: String,
         #[arg(long, value_name = "PATH")]
@@ -545,7 +551,7 @@ pub enum CardsCmd {
     },
     /// Rebuild the disposable FTS5 index from cards/*.md.
     Rebuild,
-    /// Promote a card. Only a Marked artifact may be promoted.
+    /// Promote a hand-written card (operator origin). A real Mark must exist.
     Promote(PromoteArgs),
 }
 

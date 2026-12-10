@@ -598,6 +598,12 @@ impl MorpheusEngine {
     }
 
     pub fn promote_card(&self, draft: CardDraft) -> Result<Card> {
+        self.promote_card_with_origin(draft, "verified")
+    }
+
+    /// Promote a card whose prose was written by `origin` (`verified`,
+    /// `distilled`, or `operator`). The Mark gate is identical.
+    pub fn promote_card_with_origin(&self, draft: CardDraft, origin: &str) -> Result<Card> {
         let reference = draft.mark_ref.trim().to_string();
         if reference.is_empty() {
             return Err(RuntimeError::Memory(
@@ -614,7 +620,8 @@ impl MorpheusEngine {
                 "no Marked ledger row matches {reference:?}; run `morpheus verify` first"
             )));
         }
-        self.memory.promote_card(draft, MarkState::Marked)
+        self.memory
+            .promote_card_with_origin(draft, MarkState::Marked, origin)
     }
 
     /// The newest row that carries a real Mark, if any.
@@ -684,14 +691,22 @@ impl MorpheusEngine {
         } else {
             mark.task_id.clone()
         };
-        self.promote_card(CardDraft {
-            slug: Some(format!("verified-{task}")),
-            handle: receipt.handle,
-            scope: "verified".into(),
-            summary,
-            mark_ref: row.row_sha256.clone(),
-            body,
-        })
+        let origin = if distilled.is_some() {
+            "distilled"
+        } else {
+            "verified"
+        };
+        self.promote_card_with_origin(
+            CardDraft {
+                slug: Some(format!("verified-{task}")),
+                handle: receipt.handle,
+                scope: "verified".into(),
+                summary,
+                mark_ref: row.row_sha256.clone(),
+                body,
+            },
+            origin,
+        )
     }
 
     pub fn read_card(&self, slug: &str) -> Result<Card> {
@@ -877,6 +892,7 @@ fn mark_row(mark: &Mark) -> MarkRow {
         task_id: mark.task_id.clone(),
         claim: mark.claim.clone(),
         verifier: mark.verifier.clone(),
+        verifier_params: mark.verifier_params.clone(),
         artifact_ref: mark.artifact_ref.clone(),
         artifact_sha256: mark.artifact_sha256.clone(),
         mark_state: mark.mark_state_str().into(),

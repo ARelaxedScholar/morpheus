@@ -10,6 +10,7 @@ use crate::ledger::{LedgerRow, MarkRow};
 use crate::models::DiscoveredModel;
 use crate::providers::{Message, Provider, ProviderRequest};
 use morpheus_core::ModelTier;
+use std::path::Path;
 
 /// Prose written by a model for one Mark. Bounded before it reaches a card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,23 +30,67 @@ recall can match them. Output strict JSON only, no prose, no code fence:\n\
 \"body\": \"at most 480 characters, the durable fact and the exact command or \
 artifact that proves it\"}";
 
-/// The deterministic evidence footer. Every card carries it, distilled or not.
-pub fn evidence_body(
-    claim: &str,
-    verifier: &str,
-    artifact_ref: &str,
-    sha256: &str,
-    detail: &str,
-) -> String {
-    // Each field is bounded on its own, so a runaway claim or path cannot
-    // bloat every turn that scans the store. The hash stays intact because it
-    // is short and comes before any truncation.
+/// The summary of a verified card is written by the verifier from its own
+/// evidence, never from caller text. That is what `[verified]` promises.
+pub fn verified_summary(mark: &MarkRow) -> String {
+    let params = &mark.verifier_params;
+    match mark.verifier.as_str() {
+        "command" => {
+            let program = params
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("command");
+            let args: Vec<&str> = params
+                .get("args")
+                .and_then(serde_json::Value::as_array)
+                .map(|args| args.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            let command = if args.is_empty() {
+                program.to_string()
+            } else {
+                format!("{program} {}", args.join(" "))
+            };
+            match params.get("exit_code") {
+                Some(serde_json::Value::Number(code)) => {
+                    format!("`{}` exited {code}", bounded(&command, 120))
+                }
+                _ => format!("`{}` succeeded", bounded(&command, 120)),
+            }
+        }
+        "file_sha256" => {
+            let path = params
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(mark.artifact_ref.as_str());
+            let short: String = mark.artifact_sha256.chars().take(12).collect();
+            format!("`{}` matches sha256 {short}", file_name(path))
+        }
+        "edelweiss" => {
+            let dir = params
+                .get("crate_dir")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(mark.artifact_ref.as_str());
+            format!("`{}` verifies against its lockfile", file_name(dir))
+        }
+        other => format!("`{}` passed {other}", file_name(&mark.artifact_ref)),
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+}
+
+/// Evidence footer for a verified card. Deliberately excludes the caller's
+/// claim: it is recorded in the ledger and never injected into a prompt.
+pub fn verified_body(mark: &MarkRow, detail: &str) -> String {
     let mut out = format!(
-        "claim: {}\nverifier: {}\nartifact: {}\nsha256: {}\n",
-        bounded(claim, 2_000),
-        bounded(verifier, 100),
-        bounded(artifact_ref, 1_000),
-        sha256
+        "verifier: {}\nartifact: {}\nsha256: {}\n",
+        bounded(&mark.verifier, 100),
+        bounded(&mark.artifact_ref, 1_000),
+        mark.artifact_sha256
     );
     if !detail.trim().is_empty() {
         out.push_str("detail: ");
@@ -203,17 +248,15 @@ fn distiller_rank(model: &DiscoveredModel, routed_provider: &str) -> (u8, u8) {
 }
 
 /// The card text for a mark: model prose when present, evidence always.
-pub fn card_text(mark: &MarkRow, detail: &str, distilled: Option<&DistilledCard>) -> (String, String) {
-    let evidence = evidence_body(
-        &mark.claim,
-        &mark.verifier,
-        &mark.artifact_ref,
-        &mark.artifact_sha256,
-        detail,
-    );
+pub fn card_text(
+    mark: &MarkRow,
+    detail: &str,
+    distilled: Option<&DistilledCard>,
+) -> (String, String) {
+    let evidence = verified_body(mark, detail);
     match distilled {
         Some(card) => (card.summary.clone(), format!("{}\n\n{evidence}", card.body)),
-        None => (mark.claim.clone(), evidence),
+        None => (verified_summary(mark), evidence),
     }
 }
 
@@ -238,6 +281,11 @@ mod tests {
             task_id: "render-loop".into(),
             claim: "cargo test -p render exits 0".into(),
             verifier: "command".into(),
+            verifier_params: serde_json::json!({
+                "command": "cargo",
+                "args": ["test", "-p", "render"],
+                "exit_code": 0
+            }),
             artifact_ref: "/tmp/render.log".into(),
             artifact_sha256: "a".repeat(64),
             mark_state: "Marked".into(),
@@ -265,16 +313,42 @@ mod tests {
 
         let (summary, body) = card_text(&mark(), "exit 0", Some(&card));
         assert_eq!(summary, card.summary);
-        assert!(body.contains("claim: cargo test -p render exits 0"));
+        assert!(body.starts_with(&card.body), "model prose leads");
+        assert!(body.contains("verifier: command"));
         assert!(body.contains(&"a".repeat(64)));
+        assert!(!body.contains("claim: "), "the claim stays in the ledger");
     }
 
     #[test]
-    fn no_distillation_falls_back_to_the_claim() {
+    fn no_distillation_uses_the_verifier_summary_and_hides_the_claim() {
         let (summary, body) = card_text(&mark(), "exit 0", None);
-        assert_eq!(summary, "cargo test -p render exits 0");
-        assert!(body.starts_with("claim: cargo test -p render exits 0"));
+        // The summary is generated from the verifier's own evidence...
+        assert_eq!(summary, "`cargo test -p render` exited 0");
+        // ...and the caller's claim never reaches the card.
+        assert!(body.starts_with("verifier: command"), "{body}");
         assert!(body.contains("detail: exit 0"));
+        assert!(!body.contains("cargo test -p render exits 0"), "{body}");
+    }
+
+    #[test]
+    fn verified_summaries_are_generated_for_every_verifier() {
+        let mut hash = mark();
+        hash.verifier = "file_sha256".into();
+        hash.artifact_ref = "/tmp/artifact.txt".into();
+        hash.artifact_sha256 = "abcdef0123456789".into();
+        hash.verifier_params = serde_json::json!({"path": "/tmp/artifact.txt"});
+        assert_eq!(
+            verified_summary(&hash),
+            "`artifact.txt` matches sha256 abcdef012345"
+        );
+
+        let mut proof = mark();
+        proof.verifier = "edelweiss".into();
+        proof.verifier_params = serde_json::json!({"crate_dir": "/src/morpheus-core"});
+        assert_eq!(
+            verified_summary(&proof),
+            "`morpheus-core` verifies against its lockfile"
+        );
     }
 
     #[test]

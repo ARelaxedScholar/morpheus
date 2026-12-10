@@ -183,6 +183,17 @@ impl MemoryStore {
     /// Promote a card. This is refused unless `mark_state` is exactly `Marked`
     /// (checked through the verified `DefaultMarkPolicy::can_promote`).
     pub fn promote_card(&self, draft: CardDraft, mark_state: MarkState) -> Result<Card> {
+        self.promote_card_with_origin(draft, mark_state, "verified")
+    }
+
+    /// Promote with an explicit origin: `verified` (verifier-written prose),
+    /// `distilled` (model prose from a Mark), or `operator` (human prose).
+    pub fn promote_card_with_origin(
+        &self,
+        draft: CardDraft,
+        mark_state: MarkState,
+        origin: &str,
+    ) -> Result<Card> {
         if !DefaultMarkPolicy::can_promote(mark_state) {
             return Err(RuntimeError::PromotionRejected(mark_state));
         }
@@ -244,7 +255,7 @@ impl MemoryStore {
             created_unix_s,
             last_used_unix_s,
             use_count,
-            origin: "verified".to_string(),
+            origin: origin.to_string(),
             pending_echo: false,
             workspace: String::new(),
         };
@@ -443,7 +454,9 @@ impl MemoryStore {
                     .join(" "),
                 240,
             );
-            let line = format!("- [{}] {}\n  {}\n", card.scope, card.summary, snippet);
+            // Label by origin, not topic: `[verified]`, `[distilled]`,
+            // `[operator]` is the provenance the model needs to weigh it.
+            let line = format!("- [{}] {}\n  {}\n", card.origin, card.summary, snippet);
             if !body.is_empty() && body.len() + line.len() > max_chars {
                 break;
             }
@@ -1284,7 +1297,7 @@ mod tests {
                     scope: "verified".into(),
                     summary: claim.clone(),
                     mark_ref: "mark".into(),
-                    body: crate::learn::evidence_body(&claim, "command", "/a", &"a".repeat(64), ""),
+                    body: "evidence line\n".repeat(10_000),
                 },
                 MarkState::Marked,
             )

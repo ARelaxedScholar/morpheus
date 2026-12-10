@@ -3464,7 +3464,9 @@ fn cards_promote(app: &App, args: PromoteArgs) -> Result<i32, CliError> {
         mark_ref: args.mark_ref.clone(),
         body: args.body.clone(),
     };
-    match engine.promote_card(draft) {
+    // A hand-written card is operator memory, even when it cites a Mark: the
+    // prose came from a person, not from the verifier.
+    match engine.promote_card_with_origin(draft, "operator") {
         Ok(card) => {
             let mut out = String::new();
             let _ = writeln!(
