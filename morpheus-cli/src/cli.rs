@@ -124,6 +124,9 @@ pub enum Command {
         action: VerifyCmd,
     },
 
+    /// Turn one verified Mark into a recallable card (small model optional).
+    Learn(LearnArgs),
+
     /// Inspect the hash-chained sight ledger.
     Ledger {
         #[command(subcommand)]
@@ -538,6 +541,21 @@ pub enum CardsCmd {
     Rebuild,
     /// Promote a card. Only a Marked artifact may be promoted.
     Promote(PromoteArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct LearnArgs {
+    /// Mark to learn from: row hash, task id, artifact hash or path.
+    /// Defaults to the newest Marked row.
+    #[arg(long, value_name = "REF")]
+    pub mark: Option<String>,
+    /// Model that writes the summary. Defaults to the cheapest available
+    /// lower-tier model.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Skip the model and keep the claim as the summary.
+    #[arg(long = "no-model")]
+    pub no_model: bool,
 }
 
 #[derive(Debug, clap::Args)]

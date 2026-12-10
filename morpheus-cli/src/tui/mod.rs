@@ -137,6 +137,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/profiles", "show roles and what each role can do"),
     ("/ledger", "[n]  recent hash-chained Sight ledger rows"),
     ("/cards", "[query]  list or search Mark-promoted cards"),
+    ("/learn", "[mark] [model=ID|nomodel]  distill the newest Mark into a card"),
     ("/marks", "recent Mark and verification rows"),
     ("/clear", "clear viewport transcript"),
     ("/help", "show keybindings and commands"),
@@ -2362,7 +2363,7 @@ struct TuiState {
     pending_team_edit: Option<PathBuf>,
     hit_map: UiHitMap,
     session_index: SessionIndex,
-    mcp_rx: Option<Receiver<McpProbeMsg>>,
+    task_rx: Option<Receiver<McpProbeMsg>>,
     resumed_context: Option<String>,
     /// Handoff block taken for the in-flight turn; restored when nothing was
     /// actually dispatched (dry-run, refusal, error).
@@ -2724,7 +2725,7 @@ impl TuiState {
             pending_team_edit: None,
             hit_map: UiHitMap::default(),
             session_index,
-            mcp_rx: None,
+            task_rx: None,
             resumed_context: None,
             pending_handoff: None,
             pending_skill: None,
@@ -5538,18 +5539,20 @@ impl TuiState {
         }
     }
 
-    fn spawn_mcp_task<F>(&mut self, title: impl Into<String>, job: F)
+    /// Run a blocking job off the UI thread and report its result as one
+    /// system message. `label` names the activity in the toast.
+    fn spawn_task<F>(&mut self, label: &str, title: impl Into<String>, job: F)
     where
         F: FnOnce() -> (String, SystemTone) + Send + 'static,
     {
-        if self.mcp_rx.is_some() {
-            self.role_toast = Some("mcp: a probe is already running".into());
+        if self.task_rx.is_some() {
+            self.role_toast = Some(format!("{label}: a background task is already running"));
             return;
         }
         let title = title.into();
         let (tx, rx) = mpsc::channel();
-        self.mcp_rx = Some(rx);
-        self.role_toast = Some(format!("mcp: {title} ..."));
+        self.task_rx = Some(rx);
+        self.role_toast = Some(format!("{label}: {title} ..."));
         std::thread::spawn(move || {
             let (body, tone) = job();
             let _ = tx.send(McpProbeMsg { title, body, tone });
@@ -5557,7 +5560,7 @@ impl TuiState {
     }
 
     fn poll_mcp(&mut self) -> bool {
-        let Some(rx) = self.mcp_rx.take() else {
+        let Some(rx) = self.task_rx.take() else {
             return false;
         };
         match rx.try_recv() {
@@ -5566,7 +5569,7 @@ impl TuiState {
                 true
             }
             Err(mpsc::TryRecvError::Empty) => {
-                self.mcp_rx = Some(rx);
+                self.task_rx = Some(rx);
                 false
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -6103,7 +6106,7 @@ impl TuiState {
                     Some(server) => format!("mcp tools · {server}"),
                     None => "mcp tools".into(),
                 };
-                self.spawn_mcp_task(title, move || {
+                self.spawn_task("mcp", title, move || {
                     let manager = McpManager::new(McpRegistry::discover(
                         Some(&dir),
                         home.as_deref(),
@@ -6196,7 +6199,7 @@ impl TuiState {
                 let server_owned = server.to_string();
                 let tool_owned = tool.to_string();
                 let title = format!("mcp call · {server} {tool}");
-                self.spawn_mcp_task(title, move || {
+                self.spawn_task("mcp", title, move || {
                     let manager = McpManager::new(McpRegistry::discover(
                         Some(&dir),
                         home.as_deref(),
@@ -7766,6 +7769,42 @@ impl TuiState {
                     };
                     self.push_system("cards", body, SystemTone::Accent);
                 }
+            }
+            "learn" => {
+                let request = crate::learn::LearnRequest::parse(&rest);
+                let dir = self.dir.clone();
+                let state_dir = self.state_dir.clone();
+                let memory_profile = self.memory_profile.clone();
+                let host = self.host.clone();
+                let tab = self.tab.clone();
+                self.spawn_task("learn", "distilling the newest Mark", move || {
+                    let engine = match MorpheusEngine::open_with_profile(
+                        &dir,
+                        &state_dir,
+                        &memory_profile,
+                        &host,
+                        &tab,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) => {
+                            return (format!("learn failed: {error}"), SystemTone::Error)
+                        }
+                    };
+                    match crate::learn::learn(&engine, &request) {
+                        Ok(outcome) => {
+                            let mut body = format!(
+                                "{} → {}\n{}",
+                                outcome.card.slug, outcome.card.summary, outcome.card.body
+                            );
+                            if let Some(note) = outcome.note {
+                                body.push('\n');
+                                body.push_str(&note);
+                            }
+                            (body, SystemTone::Success)
+                        }
+                        Err(error) => (format!("learn failed: {error}"), SystemTone::Error),
+                    }
+                });
             }
             "marks" => {
                 if let Ok(engine) = self.open_engine() {

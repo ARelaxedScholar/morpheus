@@ -21,6 +21,7 @@ pub mod handoff;
 pub mod hash;
 pub mod instructions;
 pub mod keybindings;
+pub mod learn;
 pub mod ledger;
 pub mod mark;
 pub mod mcp;
@@ -77,6 +78,7 @@ pub use ledger::{
     ChainReport, ElidedRef, LedgerRow, MarkRow, PolicySnapshot, RowKind, ShapeAccounting,
     SightLedger,
 };
+pub use learn::{card_text, distill, marked_row, pick_distiller, DistilledCard};
 pub use mark::{verify_command, verify_edelweiss, verify_file_hash, Mark, VerificationReport};
 pub use mcp::{
     clear_mcp_caches, clear_mcp_disk_cache, McpCallResult, McpConfigFile, McpManager, McpRegistry,

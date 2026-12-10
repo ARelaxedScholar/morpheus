@@ -599,22 +599,75 @@ impl MorpheusEngine {
             ));
         }
         let rows = self.ledger.rows()?;
-        let marked = rows.iter().rev().any(|row| {
-            row.kind == crate::ledger::RowKind::MarkRecorded
-                && row.mark_state.as_deref() == Some("Marked")
-                && (row.row_sha256 == reference
-                    || row.mark.as_ref().is_some_and(|mark| {
-                        mark.task_id == reference
-                            || mark.artifact_sha256 == reference
-                            || mark.artifact_ref == reference
-                    }))
-        });
+        let marked = rows
+            .iter()
+            .rev()
+            .any(|row| marked_row_matches(row, &reference));
         if !marked {
             return Err(RuntimeError::Memory(format!(
                 "no Marked ledger row matches {reference:?}; run `morpheus verify` first"
             )));
         }
         self.memory.promote_card(draft, MarkState::Marked)
+    }
+
+    /// The newest row that carries a real Mark, if any.
+    pub fn latest_marked_row(&self) -> Result<Option<LedgerRow>> {
+        let rows = self.ledger.rows()?;
+        Ok(rows
+            .into_iter()
+            .rev()
+            .find(|row| crate::learn::marked_row(row).is_some()))
+    }
+
+    /// Resolve a mark reference: the row hash, the task id, the artifact hash
+    /// or the artifact path. Only Marked rows are eligible.
+    pub fn find_marked_row(&self, reference: &str) -> Result<Option<LedgerRow>> {
+        let reference = reference.trim();
+        if reference.is_empty() {
+            return Ok(None);
+        }
+        let rows = self.ledger.rows()?;
+        Ok(rows
+            .into_iter()
+            .rev()
+            .find(|row| marked_row_matches(row, reference)))
+    }
+
+    /// Turn one Marked ledger row into a card. `distilled` is optional model
+    /// prose; the deterministic evidence footer is always appended, and the
+    /// card is re-checked against the ledger before it is written.
+    ///
+    /// The slug matches the card `verify` already created for this task, so
+    /// learning upgrades that card in place instead of duplicating it. Usage
+    /// counters survive the rewrite.
+    pub fn learn_card(
+        &self,
+        row: &LedgerRow,
+        distilled: Option<&crate::learn::DistilledCard>,
+    ) -> Result<Card> {
+        let mark = crate::learn::marked_row(row).ok_or_else(|| {
+            RuntimeError::Memory(format!(
+                "ledger row #{} is not a Marked row; nothing to learn",
+                row.seq
+            ))
+        })?;
+        let detail = row.detail.as_deref().unwrap_or("");
+        let (summary, body) = crate::learn::card_text(mark, detail, distilled);
+        let receipt = self.memory.put_receipt(body.as_bytes())?;
+        let task = if mark.task_id.trim().is_empty() {
+            row.seq.to_string()
+        } else {
+            mark.task_id.clone()
+        };
+        self.promote_card(CardDraft {
+            slug: Some(format!("verified-{task}")),
+            handle: receipt.handle,
+            scope: "verified".into(),
+            summary,
+            mark_ref: row.row_sha256.clone(),
+            body,
+        })
     }
 
     pub fn read_card(&self, slug: &str) -> Result<Card> {
@@ -694,7 +747,7 @@ impl MorpheusEngine {
                 .append(LedgerRow::mark_recorded(request_id, mark_row(&mark)))?;
             // A deterministic Mark is evidence. Turn it into recallable memory
             // immediately, so nobody has to remember to promote a card by hand.
-            let _ = self.capture_verified_card(task_id, claim, report, &sealed.row_sha256);
+            let _ = self.learn_card(&sealed, None);
         } else {
             self.ledger.append(LedgerRow::verification_failed(
                 request_id,
@@ -703,32 +756,6 @@ impl MorpheusEngine {
             ))?;
         }
         Ok(())
-    }
-
-    /// Bind a passing check to a card whose `mark_ref` is the sealed ledger row.
-    fn capture_verified_card(
-        &self,
-        task_id: &str,
-        claim: &str,
-        report: &VerificationReport,
-        mark_ref: &str,
-    ) -> Result<Card> {
-        let body = format!(
-            "verified claim: {claim}\nverifier: {}\nartifact: {}\nsha256: {}\ndetail: {}\n",
-            report.verifier, report.artifact_ref, report.artifact_sha256, report.detail
-        );
-        let receipt = self.memory.put_receipt(body.as_bytes())?;
-        self.memory.promote_card(
-            CardDraft {
-                slug: Some(format!("verified-{task_id}")),
-                handle: receipt.handle,
-                scope: "verified".into(),
-                summary: claim.to_string(),
-                mark_ref: mark_ref.to_string(),
-                body,
-            },
-            MarkState::Marked,
-        )
     }
 
     /// Validate an artifact at the artifact edge for a role.
@@ -788,6 +815,21 @@ impl MorpheusEngine {
         packet.set_packet_receipt(receipt.handle);
         Ok(())
     }
+}
+
+/// Does this ledger row satisfy a promotion/learn reference?
+///
+/// A reference is the sealed row hash, the task id, the artifact hash or the
+/// artifact path. Only a Marked row qualifies, so a failed verification can
+/// never back a card.
+fn marked_row_matches(row: &LedgerRow, reference: &str) -> bool {
+    let Some(mark) = crate::learn::marked_row(row) else {
+        return false;
+    };
+    row.row_sha256 == reference
+        || mark.task_id == reference
+        || mark.artifact_sha256 == reference
+        || mark.artifact_ref == reference
 }
 
 fn mark_row(mark: &Mark) -> MarkRow {

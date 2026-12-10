@@ -1308,6 +1308,62 @@ fn cards_require_a_mark_and_search_after_rebuild() {
 }
 
 #[test]
+fn learn_turns_a_mark_into_memory_without_duplicating_it() {
+    let dir = temp_dir("learn");
+    assert!(run(&dir, &["init"]).status.success());
+
+    // Nothing to learn from yet.
+    let empty = run(&dir, &["learn", "--no-model"]);
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no Marked ledger row"));
+
+    let artifact = dir.join("artifact.txt");
+    std::fs::write(&artifact, b"hello").unwrap();
+    let verified = run_json(
+        &dir,
+        &[
+            "verify",
+            "hash",
+            "--task",
+            "learn",
+            "--claim",
+            "artifact is hello",
+            "--artifact",
+            artifact.to_str().unwrap(),
+            "--expected",
+            HELLO_SHA256,
+        ],
+    );
+    assert!(verified.status.success(), "{}", stdout(&verified));
+
+    let before = run_json(&dir, &["cards", "list"]);
+    assert_eq!(json_of(&before)["cards"].as_array().unwrap().len(), 1);
+
+    let learned = run_json(
+        &dir,
+        &["learn", "--mark", "learn", "--no-model"],
+    );
+    assert!(learned.status.success(), "{}", stdout(&learned));
+    let value = json_of(&learned);
+    assert_eq!(value["status"], "learned");
+    assert_eq!(value["distilled"], false);
+    assert_eq!(value["card"]["slug"], "verified-learn");
+    assert_eq!(value["card"]["summary"], "artifact is hello");
+    let body = value["card"]["body"].as_str().unwrap();
+    assert!(body.contains("claim: artifact is hello"), "{body}");
+    assert!(body.contains(HELLO_SHA256), "{body}");
+
+    // Learning upgrades the card verify wrote; it does not add a second one.
+    let after = run_json(&dir, &["cards", "list"]);
+    assert_eq!(json_of(&after)["cards"].as_array().unwrap().len(), 1);
+
+    // An unknown mark is refused, not guessed.
+    let missing = run(&dir, &["learn", "--mark", "not-a-mark", "--no-model"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no Marked ledger row matches"));
+}
+
+#[test]
 fn pane_runs_a_scripted_session_under_the_same_chrome() {
     let dir = temp_dir("pane");
     assert!(run(&dir, &["init"]).status.success());
@@ -1335,6 +1391,46 @@ fn pane_runs_a_scripted_session_under_the_same_chrome() {
     let rows = ledger_rows(&dir);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["kind"], "RequestShaped");
+}
+
+#[test]
+fn pane_learn_distills_the_newest_mark() {
+    let dir = temp_dir("pane-learn");
+    assert!(run(&dir, &["init"]).status.success());
+    let artifact = dir.join("artifact.txt");
+    std::fs::write(&artifact, b"hello").unwrap();
+    let verified = run_json(
+        &dir,
+        &[
+            "verify",
+            "hash",
+            "--task",
+            "pane",
+            "--claim",
+            "artifact is hello",
+            "--artifact",
+            artifact.to_str().unwrap(),
+            "--expected",
+            HELLO_SHA256,
+        ],
+    );
+    assert!(verified.status.success(), "{}", stdout(&verified));
+
+    let output = run_with_stdin(&dir, &["pane"], "/learn nomodel\n/quit\n");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("learned verified-pane"), "{text}");
+    assert!(text.contains("claim: artifact is hello"), "{text}");
+
+    let cards = run_json(&dir, &["cards", "list"]);
+    let cards = json_of(&cards)["cards"].as_array().unwrap().clone();
+    assert_eq!(cards.len(), 1, "learn must upgrade, not duplicate");
+    assert_eq!(cards[0]["slug"], "verified-pane");
 }
 
 #[test]

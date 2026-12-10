@@ -492,3 +492,62 @@ fn verified_memory_rides_along_with_native_cli_prompts() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn learn_upgrades_the_mark_card_in_place() {
+    let dir = temp_dir("learn-upgrade");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let artifact = dir.join("learn.txt");
+    std::fs::write(&artifact, b"learn me").unwrap();
+    let expected = sha256_hex(b"learn me");
+    let report = engine
+        .verify_and_record_file_hash(
+            "req_learn",
+            "learn-task",
+            "the artifact contains learn me",
+            &artifact,
+            &expected,
+        )
+        .unwrap();
+    assert!(report.passed());
+
+    // verify already wrote a card; learning rewrites it, never duplicates it.
+    let before = engine.memory().list_cards().unwrap();
+    assert_eq!(before.len(), 1);
+    let row = engine.latest_marked_row().unwrap().unwrap();
+    let distilled = morpheus_runtime::DistilledCard {
+        summary: "learn.txt is the learn-me fixture".into(),
+        body: "The file learn.txt holds the bytes `learn me`; compare its hash before trusting it.".into(),
+    };
+    let card = engine.learn_card(&row, Some(&distilled)).unwrap();
+    assert_eq!(card.summary, "learn.txt is the learn-me fixture");
+    assert!(card.body.starts_with("The file learn.txt"));
+    // Evidence survives the rewrite, so prose cannot erase provenance.
+    assert!(card.body.contains(&format!("sha256: {expected}")));
+    assert!(card.body.contains("verifier: file_sha256"));
+    assert_eq!(card.mark_ref, row.row_sha256);
+    assert_eq!(engine.memory().list_cards().unwrap().len(), 1);
+
+    // A failed verification is a ledger row but not a Mark: it cannot be
+    // learned from.
+    let report = engine
+        .verify_and_record_file_hash(
+            "req_learn_fail",
+            "learn-fail",
+            "this never passes",
+            &artifact,
+            &"0".repeat(64),
+        )
+        .unwrap();
+    assert!(!report.passed());
+    let failed = engine
+        .ledger()
+        .rows()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.kind == RowKind::VerificationFailed)
+        .expect("a failed row was recorded");
+    assert!(engine.learn_card(&failed, None).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

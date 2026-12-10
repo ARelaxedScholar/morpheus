@@ -261,6 +261,32 @@ fn handle_slash(
             };
             commands::dispatch(app, Some(Command::Cards { action: Some(action) }))?;
         }
+        "learn" => {
+            let request = crate::learn::LearnRequest::parse(&rest);
+            let outcome = crate::learn::learn(engine, &request)?;
+            let mut human = format!(
+                "learned {} · {}\n{}",
+                app.theme.cyan(&outcome.card.slug),
+                outcome.card.summary,
+                app.theme.dim(&outcome.card.body)
+            );
+            if let Some(note) = &outcome.note {
+                human.push('\n');
+                human.push_str(note);
+            }
+            return say(
+                app,
+                &human,
+                json!({
+                    "pane": "learn",
+                    "mark_seq": outcome.mark_seq,
+                    "model": outcome.model,
+                    "distilled": outcome.distilled,
+                    "note": outcome.note,
+                    "card": serde_json::to_value(&outcome.card).ok(),
+                }),
+            );
+        }
         "marks" => marks(app, engine)?,
         "verify" => {
             if rest.len() != 2 {
@@ -455,6 +481,7 @@ fn help(app: &App) -> Result<(), CliError> {
         ("/provider <name>", "BYOK provider for the built-in loop"),
         ("/base-url <url>", "provider base URL override"),
         ("/cards [query]", "list or search Mark-promoted cards"),
+        ("/learn [mark]", "distill the newest Mark into a card"),
         ("/marks", "recent Mark and verification rows"),
         ("/verify <crate> <lock>", "in-process Edelweiss verification"),
         ("/dry-run", "toggle gate-and-preview"),

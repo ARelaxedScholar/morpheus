@@ -3,8 +3,8 @@
 //! narrows inputs, calls the runtime, and renders the unified chrome.
 
 use crate::cli::{
-    CardsCmd, Command, HandlesCmd, LedgerCmd, McpAddArgs, McpCmd, ModelsCmd, ProfilesCmd,
-    PromoteArgs, RunArgs, SecretsCmd, SwapArgs, VerifyCmd,
+    CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd, McpAddArgs, McpCmd, ModelsCmd,
+    ProfilesCmd, PromoteArgs, RunArgs, SecretsCmd, SwapArgs, VerifyCmd,
 };
 use crate::pane;
 use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
@@ -90,6 +90,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Run(args)) => cmd_run(app, args),
         Some(Command::Swap(args)) => cmd_swap(app, args),
         Some(Command::Verify { action }) => cmd_verify(app, action),
+        Some(Command::Learn(args)) => cmd_learn(app, args),
         Some(Command::Ledger { action }) => cmd_ledger(app, action),
         Some(Command::Cards { action }) => cmd_cards(app, action),
         Some(Command::Handles { action }) => cmd_handles(app, action),
@@ -3252,6 +3253,65 @@ fn cards_rebuild(app: &App) -> Result<i32, CliError> {
         "status": "ok",
         "indexed": count,
         "index": display_path(engine.memory().index_path()),
+    });
+    app.emit(out.trim_end(), value);
+    Ok(0)
+}
+
+fn cmd_learn(app: &App, args: LearnArgs) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let outcome = crate::learn::learn(
+        &engine,
+        &crate::learn::LearnRequest {
+            mark: args.mark,
+            model: args.model,
+            no_model: args.no_model,
+        },
+    )?;
+    let card = &outcome.card;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {}",
+        app.theme.bold(app.theme.teal("[MORPHEUS]")),
+        app.theme.bold("learned")
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", kv(&app.theme, "slug", &card.slug));
+    let _ = writeln!(out, "{}", kv(&app.theme, "summary", &card.summary));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "from mark",
+            format!("#{} · {}", outcome.mark_seq, theme::short_hash(&card.mark_ref))
+        )
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "written by",
+            match &outcome.model {
+                Some(model) => model.clone(),
+                None => app.theme.dim("the verifier (no model)").to_string(),
+            }
+        )
+    );
+    if let Some(note) = &outcome.note {
+        let _ = writeln!(out, "{}", app.theme.amber(note));
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", app.theme.dim(&card.body));
+    let value = json!({
+        "status": "learned",
+        "mark_seq": outcome.mark_seq,
+        "model": outcome.model,
+        "distilled": outcome.distilled,
+        "note": outcome.note,
+        "card": serde_json::to_value(card)?,
     });
     app.emit(out.trim_end(), value);
     Ok(0)

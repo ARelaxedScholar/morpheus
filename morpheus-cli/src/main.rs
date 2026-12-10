@@ -6,6 +6,7 @@
 
 mod cli;
 mod commands;
+mod learn;
 mod pane;
 mod pty_login;
 mod theme;
