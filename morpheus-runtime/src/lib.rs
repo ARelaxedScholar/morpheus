@@ -50,7 +50,7 @@ pub use barricade::{BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
 pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
 pub use git_safety::{
-    create_checkpoint, create_worktree, git_branch_label, git_diff, git_repo_root,
+    checkpoint_label, create_checkpoint, create_worktree, git_branch_label, git_diff, git_repo_root,
     list_checkpoints, list_worktrees, remove_worktree, resolve_worktree, restore_checkpoint,
     DiffMode, DiffReport, GitCheckpoint, RestoreOutcome, WorktreeInfo,
 };

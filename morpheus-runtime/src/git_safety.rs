@@ -210,13 +210,12 @@ fn snapshot_working_tree(root: &Path) -> Result<String> {
     Ok(tree_oid)
 }
 
-/// Create and pin a lightweight Git checkpoint for `tab`.
-pub fn create_checkpoint(dir: &Path, tab: &str, label: &str) -> Result<GitCheckpoint> {
-    let root = git_repo_root(dir)
-        .ok_or_else(|| RuntimeError::Adapter("not inside a git repository".into()))?;
-    let tree_oid = snapshot_working_tree(&root)?;
-
-    let clean_label: String = label
+/// Normalise a checkpoint label exactly as [`create_checkpoint`] stores it:
+/// first line, trimmed, capped at 72 chars, with an empty label falling back to
+/// the generic message. Callers that map checkpoints back to prompts must use
+/// this rather than re-implementing the transformation.
+pub fn checkpoint_label(raw: &str) -> String {
+    let clean: String = raw
         .lines()
         .next()
         .unwrap_or("")
@@ -224,11 +223,19 @@ pub fn create_checkpoint(dir: &Path, tab: &str, label: &str) -> Result<GitCheckp
         .chars()
         .take(72)
         .collect();
-    let message = if clean_label.is_empty() {
+    if clean.is_empty() {
         "morpheus checkpoint".to_string()
     } else {
-        clean_label.clone()
-    };
+        clean
+    }
+}
+
+/// Create and pin a lightweight Git checkpoint for `tab`.
+pub fn create_checkpoint(dir: &Path, tab: &str, label: &str) -> Result<GitCheckpoint> {
+    let root = git_repo_root(dir)
+        .ok_or_else(|| RuntimeError::Adapter("not inside a git repository".into()))?;
+    let tree_oid = snapshot_working_tree(&root)?;
+    let message = checkpoint_label(label);
 
     let mut commit_tree = git_cmd(&root);
     commit_tree
@@ -728,6 +735,14 @@ pub fn remove_worktree(dir: &Path, query: &str, force: bool) -> Result<PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_labels_are_single_line_trimmed_and_capped() {
+        assert_eq!(checkpoint_label("fix it\nsecond line"), "fix it");
+        assert_eq!(checkpoint_label("   padded   "), "padded");
+        assert_eq!(checkpoint_label("   "), "morpheus checkpoint");
+        assert_eq!(checkpoint_label(&"x".repeat(100)).chars().count(), 72);
+    }
 
     fn init_temp_repo(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
