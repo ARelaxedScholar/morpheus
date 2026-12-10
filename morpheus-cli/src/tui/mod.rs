@@ -2468,6 +2468,9 @@ struct TuiState {
     /// Live events streamed from the attached host.
     session_rx: Option<mpsc::Receiver<serde_json::Value>>,
     session_watch_stop: Option<Arc<AtomicBool>>,
+    /// Accumulated stdout of the host-owned turn being rendered.
+    server_turn_text: String,
+    server_turn_harness: String,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_acp_gen: Arc<AtomicU64>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
@@ -2825,6 +2828,8 @@ impl TuiState {
             session_host,
             session_rx: None,
             session_watch_stop: None,
+            server_turn_text: String::new(),
+            server_turn_harness: String::new(),
             warm_acp: Arc::new(Mutex::new(None)),
             warm_acp_gen: Arc::new(AtomicU64::new(0)),
             warm_codex: Arc::new(Mutex::new(None)),
@@ -3915,12 +3920,19 @@ impl TuiState {
             let seq = event.get("seq").and_then(|value| value.as_u64()).unwrap_or(0);
             match event["kind"].as_str().unwrap_or("") {
                 "turn_started" => {
+                    self.server_turn_text.clear();
+                    self.server_turn_harness = event["harness"]
+                        .as_str()
+                        .unwrap_or(&self.harness)
+                        .to_string();
                     let prompt: String = event["prompt"]
                         .as_str()
                         .unwrap_or("")
                         .chars()
                         .take(160)
                         .collect();
+                    self.live_status = Some(format!("server turn · {}", event["role"].as_str().unwrap_or("?")));
+                    self.reset_live_stream();
                     self.push_system(
                         format!("server turn #{seq}"),
                         format!(
@@ -3931,35 +3943,63 @@ impl TuiState {
                         SystemTone::Accent,
                     );
                 }
+                "turn_output" => {
+                    let line = event["line"].as_str().unwrap_or("");
+                    self.server_turn_text.push_str(line);
+                    self.server_turn_text.push('\n');
+                    if !self.server_turn_text.is_empty() {
+                        self.live_text = self
+                            .server_turn_text
+                            .chars()
+                            .rev()
+                            .take(8_000)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                    }
+                    self.live_text_version = self.live_text_version.wrapping_add(1);
+                    self.live_phase_thought = false;
+                    self.live_status = Some("server turn · streaming".into());
+                    self.live_last_event_at = Some(Instant::now());
+                }
                 "turn_finished" => {
                     let ok = event["status"].as_str() == Some("ok");
-                    let mut body = format!(
-                        "{} · exit {}\nturn {}",
-                        event["status"].as_str().unwrap_or("?"),
-                        event["exit_code"],
-                        event["turn_id"].as_str().unwrap_or("?")
-                    );
+                    let text = if self.server_turn_text.trim().is_empty() {
+                        event["stdout_tail"].as_str().unwrap_or("").to_string()
+                    } else {
+                        std::mem::take(&mut self.server_turn_text)
+                    };
+                    if !text.trim().is_empty() {
+                        self.push_entry(EntryKind::Assistant {
+                            harness: self.server_turn_harness.clone(),
+                            text,
+                            tools: Vec::new(),
+                            footer: format!(
+                                "server turn {} · exit {}",
+                                event["turn_id"].as_str().unwrap_or("?"),
+                                event["exit_code"]
+                            ),
+                        });
+                    }
                     if !ok {
                         let tail: String = event["stderr_tail"]
                             .as_str()
                             .unwrap_or("")
                             .chars()
-                            .take(400)
+                            .take(600)
                             .collect();
-                        if !tail.trim().is_empty() {
-                            body.push('\n');
-                            body.push_str(&tail);
-                        }
+                        self.push_system(
+                            format!("server turn #{seq}"),
+                            if tail.trim().is_empty() {
+                                format!("failed · {}", event["status"].as_str().unwrap_or("?"))
+                            } else {
+                                tail
+                            },
+                            SystemTone::Warning,
+                        );
                     }
-                    self.push_system(
-                        format!("server turn #{seq}"),
-                        body,
-                        if ok {
-                            SystemTone::Success
-                        } else {
-                            SystemTone::Warning
-                        },
-                    );
+                    self.reset_live_stream();
                 }
                 _ => {}
             }
@@ -3967,7 +4007,8 @@ impl TuiState {
         true
     }
 
-    fn any_modal_open(&self) -> bool {        self.approval_modal.is_some()
+    fn any_modal_open(&self) -> bool {
+        self.approval_modal.is_some()
             || self.auth_modal.is_some()
             || self.model_picker.is_some()
             || self.team_modal.is_some()
@@ -8729,6 +8770,42 @@ impl TuiState {
             }
             team_lines.push("---".to_string());
             effective_prompt = format!("{}\n{effective_prompt}", team_lines.join("\n"));
+        }
+
+        // Attached pane: the host owns the turn. Local prompts stay local only
+        // when images are attached (the host protocol is text-only today).
+        if let Some((url, token)) = self.session_host.clone() {
+            if images.is_empty() {
+                let request = serde_json::json!({
+                    "prompt": effective_prompt,
+                    "role": self.role.clone(),
+                    "harness": self.harness.clone(),
+                    "model": self.model.clone(),
+                });
+                match morpheus_runtime::post_turn(&url, &token, &request) {
+                    Ok(response) => {
+                        let turn_id = response
+                            .get("turn_id")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("?");
+                        self.server_turn_text.clear();
+                        self.reset_live_stream();
+                        self.live_status = Some(format!("server turn {turn_id} · queued"));
+                        self.role_toast = Some(format!("sent to session host · {turn_id}"));
+                    }
+                    Err(error) => self.push_system(
+                        "session host",
+                        format!("turn was not sent: {error}"),
+                        SystemTone::Warning,
+                    ),
+                }
+                return;
+            }
+            self.push_system(
+                "session host",
+                "host turns are text-only; this turn runs locally",
+                SystemTone::Warning,
+            );
         }
 
         let (tx, rx) = mpsc::channel();
