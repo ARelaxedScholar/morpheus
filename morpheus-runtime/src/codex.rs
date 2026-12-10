@@ -94,6 +94,11 @@ impl CodexSession {
         self.child.id()
     }
 
+    /// Whether the app-server process is still running.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Start (or reuse) the conversation thread for this session.
     pub fn start_thread(
         &mut self,

@@ -270,6 +270,14 @@ struct WarmAcp {
     session: AcpSession,
 }
 
+struct WarmCodex {
+    harness: String,
+    model: String,
+    effort: Option<String>,
+    permission: PermissionPosture,
+    session: CodexSession,
+}
+
 /// Identity and lifecycle of one dispatched turn.
 ///
 /// Cancellation must be able to tell "this turn is still running" from "this
@@ -2249,6 +2257,7 @@ struct TuiState {
     live_status: Option<String>,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_acp_gen: Arc<AtomicU64>,
+    warm_codex: Arc<Mutex<Option<WarmCodex>>>,
     active_cancel: Arc<Mutex<Option<ActiveCancel>>>,
     cli_session: Arc<Mutex<Option<(String, String)>>>,
     next_turn_id: u64,
@@ -2563,6 +2572,7 @@ impl TuiState {
             live_status: None,
             warm_acp: Arc::new(Mutex::new(None)),
             warm_acp_gen: Arc::new(AtomicU64::new(0)),
+            warm_codex: Arc::new(Mutex::new(None)),
             active_cancel: Arc::new(Mutex::new(None)),
             cli_session: Arc::new(Mutex::new(None)),
             next_turn_id: 0,
@@ -2894,6 +2904,18 @@ impl TuiState {
     /// `warm_acp.lock()` or `AcpSession::drop` (`child.kill()` + `wait()`).
     fn reset_warm_acp(&self) {
         self.warm_acp_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut codex) = self.warm_codex.try_lock() {
+            if let Some(old) = codex.take() {
+                std::thread::spawn(move || drop(old));
+            }
+        } else {
+            let warm_codex = Arc::clone(&self.warm_codex);
+            std::thread::spawn(move || {
+                if let Ok(mut guard) = warm_codex.lock() {
+                    guard.take();
+                }
+            });
+        }
         if let Ok(mut guard) = self.warm_acp.try_lock() {
             if let Some(old) = guard.take() {
                 std::thread::spawn(move || drop(old));
@@ -8106,6 +8128,7 @@ impl TuiState {
         let dry_run = self.dry_run;
         let fuel = self.fuel;
         let warm_acp = Arc::clone(&self.warm_acp);
+        let warm_codex = Arc::clone(&self.warm_codex);
         let active_cancel = Arc::clone(&self.active_cancel);
         let cli_session = Arc::clone(&self.cli_session);
 
@@ -8135,6 +8158,7 @@ impl TuiState {
                 &effective_prompt,
                 &images,
                 warm_acp,
+                warm_codex,
                 Arc::clone(&active_cancel),
                 cli_session,
                 turn.clone(),
@@ -8184,6 +8208,7 @@ fn execute_worker(
     prompt: &str,
     images: &[AttachedImage],
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
+    warm_codex: Arc<Mutex<Option<WarmCodex>>>,
     active_cancel: Arc<Mutex<Option<ActiveCancel>>>,
     cli_session: Arc<Mutex<Option<(String, String)>>>,
     turn: TurnToken,
@@ -8412,15 +8437,48 @@ fn execute_worker(
             Err(e) => return map_runtime_error(&engine, e),
         };
         let started = Instant::now();
-        let _ = tx.send(WorkerMsg::Status("starting codex app-server…".into()));
         let codex_program = spec.cli.map(|cli| cli.program).unwrap_or("codex");
-        let mut session = match CodexSession::spawn_with(codex_program, &["app-server"], dir) {
-            Ok(session) => session,
-            Err(e) => return WorkerResult::Error(e.to_string()),
+        let mut guard = match warm_codex.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return WorkerResult::Error(format!("warm codex lock poisoned: {error}"))
+            }
+        };
+        let needs_spawn = match guard.as_mut() {
+            Some(warm) => {
+                warm.harness != spec.name
+                    || warm.model != ctx.model
+                    || warm.effort != ctx.thinking_effort
+                    || warm.permission != ctx.permission
+                    || !warm.session.is_alive()
+            }
+            None => true,
+        };
+        let warm_label = if needs_spawn { "cold->warm" } else { "warm" };
+        if needs_spawn {
+            let _ = tx.send(WorkerMsg::Status(format!(
+                "warming {} app-server…",
+                spec.name
+            )));
+            match CodexSession::spawn_with(codex_program, &["app-server"], dir) {
+                Ok(session) => {
+                    *guard = Some(WarmCodex {
+                        harness: spec.name.to_string(),
+                        model: ctx.model.clone(),
+                        effort: ctx.thinking_effort.clone(),
+                        permission: ctx.permission,
+                        session,
+                    });
+                }
+                Err(error) => return WorkerResult::Error(error.to_string()),
+            }
+        }
+        let Some(warm) = guard.as_mut() else {
+            return WorkerResult::Error("warm codex session unavailable".into());
         };
         if let Ok(mut cg) = active_cancel.lock() {
             *cg = Some(ActiveCancel::Pid {
-                pid: session.pid(),
+                pid: warm.session.pid(),
                 token: turn.clone(),
             });
         }
@@ -8431,7 +8489,7 @@ fn execute_worker(
         let codex_effort = ctx.thinking_effort.clone();
         let codex_prompt = append_image_file_refs(prompt, images);
         let _ = tx.send(WorkerMsg::Status("codex thinking…".into()));
-        match session.prompt_streaming_answering(
+        match warm.session.prompt_streaming_answering(
             dir,
             &codex_model,
             codex_effort.as_deref(),
@@ -8487,7 +8545,7 @@ fn execute_worker(
                 let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
                 let seq = last_seq(&engine);
                 let footer = format!(
-                    "ok · codex app-server · {:.1}s · fuel {} · seq {}",
+                    "ok · codex app-server ({warm_label}) · {:.1}s · fuel {} · seq {}",
                     started.elapsed().as_secs_f64(),
                     metrics.next_fuel,
                     seq,
@@ -8507,6 +8565,12 @@ fn execute_worker(
             }
             Err(e) => {
                 turn.finish();
+                // A cancelled turn leaves a healthy warm session intact;
+                // transport failures drop it so the next turn respawns.
+                let keep_warm = turn.was_cancelled() && warm.session.is_alive();
+                if !keep_warm {
+                    *guard = None;
+                }
                 return WorkerResult::Error(e.to_string());
             }
         }
