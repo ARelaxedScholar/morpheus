@@ -1536,8 +1536,35 @@ impl OrchestratorTeam {
     }
 }
 
-fn load_keymap(dir: &Path) -> (Keymap, Option<PathBuf>, Vec<String>) {
-    if cfg!(test) {
+/// Poll the attached host once a second and forward new events to the UI.
+fn start_session_watch(
+    url: String,
+    token: String,
+    after: u64,
+) -> (mpsc::Receiver<serde_json::Value>, Arc<AtomicBool>) {
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        let mut cursor = after;
+        while !stop_thread.load(Ordering::SeqCst) {
+            if !token.trim().is_empty() {
+                if let Ok(events) = morpheus_runtime::serve_events(&url, &token, cursor, 100) {
+                    for event in events {
+                        if let Some(seq) = event.get("seq").and_then(|value| value.as_u64()) {
+                            cursor = cursor.max(seq);
+                        }
+                        let _ = tx.send(event);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    (rx, stop)
+}
+
+fn load_keymap(dir: &Path) -> (Keymap, Option<PathBuf>, Vec<String>) {    if cfg!(test) {
         return (Keymap::defaults(), None, Vec::new());
     }
     match keys::load(dir) {
@@ -2438,6 +2465,9 @@ struct TuiState {
     drafts: HashMap<String, DraftState>,
     /// Attached session host (url, token) when the pane was started with --attach.
     session_host: Option<(String, String)>,
+    /// Live events streamed from the attached host.
+    session_rx: Option<mpsc::Receiver<serde_json::Value>>,
+    session_watch_stop: Option<Arc<AtomicBool>>,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_acp_gen: Arc<AtomicU64>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
@@ -2793,6 +2823,8 @@ impl TuiState {
             keymap_warnings,
             drafts,
             session_host,
+            session_rx: None,
+            session_watch_stop: None,
             warm_acp: Arc::new(Mutex::new(None)),
             warm_acp_gen: Arc::new(AtomicU64::new(0)),
             warm_codex: Arc::new(Mutex::new(None)),
@@ -2853,6 +2885,16 @@ impl TuiState {
                         );
                     }
                     state.push_system("attached", body, SystemTone::Success);
+                    let (events_rx, watch_stop) = start_session_watch(
+                        url,
+                        token,
+                        health
+                            .get("events")
+                            .and_then(|value| value.as_u64())
+                            .unwrap_or(0),
+                    );
+                    state.session_rx = Some(events_rx);
+                    state.session_watch_stop = Some(watch_stop);
                 }
                 Err(error) => {
                     state.session_host = None;
@@ -3856,6 +3898,73 @@ impl TuiState {
             .unwrap_or(0)
             + 1;
         self.slash_selection = 0;
+    }
+
+    /// Render server-owned turn events streamed from the attached host.
+    fn poll_session_events(&mut self) -> bool {
+        let mut events = Vec::new();
+        if let Some(rx) = self.session_rx.as_ref() {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+        if events.is_empty() {
+            return false;
+        }
+        for event in events {
+            let seq = event.get("seq").and_then(|value| value.as_u64()).unwrap_or(0);
+            match event["kind"].as_str().unwrap_or("") {
+                "turn_started" => {
+                    let prompt: String = event["prompt"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(160)
+                        .collect();
+                    self.push_system(
+                        format!("server turn #{seq}"),
+                        format!(
+                            "started · role {} · {}\n{prompt}",
+                            event["role"].as_str().unwrap_or("?"),
+                            event["model"].as_str().unwrap_or("")
+                        ),
+                        SystemTone::Accent,
+                    );
+                }
+                "turn_finished" => {
+                    let ok = event["status"].as_str() == Some("ok");
+                    let mut body = format!(
+                        "{} · exit {}\nturn {}",
+                        event["status"].as_str().unwrap_or("?"),
+                        event["exit_code"],
+                        event["turn_id"].as_str().unwrap_or("?")
+                    );
+                    if !ok {
+                        let tail: String = event["stderr_tail"]
+                            .as_str()
+                            .unwrap_or("")
+                            .chars()
+                            .take(400)
+                            .collect();
+                        if !tail.trim().is_empty() {
+                            body.push('\n');
+                            body.push_str(&tail);
+                        }
+                    }
+                    self.push_system(
+                        format!("server turn #{seq}"),
+                        body,
+                        if ok {
+                            SystemTone::Success
+                        } else {
+                            SystemTone::Warning
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     fn any_modal_open(&self) -> bool {        self.approval_modal.is_some()
@@ -9558,6 +9667,9 @@ pub fn run(
             dirty = true;
         }
         if state.poll_team_file() {
+            dirty = true;
+        }
+        if state.poll_session_events() {
             dirty = true;
         }
         if state.poll_auth_hub() {
