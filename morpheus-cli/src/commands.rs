@@ -1986,9 +1986,12 @@ fn run_builtin(
     ribbon: &str,
     spec: &RunSpec,
 ) -> Result<i32, CliError> {
-    let routed = morpheus_runtime::models::discover_models_for_harness_in(
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let routed = morpheus_runtime::models::discover_models_with(
         "morpheus",
         Some(engine.workspace()),
+        home.as_deref(),
+        false,
     )
     .into_iter()
     .find(|model| model.id == ctx.model);
