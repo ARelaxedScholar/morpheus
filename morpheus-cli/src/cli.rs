@@ -288,6 +288,12 @@ pub enum ModelsCmd {
         /// Optional tier: frontier or lower.
         #[arg(long, value_name = "TIER")]
         tier: Option<String>,
+        /// OpenAI-compatible endpoint for this model (e.g. http://127.0.0.1:8888/v1).
+        #[arg(long = "base-url", value_name = "URL")]
+        base_url: Option<String>,
+        /// Environment variable holding this model's API key.
+        #[arg(long = "api-key-env", value_name = "ENV")]
+        api_key_env: Option<String>,
         /// Write to <workspace>/.morpheus/models.toml instead of the home config.
         #[arg(long)]
         workspace: bool,

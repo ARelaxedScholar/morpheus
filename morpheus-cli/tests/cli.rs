@@ -1697,6 +1697,50 @@ fn models_add_writes_a_workspace_catalog_entry_and_it_is_discovered() {
 }
 
 #[test]
+fn models_add_persists_a_custom_endpoint_and_key_env() {
+    let dir = temp_dir("models-add-custom");
+    let added = run_models_json(
+        &dir,
+        &[
+            "add",
+            "custom",
+            "unsloth/Qwen4-35B-A3B-GGUF",
+            "--label",
+            "Unsloth Qwen4",
+            "--base-url",
+            "http://127.0.0.1:8888/v1",
+            "--api-key-env",
+            "API_KEY_UNSLOTH",
+            "--workspace",
+        ],
+    );
+    assert!(added.status.success(), "{}", stdout(&added));
+    let value = json_of(&added);
+    assert_eq!(value["base_url"], "http://127.0.0.1:8888/v1");
+    assert_eq!(value["api_key_env"], "API_KEY_UNSLOTH");
+    assert_eq!(value["available"], true, "localhost needs no key");
+
+    let text = std::fs::read_to_string(dir.join(".morpheus/models.toml")).unwrap();
+    assert!(text.contains("base_url = \"http://127.0.0.1:8888/v1\""));
+    assert!(text.contains("api_key_env = \"API_KEY_UNSLOTH\""));
+
+    let listed = run_models_json(&dir, &["list", "--harness", "morpheus"]);
+    assert!(listed.status.success(), "{}", stdout(&listed));
+    let value = json_of(&listed);
+    let model = value["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["id"] == "unsloth/Qwen4-35B-A3B-GGUF")
+        .expect("custom endpoint model is discovered");
+    assert_eq!(model["base_url"], "http://127.0.0.1:8888/v1");
+    assert_eq!(model["api_key_env"], "API_KEY_UNSLOTH");
+    assert_eq!(model["available"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn workspace_repo_config_requires_trust_and_trust_round_trips() {
     let dir = temp_dir("workspace-trust");
     let profile_dir = dir.join(".morpheus").join("profiles");

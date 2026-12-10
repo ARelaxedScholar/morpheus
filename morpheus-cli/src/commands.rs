@@ -1072,6 +1072,8 @@ fn cmd_models(app: &App, action: Option<ModelsCmd>) -> Result<i32, CliError> {
             model,
             label,
             tier,
+            base_url,
+            api_key_env,
             workspace,
         } => models_add(
             app,
@@ -1079,6 +1081,8 @@ fn cmd_models(app: &App, action: Option<ModelsCmd>) -> Result<i32, CliError> {
             &model,
             label.as_deref(),
             tier.as_deref(),
+            base_url.as_deref(),
+            api_key_env.as_deref(),
             workspace,
         ),
     }
@@ -1146,6 +1150,8 @@ fn models_list(app: &App, harness: Option<&str>) -> Result<i32, CliError> {
                 "display_name": model.display_name,
                 "note": model.note,
                 "source": model.source,
+                "base_url": model.base_url,
+                "api_key_env": model.api_key_env,
             }));
             let marker = if model.is_default { "*" } else { " " };
             let status = if model.available {
@@ -1162,8 +1168,13 @@ fn models_list(app: &App, harness: Option<&str>) -> Result<i32, CliError> {
             } else {
                 ""
             };
+            let endpoint = model
+                .base_url
+                .as_deref()
+                .map(|url| format!("  @{url}"))
+                .unwrap_or_default();
             human.push_str(&format!(
-                "  {marker} {:<34} {:<8} {:<28} {label}{source_marker}\n",
+                "  {marker} {:<34} {:<8} {:<28} {label}{source_marker}{endpoint}\n",
                 model.id,
                 theme::model_tier_label(model.tier),
                 status
@@ -1181,22 +1192,29 @@ fn models_list(app: &App, harness: Option<&str>) -> Result<i32, CliError> {
     Ok(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn models_add(
     app: &App,
     provider: &str,
     model: &str,
     label: Option<&str>,
     tier: Option<&str>,
+    base_url: Option<&str>,
+    api_key_env: Option<&str>,
     workspace: bool,
 ) -> Result<i32, CliError> {
     let provider = provider.trim().to_ascii_lowercase();
     let model = model.trim();
+    let base_url = base_url.map(str::trim).filter(|url| !url.is_empty());
+    let api_key_env = api_key_env.map(str::trim).filter(|env| !env.is_empty());
     if provider.is_empty() || model.is_empty() {
         return Err(CliError::Message(
             "provider and model must both be non-empty".into(),
         ));
     }
-    ProviderConfig::resolve(&provider, None)?;
+    // A custom provider is only routable with an explicit endpoint; this is
+    // also what validates an arbitrary local server URL.
+    ProviderConfig::resolve(&provider, base_url)?;
     let tier = match tier.map(str::trim) {
         None | Some("") => None,
         Some(label) => match label.to_ascii_lowercase().as_str() {
@@ -1239,6 +1257,12 @@ fn models_add(
     if let Some(tier) = tier {
         block.push_str(&format!("tier = {tier:?}\n"));
     }
+    if let Some(base_url) = base_url {
+        block.push_str(&format!("base_url = {base_url:?}\n"));
+    }
+    if let Some(api_key_env) = api_key_env {
+        block.push_str(&format!("api_key_env = {api_key_env:?}\n"));
+    }
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1246,7 +1270,7 @@ fn models_add(
         .write_all(block.as_bytes())?;
 
     let (key_set, note) =
-        morpheus_runtime::models::model_availability(&provider, true);
+        morpheus_runtime::models::model_availability_with(&provider, base_url, api_key_env, true);
     let human = format!(
         "[MORPHEUS] added {provider}/{model}\npath  {}\n{}",
         path.display(),
@@ -1259,6 +1283,8 @@ fn models_add(
         "path": path.display().to_string(),
         "provider": provider,
         "model": model,
+        "base_url": base_url,
+        "api_key_env": api_key_env,
         "available": key_set,
         "note": note,
     });

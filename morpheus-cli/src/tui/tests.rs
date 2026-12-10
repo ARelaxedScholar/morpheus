@@ -1310,6 +1310,8 @@ fn model_choice(
         display_name: display_name.map(str::to_string),
         available,
         note: (!available).then(|| "needs TEST_API_KEY".into()),
+        base_url: None,
+        api_key_env: None,
     }
 }
 

@@ -459,6 +459,8 @@ struct ModelChoice {
     display_name: Option<String>,
     available: bool,
     note: Option<String>,
+    base_url: Option<String>,
+    api_key_env: Option<String>,
 }
 
 impl ModelChoice {
@@ -563,6 +565,8 @@ impl ModelCatalog {
                     display_name: m.display_name,
                     available: m.available,
                     note: m.note,
+                    base_url: m.base_url,
+                    api_key_env: m.api_key_env,
                 });
             }
         }
@@ -1665,6 +1669,10 @@ struct TuiPrefs {
     model_tier: Option<String>,
     #[serde(default)]
     provider: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
     role: Option<String>,
     #[serde(default)]
     role_models: HashMap<String, RoleBinding>,
@@ -2160,6 +2168,8 @@ struct TuiState {
     harness: String,
     provider: Option<String>,
     base_url: Option<String>,
+    /// Per-model key variable (models.toml `api_key_env`), overriding the preset.
+    api_key_env: Option<String>,
     freehand_override: Option<FreehandMode>,
     profile_freehand: FreehandMode,
     cached_profiles: Vec<RoleProfile>,
@@ -2403,6 +2413,8 @@ impl TuiState {
                 None
             }
         });
+        let base_url = base_url.or_else(|| prefs.base_url.clone());
+        let api_key_env = prefs.api_key_env.clone();
         let discovery_home = std::env::var_os("HOME").map(PathBuf::from);
         let (model, model_tier) = if let Some(saved_model) = prefs.model.clone().filter(|_| same_saved_harness) {
             let tier = match prefs.model_tier.as_deref() {
@@ -2500,6 +2512,7 @@ impl TuiState {
             harness: spec.name.to_string(),
             provider,
             base_url,
+            api_key_env,
             freehand_override,
             profile_freehand,
             cached_profiles,
@@ -3553,6 +3566,8 @@ impl TuiState {
             model: Some(self.model.clone()),
             model_tier: Some(theme::model_tier_label(self.model_tier).to_string()),
             provider: self.provider.clone(),
+            base_url: self.base_url.clone(),
+            api_key_env: self.api_key_env.clone(),
             role: Some(self.role.clone()),
             role_models: self.role_models.clone(),
             // The roster is file-backed (team.toml); never duplicate it here.
@@ -4762,6 +4777,8 @@ impl TuiState {
             display_name: default_m.as_ref().and_then(|m| m.display_name.clone()),
             available: default_m.as_ref().is_none_or(|m| m.available),
             note: default_m.as_ref().and_then(|m| m.note.clone()),
+            base_url: default_m.as_ref().and_then(|m| m.base_url.clone()),
+            api_key_env: default_m.as_ref().and_then(|m| m.api_key_env.clone()),
         };
         self.apply_model_choice(choice);
         self.auth_hub.startup_notified = false;
@@ -6846,6 +6863,8 @@ impl TuiState {
                             display_name: exact.display_name.clone(),
                             available: exact.available,
                             note: exact.note.clone(),
+                            base_url: exact.base_url.clone(),
+                            api_key_env: exact.api_key_env.clone(),
                         };
                         self.apply_model_choice(choice);
                         return;
@@ -6862,6 +6881,8 @@ impl TuiState {
                             display_name: m.display_name.clone(),
                             available: m.available,
                             note: m.note.clone(),
+                            base_url: m.base_url.clone(),
+                            api_key_env: m.api_key_env.clone(),
                         };
                         self.apply_model_choice(choice);
                         return;
@@ -7232,6 +7253,10 @@ impl TuiState {
                     self.push_system("usage", "/provider <name>", SystemTone::Warning);
                     return;
                 };
+                if self.provider.as_deref() != Some(*p) {
+                    self.base_url = None;
+                    self.api_key_env = None;
+                }
                 self.provider = Some((*p).to_string());
                 self.prewarm_provider_origin();
                 self.push_system("provider", format!("set to {p}"), SystemTone::Success);
@@ -7671,12 +7696,17 @@ impl TuiState {
         self.adapter_tier = choice.adapter_tier;
         self.model = choice.model_id.clone();
         self.model_tier = choice.tier;
-        if let Some(prov) = choice.provider {
+        if let Some(prov) = choice.provider.clone() {
             if self.provider.as_deref() != Some(prov.as_str()) {
                 self.base_url = None;
+                self.api_key_env = None;
             }
             self.provider = Some(prov);
         }
+        // The route belongs to the model: replace both, never leak a previous
+        // model's endpoint onto a cloud model that happens to share a provider.
+        self.base_url = choice.base_url.clone();
+        self.api_key_env = choice.api_key_env.clone();
         self.reset_cli_session();
         self.refresh_harness_commands();
         self.record_current_role_binding();
@@ -8148,6 +8178,7 @@ impl TuiState {
         let model_tier = self.model_tier;
         let provider = self.provider.clone();
         let base_url = self.base_url.clone();
+        let api_key_env = self.api_key_env.clone();
         let freehand_override = self.freehand_override;
         let thinking_level = self.thinking_level.clone();
         let permission = self.permission;
@@ -8175,6 +8206,7 @@ impl TuiState {
                 model_tier,
                 provider.as_deref(),
                 base_url.as_deref(),
+                api_key_env.as_deref(),
                 freehand_override,
                 thinking_level,
                 permission,
@@ -8225,6 +8257,7 @@ fn execute_worker(
     model_tier: ModelTier,
     provider_override: Option<&str>,
     base_url_override: Option<&str>,
+    api_key_env_override: Option<&str>,
     freehand_override: Option<FreehandMode>,
     thinking_level: Option<String>,
     permission: PermissionPosture,
@@ -8352,10 +8385,13 @@ fn execute_worker(
             }
         }
 
-        let cfg = match ProviderConfig::resolve(&ctx.provider, base_url_override) {
+        let mut cfg = match ProviderConfig::resolve(&ctx.provider, base_url_override) {
             Ok(c) => c,
             Err(e) => return WorkerResult::Error(e.to_string()),
         };
+        if let Some(env) = api_key_env_override.filter(|env| !env.trim().is_empty()) {
+            cfg.api_key_env = env.trim().to_string();
+        }
         let provider = match provider_for(&cfg) {
             Ok(p) => p,
             Err(e) => return WorkerResult::Error(e.to_string()),
@@ -17246,6 +17282,8 @@ fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
                     display_name: m.display_name.clone(),
                     available: m.available,
                     note: m.note.clone(),
+                    base_url: m.base_url.clone(),
+                    api_key_env: m.api_key_env.clone(),
                 })
             });
             state.model_picker = None;

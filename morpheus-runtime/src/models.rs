@@ -42,6 +42,14 @@ pub struct DiscoveredModel {
     /// Where the entry came from: a config path, `curated`, `fallback`, or an
     /// environment-key presence note for the built-in BYOK catalog.
     pub source: String,
+    /// Per-model OpenAI-compatible endpoint (models.toml `base_url`). Lets a
+    /// local server on any port be selected without launch flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Environment variable holding this model's key (models.toml
+    /// `api_key_env`). Overrides the provider preset's default variable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -250,6 +258,8 @@ pub fn discover_models_with(
                         available: true,
                         note: None,
                         source: format!("harness-manifest:{}", manifest.name),
+                        base_url: None,
+                        api_key_env: None,
                     }]
                 } else {
                     manifest
@@ -265,6 +275,8 @@ pub fn discover_models_with(
                             available: true,
                             note: None,
                             source: format!("harness-manifest:{}", manifest.name),
+                            base_url: None,
+                            api_key_env: None,
                         })
                         .collect()
                 }
@@ -357,6 +369,8 @@ fn make(
         available: true,
         note: None,
         source: source.into(),
+        base_url: None,
+        api_key_env: None,
     }
 }
 
@@ -1251,6 +1265,10 @@ struct UserModelEntry {
     label: Option<String>,
     #[serde(default)]
     tier: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
 }
 
 fn parse_tier_label(label: &str) -> Option<ModelTier> {
@@ -1313,6 +1331,12 @@ fn morpheus_models(
                 if let Some(tier) = entry.tier.as_deref().and_then(parse_tier_label) {
                     existing.tier = tier;
                 }
+                if let Some(base_url) = entry.base_url.as_deref().filter(|url| !url.trim().is_empty()) {
+                    existing.base_url = Some(base_url.to_string());
+                }
+                if let Some(env) = entry.api_key_env.as_deref().filter(|env| !env.trim().is_empty()) {
+                    existing.api_key_env = Some(env.to_string());
+                }
                 existing.source = source.clone();
             } else {
                 let mut model = make(id, Some(provider.to_string()), false, source.as_str());
@@ -1324,6 +1348,16 @@ fn morpheus_models(
                 if let Some(tier) = entry.tier.as_deref().and_then(parse_tier_label) {
                     model.tier = tier;
                 }
+                model.base_url = entry
+                    .base_url
+                    .as_deref()
+                    .filter(|url| !url.trim().is_empty())
+                    .map(str::to_string);
+                model.api_key_env = entry
+                    .api_key_env
+                    .as_deref()
+                    .filter(|env| !env.trim().is_empty())
+                    .map(str::to_string);
                 models.push(model);
             }
         }
@@ -1522,8 +1556,22 @@ fn discover_live_local_models() -> Vec<DiscoveredModel> {
 /// only its presence is checked. `probe_local` controls the cheap TCP probe for
 /// local endpoints (Ollama, vLLM, a local proxy).
 pub fn model_availability(provider: &str, probe_local: bool) -> (bool, Option<String>) {
-    match ProviderConfig::resolve(provider, None) {
-        Ok(config) => {
+    model_availability_with(provider, None, None, probe_local)
+}
+
+/// Availability for a model that may carry its own endpoint and key variable
+/// (models.toml `base_url` / `api_key_env`).
+pub fn model_availability_with(
+    provider: &str,
+    base_url: Option<&str>,
+    api_key_env: Option<&str>,
+    probe_local: bool,
+) -> (bool, Option<String>) {
+    match ProviderConfig::resolve(provider, base_url) {
+        Ok(mut config) => {
+            if let Some(env) = api_key_env.filter(|env| !env.trim().is_empty()) {
+                config.api_key_env = env.trim().to_string();
+            }
             let key_set = config.api_key_env.trim().is_empty()
                 || std::env::var_os(&config.api_key_env).is_some();
             let available = if config.key_optional {
@@ -1553,7 +1601,12 @@ fn apply_builtin_availability(model: &mut DiscoveredModel, live: bool) {
         model.note = Some("no provider configured".into());
         return;
     };
-    let (available, note) = model_availability(provider, live);
+    let (available, note) = model_availability_with(
+        provider,
+        model.base_url.as_deref(),
+        model.api_key_env.as_deref(),
+        live,
+    );
     model.available = available;
     model.note = note;
 }
@@ -1800,6 +1853,13 @@ id = "local-model"
 provider = "ollama"
 label = "Local Model"
 tier = "lower"
+
+[[models]]
+id = "unsloth/Qwen4-35B-A3B-GGUF"
+provider = "custom"
+label = "Unsloth Qwen4"
+base_url = "http://127.0.0.1:8888/v1"
+api_key_env = "API_KEY_UNSLOTH"
 "#,
         )
         .unwrap();
@@ -1823,8 +1883,32 @@ tier = "lower"
         assert_eq!(local.display_name.as_deref(), Some("Local Model"));
         assert_eq!(local.tier, ModelTier::Lower);
 
+        let routed = models
+            .iter()
+            .find(|model| model.id == "unsloth/Qwen4-35B-A3B-GGUF")
+            .expect("per-model endpoint entry");
+        assert_eq!(routed.base_url.as_deref(), Some("http://127.0.0.1:8888/v1"));
+        assert_eq!(routed.api_key_env.as_deref(), Some("API_KEY_UNSLOTH"));
+        assert!(routed.available, "a local base_url needs no key");
+
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn per_model_endpoint_overrides_the_preset_url() {
+        let (available, note) = model_availability_with(
+            "custom",
+            Some("http://127.0.0.1:8888/v1"),
+            Some("API_KEY_UNSLOTH"),
+            false,
+        );
+        assert!(available, "{note:?}");
+        assert!(note.is_none());
+        let (available, note) =
+            model_availability_with("custom", None, None, false);
+        assert!(!available, "custom without an endpoint must fail closed");
+        assert!(note.is_some());
     }
 
     fn write_fake_home(home: &Path) {
@@ -2162,6 +2246,8 @@ tier = "lower"
             available: false,
             note: Some("needs DEEPSEEK_API_KEY".into()),
             source: "test".into(),
+            base_url: None,
+            api_key_env: None,
         };
         let json = serde_json::to_string(&model).unwrap();
         assert!(json.contains("\"tier\":\"lower\""));
