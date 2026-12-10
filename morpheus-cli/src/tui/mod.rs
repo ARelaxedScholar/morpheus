@@ -137,7 +137,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/profiles", "show roles and what each role can do"),
     ("/ledger", "[n]  recent hash-chained Sight ledger rows"),
     ("/cards", "[query]  list or search Mark-promoted cards"),
-    ("/learn", "[mark] [model=auto|ID]  card from the newest Mark (deterministic by default)"),
+    ("/learn", "<text>  remember a note · mark=REF [model=auto|ID]  card a Mark"),
     ("/marks", "recent Mark and verification rows"),
     ("/clear", "clear viewport transcript"),
     ("/help", "show keybindings and commands"),
@@ -7772,6 +7772,29 @@ impl TuiState {
             }
             "learn" => {
                 let request = crate::learn::LearnRequest::parse(&rest);
+                if request.text.is_some() {
+                    // A note is stored verbatim, so it is instant: no network,
+                    // no agent, no key. Do it inline and say so.
+                    let outcome = self
+                        .open_engine()
+                        .and_then(|engine| crate::learn::learn(&engine, &request));
+                    match outcome {
+                        Ok(outcome) => self.push_system(
+                            "learned",
+                            format!(
+                                "{} · {}\nStored as an operator note; the next turn carries it.",
+                                outcome.card.slug, outcome.card.summary
+                            ),
+                            SystemTone::Success,
+                        ),
+                        Err(error) => self.push_system(
+                            "learn failed",
+                            error.to_string(),
+                            SystemTone::Error,
+                        ),
+                    }
+                    return;
+                }
                 let dir = self.dir.clone();
                 let state_dir = self.state_dir.clone();
                 let memory_profile = self.memory_profile.clone();

@@ -5,10 +5,22 @@ Five layers. Each has exactly one owner, and only one of them can write prose.
 | Layer | Owner | What it writes |
 |---|---|---|
 | 1. Evidence | `morpheus verify` | A sealed `MarkRecorded` row in the hash-chained ledger |
-| 2. Card | The verifying process | `summary` = the claim, `body` = evidence footer |
-| 3. Prose (optional) | `morpheus learn` / `/learn` | A model rewrites summary + body from the Mark |
+| 2. Card | The verifying process **or the operator** | `summary` + `body`, labelled by origin |
+| 3. Prose (optional) | `morpheus learn --mark` | A model rewrites summary + body from a Mark |
 | 4. Ranking | `MemoryStore::ranked_cards` | Relevance gate, recency decay, use count |
 | 5. Injection | The turn | Top cards into the system prompt or the CLI prompt |
+
+There are exactly **two card origins**, and a card always says which one it is:
+
+| Origin | Created by | Needs a Mark? | Needs a model? |
+|---|---|---|---|
+| `verified` | `verify` (automatic), `learn --mark` | yes | only if asked |
+| `operator` | `learn <text>` / `/learn <text>` | no | no |
+
+An `operator` note is the human speaking. It is stored verbatim, trusted because
+a person said it, and delivered to the very next turn (`pending_echo`), even if
+that prompt shares no keyword with it. It never claims to be verified, and the
+injected block shows `[operator]` versus `[verified]`.
 
 ## 1. Evidence is the only source of truth
 
@@ -17,7 +29,7 @@ hash, or a Verus/Edelweiss proof. An LLM saying "looks good" cannot produce
 one. The row is sealed into the ledger with its own SHA-256 chained to the
 previous row.
 
-## 2. A card is created automatically, and it is not prose
+## 2a. A verified card is created automatically, and it is not prose
 
 The moment a check passes, the same code path promotes a card:
 
@@ -28,6 +40,21 @@ mark_ref: <the sealed ledger row hash>
 ```
 
 No model is involved. This is why memory exists even if you never run `/learn`.
+
+## 2b. An operator note is stored verbatim, with no Mark and no key
+
+```
+morpheus learn "the flaky test is TestFoo, only under load"
+/learn the flaky test is TestFoo, only under load
+```
+
+That is the whole loop: the text becomes an `operator` card immediately (one
+receipt write, no network), and the next turn's prompt carries it. There is no
+agent call, no BYOK key, and no verification step — the person is the source.
+Repeating the same text updates the same card instead of adding a copy.
+
+`/learn` with no argument, or `learn --mark REF`, is the verified path from 2a.
+The two are mutually exclusive on purpose: a note stays a note.
 
 ## 3. Prose is optional, opt-in, and cannot erase provenance
 
@@ -86,8 +113,10 @@ The grant's `memory` prompt section is the switch. Without it, nothing is read.
 | Command | Purpose |
 |---|---|
 | `morpheus verify cmd\|hash\|edelweiss …` | record a Mark; the card is created automatically |
-| `morpheus learn [--mark REF] [--model auto\|ID] [--provider NAME] [--base-url URL]` | deterministic card by default; a model only when asked |
-| `/learn [mark] [model=auto\|ID\|none]` | the same, inside the TUI (background, non-blocking) |
+| `morpheus learn <text>` | store an operator note now; no Mark, no model, no key |
+| `morpheus learn [--mark REF] [--model auto\|ID] [--provider NAME] [--base-url URL]` | verified card; deterministic unless a model is asked for |
+| `/learn <text>` | store a note from the TUI (instant, inline) |
+| `/learn mark=REF [model=auto\|ID]` | verified card, in the background |
 | `morpheus cards list` / `search` / `rebuild` | inspect cards and the disposable FTS5 index |
 | `morpheus cards promote --mark-ref …` | hand-written card, still gated on a real Mark |
 
@@ -96,8 +125,10 @@ artifact path. With no `--mark`, the newest Marked row is used.
 
 ## Guarantees
 
-- A card cannot exist without a `Marked` ledger row; promotion resolves the
-  reference against the chain and rejects invented ones.
+- A `verified` card cannot exist without a `Marked` ledger row; promotion
+  resolves the reference against the chain and rejects invented ones.
+- An `operator` card can only be created by the operator's own `learn <text>`;
+  no model, agent, or script path can mint one.
 - A failed verification can never back a card.
 - A model cannot decide that something is true; it can only phrase what a
   verifier already proved.

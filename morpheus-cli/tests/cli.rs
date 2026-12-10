@@ -1391,6 +1391,42 @@ fn pane_runs_a_scripted_session_under_the_same_chrome() {
 }
 
 #[test]
+fn learn_stores_an_operator_note_without_a_mark_or_model() {
+    let dir = temp_dir("learn-note");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let learned = run_json(
+        &dir,
+        &["learn", "the", "flaky", "test", "is", "TestFoo"],
+    );
+    assert!(learned.status.success(), "{}", stdout(&learned));
+    let value = json_of(&learned);
+    assert_eq!(value["status"], "learned");
+    assert!(value["mark_seq"].is_null());
+    assert!(value["model"].is_null());
+    assert_eq!(value["card"]["origin"], "operator");
+    assert_eq!(value["card"]["summary"], "the flaky test is TestFoo");
+    assert_eq!(value["card"]["pending_echo"], true);
+    assert_eq!(value["card"]["mark_ref"], "");
+
+    // Stored on disk, listed, and searchable once indexed.
+    let list = run_json(&dir, &["cards", "list"]);
+    let cards = json_of(&list)["cards"].as_array().unwrap().clone();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["origin"], "operator");
+
+    // A note is verbatim: pairing it with evidence or a model is refused.
+    let conflict = run(&dir, &["learn", "--mark", "x", "some", "text"]);
+    assert!(!conflict.status.success());
+
+    // The same text is idempotent.
+    let again = run_json(&dir, &["learn", "the", "flaky", "test", "is", "TestFoo"]);
+    assert!(again.status.success(), "{}", stdout(&again));
+    assert_eq!(json_of(&again)["card"]["slug"], value["card"]["slug"]);
+    assert_eq!(json_of(&run_json(&dir, &["cards", "list"]))["cards"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn pane_learn_distills_the_newest_mark() {
     let dir = temp_dir("pane-learn");
     assert!(run(&dir, &["init"]).status.success());

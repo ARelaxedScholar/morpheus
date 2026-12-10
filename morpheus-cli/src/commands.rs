@@ -3268,6 +3268,7 @@ fn cmd_learn(app: &App, args: LearnArgs) -> Result<i32, CliError> {
     let outcome = crate::learn::learn(
         &engine,
         &crate::learn::LearnRequest {
+            text: Some(args.text.join(" ")).filter(|text| !text.trim().is_empty()),
             mark: args.mark,
             model,
             provider: args.provider,
@@ -3285,24 +3286,28 @@ fn cmd_learn(app: &App, args: LearnArgs) -> Result<i32, CliError> {
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", kv(&app.theme, "slug", &card.slug));
     let _ = writeln!(out, "{}", kv(&app.theme, "summary", &card.summary));
-    let _ = writeln!(
-        out,
-        "{}",
-        kv(
-            &app.theme,
-            "from mark",
-            format!("#{} · {}", outcome.mark_seq, theme::short_hash(&card.mark_ref))
-        )
-    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "origin", &card.origin));
+    if let Some(seq) = outcome.mark_seq {
+        let _ = writeln!(
+            out,
+            "{}",
+            kv(
+                &app.theme,
+                "from mark",
+                format!("#{seq} · {}", theme::short_hash(&card.mark_ref))
+            )
+        );
+    }
     let _ = writeln!(
         out,
         "{}",
         kv(
             &app.theme,
             "written by",
-            match &outcome.model {
-                Some(model) => model.clone(),
-                None => app.theme.dim("the verifier (no model)").to_string(),
+            match (&outcome.model, card.origin.as_str()) {
+                (Some(model), _) => model.clone(),
+                (None, "operator") => app.theme.dim("the operator").to_string(),
+                (None, _) => app.theme.dim("the verifier (no model)").to_string(),
             }
         )
     );
@@ -3311,6 +3316,14 @@ fn cmd_learn(app: &App, args: LearnArgs) -> Result<i32, CliError> {
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", app.theme.dim(&card.body));
+    if card.pending_echo {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{}",
+            app.theme.dim("the next turn carries this note in its prompt")
+        );
+    }
     let value = json!({
         "status": "learned",
         "mark_seq": outcome.mark_seq,

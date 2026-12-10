@@ -1,8 +1,11 @@
 //! `morpheus learn` and the TUI's `/learn`: turn one verified Mark into a card.
 //!
-//! The default is deterministic and in-process: the claim plus the evidence
-//! footer are written straight to the card. No network call is made unless a
-//! model is explicitly requested with `--model` / `model=`.
+//! Two kinds of learning, both in-process:
+//!
+//! - `/learn <text>` stores an operator note immediately. No Mark, no model,
+//!   no key. The next turn carries it, whether or not the prompt matches it.
+//! - `--mark REF` (or bare `learn`) turns a Marked ledger row into a card with
+//!   the evidence footer. Deterministic unless `--model` / `model=` is given.
 //!
 //! An optional model only rewrites prose; the evidence footer is appended by the
 //! runtime afterwards and a failed call falls back to the claim. The mark is the
@@ -25,7 +28,10 @@ pub enum ModelChoice {
 }
 
 pub struct LearnRequest {
-    /// Row hash, task id, artifact hash or artifact path. Newest Mark by default.
+    /// Text the operator typed. Stored verbatim as an operator note.
+    pub text: Option<String>,
+    /// Row hash, task id, artifact hash or artifact path. Bare `learn` uses the
+    /// newest Mark.
     pub mark: Option<String>,
     pub model: ModelChoice,
     /// Optional BYOK route override, e.g. a local llama.cpp server.
@@ -34,24 +40,34 @@ pub struct LearnRequest {
 }
 
 impl LearnRequest {
-    /// `[mark] [model=auto|ID|none]` — the same grammar in the TUI and pane.
+    /// `[text] [mark=REF] [model=auto|ID|none]` — the same grammar in the TUI
+    /// and the pane. Bare words are a note; `mark=` selects evidence.
     pub fn parse(args: &[&str]) -> Self {
         let mut request = Self {
+            text: None,
             mark: None,
             model: ModelChoice::None,
             provider: None,
             base_url: None,
         };
+        let mut words: Vec<&str> = Vec::new();
         for arg in args {
-            if let Some(model) = arg.strip_prefix("model=") {
+            if let Some(mark) = arg.strip_prefix("mark=") {
+                if !mark.trim().is_empty() {
+                    request.mark = Some(mark.trim().to_string());
+                }
+            } else if let Some(model) = arg.strip_prefix("model=") {
                 request.model = match model.trim() {
                     "" | "none" | "off" => ModelChoice::None,
                     "auto" => ModelChoice::Auto,
                     id => ModelChoice::Id(id.to_string()),
                 };
             } else if !arg.is_empty() {
-                request.mark = Some(arg.to_string());
+                words.push(arg);
             }
+        }
+        if !words.is_empty() {
+            request.text = Some(words.join(" "));
         }
         request
     }
@@ -59,7 +75,8 @@ impl LearnRequest {
 
 pub struct LearnOutcome {
     pub card: Card,
-    pub mark_seq: u64,
+    /// The Mark this card came from, when it came from one.
+    pub mark_seq: Option<u64>,
     /// The model that wrote the prose, when one did.
     pub model: Option<String>,
     pub distilled: bool,
@@ -68,6 +85,32 @@ pub struct LearnOutcome {
 }
 
 pub fn learn(engine: &MorpheusEngine, request: &LearnRequest) -> Result<LearnOutcome, CliError> {
+    if let Some(text) = request
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        // A note is stored exactly as written: no evidence, no model.
+        if request.mark.is_some() {
+            return Err(CliError::Message(
+                "a note is stored verbatim; drop --mark / mark= to learn from a Mark".into(),
+            ));
+        }
+        if request.model != ModelChoice::None {
+            return Err(CliError::Message(
+                "a note is stored verbatim; drop --model / model= to write it as-is".into(),
+            ));
+        }
+        let card = engine.learn_note(text)?;
+        return Ok(LearnOutcome {
+            card,
+            mark_seq: None,
+            model: None,
+            distilled: false,
+            note: None,
+        });
+    }
     let row = match request.mark.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
         Some(reference) => engine.find_marked_row(reference)?.ok_or_else(|| {
             CliError::Message(format!(
@@ -114,7 +157,7 @@ pub fn learn(engine: &MorpheusEngine, request: &LearnRequest) -> Result<LearnOut
     let card = engine.learn_card(&row, distilled.as_ref())?;
     Ok(LearnOutcome {
         card,
-        mark_seq: row.seq,
+        mark_seq: Some(row.seq),
         model: used_model,
         distilled: distilled.is_some(),
         note,
@@ -217,14 +260,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn learns_are_deterministic_unless_a_model_is_asked_for() {
+    fn bare_words_are_a_note_and_mark_selects_evidence() {
         let default = LearnRequest::parse(&[]);
         assert_eq!(default.model, ModelChoice::None);
         assert!(default.mark.is_none());
+        assert!(default.text.is_none());
 
-        let auto = LearnRequest::parse(&["abc123", "model=auto"]);
-        assert_eq!(auto.mark.as_deref(), Some("abc123"));
-        assert_eq!(auto.model, ModelChoice::Auto);
+        let note = LearnRequest::parse(&["the", "flaky", "test", "is", "TestFoo"]);
+        assert_eq!(note.text.as_deref(), Some("the flaky test is TestFoo"));
+        assert!(note.mark.is_none());
+        assert_eq!(note.model, ModelChoice::None);
+
+        let marked = LearnRequest::parse(&["mark=abc123", "model=auto"]);
+        assert_eq!(marked.mark.as_deref(), Some("abc123"));
+        assert_eq!(marked.model, ModelChoice::Auto);
+        assert!(marked.text.is_none());
 
         assert_eq!(
             LearnRequest::parse(&["model=none"]).model,

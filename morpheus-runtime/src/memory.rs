@@ -56,6 +56,18 @@ pub struct Card {
     /// How often the card has been injected (frequency signal).
     #[serde(default)]
     pub use_count: u64,
+    /// Where the card came from: `verified` (a deterministic Mark) or
+    /// `operator` (typed by the human). Defaults for old cards.
+    #[serde(default = "default_origin")]
+    pub origin: String,
+    /// Set on an operator note so the very next turn injects it, even when the
+    /// prompt shares no keyword with it. Cleared on first injection.
+    #[serde(default)]
+    pub pending_echo: bool,
+}
+
+fn default_origin() -> String {
+    "verified".to_string()
 }
 
 /// Input to promotion. `slug` is derived from `scope` when absent.
@@ -215,6 +227,8 @@ impl MemoryStore {
             created_unix_s,
             last_used_unix_s,
             use_count,
+            origin: "verified".to_string(),
+            pending_echo: false,
         };
         let text = render_card(&card);
         atomic_write_file(&self.cards_dir().join(format!("{slug}.md")), text.as_bytes())?;
@@ -267,28 +281,102 @@ impl MemoryStore {
             .collect())
     }
 
+    /// Store a note the operator typed. No Mark is involved: the human is the
+    /// source, so the card is labelled `operator` and a turn can tell
+    /// provenance. The body is bound to a receipt handle like any card.
+    pub fn write_note(&self, summary: &str, body: &str, scope: &str) -> Result<Card> {
+        let summary = ellipsize(&summary.split_whitespace().collect::<Vec<_>>().join(" "), 200);
+        let body = body.trim();
+        if summary.is_empty() || body.is_empty() {
+            return Err(RuntimeError::Memory(
+                "a note needs some text to remember".into(),
+            ));
+        }
+        let receipt = self.put_receipt(body.as_bytes())?;
+        let slug = sanitize_slug(&format!("note-{}", &receipt.sha256[..10]));
+        if slug.is_empty() {
+            return Err(RuntimeError::Memory(
+                "note slug is empty after sanitisation".into(),
+            ));
+        }
+        let existing = self.read_card(&slug).ok();
+        let created_unix_s = existing
+            .as_ref()
+            .map(|card| card.created_unix_s)
+            .filter(|value| *value > 0)
+            .unwrap_or_else(now_unix_s);
+        let last_used_unix_s = existing
+            .as_ref()
+            .map(|card| card.last_used_unix_s)
+            .filter(|value| *value > 0)
+            .unwrap_or(created_unix_s);
+        let use_count = existing.as_ref().map(|card| card.use_count).unwrap_or(0);
+        let card = Card {
+            slug: slug.clone(),
+            handle: receipt.handle,
+            sha256: receipt.sha256,
+            scope: scope.to_string(),
+            mark_ref: String::new(),
+            summary,
+            body: body.to_string(),
+            created_unix_s,
+            last_used_unix_s,
+            use_count,
+            origin: "operator".to_string(),
+            // The next turn must see this even if the prompt shares no term.
+            pending_echo: true,
+        };
+        atomic_write_file(&self.cards_dir().join(format!("{slug}.md")), render_card(&card).as_bytes())?;
+        Ok(card)
+    }
+
     /// Mark a card as used, so frequency and recency reflect real injections.
+    /// Injection also clears `pending_echo`: the note has been delivered.
     pub fn touch_card(&self, slug: &str) -> Result<()> {
         let mut card = self.read_card(slug)?;
         card.use_count = card.use_count.saturating_add(1);
         card.last_used_unix_s = now_unix_s();
+        card.pending_echo = false;
         let text = render_card(&card);
         atomic_write_file(&self.cards_dir().join(format!("{}.md", card.slug)), text.as_bytes())
     }
 
-    /// Render the ranked memory block injected into the built-in prompt.
+    /// Render the memory block injected into a turn.
+    ///
+    /// Operator notes still waiting for their first delivery go first, even
+    /// when the prompt shares no keyword with them; the rest of the slots are
+    /// filled by relevance × recency × use. Both kinds carry their origin
+    /// label, so the model can tell a human note from a verified Mark.
     pub fn context_block(&self, query: &str, limit: usize, max_chars: usize) -> Result<String> {
-        let cards = self.ranked_cards(query, limit)?;
+        let limit = limit.max(1);
+        let mut cards: Vec<Card> = self
+            .list_cards()?
+            .into_iter()
+            .filter(|card| card.pending_echo)
+            .collect();
+        cards.sort_by_key(|card| card.created_unix_s);
+        cards.truncate(limit);
+        let already: std::collections::BTreeSet<String> =
+            cards.iter().map(|card| card.slug.clone()).collect();
+        for card in self.ranked_cards(query, limit)? {
+            if cards.len() >= limit {
+                break;
+            }
+            if !already.contains(&card.slug) {
+                cards.push(card);
+            }
+        }
+
         let mut body = String::new();
         for card in cards {
-            let snippet: String = card
-                .body
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(240)
-                .collect();
+            let snippet: String = ellipsize(
+                &card
+                    .body
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                240,
+            );
             let line = format!("- [{}] {}\n  {}\n", card.scope, card.summary, snippet);
             if !body.is_empty() && body.len() + line.len() > max_chars {
                 break;
@@ -300,7 +388,7 @@ impl MemoryStore {
             Ok(String::new())
         } else {
             Ok(format!(
-                "Verified memory (recency × use; older cards decay):\n{body}"
+                "Memory (operator notes first, then recency × use):\n{body}"
             ))
         }
     }
@@ -507,12 +595,14 @@ fn yaml_unquote(value: &str) -> String {
 
 fn render_card(card: &Card) -> String {
     format!(
-        "---\nhandle: {}\nsha256: {}\nscope: {}\nmark_ref: {}\nsummary: {}\ncreated_unix_s: {}\nlast_used_unix_s: {}\nuse_count: {}\n---\n{}",
+        "---\nhandle: {}\nsha256: {}\nscope: {}\nmark_ref: {}\nsummary: {}\norigin: {}\npending_echo: {}\ncreated_unix_s: {}\nlast_used_unix_s: {}\nuse_count: {}\n---\n{}",
         yaml_quote(&card.handle),
         yaml_quote(&card.sha256),
         yaml_quote(&card.scope),
         yaml_quote(&card.mark_ref),
         yaml_quote(&card.summary),
+        yaml_quote(&card.origin),
+        card.pending_echo,
         card.created_unix_s,
         card.last_used_unix_s,
         card.use_count,
@@ -571,18 +661,38 @@ fn parse_card(path: &Path, text: &str) -> Result<Card> {
         .get("use_count")
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
+    let origin = fields
+        .get("origin")
+        .cloned()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(default_origin);
+    let pending_echo = fields
+        .get("pending_echo")
+        .map(|value| value == "true")
+        .unwrap_or(false);
     Ok(Card {
         slug,
         handle: get("handle")?,
         sha256: get("sha256")?,
         scope: get("scope")?,
-        mark_ref: get("mark_ref")?,
+        mark_ref: fields.get("mark_ref").cloned().unwrap_or_default(),
         summary: get("summary")?,
         body: body.join("\n"),
         created_unix_s: created,
         last_used_unix_s: last_used,
         use_count,
+        origin,
+        pending_echo,
     })
+}
+
+fn ellipsize(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
 }
 
 fn file_mtime_s(path: &Path) -> u64 {
@@ -812,7 +922,7 @@ mod tests {
 
         let block = store.context_block("ownership of buffers", 5, 1_400).unwrap();
         assert!(block.contains("Ownership rules"), "{block}");
-        assert!(block.contains("Verified memory"), "{block}");
+        assert!(block.contains("Memory ("), "{block}");
         assert!(!block.contains("Banana handling"), "{block}");
 
         let touched = store.read_card(&rules.slug).unwrap();
@@ -854,6 +964,51 @@ mod tests {
         let ranked = store.ranked_cards("ownership", 3).unwrap();
         let order: Vec<&str> = ranked.iter().map(|card| card.slug.as_str()).collect();
         assert_eq!(order, vec!["frequent", "fresh", "stale"], "{order:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operator_notes_echo_once_then_rank() {
+        let dir = crate::test_support::temp_dir("memory-note-echo");
+        let store = MemoryStore::open(&dir).unwrap();
+        let note = store
+            .write_note(
+                "the flaky test is TestFoo",
+                "The flaky test is TestFoo; it fails under load only.",
+                "operator",
+            )
+            .unwrap();
+        assert_eq!(note.origin, "operator");
+        assert!(note.pending_echo);
+        assert!(note.mark_ref.is_empty());
+
+        // Delivered even though the prompt shares no term with the note.
+        let first = store
+            .context_block("unrelated prompt xyz", 5, 1_400)
+            .unwrap();
+        assert!(first.contains("the flaky test is TestFoo"), "{first}");
+        let after = store.read_card(&note.slug).unwrap();
+        assert!(!after.pending_echo, "echo clears after delivery");
+        assert_eq!(after.use_count, 1);
+
+        // From then on it is ranked like any other card.
+        let unrelated = store
+            .context_block("unrelated prompt xyz", 5, 1_400)
+            .unwrap();
+        assert!(unrelated.is_empty(), "{unrelated}");
+        let relevant = store
+            .context_block("why is TestFoo flaky?", 5, 1_400)
+            .unwrap();
+        assert!(relevant.contains("the flaky test is TestFoo"), "{relevant}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_without_text_is_rejected() {
+        let dir = crate::test_support::temp_dir("memory-note-empty");
+        let store = MemoryStore::open(&dir).unwrap();
+        assert!(store.write_note("  ", "body", "operator").is_err());
+        assert!(store.write_note("summary", "   ", "operator").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

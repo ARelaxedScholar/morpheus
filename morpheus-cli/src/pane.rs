@@ -481,7 +481,7 @@ fn help(app: &App) -> Result<(), CliError> {
         ("/provider <name>", "BYOK provider for the built-in loop"),
         ("/base-url <url>", "provider base URL override"),
         ("/cards [query]", "list or search Mark-promoted cards"),
-        ("/learn [mark]", "distill the newest Mark into a card"),
+        ("/learn <text>", "remember a note; mark=REF cards a Mark"),
         ("/marks", "recent Mark and verification rows"),
         ("/verify <crate> <lock>", "in-process Edelweiss verification"),
         ("/dry-run", "toggle gate-and-preview"),

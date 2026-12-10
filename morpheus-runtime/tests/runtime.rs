@@ -453,7 +453,7 @@ fn verified_memory_rides_along_with_native_cli_prompts() {
         )
         .unwrap();
     assert!(
-        preview.args.iter().any(|arg| arg.contains("Verified memory")),
+        preview.args.iter().any(|arg| arg.contains("Memory (")),
         "native CLI prompt lost memory: {:?}",
         preview.args
     );
@@ -486,7 +486,7 @@ fn verified_memory_rides_along_with_native_cli_prompts() {
         )
         .unwrap();
     assert!(
-        !preview.args.iter().any(|arg| arg.contains("Verified memory")),
+        !preview.args.iter().any(|arg| arg.contains("Memory (")),
         "memory must not fire when the section is not granted"
     );
 
@@ -549,5 +549,41 @@ fn learn_upgrades_the_mark_card_in_place() {
         .expect("a failed row was recorded");
     assert!(engine.learn_card(&failed, None).is_err());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn operator_notes_need_no_mark_and_echo_on_the_next_turn() {
+    let dir = temp_dir("learn-note");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let card = engine
+        .learn_note("the release branch is cut on Thursdays")
+        .unwrap();
+    assert_eq!(card.origin, "operator");
+    assert!(card.mark_ref.is_empty());
+    assert!(card.pending_echo);
+
+    // No Mark was recorded: the human is the source, not a verifier.
+    assert!(!engine
+        .ledger()
+        .rows()
+        .unwrap()
+        .iter()
+        .any(|row| row.kind == RowKind::MarkRecorded));
+
+    // The next turn carries it even when the prompt shares no keyword.
+    let block = engine
+        .memory()
+        .context_block("totally unrelated question", 5, 1_400)
+        .unwrap();
+    assert!(block.contains("the release branch is cut on Thursdays"), "{block}");
+    assert!(!engine.memory().read_card(&card.slug).unwrap().pending_echo);
+
+    // After delivery it behaves like any other card: relevance-gated.
+    let block = engine
+        .memory()
+        .context_block("totally unrelated question", 5, 1_400)
+        .unwrap();
+    assert!(block.is_empty(), "{block}");
     let _ = std::fs::remove_dir_all(&dir);
 }

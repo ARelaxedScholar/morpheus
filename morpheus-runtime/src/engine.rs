@@ -634,6 +634,24 @@ impl MorpheusEngine {
             .find(|row| marked_row_matches(row, reference)))
     }
 
+    /// Remember something the operator typed. No Mark and no model: the human
+    /// is the source, so the card is labelled `operator` and is delivered to
+    /// the next turn even when the prompt shares no keyword with it.
+    pub fn learn_note(&self, text: &str) -> Result<Card> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(RuntimeError::Memory(
+                "learn needs some text to remember, or --mark REF".into(),
+            ));
+        }
+        let summary = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or(text);
+        self.memory.write_note(summary, text, "operator")
+    }
+
     /// Turn one Marked ledger row into a card. `distilled` is optional model
     /// prose; the deterministic evidence footer is always appended, and the
     /// card is re-checked against the ledger before it is written.

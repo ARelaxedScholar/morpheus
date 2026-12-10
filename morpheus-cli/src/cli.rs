@@ -124,7 +124,7 @@ pub enum Command {
         action: VerifyCmd,
     },
 
-    /// Turn one verified Mark into a recallable card (small model optional).
+    /// Remember something (`learn <text>`) or card a verified Mark (`--mark`).
     Learn(LearnArgs),
 
     /// Inspect the hash-chained sight ledger.
@@ -545,8 +545,15 @@ pub enum CardsCmd {
 
 #[derive(Debug, clap::Args)]
 pub struct LearnArgs {
+    /// Text to remember. Stored verbatim as an operator note; no model, no key.
+    /// Omit to learn from a Mark instead.
+    #[arg(
+        value_name = "TEXT",
+        conflicts_with_all = ["mark", "model", "provider", "base_url"]
+    )]
+    pub text: Vec<String>,
     /// Mark to learn from: row hash, task id, artifact hash or path.
-    /// Defaults to the newest Marked row.
+    /// Bare `learn` uses the newest Marked row.
     #[arg(long, value_name = "REF")]
     pub mark: Option<String>,
     /// Write the card with a model: `auto` picks the cheapest available

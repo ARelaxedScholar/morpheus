@@ -2311,6 +2311,41 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
     }
 
     #[test]
+    fn an_operator_note_reaches_the_very_next_turn() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+
+        let dir = crate::test_support::temp_dir("note-next-turn");
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let note = engine
+            .learn_note("the flaky test is TestFoo, only under load")
+            .unwrap();
+
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_note", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![ProviderResponse::final_text("ok", 10, 5)],
+        );
+        // The prompt shares no keyword with the note.
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "what should I have for lunch?");
+        let mut sink = CollectingSink::default();
+        run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+
+        let system = &provider.requests()[0].system;
+        assert!(
+            system.contains("the flaky test is TestFoo"),
+            "the note did not reach the next turn: {system}"
+        );
+        assert!(system.contains("[operator]"), "{system}");
+        assert!(!engine.memory().read_card(&note.slug).unwrap().pending_echo);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn verified_memory_is_injected_automatically_in_every_prompt_mode() {
         use crate::memory::CardDraft;
         use crate::providers::{ProviderResponse, ScriptedProvider};
@@ -2353,7 +2388,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
 
             let system = &provider.requests()[0].system;
             assert!(
-                system.contains("Verified memory"),
+                system.contains("Memory ("),
                 "{freehand:?} mode dropped memory: {system}"
             );
             assert!(
