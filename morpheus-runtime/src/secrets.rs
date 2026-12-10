@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const SECRETS_FILE: &str = "secrets.toml";
+/// Secrets are small; a huge file is a mistake or an attack, not data.
+const MAX_SECRETS_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SecretsFile {
@@ -34,6 +36,13 @@ impl SecretStore {
         let Some(path) = path.filter(|path| path.is_file()) else {
             return Ok(Self::default());
         };
+        let size = std::fs::metadata(path)?.len();
+        if size > MAX_SECRETS_BYTES {
+            return Err(RuntimeError::InvalidProfile(format!(
+                "secrets: {} is {size} bytes (max {MAX_SECRETS_BYTES})",
+                path.display()
+            )));
+        }
         let text = std::fs::read_to_string(path)?;
         let file: SecretsFile = toml::from_str(&text).map_err(|error| {
             RuntimeError::InvalidProfile(format!("secrets: {}: {error}", path.display()))
@@ -73,6 +82,11 @@ impl SecretStore {
                 "cannot locate a config dir: set XDG_CONFIG_HOME or HOME".into(),
             )
         })?;
+        self.save_to(&path)?;
+        Ok(path)
+    }
+
+    fn save_to(&self, path: &Path) -> Result<()> {
         let file = SecretsFile {
             keys: self.values.clone(),
         };
@@ -81,14 +95,31 @@ impl SecretStore {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
         restrict_dir(parent);
-        let tmp = parent.join(format!(".{SECRETS_FILE}.tmp.{}", std::process::id()));
+        // Never follow a symlink planted at the destination: truncating through
+        // it would overwrite an arbitrary user file.
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(RuntimeError::InvalidProfile(format!(
+                    "refusing to write secrets through a symlink: {}",
+                    path.display()
+                )));
+            }
+        }
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|age| age.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(
+            ".{SECRETS_FILE}.tmp.{}.{unique}",
+            std::process::id()
+        ));
         write_private(&tmp, text.as_bytes())?;
-        if let Err(error) = std::fs::rename(&tmp, &path) {
+        if let Err(error) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(error.into());
         }
-        restrict_file(&path);
-        Ok(path)
+        restrict_file(path);
+        Ok(())
     }
 }
 
@@ -161,7 +192,9 @@ pub fn insecure_permissions() -> bool {
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // `create_new` refuses an existing path, so a pre-planted symlink cannot
+    // redirect the temp write either.
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -246,6 +279,31 @@ mod tests {
         assert!(validate_env("").is_err());
         let mut store = SecretStore::default();
         assert!(store.set("API_KEY", "  ").is_err());
+    }
+
+    #[test]
+    fn oversized_secrets_files_are_refused() {
+        let dir = temp_dir("oversize");
+        let path = dir.join("secrets.toml");
+        std::fs::write(&path, "#".repeat((MAX_SECRETS_BYTES as usize) + 1)).unwrap();
+        assert!(SecretStore::load_from(Some(&path)).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refuses_to_write_through_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("symlink");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = dir.join("secrets.toml");
+        symlink(&victim, &link).unwrap();
+        let mut store = SecretStore::default();
+        store.set("API_KEY", "value").unwrap();
+        assert!(store.save_to(&link).is_err(), "symlink write must fail closed");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
