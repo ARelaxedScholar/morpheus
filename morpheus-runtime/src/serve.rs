@@ -334,6 +334,19 @@ fn read_request(stream: &TcpStream) -> std::result::Result<HttpRequest, (&'stati
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
     if length > MAX_BODY_BYTES {
+        // Drain a bounded amount before answering so the client can actually
+        // read the 413 instead of seeing a reset mid-write. Very large bodies
+        // are still cut off (and the connection closed) to cap the work.
+        let mut remaining = length.min(4 * 1024 * 1024);
+        let mut sink = [0u8; 8192];
+        while remaining > 0 {
+            let want = remaining.min(sink.len());
+            match reader.read(&mut sink[..want]) {
+                Ok(0) => break,
+                Ok(read) => remaining -= read,
+                Err(_) => break,
+            }
+        }
         return Err(("413 Payload Too Large", "event body exceeds 256 KiB".into()));
     }
     let mut body = vec![0u8; length];
@@ -490,6 +503,41 @@ mod tests {
         assert_eq!(reopened.last_seq().unwrap(), 2);
         let third = reopened.append(json!({"kind": "turn"})).unwrap();
         assert_eq!(third["seq"], 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_post_gets_a_readable_413() {
+        let dir = temp_dir("http");
+        let config = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: "test-token".into(),
+            workspace: dir.clone(),
+            print_token: false,
+        };
+        let (listener, addr) = bind(&config).unwrap();
+        std::thread::spawn(move || {
+            let _ = serve_on(listener, config);
+        });
+        let url = format!("http://{addr}");
+        for _ in 0..100 {
+            if health(&url).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(health(&url).is_ok(), "server never became ready");
+        let stored = post_event(&url, "test-token", &json!({"kind": "turn"})).unwrap();
+        assert_eq!(stored["seq"], 1);
+        assert!(post_event(&url, "nope", &json!({"kind": "turn"})).is_err());
+        let huge = json!({"payload": "a".repeat(300_000)});
+        let error = post_event(&url, "test-token", &huge).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("413") || message.to_ascii_lowercase().contains("large"),
+            "unexpected error: {message}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
