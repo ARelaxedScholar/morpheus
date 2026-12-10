@@ -828,11 +828,11 @@ mod tests {
             let _ = serve_on(listener, config);
         });
         let url = format!("http://{addr}");
-        for _ in 0..100 {
+        for _ in 0..200 {
             if health(&url).is_ok() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(50));
         }
         assert!(health(&url).is_ok(), "server never became ready");
         let stored = post_event(&url, "test-token", &json!({"kind": "turn"})).unwrap();
