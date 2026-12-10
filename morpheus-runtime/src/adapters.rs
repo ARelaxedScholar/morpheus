@@ -402,6 +402,19 @@ pub struct HarnessManifest {
     /// `"default"` entry is synthesized so the harness is immediately usable.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Config files to read model ids from, in precedence order. `~` expands to
+    /// the home directory and relative paths resolve against the workspace, so
+    /// a harness that already lists models in its own settings needs no static
+    /// `models` list. Requires `models_pointer`.
+    #[serde(default)]
+    pub models_from: Vec<String>,
+    /// Slash-separated selector into each file in `models_from`, where `*`
+    /// iterates an array or an object's values: `/modelProviders/*/*/id`.
+    #[serde(default)]
+    pub models_pointer: Option<String>,
+    /// Selector that names the currently selected model: `/model/name`.
+    #[serde(default)]
+    pub default_pointer: Option<String>,
     #[serde(default)]
     pub permissions: HarnessPermissionsManifest,
 }
@@ -447,6 +460,16 @@ impl HarnessManifest {
         }
         if self.normalized_transport() != "wire" && self.program.trim().is_empty() {
             return false;
+        }
+        if !self.models_from.is_empty() {
+            let pointer_ok = self
+                .models_pointer
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|pointer| pointer.starts_with('/'));
+            if !pointer_ok {
+                return false;
+            }
         }
         true
     }
@@ -659,12 +682,33 @@ pub fn discover_custom_harnesses(workspace_dir: Option<&Path>) -> Vec<HarnessMan
     by_name.into_values().collect()
 }
 
+/// Harness manifests compiled into the binary. They are ordinary manifests, so
+/// a user or trusted-workspace manifest of the same name overrides them.
+const BUILTIN_MANIFEST_SOURCES: &[&str] = &[include_str!("../manifests/qwen-code.toml")];
+
+fn builtin_harness_manifests() -> Vec<HarnessManifest> {
+    BUILTIN_MANIFEST_SOURCES
+        .iter()
+        .filter_map(|text| toml::from_str::<HarnessManifest>(text).ok())
+        .filter(HarnessManifest::is_valid)
+        .collect()
+}
+
 /// Reload all custom harness manifests from user and workspace directories.
+/// Built-in manifests are always present; the returned count is only the
+/// user/workspace manifests so `/reload` reports what the operator added.
 pub fn reload_custom_harnesses(workspace_dir: Option<&Path>) -> usize {
     let manifests = discover_custom_harnesses(workspace_dir);
     let count = manifests.len();
+    let mut by_name: BTreeMap<String, HarnessManifest> = builtin_harness_manifests()
+        .into_iter()
+        .map(|manifest| (manifest.name.trim().to_string(), manifest))
+        .collect();
+    for manifest in manifests {
+        by_name.insert(manifest.name.trim().to_string(), manifest);
+    }
     if let Ok(mut store) = custom_harness_store().write() {
-        store.load_into(manifests);
+        store.load_into(by_name.into_values().collect());
     }
     count
 }

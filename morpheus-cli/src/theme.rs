@@ -1197,6 +1197,33 @@ fn extract_object(object: &Map<String, Value>) -> Vec<Piece> {
             }
             return Vec::new();
         }
+        // qwen-code (and gemini-cli) stream-json: assistant prose arrives as
+        // `{"type":"message","role":"assistant","content":"…"}`; with
+        // `--include-partial-messages` every chunk sets `delta: true`.
+        "message" => {
+            if object.get("role").and_then(Value::as_str) == Some("user") {
+                return Vec::new();
+            }
+            let Some(content) = object.get("content") else {
+                return Vec::new();
+            };
+            let delta = object
+                .get("delta")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pieces = extract_content(content);
+            return if delta {
+                pieces
+                    .into_iter()
+                    .map(|piece| match piece {
+                        Piece::Text(text) => Piece::Delta(text),
+                        other => other,
+                    })
+                    .collect()
+            } else {
+                pieces
+            }
+        }
         // pi JSON mode: tool execution lifecycle. Show the call once, at start.
         "tool_execution_start" => {
             if let Some(piece) = pi_tool_piece(object) {
@@ -1759,6 +1786,24 @@ mod tests {
         assert!(normalized.contains("· tool bash"));
         assert!(normalized.contains("ls"));
         assert!(!normalized.contains("agent_start"));
+    }
+
+    #[test]
+    fn qwen_code_stream_json_messages_join_without_duplication() {
+        let raw = [
+            r#"{"type":"init","session_id":"s1","model":"qwen3-coder"}"#,
+            r#"{"type":"message","role":"user","content":"run it"}"#,
+            r#"{"type":"message","role":"assistant","content":"Hel","delta":true}"#,
+            r#"{"type":"message","role":"assistant","content":"lo","delta":true}"#,
+            r#"{"type":"tool_call","name":"bash","args":{"command":"ls"}}"#,
+            r#"{"type":"result","status":"success","result":"Hello"}"#,
+        ]
+        .join("\n");
+        let normalized = normalize_harness_output("qwen-code", &raw);
+        assert!(normalized.contains("Hello"));
+        assert_eq!(normalized.matches("Hello").count(), 1);
+        assert!(normalized.contains("· tool bash"));
+        assert!(!normalized.contains("run it"));
     }
 
     #[test]

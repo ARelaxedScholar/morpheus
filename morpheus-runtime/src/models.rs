@@ -9,12 +9,12 @@
 //! values in local harness configs are never read into any stored structure,
 //! logged, or reported.
 
-use crate::adapters::{adapter_for, custom_harness_manifest};
+use crate::adapters::{adapter_for, custom_harness_manifest, HarnessManifest};
 use crate::providers::ProviderConfig;
 use morpheus_core::ModelTier;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -237,7 +237,10 @@ pub fn discover_models_with(
         "morpheus" => morpheus_models(workspace_dir, home, live),
         other => {
             if let Some(manifest) = custom_harness_manifest(other) {
-                if manifest.models.is_empty() {
+                let discovered = discover_manifest_models(&manifest, workspace_dir, home);
+                if !discovered.is_empty() {
+                    discovered
+                } else if manifest.models.is_empty() {
                     vec![DiscoveredModel {
                         id: "default".to_string(),
                         provider: Some(manifest.name.clone()),
@@ -990,6 +993,151 @@ fn dedupe_models(models: Vec<DiscoveredModel>) -> Vec<DiscoveredModel> {
 }
 
 // ---------------------------------------------------------------------------
+// declarative harness manifests
+// ---------------------------------------------------------------------------
+
+/// Discover a manifest-declared harness's models from its own config files.
+///
+/// `models_from` paths are read in order (workspace-relative paths first lets a
+/// repo override home settings), ids are collected with the manifest's
+/// `models_pointer`, and `default_pointer` names the currently selected model.
+/// Only string leaves survive; key material in the file is never read.
+fn discover_manifest_models(
+    manifest: &HarnessManifest,
+    workspace_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<DiscoveredModel> {
+    let Some(pointer) = manifest
+        .models_pointer
+        .as_deref()
+        .map(str::trim)
+        .filter(|pointer| pointer.starts_with('/'))
+    else {
+        return Vec::new();
+    };
+
+    let mut ids: Vec<String> = Vec::new();
+    let mut default_id: Option<String> = None;
+    for raw_path in &manifest.models_from {
+        let Some(path) = resolve_manifest_config_path(raw_path, workspace_dir, home) else {
+            continue;
+        };
+        let Some(text) = read_config(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        for id in select_json_strings(&value, pointer) {
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.to_string());
+            }
+        }
+        if default_id.is_none() {
+            if let Some(default) = manifest
+                .default_pointer
+                .as_deref()
+                .and_then(|default_pointer| {
+                    select_json_strings(&value, default_pointer)
+                        .into_iter()
+                        .next()
+                })
+            {
+                default_id = Some(default.to_string());
+            }
+        }
+    }
+
+    if let Some(default) = default_id.as_deref() {
+        // A selected model can come from the harness's own account catalog
+        // rather than a declared provider; keep it visible as the default.
+        if !ids.iter().any(|id| id == default) {
+            ids.insert(0, default.to_string());
+        }
+    } else if let Some(first) = ids.first() {
+        default_id = Some(first.clone());
+    }
+
+    let source = format!("harness-manifest:{}", manifest.name);
+    ids.iter()
+        .map(|id| {
+            make(
+                id.clone(),
+                Some(manifest.name.clone()),
+                default_id.as_deref() == Some(id.as_str()),
+                source.clone(),
+            )
+        })
+        .collect()
+}
+
+fn resolve_manifest_config_path(
+    raw: &str,
+    workspace_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw == "~" {
+        return home.map(PathBuf::from);
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.map(|home| home.join(rest));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        workspace_dir.map(|workspace| workspace.join(path))
+    }
+}
+
+/// Collect string leaves at `pointer` from `value`.
+///
+/// A segment of `*` iterates an array's items or an object's values. When an
+/// object is a provider wrapper (it has no `id` but carries a `models` array),
+/// the wrapper's `models` are iterated instead, which keeps both the v4 flat
+/// `modelProviders` shape and the v5 wrapped shape readable with one pointer.
+fn select_json_strings<'a>(value: &'a Value, pointer: &str) -> Vec<&'a str> {
+    let mut current: Vec<&'a Value> = vec![value];
+    for segment in pointer
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+    {
+        let mut next: Vec<&'a Value> = Vec::new();
+        for node in current {
+            if segment == "*" {
+                match node {
+                    Value::Array(items) => next.extend(items.iter()),
+                    Value::Object(map) => {
+                        if map.get("id").is_none() {
+                            if let Some(models) = map.get("models").and_then(Value::as_array) {
+                                next.extend(models.iter());
+                                continue;
+                            }
+                        }
+                        next.extend(map.values());
+                    }
+                    _ => {}
+                }
+            } else if let Some(child) = node.get(segment) {
+                next.push(child);
+            }
+        }
+        current = next;
+    }
+    current
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // live harness commands
 // ---------------------------------------------------------------------------
 
@@ -1184,12 +1332,187 @@ fn morpheus_models(
     for model in &mut models {
         apply_builtin_availability(model, live);
     }
+
+    if live {
+        let local_models = discover_live_local_models();
+        let has_live_ollama = local_models
+            .iter()
+            .any(|m| m.provider.as_deref() == Some("ollama"));
+        if has_live_ollama {
+            // Replace the synthetic `qwen3.5:cloud` placeholder with the
+            // user's actual locally pulled Ollama models (unless they
+            // explicitly pinned it in `models.toml`).
+            models.retain(|m| {
+                !(m.source == "builtin"
+                    && m.provider.as_deref() == Some("ollama")
+                    && m.id == "qwen3.5:cloud")
+            });
+        }
+        let mut fresh_local = Vec::new();
+        for local in local_models {
+            if let Some(existing) = models
+                .iter_mut()
+                .find(|m| m.id == local.id && m.provider == local.provider)
+            {
+                existing.available = true;
+                existing.note = None;
+                if existing.display_name.is_none() {
+                    existing.display_name = local.display_name;
+                }
+            } else {
+                fresh_local.push(local);
+            }
+        }
+        if !fresh_local.is_empty() {
+            // Show live discovered local models first so users running Ollama,
+            // LM Studio, vLLM, or llama.cpp see their installed models right at
+            // the top of Ctrl+P.
+            fresh_local.extend(models);
+            models = fresh_local;
+        }
+    }
+
     if !models.iter().any(|model| model.is_default) {
         if let Some(model) = models.first_mut() {
             model.is_default = true;
         }
     }
     models
+}
+
+fn local_probe_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(250))
+        .timeout(Duration::from_millis(750))
+        .build()
+}
+
+/// Probe a running Ollama server's `/api/tags` endpoint for installed local models.
+fn probe_ollama_models(base_url: &str) -> Vec<DiscoveredModel> {
+    if !local_endpoint_reachable(base_url) {
+        return Vec::new();
+    }
+    let root = base_url.trim_end_matches('/').trim_end_matches("/v1");
+    let url = format!("{root}/api/tags");
+    let Ok(resp) = local_probe_agent().get(&url).call() else {
+        return Vec::new();
+    };
+    let Ok(body) = resp.into_string() else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_str::<Value>(&body) else {
+        return Vec::new();
+    };
+    let Some(entries) = json.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        let id = entry
+            .get("name")
+            .or_else(|| entry.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if id.is_empty() || !seen.insert(id.to_string()) {
+            continue;
+        }
+        let param_size = entry
+            .pointer("/details/parameter_size")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let quant = entry
+            .pointer("/details/quantization_level")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let label = match (param_size, quant) {
+            (Some(sz), Some(q)) => format!("ollama · {sz} · {q}"),
+            (Some(sz), None) => format!("ollama · {sz}"),
+            _ => "ollama · local".to_string(),
+        };
+        let mut model = make(id, Some("ollama".to_string()), false, "ollama-local");
+        model.display_name = Some(label);
+        model.available = true;
+        model.note = None;
+        out.push(model);
+    }
+    out
+}
+
+/// Probe a running local OpenAI-compatible server (`lmstudio`, `vllm`, `llamacpp`)
+/// via `GET <base_url>/models`.
+fn probe_openai_local_models(provider: &str, base_url: &str) -> Vec<DiscoveredModel> {
+    if !local_endpoint_reachable(base_url) {
+        return Vec::new();
+    }
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let Ok(resp) = local_probe_agent().get(&url).call() else {
+        return Vec::new();
+    };
+    let Ok(body) = resp.into_string() else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_str::<Value>(&body) else {
+        return Vec::new();
+    };
+    let Some(entries) = json.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let source = format!("{provider}-local");
+    let label = format!("{provider} · local");
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if id.is_empty() || !seen.insert(id.to_string()) {
+            continue;
+        }
+        let mut model = make(id, Some(provider.to_string()), false, source.as_str());
+        model.display_name = Some(label.clone());
+        model.available = true;
+        model.note = None;
+        out.push(model);
+    }
+    out
+}
+
+/// Probe Ollama, LM Studio, vLLM, and llama.cpp in parallel for running local
+/// models. Unreachable ports fail in <1ms on localhost (`ECONNREFUSED`).
+fn discover_live_local_models() -> Vec<DiscoveredModel> {
+    let ollama_url = ProviderConfig::resolve("ollama", None)
+        .map(|c| c.base_url)
+        .unwrap_or_else(|_| "http://localhost:11434/v1".into());
+    let lmstudio_url = ProviderConfig::resolve("lmstudio", None)
+        .map(|c| c.base_url)
+        .unwrap_or_else(|_| "http://localhost:1234/v1".into());
+    let vllm_url = ProviderConfig::resolve("vllm", None)
+        .map(|c| c.base_url)
+        .unwrap_or_else(|_| "http://localhost:8000/v1".into());
+    let llamacpp_url = ProviderConfig::resolve("llamacpp", None)
+        .map(|c| c.base_url)
+        .unwrap_or_else(|_| "http://localhost:8080/v1".into());
+
+    std::thread::scope(|s| {
+        let t_ollama = s.spawn(|| probe_ollama_models(&ollama_url));
+        let t_lmstudio = s.spawn(|| probe_openai_local_models("lmstudio", &lmstudio_url));
+        let t_vllm = s.spawn(|| probe_openai_local_models("vllm", &vllm_url));
+        let t_llamacpp = s.spawn(|| probe_openai_local_models("llamacpp", &llamacpp_url));
+
+        let mut out = Vec::new();
+        for handle in [t_ollama, t_lmstudio, t_vllm, t_llamacpp] {
+            if let Ok(found) = handle.join() {
+                out.extend(found);
+            }
+        }
+        out
+    })
 }
 
 /// The built-in catalog is honest about BYOK availability: a model whose
@@ -1844,5 +2167,145 @@ tier = "lower"
         assert!(json.contains("\"tier\":\"lower\""));
         let decoded: DiscoveredModel = serde_json::from_str(&json).unwrap();
         assert_eq!(model, decoded);
+    }
+
+    #[test]
+    fn live_local_probes_parse_ollama_tags_and_openai_models_lists() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn spawn_once(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                // Accept probe #1 (TCP reachability check) + probe #2 (HTTP GET).
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 1024];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        if n > 0 {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            break;
+                        }
+                    }
+                }
+            });
+            (format!("http://{addr}/v1"), handle)
+        }
+
+        let ollama_body = r#"{"models":[
+            {"name":"qwen2.5-coder:32b","details":{"parameter_size":"32.8B","quantization_level":"Q4_K_M"}},
+            {"name":"llama3.3:70b","details":{"parameter_size":"70.6B"}}
+        ]}"#;
+        let (ollama_url, h1) = spawn_once(ollama_body);
+        let ollama_models = probe_ollama_models(&ollama_url);
+        let _ = h1.join();
+        assert_eq!(ollama_models.len(), 2);
+        assert_eq!(ollama_models[0].id, "qwen2.5-coder:32b");
+        assert_eq!(ollama_models[0].provider.as_deref(), Some("ollama"));
+        assert_eq!(
+            ollama_models[0].display_name.as_deref(),
+            Some("ollama · 32.8B · Q4_K_M")
+        );
+        assert!(ollama_models[0].available);
+        assert_eq!(
+            ollama_models[1].display_name.as_deref(),
+            Some("ollama · 70.6B")
+        );
+
+        let lmstudio_body = r#"{"data":[
+            {"id":"qwen/qwen3-coder-30b"},
+            {"id":"deepseek/deepseek-r1-distill-32b"}
+        ]}"#;
+        let (lm_url, h2) = spawn_once(lmstudio_body);
+        let lm_models = probe_openai_local_models("lmstudio", &lm_url);
+        let _ = h2.join();
+        assert_eq!(lm_models.len(), 2);
+        assert_eq!(lm_models[0].id, "qwen/qwen3-coder-30b");
+        assert_eq!(lm_models[0].provider.as_deref(), Some("lmstudio"));
+        assert_eq!(
+            lm_models[0].display_name.as_deref(),
+            Some("lmstudio · local")
+        );
+        assert!(lm_models[0].available);
+    }
+
+    #[test]
+    fn manifest_selector_handles_flat_and_wrapped_provider_shapes() {
+        let flat = serde_json::json!({
+            "modelProviders": {
+                "openai": [{"id": "a"}, {"id": "b"}]
+            }
+        });
+        assert_eq!(
+            select_json_strings(&flat, "/modelProviders/*/*/id"),
+            vec!["a", "b"]
+        );
+
+        let wrapped = serde_json::json!({
+            "modelProviders": {
+                "openai": {"protocol": "openai", "models": [{"id": "c"}]}
+            }
+        });
+        assert_eq!(
+            select_json_strings(&wrapped, "/modelProviders/*/*/id"),
+            vec!["c"]
+        );
+    }
+
+    #[test]
+    fn qwen_code_manifest_discovers_models_and_default_from_settings() {
+        let root = std::env::temp_dir().join(format!(
+            "morpheus-qwen-manifest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(home.join(".qwen")).unwrap();
+        std::fs::create_dir_all(workspace.join(".qwen")).unwrap();
+
+        std::fs::write(
+            home.join(".qwen/settings.json"),
+            r#"{
+                "model": {"name": "unsloth/qwen3-coder"},
+                "modelProviders": {
+                    "openai": [
+                        {"id": "unsloth/qwen3-coder", "name": "Qwen3 Coder (Unsloth)", "baseUrl": "http://127.0.0.1:8888/v1"},
+                        {"id": "unsloth/qwen3-32b", "name": "Qwen3 32B"}
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let models = discover_models_with("qwen-code", Some(&workspace), Some(&home), false);
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, vec!["unsloth/qwen3-coder", "unsloth/qwen3-32b"]);
+        assert!(models[0].is_default);
+        assert!(models
+            .iter()
+            .all(|model| model.provider.as_deref() == Some("qwen-code")));
+
+        std::fs::write(
+            home.join(".qwen/settings.json"),
+            r#"{"model": {"name": "coder-model"}}"#,
+        )
+        .unwrap();
+        let models = discover_models_with("qwen-code", Some(&workspace), Some(&home), false);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "coder-model");
+        assert!(models[0].is_default);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

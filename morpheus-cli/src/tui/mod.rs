@@ -6457,6 +6457,9 @@ impl TuiState {
                         allowed_tools_flag: None,
                         resume_flag: None,
                         models: Vec::new(),
+                        models_from: Vec::new(),
+                        models_pointer: None,
+                        default_pointer: None,
                         permissions: HarnessPermissionsManifest::default(),
                     };
                     match save_user_harness_manifest(&manifest) {
@@ -7153,6 +7156,9 @@ impl TuiState {
         self.model = choice.model_id.clone();
         self.model_tier = choice.tier;
         if let Some(prov) = choice.provider {
+            if self.provider.as_deref() != Some(prov.as_str()) {
+                self.base_url = None;
+            }
             self.provider = Some(prov);
         }
         self.reset_cli_session();
@@ -16533,9 +16539,9 @@ fn draw_model_picker(
     // Fuzzy search input line
     hit.modal_search_inner = Some(chunks[1]);
     let placeholder = if picker.all.iter().any(|choice| !choice.available) {
-        "type to fuzzy-find · Tab filters · unavailable rows show the missing key/endpoint"
+        "type to fuzzy-find · Tab filters · local Ollama/LM Studio/vLLM/llama.cpp auto-detected"
     } else {
-        "type to fuzzy-find (e.g. opus, pi/, kimi) · Tab/click filters harness"
+        "type to fuzzy-find (e.g. opus, ollama, lmstudio, pi/) · Tab/click filters harness"
     };
     let search_line = Line::from(vec![
         Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),

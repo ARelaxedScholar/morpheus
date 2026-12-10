@@ -276,7 +276,7 @@ pub enum ModelsCmd {
     },
     /// Add or override a built-in BYOK model in models.toml.
     Add {
-        /// Provider preset (openai, anthropic, deepseek, gemini, ollama, ...).
+        /// Provider preset (openai, anthropic, deepseek, gemini, ollama, lmstudio, vllm, llamacpp, ...).
         #[arg(value_name = "PROVIDER")]
         provider: String,
         /// Provider model id.

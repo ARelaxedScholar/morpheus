@@ -496,11 +496,25 @@ const PRESETS: &[Preset] = &[
         api_key_env: "OLLAMA_API_KEY",
     },
     Preset {
+        name: "lmstudio",
+        aliases: &["lm-studio", "lm_studio"],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "http://localhost:1234/v1",
+        api_key_env: "LMSTUDIO_API_KEY",
+    },
+    Preset {
         name: "vllm",
         aliases: &[],
         kind: ProviderKind::OpenAiCompatible,
         base_url: "http://localhost:8000/v1",
         api_key_env: "VLLM_API_KEY",
+    },
+    Preset {
+        name: "llamacpp",
+        aliases: &["llama.cpp", "llama-cpp", "llama-server"],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "http://localhost:8080/v1",
+        api_key_env: "LLAMACPP_API_KEY",
     },
     Preset {
         name: "gemini-openai",
@@ -545,17 +559,23 @@ impl ProviderConfig {
         });
         match preset {
             Some(preset) => {
+                let default_url = if preset.name == "ollama" {
+                    ollama_default_base_url()
+                } else {
+                    preset.base_url.to_string()
+                };
                 let base_url = base_url_override
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
-                    .unwrap_or(preset.base_url)
+                    .map(str::to_string)
+                    .unwrap_or(default_url)
                     .trim_end_matches('/')
                     .to_string();
                 Ok(Self {
                     name: preset.name.to_string(),
                     kind: preset.kind,
                     key_optional: is_local_url(&base_url)
-                        || matches!(preset.name, "ollama" | "vllm"),
+                        || matches!(preset.name, "ollama" | "lmstudio" | "vllm" | "llamacpp"),
                     base_url,
                     api_key_env: preset.api_key_env.to_string(),
                 })
@@ -605,6 +625,31 @@ impl ProviderConfig {
             }
         }
     }
+}
+
+fn normalize_ollama_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    if with_scheme.ends_with("/v1") {
+        Some(with_scheme)
+    } else {
+        Some(format!("{with_scheme}/v1"))
+    }
+}
+
+fn ollama_default_base_url() -> String {
+    std::env::var("OLLAMA_HOST")
+        .ok()
+        .as_deref()
+        .and_then(normalize_ollama_host)
+        .unwrap_or_else(|| "http://localhost:11434/v1".to_string())
 }
 
 fn is_local_url(url: &str) -> bool {
@@ -2394,5 +2439,35 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err2, RuntimeError::Cancelled), "got {err2:?}");
         assert_eq!(seen2, vec!["alpha"]);
+    }
+
+    #[test]
+    fn local_presets_resolve_without_api_keys_and_normalize_ollama_host() {
+        for (alias, expected_name, expected_url) in [
+            ("lmstudio", "lmstudio", "http://localhost:1234/v1"),
+            ("lm-studio", "lmstudio", "http://localhost:1234/v1"),
+            ("vllm", "vllm", "http://localhost:8000/v1"),
+            ("llamacpp", "llamacpp", "http://localhost:8080/v1"),
+            ("llama-server", "llamacpp", "http://localhost:8080/v1"),
+        ] {
+            let cfg = ProviderConfig::resolve(alias, None).unwrap();
+            assert_eq!(cfg.name, expected_name);
+            assert_eq!(cfg.base_url, expected_url);
+            assert!(cfg.key_optional, "{alias} must be key_optional");
+        }
+
+        assert_eq!(
+            normalize_ollama_host("127.0.0.1:11435").as_deref(),
+            Some("http://127.0.0.1:11435/v1")
+        );
+        assert_eq!(
+            normalize_ollama_host("http://192.168.1.50:11434/").as_deref(),
+            Some("http://192.168.1.50:11434/v1")
+        );
+        assert_eq!(
+            normalize_ollama_host("https://ollama.internal/v1").as_deref(),
+            Some("https://ollama.internal/v1")
+        );
+        assert_eq!(normalize_ollama_host("   "), None);
     }
 }

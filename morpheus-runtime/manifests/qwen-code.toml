@@ -1,0 +1,24 @@
+# qwen-code, absorbed as data: a headless CLI plus discovery from qwen-code's
+# own settings. No Rust adapter is compiled for this harness.
+name = "qwen-code"
+aliases = ["qwen"]
+transport = "cli"
+program = "qwen"
+prompt_mode = "positional"
+prefix_args = ["-o", "stream-json", "--include-partial-messages"]
+model_flag = "-m"
+allowed_tools_flag = "--allowed-tools"
+resume_flag = "-r"
+
+# qwen-code stores the selected model and every OpenAI-compatible provider in
+# settings.json, so a local endpoint (Ollama, LM Studio, vLLM, llama.cpp,
+# Unsloth, ...) configured there is discovered without Morpheus re-declaring it.
+# Workspace scope is listed first and wins on duplicate ids.
+models_from = [".qwen/settings.json", "~/.qwen/settings.json"]
+models_pointer = "/modelProviders/*/*/id"
+default_pointer = "/model/name"
+
+[permissions]
+reject = ["--approval-mode", "plan"]
+ask = ["--approval-mode", "default"]
+allow = ["--approval-mode", "yolo"]
