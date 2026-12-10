@@ -107,7 +107,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/rules", "show absorbed project instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, ...)"),
     ("/mcp", "[list|tools|show|add|remove|import|enable|disable|reload]  MCP servers from every harness"),
     ("/diff", "[staged|stat|checkpoint [id]|<ref>]  colorized git diff in-pane"),
-    ("/undo", "[list|<id|n>]  restore working tree to a per-turn git checkpoint (reversible)"),
+    ("/undo", "[list|<id|n>]  restore working tree to a per-turn git checkpoint (pairs the transcript when it can)"),
+    ("/rewind", "[list|<id|n>]  atomic: restore files AND drop that turn onward (refuses if unpaired)"),
     ("/worktree", "[list|new <name> [base]|switch <name|main>|remove <name> [--force]]  isolated git worktree tabs"),
     ("/auth", "manage harness accounts, live quota, login & logout in one UI"),
     ("/login", "[harness]  sign in or switch to another account for a harness (or open /auth)"),
@@ -5015,12 +5016,222 @@ impl TuiState {
                         "\nsafety     saved pre-undo checkpoint {s_short} (run `/undo {s_short}` to redo)"
                     ));
                 }
+                // Pair the transcript when this checkpoint maps to a live
+                // prompt. If it does not, say so instead of silently leaving
+                // files and conversation in different states.
+                match prompt_entry_for_label(&self.entries, &outcome.restored.label) {
+                    Some(index) => {
+                        let dropped = self.entries.len().saturating_sub(index);
+                        self.finish_rewind(index);
+                        body.push_str(&format!(
+                            "\ntranscript rewound · dropped {dropped} entr{} (turn #{} onwards)",
+                            if dropped == 1 { "y" } else { "ies" },
+                            index + 1
+                        ));
+                    }
+                    None => body.push_str(
+                        "\ntranscript unchanged · no live prompt matches this checkpoint\n           use /rewind for checkpoint-first rewinds, /tree for conversation-only branches",
+                    ),
+                }
                 self.push_system("undo complete", body, SystemTone::Success);
                 self.role_toast = Some(format!("restored checkpoint {short}"));
             }
             Err(err) => {
                 self.push_system("undo failed", err.to_string(), SystemTone::Error);
             }
+        }
+    }
+
+    /// Atomic rewind: restore files to `checkpoint`, then drop the prompt it
+    /// was captured for and everything after. Refuses before touching the
+    /// workspace when the checkpoint has no matching live prompt.
+    fn rewind_to_checkpoint(
+        &mut self,
+        checkpoint: &morpheus_runtime::GitCheckpoint,
+    ) -> Result<String, String> {
+        let Some(index) = prompt_entry_for_label(&self.entries, &checkpoint.label) else {
+            return Err(format!(
+                "checkpoint {} does not match any live prompt · nothing changed",
+                checkpoint.id
+            ));
+        };
+        // Duplicate prompts make the transcript cut ambiguous. Refuse rather
+        // than guess which occurrence this checkpoint belongs to.
+        let same_label = morpheus_runtime::list_checkpoints(&self.dir, &self.tab)
+            .map_err(|error| format!("cannot list checkpoints: {error}"))?
+            .iter()
+            .filter(|candidate| candidate.label == checkpoint.label)
+            .count();
+        if same_label > 1 {
+            return Err(format!(
+                "{} checkpoints share the label {:?} · ambiguous, nothing changed (use /undo for files only)",
+                same_label, checkpoint.label
+            ));
+        }
+        let outcome =
+            morpheus_runtime::restore_checkpoint(&self.dir, &self.tab, Some(&checkpoint.id))
+                .map_err(|error| format!("file restore failed: {error} · transcript unchanged"))?;
+        let dropped = self.entries.len().saturating_sub(index);
+        self.finish_rewind(index);
+        Ok(format!(
+            "files      restored to {} ({} newer file(s) removed)\ntranscript dropped {dropped} entr{} (turn #{} onwards)\nsafety     {}",
+            &outcome.restored.commit_oid[..8.min(outcome.restored.commit_oid.len())],
+            outcome.files_removed,
+            if dropped == 1 { "y" } else { "ies" },
+            index + 1,
+            outcome
+                .safety_checkpoint
+                .as_ref()
+                .map(|cp| cp.id.clone())
+                .unwrap_or_else(|| "(workspace already matched)".into())
+        ))
+    }
+
+    /// Truncate the transcript so the turn at `index` and everything after it
+    /// are gone, and drop provider sessions so the next turn starts clean.
+    fn finish_rewind(&mut self, index: usize) {
+        self.entries.truncate(index);
+        self.queued_prompts.clear();
+        self.pending_handoff = None;
+        self.rebuild_rendered_entries();
+        self.reset_cli_session();
+        self.reset_warm_acp();
+        self.refresh_meta();
+        self.prewarm_acp();
+    }
+
+    fn handle_rewind(&mut self, rest: &[&str]) {
+        let checkpoints = match morpheus_runtime::list_checkpoints(&self.dir, &self.tab) {
+            Ok(checkpoints) => checkpoints,
+            Err(error) => {
+                self.push_system("rewind", error.to_string(), SystemTone::Error);
+                return;
+            }
+        };
+        // Only pre-turn checkpoints participate: their label is the prompt they
+        // were captured for, which is also the transcript cut point.
+        let candidates: Vec<&morpheus_runtime::GitCheckpoint> = checkpoints
+            .iter()
+            .filter(|checkpoint| prompt_entry_for_label(&self.entries, &checkpoint.label).is_some())
+            .collect();
+        if rest.is_empty() || matches!(rest.first().copied(), Some("list")) {
+            if candidates.is_empty() {
+                self.push_system(
+                    "rewind",
+                    "no rewindable checkpoints for this tab · checkpoints are captured before each non-read-only turn",
+                    SystemTone::Accent,
+                );
+                return;
+            }
+            let lines: Vec<String> = candidates
+                .iter()
+                .take(20)
+                .enumerate()
+                .map(|(index, checkpoint)| {
+                    let short =
+                        &checkpoint.commit_oid[..8.min(checkpoint.commit_oid.len())];
+                    let turn = prompt_entry_for_label(&self.entries, &checkpoint.label)
+                        .map(|entry| entry + 1)
+                        .unwrap_or(0);
+                    format!(
+                        "{:>2}. {}  {}  turn #{}  {}",
+                        index + 1,
+                        short,
+                        checkpoint.id,
+                        turn,
+                        checkpoint.label
+                    )
+                })
+                .collect();
+            self.push_system(
+                format!("rewind points ({}, tab {})", candidates.len(), self.tab),
+                format!(
+                    "{}\n\n`/rewind <n|id>` restores files AND drops that turn and everything after it. Nothing moves if the two cannot be paired.",
+                    lines.join("\n")
+                ),
+                SystemTone::Accent,
+            );
+            return;
+        }
+        let target = rest.join(" ");
+        let chosen = candidates
+            .iter()
+            .copied()
+            .find(|checkpoint| {
+                checkpoint.id == target || checkpoint.commit_oid.starts_with(&target)
+            })
+            .or_else(|| {
+                target
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|index| candidates.get(index).copied())
+            })
+            .cloned();
+        let Some(checkpoint) = chosen else {
+            self.push_system(
+                "rewind",
+                format!("no rewindable checkpoint matching {target:?} · run `/rewind` to list"),
+                SystemTone::Warning,
+            );
+            return;
+        };
+        match self.rewind_to_checkpoint(&checkpoint) {
+            Ok(summary) => {
+                self.push_system("rewind complete", summary, SystemTone::Success);
+                self.role_toast = Some(format!("rewound to {}", checkpoint.label));
+            }
+            Err(error) => {
+                self.push_system("rewind refused", error, SystemTone::Warning);
+            }
+        }
+    }
+
+    /// Restore the working tree to the checkpoint that matches the branch
+    /// point: before the turn for a user row, after it for an assistant/tool
+    /// row. Used by `/tree` so a transcript branch never leaves files behind.
+    fn restore_files_for_entry(&self, entry_idx: usize) -> Result<(), String> {
+        if morpheus_runtime::git_repo_root(&self.dir).is_none() {
+            return Ok(());
+        }
+        let Some(user_idx) = user_entry_for_tree_index(&self.entries, entry_idx) else {
+            return Ok(());
+        };
+        let prompt_label = match self.entries.get(user_idx) {
+            Some(EntryKind::User { text }) => checkpoint_label_for_prompt(text),
+            _ => return Ok(()),
+        };
+        let keep_response = !matches!(self.entries.get(entry_idx), Some(EntryKind::User { .. }));
+        let wanted = if keep_response {
+            // Same transformation `create_checkpoint` applies to the after label.
+            checkpoint_label_for_prompt(&format!("after {prompt_label}"))
+        } else {
+            prompt_label
+        };
+        let checkpoints = morpheus_runtime::list_checkpoints(&self.dir, &self.tab)
+            .map_err(|error| format!("cannot list checkpoints: {error}"))?;
+        let matching: Vec<&morpheus_runtime::GitCheckpoint> = checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.label == wanted)
+            .collect();
+        if matching.len() > 1 {
+            return Err(format!(
+                "{} checkpoints share the label {:?} · ambiguous, refusing to guess",
+                matching.len(),
+                wanted
+            ));
+        }
+        match matching.first().copied() {
+            Some(checkpoint) => {
+                morpheus_runtime::restore_checkpoint(&self.dir, &self.tab, Some(&checkpoint.id))
+                    .map(|_| ())
+                    .map_err(|error| format!("file restore failed: {error}"))
+            }
+            None => Err(format!(
+                "no {} checkpoint for turn #{} · files would desync",
+                if keep_response { "after-turn" } else { "pre-turn" },
+                user_idx + 1
+            )),
         }
     }
 
@@ -6053,6 +6264,9 @@ impl TuiState {
             }
             "undo" => {
                 self.handle_undo(&rest);
+            }
+            "rewind" => {
+                self.handle_rewind(&rest);
             }
             "worktree" | "wt" => {
                 self.handle_worktree(&rest);
@@ -7681,6 +7895,15 @@ impl TuiState {
                 }
             }
             let _ = tx.send(WorkerMsg::Finished(Box::new(result)));
+            // Stable "after" state for the turn, so diffs and future rewinds do
+            // not depend on whatever the next turn happens to leave behind.
+            if !dry_run && permission != PermissionPosture::Reject {
+                let label = format!(
+                    "after {}",
+                    checkpoint_label_for_prompt(&checkpoint_label)
+                );
+                let _ = morpheus_runtime::create_checkpoint(&dir, &tab, &label);
+            }
         });
     }
 }
@@ -11897,7 +12120,7 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         Cow::Borrowed(" ↑/↓ select · Enter/Space/←/→ change · Ctrl+C/Esc close")
     } else if state.tree_modal.is_some() {
         Cow::Borrowed(
-            " Type to filter · ↑/↓ select · Enter rewind/branch · Ctrl+U clear · Ctrl+C/Esc close",
+            " Type to filter · ↑/↓ select · Enter rewind+branch · Ctrl+Enter branch only · Ctrl+U clear · Esc close",
         )
     } else if state.is_busy() {
         Cow::Borrowed(
@@ -13833,7 +14056,20 @@ fn handle_tree_key(state: &mut TuiState, key: KeyEvent) {
                 // A tool row branches from the assistant turn that owns it,
                 // keeping the whole turn rather than cutting mid-tool.
                 TreeRow::Turn { entry_idx, .. } | TreeRow::Tool { entry_idx, .. } => {
-                    branch_tree_at(state, *entry_idx);
+                    if ctrl {
+                        // Explicit escape hatch: conversation-only branch.
+                        branch_tree_at(state, *entry_idx);
+                    } else {
+                        // Rewind files first; refuse rather than desync them.
+                        match state.restore_files_for_entry(*entry_idx) {
+                            Ok(()) => branch_tree_at(state, *entry_idx),
+                            Err(error) => state.push_system(
+                                "tree",
+                                format!("{error} · Ctrl+Enter branches transcript-only"),
+                                SystemTone::Warning,
+                            ),
+                        }
+                    }
                 }
                 TreeRow::Branch { branch_idx, .. } => {
                     switch_tree_branch(state, *branch_idx);
@@ -13841,6 +14077,69 @@ fn handle_tree_key(state: &mut TuiState, key: KeyEvent) {
             }
         }
         _ => {}
+    }
+}
+
+/// The exact label `create_checkpoint` stores for a prompt. Delegates to the
+/// runtime so the mapping can never drift from what git_safety writes.
+fn checkpoint_label_for_prompt(prompt: &str) -> String {
+    morpheus_runtime::checkpoint_label(prompt)
+}
+
+/// Newest live user entry whose stored label equals `label`.
+fn prompt_entry_for_label(entries: &[EntryKind], label: &str) -> Option<usize> {
+    entries.iter().rposition(|entry| match entry {
+        EntryKind::User { text } => checkpoint_label_for_prompt(text) == label,
+        _ => false,
+    })
+}
+
+/// The user turn that owns `entry_idx` (itself, or the nearest user turn before
+/// an assistant/tool row).
+fn user_entry_for_tree_index(entries: &[EntryKind], entry_idx: usize) -> Option<usize> {
+    if entry_idx >= entries.len() {
+        return None;
+    }
+    if matches!(entries[entry_idx], EntryKind::User { .. }) {
+        return Some(entry_idx);
+    }
+    (0..entry_idx)
+        .rev()
+        .find(|index| matches!(entries[*index], EntryKind::User { .. }))
+}
+
+#[cfg(test)]
+mod rewind_label_tests {
+    use super::{checkpoint_label_for_prompt, prompt_entry_for_label, user_entry_for_tree_index};
+    use super::EntryKind;
+
+    fn user(text: &str) -> EntryKind {
+        EntryKind::User {
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn checkpoint_labels_are_the_same_transformation_git_safety_uses() {
+        assert_eq!(checkpoint_label_for_prompt("fix it\nmore detail"), "fix it");
+        assert_eq!(checkpoint_label_for_prompt("   "), "morpheus checkpoint");
+        let long = "x".repeat(100);
+        assert_eq!(checkpoint_label_for_prompt(&long).chars().count(), 72);
+    }
+
+    #[test]
+    fn prompt_lookup_prefers_the_newest_matching_turn() {
+        let entries = vec![user("same"), user("other"), user("same")];
+        assert_eq!(prompt_entry_for_label(&entries, "same"), Some(2));
+        assert_eq!(prompt_entry_for_label(&entries, "missing"), None);
+    }
+
+    #[test]
+    fn tree_rows_map_back_to_their_owning_user_turn() {
+        let entries = vec![user("first"), user("second")];
+        assert_eq!(user_entry_for_tree_index(&entries, 0), Some(0));
+        assert_eq!(user_entry_for_tree_index(&entries, 1), Some(1));
+        assert_eq!(user_entry_for_tree_index(&entries, 9), None);
     }
 }
 
@@ -13935,7 +14234,7 @@ fn draw_tree_modal(
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "   ↑/↓ · PgUp/PgDn · Enter rewind/branch · Esc close",
+                "   ↑/↓ · PgUp/PgDn · Enter rewind+branch · Ctrl+Enter branch only · Esc close",
                 Style::default().fg(p.muted),
             ),
         ]),
