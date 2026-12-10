@@ -42,6 +42,9 @@ use morpheus_runtime::builtin_loop::{
 use morpheus_runtime::models::{
     default_model_for_harness, default_model_with, discover_models_with,
 };
+use morpheus_runtime::keybindings::{
+    self as keys, Context as KeyContext, KeyEvent as BindingKey, Keymap,
+};
 use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::sessions::{
@@ -123,6 +126,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/naked", "[on|off|archive]  full-context hotswap dump + direct native session reuse"),
     ("/tier", "frontier|lower  override active model tier"),
     ("/theme", "[name]  list or hot-swap color theme"),
+    ("/keybindings", "[reload]  show or reload global keybindings"),
     ("/swap", "<harness>  switch harness (seals HandoffPacket mid-thread)"),
     ("/inspect", "toggle right-side Grant/Ledger/Models inspector"),
     ("/dry-run", "toggle pre-flight gate & preview mode"),
@@ -1532,8 +1536,59 @@ impl OrchestratorTeam {
     }
 }
 
-fn team_config_from_state(team: &OrchestratorTeam) -> team_config::TeamConfig {
-    team_config::TeamConfig {
+fn load_keymap(dir: &Path) -> (Keymap, Option<PathBuf>, Vec<String>) {
+    if cfg!(test) {
+        return (Keymap::defaults(), None, Vec::new());
+    }
+    match keys::load(dir) {
+        Ok(load) => {
+            let mut warnings = load.keymap.warnings.clone();
+            if load.workspace_ignored_untrusted {
+                warnings.push(
+                    "workspace keybindings ignored until this workspace is trusted".into(),
+                );
+            }
+            (load.keymap, load.source, warnings)
+        }
+        Err(error) => (
+            Keymap::defaults(),
+            None,
+            vec![format!("keybindings ignored: {error}")],
+        ),
+    }
+}
+
+fn binding_event(key: &KeyEvent) -> Option<BindingKey> {
+    let key_name = match key.code {
+        KeyCode::Char(c) => c.to_ascii_lowercase().to_string(),
+        KeyCode::Enter => "enter".into(),
+        KeyCode::Esc => "escape".into(),
+        KeyCode::Tab => "tab".into(),
+        KeyCode::BackTab => "backtab".into(),
+        KeyCode::Up => "up".into(),
+        KeyCode::Down => "down".into(),
+        KeyCode::Left => "left".into(),
+        KeyCode::Right => "right".into(),
+        KeyCode::Home => "home".into(),
+        KeyCode::End => "end".into(),
+        KeyCode::PageUp => "pageup".into(),
+        KeyCode::PageDown => "pagedown".into(),
+        KeyCode::Backspace => "backspace".into(),
+        KeyCode::Delete => "delete".into(),
+        KeyCode::Insert => "insert".into(),
+        KeyCode::F(number) => format!("f{number}"),
+        _ => return None,
+    };
+    Some(BindingKey {
+        key: key_name,
+        ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+        alt: key.modifiers.contains(KeyModifiers::ALT),
+        shift: key.modifiers.contains(KeyModifiers::SHIFT),
+        meta: key.modifiers.contains(KeyModifiers::SUPER),
+    })
+}
+
+fn team_config_from_state(team: &OrchestratorTeam) -> team_config::TeamConfig {    team_config::TeamConfig {
         supervisor: team.supervisor.as_ref().map(Into::into),
         implementer: team.implementer.as_ref().map(Into::into),
         reviewer: team.reviewer.as_ref().map(Into::into),
@@ -2274,6 +2329,10 @@ struct TuiState {
     live_status: Option<String>,
     /// Last reported context-window usage for the active harness.
     context_usage: Option<ContextUsage>,
+    /// User keybindings; defaults mirror the historical ctrl chords.
+    keymap: Keymap,
+    keymap_source: Option<PathBuf>,
+    keymap_warnings: Vec<String>,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_acp_gen: Arc<AtomicU64>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
@@ -2495,6 +2554,7 @@ impl TuiState {
         let orchestrator_team = state_team_from_config(&team_load.config);
         let team_ignored_untrusted = team_load.workspace_ignored_untrusted;
         let team_fingerprint = team_file_fingerprint(&app.dir);
+        let (keymap, keymap_source, keymap_warnings) = load_keymap(&app.dir);
         let (meta_tx, meta_rx) = mpsc::channel();
         let mut state = Self {
             dir: app.dir.clone(),
@@ -2593,6 +2653,9 @@ impl TuiState {
             live_phase_thought: false,
             live_status: None,
             context_usage: None,
+            keymap,
+            keymap_source,
+            keymap_warnings,
             warm_acp: Arc::new(Mutex::new(None)),
             warm_acp_gen: Arc::new(AtomicU64::new(0)),
             warm_codex: Arc::new(Mutex::new(None)),
@@ -3585,6 +3648,141 @@ impl TuiState {
             thinking: self.thinking_level.clone(),
         };
         prefs.save();
+    }
+
+    fn any_modal_open(&self) -> bool {
+        self.approval_modal.is_some()
+            || self.auth_modal.is_some()
+            || self.model_picker.is_some()
+            || self.team_modal.is_some()
+            || self.resume_picker.is_some()
+            || self.tree_modal.is_some()
+            || self.settings_modal.is_some()
+    }
+
+    fn binding_context(&self) -> KeyContext {
+        KeyContext {
+            modal_open: self.any_modal_open(),
+            busy: self.is_busy(),
+            dry_run: self.dry_run,
+            orchestrator: self.role == "orchestrator",
+            composer_empty: self.input.trim().is_empty(),
+        }
+    }
+
+    fn resolve_keybinding(&self, event: &BindingKey) -> Option<String> {
+        self.keymap
+            .resolve(event, &self.binding_context())
+            .map(str::to_string)
+    }
+
+    /// Execute a configured global command. Unknown commands fall through so
+    /// the built-in editing behavior still runs.
+    fn run_keybinding(&mut self, command: &str) -> bool {
+        match command {
+            "app.models" => {
+                self.model_picker =
+                    Some(ModelPicker::open_from(&self.model_catalog, String::new()));
+                true
+            }
+            "app.team" => {
+                self.open_team_modal();
+                true
+            }
+            "app.tools" => {
+                self.expand_tools = !self.expand_tools;
+                self.rebuild_rendered_entries();
+                self.role_toast = Some(if self.expand_tools {
+                    "tools: expanded".into()
+                } else {
+                    "tools: compact".into()
+                });
+                true
+            }
+            "app.inspector" => {
+                self.show_inspector = !self.show_inspector;
+                if self.show_inspector {
+                    self.refresh_meta();
+                }
+                true
+            }
+            "app.suspend" => {
+                self.should_suspend = true;
+                true
+            }
+            "app.keybindings" => {
+                self.show_keybindings();
+                true
+            }
+            other => {
+                self.push_system(
+                    "keybinding",
+                    format!("unknown command {other:?}"),
+                    SystemTone::Warning,
+                );
+                false
+            }
+        }
+    }
+
+    fn show_keybindings(&mut self) {
+        let source = self
+            .keymap_source
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "built-in defaults".into());
+        let mut lines: Vec<String> = self
+            .keymap
+            .bindings
+            .iter()
+            .map(|binding| {
+                let mut chord = String::new();
+                if binding.chord.uses_mod {
+                    chord.push_str("mod+");
+                }
+                if binding.chord.ctrl {
+                    chord.push_str("ctrl+");
+                }
+                if binding.chord.alt {
+                    chord.push_str("alt+");
+                }
+                if binding.chord.shift {
+                    chord.push_str("shift+");
+                }
+                if binding.chord.meta {
+                    chord.push_str("meta+");
+                }
+                chord.push_str(&binding.chord.key);
+                match binding.when_source.as_deref() {
+                    Some(when) => {
+                        format!("{chord:<16} {:<16} when {when}", binding.command)
+                    }
+                    None => format!("{chord:<16} {}", binding.command),
+                }
+            })
+            .collect();
+        if !self.keymap_warnings.is_empty() {
+            lines.push(String::new());
+            lines.push("warnings".into());
+            lines.extend(
+                self.keymap_warnings
+                    .iter()
+                    .map(|warning| format!("- {warning}")),
+            );
+        }
+        lines.push(String::new());
+        lines.push(format!(
+            "file  {source}\nOnly modifier chords (or F1–F12) are accepted; typing keys are reserved.\nReload with /keybindings reload."
+        ));
+        self.push_system("keybindings", lines.join("\n"), SystemTone::Accent);
+    }
+
+    fn reload_keybindings(&mut self) {
+        let (keymap, source, warnings) = load_keymap(&self.dir);
+        self.keymap = keymap;
+        self.keymap_source = source;
+        self.keymap_warnings = warnings;
+        self.show_keybindings();
     }
 
     /// Write roster edits to the file that owns them (a trusted workspace file
@@ -6177,6 +6375,13 @@ impl TuiState {
             }
             "settings" | "config" => {
                 self.settings_modal = Some(SettingsModal { selected: 0 });
+            }
+            "keybindings" | "keys" => {
+                if matches!(rest.first().copied(), Some("reload")) {
+                    self.reload_keybindings();
+                } else {
+                    self.show_keybindings();
+                }
             }
             "mouse" => {
                 self.mouse_capture = match rest.first().copied() {
@@ -9746,20 +9951,17 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         return;
     }
 
+    // User keybindings (global commands only) run before the built-in map.
+    if let Some(event) = binding_event(&key) {
+        if let Some(command) = state.resolve_keybinding(&event) {
+            if state.run_keybinding(&command) {
+                return;
+            }
+        }
+    }
+
     if ctrl {
         match key.code {
-            KeyCode::Char('p') => {
-                state.model_picker = Some(ModelPicker::open_from(&state.model_catalog, String::new()));
-                return;
-            }
-            KeyCode::Char('g') => {
-                state.open_team_modal();
-                return;
-            }
-            KeyCode::Char('z') => {
-                state.should_suspend = true;
-                return;
-            }
             KeyCode::Char('c') | KeyCode::Char('d') => {
                 if state.is_busy() && key.code == KeyCode::Char('c') {
                     state.queued_prompts.clear();
@@ -9790,23 +9992,6 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                         if n == 1 { "prompt" } else { "prompts" }
                     ));
                 }
-                return;
-            }
-            KeyCode::Char('i') => {
-                state.show_inspector = !state.show_inspector;
-                if state.show_inspector {
-                    state.refresh_meta();
-                }
-                return;
-            }
-            KeyCode::Char('o') => {
-                state.expand_tools = !state.expand_tools;
-                state.rebuild_rendered_entries();
-                state.role_toast = Some(if state.expand_tools {
-                    "tools: expanded (Ctrl+O to collapse)".into()
-                } else {
-                    "tools: compact (Ctrl+O to expand)".into()
-                });
                 return;
             }
             KeyCode::Char('t') => {

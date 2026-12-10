@@ -20,6 +20,7 @@ pub mod git_safety;
 pub mod handoff;
 pub mod hash;
 pub mod instructions;
+pub mod keybindings;
 pub mod ledger;
 pub mod mark;
 pub mod mcp;
