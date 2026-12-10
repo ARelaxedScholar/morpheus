@@ -13,6 +13,7 @@ edelweiss = "0.3.0"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 toml = "1"
+libc = "0.2"
 sha2 = "0.10"
 rusqlite = { version = "0.43", features = ["bundled"] }
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }

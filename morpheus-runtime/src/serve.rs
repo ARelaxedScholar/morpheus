@@ -553,69 +553,116 @@ fn start_turn(
         *active += 1;
     }
 
-    let result = (|| -> std::result::Result<String, (u16, String)> {
-        let binary = std::env::current_exe()
-            .map_err(|error| (500u16, format!("locate binary: {error}")))?;
-        let mut command = Command::new(binary);
-        command
-            .arg("--dir")
-            .arg(&state.workspace)
-            .arg("run")
-            .arg("--role")
-            .arg(&role);
-        if let Some(harness) = harness.as_deref().filter(|value| !value.trim().is_empty()) {
-            command.args(["--harness", harness]);
-        }
-        if let Some(model) = model.as_deref().filter(|value| !value.trim().is_empty()) {
-            command.args(["--model", model]);
-        }
-        if dry_run {
-            command.arg("--dry-run");
-        }
-        command.arg("--").arg(&prompt);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|error| (500u16, format!("spawn turn: {error}")))?;
-        let pid = child.id();
+    let (id_tx, id_rx) = std::sync::mpsc::channel();
+    let turn_state = Arc::clone(&state);
+    std::thread::spawn(move || {
         let turn_id = format!("turn-{}", &random_token()[..12]);
-        let started = json!({
-            "kind": "turn_started",
-            "turn_id": turn_id,
-            "pid": pid,
-            "role": role,
-            "harness": harness,
-            "model": model,
-            "dry_run": dry_run,
-            "prompt": prompt.chars().take(200).collect::<String>(),
-        });
-        if let Err(error) = state.log.append(started) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err((500, error.to_string()));
+        match spawn_turn_child(
+            &turn_state.workspace,
+            &role,
+            harness.as_deref(),
+            model.as_deref(),
+            dry_run,
+            &prompt,
+        ) {
+            Ok((mut child, pid)) => {
+                let started = json!({
+                    "kind": "turn_started",
+                    "turn_id": turn_id,
+                    "pid": pid,
+                    "role": role,
+                    "harness": harness,
+                    "model": model,
+                    "dry_run": dry_run,
+                    "prompt": prompt.chars().take(200).collect::<String>(),
+                });
+                if let Err(error) = turn_state.log.append(started) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Ok(mut active) = turn_state.active_turns.lock() {
+                        *active = (*active).saturating_sub(1);
+                    }
+                    let _ = id_tx.send(Err((500u16, error.to_string())));
+                    return;
+                }
+                let _ = id_tx.send(Ok(turn_id.clone()));
+                // This thread must outlive the child: PR_SET_PDEATHSIG is tied
+                // to the spawning *thread*, not just the process.
+                finish_turn(turn_state, &turn_id, child);
+            }
+            Err(error) => {
+                if let Ok(mut active) = turn_state.active_turns.lock() {
+                    *active = (*active).saturating_sub(1);
+                }
+                let _ = id_tx.send(Err((500u16, error)));
+            }
         }
-        let finish_state = Arc::clone(&state);
-        let finish_id = turn_id.clone();
-        std::thread::spawn(move || finish_turn(finish_state, &finish_id, child));
-        Ok(turn_id)
-    })();
+    });
 
-    if result.is_err() {
-        if let Ok(mut active) = state.active_turns.lock() {
-            *active = (*active).saturating_sub(1);
+    match id_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => result,
+        Err(_) => Err((500, "turn did not start within 5s".into())),
+    }
+}
+
+/// Spawn the headless turn. On Linux the child is tied to the calling thread's
+/// lifetime, so the caller must also wait for it (see `finish_turn`).
+fn spawn_turn_child(
+    workspace: &Path,
+    role: &str,
+    harness: Option<&str>,
+    model: Option<&str>,
+    dry_run: bool,
+    prompt: &str,
+) -> std::result::Result<(Child, u32), String> {
+    let binary = std::env::current_exe().map_err(|error| format!("locate binary: {error}"))?;
+    let mut command = Command::new(binary);
+    command
+        .arg("--dir")
+        .arg(workspace)
+        .arg("run")
+        .arg("--role")
+        .arg(role);
+    if let Some(harness) = harness.filter(|value| !value.trim().is_empty()) {
+        command.args(["--harness", harness]);
+    }
+    if let Some(model) = model.filter(|value| !value.trim().is_empty()) {
+        command.args(["--model", model]);
+    }
+    if dry_run {
+        command.arg("--dry-run");
+    }
+    command.arg("--").arg(prompt);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `prctl` is async-signal-safe, which is what `pre_exec`
+        // requires.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
     }
-    result
+    let child = command
+        .spawn()
+        .map_err(|error| format!("spawn turn: {error}"))?;
+    let pid = child.id();
+    Ok((child, pid))
 }
 
 fn finish_turn(state: Arc<ServerState>, turn_id: &str, mut child: Child) {
     let stdout = child
         .stdout
         .take()
-        .map(|reader| drain_capped(reader, TURN_OUTPUT_CAP));
+        .map(|reader| stream_output(Arc::clone(&state), turn_id.to_string(), reader));
     let stderr = child
         .stderr
         .take()
@@ -642,6 +689,42 @@ fn finish_turn(state: Arc<ServerState>, turn_id: &str, mut child: Child) {
     if let Ok(mut active) = state.active_turns.lock() {
         *active = (*active).saturating_sub(1);
     }
+}
+
+/// Read a child's stdout line by line, append bounded `turn_output` events as
+/// it arrives, and return the tail for the final `turn_finished` row. The pipe
+/// is always drained even after the event cap, so the child cannot block.
+fn stream_output<R: Read + Send + 'static>(
+    state: Arc<ServerState>,
+    turn_id: String,
+    reader: R,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut tail = String::new();
+        let mut emitted = 0usize;
+        for line in BufReader::new(reader).lines() {
+            let Ok(line) = line else { break };
+            if emitted < 200 {
+                let _ = state.log.append(json!({
+                    "kind": "turn_output",
+                    "turn_id": turn_id,
+                    "stream": "stdout",
+                    "line": line,
+                }));
+                emitted += 1;
+            }
+            tail.push_str(&line);
+            tail.push('\n');
+            if tail.len() > TURN_OUTPUT_CAP {
+                let mut start = tail.len() - TURN_OUTPUT_CAP;
+                while !tail.is_char_boundary(start) {
+                    start += 1;
+                }
+                tail.drain(..start);
+            }
+        }
+        tail
+    })
 }
 
 /// Read a pipe completely but keep only the first `cap` bytes, so a chatty

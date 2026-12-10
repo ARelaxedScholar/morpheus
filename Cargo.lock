@@ -702,6 +702,7 @@ name = "morpheus-runtime"
 version = "0.1.2"
 dependencies = [
  "edelweiss",
+ "libc",
  "morpheus-core",
  "rusqlite",
  "serde",

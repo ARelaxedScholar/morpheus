@@ -2042,6 +2042,18 @@ fn server_runs_a_turn_that_outlives_the_request() {
     assert_eq!(finished["status"], "ok");
     assert_eq!(finished["exit_code"], 0);
 
+    let listed = attach(&["attach", &url]);
+    let events = json_of(&listed)["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["kind"] == "turn_output" && event["turn_id"] == turn_id.as_str()),
+        "host must stream at least one output line"
+    );
+
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
