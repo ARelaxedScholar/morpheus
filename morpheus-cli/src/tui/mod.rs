@@ -6329,6 +6329,7 @@ impl TuiState {
                 match config.save(&path) {
                     Ok(()) => {
                         morpheus_runtime::clear_mcp_caches();
+                        morpheus_runtime::clear_mcp_disk_cache();
                         let mut body = format!("saved to {}", path.display());
                         if workspace && !morpheus_runtime::is_workspace_trusted(&self.dir) {
                             body.push_str("\nworkspace is not trusted; run `morpheus trust` before it loads");
@@ -6341,6 +6342,7 @@ impl TuiState {
             "remove" | "import" | "enable" | "disable" | "reload" => {
                 if sub == "reload" {
                     morpheus_runtime::clear_mcp_caches();
+                    morpheus_runtime::clear_mcp_disk_cache();
                     self.role_toast = Some("mcp: cleared live sessions and tool cache".into());
                     return;
                 }
@@ -6381,6 +6383,7 @@ impl TuiState {
                     match config.save(&path) {
                         Ok(()) => {
                             morpheus_runtime::clear_mcp_caches();
+                            morpheus_runtime::clear_mcp_disk_cache();
                             let mut body = format!("{name} -> {}", path.display());
                             if workspace && !morpheus_runtime::is_workspace_trusted(&self.dir) {
                                 body.push_str("\nworkspace is not trusted; run `morpheus trust` before it loads");
@@ -6429,6 +6432,7 @@ impl TuiState {
                 match config.save(&path) {
                     Ok(()) => {
                         morpheus_runtime::clear_mcp_caches();
+                        morpheus_runtime::clear_mcp_disk_cache();
                         self.push_system(
                             format!("mcp · {sub}"),
                             format!("{name} -> {}", path.display()),

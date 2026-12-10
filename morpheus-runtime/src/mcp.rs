@@ -2467,6 +2467,72 @@ fn tool_cache() -> &'static Mutex<ToolCache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Tool schemas change rarely but starting a server is expensive. Keep a
+/// per-fingerprint disk cache so a fresh process does not spawn every server
+/// just to build the tool list. Config changes flip the fingerprint; `/mcp
+/// reload` removes the directory.
+const DISK_TOOL_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+#[derive(Serialize, Deserialize)]
+struct DiskToolCache {
+    fetched_at_unix_s: u64,
+    tools: Vec<McpToolInfo>,
+}
+
+fn disk_tool_cache_dir() -> Option<PathBuf> {
+    // Unit tests must never touch the developer's real cache.
+    if cfg!(test) {
+        return None;
+    }
+    if let Some(dir) = std::env::var_os("MORPHEUS_MCP_CACHE_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(cache).join("morpheus").join("mcp-tools"));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".cache")
+                .join("morpheus")
+                .join("mcp-tools")
+        })
+}
+
+fn read_disk_tools_in(dir: &Path, key: &str) -> Option<Vec<McpToolInfo>> {
+    let text = std::fs::read_to_string(dir.join(format!("{key}.json"))).ok()?;
+    let cache: DiskToolCache = serde_json::from_str(&text).ok()?;
+    let now = crate::now_unix_ms() / 1000;
+    if now.saturating_sub(cache.fetched_at_unix_s) > DISK_TOOL_CACHE_TTL.as_secs() {
+        return None;
+    }
+    Some(cache.tools)
+}
+
+fn write_disk_tools_in(dir: &Path, key: &str, tools: &[McpToolInfo]) {
+    let _ = std::fs::create_dir_all(dir);
+    let cache = DiskToolCache {
+        fetched_at_unix_s: crate::now_unix_ms() / 1000,
+        tools: tools.to_vec(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&cache) else {
+        return;
+    };
+    let tmp = dir.join(format!(".{key}.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(format!("{key}.json")));
+    }
+}
+
+/// Remove the on-disk tool schema cache (config reload). Process exit only
+/// clears memory, so the cache actually survives between runs.
+pub fn clear_mcp_disk_cache() {
+    if let Some(dir) = disk_tool_cache_dir() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 type FailureCache = HashMap<String, (Instant, String)>;
 
 fn failure_cache() -> &'static Mutex<FailureCache> {
@@ -2517,6 +2583,14 @@ fn list_tools_cached(server: &McpServer) -> Result<Vec<McpToolInfo>> {
             }
         }
     }
+    if let Some(dir) = disk_tool_cache_dir() {
+        if let Some(tools) = read_disk_tools_in(&dir, &key) {
+            if let Ok(mut cache) = tool_cache().lock() {
+                cache.insert(key.clone(), (Instant::now(), tools.clone()));
+            }
+            return Ok(tools);
+        }
+    }
     if let Ok(cache) = failure_cache().lock() {
         if let Some((at, message)) = cache.get(&key) {
             if at.elapsed() < TOOL_FAILURE_TTL {
@@ -2543,6 +2617,9 @@ fn list_tools_cached(server: &McpServer) -> Result<Vec<McpToolInfo>> {
         Ok(tools) => {
             if let Ok(mut cache) = tool_cache().lock() {
                 cache.insert(key.clone(), (Instant::now(), tools.clone()));
+            }
+            if let Some(dir) = disk_tool_cache_dir() {
+                write_disk_tools_in(&dir, &key, &tools);
             }
             if let Ok(mut cache) = failure_cache().lock() {
                 cache.remove(&key);
@@ -3404,5 +3481,34 @@ for line in sys.stdin:
         assert_eq!(result.content, "found it");
         let _ = server.join();
         clear_mcp_caches();
+    }
+
+    #[test]
+    fn disk_tool_cache_round_trips_and_expires() {
+        let dir = temp_dir("mcp-disk-cache");
+        let tools = vec![McpToolInfo {
+            name: "lookup".into(),
+            description: "find it".into(),
+            input_schema: json!({"type": "object"}),
+            read_only: true,
+        }];
+        write_disk_tools_in(&dir, "fresh", &tools);
+        let loaded = read_disk_tools_in(&dir, "fresh").expect("fresh cache");
+        assert_eq!(loaded, tools);
+
+        let stale = DiskToolCache {
+            fetched_at_unix_s: 0,
+            tools: tools.clone(),
+        };
+        std::fs::write(
+            dir.join("stale.json"),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
+        assert!(read_disk_tools_in(&dir, "stale").is_none());
+
+        std::fs::write(dir.join("broken.json"), b"{").unwrap();
+        assert!(read_disk_tools_in(&dir, "broken").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

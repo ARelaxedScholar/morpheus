@@ -496,6 +496,7 @@ fn cmd_mcp_toggle(app: &App, name: &str, enabled: bool, workspace: bool) -> Resu
     config.set_enabled(name, enabled);
     config.save(&path)?;
     morpheus_runtime::clear_mcp_caches();
+    morpheus_runtime::clear_mcp_disk_cache();
     let mut out = String::new();
     let _ = writeln!(
         out,

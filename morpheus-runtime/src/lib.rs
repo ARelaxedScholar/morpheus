@@ -79,8 +79,8 @@ pub use ledger::{
 };
 pub use mark::{verify_command, verify_edelweiss, verify_file_hash, Mark, VerificationReport};
 pub use mcp::{
-    clear_mcp_caches, McpCallResult, McpConfigFile, McpManager, McpRegistry, McpServer,
-    McpToolInfo, McpTransport, DEFAULT_MCP_CALL_TIMEOUT_MS, DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+    clear_mcp_caches, clear_mcp_disk_cache, McpCallResult, McpConfigFile, McpManager, McpRegistry,
+    McpServer, McpToolInfo, McpTransport, DEFAULT_MCP_CALL_TIMEOUT_MS, DEFAULT_MCP_STARTUP_TIMEOUT_MS,
     MAX_MCP_TIMEOUT_MS, MCP_PROTOCOL_VERSION,
 };
 pub use memory::{Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
