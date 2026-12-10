@@ -58,7 +58,6 @@ use morpheus_runtime::{
     McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture,
     RowKind, RuntimeError, ShapeAccounting, MAX_IMAGE_ATTACHMENT_BYTES,
 };
-use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -8215,8 +8214,7 @@ pub fn run(
     let mut active_mouse_capture = state.mouse_capture;
     let guard = TerminalGuard::enter(active_mouse_capture)?;
     let enhanced_keys = guard.enhanced_keys;
-    let (sync_writer, frame_gate) = SyncFrameWriter::new_with_gate(io::stdout());
-    let backend = CrosstermBackend::new(sync_writer);
+    let backend = AtomicCrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
@@ -8368,16 +8366,11 @@ pub fn run(
         }
 
         if dirty {
-            // `SyncFrameWriter` brackets the entire frame (including ratatui's
-            // post-diff `execute!(Show)` and `execute!(MoveTo)`) in one single
-            // DEC 2026 synchronized update so the cursor never flashes on a
-            // diffed chrome cell before moving back to the composer.
-            frame_gate.set(true);
-            let draw_res = terminal.draw(|frame| draw(frame, &mut state)).map(|_| ());
-            frame_gate.set(false);
-            let flush_res = ratatui::backend::Backend::flush(terminal.backend_mut());
-            draw_res?;
-            flush_res?;
+            // `AtomicCrosstermBackend` brackets the entire frame in one DEC
+            // 2026 synchronized update with `Hide -> diff -> MoveTo -> Show`
+            // so the cursor never flashes on a diffed cell (status bar, timer,
+            // or transcript) on any terminal.
+            terminal.draw(|frame| draw(frame, &mut state))?;
             last_draw = Instant::now();
             dirty = false;
             stream_dirty = false;
@@ -12765,8 +12758,8 @@ fn last_seq(engine: &MorpheusEngine) -> u64 {
         .unwrap_or(0)
 }
 
-fn suspend_terminal<W: Write>(
-    terminal: &mut Terminal<CrosstermBackend<W>>,
+fn suspend_terminal<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
     enhanced_keys: bool,
     mouse_capture: bool,
 ) -> io::Result<()> {
@@ -12814,8 +12807,8 @@ fn suspend_terminal<W: Write>(
     Ok(())
 }
 
-fn run_foreground_command<W: Write>(
-    terminal: &mut Terminal<CrosstermBackend<W>>,
+fn run_foreground_command<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
     program: &str,
     args: &[String],
     dir: &PathBuf,

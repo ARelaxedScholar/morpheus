@@ -1573,6 +1573,70 @@ fn sync_frame_writer_coalesces_mid_frame_cursor_flushes() {
 }
 
 #[test]
+fn atomic_crossterm_backend_hides_moves_then_shows_cursor_in_one_write() {
+    use ratatui::backend::Backend;
+    use ratatui::buffer::Cell as BufferCell;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Default)]
+    struct SharedLog {
+        writes: Rc<RefCell<usize>>,
+        bytes: Rc<RefCell<Vec<u8>>>,
+    }
+    impl Write for SharedLog {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            *self.writes.borrow_mut() += 1;
+            self.bytes.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let log = SharedLog::default();
+    let mut backend = AtomicCrosstermBackend::new(log.clone());
+    let mut cell = BufferCell::default();
+    cell.set_symbol("3");
+
+    // Replicate ratatui::Terminal::try_draw's exact call order:
+    // draw -> show_cursor -> set_cursor_position -> flush
+    backend.draw(std::iter::once((18u16, 12u16, &cell))).unwrap();
+    backend.show_cursor().unwrap();
+    backend.set_cursor_position((4u16, 8u16)).unwrap();
+    assert_eq!(
+        *log.writes.borrow(),
+        0,
+        "entire frame must stay buffered until final backend.flush()"
+    );
+    backend.flush().unwrap();
+
+    assert_eq!(*log.writes.borrow(), 1, "must flush in one atomic write()");
+    let out = String::from_utf8_lossy(&log.bytes.borrow()).into_owned();
+    assert!(
+        out.starts_with("\x1b[?2026h\x1b[?25l"),
+        "frame must begin with BeginSynchronizedUpdate + Hide, got: {out:?}"
+    );
+    let move_idx = out
+        .find("\x1b[9;5H")
+        .expect("MoveTo(4, 8) -> CSI 9;5H must be present");
+    let show_idx = out
+        .find("\x1b[?25h")
+        .expect("cursor Show must be present");
+    assert!(
+        move_idx < show_idx,
+        "MoveTo must precede Show so non-DEC-2026 terminals never flash cursor at diff cell: {out:?}"
+    );
+    assert!(
+        out.ends_with("\x1b[?25h\x1b[?2026l"),
+        "frame must end with Show + EndSynchronizedUpdate, got: {out:?}"
+    );
+    assert_eq!(out.matches("\x1b[?2026h").count(), 1);
+    assert_eq!(out.matches("\x1b[?2026l").count(), 1);
+}
+
+#[test]
 fn pentachoron_emblem_coalesces_spans_and_elides_blank_rows() {
     let p = TuiPalette::morpheus();
     let emblem = render_3d_morpheus_emblem(1.25, 80, 40, &p);

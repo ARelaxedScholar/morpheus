@@ -5,6 +5,9 @@ use crate::tui_theme::TuiPalette;
 use crossterm::cursor::Hide;
 use crossterm::queue;
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
+use ratatui::buffer::Cell as BufferCell;
+use ratatui::layout::{Position, Size};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::cell::Cell;
@@ -103,6 +106,103 @@ impl<W: Write> Write for SyncFrameWriter<W> {
             return Ok(());
         }
         self.flush_buffer()
+    }
+}
+
+/// Ratatui [`Backend`] wrapper around `CrosstermBackend<SyncFrameWriter<W>>`
+/// that guarantees zero cursor flash on both DEC 2026 and non-DEC-2026
+/// terminals.
+///
+/// In `ratatui 0.29`, `Terminal::try_draw` invokes `draw(updates)` followed by
+/// `show_cursor()` (`execute!(Show)` -> `flush()`) and then
+/// `set_cursor_position(pos)` (`execute!(MoveTo)` -> `flush()`). Left
+/// unwrapped, that prematurely closes the synchronized frame while the cursor
+/// is still parked at the last diffed cell (e.g. a cycling status-bar glyph or
+/// busy timer digit) and emits `Show` before `MoveTo`.
+///
+/// `AtomicCrosstermBackend` holds the frame gate open from `draw` through
+/// `flush`, hides the cursor before the first diff byte, defers `Show` until
+/// right after `MoveTo(pos)`, and flushes the entire sequence in one single
+/// `BeginSynchronizedUpdate .. EndSynchronizedUpdate` `write_all` syscall.
+pub(super) struct AtomicCrosstermBackend<W: Write> {
+    inner: CrosstermBackend<SyncFrameWriter<W>>,
+    gate: Rc<Cell<bool>>,
+    defer_show_cursor: bool,
+}
+
+impl<W: Write> AtomicCrosstermBackend<W> {
+    pub(super) fn new(writer: W) -> Self {
+        let (sync_writer, gate) = SyncFrameWriter::new_with_gate(writer);
+        Self {
+            inner: CrosstermBackend::new(sync_writer),
+            gate,
+            defer_show_cursor: false,
+        }
+    }
+}
+
+impl<W: Write> Backend for AtomicCrosstermBackend<W> {
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a BufferCell)>,
+    {
+        self.gate.set(true);
+        self.inner.draw(content)
+    }
+
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        self.inner.append_lines(n)
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.defer_show_cursor = false;
+        self.inner.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        if self.gate.get() {
+            self.defer_show_cursor = true;
+            return Ok(());
+        }
+        self.inner.show_cursor()
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        self.inner.set_cursor_position(position)?;
+        if self.defer_show_cursor {
+            self.defer_show_cursor = false;
+            self.inner.show_cursor()?;
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.defer_show_cursor {
+            self.defer_show_cursor = false;
+            self.inner.show_cursor()?;
+        }
+        self.gate.set(false);
+        Backend::flush(&mut self.inner)
     }
 }
 
