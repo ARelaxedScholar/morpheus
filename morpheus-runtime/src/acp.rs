@@ -421,16 +421,14 @@ impl AcpSession {
     /// Spawn an ACP agent and complete the handshake: `initialize` with id 1,
     /// then `session/new` with id 2. The first prompt uses id 3.
     pub fn spawn(program: &str, args: &[String], cwd: &Path) -> Result<Self> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                RuntimeError::Adapter(format!("spawn ACP agent {program}: {error}"))
-            })?;
+            .stderr(Stdio::piped());
+        let mut child = spawn_with_etxtbsy_retry(command, program)?;
 
         let (stdin, stdout, stderr) =
             match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
@@ -1406,18 +1404,48 @@ struct ChildGuard {
     child: Option<Child>,
 }
 
-impl ChildGuard {
-    fn spawn(program: &str, args: &[String], cwd: &Path) -> Result<Self> {
-        let child = Command::new(program)
+/// `ETXTBSY` can appear when a freshly written script is exec'd while a
+/// concurrent fork inherited the write handle (common in threaded test runs).
+/// Retry briefly rather than failing the session.
+fn spawn_with_etxtbsy_retry(mut command: Command, program: &str) -> Result<Child> {
+    let mut attempt = 0u32;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if attempt < 4 && is_etxtbsy(&error) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25 * u64::from(attempt)));
+            }
+            Err(error) => {
+                return Err(RuntimeError::Adapter(format!(
+                    "spawn ACP agent {program}: {error}"
+                )))
+            }
+        }
+    }
+}
+
+fn is_etxtbsy(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+impl ChildGuard {    fn spawn(program: &str, args: &[String], cwd: &Path) -> Result<Self> {
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                RuntimeError::Adapter(format!("spawn ACP agent {program}: {error}"))
-            })?;
+            .stderr(Stdio::piped());
+        let child = spawn_with_etxtbsy_retry(command, program)?;
         Ok(Self { child: Some(child) })
     }
 
