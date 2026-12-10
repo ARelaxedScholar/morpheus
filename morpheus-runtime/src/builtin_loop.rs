@@ -736,9 +736,15 @@ impl<'a> LoopState<'a> {
                     timeout_ms,
                     dispatch_cancel.clone(),
                 )
-            })
-            .with_skills(engine.skills())
-            .with_mcp(engine.mcp().clone());
+            });
+        // Discovery is not free (~10 ms of scanning on a real home), so only
+        // load a registry whose toolset is actually granted.
+        if toolset_granted(request.grant.toolsets, "skills") {
+            executor = executor.with_skills_lazy(|| engine.skills());
+        }
+        if !mcp_tools.is_empty() {
+            executor = executor.with_mcp(engine.mcp().clone());
+        }
         if has_filters {
             executor = executor.with_filter(PluginFilterChain::from_manifests(
                 plugins,

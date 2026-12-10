@@ -585,7 +585,9 @@ pub struct ToolExecutor<'a> {
     plugin_tools: Vec<PluginManifest>,
     dispatch: Option<DispatchConfig>,
     in_process_dispatch: Option<Box<InProcessDispatcher<'a>>>,
-    skills: Option<SkillRegistry>,
+    /// Skills are discovered on first use: a turn that never reads one pays
+    /// nothing for scanning every harness root.
+    skills: Option<Box<dyn Fn() -> SkillRegistry + Send + Sync + 'a>>,
     mcp: Option<McpManager>,
     filter: Box<dyn OutputFilter + 'a>,
 }
@@ -638,9 +640,18 @@ impl<'a> ToolExecutor<'a> {
         self
     }
 
-    /// Attach the discovered cross-harness skill catalog.
+    /// Attach an already-discovered cross-harness skill catalog.
     pub fn with_skills(mut self, skills: SkillRegistry) -> Self {
-        self.skills = Some(skills);
+        self.skills = Some(Box::new(move || skills.clone()));
+        self
+    }
+
+    /// Attach a loader that discovers skills on first use.
+    pub fn with_skills_lazy(
+        mut self,
+        load: impl Fn() -> SkillRegistry + Send + Sync + 'a,
+    ) -> Self {
+        self.skills = Some(Box::new(load));
         self
     }
 
@@ -1310,9 +1321,10 @@ impl<'a> ToolExecutor<'a> {
     }
 
     fn list_skills(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
-        let registry = self.skills.as_ref().ok_or_else(|| {
+        let load = self.skills.as_ref().ok_or_else(|| {
             RuntimeError::Tool("skills are not configured for this run".into())
         })?;
+        let registry = load();
         let query = input.get("query").and_then(Value::as_str).unwrap_or("");
         let lines = registry.catalog(query);
         if lines.is_empty() {
@@ -1335,9 +1347,10 @@ impl<'a> ToolExecutor<'a> {
     }
 
     fn load_skill(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
-        let registry = self.skills.as_ref().ok_or_else(|| {
+        let load = self.skills.as_ref().ok_or_else(|| {
             RuntimeError::Tool("skills are not configured for this run".into())
         })?;
+        let registry = load();
         let name = required_str(input, "name")?;
         let skill = registry.get(name).ok_or_else(|| {
             RuntimeError::Tool(format!(
@@ -2095,6 +2108,53 @@ mod tests {
         ));
         assert!(missing.is_error);
         assert!(missing.content.contains("unknown skill"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skills_are_discovered_only_when_a_turn_reads_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let root = crate::test_support::temp_dir("lazy-skills");
+        let workspace = root.join("ws");
+        let home = root.join("home");
+        let skill_dir = workspace.join(".claude/skills/kit");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: lazy-kit\ndescription: Found on first use\n---\nLazy body.\n",
+        )
+        .unwrap();
+        let memory = MemoryStore::open(&workspace).unwrap();
+        let tools = active_tools(
+            grant(crate::profiles::toolset_mask(&["skills".into()]).unwrap(), 10),
+            axes(FreehandMode::Off, 0, ReceiptsMode::Full),
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let load_workspace = workspace.clone();
+        let load_home = home.clone();
+        let executor = ToolExecutor::new(&workspace, &memory, tools).with_skills_lazy(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            SkillRegistry::discover(Some(&load_workspace), Some(&load_home))
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "building a turn must not scan");
+
+        let listed = executor.execute(&ToolCall::new(
+            "s1",
+            "list_skills",
+            json!({"query": "lazy"}),
+        ));
+        assert!(!listed.is_error, "{}", listed.content);
+        assert!(
+            listed.content.contains("lazy-kit [workspace-claude]"),
+            "{}",
+            listed.content
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the first read loads it");
 
         let _ = std::fs::remove_dir_all(&root);
     }

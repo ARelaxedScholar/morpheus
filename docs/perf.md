@@ -80,6 +80,31 @@ So the in-process overhead is ~8 ms on top of the mock; a real provider's
 latency dominates. This is the reason the default stays deterministic: the
 memory mechanism must not depend on a round trip.
 
+## Finding: per-turn discovery on a real `$HOME`
+
+A one-shot `run` re-discovers the user's harness trees every process. Measured
+with a local mock (no artificial delay), median of 8 runs, same workspace and
+profile store, only `HOME` changed:
+
+| Role | real `$HOME` | empty `$HOME` |
+|---|---|---|
+| verifier (no skills, no mcp) | 16.0 ms (was 19.9) | 9.3 ms |
+| implementer (skills) | 12.7 ms (was 17.9) | 8.0 ms |
+| free (skills + mcp) | 16.8 ms (was 21.2) | 7.9 ms |
+
+Two causes, both fixed:
+
+- The loop attached the skill catalog and the MCP manager to every turn,
+  whatever the grant: ~10 ms of scanning 370 `SKILL.md` files with a real home.
+  Skills are now discovered on first `list_skills`/`load_skill`, and both
+  registries load only when their toolset is granted.
+- The remaining gap is plugin/manifest and MCP registry discovery, which still
+  runs per process. A negative MCP disk cache and a registry snapshot keyed by
+  config mtimes are the next step; do not add them without the numbers above.
+
+The perf harness's `turn_total` includes its mock provider's fixed 20 ms sleep,
+so 41 ms there is ~21 ms of work on this machine.
+
 ## Cost: automatic memory recall
 
 Every granted turn now scans `profiles/<profile>/cards/` to rank verified cards
