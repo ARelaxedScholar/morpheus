@@ -17,6 +17,9 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 pub const KEYBINDINGS_FILE: &str = "keybindings.json";
+/// A config larger than this is refused outright: it is a shortcut list, not a
+/// data store, and unbounded reads are an easy way to wedge the TUI.
+const MAX_KEYBINDINGS_BYTES: u64 = 256 * 1024;
 
 /// Global commands the TUI knows how to execute. Anything else is ignored with
 /// a warning rather than executed blindly.
@@ -289,18 +292,28 @@ fn load_from(
         if !workspace_trusted {
             load.workspace_ignored_untrusted = true;
         } else {
-            let text = std::fs::read_to_string(ws_path)?;
-            load.keymap = Keymap::parse(&text)?;
+            load.keymap = read_keymap(ws_path)?;
             load.source = Some(ws_path.to_path_buf());
             return Ok(load);
         }
     }
     if let Some(user_path) = user_path.filter(|path| path.is_file()) {
-        let text = std::fs::read_to_string(user_path)?;
-        load.keymap = Keymap::parse(&text)?;
+        load.keymap = read_keymap(user_path)?;
         load.source = Some(user_path.to_path_buf());
     }
     Ok(load)
+}
+
+fn read_keymap(path: &Path) -> Result<Keymap> {
+    let size = std::fs::metadata(path)?.len();
+    if size > MAX_KEYBINDINGS_BYTES {
+        return Err(RuntimeError::InvalidProfile(format!(
+            "keybindings: {} is {size} bytes (max {MAX_KEYBINDINGS_BYTES})",
+            path.display()
+        )));
+    }
+    let text = std::fs::read_to_string(path)?;
+    Keymap::parse(&text)
 }
 
 /// `mod` is ctrl everywhere; `cmd`/`meta` are explicit.
@@ -368,6 +381,7 @@ pub fn parse_when(raw: &str) -> std::result::Result<When, String> {
     let mut parser = WhenParser {
         chars: raw.chars().collect(),
         pos: 0,
+        depth: 0,
     };
     let expr = parser.parse_or()?;
     parser.skip_ws();
@@ -377,9 +391,14 @@ pub fn parse_when(raw: &str) -> std::result::Result<When, String> {
     Ok(expr)
 }
 
+/// Deep `!`/parenthesis nesting is cheap to write and expensive to recurse
+/// through; a malicious config must not be able to overflow the TUI stack.
+const MAX_WHEN_DEPTH: usize = 64;
+
 struct WhenParser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl WhenParser {
@@ -423,7 +442,11 @@ impl WhenParser {
 
     fn parse_unary(&mut self) -> std::result::Result<When, String> {
         self.skip_ws();
-        match self.peek() {
+        self.depth += 1;
+        if self.depth > MAX_WHEN_DEPTH {
+            return Err(format!("expression nests deeper than {MAX_WHEN_DEPTH}"));
+        }
+        let result = match self.peek() {
             Some('!') => {
                 self.pos += 1;
                 Ok(When::Not(Box::new(self.parse_unary()?)))
@@ -440,7 +463,9 @@ impl WhenParser {
             }
             Some(_) => self.parse_ident(),
             None => Err("unexpected end of expression".into()),
-        }
+        };
+        self.depth = self.depth.saturating_sub(1);
+        result
     }
 
     fn parse_ident(&mut self) -> std::result::Result<When, String> {
@@ -572,6 +597,36 @@ mod tests {
     #[test]
     fn invalid_json_is_a_hard_error() {
         assert!(Keymap::parse("{").is_err());
+    }
+
+    #[test]
+    fn pathological_nesting_and_oversized_files_are_refused() {
+        let deep = format!("{}busy", "!".repeat(10_000));
+        assert!(parse_when(&deep).is_err());
+
+        let dir = temp_dir("oversize");
+        let path = dir.join("big.json");
+        std::fs::write(&path, "[]".repeat(200_000)).unwrap();
+        assert!(load_from(Some(&path), None, false).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_chords_and_expressions_never_panic() {
+        let mut state = 0x9e3779b97f4a7c15u64;
+        for _ in 0..4_000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let len = (state % 32) as usize;
+            let mut raw = String::with_capacity(len);
+            for index in 0..len {
+                let byte = ((state >> ((index % 8) * 8)) & 0x7f) as u8;
+                raw.push(char::from(byte));
+            }
+            let _ = parse_chord(&raw);
+            let _ = parse_when(&raw);
+        }
     }
 
     #[test]
