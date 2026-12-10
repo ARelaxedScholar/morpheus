@@ -646,7 +646,11 @@ struct LoopState<'a> {
 }
 
 impl<'a> LoopState<'a> {
-    fn new(engine: &'a MorpheusEngine, request: BuiltinLoopRequest<'a>) -> Result<Self> {
+    fn new(
+        engine: &'a MorpheusEngine,
+        request: BuiltinLoopRequest<'a>,
+        deliver_memory: bool,
+    ) -> Result<Self> {
         let policy = request.ctx.policy;
         let tier = request.ctx.tier;
         let collapsed = policy.freehand == FreehandMode::On;
@@ -698,7 +702,7 @@ impl<'a> LoopState<'a> {
         if section_granted(request.grant.prompt_sections, "memory") {
             if let Ok(block) = engine
                 .memory()
-                .context_block(engine.workspace(), &request.user_prompt, 5, 1_400)
+                .context_block(engine.workspace(), &request.user_prompt, 5, 1_400, deliver_memory)
             {
                 if !block.is_empty() {
                     full_system.push_str("\n\n");
@@ -921,7 +925,7 @@ pub fn run_builtin_loop(
         .map(|row| row.seq)
         .unwrap_or(0);
     let request_id = request.ctx.request_id.clone();
-    let mut state = LoopState::new(engine, request)?;
+    let mut state = LoopState::new(engine, request, true)?;
     let mut consecutive_truncations: u32 = 0;
 
     loop {
@@ -1371,7 +1375,8 @@ pub fn preview_builtin_turn(
     request: BuiltinLoopRequest<'_>,
 ) -> Result<BuiltinPreview> {
     let fuel_before = request.grant.max_fuel;
-    let state = LoopState::new(engine, request)?;
+    // A preview renders memory but must not deliver it.
+    let state = LoopState::new(engine, request, false)?;
     let plan = state.plan_turn()?;
     let ctx = state.turn_context(1, &plan);
     let metrics = state.engine.gate_sight(

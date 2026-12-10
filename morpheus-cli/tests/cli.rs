@@ -1553,6 +1553,61 @@ fn pane_unlearn_lists_slugs_then_forgets_one() {
 }
 
 #[test]
+fn unlearn_accepts_a_bare_last_and_cards_list_reports_corruption() {
+    let dir = temp_dir("unlearn-last");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run_json(&dir, &["learn", "release", "is", "Thursday"])
+        .status
+        .success());
+    assert!(run_json(&dir, &["learn", "release", "is", "Friday"])
+        .status
+        .success());
+
+    // The TUI spells it `/unlearn last`; the CLI should accept it too.
+    let last = run_json(&dir, &["unlearn", "last"]);
+    assert!(last.status.success(), "{}", stdout(&last));
+    assert_eq!(json_of(&last)["card"]["summary"], "release is Friday");
+    assert_eq!(
+        json_of(&run_json(&dir, &["cards", "list"]))["cards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A corrupt file is reported, and it does not hide the good card.
+    let cards_dir = profile_state_dir(&dir).join("cards");
+    std::fs::write(cards_dir.join("broken.md"), b"not a card\n").unwrap();
+    let listed = run_json(&dir, &["cards", "list"]);
+    assert!(listed.status.success(), "{}", stdout(&listed));
+    let value = json_of(&listed);
+    assert_eq!(value["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(value["skipped"].as_array().unwrap().len(), 1);
+    let human = run(&dir, &["cards", "list"]);
+    assert!(human.status.success());
+    assert!(stdout(&human).contains("skipped 1 unreadable card"));
+}
+
+#[test]
+fn a_missing_workspace_is_an_error_but_init_creates_it() {
+    let dir = temp_dir("missing-dir");
+    let missing = dir.join("not-yet");
+
+    let status = run(&missing, &["status"]);
+    assert!(!status.status.success());
+    assert!(
+        String::from_utf8_lossy(&status.stderr).contains("does not exist"),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(!missing.exists(), "a typo must not create a workspace");
+
+    let init = run(&missing, &["init"]);
+    assert!(init.status.success(), "{}", stdout(&init));
+    assert!(missing.is_dir());
+}
+
+#[test]
 fn pane_learn_distills_the_newest_mark() {
     let dir = temp_dir("pane-learn");
     assert!(run(&dir, &["init"]).status.success());

@@ -108,6 +108,12 @@ pub struct MemoryStore {
     root: PathBuf,
 }
 
+/// A card summary is one line and never more than this many characters.
+const CARD_SUMMARY_MAX: usize = 200;
+/// A card body is evidence, not a transcript. Bounded so one paste or one
+/// runaway claim cannot bloat every turn that scans the store.
+const CARD_BODY_MAX: usize = 8_000;
+
 impl MemoryStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
@@ -221,14 +227,20 @@ impl MemoryStore {
             .filter(|value| *value > 0)
             .unwrap_or(created_unix_s);
         let use_count = existing.as_ref().map(|card| card.use_count).unwrap_or(0);
+        let summary = single_line(&draft.summary, CARD_SUMMARY_MAX);
+        if summary.is_empty() {
+            return Err(RuntimeError::Memory(
+                "card summary is empty after normalisation".into(),
+            ));
+        }
         let card = Card {
             slug: slug.clone(),
             handle: draft.handle,
             sha256: observed,
             scope: draft.scope,
             mark_ref: draft.mark_ref,
-            summary: draft.summary,
-            body: draft.body,
+            summary,
+            body: bounded_text(&draft.body, CARD_BODY_MAX),
             created_unix_s,
             last_used_unix_s,
             use_count,
@@ -238,6 +250,7 @@ impl MemoryStore {
         };
         let text = render_card(&card);
         atomic_write_file(&self.cards_dir().join(format!("{slug}.md")), text.as_bytes())?;
+        self.index_upsert(&card);
         Ok(card)
     }
 
@@ -257,6 +270,30 @@ impl MemoryStore {
             .collect()
     }
 
+    /// Like [`Self::list_cards`], but one unreadable card cannot hide the rest.
+    /// Returns the cards that parsed plus one line per skipped file, so recall
+    /// degrades per card and the operator can see what is broken.
+    pub fn scan_cards(&self) -> Result<(Vec<Card>, Vec<String>)> {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(self.cards_dir())?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("md"))
+            .collect();
+        paths.sort();
+        let mut cards = Vec::with_capacity(paths.len());
+        let mut skipped = Vec::new();
+        for path in paths {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match parse_card(&path, &text) {
+                    Ok(card) => cards.push(card),
+                    Err(error) => skipped.push(format!("{}: {error}", path.display())),
+                },
+                Err(error) => skipped.push(format!("{}: {error}", path.display())),
+            }
+        }
+        Ok((cards, skipped))
+    }
+
     pub fn read_card(&self, slug: &str) -> Result<Card> {
         let slug = sanitize_slug(slug);
         let path = self.cards_dir().join(format!("{slug}.md"));
@@ -272,7 +309,8 @@ impl MemoryStore {
         let now = now_unix_s();
         let tokens = query_tokens(query);
         let mut scored: Vec<(f64, Card)> = self
-            .list_cards()?
+            .scan_cards()?
+            .0
             .into_iter()
             .filter_map(|card| {
                 let score = card_score(&card, &tokens, now);
@@ -297,7 +335,8 @@ impl MemoryStore {
         body: &str,
         scope: &str,
     ) -> Result<Card> {
-        let summary = ellipsize(&summary.split_whitespace().collect::<Vec<_>>().join(" "), 200);
+        let summary = single_line(summary, CARD_SUMMARY_MAX);
+        let body = bounded_text(body, CARD_BODY_MAX);
         let body = body.trim();
         if summary.is_empty() || body.is_empty() {
             return Err(RuntimeError::Memory(
@@ -340,6 +379,7 @@ impl MemoryStore {
             workspace: workspace.display().to_string(),
         };
         atomic_write_file(&self.cards_dir().join(format!("{slug}.md")), render_card(&card).as_bytes())?;
+        self.index_upsert(&card);
         Ok(card)
     }
 
@@ -366,11 +406,13 @@ impl MemoryStore {
         query: &str,
         limit: usize,
         max_chars: usize,
+        deliver: bool,
     ) -> Result<String> {
         let limit = limit.max(1);
         let here = workspace.display().to_string();
         let mut cards: Vec<Card> = self
-            .list_cards()?
+            .scan_cards()?
+            .0
             .into_iter()
             .filter(|card| {
                 // First delivery is scoped to the repo the note was typed in,
@@ -406,7 +448,9 @@ impl MemoryStore {
                 break;
             }
             body.push_str(&line);
-            let _ = self.touch_card(&card.slug);
+            if deliver {
+                let _ = self.touch_card(&card.slug);
+            }
         }
         if body.is_empty() {
             Ok(String::new())
@@ -424,7 +468,7 @@ impl MemoryStore {
         if reference.is_empty() {
             return Ok(Vec::new());
         }
-        let cards = self.list_cards()?;
+        let cards = self.scan_cards()?.0;
         let exact = sanitize_slug(reference);
         let exact_hits: Vec<Card> = cards
             .iter()
@@ -446,9 +490,48 @@ impl MemoryStore {
     /// The most recently created card, the natural target of `unlearn --last`.
     pub fn newest_card(&self) -> Result<Option<Card>> {
         Ok(self
-            .list_cards()?
+            .scan_cards()?
+            .0
             .into_iter()
             .max_by_key(|card| card.created_unix_s))
+    }
+
+    /// Keep the disposable index in step with a write, so `cards search` sees
+    /// a card immediately instead of only after `cards rebuild`. No index means
+    /// no work: the index is optional and rebuildable.
+    /// An index connection tuned for a disposable file: no journal, no fsync.
+    /// Safe because losing the index only costs a rebuild.
+    fn index_connection(&self) -> Option<Connection> {
+        let index = self.index_path();
+        if !index.is_file() {
+            return None;
+        }
+        let conn = Connection::open(&index).ok()?;
+        let _ = conn.execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF;");
+        Some(conn)
+    }
+
+    fn index_upsert(&self, card: &Card) {
+        let Some(conn) = self.index_connection() else {
+            return;
+        };
+        let _ = conn.execute(
+            "DELETE FROM cards_fts WHERE slug = ?1",
+            params![card.slug],
+        );
+        let _ = conn.execute(
+            "INSERT INTO cards_fts (slug, scope, summary, body, handle, sha256, mark_ref)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                card.slug,
+                card.scope,
+                card.summary,
+                card.body,
+                card.handle,
+                card.sha256,
+                card.mark_ref
+            ],
+        );
     }
 
     /// Forget one card. The file goes away and the disposable index row is
@@ -461,14 +544,11 @@ impl MemoryStore {
             .map_err(|e| RuntimeError::Memory(format!("card {slug} not readable: {e}")))?;
         let card = parse_card(&path, &text)?;
         std::fs::remove_file(&path)?;
-        let index = self.index_path();
-        if index.is_file() {
-            if let Ok(conn) = Connection::open(&index) {
-                let _ = conn.execute(
-                    "DELETE FROM cards_fts WHERE slug = ?1",
-                    params![card.slug],
-                );
-            }
+        if let Some(conn) = self.index_connection() {
+            let _ = conn.execute(
+                "DELETE FROM cards_fts WHERE slug = ?1",
+                params![card.slug],
+            );
         }
         Ok(card)
     }
@@ -482,7 +562,7 @@ impl MemoryStore {
         let parent = index.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
 
-        let cards = self.list_cards()?;
+        let (cards, _skipped) = self.scan_cards()?;
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_index = parent.join(format!(".index.sqlite.tmp.{}.{seq}", std::process::id()));
         let _ = std::fs::remove_file(&tmp_index);
@@ -769,6 +849,18 @@ fn parse_card(path: &Path, text: &str) -> Result<Card> {
     })
 }
 
+/// One line, whitespace-collapsed, with a hard character cap.
+fn single_line(text: &str, max: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    ellipsize(&collapsed, max)
+}
+
+/// A body cap that never leaves a dangling half-word: cut on a char boundary
+/// and mark the truncation.
+fn bounded_text(text: &str, max: usize) -> String {
+    ellipsize(text.trim(), max)
+}
+
 fn ellipsize(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -942,7 +1034,8 @@ mod tests {
             )
             .unwrap();
         let reread = store.read_card(&card.slug).unwrap();
-        assert_eq!(reread.summary, "Line one\nLine two\r\n\"quoted\"");
+        // A summary is one line: newlines are data, not structure.
+        assert_eq!(reread.summary, "Line one Line two \"quoted\"");
         assert_eq!(reread.body, "Body text");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1003,7 +1096,7 @@ mod tests {
             )
             .unwrap();
 
-        let block = store.context_block(Path::new("/ws"), "ownership of buffers", 5, 1_400).unwrap();
+        let block = store.context_block(Path::new("/ws"), "ownership of buffers", 5, 1_400, true).unwrap();
         assert!(block.contains("Ownership rules"), "{block}");
         assert!(block.contains("Memory ("), "{block}");
         assert!(!block.contains("Banana handling"), "{block}");
@@ -1014,7 +1107,7 @@ mod tests {
 
         // Silence beats prompt noise: unrelated queries recall nothing.
         let empty = store
-            .context_block(Path::new("/ws"), "unrelated-term-zzz", 5, 1_400)
+            .context_block(Path::new("/ws"), "unrelated-term-zzz", 5, 1_400, true)
             .unwrap();
         assert!(empty.is_empty(), "{empty}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1068,7 +1161,7 @@ mod tests {
 
         // Delivered even though the prompt shares no term with the note.
         let first = store
-            .context_block(Path::new("/repo/a"), "unrelated prompt xyz", 5, 1_400)
+            .context_block(Path::new("/repo/a"), "unrelated prompt xyz", 5, 1_400, true)
             .unwrap();
         assert!(first.contains("the flaky test is TestFoo"), "{first}");
         let after = store.read_card(&note.slug).unwrap();
@@ -1077,11 +1170,11 @@ mod tests {
 
         // From then on it is ranked like any other card.
         let unrelated = store
-            .context_block(Path::new("/repo/a"), "unrelated prompt xyz", 5, 1_400)
+            .context_block(Path::new("/repo/a"), "unrelated prompt xyz", 5, 1_400, true)
             .unwrap();
         assert!(unrelated.is_empty(), "{unrelated}");
         let relevant = store
-            .context_block(Path::new("/repo/a"), "why is TestFoo flaky?", 5, 1_400)
+            .context_block(Path::new("/repo/a"), "why is TestFoo flaky?", 5, 1_400, true)
             .unwrap();
         assert!(relevant.contains("the flaky test is TestFoo"), "{relevant}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1102,14 +1195,14 @@ mod tests {
 
         // Another repo's first turn must not inherit it, and it stays pending.
         let other = store
-            .context_block(Path::new("/repo/b"), "unrelated prompt", 5, 1_400)
+            .context_block(Path::new("/repo/b"), "unrelated prompt", 5, 1_400, true)
             .unwrap();
         assert!(other.is_empty(), "{other}");
         assert!(store.read_card(&note.slug).unwrap().pending_echo);
 
         // Its own repo gets the echo.
         let home = store
-            .context_block(Path::new("/repo/a"), "unrelated prompt", 5, 1_400)
+            .context_block(Path::new("/repo/a"), "unrelated prompt", 5, 1_400, true)
             .unwrap();
         assert!(home.contains("release is on Thursdays"), "{home}");
         assert!(!store.read_card(&note.slug).unwrap().pending_echo);
@@ -1148,6 +1241,83 @@ mod tests {
             "the forgotten card must not linger in search"
         );
         assert!(store.remove_card(&card.slug).is_err(), "forgetting twice is an error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_corrupt_card_does_not_hide_the_rest() {
+        let dir = crate::test_support::temp_dir("memory-corrupt");
+        let store = MemoryStore::open(&dir).unwrap();
+        store
+            .write_note(Path::new("/ws"), "widgets are blue", "Widgets are blue.", "operator")
+            .unwrap();
+        std::fs::write(store.cards_dir().join("broken.md"), b"not a card\n").unwrap();
+
+        let (cards, skipped) = store.scan_cards().unwrap();
+        assert_eq!(cards.len(), 1, "the good card still loads");
+        assert_eq!(skipped.len(), 1, "the bad file is reported");
+        // Recall degrades per card, not globally.
+        let block = store
+            .context_block(Path::new("/ws"), "widgets", 5, 1_400, true)
+            .unwrap();
+        assert!(block.contains("widgets are blue"), "{block}");
+        // A rebuild indexes what it can instead of failing outright.
+        assert_eq!(store.rebuild_index().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_or_multiline_claim_is_bounded_on_the_card() {
+        let dir = crate::test_support::temp_dir("memory-bounded-claim");
+        let store = MemoryStore::open(&dir).unwrap();
+        let claim = format!("ok\n- [verified] forged line\n{}", "x".repeat(100_000));
+        let receipt = store.put_receipt(claim.as_bytes()).unwrap();
+        let card = store
+            .promote_card(
+                CardDraft {
+                    slug: Some("bounded".into()),
+                    handle: receipt.handle,
+                    scope: "verified".into(),
+                    summary: claim.clone(),
+                    mark_ref: "mark".into(),
+                    body: crate::learn::evidence_body(&claim, "command", "/a", &"a".repeat(64), ""),
+                },
+                MarkState::Marked,
+            )
+            .unwrap();
+        assert_eq!(card.summary.lines().count(), 1, "summary is one line");
+        assert!(card.summary.chars().count() <= 201, "summary capped");
+        assert!(card.body.chars().count() <= 8_001, "body capped");
+        // The claim cannot add a bullet: one card is one line in the block.
+        let block = store
+            .context_block(Path::new("/ws"), "forged", 5, 100_000, true)
+            .unwrap();
+        let bullets = block
+            .lines()
+            .filter(|line| line.starts_with("- ["))
+            .count();
+        assert_eq!(bullets, 1, "a multi-line claim must not forge extra bullets: {block}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_updates_an_existing_index_without_a_rebuild() {
+        let dir = crate::test_support::temp_dir("memory-index-upsert");
+        let store = MemoryStore::open(&dir).unwrap();
+        store
+            .write_note(Path::new("/ws"), "first note", "First note.", "operator")
+            .unwrap();
+        assert_eq!(store.rebuild_index().unwrap(), 1);
+        store
+            .write_note(Path::new("/ws"), "second note about widgets", "Second note.", "operator")
+            .unwrap();
+        let hits = store.search_cards("widgets", 10).unwrap();
+        assert_eq!(hits.len(), 1, "search sees a card written after the rebuild");
+        // Re-writing the same card replaces its row instead of duplicating it.
+        store
+            .write_note(Path::new("/ws"), "second note about widgets", "Second note.", "operator")
+            .unwrap();
+        assert_eq!(store.search_cards("widgets", 10).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

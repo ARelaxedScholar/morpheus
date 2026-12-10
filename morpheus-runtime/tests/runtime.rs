@@ -7,6 +7,7 @@ use morpheus_core::{
     BudgetMeterMode, EdgMode, FreehandMode, Grant, MarkState, ModelTier, PolicyAxes, ReceiptsMode,
     RefusalReason,
 };
+use morpheus_runtime::builtin_loop::{preview_builtin_turn, BuiltinLoopRequest};
 use morpheus_runtime::{
     sha256_hex, CallContext, CardDraft, MorpheusEngine, RowKind, RuntimeError,
 };
@@ -574,7 +575,7 @@ fn operator_notes_need_no_mark_and_echo_on_the_next_turn() {
     // The next turn carries it even when the prompt shares no keyword.
     let block = engine
         .memory()
-        .context_block(&dir, "totally unrelated question", 5, 1_400)
+        .context_block(&dir, "totally unrelated question", 5, 1_400, true)
         .unwrap();
     assert!(block.contains("the release branch is cut on Thursdays"), "{block}");
     assert!(!engine.memory().read_card(&card.slug).unwrap().pending_echo);
@@ -582,7 +583,7 @@ fn operator_notes_need_no_mark_and_echo_on_the_next_turn() {
     // After delivery it behaves like any other card: relevance-gated.
     let block = engine
         .memory()
-        .context_block(&dir, "totally unrelated question", 5, 1_400)
+        .context_block(&dir, "totally unrelated question", 5, 1_400, true)
         .unwrap();
     assert!(block.is_empty(), "{block}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -614,5 +615,66 @@ fn forgetting_a_verified_card_keeps_the_mark() {
     let row = engine.latest_marked_row().unwrap().unwrap();
     let rebuilt = engine.learn_card(&row, None).unwrap();
     assert_eq!(rebuilt.slug, card.slug);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_preview_shows_memory_without_delivering_it() {
+    let dir = temp_dir("preview-memory");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let note = engine
+        .learn_note("the release is cut on Thursdays")
+        .unwrap();
+    let role = engine.profile("implementer").unwrap().clone();
+    let ctx = engine
+        .context_for_role("req_preview", "implementer")
+        .unwrap();
+    let grant = engine
+        .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+        .unwrap();
+
+    // The built-in preview renders the note...
+    let req = BuiltinLoopRequest::new(&role, ctx.clone(), grant, "totally unrelated");
+    let preview = preview_builtin_turn(&engine, req).unwrap();
+    assert!(
+        preview.request.system.contains("the release is cut on Thursdays"),
+        "preview should show the note"
+    );
+    // ...but must not spend its one-shot delivery.
+    let card = engine.memory().read_card(&note.slug).unwrap();
+    assert!(card.pending_echo, "preview consumed the echo");
+    assert_eq!(card.use_count, 0, "preview counted as use");
+
+    // Same for the native CLI path.
+    let mut ctx = ctx;
+    ctx.receipt_handle_bound = true;
+    let preview = engine
+        .preview_native_cli(
+            &ctx,
+            grant,
+            "reasonix",
+            "totally unrelated",
+            &[],
+            &dir,
+        )
+        .unwrap();
+    assert!(preview
+        .args
+        .iter()
+        .any(|arg| arg.contains("the release is cut on Thursdays")));
+    let card = engine.memory().read_card(&note.slug).unwrap();
+    assert!(card.pending_echo);
+    assert_eq!(card.use_count, 0);
+
+    // A real turn is what delivers it.
+    let block = engine
+        .memory()
+        .context_block(&dir, "totally unrelated", 5, 1_400, true)
+        .unwrap();
+    assert!(block.contains("the release is cut on Thursdays"));
+    let card = engine.memory().read_card(&note.slug).unwrap();
+    assert!(!card.pending_echo, "delivery clears the echo");
+    assert_eq!(card.use_count, 1);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

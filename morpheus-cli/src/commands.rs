@@ -62,6 +62,15 @@ pub enum CliError {
 
 /// Run the parsed command and return the process exit code.
 pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
+    // A typo in `--dir` must not silently invent a workspace and a fresh
+    // session. Only `init` is allowed to create the directory.
+    if !matches!(&command, Some(Command::Init)) && !app.dir.is_dir() {
+        return Err(CliError::Message(format!(
+            "workspace {} does not exist (create it with `morpheus --dir {} init`)",
+            app.dir.display(),
+            app.dir.display()
+        )));
+    }
     match command {
         None => {
             // Bare `morpheus` on an interactive terminal drops straight into
@@ -3130,7 +3139,8 @@ fn cmd_cards(app: &App, action: Option<CardsCmd>) -> Result<i32, CliError> {
 
 fn cards_list(app: &App) -> Result<i32, CliError> {
     let engine = app.engine()?;
-    let cards = engine.memory().list_cards()?;
+    // One unreadable file must not hide every other card.
+    let (cards, skipped) = engine.memory().scan_cards()?;
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -3152,7 +3162,7 @@ fn cards_list(app: &App) -> Result<i32, CliError> {
                 vec![
                     Cell::toned(&card.slug, Tone::Chrome),
                     Cell::new(&card.scope),
-                    Cell::new(&card.summary),
+                    Cell::new(display_summary(&card.summary)),
                     Cell::dim(theme::short_hash(&card.handle)),
                 ]
             })
@@ -3163,12 +3173,34 @@ fn cards_list(app: &App) -> Result<i32, CliError> {
             theme::render_table(&app.theme, &["SLUG", "SCOPE", "SUMMARY", "HANDLE"], &rows)
         );
     }
+    if !skipped.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{}",
+            app.theme.amber(format!(
+                "skipped {} unreadable card file(s) · {}",
+                skipped.len(),
+                skipped[0]
+            ))
+        );
+    }
     let value = json!({
         "status": "ok",
         "cards": serde_json::to_value(&cards)?,
+        "skipped": skipped,
     });
     app.emit(out.trim_end(), value);
     Ok(0)
+}
+
+/// A table cell never wraps: summaries are one line, and the column is short.
+fn display_summary(summary: &str) -> String {
+    let mut out: String = summary.chars().take(80).collect();
+    if summary.chars().count() > 80 {
+        out.push('…');
+    }
+    out
 }
 
 fn cards_search(app: &App, query: &str) -> Result<i32, CliError> {
@@ -3339,7 +3371,12 @@ fn cmd_learn(app: &App, args: LearnArgs) -> Result<i32, CliError> {
 
 fn cmd_unlearn(app: &App, args: UnlearnArgs) -> Result<i32, CliError> {
     let engine = app.engine()?;
-    let target = if args.last {
+    let bare_last = args
+        .reference
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|reference| reference == "last");
+    let target = if args.last || bare_last {
         crate::unlearn::UnlearnTarget::Last
     } else {
         match args

@@ -104,6 +104,11 @@ score = 0.5 ^ (days_since_last_use / 14)      # 14-day half-life
 - Re-promoting a card (verification or `/learn`) preserves those counters, so
   re-learning does not reset how useful the card has been.
 - Budget: 5 cards, ≤ 1,400 characters, ranked body snippet ≤ 240 characters.
+- Every card is bounded at write time: the summary is **one line, ≤ 200
+  characters**, and the body is ≤ 8 KB. A 100 KB claim or a pasted log cannot
+  bloat the store or the prompt.
+- One unreadable card file is skipped and reported by `cards list`, not treated
+  as a fatal error; recall keeps working from the rest.
 
 ## 5. Both transports carry the same block
 

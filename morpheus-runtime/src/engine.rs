@@ -484,11 +484,11 @@ impl MorpheusEngine {
     /// Prepend relevant verified cards when the target harness has no system
     /// prompt channel. A native CLI only receives text, so recall travels with
     /// the prompt instead of being silently dropped on that transport.
-    fn prompt_with_memory(&self, grant: Grant, prompt: &str) -> String {
+    fn prompt_with_memory(&self, grant: Grant, prompt: &str, deliver: bool) -> String {
         if !crate::profiles::prompt_section_granted(grant.prompt_sections, "memory") {
             return prompt.to_string();
         }
-        match self.memory.context_block(self.workspace(), prompt, 5, 1_400) {
+        match self.memory.context_block(self.workspace(), prompt, 5, 1_400, deliver) {
             Ok(block) if !block.is_empty() => format!("{block}\n\n{prompt}"),
             _ => prompt.to_string(),
         }
@@ -511,7 +511,7 @@ impl MorpheusEngine {
         cwd: impl AsRef<Path>,
     ) -> Result<NativeCliResult> {
         let spec = adapter_for(harness)?;
-        let prompt = self.prompt_with_memory(grant, prompt);
+        let prompt = self.prompt_with_memory(grant, prompt, true);
         NativeCli::new(&self.ledger).run(
             ctx,
             grant,
@@ -545,7 +545,7 @@ impl MorpheusEngine {
         F: FnMut(&str),
     {
         let spec = adapter_for(harness)?;
-        let prompt = self.prompt_with_memory(grant, prompt);
+        let prompt = self.prompt_with_memory(grant, prompt, true);
         NativeCli::new(&self.ledger).run_streaming(
             ctx,
             grant,
@@ -571,7 +571,8 @@ impl MorpheusEngine {
         cwd: impl AsRef<Path>,
     ) -> Result<NativeCliPreview> {
         let spec = adapter_for(harness)?;
-        let prompt = self.prompt_with_memory(grant, prompt);
+        // A preview must show the block without spending the one-shot echo.
+        let prompt = self.prompt_with_memory(grant, prompt, false);
         NativeCli::new(&self.ledger).prepare(
             ctx,
             grant,

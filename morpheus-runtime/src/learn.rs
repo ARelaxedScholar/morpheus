@@ -37,14 +37,31 @@ pub fn evidence_body(
     sha256: &str,
     detail: &str,
 ) -> String {
+    // Each field is bounded on its own, so a runaway claim or path cannot
+    // bloat every turn that scans the store. The hash stays intact because it
+    // is short and comes before any truncation.
     let mut out = format!(
-        "claim: {claim}\nverifier: {verifier}\nartifact: {artifact_ref}\nsha256: {sha256}\n"
+        "claim: {}\nverifier: {}\nartifact: {}\nsha256: {}\n",
+        bounded(claim, 2_000),
+        bounded(verifier, 100),
+        bounded(artifact_ref, 1_000),
+        sha256
     );
     if !detail.trim().is_empty() {
         out.push_str("detail: ");
-        out.push_str(detail.trim());
+        out.push_str(&bounded(detail, 1_000));
         out.push('\n');
     }
+    out
+}
+
+fn bounded(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
     out
 }
 
