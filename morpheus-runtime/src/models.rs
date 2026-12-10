@@ -1157,6 +1157,111 @@ fn select_json_strings<'a>(value: &'a Value, pointer: &str) -> Vec<&'a str> {
 
 static LIVE_MODEL_CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
 const LIVE_MODEL_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Parsed live catalogs survive between processes: the slow harnesses take
+/// seconds to answer, and the list changes rarely.
+const DISK_MODEL_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+/// A harness that fails or times out is retried after this, not on every call.
+const DISK_MODEL_FAILURE_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DiskModelCache {
+    fetched_at_unix_s: u64,
+    #[serde(default)]
+    output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// `$XDG_CACHE_HOME/morpheus/model-catalog`. Unit tests never touch it.
+fn model_cache_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    if let Some(dir) = std::env::var_os("MORPHEUS_MODEL_CACHE_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(cache).join("morpheus").join("model-catalog"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".cache")
+                .join("morpheus")
+                .join("model-catalog")
+        })
+}
+
+/// Identify the exact executable the probe would run, so upgrading a harness
+/// invalidates its cached catalog instead of serving stale models for an hour.
+fn program_fingerprint(program: &str) -> String {
+    let Some(path) = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file())
+    }) else {
+        return format!("{program}:missing");
+    };
+    let stamp = std::fs::metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| age.as_nanos())
+        .unwrap_or(0);
+    format!("{}:{stamp}", path.display())
+}
+
+fn model_cache_key(harness: &str, program: &str, args: &[&str]) -> String {
+    let material = format!(
+        "{harness}\0{program}\0{}\0{}",
+        args.join("\0"),
+        program_fingerprint(program)
+    );
+    crate::hash::sha256_hex(material.as_bytes())
+}
+
+fn read_disk_model_cache(dir: &Path, key: &str) -> Option<std::result::Result<String, String>> {
+    let text = std::fs::read_to_string(dir.join(format!("{key}.json"))).ok()?;
+    let cache: DiskModelCache = serde_json::from_str(&text).ok()?;
+    let now = crate::now_unix_ms() / 1000;
+    let ttl = if cache.error.is_some() {
+        DISK_MODEL_FAILURE_TTL
+    } else {
+        DISK_MODEL_CACHE_TTL
+    };
+    if now.saturating_sub(cache.fetched_at_unix_s) > ttl.as_secs() {
+        return None;
+    }
+    match cache.error {
+        Some(error) => Some(Err(error)),
+        None => Some(Ok(cache.output)),
+    }
+}
+
+fn write_disk_model_cache(dir: &Path, key: &str, cache: DiskModelCache) {
+    let _ = std::fs::create_dir_all(dir);
+    let Ok(bytes) = serde_json::to_vec(&cache) else {
+        return;
+    };
+    let tmp = dir.join(format!(".{key}.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(format!("{key}.json")));
+    }
+}
+
+/// Drop the live model catalog caches. `/reload` and `models list --fresh`
+/// call this so an upgraded harness or a fixed config is re-probed at once.
+pub fn clear_live_model_cache() {
+    if let Some(cache) = LIVE_MODEL_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+    if let Some(dir) = model_cache_dir() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
 
 fn run_live_models(
     harness: &str,
@@ -1172,11 +1277,44 @@ fn run_live_models(
             }
         }
     }
-    let output = run_capture(program, args, timeout)?;
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(harness.to_string(), (Instant::now(), output.clone()));
+
+    let dir = model_cache_dir();
+    let key = dir
+        .as_ref()
+        .map(|_| model_cache_key(harness, program, args));
+    if let (Some(dir), Some(key)) = (&dir, &key) {
+        match read_disk_model_cache(dir, key) {
+            Some(Ok(output)) => {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(harness.to_string(), (Instant::now(), output.clone()));
+                }
+                return Some(output);
+            }
+            Some(Err(_)) => return None,
+            None => {}
+        }
     }
-    Some(output)
+
+    let output = run_capture(program, args, timeout);
+    if let (Some(dir), Some(key)) = (&dir, &key) {
+        write_disk_model_cache(
+            dir,
+            key,
+            DiskModelCache {
+                fetched_at_unix_s: crate::now_unix_ms() / 1000,
+                output: output.clone().unwrap_or_default(),
+                error: output
+                    .is_none()
+                    .then(|| format!("`{program} {}` failed or timed out", args.join(" "))),
+            },
+        );
+    }
+    if let Some(output) = &output {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(harness.to_string(), (Instant::now(), output.clone()));
+        }
+    }
+    output
 }
 
 fn run_capture(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
@@ -2393,5 +2531,72 @@ tier = "lower"
         assert!(models[0].is_default);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disk_model_cache_round_trips_and_expires() {
+        let dir = crate::test_support::temp_dir("model-cache");
+        let key = model_cache_key("agy", "agy", &["models"]);
+        write_disk_model_cache(
+            &dir,
+            &key,
+            DiskModelCache {
+                fetched_at_unix_s: crate::now_unix_ms() / 1000,
+                output: "gemini-x\n".into(),
+                error: None,
+            },
+        );
+        let cached = read_disk_model_cache(&dir, &key)
+            .expect("cache entry")
+            .expect("cached success");
+        assert_eq!(cached, "gemini-x\n");
+
+        // A success expires after the hour TTL.
+        write_disk_model_cache(
+            &dir,
+            "stale",
+            DiskModelCache {
+                fetched_at_unix_s: 0,
+                output: "old".into(),
+                error: None,
+            },
+        );
+        assert!(read_disk_model_cache(&dir, "stale").is_none());
+
+        // A failure is cached briefly and surfaces as an error.
+        write_disk_model_cache(
+            &dir,
+            "fail",
+            DiskModelCache {
+                fetched_at_unix_s: crate::now_unix_ms() / 1000,
+                output: String::new(),
+                error: Some("agy models failed".into()),
+            },
+        );
+        assert_eq!(
+            read_disk_model_cache(&dir, "fail").unwrap().unwrap_err(),
+            "agy models failed"
+        );
+
+        // ...and expires sooner than a success.
+        write_disk_model_cache(
+            &dir,
+            "old-fail",
+            DiskModelCache {
+                fetched_at_unix_s: 0,
+                output: String::new(),
+                error: Some("x".into()),
+            },
+        );
+        assert!(read_disk_model_cache(&dir, "old-fail").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn model_cache_key_tracks_the_harness_program_and_args() {
+        let a = model_cache_key("agy", "agy", &["models"]);
+        assert_eq!(a, model_cache_key("agy", "agy", &["models"]));
+        assert_ne!(a, model_cache_key("agy", "agy", &["models", "--json"]));
+        assert_ne!(a, model_cache_key("opencode", "opencode", &["models"]));
     }
 }

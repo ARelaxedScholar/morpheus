@@ -1149,8 +1149,11 @@ fn cmd_secrets(app: &App, action: SecretsCmd) -> Result<i32, CliError> {
 }
 
 fn cmd_models(app: &App, action: Option<ModelsCmd>) -> Result<i32, CliError> {
-    match action.unwrap_or(ModelsCmd::List { harness: None }) {
-        ModelsCmd::List { harness } => models_list(app, harness.as_deref()),
+    match action.unwrap_or(ModelsCmd::List {
+            harness: None,
+            fresh: false,
+        }) {
+        ModelsCmd::List { harness, fresh } => models_list(app, harness.as_deref(), fresh),
         ModelsCmd::Add {
             provider,
             model,
@@ -1189,7 +1192,10 @@ fn harness_installed(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn models_list(app: &App, harness: Option<&str>) -> Result<i32, CliError> {
+fn models_list(app: &App, harness: Option<&str>, fresh: bool) -> Result<i32, CliError> {
+    if fresh {
+        morpheus_runtime::models::clear_live_model_cache();
+    }
     let engine = app.engine()?;
     let names: Vec<String> = if let Some(harness) = harness {
         let spec = adapter_for(harness)?;

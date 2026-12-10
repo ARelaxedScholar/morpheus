@@ -301,6 +301,9 @@ pub enum ModelsCmd {
         /// Limit the listing to one harness.
         #[arg(long, value_name = "HARNESS")]
         harness: Option<String>,
+        /// Ignore the cached live catalog and ask every harness again.
+        #[arg(long)]
+        fresh: bool,
     },
     /// Add or override a built-in BYOK model in models.toml.
     Add {

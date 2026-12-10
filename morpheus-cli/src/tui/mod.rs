@@ -7089,6 +7089,9 @@ impl TuiState {
                     self.palette = palette;
                 }
                 self.rebuild_rendered_entries();
+                // A reload is an explicit "ask again": drop the cached live
+                // catalogs so an upgraded harness is not masked for an hour.
+                morpheus_runtime::models::clear_live_model_cache();
                 self.model_catalog.refresh();
                 self.refresh_harness_commands();
                 self.refresh_meta();

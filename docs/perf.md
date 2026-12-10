@@ -114,11 +114,27 @@ mtimes of those config files is the next step; it is a refactor of
 `McpRegistry::discover` and carries staleness risk, so it needs its own
 measurement and tests before landing.
 
-Separately, `morpheus models list` (all harnesses) takes ~2.1 s on this
-machine: `agy` live discovery alone is 1.84 s and `opencode` 128 ms, while the
-other harnesses answer in 2–4 ms. That is an introspection command, not a turn,
-but a disk cache of live catalogs (TTL, bypassed by `/reload`) would make it
-instant and is the same pattern as the MCP tool cache.
+## Finding: live model discovery is dominated by one slow harness
+
+`morpheus models list` (all harnesses) took **2.1 s** on this machine: `agy`
+live discovery alone was 1.84 s and `opencode` 128 ms, while the other
+harnesses answered in 2–4 ms.
+
+Live catalogs are now cached on disk in
+`$XDG_CACHE_HOME/morpheus/model-catalog/`, keyed by harness + program + args +
+the **resolved executable's mtime** (so upgrading a harness invalidates it).
+Successes live for 1 h, failed/timed-out probes for 5 min so a broken harness
+is not re-spawned on every call.
+
+| | before | after |
+|---|---|---|
+| `models list` cold (cache empty) | 2.2 s | 2.2 s |
+| `models list` warm | 2.2 s | **10–13 ms** |
+| `models list --fresh` | — | 6.3 s (forced re-probe) |
+
+`/reload` clears the catalog cache, and `--fresh` forces a re-probe without
+leaving the old entries. The cached and live lists were verified identical
+(agy 20 models, opencode 462).
 
 The perf harness's `turn_total` includes its mock provider's fixed 20 ms sleep,
 so 41 ms there is ~21 ms of work on this machine.
