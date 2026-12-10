@@ -76,9 +76,13 @@ fn main() -> ExitCode {
     let cli = cli::Cli::parse();
     let theme = theme::Theme::detect(cli.no_color || cli.json);
     let tui_theme_name = cli.theme.or_else(|| std::env::var("MORPHEUS_THEME").ok());
+    let tab = cli
+        .tab
+        .clone()
+        .unwrap_or_else(|| default_tab_for(&cli.dir));
     let app = App {
         dir: cli.dir,
-        tab: cli.tab,
+        tab,
         json: cli.json,
         theme,
         tui_theme_name,
@@ -103,8 +107,7 @@ fn main() -> ExitCode {
 }
 
 /// Best-effort machine name, used only to name this host's ledger file.
-pub fn host_name() -> String {
-    std::env::var("HOSTNAME")
+pub fn host_name() -> String {    std::env::var("HOSTNAME")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
@@ -130,5 +133,51 @@ pub fn sanitize_segment(input: &str, fallback: &str) -> String {
         fallback.to_string()
     } else {
         cleaned.to_string()
+    }
+}
+
+/// A stable, workspace-scoped default tab. Sessions are keyed by tab, so
+/// scoping the default by the canonical workspace path keeps two repositories
+/// from sharing (and silently resuming) the same transcript.
+pub fn default_tab_for(dir: &std::path::Path) -> String {
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("session");
+    let slug = sanitize_segment(name, "session");
+    let digest = morpheus_runtime::sha256_hex(canonical.to_string_lossy().as_bytes());
+    format!("{slug}-{}", &digest[..8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morpheus-tab-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn default_tab_is_stable_and_workspace_scoped() {
+        let first_dir = temp_dir("a");
+        let second_dir = temp_dir("b");
+        let scoped = default_tab_for(&first_dir);
+        assert_eq!(scoped, default_tab_for(&first_dir));
+        assert_ne!(scoped, default_tab_for(&second_dir));
+        assert!(scoped.starts_with("morpheus-tab-a-"), "{scoped}");
+        let _ = std::fs::remove_dir_all(first_dir);
+        let _ = std::fs::remove_dir_all(second_dir);
     }
 }

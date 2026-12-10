@@ -21,9 +21,10 @@ pub struct Cli {
     #[arg(long, global = true, default_value = ".", value_name = "PATH")]
     pub dir: PathBuf,
 
-    /// Ledger tab to read and append.
-    #[arg(long, global = true, default_value = "main", value_name = "NAME")]
-    pub tab: String,
+    /// Ledger tab to read and append. Defaults to a workspace-scoped session
+    /// name, so opening Morpheus in a new directory starts a new session.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub tab: Option<String>,
 
     /// Emit machine-readable JSON on every subcommand.
     #[arg(long, global = true)]

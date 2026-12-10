@@ -152,7 +152,9 @@ fn status_reports_workspace_harnesses_profiles_and_chain() {
     assert!(output.status.success(), "{}", stdout(&output));
     let value = json_of(&output);
     assert_eq!(value["status"], "ok");
-    assert_eq!(value["tab"], "main");
+    let tab = value["tab"].as_str().unwrap_or_default();
+    assert_ne!(tab, "main", "a fresh workspace must not resume the shared main tab");
+    assert!(tab.starts_with("morpheus-cli-status-"), "unexpected tab {tab}");
     assert!(value["workspace"].as_str().unwrap().contains("morpheus-cli-status"));
     assert_eq!(value["profiles"].as_array().unwrap().len(), 5);
     let harnesses = value["harnesses"].as_array().unwrap();
