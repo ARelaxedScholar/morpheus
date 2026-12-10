@@ -857,6 +857,25 @@ mod tests {
     }
 
     #[test]
+    fn turn_diff_pairs_duplicate_prompts_positionally() {
+        let repo = init_temp_repo("turn-dupes");
+        create_checkpoint(&repo, "main", "same prompt").unwrap();
+        std::fs::write(repo.join("hello.txt"), "first\n").unwrap();
+        create_checkpoint(&repo, "main", "after same prompt").unwrap();
+        create_checkpoint(&repo, "main", "same prompt").unwrap();
+        std::fs::write(repo.join("hello.txt"), "second\n").unwrap();
+        create_checkpoint(&repo, "main", "after same prompt").unwrap();
+
+        let newest = git_diff(&repo, "main", DiffMode::Turn(None)).unwrap();
+        assert!(newest.body.contains("+second"));
+        assert!(!newest.body.contains("+first"));
+        let older = git_diff(&repo, "main", DiffMode::Turn(Some("2".into()))).unwrap();
+        assert!(older.body.contains("+first"));
+        assert!(!older.body.contains("+second"));
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[test]
     fn checkpoint_diff_and_undo_preserve_ignored_and_restore_cleanly() {
         let repo = init_temp_repo("undo");
         std::fs::write(repo.join("ignored.tmp"), "keep-me\n").unwrap();

@@ -1947,6 +1947,17 @@ mod draft_tests {
     }
 
     #[test]
+    fn huge_draft_text_is_preserved_verbatim() {
+        // Only images are capped; a long prompt must never be silently cut.
+        let text = "x".repeat(2 * 1024 * 1024);
+        let draft = capped_draft(text.clone(), Vec::new());
+        assert_eq!(draft.text.len(), text.len());
+        let json = serde_json::to_string(&draft).unwrap();
+        let decoded: DraftState = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.text, text);
+    }
+
+    #[test]
     fn draft_keys_are_workspace_scoped() {
         assert_eq!(
             draft_key(Path::new("/a/repo"), "main"),
