@@ -11,7 +11,9 @@
 //! `initialize` → `thread/start` → `turn/start`, streaming
 //! `item/agentMessage/delta`, ending on `turn/completed`.
 
-use crate::acp::{AcpEvent, AcpPermissionAnswer, AcpPermissionOption, AcpPermissionRequest};
+use crate::acp::{
+    AcpEvent, AcpPermissionAnswer, AcpPermissionOption, AcpPermissionRequest, ContextUsage,
+};
 use crate::adapters::PermissionPosture;
 use crate::error::{Result, RuntimeError};
 use serde_json::{json, Value};
@@ -338,6 +340,23 @@ impl CodexSession {
                         }
                     }
                 }
+                "thread/tokenUsage/updated" => {
+                    if let Some(usage) = params.get("tokenUsage") {
+                        let last = usage.get("last").unwrap_or(usage);
+                        let field = |key: &str| {
+                            last.get(key).and_then(Value::as_u64).unwrap_or(0)
+                        };
+                        on_event(AcpEvent::Usage(ContextUsage {
+                            input_tokens: field("inputTokens"),
+                            output_tokens: field("outputTokens"),
+                            cached_input_tokens: field("cachedInputTokens"),
+                            total_tokens: field("totalTokens"),
+                            window_tokens: usage
+                                .get("modelContextWindow")
+                                .and_then(Value::as_u64),
+                        }));
+                    }
+                }
                 "turn/completed" => {
                     if let Some(turn) = params.get("turn") {
                         if let Some(error) = turn.get("error").filter(|value| !value.is_null()) {
@@ -623,6 +642,7 @@ for line in sys.stdin:
         send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"hel"}})
         send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"lo"}})
         send({"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","text":"hello"}}})
+        send({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":thread,"turnId":turn,"tokenUsage":{"last":{"totalTokens":12000,"inputTokens":11000,"cachedInputTokens":1000,"cacheWriteInputTokens":0,"outputTokens":1000,"reasoningOutputTokens":0},"total":{"totalTokens":12000,"inputTokens":11000,"cachedInputTokens":1000,"cacheWriteInputTokens":0,"outputTokens":1000,"reasoningOutputTokens":0},"modelContextWindow":128000}}})
         send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed","items":[{"type":"agentMessage","id":"m1","text":"hello"}]}}})
     elif m.get("method") == "turn/interrupt":
         send({"jsonrpc":"2.0","id":m["id"],"result":{}})
@@ -641,6 +661,7 @@ for line in sys.stdin:
             CodexSession::spawn_with("python3", &[&script_arg], dir.as_path()).unwrap();
         let mut text = String::new();
         let mut tools = Vec::new();
+        let mut usage: Option<ContextUsage> = None;
         let mut approvals = 0usize;
         let reply = session
             .prompt_streaming_answering(
@@ -652,6 +673,7 @@ for line in sys.stdin:
                 |event| match event {
                     AcpEvent::Text(delta) => text.push_str(&delta),
                     AcpEvent::ToolStart { name, .. } => tools.push(name),
+                    AcpEvent::Usage(update) => usage = Some(update),
                     _ => {}
                 },
                 |request| {
@@ -664,6 +686,11 @@ for line in sys.stdin:
         assert_eq!(reply, "hello");
         assert_eq!(approvals, 1, "one approval card surfaced");
         assert_eq!(tools, vec!["shell".to_string()]);
+        let usage = usage.expect("token usage notification");
+        assert_eq!(usage.input_tokens, 11000);
+        assert_eq!(usage.output_tokens, 1000);
+        assert_eq!(usage.window_tokens, Some(128000));
+        assert_eq!(usage.used_tokens(), 12000);
         let _ = std::fs::remove_dir_all(dir);
     }
 

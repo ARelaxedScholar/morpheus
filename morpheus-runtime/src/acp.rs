@@ -70,6 +70,31 @@ pub enum AcpEvent {
     ToolStart { name: String, title: String },
     ToolEnd { name: String, ok: bool },
     Commands(Vec<(String, String)>),
+    /// Context-window accounting from the harness (`thread/tokenUsage/updated`
+    /// on Codex; ACP harnesses that report usage can emit it too).
+    Usage(ContextUsage),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContextUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub total_tokens: u64,
+    /// Model context window when the harness reports one. `None` means unknown;
+    /// never invent a denominator.
+    pub window_tokens: Option<u64>,
+}
+
+impl ContextUsage {
+    /// Tokens the request occupied, or the harness total when it gives one.
+    pub fn used_tokens(&self) -> u64 {
+        if self.total_tokens > 0 {
+            self.total_tokens
+        } else {
+            self.input_tokens.saturating_add(self.output_tokens)
+        }
+    }
 }
 
 /// A `session/request_permission` request from the agent.

@@ -36,7 +36,7 @@ pub mod tools;
 
 pub use acp::{
     run_acp_logout, run_acp_prompt, AcpCancelHandle, AcpEvent, AcpPermissionAnswer,
-    AcpPermissionOption, AcpPermissionRequest, AcpRunResult, AcpSession,
+    AcpPermissionOption, AcpPermissionRequest, AcpRunResult, AcpSession, ContextUsage,
 };
 pub use adapters::{
     acp_command_for, acp_permission_args, acp_permission_args_for, adapter_for, all_harness_specs,

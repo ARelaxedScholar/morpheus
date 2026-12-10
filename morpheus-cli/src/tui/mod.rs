@@ -55,7 +55,7 @@ use morpheus_runtime::{
     detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
     reload_custom_harnesses, run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent,
     AcpPermissionAnswer, AcpPermissionRequest, AcpSession, CodexCancelHandle, CodexSession,
-    DispatchConfig, DispatchTarget,
+    ContextUsage, DispatchConfig, DispatchTarget,
     HandoffMessage, HarnessManifest, HarnessPermissionsManifest, ImagePart, McpConfigFile,
     McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture,
     RowKind, RuntimeError, ShapeAccounting, MAX_IMAGE_ATTACHMENT_BYTES,
@@ -253,6 +253,8 @@ enum WorkerMsg {
     ToolStart { tool: String, summary: String },
     ToolEnd { tool: String, is_error: bool },
     HarnessCommands { harness: String, commands: Vec<(String, String)> },
+    /// Context-window accounting from the harness (Codex app-server today).
+    Usage(ContextUsage),
     /// The agent is blocked on a `session/request_permission`. The UI answers
     /// through `reply`; dropping it is read as a cancelled request.
     Permission {
@@ -2260,6 +2262,8 @@ struct TuiState {
     live_last_event_at: Option<Instant>,
     live_phase_thought: bool,
     live_status: Option<String>,
+    /// Last reported context-window usage for the active harness.
+    context_usage: Option<ContextUsage>,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_acp_gen: Arc<AtomicU64>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
@@ -2575,6 +2579,7 @@ impl TuiState {
             live_last_event_at: None,
             live_phase_thought: false,
             live_status: None,
+            context_usage: None,
             warm_acp: Arc::new(Mutex::new(None)),
             warm_acp_gen: Arc::new(AtomicU64::new(0)),
             warm_codex: Arc::new(Mutex::new(None)),
@@ -4937,6 +4942,10 @@ impl TuiState {
                     }
                     Ok(WorkerMsg::HarnessCommands { harness, commands }) => {
                         pending_cmds.push((harness, commands));
+                    }
+                    Ok(WorkerMsg::Usage(usage)) => {
+                        self.context_usage = Some(usage);
+                        changed = true;
                     }
                     Ok(WorkerMsg::Permission { request, reply }) => {
                         self.live_status = Some(if request.is_question() {
@@ -8506,6 +8515,7 @@ fn execute_worker(
         let codex_effort = ctx.thinking_effort.clone();
         let codex_prompt = append_image_file_refs(prompt, images);
         let _ = tx.send(WorkerMsg::Status("codex thinking…".into()));
+        let mut turn_usage: Option<ContextUsage> = None;
         match warm.session.prompt_streaming_answering(
             dir,
             &codex_model,
@@ -8537,6 +8547,10 @@ fn execute_worker(
                         commands,
                     });
                 }
+                AcpEvent::Usage(usage) => {
+                    turn_usage = Some(usage);
+                    let _ = stream_tx.send(WorkerMsg::Usage(usage));
+                }
             },
             move |request| {
                 if permission_needs_operator(codex_permission, &request) {
@@ -8561,12 +8575,15 @@ fn execute_worker(
             Ok(text) => {
                 let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
                 let seq = last_seq(&engine);
-                let footer = format!(
+                let mut footer = format!(
                     "ok · codex app-server ({warm_label}) · {:.1}s · fuel {} · seq {}",
                     started.elapsed().as_secs_f64(),
                     metrics.next_fuel,
                     seq,
                 );
+                if let Some(usage) = turn_usage {
+                    footer.push_str(&format!(" · {}", format_context_usage(&usage)));
+                }
                 turn.finish();
                 return WorkerResult::Assistant {
                     harness: spec.name.to_string(),
@@ -8720,6 +8737,9 @@ fn execute_worker(
                         harness: spec.name.to_string(),
                         commands,
                     });
+                }
+                AcpEvent::Usage(usage) => {
+                    let _ = stream_tx.send(WorkerMsg::Usage(usage));
                 }
             },
             move |request| {
@@ -13070,6 +13090,22 @@ fn compact_tool_args(tool: &str, args: &serde_json::Value) -> String {
         out
     } else {
         single
+    }
+}
+
+/// Compact context meter: `ctx 19.0k/128.0k`, or `ctx 19.0k` when the harness
+/// does not report a window. Never invents a denominator.
+fn format_context_usage(usage: &ContextUsage) -> String {
+    fn short(tokens: u64) -> String {
+        if tokens >= 1000 {
+            format!("{:.1}k", tokens as f64 / 1000.0)
+        } else {
+            tokens.to_string()
+        }
+    }
+    match usage.window_tokens.filter(|window| *window > 0) {
+        Some(window) => format!("ctx {}/{}", short(usage.used_tokens()), short(window)),
+        None => format!("ctx {}", short(usage.used_tokens())),
     }
 }
 
