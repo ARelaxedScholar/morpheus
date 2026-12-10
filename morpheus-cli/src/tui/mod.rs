@@ -49,6 +49,7 @@ use morpheus_runtime::sessions::{
     extract_conversation_replay, resume_foreign_session, PreviewRole, ReplayToolCall,
     ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
+use morpheus_runtime::team as team_config;
 use morpheus_runtime::{
     acp_command_for, acp_permission_args_for, adapter_for, all_harness_specs,
     detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
@@ -1360,6 +1361,36 @@ impl RoleBinding {
     }
 }
 
+impl From<&RoleBinding> for team_config::TeamMember {
+    fn from(binding: &RoleBinding) -> Self {
+        Self {
+            harness: binding.harness.clone(),
+            model: binding.model.clone(),
+            model_tier: (!binding.model_tier.trim().is_empty())
+                .then(|| binding.model_tier.clone()),
+            provider: binding.provider.clone(),
+        }
+    }
+}
+
+impl From<&team_config::TeamMember> for RoleBinding {
+    fn from(member: &team_config::TeamMember) -> Self {
+        let model_tier = member.model_tier.clone().unwrap_or_else(|| {
+            theme::model_tier_label(morpheus_runtime::models::resolve_model_tier(
+                &member.model,
+                None,
+            ))
+            .to_string()
+        });
+        Self {
+            harness: member.harness.clone(),
+            model: member.model.clone(),
+            model_tier,
+            provider: member.provider.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TeamSlot {
     Supervisor,
@@ -1478,6 +1509,92 @@ impl OrchestratorTeam {
         } else {
             "supervisor only · Enter to add implementer/reviewer".into()
         }
+    }
+}
+
+fn team_config_from_state(team: &OrchestratorTeam) -> team_config::TeamConfig {
+    team_config::TeamConfig {
+        supervisor: team.supervisor.as_ref().map(Into::into),
+        implementer: team.implementer.as_ref().map(Into::into),
+        reviewer: team.reviewer.as_ref().map(Into::into),
+    }
+}
+
+fn state_team_from_config(config: &team_config::TeamConfig) -> OrchestratorTeam {
+    OrchestratorTeam {
+        supervisor: config.supervisor.as_ref().map(Into::into),
+        implementer: config.implementer.as_ref().map(Into::into),
+        reviewer: config.reviewer.as_ref().map(Into::into),
+    }
+}
+
+/// Cheap change detector for the two roster files, so the TUI can hot-reload an
+/// external edit without a notify dependency and without re-reading every tick.
+fn team_file_fingerprint(dir: &Path) -> String {
+    fn stamp(path: Option<PathBuf>) -> String {
+        let Some(path) = path else {
+            return "none".into();
+        };
+        match std::fs::metadata(&path) {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|age| age.as_nanos())
+                    .unwrap_or(0);
+                format!("{}:{mtime}:{}", path.display(), meta.len())
+            }
+            Err(_) => format!("{}:missing", path.display()),
+        }
+    }
+    format!(
+        "{}|{}",
+        stamp(team_config::user_team_path()),
+        stamp(Some(team_config::workspace_team_path(dir)))
+    )
+}
+
+/// `$VISUAL`, then `$EDITOR`, then `vi`. No shell expansion: the value is split
+/// on whitespace so `EDITOR="code --wait"` works and nothing is interpreted.
+fn resolve_editor() -> Option<(String, Vec<String>)> {
+    let configured = std::env::var("VISUAL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        });
+    match configured {
+        Some(value) => split_editor_command(&value),
+        None => Some(("vi".to_string(), Vec::new())),
+    }
+}
+
+fn split_editor_command(value: &str) -> Option<(String, Vec<String>)> {
+    let mut parts = value.split_whitespace().map(str::to_string);
+    let program = parts.next()?;
+    Some((program, parts.collect()))
+}
+
+#[cfg(test)]
+mod editor_command_tests {
+    use super::split_editor_command;
+
+    #[test]
+    fn splits_program_and_flags_without_a_shell() {
+        let (program, args) = split_editor_command("code --wait").unwrap();
+        assert_eq!(program, "code");
+        assert_eq!(args, vec!["--wait".to_string()]);
+        let (program, args) = split_editor_command("nvim").unwrap();
+        assert_eq!(program, "nvim");
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn blank_editor_is_not_a_command() {
+        assert!(split_editor_command("   ").is_none());
     }
 }
 
@@ -2020,6 +2137,10 @@ struct TuiState {
     role: String,
     role_models: HashMap<String, RoleBinding>,
     orchestrator_team: OrchestratorTeam,
+    /// Fingerprint of the roster files last read/written, for hot reload.
+    team_fingerprint: String,
+    /// A workspace `team.toml` exists but the workspace is untrusted.
+    team_ignored_untrusted: bool,
     harness: String,
     provider: Option<String>,
     base_url: Option<String>,
@@ -2056,6 +2177,8 @@ struct TuiState {
     auth_hub: AuthHub,
     branches: Vec<SavedBranch>,
     pending_foreground: Option<PendingForegroundAction>,
+    /// `/team edit` target: suspend, run $EDITOR, reload on return.
+    pending_team_edit: Option<PathBuf>,
     hit_map: UiHitMap,
     session_index: SessionIndex,
     mcp_rx: Option<Receiver<McpProbeMsg>>,
@@ -2315,7 +2438,32 @@ impl TuiState {
             .map(|a| a.freehand)
             .unwrap_or(FreehandMode::Off);
         let role_models = prefs.role_models.clone();
-        let orchestrator_team = prefs.orchestrator_team.clone();
+        // The roster lives in diffable TOML (`<workspace>/.morpheus/team.toml`,
+        // then `~/.config/morpheus/team.toml`). Migrate the old prefs copy once,
+        // then treat the file as the only source of truth.
+        let prefs_team = prefs.orchestrator_team.clone();
+        let mut team_load_error = None;
+        let team_load = if cfg!(test) {
+            team_config::TeamLoad {
+                config: team_config_from_state(&prefs_team),
+                workspace_ignored_untrusted: false,
+            }
+        } else {
+            if prefs_team.configured_count() > 0 {
+                let user_file_exists =
+                    team_config::user_team_path().is_some_and(|path| path.is_file());
+                if !user_file_exists {
+                    let _ = team_config::save_user(&team_config_from_state(&prefs_team));
+                }
+            }
+            team_config::load(&app.dir).unwrap_or_else(|error| {
+                team_load_error = Some(error.to_string());
+                team_config::TeamLoad::default()
+            })
+        };
+        let orchestrator_team = state_team_from_config(&team_load.config);
+        let team_ignored_untrusted = team_load.workspace_ignored_untrusted;
+        let team_fingerprint = team_file_fingerprint(&app.dir);
         let (meta_tx, meta_rx) = mpsc::channel();
         let mut state = Self {
             dir: app.dir.clone(),
@@ -2328,6 +2476,8 @@ impl TuiState {
             role,
             role_models,
             orchestrator_team,
+            team_fingerprint,
+            team_ignored_untrusted,
             harness: spec.name.to_string(),
             provider,
             base_url,
@@ -2364,6 +2514,7 @@ impl TuiState {
             auth_hub: AuthHub::new(),
             branches: Vec::new(),
             pending_foreground: None,
+            pending_team_edit: None,
             hit_map: UiHitMap::default(),
             session_index,
             mcp_rx: None,
@@ -2448,6 +2599,23 @@ impl TuiState {
             state.provider.clone(),
             state.dir.clone(),
         );
+        if let Some(error) = team_load_error {
+            state.push_system(
+                "orchestrator team",
+                format!("roster file ignored: {error}"),
+                SystemTone::Warning,
+            );
+        }
+        if state.team_ignored_untrusted {
+            state.push_system(
+                "orchestrator team",
+                format!(
+                    "{} is not read until this workspace is trusted · run `morpheus trust`",
+                    team_config::workspace_team_path(&state.dir).display()
+                ),
+                SystemTone::Warning,
+            );
+        }
         // Bring the tab's persisted conversation back into the viewport on
         // launch, so `/tree` shows the same history the transcript already has
         // instead of starting at the launch point.
@@ -3342,7 +3510,8 @@ impl TuiState {
             provider: self.provider.clone(),
             role: Some(self.role.clone()),
             role_models: self.role_models.clone(),
-            orchestrator_team: self.orchestrator_team.clone(),
+            // The roster is file-backed (team.toml); never duplicate it here.
+            orchestrator_team: OrchestratorTeam::default(),
             dir_profiles: self.dir_profiles.clone(),
             theme: Some(self.palette.name.clone()),
             freehand: self.freehand_override.map(|fh| fh == FreehandMode::On),
@@ -3356,6 +3525,56 @@ impl TuiState {
             thinking: self.thinking_level.clone(),
         };
         prefs.save();
+    }
+
+    /// Write roster edits to the file that owns them (a trusted workspace file
+    /// if one exists, otherwise the user file) and refresh the change detector
+    /// so the hot-reload poll does not bounce our own write back as external.
+    fn persist_team(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let config = team_config_from_state(&self.orchestrator_team);
+        match team_config::save(&self.dir, &config) {
+            Ok(_) => {
+                self.team_fingerprint = team_file_fingerprint(&self.dir);
+            }
+            Err(error) => {
+                self.push_system(
+                    "orchestrator team",
+                    format!("could not save roster: {error}"),
+                    SystemTone::Warning,
+                );
+            }
+        }
+    }
+
+    /// Reload `team.toml` when it changed on disk (external editor, `git
+    /// checkout`, or the CLI). Returns true when the UI should redraw.
+    fn poll_team_file(&mut self) -> bool {
+        if cfg!(test) {
+            return false;
+        }
+        let fingerprint = team_file_fingerprint(&self.dir);
+        if fingerprint == self.team_fingerprint {
+            return false;
+        }
+        self.team_fingerprint = fingerprint;
+        match team_config::load(&self.dir) {
+            Ok(load) => {
+                self.orchestrator_team = state_team_from_config(&load.config);
+                self.team_ignored_untrusted = load.workspace_ignored_untrusted;
+                self.push_system("orchestrator team", "team.toml reloaded", SystemTone::Accent);
+            }
+            Err(error) => {
+                self.push_system(
+                    "orchestrator team",
+                    format!("roster file ignored: {error}"),
+                    SystemTone::Warning,
+                );
+            }
+        }
+        true
     }
 
     /// Apply a posture change, persist it, and respawn the warm ACP session so
@@ -3985,6 +4204,7 @@ impl TuiState {
         if slot == TeamSlot::Supervisor && self.role == "orchestrator" {
             self.apply_role_binding(&binding);
         }
+        self.persist_team();
         self.save_prefs();
         let mut modal = self.team_modal.take().unwrap_or_else(TeamModal::open);
         modal.selected = slot.index();
@@ -6013,10 +6233,37 @@ impl TuiState {
                     self.push_system(
                         "orchestrator team",
                         format!(
-                            "supervisor   {sup}\nimplementer  {imp}\nreviewer     {rev}\n\nOpen interactive UI:               /team\nSet a slot to your current model:  /team <supervisor|implementer|reviewer>\nOr set explicitly:                 /team implementer reasonix/deepseek-flash\nClear a slot:                      /team <slot> clear"
+                            "supervisor   {sup}\nimplementer  {imp}\nreviewer     {rev}\n\nOpen interactive UI:               /team\nSet a slot to your current model:  /team <supervisor|implementer|reviewer>\nOr set explicitly:                 /team implementer reasonix/deepseek-flash\nClear a slot:                      /team <slot> clear\nEdit raw roster (diffable TOML):   /team edit"
                         ),
                         SystemTone::Accent,
                     );
+                    return;
+                }
+                if slot_arg == "edit" {
+                    match team_config::save_target(&self.dir) {
+                        Ok(path) => {
+                            self.persist_team();
+                            if path.is_file() {
+                                self.pending_team_edit = Some(path);
+                                self.push_system(
+                                    "orchestrator team",
+                                    "opening roster in $EDITOR · save and quit to reload",
+                                    SystemTone::Accent,
+                                );
+                            } else {
+                                self.push_system(
+                                    "orchestrator team",
+                                    format!("roster file was not created at {}", path.display()),
+                                    SystemTone::Warning,
+                                );
+                            }
+                        }
+                        Err(error) => self.push_system(
+                            "orchestrator team",
+                            format!("could not locate a roster file: {error}"),
+                            SystemTone::Warning,
+                        ),
+                    }
                     return;
                 }
                 if slot_arg == "clear" {
@@ -6024,21 +6271,25 @@ impl TuiState {
                     match target {
                         Some("supervisor" | "orchestrator") => {
                             self.orchestrator_team.supervisor = None;
+                            self.persist_team();
                             self.save_prefs();
                             self.push_system("orchestrator team", "cleared supervisor slot", SystemTone::Success);
                         }
                         Some("implementer") => {
                             self.orchestrator_team.implementer = None;
+                            self.persist_team();
                             self.save_prefs();
                             self.push_system("orchestrator team", "cleared implementer slot", SystemTone::Success);
                         }
                         Some("reviewer") => {
                             self.orchestrator_team.reviewer = None;
+                            self.persist_team();
                             self.save_prefs();
                             self.push_system("orchestrator team", "cleared reviewer slot", SystemTone::Success);
                         }
                         None | Some("all") => {
                             self.orchestrator_team = OrchestratorTeam::default();
+                            self.persist_team();
                             self.save_prefs();
                             self.push_system("orchestrator team", "cleared all team slots", SystemTone::Success);
                         }
@@ -6067,6 +6318,7 @@ impl TuiState {
                 };
                 if matches!(rest.get(1).copied(), Some("clear" | "unset" | "none")) {
                     self.orchestrator_team.set(slot_enum, None);
+                    self.persist_team();
                     self.save_prefs();
                     self.push_system(
                         "orchestrator team updated",
@@ -6103,6 +6355,7 @@ impl TuiState {
                 if slot_enum == TeamSlot::Supervisor && self.role == "orchestrator" {
                     self.apply_role_binding(&binding);
                 }
+                self.persist_team();
                 self.save_prefs();
                 self.push_system(
                     "orchestrator team updated",
@@ -8511,6 +8764,61 @@ pub fn run(
             dirty = true;
         }
 
+        if let Some(path) = state.pending_team_edit.take() {
+            if let Some((program, mut args)) = resolve_editor() {
+                args.push(path.display().to_string());
+                let banner = format!("editing {} · save and quit to reload", path.display());
+                match run_foreground_command(
+                    &mut terminal,
+                    &program,
+                    &args,
+                    &state.dir,
+                    enhanced_keys,
+                    active_mouse_capture,
+                    Some(&banner),
+                ) {
+                    Ok((message, ok)) => {
+                        if !ok {
+                            state.push_system("orchestrator team", message, SystemTone::Warning);
+                        }
+                        match team_config::load(&state.dir) {
+                            Ok(load) => {
+                                state.orchestrator_team = state_team_from_config(&load.config);
+                                state.team_ignored_untrusted = load.workspace_ignored_untrusted;
+                                state.team_fingerprint = team_file_fingerprint(&state.dir);
+                                if ok {
+                                    state.push_system(
+                                        "orchestrator team",
+                                        "team.toml reloaded",
+                                        SystemTone::Accent,
+                                    );
+                                }
+                            }
+                            Err(error) => state.push_system(
+                                "orchestrator team",
+                                format!(
+                                    "roster not reloaded: {error} · fix the file and run /team edit again"
+                                ),
+                                SystemTone::Warning,
+                            ),
+                        }
+                    }
+                    Err(error) => state.push_system(
+                        "orchestrator team",
+                        format!("could not launch {program}: {error}"),
+                        SystemTone::Warning,
+                    ),
+                }
+            } else {
+                state.push_system(
+                    "orchestrator team",
+                    "no editor found: set $VISUAL or $EDITOR",
+                    SystemTone::Warning,
+                );
+            }
+            dirty = true;
+        }
+
         let was_busy = state.is_busy();
         if state.poll_worker() {
             // Turn completion or approval card renders immediately; burst
@@ -8522,6 +8830,9 @@ pub fn run(
             }
         }
         if state.poll_meta() {
+            dirty = true;
+        }
+        if state.poll_team_file() {
             dirty = true;
         }
         if state.poll_auth_hub() {
@@ -16158,6 +16469,7 @@ fn execute_team_modal_action(state: &mut TuiState, action: TeamAction) {
             if slot == TeamSlot::Supervisor && state.role == "orchestrator" {
                 state.apply_role_binding(&binding);
             }
+            state.persist_team();
             state.save_prefs();
             if let Some(m) = state.team_modal.as_mut() {
                 m.status_line = Some((format!("{} -> {label} (current)", slot.name()), true));
@@ -16165,6 +16477,7 @@ fn execute_team_modal_action(state: &mut TuiState, action: TeamAction) {
         }
         TeamAction::ClearSlot => {
             state.orchestrator_team.set(slot, None);
+            state.persist_team();
             state.save_prefs();
             if let Some(m) = state.team_modal.as_mut() {
                 m.status_line = Some((format!("cleared {} slot", slot.name()), true));
