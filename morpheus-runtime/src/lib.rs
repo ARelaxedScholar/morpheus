@@ -29,6 +29,7 @@ pub mod profiles;
 pub mod providers;
 pub mod sessions;
 pub mod skills;
+pub mod team;
 pub mod trust;
 pub mod tools;
 
@@ -56,6 +57,12 @@ pub use git_safety::{
 };
 pub use handoff::{HandoffMessage, HandoffPacket};
 pub use skills::{Skill, SkillRegistry};
+pub use team::{
+    load as load_team, promote_to_workspace as promote_team_to_workspace, save as save_team,
+    save_target as team_save_target, save_user as save_user_team, save_workspace as
+    save_workspace_team, user_team_path, workspace_team_path, TeamConfig, TeamLoad, TeamMember,
+    TeamSlot, TEAM_FILE_NAME,
+};
 pub use trust::{is_workspace_trusted, trust_workspace, trusted_workspaces, untrust_workspace};
 pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
 pub use instructions::{
