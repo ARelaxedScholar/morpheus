@@ -1914,8 +1914,29 @@ fn run_builtin(
     ribbon: &str,
     spec: &RunSpec,
 ) -> Result<i32, CliError> {
-    let provider_name = spec.provider.clone().unwrap_or_else(|| ctx.provider.clone());
-    let config = ProviderConfig::resolve(&provider_name, spec.base_url.as_deref())?;
+    let routed = morpheus_runtime::models::discover_models_for_harness_in(
+        "morpheus",
+        Some(engine.workspace()),
+    )
+    .into_iter()
+    .find(|model| model.id == ctx.model);
+    let provider_name = spec
+        .provider
+        .clone()
+        .or_else(|| routed.as_ref().and_then(|model| model.provider.clone()))
+        .unwrap_or_else(|| ctx.provider.clone());
+    let base_url = spec
+        .base_url
+        .clone()
+        .or_else(|| routed.as_ref().and_then(|model| model.base_url.clone()));
+    let mut config = ProviderConfig::resolve(&provider_name, base_url.as_deref())?;
+    if let Some(env) = routed
+        .as_ref()
+        .and_then(|model| model.api_key_env.as_deref())
+        .filter(|env| !env.trim().is_empty())
+    {
+        config.api_key_env = env.trim().to_string();
+    }
     let mut builtin_ctx = ctx.clone();
     builtin_ctx.provider = config.name.clone();
     builtin_ctx.harness = "morpheus".into();

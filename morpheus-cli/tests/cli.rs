@@ -4,7 +4,7 @@
 //! are gated previews or typed refusals, and verification is deterministic.
 
 use serde_json::Value;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1737,6 +1737,101 @@ fn models_add_persists_a_custom_endpoint_and_key_env() {
     assert_eq!(model["api_key_env"], "API_KEY_UNSLOTH");
     assert_eq!(model["available"], true);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn builtin_run_uses_a_model_specific_base_url() {
+    use std::net::TcpListener;
+
+    fn drain_request(stream: &mut std::net::TcpStream) -> bool {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            if let Some(header_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= header_end + 4 + length {
+                    break;
+                }
+            }
+        }
+        !buf.is_empty()
+    }
+
+    let dir = temp_dir("local-model-route");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        // Availability probing may open a bare TCP connection first; answer
+        // only the real HTTP request and keep listening until it arrives.
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            if !drain_request(&mut stream) {
+                continue;
+            }
+            let body = concat!(
+                "data: {\"id\":\"local-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"local-test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"local ok\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"local-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"local-test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(response.as_bytes());
+            break;
+        }
+    });
+
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus/models.toml"),
+        format!(
+            r#"
+[[models]]
+id = "local-test"
+provider = "custom"
+label = "Local Test"
+base_url = "http://{addr}/v1"
+api_key_env = "LOCAL_TEST_KEY"
+"#
+        ),
+    )
+    .unwrap();
+
+    let output = run(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "free",
+            "--harness",
+            "morpheus",
+            "--model",
+            "local-test",
+            "hi",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout(&output).contains("local ok"), "{}", stdout(&output));
+    server.join().ok();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
