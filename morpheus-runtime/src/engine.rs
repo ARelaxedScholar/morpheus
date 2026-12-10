@@ -14,12 +14,16 @@ use crate::mcp::{McpManager, McpRegistry};
 use crate::memory::{Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
 use crate::plugins::{discover_plugins_for_profile, notify_hooks, PluginKind, PluginManifest};
 use crate::profiles::{self, RoleProfile};
+use crate::skills::SkillRegistry;
 use morpheus_core::{
     DefaultGrantPolicy, DefaultSightPolicy, Grant, GrantPolicy, MarkState, ModelTier,
     RefusalReason, ShapedMetrics, SightDecision, SightPolicy,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+type InstructionsCache = Arc<Mutex<Option<(bool, Option<String>)>>>;
 
 /// One Morpheus workspace. Layout:
 ///
@@ -43,6 +47,8 @@ pub struct MorpheusEngine {
     profiles: Vec<RoleProfile>,
     plugins: Vec<PluginManifest>,
     mcp: McpManager,
+    skills_cache: Arc<OnceLock<SkillRegistry>>,
+    instructions_cache: InstructionsCache,
 }
 
 impl MorpheusEngine {
@@ -170,6 +176,8 @@ impl MorpheusEngine {
             profiles,
             plugins,
             mcp,
+            skills_cache: Arc::new(OnceLock::new()),
+            instructions_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -198,7 +206,36 @@ impl MorpheusEngine {
             profiles: self.profiles.clone(),
             plugins: self.plugins.clone(),
             mcp: self.mcp.clone(),
+            skills_cache: Arc::clone(&self.skills_cache),
+            instructions_cache: Arc::clone(&self.instructions_cache),
         })
+    }
+
+    /// Cached cross-harness skill registry for this workspace (lazy-populated
+    /// once per engine and shared across turns and forked child tabs).
+    pub fn skills(&self) -> SkillRegistry {
+        self.skills_cache
+            .get_or_init(|| SkillRegistry::discover_for(Some(&self.workspace)))
+            .clone()
+    }
+
+    /// Cached workspace project instructions block, keyed by trust posture so
+    /// trusting/untrusting a workspace immediately takes effect while avoiding
+    /// per-turn disk reads and SHA-256 hashing.
+    pub fn project_instructions_block(&self) -> Option<String> {
+        let trusted = crate::trust::is_workspace_trusted(&self.workspace);
+        let mut guard = self
+            .instructions_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_trusted, ref block)) = *guard {
+            if cached_trusted == trusted {
+                return block.clone();
+            }
+        }
+        let block = crate::instructions::render_project_instructions_block(&self.workspace, trusted);
+        *guard = Some((trusted, block.clone()));
+        block
     }
 
     pub fn workspace(&self) -> &Path {

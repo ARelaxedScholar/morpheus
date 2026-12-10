@@ -244,15 +244,29 @@ fn write_tool() -> ToolDefinition {
 fn edit_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "edit",
-        "Replace exactly one occurrence of old_string with new_string in a workspace file. Fails if the match is absent or ambiguous.",
+        "Atomically replace exact text in a workspace file. Supply either (old_string, new_string) for one edit, or `edits` (an array of {old_string, new_string} pairs) to apply multiple disjoint edits in a single round-trip. Fails without modifying the file if any match is absent, ambiguous, or overlapping.",
         json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Workspace-relative file path."},
-                "old_string": {"type": "string", "description": "Exact text to replace; must occur exactly once."},
-                "new_string": {"type": "string", "description": "Replacement text."}
+                "old_string": {"type": "string", "description": "Exact text to replace (single-edit mode); must occur exactly once."},
+                "new_string": {"type": "string", "description": "Replacement text (single-edit mode)."},
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Batch of disjoint {old_string, new_string} replacements located against the original file before writing.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_string": {"type": "string"},
+                            "new_string": {"type": "string"}
+                        },
+                        "required": ["old_string", "new_string"],
+                        "additionalProperties": false
+                    }
+                }
             },
-            "required": ["path", "old_string", "new_string"],
+            "required": ["path"],
             "additionalProperties": false
         }),
     )
@@ -1098,40 +1112,107 @@ impl<'a> ToolExecutor<'a> {
     fn edit(&self, input: &Value) -> Result<(String, bool)> {
         let path = self.resolve(required_str(input, "path")?)?;
         self.reject_symlink_target(&path)?;
-        let old = required_str(input, "old_string")?;
-        let new = required_str(input, "new_string")?;
-        if old.is_empty() {
-            return Err(RuntimeError::Tool("old_string must not be empty".into()));
-        }
-        let text = std::fs::read_to_string(&path)?;
-        let Some(first_pos) = text.find(old) else {
-            return Err(RuntimeError::Tool(format!(
-                "old_string not found in {}",
-                display_relative(&self.root, &path)
-            )));
+        let rel = display_relative(&self.root, &path);
+
+        let pairs: Vec<(&str, &str)> = if let Some(edits_val) = input.get("edits") {
+            let arr = edits_val
+                .as_array()
+                .ok_or_else(|| RuntimeError::Tool("`edits` must be an array".into()))?;
+            if arr.is_empty() {
+                return Err(RuntimeError::Tool("`edits` must not be empty".into()));
+            }
+            if arr.len() > 128 {
+                return Err(RuntimeError::Tool(
+                    "`edits` exceeds maximum of 128 items per call".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let old = item
+                    .get("old_string")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RuntimeError::Tool(format!("edits[{idx}].old_string must be a string"))
+                    })?;
+                let new = item
+                    .get("new_string")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RuntimeError::Tool(format!("edits[{idx}].new_string must be a string"))
+                    })?;
+                if old.is_empty() {
+                    return Err(RuntimeError::Tool(format!(
+                        "edits[{idx}].old_string must not be empty"
+                    )));
+                }
+                out.push((old, new));
+            }
+            out
+        } else {
+            let old = required_str(input, "old_string")?;
+            let new = required_str(input, "new_string")?;
+            if old.is_empty() {
+                return Err(RuntimeError::Tool("old_string must not be empty".into()));
+            }
+            vec![(old, new)]
         };
-        let rest_start = first_pos + old.len();
-        if text[rest_start..].contains(old) {
-            let matches = 1 + text[rest_start..].matches(old).count();
-            return Err(RuntimeError::Tool(format!(
-                "old_string occurs {matches} times in {}; make the match unique",
-                display_relative(&self.root, &path)
-            )));
+
+        let text = std::fs::read_to_string(&path)?;
+        // Locate every edit against the original text first so any missing,
+        // ambiguous, or overlapping edit fails atomically with zero writes.
+        let mut spans: Vec<(usize, usize, &str, usize)> = Vec::with_capacity(pairs.len());
+        for (idx, &(old, new)) in pairs.iter().enumerate() {
+            let Some(first_pos) = text.find(old) else {
+                return Err(RuntimeError::Tool(format!(
+                    "edit #{}: old_string not found in {rel}",
+                    idx + 1
+                )));
+            };
+            let end_pos = first_pos + old.len();
+            if text[end_pos..].contains(old) {
+                let matches = 1 + text[end_pos..].matches(old).count();
+                return Err(RuntimeError::Tool(format!(
+                    "edit #{}: old_string occurs {matches} times in {rel}; make the match unique",
+                    idx + 1
+                )));
+            }
+            spans.push((first_pos, end_pos, new, idx + 1));
         }
-        let mut updated = String::with_capacity(text.len() - old.len() + new.len());
-        updated.push_str(&text[..first_pos]);
-        updated.push_str(new);
-        updated.push_str(&text[rest_start..]);
+
+        spans.sort_by_key(|&(start, end, _, _)| (start, end));
+        for pair in spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(RuntimeError::Tool(format!(
+                    "edits #{} and #{} overlap in {rel}; combine overlapping edits into one",
+                    pair[0].3, pair[1].3
+                )));
+            }
+        }
+
+        let mut updated = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        for &(start, end, replacement, _) in &spans {
+            updated.push_str(&text[cursor..start]);
+            updated.push_str(replacement);
+            cursor = end;
+        }
+        updated.push_str(&text[cursor..]);
         std::fs::write(&path, updated.as_bytes())?;
-        Ok((
+        let summary = if spans.len() == 1 {
             format!(
-                "edited {} ({} bytes, sha256:{})",
-                display_relative(&self.root, &path),
+                "edited {rel} ({} bytes, sha256:{})",
                 updated.len(),
                 sha256_hex(updated.as_bytes())
-            ),
-            false,
-        ))
+            )
+        } else {
+            format!(
+                "edited {rel} ({} replacements, {} bytes, sha256:{})",
+                spans.len(),
+                updated.len(),
+                sha256_hex(updated.as_bytes())
+            )
+        };
+        Ok((summary, false))
     }
 
     fn bash(&self, input: &Value) -> Result<(String, bool)> {
@@ -2562,6 +2643,90 @@ mod tests {
             assert!(nested.is_error);
             assert!(nested.content.contains("nested dispatch is not allowed"));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_multi_edit_applies_all_or_rolls_back_cleanly() {
+        let dir = crate::test_support::temp_dir("tools-multi-edit");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let tools = active_tools(
+            grant(0b11, 10),
+            axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
+        );
+        let executor = ToolExecutor::new(&dir, &memory, tools);
+
+        let file = dir.join("sample.rs");
+        let initial = "fn alpha() -> i32 { 1 }\nfn beta() -> i32 { 2 }\nfn gamma() -> i32 { 3 }\n";
+        std::fs::write(&file, initial).unwrap();
+
+        // 1) Out-of-order disjoint multi-edit succeeds atomically in one call.
+        let ok = executor.execute(&ToolCall::new(
+            "e1",
+            "edit",
+            json!({
+                "path": "sample.rs",
+                "edits": [
+                    {"old_string": "fn gamma() -> i32 { 3 }", "new_string": "fn gamma() -> i32 { 30 }"},
+                    {"old_string": "fn alpha() -> i32 { 1 }", "new_string": "fn alpha() -> i32 { 10 }"}
+                ]
+            }),
+        ));
+        assert!(!ok.is_error, "{}", ok.content);
+        assert!(ok.content.contains("2 replacements"));
+        let after_ok = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            after_ok,
+            "fn alpha() -> i32 { 10 }\nfn beta() -> i32 { 2 }\nfn gamma() -> i32 { 30 }\n"
+        );
+
+        // 2) Missing second target aborts without writing first edit.
+        let missing = executor.execute(&ToolCall::new(
+            "e2",
+            "edit",
+            json!({
+                "path": "sample.rs",
+                "edits": [
+                    {"old_string": "fn beta() -> i32 { 2 }", "new_string": "fn beta() -> i32 { 20 }"},
+                    {"old_string": "fn nonexistent()", "new_string": "fn nope()"}
+                ]
+            }),
+        ));
+        assert!(missing.is_error);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), after_ok);
+
+        // 3) Overlapping targets abort without modifying file.
+        let overlap = executor.execute(&ToolCall::new(
+            "e3",
+            "edit",
+            json!({
+                "path": "sample.rs",
+                "edits": [
+                    {"old_string": "fn beta() -> i32", "new_string": "fn b() -> i32"},
+                    {"old_string": "-> i32 { 2 }", "new_string": "-> u32 { 2 }"}
+                ]
+            }),
+        ));
+        assert!(overlap.is_error);
+        assert!(overlap.content.contains("overlap"), "{}", overlap.content);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), after_ok);
+
+        // 4) Ambiguous target aborts without modifying file.
+        let dup = executor.execute(&ToolCall::new(
+            "e4",
+            "edit",
+            json!({
+                "path": "sample.rs",
+                "edits": [
+                    {"old_string": "fn beta() -> i32 { 2 }", "new_string": "fn beta() -> i32 { 22 }"},
+                    {"old_string": "-> i32", "new_string": "-> i64"}
+                ]
+            }),
+        ));
+        assert!(dup.is_error);
+        assert!(dup.content.contains("occurs 3 times"), "{}", dup.content);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), after_ok);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

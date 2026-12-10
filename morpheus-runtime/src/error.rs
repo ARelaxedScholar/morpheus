@@ -70,6 +70,9 @@ pub enum RuntimeError {
 
     #[error("integrity check failed: {0}")]
     Integrity(String),
+
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl RuntimeError {

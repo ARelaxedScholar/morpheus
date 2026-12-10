@@ -19,7 +19,6 @@ use crate::ledger::{ElidedRef, LedgerRow, ShapeAccounting};
 use crate::memory::MemoryStore;
 use crate::plugins::{PluginFilterChain, PluginKind};
 use crate::profiles::{RoleProfile, PROMPT_SECTIONS};
-use crate::skills::SkillRegistry;
 use crate::providers::{
     decode_base64, ContentBlock, HttpProvider, ImagePart, Message, MessageRole, Provider,
     ProviderConfig, ProviderRequest,
@@ -34,7 +33,14 @@ use morpheus_core::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[inline]
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
 
 /// Default cap on provider output tokens per turn.
 ///
@@ -150,6 +156,10 @@ pub struct BuiltinLoopRequest<'a> {
     pub temperature: Option<f32>,
     /// Bounded orchestrator delegation targets. Empty for every other role.
     pub dispatch: Option<DispatchConfig>,
+    /// Optional cooperative cancellation flag checked between turns, between
+    /// streamed provider chunks, before tool batches, and inside in-process
+    /// subagent dispatches.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> BuiltinLoopRequest<'a> {
@@ -172,6 +182,7 @@ impl<'a> BuiltinLoopRequest<'a> {
             max_output_tokens,
             temperature: None,
             dispatch: None,
+            cancel: None,
         }
     }
 
@@ -192,6 +203,13 @@ impl<'a> BuiltinLoopRequest<'a> {
     /// Give the orchestrator a bounded set of team roles it may dispatch.
     pub fn with_dispatch(mut self, dispatch: Option<DispatchConfig>) -> Self {
         self.dispatch = dispatch;
+        self
+    }
+
+    /// Attach a cooperative cancellation flag that aborts the loop with
+    /// [`RuntimeError::Cancelled`].
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 }
@@ -628,6 +646,7 @@ struct LoopState<'a> {
     last_prefix_bytes: u64,
     last_prefix_tokens: u64,
     last_tools_bytes: u64,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> LoopState<'a> {
@@ -663,9 +682,7 @@ impl<'a> LoopState<'a> {
             &mcp_tools,
         );
         let workspace = engine.workspace().display().to_string();
-        let trusted = crate::trust::is_workspace_trusted(engine.workspace());
-        let project_instructions =
-            crate::instructions::render_project_instructions_block(engine.workspace(), trusted);
+        let project_instructions = engine.project_instructions_block();
         let full_system = full_system_prompt(
             request.role,
             request.grant,
@@ -685,6 +702,7 @@ impl<'a> LoopState<'a> {
             .as_ref()
             .map(|d| d.tab.clone())
             .unwrap_or_else(|| engine.tab().to_string());
+        let dispatch_cancel = request.cancel.clone();
         let mut executor = ToolExecutor::new(engine.workspace(), engine.memory(), active.clone())
             .with_plugin_tools(plugins.clone())
             .with_dispatch(request.dispatch.clone())
@@ -696,9 +714,10 @@ impl<'a> LoopState<'a> {
                     target,
                     delegated_task,
                     timeout_ms,
+                    dispatch_cancel.clone(),
                 )
             })
-            .with_skills(SkillRegistry::discover_for(Some(engine.workspace())))
+            .with_skills(engine.skills())
             .with_mcp(engine.mcp().clone());
         if has_filters {
             executor = executor.with_filter(PluginFilterChain::from_manifests(
@@ -754,6 +773,7 @@ impl<'a> LoopState<'a> {
             last_prefix_bytes: 0,
             last_prefix_tokens: 0,
             last_tools_bytes: 0,
+            cancel: request.cancel,
         })
     }
 
@@ -889,6 +909,9 @@ pub fn run_builtin_loop(
     let mut consecutive_truncations: u32 = 0;
 
     loop {
+        if is_cancelled(state.cancel.as_ref()) {
+            return Err(RuntimeError::Cancelled);
+        }
         let turn = state.turns + 1;
         sink.emit(&BuiltinEvent::TurnStarted {
             turn,
@@ -964,12 +987,19 @@ pub fn run_builtin_loop(
             remaining_fuel: state.remaining_fuel,
         });
 
-        let response = provider.complete_streaming(&plan.request, &mut |delta| {
-            sink.emit(&BuiltinEvent::AssistantDelta {
-                turn,
-                text: delta.to_string(),
-            });
-        })?;
+        let response = provider.complete_streaming_cancellable(
+            &plan.request,
+            state.cancel.as_deref(),
+            &mut |delta| {
+                sink.emit(&BuiltinEvent::AssistantDelta {
+                    turn,
+                    text: delta.to_string(),
+                });
+            },
+        )?;
+        if is_cancelled(state.cancel.as_ref()) {
+            return Err(RuntimeError::Cancelled);
+        }
         // The request's Arc references are the only thing keeping the history
         // shared; release them before appending tool results so the next turn
         // can mutate uniquely instead of deep-cloning.
@@ -1086,6 +1116,9 @@ pub fn run_builtin_loop(
         let calls = &response.tool_calls;
         let mut idx = 0usize;
         while idx < calls.len() {
+            if is_cancelled(state.cancel.as_ref()) {
+                return Err(RuntimeError::Cancelled);
+            }
             let run_end = if state.executor.is_parallel_safe(&calls[idx]) {
                 let mut end = idx + 1;
                 while end < calls.len() && state.executor.is_parallel_safe(&calls[end]) {
@@ -1217,7 +1250,11 @@ fn run_in_process_dispatch(
     target: &DispatchTarget,
     delegated_task: &str,
     timeout_ms: u64,
+    parent_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<InProcessDispatchResult> {
+    if is_cancelled(parent_cancel.as_ref()) {
+        return Err(RuntimeError::Cancelled);
+    }
     let child_tab = format!("{parent_tab}-{role_name}");
     let child_engine = parent_engine.fork_tab(child_tab)?;
     let child_profile = child_engine.profile(role_name)?.clone();
@@ -1252,40 +1289,63 @@ fn run_in_process_dispatch(
     let provider = HttpProvider::new(cfg)?;
     let task_owned = delegated_task.to_string();
     let role_owned = role_name.to_string();
+    let child_cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&child_cancel);
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name(format!("morpheus-inproc-{role_owned}"))
         .spawn(move || {
             let _depth_guard = enter_in_process_dispatch();
-            let request = BuiltinLoopRequest::new(&child_profile, ctx, grant, task_owned);
+            let request = BuiltinLoopRequest::new(&child_profile, ctx, grant, task_owned)
+                .with_cancel(worker_cancel);
             let mut sink = NoopSink;
             let outcome = run_builtin_loop(&child_engine, request, &provider, &mut sink);
             let _ = tx.send(outcome);
         })
         .map_err(|e| RuntimeError::Tool(format!("spawn in-process {role_name}: {e}")))?;
 
-    match rx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
-        Ok(Ok(run)) => Ok(InProcessDispatchResult {
-            status: "ok".into(),
-            output: run.final_text,
-            is_error: false,
-        }),
-        Ok(Err(err)) => Ok(InProcessDispatchResult {
-            status: "failed".into(),
-            output: err.to_string(),
-            is_error: true,
-        }),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(InProcessDispatchResult {
-            status: "timed_out".into(),
-            output: format!("in-process {role_name} timed out after {timeout_ms}ms"),
-            is_error: true,
-        }),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(InProcessDispatchResult {
-            status: "failed".into(),
-            output: format!("in-process {role_name} worker disconnected"),
-            is_error: true,
-        }),
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    const POLL_SLICE: Duration = Duration::from_millis(50);
+    loop {
+        if is_cancelled(parent_cancel.as_ref()) {
+            child_cancel.store(true, Ordering::SeqCst);
+            return Err(RuntimeError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            child_cancel.store(true, Ordering::SeqCst);
+            return Ok(InProcessDispatchResult {
+                status: "timed_out".into(),
+                output: format!("in-process {role_name} timed out after {timeout_ms}ms"),
+                is_error: true,
+            });
+        }
+        let wait = (deadline - now).min(POLL_SLICE);
+        match rx.recv_timeout(wait) {
+            Ok(Ok(run)) => {
+                return Ok(InProcessDispatchResult {
+                    status: "ok".into(),
+                    output: run.final_text,
+                    is_error: false,
+                });
+            }
+            Ok(Err(err)) => {
+                return Ok(InProcessDispatchResult {
+                    status: "failed".into(),
+                    output: err.to_string(),
+                    is_error: true,
+                });
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok(InProcessDispatchResult {
+                    status: "failed".into(),
+                    output: format!("in-process {role_name} worker disconnected"),
+                    is_error: true,
+                });
+            }
+        }
     }
 }
 
@@ -2143,6 +2203,93 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         assert!(!tool_results[3].2);
         assert_eq!(tool_results[4].1, "fresh-gamma");
         assert!(!tool_results[4].2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_flag_aborts_builtin_loop_before_and_mid_run() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("builtin-cancel");
+        let engine = MorpheusEngine::open(&dir, "test-host", "cancel").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_cancel_1", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        // 1) Pre-set cancel flag aborts immediately before any provider call.
+        let cancel_pre = Arc::new(AtomicBool::new(true));
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![ProviderResponse::final_text("should never run", 10, 5)],
+        );
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "hello")
+            .with_cancel(cancel_pre);
+        let mut sink = CollectingSink::default();
+        let err = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap_err();
+        assert!(matches!(err, RuntimeError::Cancelled), "got {err:?}");
+        assert_eq!(provider.call_count(), 0);
+
+        // 2) Cancel triggered mid-run prevents tool execution and turn 2.
+        struct CancelOnAssistantSink {
+            flag: Arc<AtomicBool>,
+        }
+        impl EventSink for CancelOnAssistantSink {
+            fn emit(&mut self, event: &BuiltinEvent) {
+                if matches!(event, BuiltinEvent::AssistantText { .. }) {
+                    self.flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let cancel_mid = Arc::new(AtomicBool::new(false));
+        let ctx2 = engine.context_for_role("req_cancel_2", "implementer").unwrap();
+        let provider2 = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse::tool_use(
+                    "running tool",
+                    vec![ToolCall::new(
+                        "c1",
+                        "write",
+                        json!({"path": "must_not_exist.txt", "content": "nope"}),
+                    )],
+                    10,
+                    5,
+                ),
+                ProviderResponse::final_text("turn 2 should never run", 10, 5),
+            ],
+        );
+        let req2 = BuiltinLoopRequest::new(&role, ctx2, grant, "hello")
+            .with_cancel(Arc::clone(&cancel_mid));
+        let mut sink2 = CancelOnAssistantSink { flag: cancel_mid };
+        let err2 = run_builtin_loop(&engine, req2, &provider2, &mut sink2).unwrap_err();
+        assert!(matches!(err2, RuntimeError::Cancelled), "got {err2:?}");
+        assert_eq!(provider2.call_count(), 1);
+        assert!(
+            !dir.join("must_not_exist.txt").exists(),
+            "cancelled turn must not execute pending tool batch"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_caches_skills_and_instructions_across_forked_tabs() {
+        let dir = crate::test_support::temp_dir("engine-caches");
+        let engine = MorpheusEngine::open(&dir, "test-host", "root").unwrap();
+        let forked = engine.fork_tab("child").unwrap();
+
+        // Populate cache on parent, observe identical cached values on fork.
+        let s1 = engine.skills();
+        let s2 = forked.skills();
+        assert_eq!(s1.len(), s2.len());
+        assert_eq!(
+            engine.project_instructions_block(),
+            forked.project_instructions_block()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

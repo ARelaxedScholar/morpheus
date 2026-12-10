@@ -20,8 +20,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+#[inline]
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
 
 /// Who authored a conversation message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +406,21 @@ pub trait Provider: Send + Sync {
         _on_delta: &mut dyn FnMut(&str),
     ) -> Result<ProviderResponse> {
         self.complete(request)
+    }
+
+    /// Complete a turn while forwarding assistant text deltas and checking an
+    /// optional cooperative cancellation flag before sending and between
+    /// streamed chunks.
+    fn complete_streaming_cancellable(
+        &self,
+        request: &ProviderRequest,
+        cancel: Option<&AtomicBool>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ProviderResponse> {
+        if is_cancelled(cancel) {
+            return Err(RuntimeError::Cancelled);
+        }
+        self.complete_streaming(request, on_delta)
     }
 }
 
@@ -814,9 +835,16 @@ impl HttpProvider {
     }
 
     fn post_json(&self, body: &Value) -> Result<Value> {
+        self.post_json_cancellable(body, None)
+    }
+
+    fn post_json_cancellable(&self, body: &Value, cancel: Option<&AtomicBool>) -> Result<Value> {
         let endpoint = self.config.endpoint();
         let total_attempts = self.max_retries.saturating_add(1);
         for attempt in 0..total_attempts {
+            if is_cancelled(cancel) {
+                return Err(RuntimeError::Cancelled);
+            }
             match self.post_json_once(&endpoint, body) {
                 Ok(value) => return Ok(value),
                 Err(err) => {
@@ -824,8 +852,8 @@ impl HttpProvider {
                         let delay = err
                             .retry_after
                             .unwrap_or_else(|| backoff_delay(self.retry_base_delay, attempt));
-                        if !delay.is_zero() {
-                            std::thread::sleep(delay);
+                        if !delay.is_zero() && !sleep_cancellable(delay, cancel) {
+                            return Err(RuntimeError::Cancelled);
                         }
                         continue;
                     }
@@ -843,6 +871,26 @@ impl HttpProvider {
             self.config.name
         )))
     }
+}
+
+/// Sleep for `delay`, waking every 25ms to observe `cancel`. Returns `false`
+/// if cancelled before the delay completed.
+fn sleep_cancellable(delay: Duration, cancel: Option<&AtomicBool>) -> bool {
+    let Some(flag) = cancel else {
+        std::thread::sleep(delay);
+        return true;
+    };
+    const SLICE: Duration = Duration::from_millis(25);
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        if flag.load(Ordering::Relaxed) {
+            return false;
+        }
+        let step = remaining.min(SLICE);
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+    !flag.load(Ordering::Relaxed)
 }
 
 struct HttpAttemptError {
@@ -876,6 +924,18 @@ impl Provider for HttpProvider {
         request: &ProviderRequest,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<ProviderResponse> {
+        self.complete_streaming_cancellable(request, None, on_delta)
+    }
+
+    fn complete_streaming_cancellable(
+        &self,
+        request: &ProviderRequest,
+        cancel: Option<&AtomicBool>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ProviderResponse> {
+        if is_cancelled(cancel) {
+            return Err(RuntimeError::Cancelled);
+        }
         let endpoint = self.config.endpoint();
         let body = match self.config.kind {
             ProviderKind::OpenAiCompatible => {
@@ -919,15 +979,33 @@ impl Provider for HttpProvider {
             }
             Err(error) => {
                 // A streaming request that never started is safe to retry as a
-                // normal completion.
+                // normal completion unless the caller already cancelled.
                 let _ = error;
-                return self.complete(request);
+                if is_cancelled(cancel) {
+                    return Err(RuntimeError::Cancelled);
+                }
+                return match self.config.kind {
+                    ProviderKind::OpenAiCompatible => {
+                        let body = openai_body(request);
+                        let value = self.post_json_cancellable(&body, cancel)?;
+                        parse_openai_response(&value)
+                    }
+                    ProviderKind::Anthropic => {
+                        let body = anthropic_body(request);
+                        let value = self.post_json_cancellable(&body, cancel)?;
+                        parse_anthropic_response(&value)
+                    }
+                };
             }
         };
         let reader = BufReader::new(response.into_reader());
         match self.config.kind {
-            ProviderKind::OpenAiCompatible => parse_openai_stream(reader, on_delta),
-            ProviderKind::Anthropic => parse_anthropic_stream(reader, on_delta),
+            ProviderKind::OpenAiCompatible => {
+                parse_openai_stream_cancellable(reader, cancel, on_delta)
+            }
+            ProviderKind::Anthropic => {
+                parse_anthropic_stream_cancellable(reader, cancel, on_delta)
+            }
         }
     }
 }
@@ -1133,20 +1211,28 @@ fn openai_body(request: &ProviderRequest) -> Value {
 }
 
 /// Iterate Server-Sent Events, calling `on_event(event_name, data)` for each
-/// complete event. Handles multi-line `data:` fields and a trailing event.
-fn read_sse_events<R: BufRead>(
+/// complete event. Handles multi-line `data:` fields and a trailing event,
+/// aborting immediately with [`RuntimeError::Cancelled`] when `cancel` is set.
+fn read_sse_events_cancellable<R: BufRead>(
     reader: R,
+    cancel: Option<&AtomicBool>,
     mut on_event: impl FnMut(Option<&str>, &str) -> Result<bool>,
 ) -> Result<()> {
     let mut event_name: Option<String> = None;
     let mut data = String::new();
     for line in reader.lines() {
+        if is_cancelled(cancel) {
+            return Err(RuntimeError::Cancelled);
+        }
         let line = line.map_err(|error| {
             RuntimeError::Provider(format!("read streaming response: {error}"))
         })?;
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
             if !data.is_empty() {
+                if is_cancelled(cancel) {
+                    return Err(RuntimeError::Cancelled);
+                }
                 let keep_going = on_event(event_name.take().as_deref(), &data)?;
                 data.clear();
                 if !keep_going {
@@ -1164,6 +1250,9 @@ fn read_sse_events<R: BufRead>(
             }
             data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
         }
+    }
+    if is_cancelled(cancel) {
+        return Err(RuntimeError::Cancelled);
     }
     if !data.is_empty() {
         let _ = on_event(event_name.as_deref(), &data)?;
@@ -1184,8 +1273,17 @@ fn tool_calls_from_stream(
         .collect()
 }
 
+#[cfg(test)]
 fn parse_openai_stream<R: BufRead>(
     reader: R,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<ProviderResponse> {
+    parse_openai_stream_cancellable(reader, None, on_delta)
+}
+
+fn parse_openai_stream_cancellable<R: BufRead>(
+    reader: R,
+    cancel: Option<&AtomicBool>,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<ProviderResponse> {
     let mut text = String::new();
@@ -1195,7 +1293,7 @@ fn parse_openai_stream<R: BufRead>(
     let mut stop_reason = None;
     let mut done = false;
 
-    read_sse_events(reader, |_event, data| {
+    read_sse_events_cancellable(reader, cancel, |_event, data| {
         let data = data.trim();
         if data.is_empty() {
             return Ok(true);
@@ -1277,8 +1375,17 @@ fn parse_openai_stream<R: BufRead>(
     })
 }
 
+#[cfg(test)]
 fn parse_anthropic_stream<R: BufRead>(
     reader: R,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<ProviderResponse> {
+    parse_anthropic_stream_cancellable(reader, None, on_delta)
+}
+
+fn parse_anthropic_stream_cancellable<R: BufRead>(
+    reader: R,
+    cancel: Option<&AtomicBool>,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<ProviderResponse> {
     let mut text = String::new();
@@ -1287,7 +1394,7 @@ fn parse_anthropic_stream<R: BufRead>(
     let mut output_tokens = 0u64;
     let mut stop_reason = None;
 
-    read_sse_events(reader, |event, data| {
+    read_sse_events_cancellable(reader, cancel, |event, data| {
         let data = data.trim();
         if data.is_empty() {
             return Ok(true);
@@ -1585,6 +1692,21 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
     }
     flush_tools(&mut messages, &mut pending_tool_results);
 
+    // Place a sliding prompt-cache breakpoint on the last content block of the
+    // most recent message so multi-turn coding sessions hit Anthropic's KV
+    // cache across turns (3 breakpoints total: last tool, system[0], last turn,
+    // staying inside Anthropic's 4-breakpoint ceiling).
+    if let Some(last_msg) = messages.last_mut() {
+        if let Some(blocks) = last_msg.get_mut("content").and_then(Value::as_array_mut) {
+            if let Some(last_block) = blocks.last_mut().and_then(Value::as_object_mut) {
+                last_block.insert(
+                    "cache_control".into(),
+                    json!({"type": "ephemeral"}),
+                );
+            }
+        }
+    }
+
     let mut body = Map::new();
     body.insert("model".into(), Value::String(request.model.clone()));
     body.insert("max_tokens".into(), Value::from(request.max_tokens));
@@ -1602,16 +1724,15 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
     }
     body.insert("messages".into(), Value::Array(messages));
     if !request.tools.is_empty() {
-        body.insert(
-            "tools".into(),
-            Value::Array(
-                request
-                    .tools
-                    .iter()
-                    .map(ToolDefinition::to_anthropic)
-                    .collect(),
-            ),
-        );
+        let mut tool_defs: Vec<Value> = request
+            .tools
+            .iter()
+            .map(ToolDefinition::to_anthropic)
+            .collect();
+        if let Some(last_tool) = tool_defs.last_mut().and_then(Value::as_object_mut) {
+            last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        }
+        body.insert("tools".into(), Value::Array(tool_defs));
     }
     if let Some(temperature) = request.temperature {
         body.insert("temperature".into(), Value::from(f64::from(temperature)));
@@ -2203,5 +2324,75 @@ mod tests {
         prewarm_provider_origin(&format!("{base_url}/v1/models"));
         let _ = handle.join();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn anthropic_body_sets_three_ephemeral_cache_breakpoints() {
+        let mut req = request();
+        req.tools = Arc::new(vec![
+            ToolDefinition::builtin("read", "read a file", json!({"type": "object"})),
+            ToolDefinition::builtin("edit", "edit a file", json!({"type": "object"})),
+        ]);
+        let body = anthropic_body(&req);
+        // 1) Last tool only.
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(
+            body["tools"][1]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        // 2) system[0].
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        // 3) Last content block of last message only.
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages[0]["content"][0].get("cache_control").is_none());
+        assert!(messages[1]["content"][0].get("cache_control").is_none());
+        assert_eq!(
+            messages[2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn streaming_sse_aborts_immediately_when_cancelled() {
+        let cancel = AtomicBool::new(false);
+        let openai_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut seen = Vec::new();
+        let err = parse_openai_stream_cancellable(
+            std::io::Cursor::new(openai_sse),
+            Some(&cancel),
+            &mut |chunk| {
+                seen.push(chunk.to_string());
+                cancel.store(true, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, RuntimeError::Cancelled), "got {err:?}");
+        assert_eq!(seen, vec!["first"]);
+
+        let cancel2 = AtomicBool::new(false);
+        let anthropic_sse = concat!(
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"alpha\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"beta\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut seen2 = Vec::new();
+        let err2 = parse_anthropic_stream_cancellable(
+            std::io::Cursor::new(anthropic_sse),
+            Some(&cancel2),
+            &mut |chunk| {
+                seen2.push(chunk.to_string());
+                cancel2.store(true, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err2, RuntimeError::Cancelled), "got {err2:?}");
+        assert_eq!(seen2, vec!["alpha"]);
     }
 }

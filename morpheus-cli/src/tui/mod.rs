@@ -317,12 +317,18 @@ enum ActiveCancel {
         pid: u32,
         token: TurnToken,
     },
+    Builtin {
+        flag: Arc<AtomicBool>,
+        token: TurnToken,
+    },
 }
 
 impl ActiveCancel {
     fn turn_id(&self) -> u64 {
         match self {
-            ActiveCancel::Acp { token, .. } | ActiveCancel::Pid { token, .. } => token.id,
+            ActiveCancel::Acp { token, .. }
+            | ActiveCancel::Pid { token, .. }
+            | ActiveCancel::Builtin { token, .. } => token.id,
         }
     }
 }
@@ -3037,6 +3043,10 @@ impl TuiState {
                             .status();
                     }
                 }
+                ActiveCancel::Builtin { flag, token } => {
+                    token.mark_cancelled();
+                    flag.store(true, Ordering::SeqCst);
+                }
             }
         }
 
@@ -3495,7 +3505,16 @@ impl TuiState {
         }
     }
 
+    fn prewarm_provider_origin(&self) {
+        if let Some(prov) = self.provider.as_deref() {
+            if let Ok(cfg) = ProviderConfig::resolve(prov, self.base_url.as_deref()) {
+                morpheus_runtime::prewarm_provider_origin(&cfg.base_url);
+            }
+        }
+    }
+
     fn prewarm_acp(&mut self) {
+        self.prewarm_provider_origin();
         if !is_acp_harness(self.harness.as_str()) {
             return;
         }
@@ -6696,6 +6715,7 @@ impl TuiState {
                     return;
                 };
                 self.provider = Some((*p).to_string());
+                self.prewarm_provider_origin();
                 self.push_system("provider", format!("set to {p}"), SystemTone::Success);
             }
             "base-url" | "base_url" => {
@@ -6704,6 +6724,7 @@ impl TuiState {
                     return;
                 };
                 self.base_url = Some((*url).to_string());
+                self.prewarm_provider_origin();
                 self.push_system("base-url", format!("set to {url}"), SystemTone::Success);
             }
             "status" => {
@@ -7806,9 +7827,17 @@ fn execute_worker(
             Ok(p) => p,
             Err(e) => return WorkerResult::Error(e.to_string()),
         };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut cg) = active_cancel.lock() {
+            *cg = Some(ActiveCancel::Builtin {
+                flag: Arc::clone(&cancel_flag),
+                token: turn.clone(),
+            });
+        }
         let req = BuiltinLoopRequest::new(&profile, ctx.clone(), grant, prompt)
             .with_images(image_parts)
-            .with_dispatch(Some(dispatch));
+            .with_dispatch(Some(dispatch))
+            .with_cancel(cancel_flag);
         let mut sink = ChannelSink { tx };
         let started = Instant::now();
         match run_builtin_loop(&engine, req, provider.as_ref(), &mut sink) {
@@ -8181,11 +8210,7 @@ pub fn run(
     let engine = MorpheusEngine::open_with_profile(&app.dir, &state_dir, &memory_profile, host, tab)?;
     let mut state = TuiState::new(app, &engine, role, harness, provider, base_url)?;
     // Warm DNS + TLS keep-alive sockets in the background while the user types.
-    if let Some(prov) = state.provider.as_deref() {
-        if let Ok(cfg) = ProviderConfig::resolve(prov, state.base_url.as_deref()) {
-            morpheus_runtime::prewarm_provider_origin(&cfg.base_url);
-        }
-    }
+    state.prewarm_provider_origin();
 
     let mut active_mouse_capture = state.mouse_capture;
     let guard = TerminalGuard::enter(active_mouse_capture)?;
