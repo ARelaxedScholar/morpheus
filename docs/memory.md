@@ -16,18 +16,19 @@ There are exactly **three card origins**, and a card always says which one it is
 |---|---|---|---|---|
 | `verified` | the verifier, from its evidence | `verify` (automatic), `learn --mark` | yes | no |
 | `distilled` | a model, from a Mark | `learn --mark --model` | yes | yes |
-| `operator` | the human | `learn <text>`, `cards promote` | no | no |
+| `operator` (note) | the human | `learn <text>` | no | no |
+| `operator` (card) | the human | `cards promote` | yes | no |
 
 Only `verified` is machine-written. That is the point: the trusted label can
 never carry caller text.
 
 An `operator` **note** (`learn <text>`) is the human speaking. It is stored
-verbatim, trusted because a person said it, and delivered to the very next turn
-(`pending_echo`) **in the workspace where it was typed**, even if that prompt
-shares no keyword with it. It never claims to be verified, and the injected
-block shows `[operator]` versus `[verified]`. After first delivery, ranked
-recall is profile-wide — a fact learned once is useful in every repo — but a
-note never lands in another repo's first turn.
+verbatim, trusted because a person said it, and delivered to the next turn that
+starts (`pending_echo`) **in the workspace where it was typed**, even if that
+prompt shares no keyword with it. It never claims to be verified, and the
+injected block shows `[operator]` versus `[verified]`. After first delivery,
+ranked recall is profile-wide — a fact learned once is useful in every repo —
+but a note never lands in another repo's first turn.
 
 `cards promote` is the other operator path, and it is *not* a note: it creates a
 ranked-only, profile-wide card (`pending_echo: false`, no workspace). Recall can

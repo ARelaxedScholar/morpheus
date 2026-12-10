@@ -10,13 +10,14 @@ use morpheus_core::{
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, CollectingSink,
 };
-use morpheus_runtime::providers::{ProviderResponse, ScriptedProvider};
+use morpheus_runtime::providers::{Provider, ProviderRequest, ProviderResponse, ScriptedProvider};
 use morpheus_runtime::sha256_hex;
 use morpheus_runtime::tools::{DispatchConfig, DispatchTarget, ToolCall};
-use morpheus_runtime::{CallContext, MorpheusEngine, RowKind};
+use morpheus_runtime::{CallContext, MemoryStore, MorpheusEngine, RowKind};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -311,6 +312,199 @@ fn freehand_on_lower_tier_is_refused_before_any_provider_call() {
             ..
         }
     )));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn read_note(engine: &MorpheusEngine, slug: &str) -> (bool, u64) {
+    let card = engine.memory().read_card(slug).unwrap();
+    (card.pending_echo, card.use_count)
+}
+
+/// Records the note's state from inside the model call, so the test can prove
+/// the commit happens only after the provider returns.
+struct ObservingProvider<'a> {
+    inner: ScriptedProvider,
+    memory: &'a MemoryStore,
+    slug: String,
+    seen: Mutex<Vec<(bool, u64)>>,
+}
+
+impl<'a> ObservingProvider<'a> {
+    fn new(inner: ScriptedProvider, memory: &'a MemoryStore, slug: String) -> Self {
+        Self {
+            inner,
+            memory,
+            slug,
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Provider for ObservingProvider<'_> {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn complete(
+        &self,
+        request: &ProviderRequest,
+    ) -> morpheus_runtime::Result<ProviderResponse> {
+        let card = self.memory.read_card(&self.slug).unwrap();
+        self.seen
+            .lock()
+            .unwrap()
+            .push((card.pending_echo, card.use_count));
+        self.inner.complete(request)
+    }
+}
+
+/// A built-in refusal happens before the provider call, so the memory block
+/// rendered for the turn must not spend its one-shot delivery.
+#[test]
+fn a_refused_builtin_turn_keeps_the_echo_and_the_use_count() {
+    let dir = temp_dir("refuse-memory");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let note = engine
+        .learn_note("the release is cut on Thursdays")
+        .unwrap();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Lower, 10);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Lower,
+        FreehandMode::On,
+        ReceiptsMode::Full,
+    );
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text("must not happen", 1, 1)],
+    );
+    let mut sink = CollectingSink::default();
+    let error = run_builtin_loop(
+        &engine,
+        request(&engine, &profile, ctx, grant, "go fast"),
+        &provider,
+        &mut sink,
+    )
+    .unwrap_err();
+
+    assert_eq!(error.refusal_reason(), Some(RefusalReason::BelowTierCrossover));
+    assert_eq!(provider.call_count(), 0, "refusal must precede the provider");
+    let (pending, uses) = read_note(&engine, &note.slug);
+    assert!(pending, "a refused turn must not consume the one-shot echo");
+    assert_eq!(uses, 0, "a refused turn must not count as a use");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A built-in turn that reaches the provider delivers the note once, and a
+/// later turn of a new loop does not deliver it again.
+#[test]
+fn a_successful_builtin_turn_delivers_the_echo_once() {
+    let dir = temp_dir("deliver-memory");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let note = engine
+        .learn_note("the release is cut on Thursdays")
+        .unwrap();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+
+    let mut first_ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    first_ctx.request_id = "req_builtin_deliver_1".into();
+    let provider = ObservingProvider::new(
+        ScriptedProvider::new(
+            "scripted",
+            vec![ProviderResponse::final_text("first answer", 10, 2)],
+        ),
+        engine.memory(),
+        note.slug.clone(),
+    );
+    let mut sink = CollectingSink::default();
+    run_builtin_loop(
+        &engine,
+        request(&engine, &profile, first_ctx, grant, "unrelated question"),
+        &provider,
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!(provider.inner.call_count(), 1);
+    assert_eq!(
+        *provider.seen.lock().unwrap(),
+        vec![(true, 0)],
+        "the echo is still pending while the model runs"
+    );
+    let (pending, uses) = read_note(&engine, &note.slug);
+    assert!(!pending, "a started turn clears the one-shot echo");
+    assert_eq!(uses, 1, "delivery counts exactly once");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A second turn does not count as another first delivery.
+#[test]
+fn a_second_builtin_turn_does_not_deliver_the_note_again() {
+    let dir = temp_dir("deliver-memory-twice");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let note = engine
+        .learn_note("the release is cut on Thursdays")
+        .unwrap();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let mut sink = CollectingSink::default();
+
+    let mut first_ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    first_ctx.request_id = "req_builtin_twice_1".into();
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text("first answer", 10, 2)],
+    );
+    run_builtin_loop(
+        &engine,
+        request(&engine, &profile, first_ctx, grant, "unrelated question"),
+        &provider,
+        &mut sink,
+    )
+    .unwrap();
+    let (pending, uses) = read_note(&engine, &note.slug);
+    assert!(!pending);
+    assert_eq!(uses, 1);
+
+    let mut second_ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    second_ctx.request_id = "req_builtin_twice_2".into();
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text("second answer", 10, 2)],
+    );
+    run_builtin_loop(
+        &engine,
+        request(&engine, &profile, second_ctx, grant, "another unrelated question"),
+        &provider,
+        &mut sink,
+    )
+    .unwrap();
+    let (pending, uses) = read_note(&engine, &note.slug);
+    assert!(!pending);
+    assert_eq!(uses, 1, "a second turn must not re-deliver the same note");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

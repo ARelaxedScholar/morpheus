@@ -631,6 +631,8 @@ struct LoopState<'a> {
     expanded_tools_tokens: u64,
     shaped_system_json_bytes: u64,
     full_system_json_bytes: u64,
+    pending_delivery: Vec<String>,
+    delivered: bool,
     executor: ToolExecutor<'a>,
     messages: Arc<Vec<Message>>,
     pending: PendingElision,
@@ -646,11 +648,7 @@ struct LoopState<'a> {
 }
 
 impl<'a> LoopState<'a> {
-    fn new(
-        engine: &'a MorpheusEngine,
-        request: BuiltinLoopRequest<'a>,
-        deliver_memory: bool,
-    ) -> Result<Self> {
+    fn new(engine: &'a MorpheusEngine, request: BuiltinLoopRequest<'a>) -> Result<Self> {
         let policy = request.ctx.policy;
         let tier = request.ctx.tier;
         let collapsed = policy.freehand == FreehandMode::On;
@@ -703,12 +701,19 @@ impl<'a> LoopState<'a> {
         // Verified cards fire on every granted turn, freehand or not. This is
         // not a mode: recall is automatic, ranked by recency and use, so memory
         // decays when it stops being useful and rises when it keeps landing.
+        // Rendering is separate from delivery: the note is only committed once
+        // the turn's model call actually returns, so a refusal or a provider
+        // error never spends the first-delivery echo.
+        let mut pending_delivery: Vec<String> = Vec::new();
         if section_granted(request.grant.prompt_sections, "memory") {
-            if let Ok(block) = engine
-                .memory()
-                .context_block(engine.workspace(), &request.user_prompt, 5, 1_400, deliver_memory)
-            {
+            if let Ok((block, slugs)) = engine.memory().render_context_block(
+                engine.workspace(),
+                &request.user_prompt,
+                5,
+                1_400,
+            ) {
                 if !block.is_empty() {
+                    pending_delivery = slugs;
                     full_system.push_str("\n\n");
                     full_system.push_str(&block);
                     if collapsed {
@@ -790,6 +795,8 @@ impl<'a> LoopState<'a> {
             expanded_tools_tokens,
             shaped_system_json_bytes,
             full_system_json_bytes,
+            pending_delivery,
+            delivered: false,
             executor,
             messages: Arc::new(vec![
                 Message::user_text(request.user_prompt).with_images(request.images),
@@ -935,7 +942,7 @@ pub fn run_builtin_loop(
         .map(|row| row.seq)
         .unwrap_or(0);
     let request_id = request.ctx.request_id.clone();
-    let mut state = LoopState::new(engine, request, true)?;
+    let mut state = LoopState::new(engine, request)?;
     let mut consecutive_truncations: u32 = 0;
 
     loop {
@@ -1029,6 +1036,14 @@ pub fn run_builtin_loop(
         )?;
         if is_cancelled(state.cancel.as_ref()) {
             return Err(RuntimeError::Cancelled);
+        }
+        // The model answered, so the rendered note really reached it. Commit
+        // exactly once: later turns of this loop reuse the same block. A
+        // commit failure is ignored (the card index is best-effort) so a turn
+        // that already ran is never aborted for bookkeeping.
+        if !state.delivered {
+            state.engine.memory().commit_delivery(&state.pending_delivery);
+            state.delivered = true;
         }
         // The request's Arc references are the only thing keeping the history
         // shared; release them before appending tool results so the next turn
@@ -1386,7 +1401,7 @@ pub fn preview_builtin_turn(
 ) -> Result<BuiltinPreview> {
     let fuel_before = request.grant.max_fuel;
     // A preview renders memory but must not deliver it.
-    let state = LoopState::new(engine, request, false)?;
+    let state = LoopState::new(engine, request)?;
     let plan = state.plan_turn()?;
     let ctx = state.turn_context(1, &plan);
     let metrics = state.engine.gate_sight(

@@ -187,6 +187,7 @@ fn a_streaming_native_turn_delivers_only_after_the_child_starts() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// A failed spawn is not a started turn, and a missing adapter is not one
 /// either: the note still waits for its first real turn.
 #[test]
 fn a_native_spawn_failure_keeps_the_echo_and_the_use_count() {
