@@ -328,6 +328,11 @@
     ];
   }
 
+  // Shared 3D center of the floating 4D Pentachoron above the cupped palm cradle
+  // (derived from the rotated hand-cloud.bin palm centroid: X ~ 0.145, Z ~ 0.54).
+  const PENTA_CENTER_X = 0.145;
+  const PENTA_CENTER_Z = 0.54;
+
   function computeEntityFrame(w, h, camYaw, camPitch, scroll, t) {
     const aspect = w / h;
     const isPortrait = aspect < 0.78;
@@ -347,9 +352,9 @@
 
     // Project exact 3D pentachoron center onto screen space so the chest eye pupil
     // stays hypnotically locked onto the floating 4D pentachoron at every orbit angle.
-    const px0 = -0.02;
+    const px0 = PENTA_CENTER_X;
     const py0 = -0.17 + Math.sin(t * 1.25) * 0.020 + scroll * 0.04;
-    const pz0 = 0.50;
+    const pz0 = PENTA_CENTER_Z;
     const rX = px0;
     const rY = py0 + 0.22;
     const rZ = pz0 + 0.68;
@@ -1210,9 +1215,9 @@
     const cZW = Math.cos(aZW), sZW = Math.sin(aZW);
     const cT = Math.cos(0.42), sT = Math.sin(0.42);
 
-    const cx = -0.02;
+    const cx = PENTA_CENTER_X;
     const cy = -0.17 + Math.sin(t * 1.25) * 0.020 + scrollNorm * 0.14;
-    const cz = 0.50;
+    const cz = PENTA_CENTER_Z;
     const scale = 0.44;
 
     const verts3D = new Array(5);
@@ -2138,7 +2143,7 @@
         t * 0.35 + 0.52,
         t * 0.18 + 0.36,
       ],
-      center: [0, -0.18 + Math.sin(t * 1.25) * 0.020 + scrollNorm * 0.14, 0.48],
+      center: [PENTA_CENTER_X, -0.18 + Math.sin(t * 1.25) * 0.020 + scrollNorm * 0.14, PENTA_CENTER_Z],
     });
   }
 
