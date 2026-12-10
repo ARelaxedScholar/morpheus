@@ -1927,6 +1927,65 @@ fn serve_and_attach_round_trip_over_loopback() {
 }
 
 #[test]
+fn supervisor_starts_and_stops_a_real_session_host() {
+    let dir = temp_dir("supervisor");
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_morpheus"));
+    let mut server =
+        morpheus_runtime::RunningServer::start_with(&binary, &dir).expect("start supervisor");
+    let health = morpheus_runtime::serve_health(server.url()).expect("health");
+    assert_eq!(health["status"], "ok");
+    let event = morpheus_runtime::post_event(
+        server.url(),
+        server.token(),
+        &serde_json::json!({"kind": "proof"}),
+    )
+    .expect("post event");
+    assert_eq!(event["seq"], 1);
+
+    let url = server.url().to_string();
+    server.stop();
+    let mut stopped = false;
+    for _ in 0..50 {
+        if morpheus_runtime::serve_health(&url).is_err() {
+            stopped = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert!(stopped, "server still answering after stop");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(unix)]
+fn supervisor_restarts_a_killed_session_host() {
+    let dir = temp_dir("supervisor-restart");
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_morpheus"));
+    let mut server =
+        morpheus_runtime::RunningServer::start_with(&binary, &dir).expect("start supervisor");
+    let first_pid = server.pid();
+    assert!(first_pid > 0, "supervisor did not report a pid");
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &first_pid.to_string()])
+        .status();
+    let url = server.url().to_string();
+    let mut recovered = false;
+    for _ in 0..160 {
+        if let Ok(health) = morpheus_runtime::serve_health(&url) {
+            if health["status"] == "ok" {
+                recovered = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(recovered, "keeper did not restart the session host");
+    assert_ne!(server.pid(), first_pid, "restart should be a new process");
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn workspace_repo_config_requires_trust_and_trust_round_trips() {
     let dir = temp_dir("workspace-trust");
     let profile_dir = dir.join(".morpheus").join("profiles");

@@ -185,8 +185,12 @@ pub enum Command {
         base_url: Option<String>,
 
         /// Attach to a running `morpheus serve` (token from MORPHEUS_SERVE_TOKEN).
-        #[arg(long, value_name = "URL")]
+        #[arg(long, value_name = "URL", conflicts_with = "serve")]
         attach: Option<String>,
+
+        /// Spawn and supervise a local session host, then attach to it.
+        #[arg(long)]
+        serve: bool,
     },
 }
 

@@ -71,7 +71,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
                 && std::io::stdin().is_terminal()
                 && std::io::stdout().is_terminal()
             {
-                pane::run(app, None, None, None, None, None)
+                pane::run(app, None, None, None, None, None, false)
             } else {
                 overview(app)
             }
@@ -110,7 +110,8 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
             provider,
             base_url,
             attach,
-        }) => pane::run(app, role, harness, provider, base_url, attach),
+            serve,
+        }) => pane::run(app, role, harness, provider, base_url, attach, serve),
     }
 }
 
