@@ -481,6 +481,19 @@ impl MorpheusEngine {
         Ok(())
     }
 
+    /// Prepend relevant verified cards when the target harness has no system
+    /// prompt channel. A native CLI only receives text, so recall travels with
+    /// the prompt instead of being silently dropped on that transport.
+    fn prompt_with_memory(&self, grant: Grant, prompt: &str) -> String {
+        if !crate::profiles::prompt_section_granted(grant.prompt_sections, "memory") {
+            return prompt.to_string();
+        }
+        match self.memory.context_block(prompt, 5, 1_400) {
+            Ok(block) if !block.is_empty() => format!("{block}\n\n{prompt}"),
+            _ => prompt.to_string(),
+        }
+    }
+
     /// Gate and run an official native CLI interface.
     ///
     /// ACP harnesses (`agy acp`) are dispatched through the JSON-RPC client in
@@ -498,11 +511,12 @@ impl MorpheusEngine {
         cwd: impl AsRef<Path>,
     ) -> Result<NativeCliResult> {
         let spec = adapter_for(harness)?;
+        let prompt = self.prompt_with_memory(grant, prompt);
         NativeCli::new(&self.ledger).run(
             ctx,
             grant,
             spec,
-            prompt,
+            &prompt,
             allowed_tools,
             cwd.as_ref(),
             self.policy_epoch,
@@ -531,11 +545,12 @@ impl MorpheusEngine {
         F: FnMut(&str),
     {
         let spec = adapter_for(harness)?;
+        let prompt = self.prompt_with_memory(grant, prompt);
         NativeCli::new(&self.ledger).run_streaming(
             ctx,
             grant,
             spec,
-            prompt,
+            &prompt,
             allowed_tools,
             cwd.as_ref(),
             self.policy_epoch,
@@ -556,11 +571,12 @@ impl MorpheusEngine {
         cwd: impl AsRef<Path>,
     ) -> Result<NativeCliPreview> {
         let spec = adapter_for(harness)?;
+        let prompt = self.prompt_with_memory(grant, prompt);
         NativeCli::new(&self.ledger).prepare(
             ctx,
             grant,
             spec,
-            prompt,
+            &prompt,
             allowed_tools,
             cwd.as_ref(),
             self.policy_epoch,
@@ -575,8 +591,30 @@ impl MorpheusEngine {
         self.memory.read_handle(handle)
     }
 
-    pub fn promote_card(&self, draft: CardDraft, mark_state: MarkState) -> Result<Card> {
-        self.memory.promote_card(draft, mark_state)
+    pub fn promote_card(&self, draft: CardDraft) -> Result<Card> {
+        let reference = draft.mark_ref.trim().to_string();
+        if reference.is_empty() {
+            return Err(RuntimeError::Memory(
+                "card promotion needs a mark reference from a Marked ledger row".into(),
+            ));
+        }
+        let rows = self.ledger.rows()?;
+        let marked = rows.iter().rev().any(|row| {
+            row.kind == crate::ledger::RowKind::MarkRecorded
+                && row.mark_state.as_deref() == Some("Marked")
+                && (row.row_sha256 == reference
+                    || row.mark.as_ref().is_some_and(|mark| {
+                        mark.task_id == reference
+                            || mark.artifact_sha256 == reference
+                            || mark.artifact_ref == reference
+                    }))
+        });
+        if !marked {
+            return Err(RuntimeError::Memory(format!(
+                "no Marked ledger row matches {reference:?}; run `morpheus verify` first"
+            )));
+        }
+        self.memory.promote_card(draft, MarkState::Marked)
     }
 
     pub fn read_card(&self, slug: &str) -> Result<Card> {
@@ -651,8 +689,12 @@ impl MorpheusEngine {
         report: &VerificationReport,
     ) -> Result<()> {
         if let Some(mark) = report.mark_if_passed(task_id, claim) {
-            self.ledger
+            let sealed = self
+                .ledger
                 .append(LedgerRow::mark_recorded(request_id, mark_row(&mark)))?;
+            // A deterministic Mark is evidence. Turn it into recallable memory
+            // immediately, so nobody has to remember to promote a card by hand.
+            let _ = self.capture_verified_card(task_id, claim, report, &sealed.row_sha256);
         } else {
             self.ledger.append(LedgerRow::verification_failed(
                 request_id,
@@ -661,6 +703,32 @@ impl MorpheusEngine {
             ))?;
         }
         Ok(())
+    }
+
+    /// Bind a passing check to a card whose `mark_ref` is the sealed ledger row.
+    fn capture_verified_card(
+        &self,
+        task_id: &str,
+        claim: &str,
+        report: &VerificationReport,
+        mark_ref: &str,
+    ) -> Result<Card> {
+        let body = format!(
+            "verified claim: {claim}\nverifier: {}\nartifact: {}\nsha256: {}\ndetail: {}\n",
+            report.verifier, report.artifact_ref, report.artifact_sha256, report.detail
+        );
+        let receipt = self.memory.put_receipt(body.as_bytes())?;
+        self.memory.promote_card(
+            CardDraft {
+                slug: Some(format!("verified-{task_id}")),
+                handle: receipt.handle,
+                scope: "verified".into(),
+                summary: claim.to_string(),
+                mark_ref: mark_ref.to_string(),
+                body,
+            },
+            MarkState::Marked,
+        )
     }
 
     /// Validate an artifact at the artifact edge for a role.
@@ -772,6 +840,7 @@ mod tests {
         assert!(!workspace.join("handles").exists());
 
         let card = engine
+            .memory()
             .promote_card(
                 CardDraft {
                     slug: Some("isolated-card".into()),

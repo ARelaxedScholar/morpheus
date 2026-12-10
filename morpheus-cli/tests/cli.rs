@@ -1204,7 +1204,7 @@ fn cards_require_a_mark_and_search_after_rebuild() {
     let dir = temp_dir("cards");
     assert!(run(&dir, &["init"]).status.success());
 
-    let pending = run_json(
+    let rejected = run_json(
         &dir,
         &[
             "cards",
@@ -1219,17 +1219,44 @@ fn cards_require_a_mark_and_search_after_rebuild() {
             "Ownership rules",
             "--body",
             "Durable body about ownership and borrowing.",
-            "--mark-state",
-            "pending",
         ],
     );
-    assert!(!pending.status.success());
-    assert_eq!(json_of(&pending)["status"], "rejected");
+    assert!(!rejected.status.success(), "an invented mark ref must not promote");
     assert!(std::fs::read_dir(profile_state_dir(&dir).join("cards"))
         .unwrap()
         .next()
         .is_none());
 
+    // A real deterministic Mark, then the automatic card it creates.
+    let artifact = dir.join("artifact.txt");
+    std::fs::write(&artifact, b"hello").unwrap();
+    let verified = run_json(
+        &dir,
+        &[
+            "verify",
+            "hash",
+            "--task",
+            "ownership",
+            "--claim",
+            "Ownership rules are enforced",
+            "--artifact",
+            artifact.to_str().unwrap(),
+            "--expected",
+            HELLO_SHA256,
+        ],
+    );
+    assert!(verified.status.success(), "{}", stdout(&verified));
+    assert_eq!(json_of(&verified)["mark_state"], "Marked");
+
+    let auto = run_json(&dir, &["cards", "list"]);
+    let auto_cards = json_of(&auto)["cards"].as_array().unwrap().clone();
+    assert_eq!(auto_cards.len(), 1, "verify should promote a card automatically");
+    assert!(auto_cards[0]["slug"]
+        .as_str()
+        .unwrap()
+        .starts_with("verified-ownership"));
+
+    // An explicit card may reference the real Mark (task id is accepted).
     let marked = run_json(
         &dir,
         &[
@@ -1240,13 +1267,11 @@ fn cards_require_a_mark_and_search_after_rebuild() {
             "--scope",
             "morpheus/runtime",
             "--mark-ref",
-            "mark_1",
+            "ownership",
             "--summary",
             "Ownership rules",
             "--body",
             "Durable body about ownership and borrowing.",
-            "--mark-state",
-            "marked",
         ],
     );
     assert!(marked.status.success(), "{}", stdout(&marked));
@@ -1257,19 +1282,23 @@ fn cards_require_a_mark_and_search_after_rebuild() {
 
     let rebuild = run_json(&dir, &["cards", "rebuild"]);
     assert!(rebuild.status.success());
-    assert_eq!(json_of(&rebuild)["indexed"], 1);
+    assert_eq!(json_of(&rebuild)["indexed"], 2);
 
     let search = run_json(&dir, &["cards", "search", "ownership"]);
     assert!(search.status.success());
     let value = json_of(&search);
-    assert_eq!(value["hits"].as_array().unwrap().len(), 1);
-    assert_eq!(value["hits"][0]["slug"], "ownership");
+    assert!(!value["hits"].as_array().unwrap().is_empty());
+    assert!(value["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hit| hit["slug"] == "ownership"));
 
     let list = run_json(&dir, &["cards", "list"]);
-    assert_eq!(json_of(&list)["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(json_of(&list)["cards"].as_array().unwrap().len(), 2);
 
     let handles = run_json(&dir, &["handles", "list"]);
-    assert_eq!(json_of(&handles)["handles"].as_array().unwrap().len(), 1);
+    assert_eq!(json_of(&handles)["handles"].as_array().unwrap().len(), 2);
 
     let blob = run_json(&dir, &["handles", "get", &handle]);
     assert!(blob.status.success());

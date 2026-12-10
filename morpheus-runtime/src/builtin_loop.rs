@@ -18,7 +18,7 @@ use crate::error::{Result, RuntimeError};
 use crate::ledger::{ElidedRef, LedgerRow, ShapeAccounting};
 use crate::memory::MemoryStore;
 use crate::plugins::{PluginFilterChain, PluginKind};
-use crate::profiles::{RoleProfile, PROMPT_SECTIONS};
+use crate::profiles::RoleProfile;
 use crate::providers::{
     decode_base64, ContentBlock, HttpProvider, ImagePart, Message, MessageRole, Provider,
     ProviderConfig, ProviderRequest,
@@ -286,11 +286,7 @@ fn sat_sub(left: u64, right: u64) -> u64 {
 }
 
 fn section_granted(mask: u64, name: &str) -> bool {
-    PROMPT_SECTIONS
-        .iter()
-        .position(|candidate| *candidate == name)
-        .map(|idx| (mask & (1u64 << idx)) != 0)
-        .unwrap_or(false)
+    crate::profiles::prompt_section_granted(mask, name)
 }
 
 /// Serialize the shaped request straight into a SHA-256 hasher, so a turn
@@ -683,7 +679,7 @@ impl<'a> LoopState<'a> {
         );
         let workspace = engine.workspace().display().to_string();
         let project_instructions = engine.project_instructions_block();
-        let full_system = full_system_prompt(
+        let mut full_system = full_system_prompt(
             request.role,
             request.grant,
             &workspace,
@@ -691,11 +687,31 @@ impl<'a> LoopState<'a> {
             &expanded_tools,
             request.grant.max_fuel,
         );
-        let shaped_system = if collapsed {
+        let mut shaped_system = if collapsed {
             minimal_system_prompt(request.role, request.grant, &workspace)
         } else {
             full_system.clone()
         };
+        // Verified cards fire on every granted turn, freehand or not. This is
+        // not a mode: recall is automatic, ranked by recency and use, so memory
+        // decays when it stops being useful and rises when it keeps landing.
+        if section_granted(request.grant.prompt_sections, "memory") {
+            if let Ok(block) = engine
+                .memory()
+                .context_block(&request.user_prompt, 5, 1_400)
+            {
+                if !block.is_empty() {
+                    full_system.push_str("\n\n");
+                    full_system.push_str(&block);
+                    if collapsed {
+                        shaped_system.push_str("\n\n");
+                        shaped_system.push_str(&block);
+                    } else {
+                        shaped_system = full_system.clone();
+                    }
+                }
+            }
+        }
         let has_filters = plugins.iter().any(|m| m.kind == PluginKind::Filter);
         let dispatch_tab = request
             .dispatch
@@ -2290,6 +2306,61 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             engine.project_instructions_block(),
             forked.project_instructions_block()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_memory_is_injected_automatically_in_every_prompt_mode() {
+        use crate::memory::CardDraft;
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use morpheus_core::MarkState;
+
+        let dir = crate::test_support::temp_dir("memory-injected");
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let body = "Buffers have unique ownership; a borrow must not outlive its owner.";
+        let receipt = engine.put_receipt(body.as_bytes()).unwrap();
+        engine
+            .memory()
+            .promote_card(
+                CardDraft {
+                    slug: Some("borrow-rules".into()),
+                    handle: receipt.handle,
+                    scope: "verified".into(),
+                    summary: "Borrow rules for buffers".into(),
+                    mark_ref: "sealed-row".into(),
+                    body: body.into(),
+                },
+                MarkState::Marked,
+            )
+            .unwrap();
+
+        for freehand in [FreehandMode::Off, FreehandMode::On] {
+            let role = engine.profile("implementer").unwrap().clone();
+            let mut ctx = engine.context_for_role("req_mem", "implementer").unwrap();
+            ctx.policy.freehand = freehand;
+            let grant = engine
+                .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+                .unwrap();
+            assert!(grant.allow_freehand);
+            let provider = ScriptedProvider::new(
+                "scripted",
+                vec![ProviderResponse::final_text("ok", 10, 5)],
+            );
+            let req = BuiltinLoopRequest::new(&role, ctx, grant, "how do buffer borrows work?");
+            let mut sink = CollectingSink::default();
+            run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+
+            let system = &provider.requests()[0].system;
+            assert!(
+                system.contains("Verified memory"),
+                "{freehand:?} mode dropped memory: {system}"
+            );
+            assert!(
+                system.contains("Borrow rules for buffers"),
+                "{freehand:?} mode dropped the card: {system}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

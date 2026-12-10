@@ -47,6 +47,15 @@ pub struct Card {
     pub mark_ref: String,
     pub summary: String,
     pub body: String,
+    /// Creation time. Missing on old cards; filled from the file mtime.
+    #[serde(default)]
+    pub created_unix_s: u64,
+    /// Last time the card was injected into a prompt (recency signal).
+    #[serde(default)]
+    pub last_used_unix_s: u64,
+    /// How often the card has been injected (frequency signal).
+    #[serde(default)]
+    pub use_count: u64,
 }
 
 /// Input to promotion. `slug` is derived from `scope` when absent.
@@ -182,6 +191,19 @@ impl MemoryStore {
             ));
         }
 
+        // Preserve usage history when a verification refreshes an existing card.
+        let existing = self.read_card(&slug).ok();
+        let created_unix_s = existing
+            .as_ref()
+            .map(|card| card.created_unix_s)
+            .filter(|value| *value > 0)
+            .unwrap_or_else(now_unix_s);
+        let last_used_unix_s = existing
+            .as_ref()
+            .map(|card| card.last_used_unix_s)
+            .filter(|value| *value > 0)
+            .unwrap_or(created_unix_s);
+        let use_count = existing.as_ref().map(|card| card.use_count).unwrap_or(0);
         let card = Card {
             slug: slug.clone(),
             handle: draft.handle,
@@ -190,6 +212,9 @@ impl MemoryStore {
             mark_ref: draft.mark_ref,
             summary: draft.summary,
             body: draft.body,
+            created_unix_s,
+            last_used_unix_s,
+            use_count,
         };
         let text = render_card(&card);
         atomic_write_file(&self.cards_dir().join(format!("{slug}.md")), text.as_bytes())?;
@@ -218,6 +243,66 @@ impl MemoryStore {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| RuntimeError::Memory(format!("card {slug} not readable: {e}")))?;
         parse_card(&path, &text)
+    }
+
+    /// Cards relevant to `query`, ranked by recency × use count. Cards older
+    /// than the half-life decay toward zero; frequently injected cards rise.
+    /// A non-empty query only returns cards with at least one keyword hit.
+    pub fn ranked_cards(&self, query: &str, limit: usize) -> Result<Vec<Card>> {
+        let now = now_unix_s();
+        let tokens = query_tokens(query);
+        let mut scored: Vec<(f64, Card)> = self
+            .list_cards()?
+            .into_iter()
+            .filter_map(|card| {
+                let score = card_score(&card, &tokens, now);
+                score.map(|score| (score, card))
+            })
+            .collect();
+        scored.sort_by(|left, right| right.0.total_cmp(&left.0));
+        Ok(scored
+            .into_iter()
+            .take(limit.max(1))
+            .map(|(_, card)| card)
+            .collect())
+    }
+
+    /// Mark a card as used, so frequency and recency reflect real injections.
+    pub fn touch_card(&self, slug: &str) -> Result<()> {
+        let mut card = self.read_card(slug)?;
+        card.use_count = card.use_count.saturating_add(1);
+        card.last_used_unix_s = now_unix_s();
+        let text = render_card(&card);
+        atomic_write_file(&self.cards_dir().join(format!("{}.md", card.slug)), text.as_bytes())
+    }
+
+    /// Render the ranked memory block injected into the built-in prompt.
+    pub fn context_block(&self, query: &str, limit: usize, max_chars: usize) -> Result<String> {
+        let cards = self.ranked_cards(query, limit)?;
+        let mut body = String::new();
+        for card in cards {
+            let snippet: String = card
+                .body
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(240)
+                .collect();
+            let line = format!("- [{}] {}\n  {}\n", card.scope, card.summary, snippet);
+            if !body.is_empty() && body.len() + line.len() > max_chars {
+                break;
+            }
+            body.push_str(&line);
+            let _ = self.touch_card(&card.slug);
+        }
+        if body.is_empty() {
+            Ok(String::new())
+        } else {
+            Ok(format!(
+                "Verified memory (recency × use; older cards decay):\n{body}"
+            ))
+        }
     }
 
     /// Rebuild the disposable local FTS5 index from `cards/*.md`.
@@ -422,12 +507,15 @@ fn yaml_unquote(value: &str) -> String {
 
 fn render_card(card: &Card) -> String {
     format!(
-        "---\nhandle: {}\nsha256: {}\nscope: {}\nmark_ref: {}\nsummary: {}\n---\n{}",
+        "---\nhandle: {}\nsha256: {}\nscope: {}\nmark_ref: {}\nsummary: {}\ncreated_unix_s: {}\nlast_used_unix_s: {}\nuse_count: {}\n---\n{}",
         yaml_quote(&card.handle),
         yaml_quote(&card.sha256),
         yaml_quote(&card.scope),
         yaml_quote(&card.mark_ref),
         yaml_quote(&card.summary),
+        card.created_unix_s,
+        card.last_used_unix_s,
+        card.use_count,
         card.body
     )
 }
@@ -471,6 +559,18 @@ fn parse_card(path: &Path, text: &str) -> Result<Card> {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_string();
+    let created = fields
+        .get("created_unix_s")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| file_mtime_s(path));
+    let last_used = fields
+        .get("last_used_unix_s")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(created);
+    let use_count = fields
+        .get("use_count")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
     Ok(Card {
         slug,
         handle: get("handle")?,
@@ -479,7 +579,63 @@ fn parse_card(path: &Path, text: &str) -> Result<Card> {
         mark_ref: get("mark_ref")?,
         summary: get("summary")?,
         body: body.join("\n"),
+        created_unix_s: created,
+        last_used_unix_s: last_used,
+        use_count,
     })
+}
+
+fn file_mtime_s(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| age.as_secs())
+        .unwrap_or_else(now_unix_s)
+}
+
+pub fn now_unix_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|age| age.as_secs())
+        .unwrap_or(0)
+}
+
+fn query_tokens(query: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = query
+        .split(|ch: char| !ch.is_alphanumeric())
+        .map(|token| token.to_ascii_lowercase())
+        .filter(|token| token.len() >= 3)
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+/// Recency × frequency, with a keyword boost. `None` means "not relevant to
+/// this query"; unrelated cards must not spend prompt tokens.
+fn card_score(card: &Card, tokens: &[String], now: u64) -> Option<f64> {
+    let last = if card.last_used_unix_s > 0 {
+        card.last_used_unix_s
+    } else if card.created_unix_s > 0 {
+        card.created_unix_s
+    } else {
+        now
+    };
+    let age_days = now.saturating_sub(last) as f64 / 86_400.0;
+    // 14-day half-life: stale memory fades, but never disappears.
+    let decay = 0.5f64.powf(age_days / 14.0);
+    let frequency = 1.0 + (1.0 + card.use_count as f64).ln();
+    let haystack = format!("{} {}", card.summary, card.body).to_ascii_lowercase();
+    let hits = tokens
+        .iter()
+        .filter(|token| haystack.contains(token.as_str()))
+        .count();
+    if !tokens.is_empty() && hits == 0 {
+        return None;
+    }
+    let relevance = 1.0 + 0.75 * hits as f64;
+    Some(decay * frequency * relevance)
 }
 
 #[cfg(test)]
@@ -612,6 +768,108 @@ mod tests {
         };
         let err = store.promote_card(draft, MarkState::Marked).unwrap_err();
         assert!(matches!(err, RuntimeError::Memory(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn card_draft(store: &MemoryStore, slug: &str, summary: &str, body: &str) -> CardDraft {
+        let receipt = store.put_receipt(body.as_bytes()).unwrap();
+        CardDraft {
+            slug: Some(slug.into()),
+            handle: receipt.handle,
+            scope: "verified".into(),
+            summary: summary.into(),
+            mark_ref: format!("mark-{slug}"),
+            body: body.into(),
+        }
+    }
+
+    #[test]
+    fn recall_is_relevance_gated_and_counts_usage() {
+        let dir = crate::test_support::temp_dir("memory-recall");
+        let store = MemoryStore::open(&dir).unwrap();
+        let rules = store
+            .promote_card(
+                card_draft(
+                    &store,
+                    "ownership",
+                    "Ownership rules",
+                    "Buffers have unique ownership; borrowing must not outlive.",
+                ),
+                MarkState::Marked,
+            )
+            .unwrap();
+        store
+            .promote_card(
+                card_draft(
+                    &store,
+                    "banana",
+                    "Banana handling",
+                    "Peel bananas from the stem end.",
+                ),
+                MarkState::Marked,
+            )
+            .unwrap();
+
+        let block = store.context_block("ownership of buffers", 5, 1_400).unwrap();
+        assert!(block.contains("Ownership rules"), "{block}");
+        assert!(block.contains("Verified memory"), "{block}");
+        assert!(!block.contains("Banana handling"), "{block}");
+
+        let touched = store.read_card(&rules.slug).unwrap();
+        assert_eq!(touched.use_count, 1);
+        assert!(touched.last_used_unix_s >= rules.last_used_unix_s);
+
+        // Silence beats prompt noise: unrelated queries recall nothing.
+        let empty = store
+            .context_block("unrelated-term-zzz", 5, 1_400)
+            .unwrap();
+        assert!(empty.is_empty(), "{empty}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_cards_decay_and_frequent_cards_rise() {
+        let dir = crate::test_support::temp_dir("memory-decay");
+        let store = MemoryStore::open(&dir).unwrap();
+        for slug in ["stale", "fresh", "frequent"] {
+            store
+                .promote_card(
+                    card_draft(&store, slug, "Ownership rules", "ownership facts"),
+                    MarkState::Marked,
+                )
+                .unwrap();
+        }
+
+        // Age the stale card by six months; the 14-day half-life buries it.
+        let mut stale = store.read_card("stale").unwrap();
+        let six_months = 180 * 86_400;
+        stale.created_unix_s = stale.created_unix_s.saturating_sub(six_months);
+        stale.last_used_unix_s = stale.last_used_unix_s.saturating_sub(six_months);
+        let path = store.cards_dir().join("stale.md");
+        std::fs::write(&path, render_card(&stale)).unwrap();
+
+        store.touch_card("frequent").unwrap();
+        store.touch_card("frequent").unwrap();
+
+        let ranked = store.ranked_cards("ownership", 3).unwrap();
+        let order: Vec<&str> = ranked.iter().map(|card| card.slug.as_str()).collect();
+        assert_eq!(order, vec!["frequent", "fresh", "stale"], "{order:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_counters_survive_a_promotion_refresh() {
+        let dir = crate::test_support::temp_dir("memory-refresh");
+        let store = MemoryStore::open(&dir).unwrap();
+        let draft = card_draft(&store, "keep-usage", "Ownership rules", "ownership facts");
+        store
+            .promote_card(draft.clone(), MarkState::Marked)
+            .unwrap();
+        store.touch_card("keep-usage").unwrap();
+        store.touch_card("keep-usage").unwrap();
+
+        let refreshed = store.promote_card(draft, MarkState::Marked).unwrap();
+        assert_eq!(refreshed.use_count, 2, "re-verifying must not erase usage");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

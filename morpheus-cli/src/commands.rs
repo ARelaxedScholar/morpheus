@@ -10,7 +10,7 @@ use crate::pane;
 use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
 use crate::App;
 use morpheus_core::{
-    AdapterTier, BudgetMeterMode, EdgMode, FreehandMode, Grant, MarkState, ModelTier, PolicyAxes,
+    AdapterTier, BudgetMeterMode, EdgMode, FreehandMode, Grant, ModelTier, PolicyAxes,
     ReceiptsMode, RefusalReason,
 };
 use morpheus_runtime::profiles::{
@@ -3141,7 +3141,7 @@ fn cards_list(app: &App) -> Result<i32, CliError> {
         let _ = writeln!(
             out,
             "{}",
-            app.theme.dim("no cards yet — promote one with `morpheus cards promote`")
+            app.theme.dim("no cards yet — a passing `morpheus verify` promotes one automatically")
         );
     } else {
         let rows: Vec<Vec<Cell>> = cards
@@ -3268,8 +3268,7 @@ fn cards_promote(app: &App, args: PromoteArgs) -> Result<i32, CliError> {
         mark_ref: args.mark_ref.clone(),
         body: args.body.clone(),
     };
-    let mark_state: MarkState = args.mark_state.into();
-    match engine.promote_card(draft, mark_state) {
+    match engine.promote_card(draft) {
         Ok(card) => {
             let mut out = String::new();
             let _ = writeln!(

@@ -83,7 +83,7 @@ pub use mcp::{
     McpServer, McpToolInfo, McpTransport, DEFAULT_MCP_CALL_TIMEOUT_MS, DEFAULT_MCP_STARTUP_TIMEOUT_MS,
     MAX_MCP_TIMEOUT_MS, MCP_PROTOCOL_VERSION,
 };
-pub use memory::{Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
+pub use memory::{now_unix_s, Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
 pub use models::{
     default_model_for_harness, discover_models_for_harness, discover_models_for_harness_in,
     infer_model_tier, resolve_model_tier, DiscoveredModel,
@@ -94,8 +94,8 @@ pub use plugins::{
     PluginKind, PluginManifest, DEFAULT_PLUGIN_TIMEOUT_MS, MAX_PLUGIN_TIMEOUT_MS,
 };
 pub use profiles::{
-    default_profiles, find_profile, load_profile, load_profiles, write_default_profiles,
-    PolicyConfig, RoleProfile,
+    default_profiles, find_profile, load_profile, load_profiles, prompt_section_granted,
+    prompt_section_names, write_default_profiles, PolicyConfig, RoleProfile,
 };
 pub use tools::{DispatchConfig, DispatchTarget};
 pub use providers::{

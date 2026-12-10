@@ -237,6 +237,16 @@ pub fn prompt_section_names(mask: u64) -> Vec<String> {
     names_from_mask(PROMPT_SECTIONS, mask)
 }
 
+/// Whether one named prompt section is granted by `mask`. Allocation-free, so
+/// the hot path can ask per section without building a Vec.
+pub fn prompt_section_granted(mask: u64, name: &str) -> bool {
+    PROMPT_SECTIONS
+        .iter()
+        .position(|candidate| *candidate == name)
+        .map(|idx| (mask & (1u64 << idx)) != 0)
+        .unwrap_or(false)
+}
+
 pub fn workspace_names(mask: u64) -> Vec<String> {
     names_from_mask(WORKSPACES, mask)
 }

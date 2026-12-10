@@ -290,7 +290,8 @@ still come from `<workspace>/profiles/*.toml` and
 ## How Memory & Verification Work
 
 - **Tamper-evident log:** Every request, response, refusal, and verified checkpoint is appended to a SHA-256 hash-chained JSONL log under `profiles/<profile>/logs/`. Refusals are recorded as rows, never silently dropped.
-- **Verified checkpoints (not LLM opinions):** Knowledge cards under `profiles/<profile>/cards/` (indexed with SQLite FTS5) can only be promoted after a real deterministic check passes (a command exit code, a content hash, or a Verus/Edelweiss proof). An LLM saying "looks good" does not count.
+- **Verified checkpoints (not LLM opinions):** Knowledge cards under `profiles/<profile>/cards/` (indexed with SQLite FTS5) can only be promoted after a real deterministic check passes (a command exit code, a content hash, or a Verus/Edelweiss proof). An LLM saying "looks good" does not count. Promotion resolves the card's `--mark-ref` against the hash-chained log and rejects invented marks.
+- **Automatic recall:** A passing check promotes its card without a second command, and relevant cards are injected into every granted turn (freehand included). Ranking is recency × use: cards decay on a 14-day half-life and rise as they are actually used, and cards with no keyword overlap are simply not recalled.
 - **Large output handles:** Large tool outputs can be stored as SHA-256 blobs under `profiles/<profile>/handles/` and recalled on demand instead of bloating your prompt.
 - **Persistent preferences:** Your last harness, model, provider, role, theme, thinking effort, and `/naked` preference are saved to `~/.config/morpheus/prefs.json`.
 

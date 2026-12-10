@@ -7735,12 +7735,24 @@ impl TuiState {
                     let query = rest.join(" ");
                     let body = if query.is_empty() {
                         match engine.memory().list_cards() {
-                            Ok(cards) if !cards.is_empty() => cards
-                                .iter()
-                                .map(|c| format!("{}  ({})  {}", c.slug, c.scope, c.summary))
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                            _ => "no Mark-promoted cards yet".into(),
+                            Ok(cards) if !cards.is_empty() => {
+                                let now = morpheus_runtime::now_unix_s();
+                                cards
+                                    .iter()
+                                    .map(|c| {
+                                        format!(
+                                            "{}  ({})  {}  · used {}× · last {}d ago",
+                                            c.slug,
+                                            c.scope,
+                                            c.summary,
+                                            c.use_count,
+                                            now.saturating_sub(c.last_used_unix_s) / 86_400
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            }
+                            _ => "no Mark-promoted cards yet · run `morpheus verify` to create one".into(),
                         }
                     } else {
                         match engine.memory().search_cards(&query, 20) {

@@ -546,31 +546,13 @@ pub struct PromoteArgs {
     pub slug: String,
     #[arg(long, value_name = "SCOPE")]
     pub scope: String,
+    /// A Marked ledger row hash (or its task id / artifact hash).
     #[arg(long = "mark-ref", value_name = "REF")]
     pub mark_ref: String,
     #[arg(long, value_name = "TEXT")]
     pub summary: String,
     #[arg(long, value_name = "TEXT")]
     pub body: String,
-    #[arg(long = "mark-state", value_name = "marked|pending|failed")]
-    pub mark_state: MarkStateArg,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum MarkStateArg {
-    Marked,
-    Pending,
-    Failed,
-}
-
-impl From<MarkStateArg> for morpheus_core::MarkState {
-    fn from(value: MarkStateArg) -> Self {
-        match value {
-            MarkStateArg::Marked => morpheus_core::MarkState::Marked,
-            MarkStateArg::Pending => morpheus_core::MarkState::Pending,
-            MarkStateArg::Failed => morpheus_core::MarkState::VerificationFailed,
-        }
-    }
 }
 
 #[derive(Debug, Subcommand)]

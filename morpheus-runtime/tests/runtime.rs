@@ -229,16 +229,40 @@ fn barricade_cards_index_and_handoff() {
     };
 
     for blocked in [MarkState::Pending, MarkState::VerificationFailed] {
-        let err = engine.promote_card(draft.clone(), blocked).unwrap_err();
+        let err = engine
+            .memory()
+            .promote_card(draft.clone(), blocked)
+            .unwrap_err();
         assert!(matches!(err, RuntimeError::PromotionRejected(_)));
     }
-    let card = engine.promote_card(draft, MarkState::Marked).unwrap();
+    let err = engine.promote_card(draft.clone()).unwrap_err();
+    assert!(matches!(err, RuntimeError::Memory(_)));
+
+    let artifact = engine.workspace().join("artifact.txt");
+    std::fs::write(&artifact, b"durable artifact body").unwrap();
+    let expected = sha256_hex(b"durable artifact body");
+    let report = engine
+        .verify_and_record_file_hash(
+            "req_card",
+            "ownership-task",
+            "durable artifact body is present",
+            &artifact,
+            &expected,
+        )
+        .unwrap();
+    assert!(report.passed());
+    let mut routed = draft;
+    routed.mark_ref = "ownership-task".into();
+    let card = engine.promote_card(routed).unwrap();
     assert_eq!(card.sha256, receipt.sha256);
 
-    assert_eq!(engine.rebuild_index().unwrap(), 1);
+    assert_eq!(engine.rebuild_index().unwrap(), 2);
     let hits = engine.search_cards("ownership", 10).unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].slug, "ownership-rules");
+    assert!(hits.iter().any(|hit| hit.slug == "ownership-rules"));
+    // The passing check also left recallable memory with no manual promotion.
+    let auto = engine.read_card("verified-ownership-task").unwrap();
+    assert_eq!(auto.summary, "durable artifact body is present");
+    assert!(!auto.mark_ref.is_empty());
 
     let packet = engine.handoff(
         "Keep the gates exactly as specified.",
@@ -384,6 +408,87 @@ fn fuel_above_grant_ceiling_is_refused_as_budget_exhausted() {
     assert_eq!(rows[0].kind, RowKind::DeliveryRefused);
     assert_eq!(rows[0].reason.as_deref(), Some("budget_exhausted"));
     assert!(engine.ledger().verify_chain().unwrap().verified);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verified_memory_rides_along_with_native_cli_prompts() {
+    let dir = temp_dir("native-memory");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let body = "Artifact hashes are compared byte-for-byte before a mark is issued.";
+    let receipt = engine.put_receipt(body.as_bytes()).unwrap();
+    engine
+        .memory()
+        .promote_card(
+            CardDraft {
+                slug: Some("artifact-hashes".into()),
+                handle: receipt.handle,
+                scope: "verified".into(),
+                summary: "Artifact hash rules".into(),
+                mark_ref: "row".into(),
+                body: body.into(),
+            },
+            MarkState::Marked,
+        )
+        .unwrap();
+
+    let mut ctx = engine
+        .context_for_role("req_native_mem", "implementer")
+        .unwrap();
+    // The profile elides oversized payloads to handles; bind one so the sight
+    // gate sees the same shape a real turn would.
+    ctx.receipt_handle_bound = true;
+    let grant = engine
+        .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+        .unwrap();
+    let preview = engine
+        .preview_native_cli(
+            &ctx,
+            grant,
+            "reasonix",
+            "how are artifact hashes compared?",
+            &[],
+            &dir,
+        )
+        .unwrap();
+    assert!(
+        preview.args.iter().any(|arg| arg.contains("Verified memory")),
+        "native CLI prompt lost memory: {:?}",
+        preview.args
+    );
+    assert!(preview
+        .args
+        .iter()
+        .any(|arg| arg.contains("Artifact hash rules")));
+
+    // The grant is the gate: no memory section, no recall.
+    let memory_bit = (0..64)
+        .find(|idx| {
+            morpheus_runtime::prompt_section_names(1u64 << idx)
+                .iter()
+                .any(|name| name == "memory")
+        })
+        .map(|idx| 1u64 << idx)
+        .expect("memory is a prompt section");
+    let mut gated_ctx = ctx.clone();
+    gated_ctx.policy.prompt_sections &= !memory_bit;
+    let mut gated = grant;
+    gated.prompt_sections &= !memory_bit;
+    let preview = engine
+        .preview_native_cli(
+            &gated_ctx,
+            gated,
+            "reasonix",
+            "how are artifact hashes compared?",
+            &[],
+            &dir,
+        )
+        .unwrap();
+    assert!(
+        !preview.args.iter().any(|arg| arg.contains("Verified memory")),
+        "memory must not fire when the section is not granted"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

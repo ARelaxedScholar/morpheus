@@ -64,3 +64,21 @@ populates the cache; that is the one-time cost per config change.
 `peak_rss_kb` is `RUSAGE_CHILDREN.ru_maxrss` across the whole test, so it
 reflects the cold run that spawned the servers; a warm run's RSS is not
 separately measured yet.
+
+## Cost: automatic memory recall
+
+Every granted turn now scans `profiles/<profile>/cards/` to rank verified cards
+by recency × use. Measured on the release binary as the delta of
+`morpheus --json cards list` (includes process start; the delta isolates the
+scan), 25 runs each:
+
+| Cards | Median | Delta |
+|---|---|---|
+| 0 | 6.80 ms | — |
+| 200 | 10.45 ms | ~3.7 ms (~18 µs/card) |
+
+A warm turn is 57 ms, so recall is under 1% at the sizes seen today (0 cards,
+0 recalls) and ~6% with 200 cards. The scan is a plain readdir + read/parse with
+no index, daemon, or extra process. If a profile ever grows into the thousands
+of cards, the escape hatch is a one-file digest written on promotion; do not
+add a second store until the numbers above are the problem.
