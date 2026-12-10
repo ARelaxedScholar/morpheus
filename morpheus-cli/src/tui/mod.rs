@@ -108,7 +108,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/skills", "[query] · show <name> · use <name> · clear  list/borrow harness skills"),
     ("/rules", "show absorbed project instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, ...)"),
     ("/mcp", "[list|tools|show|add|remove|import|enable|disable|reload]  MCP servers from every harness"),
-    ("/diff", "[staged|stat|checkpoint [id]|<ref>]  colorized git diff in-pane"),
+    ("/diff", "[staged|stat|turn [n]|checkpoint [id]|<ref>]  colorized git diff in-pane"),
     ("/undo", "[list|<id|n>]  restore working tree to a per-turn git checkpoint (pairs the transcript when it can)"),
     ("/rewind", "[list|<id|n>]  atomic: restore files AND drop that turn onward (refuses if unpaired)"),
     ("/worktree", "[list|new <name> [base]|switch <name|main>|remove <name> [--force]]  isolated git worktree tabs"),
@@ -5234,6 +5234,10 @@ impl TuiState {
             Some("checkpoint") | Some("cp") => {
                 let target = rest.get(1).map(|s| (*s).to_string());
                 DiffMode::Checkpoint(target)
+            }
+            Some("turn") | Some("t") => {
+                let target = rest.get(1).map(|s| (*s).to_string());
+                DiffMode::Turn(target)
             }
             Some(other) => DiffMode::Ref(other.to_string()),
         };

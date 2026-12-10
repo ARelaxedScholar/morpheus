@@ -68,6 +68,9 @@ pub enum DiffMode {
     Staged,
     Stat,
     Checkpoint(Option<String>),
+    /// Net change of one completed turn: the pre-turn checkpoint vs the
+    /// `after …` checkpoint for the same prompt. `1` is the newest turn.
+    Turn(Option<String>),
     Ref(String),
 }
 
@@ -542,6 +545,32 @@ pub fn git_diff(dir: &Path, tab: &str, mode: DiffMode) -> Result<DiffReport> {
             let short = &chosen.commit_oid[..8.min(chosen.commit_oid.len())];
             (format!("git diff checkpoint {short}"), patch)
         }
+        DiffMode::Turn(target) => {
+            let checkpoints = list_checkpoints(&root, tab)?;
+            let pairs = turn_pairs(&checkpoints);
+            let index = match target.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+                None => 1usize,
+                Some(raw) => raw.parse::<usize>().map_err(|_| {
+                    RuntimeError::Adapter(format!(
+                        "turn diff expects a number, got {raw:?}"
+                    ))
+                })?,
+            };
+            if index == 0 || index > pairs.len() {
+                return Err(RuntimeError::Adapter(format!(
+                    "no turn #{index}; {} completed turn(s) have paired checkpoints",
+                    pairs.len()
+                )));
+            }
+            let (pre, post) = &pairs[pairs.len() - index];
+            let mut cmd = git_cmd(&root);
+            cmd.args(["diff", "--no-color", &pre.tree_oid, &post.tree_oid]);
+            let patch = run_git_text(cmd, "git diff turn")?;
+            (
+                format!("git diff turn {index} · {}", pre.label),
+                patch,
+            )
+        }
         DiffMode::Ref(git_ref) => {
             let git_ref = git_ref.trim();
             if git_ref.is_empty() || git_ref.starts_with('-') {
@@ -571,6 +600,28 @@ pub fn git_diff(dir: &Path, tab: &str, mode: DiffMode) -> Result<DiffReport> {
         truncated,
         empty: false,
     })
+}
+
+/// Pair each pre-turn checkpoint with the `after …` checkpoint created when
+/// that turn settled. Safety (`pre-undo …`) and unpaired checkpoints are
+/// skipped; the result is ordered oldest → newest.
+fn turn_pairs(checkpoints: &[GitCheckpoint]) -> Vec<(GitCheckpoint, GitCheckpoint)> {
+    let mut chronological: Vec<&GitCheckpoint> = checkpoints.iter().collect();
+    chronological.reverse();
+    let mut pairs = Vec::new();
+    for (index, checkpoint) in chronological.iter().enumerate() {
+        if checkpoint.label.starts_with("after ") || checkpoint.label.starts_with("pre-undo") {
+            continue;
+        }
+        let expected = checkpoint_label(&format!("after {}", checkpoint.label));
+        if let Some(post) = chronological[index + 1..]
+            .iter()
+            .find(|candidate| candidate.label == expected)
+        {
+            pairs.push(((*checkpoint).clone(), (*post).clone()));
+        }
+    }
+    pairs
 }
 
 /// List all Git worktrees attached to this repository.
@@ -777,6 +828,32 @@ mod tests {
             .unwrap();
         assert!(commit.success());
         dir
+    }
+
+    #[test]
+    fn turn_diff_pairs_pre_and_post_checkpoints() {
+        let repo = init_temp_repo("turn-diff");
+        create_checkpoint(&repo, "main", "fix the bug").unwrap();
+        std::fs::write(repo.join("hello.txt"), "v2-fixed\n").unwrap();
+        create_checkpoint(&repo, "main", "after fix the bug").unwrap();
+        create_checkpoint(&repo, "main", "unrelated follow-up").unwrap();
+        std::fs::write(repo.join("hello.txt"), "v3\n").unwrap();
+        create_checkpoint(&repo, "main", "after unrelated follow-up").unwrap();
+
+        let latest = git_diff(&repo, "main", DiffMode::Turn(None)).unwrap();
+        assert!(latest.title.contains("turn 1"), "{}", latest.title);
+        assert!(latest.title.contains("unrelated follow-up"));
+        assert!(latest.body.contains("+v3"));
+        assert!(!latest.body.contains("+v2-fixed"));
+
+        let previous = git_diff(&repo, "main", DiffMode::Turn(Some("2".into()))).unwrap();
+        assert!(previous.title.contains("turn 2"));
+        assert!(previous.body.contains("+v2-fixed"));
+        assert!(!previous.body.contains("+v3"));
+
+        let missing = git_diff(&repo, "main", DiffMode::Turn(Some("9".into())));
+        assert!(missing.is_err(), "out-of-range turn must fail cleanly");
+        let _ = std::fs::remove_dir_all(repo);
     }
 
     #[test]
