@@ -63,6 +63,15 @@ pub fn user_mcp_config_path(home: Option<&Path>) -> Option<PathBuf> {
     config_home(home).map(|config| config.join("morpheus").join("mcp.toml"))
 }
 
+/// Codex's config root: `$CODEX_HOME` when set — even to an empty string, which
+/// makes Codex read `./config.toml` — else `$HOME/.codex`. Discovery and the
+/// registry fingerprint share this so they always name the same file.
+fn codex_home(home: &Path) -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+}
+
 /// `<workspace>/.morpheus/mcp.toml`.
 pub fn workspace_mcp_config_path(workspace: &Path) -> PathBuf {
     workspace.join(".morpheus").join("mcp.toml")
@@ -409,10 +418,7 @@ impl McpRegistry {
             registry.read_claude_json(&home.join(".claude.json"), "claude");
             registry.read_json_servers(&home.join(".claude/settings.json"), "claude");
             registry.read_json_servers(&home.join(".claude/settings.local.json"), "claude");
-            let codex_home = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".codex"));
-            registry.read_codex(&codex_home.join("config.toml"), "codex");
+            registry.read_codex(&codex_home(home).join("config.toml"), "codex");
             if let Some(config) = config_home(Some(home)) {
                 registry.read_opencode(&config.join("opencode/opencode.json"), "opencode");
                 registry.read_opencode(&config.join("opencode/opencode.jsonc"), "opencode");
@@ -2599,10 +2605,7 @@ fn registry_fingerprint(
     ];
     if let Some(home) = home {
         let config_home = config_home(Some(home));
-        let codex_home = std::env::var_os("CODEX_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".codex"));
+        let codex_home = codex_home(home);
         for file in [
             home.join(".claude.json"),
             home.join(".claude/settings.json"),
@@ -2616,6 +2619,9 @@ fn registry_fingerprint(
             home.join(".gemini/settings.json"),
             home.join(".gemini/config/mcp_config.json"),
             home.join(".reasonix/config.toml"),
+            // `discover_uncached` falls back to this literal path when
+            // `.reasonix/config.toml` is absent, regardless of XDG_CONFIG_HOME.
+            home.join(".config/reasonix/config.toml"),
             home.join(".copilot/mcp-config.json"),
             home.join(".cursor/mcp.json"),
             home.join(".codeium/windsurf/mcp_config.json"),
@@ -2646,6 +2652,11 @@ fn registry_fingerprint(
             "antigravity-ide",
             "antigravity-backup",
         ] {
+            // Antigravity declares servers both at the flavor root and inside
+            // each plugin; both are read, so both must invalidate the snapshot.
+            parts.push(file_state(
+                &home.join(format!(".gemini/{flavor}/mcp_config.json")),
+            ));
             parts.push(plugin_config_state(
                 &home.join(format!(".gemini/{flavor}/plugins")),
             ));
@@ -3861,6 +3872,29 @@ for line in sys.stdin:
         let workspace = registry_fingerprint(Some(&ws), Some(&home), true);
         assert_ne!(edited_plugin, workspace);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn registry_fingerprint_tracks_antigravity_server_configs() {
+        let root = temp_dir("mcp-fingerprint-agy");
+        let home = root.join("home");
+        let ws = root.join("ws");
+        let config = home.join(".gemini/antigravity/mcp_config.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&config, br#"{"mcpServers":{"first":{"command":"echo"}}}"#).unwrap();
+
+        let before = registry_fingerprint(Some(&ws), Some(&home), false);
+        std::fs::write(&config, br#"{"mcpServers":{"second":{"command":"echo"}}}"#).unwrap();
+        let after = registry_fingerprint(Some(&ws), Some(&home), false);
+
+        // The flavor root config is read by `discover_uncached`, so an edit
+        // must flip the snapshot key; otherwise `mcp list` serves dead servers.
+        assert_ne!(
+            before, after,
+            "editing an Antigravity server config must invalidate the snapshot"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

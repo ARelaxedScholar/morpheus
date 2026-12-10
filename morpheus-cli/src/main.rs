@@ -142,7 +142,7 @@ pub fn sanitize_segment(input: &str, fallback: &str) -> String {
 /// scoping the default by the canonical workspace path keeps two repositories
 /// from sharing (and silently resuming) the same transcript.
 pub fn default_tab_for(dir: &std::path::Path) -> String {
-    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canonical = canonical_workspace(dir);
     let name = canonical
         .file_name()
         .and_then(|name| name.to_str())
@@ -150,6 +150,69 @@ pub fn default_tab_for(dir: &std::path::Path) -> String {
     let slug = sanitize_segment(name, "session");
     let digest = morpheus_runtime::sha256_hex(canonical.to_string_lossy().as_bytes());
     format!("{slug}-{}", &digest[..8])
+}
+
+/// Canonicalize the part of a path that exists, then re-attach the rest. `init`
+/// names a session before it creates the workspace, and the directory has to
+/// name the same session afterwards (`--dir rel/new init` then `--dir rel/new`
+/// used to hash two different paths).
+fn canonical_workspace(dir: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(dir) {
+        return canonical;
+    }
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = absolute.clone();
+    loop {
+        if let Ok(base) = std::fs::canonicalize(&current) {
+            let mut out = base.clone();
+            for part in tail.iter().rev() {
+                // The missing tail is normalised lexically against the resolved
+                // ancestor: `.` vanishes and `..` cancels the component before
+                // it, climbing above `base` when the OS would climb too.
+                if part.as_os_str() == std::ffi::OsStr::new(".") {
+                    continue;
+                }
+                if part.as_os_str() == std::ffi::OsStr::new("..") {
+                    // `..` in the missing tail climbs past the resolved
+                    // ancestor exactly as `create_dir_all`/`canonicalize` will:
+                    // only the filesystem root stops it (`PathBuf::pop` is a
+                    // no-op there), never `base`.
+                    out.pop();
+                    continue;
+                }
+                out.push(part);
+            }
+            return out;
+        }
+        // Peel the last component. `file_name()` returns `None` for a path that
+        // ends in `..`, so walk components instead and keep `..` in the tail.
+        let step = current
+            .components()
+            .next_back()
+            .map(|component| match component {
+                std::path::Component::Normal(name) => (true, Some(name.to_os_string())),
+                std::path::Component::ParentDir => (true, Some(std::ffi::OsString::from(".."))),
+                std::path::Component::CurDir => (true, None),
+                _ => (false, None),
+            });
+        match step {
+            Some((true, Some(part))) => {
+                tail.push(part);
+                current.pop();
+            }
+            Some((true, None)) => {
+                current.pop();
+            }
+            _ => return absolute,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -181,5 +244,66 @@ mod tests {
         assert!(scoped.starts_with("morpheus-tab-a-"), "{scoped}");
         let _ = std::fs::remove_dir_all(first_dir);
         let _ = std::fs::remove_dir_all(second_dir);
+    }
+
+    #[test]
+    fn a_missing_workspace_uses_the_tab_it_will_have_once_created() {
+        let root = temp_dir("missing");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        // `--dir rel/new init` names the session before the directory exists.
+        let missing = root.join("new/deep");
+        let before = default_tab_for(&missing);
+        std::fs::create_dir_all(&missing).unwrap();
+        assert_eq!(before, default_tab_for(&missing), "init tab must be reused");
+
+        // The same directory spelled with `..` resolves to the same session.
+        let lexical = repo.join("..").join("later");
+        let before = default_tab_for(&lexical);
+        std::fs::create_dir_all(&lexical).unwrap();
+        assert_eq!(before, default_tab_for(&lexical));
+
+        // A missing sibling before `..` cancels lexically: `missing/../fresh`
+        // names `fresh`, before and after `init` creates the directories.
+        let cancelled = root.join("missing").join("..").join("fresh");
+        let target = root.join("fresh");
+        assert_eq!(default_tab_for(&cancelled), default_tab_for(&target));
+        std::fs::create_dir_all(&cancelled).unwrap();
+        assert_eq!(default_tab_for(&cancelled), default_tab_for(&target));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_missing_tail_climbs_with_parent_steps_the_way_the_os_will() {
+        let root = temp_dir("parents");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        // `a/missing/../../x` climbs out of the missing tail and out of `work`
+        // itself: the OS creates `work/x`, so `init` must hash that path, not a
+        // tail clamped below `work`.
+        std::fs::create_dir_all(work.join("a")).unwrap();
+        let climbing = work.join("a/missing/../../x");
+        let before = default_tab_for(&climbing);
+        assert_eq!(before, default_tab_for(&work.join("x")));
+        std::fs::create_dir_all(&climbing).unwrap();
+        assert_eq!(before, default_tab_for(&climbing), "init tab must be reused");
+
+        // A tail that ends in `..` climbs the same way.
+        let lone = work.join("new2/../..");
+        let before = default_tab_for(&lone);
+        assert_eq!(before, default_tab_for(&root));
+        std::fs::create_dir_all(&lone).unwrap();
+        assert_eq!(before, default_tab_for(&lone));
+
+        // And `..` right after a missing component cancels only that component.
+        let sibling = work.join("missing/../fresh");
+        let before = default_tab_for(&sibling);
+        assert_eq!(before, default_tab_for(&work.join("fresh")));
+        std::fs::create_dir_all(&sibling).unwrap();
+        assert_eq!(before, default_tab_for(&sibling));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

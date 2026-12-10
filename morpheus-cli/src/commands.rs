@@ -781,7 +781,9 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
     let profile_name = engine.profile_name().unwrap_or("default").to_string();
     let rows = engine.ledger().rows()?;
     let chain = engine.ledger().verify_chain();
-    let cards = engine.memory().list_cards()?;
+    // One unreadable card must not make the diagnostic command fail; report
+    // the count of readable cards and how many files were skipped.
+    let (cards, skipped_cards) = engine.memory().scan_cards()?;
     let latest_mark = engine.latest_mark_state()?;
     let harnesses = detect_harnesses();
     let workspace_trusted = morpheus_runtime::is_workspace_trusted(engine.workspace());
@@ -947,6 +949,21 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", app.theme.section("memory & marks"));
     let _ = writeln!(out, "{}", kv(&app.theme, "cards", format!("{}", cards.len())));
+    if !skipped_cards.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}",
+            kv(
+                &app.theme,
+                "unreadable",
+                app.theme.amber(format!(
+                    "{} card file(s) · {}",
+                    skipped_cards.len(),
+                    skipped_cards[0]
+                ))
+            )
+        );
+    }
     let _ = writeln!(
         out,
         "{}",
@@ -984,6 +1001,7 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
             "verification_failed": failures,
         },
         "cards": cards.len(),
+        "skipped_cards": skipped_cards.len(),
         "latest_mark": theme::mark_label(latest_mark),
     });
     app.emit(out.trim_end(), value);
@@ -3200,8 +3218,15 @@ fn cards_list(app: &App) -> Result<i32, CliError> {
     Ok(0)
 }
 
+/// Human display of a card summary: one line, whitespace-collapsed, so a
+/// hand-edited newline cannot forge extra display rows.
+pub(crate) fn single_line(summary: &str) -> String {
+    summary.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A table cell never wraps: summaries are one line, and the column is short.
 fn display_summary(summary: &str) -> String {
+    let summary = single_line(summary);
     let mut out: String = summary.chars().take(80).collect();
     if summary.chars().count() > 80 {
         out.push('…');

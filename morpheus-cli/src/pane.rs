@@ -290,7 +290,13 @@ fn handle_slash(
         "unlearn" => {
             let target = match rest.as_slice() {
                 [] => {
-                    let cards = engine.memory().list_cards().unwrap_or_default();
+                    // Skip unreadable files instead of claiming there are no
+                    // cards (same degradation as `cards list`).
+                    let cards = engine
+                        .memory()
+                        .scan_cards()
+                        .map(|(cards, _)| cards)
+                        .unwrap_or_default();
                     let body = if cards.is_empty() {
                         "no cards to forget".to_string()
                     } else {
@@ -299,7 +305,12 @@ fn handle_slash(
                             .rev()
                             .take(10)
                             .map(|card| {
-                                format!("{}  [{}]  {}", card.slug, card.origin, card.summary)
+                                format!(
+                                    "{}  [{}]  {}",
+                                    card.slug,
+                                    card.origin,
+                                    commands::single_line(&card.summary)
+                                )
                             })
                             .collect::<Vec<_>>()
                             .join("\n");

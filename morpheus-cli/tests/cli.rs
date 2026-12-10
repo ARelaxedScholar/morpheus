@@ -1598,6 +1598,42 @@ fn unlearn_accepts_a_bare_last_and_cards_list_reports_corruption() {
 }
 
 #[test]
+fn status_and_unlearn_listing_survive_a_corrupt_card() {
+    let dir = temp_dir("status-corrupt");
+    assert!(run(&dir, &["init"]).status.success());
+    let learned = run_json(&dir, &["learn", "widgets", "are", "blue"]);
+    assert!(learned.status.success(), "{}", stdout(&learned));
+    let slug = json_of(&learned)["card"]["slug"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::write(profile_state_dir(&dir).join("cards/broken.md"), b"not a card\n").unwrap();
+
+    // `status` is the diagnostic command; one bad card file must not hide it.
+    let status = run_json(&dir, &["status"]);
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let value = json_of(&status);
+    assert_eq!(value["cards"], 1);
+    assert_eq!(value["skipped_cards"], 1);
+    let human = run(&dir, &["status"]);
+    assert!(human.status.success());
+    assert!(stdout(&human).contains("unreadable"), "{}", stdout(&human));
+
+    // `/unlearn` with no argument must still list the good card.
+    let listing = run_with_stdin(&dir, &["pane"], "/unlearn\n/quit\n");
+    assert!(listing.status.success(), "{}", stdout(&listing));
+    let text = stdout(&listing);
+    assert!(text.contains(&slug), "{text}");
+    assert!(!text.contains("no cards to forget"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_missing_workspace_is_an_error_but_init_creates_it() {
     let dir = temp_dir("missing-dir");
     let missing = dir.join("not-yet");
@@ -1614,6 +1650,44 @@ fn a_missing_workspace_is_an_error_but_init_creates_it() {
     let init = run(&missing, &["init"]);
     assert!(init.status.success(), "{}", stdout(&init));
     assert!(missing.is_dir());
+}
+
+#[test]
+fn init_names_the_tab_status_reuses_after_parent_steps_climb_out() {
+    // `work/a/missing/../../x` climbs out of `a` back into `work`, just as
+    // `create_dir_all` does, so the tab `init` prints before the directory
+    // exists must be the tab `status` resolves afterwards.
+    let root = temp_dir("tab-parents");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    // `a` exists, so `a/missing/../../x` must climb past it into `work`.
+    std::fs::create_dir_all(work.join("a")).unwrap();
+
+    for relative in [
+        "a/missing/../../x",
+        "new3/../../a",
+        "new2/../..",
+        "missing/..",
+    ] {
+        let target = work.join(relative);
+        let init = run_json(&target, &["init"]);
+        assert!(init.status.success(), "{relative}: {}", stdout(&init));
+        let init_tab = json_of(&init)["tab"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(!init_tab.is_empty(), "{relative}: no tab printed");
+
+        let status = run_json(&target, &["status"]);
+        assert!(status.status.success(), "{relative}: {}", stdout(&status));
+        let status_tab = json_of(&status)["tab"].as_str().unwrap().to_string();
+        assert_eq!(
+            init_tab, status_tab,
+            "{relative}: init named a tab status never uses"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2345,6 +2419,125 @@ fn mcp_discovers_and_merges_servers_from_every_harness() {
     assert!(names.contains(&"morpheus-only"), "{names:?}");
     assert!(names.contains(&"claude-only"), "{names:?}");
     assert!(names.contains(&"codex-only"), "{names:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_list_reflects_an_antigravity_config_edit() {
+    let dir = temp_dir("mcp-registry-cache");
+    let home = dir.join("home");
+    let config = home.join(".gemini/antigravity/mcp_config.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        r#"{"mcpServers":{"alpha":{"command":"echo","args":["a"]}}}"#,
+    )
+    .unwrap();
+
+    let list = || {
+        let output = base(&dir)
+            .env("HOME", &home)
+            .arg("--json")
+            .args(["mcp", "list"])
+            .output()
+            .expect("spawn morpheus");
+        assert!(output.status.success(), "{}", stdout(&output));
+        json_of(&output)
+    };
+
+    let cold = list();
+    assert_eq!(cold["count"], 1, "{cold}");
+    assert_eq!(cold["servers"][0]["name"], "alpha", "{cold}");
+
+    // The registry snapshot must follow an edit that only touches the
+    // Antigravity flavor root, not just its plugin tree.
+    std::fs::write(
+        &config,
+        r#"{"mcpServers":{"beta":{"command":"echo","args":["b"]}}}"#,
+    )
+    .unwrap();
+    let warm = list();
+    assert_eq!(warm["count"], 1, "{warm}");
+    assert_eq!(warm["servers"][0]["name"], "beta", "stale snapshot: {warm}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_list_reflects_a_reasonix_literal_fallback_edit() {
+    let dir = temp_dir("mcp-reasonix-fallback");
+    let home = dir.join("home");
+    // XDG_CONFIG_HOME points elsewhere (base()); the fallback is the literal
+    // `$HOME/.config/reasonix/config.toml` path.
+    let config = home.join(".config/reasonix/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "[[plugins]]\nname = \"alpha\"\ncommand = \"echo\"\nargs = [\"a\"]\n",
+    )
+    .unwrap();
+
+    let list = || {
+        let output = base(&dir)
+            .env("HOME", &home)
+            .arg("--json")
+            .args(["mcp", "list"])
+            .output()
+            .expect("spawn morpheus");
+        assert!(output.status.success(), "{}", stdout(&output));
+        json_of(&output)
+    };
+
+    let cold = list();
+    assert_eq!(cold["count"], 1, "{cold}");
+    assert_eq!(cold["servers"][0]["name"], "alpha", "{cold}");
+
+    // The fingerprint must cover the literal fallback, or the snapshot serves
+    // alpha after the file changes.
+    std::fs::write(
+        &config,
+        "[[plugins]]\nname = \"beta\"\ncommand = \"echo\"\nargs = [\"b\"]\n",
+    )
+    .unwrap();
+    let warm = list();
+    assert_eq!(warm["count"], 1, "{warm}");
+    assert_eq!(warm["servers"][0]["name"], "beta", "stale snapshot: {warm}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_list_follows_a_relative_codex_config_when_codex_home_is_empty() {
+    let dir = temp_dir("mcp-codex-home-empty");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // `CODEX_HOME=""` is a real value: Codex reads `./config.toml`, and the
+    // fingerprint must hash that same file, not `$HOME/.codex/config.toml`.
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "[mcp_servers.alpha]\ncommand = \"echo\"\n").unwrap();
+
+    let list = || {
+        let output = base(&dir)
+            .env("HOME", &home)
+            .env("CODEX_HOME", "")
+            .current_dir(&dir)
+            .arg("--json")
+            .args(["mcp", "list"])
+            .output()
+            .expect("spawn morpheus");
+        assert!(output.status.success(), "{}", stdout(&output));
+        json_of(&output)
+    };
+
+    let cold = list();
+    assert_eq!(cold["count"], 1, "{cold}");
+    assert_eq!(cold["servers"][0]["name"], "alpha", "{cold}");
+
+    std::fs::write(&config, "[mcp_servers.beta]\ncommand = \"echo\"\n").unwrap();
+    let warm = list();
+    assert_eq!(warm["count"], 1, "{warm}");
+    assert_eq!(warm["servers"][0]["name"], "beta", "stale snapshot: {warm}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

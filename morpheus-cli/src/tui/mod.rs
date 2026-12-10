@@ -7843,8 +7843,13 @@ impl TuiState {
                 };
                 if rest.is_empty() {
                     // Show what can be forgotten; deleting by an ambiguous
-                    // phrase is how memories disappear by accident.
-                    let cards = engine.memory().list_cards().unwrap_or_default();
+                    // phrase is how memories disappear by accident. Skip
+                    // unreadable files instead of claiming there are no cards.
+                    let cards = engine
+                        .memory()
+                        .scan_cards()
+                        .map(|(cards, _)| cards)
+                        .unwrap_or_default();
                     let body = if cards.is_empty() {
                         "no cards to forget".to_string()
                     } else {
@@ -7857,7 +7862,7 @@ impl TuiState {
                                     "{}  [{}]  {}{}",
                                     card.slug,
                                     card.origin,
-                                    card.summary,
+                                    commands::single_line(&card.summary),
                                     if card.pending_echo { "  · next turn" } else { "" }
                                 )
                             })
