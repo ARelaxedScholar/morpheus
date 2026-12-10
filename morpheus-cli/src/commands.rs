@@ -4,7 +4,7 @@
 
 use crate::cli::{
     CardsCmd, Command, HandlesCmd, LedgerCmd, McpAddArgs, McpCmd, ModelsCmd, ProfilesCmd,
-    PromoteArgs, RunArgs, SwapArgs, VerifyCmd,
+    PromoteArgs, RunArgs, SecretsCmd, SwapArgs, VerifyCmd,
 };
 use crate::pane;
 use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
@@ -81,6 +81,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Profiles { action }) => cmd_profiles(app, action),
         Some(Command::Models { action }) => cmd_models(app, action),
         Some(Command::Mcp { action }) => cmd_mcp(app, action),
+        Some(Command::Secrets { action }) => cmd_secrets(app, action),
         Some(Command::Trust {
             path,
             revoke,
@@ -1063,6 +1064,77 @@ fn cmd_trust(
 // ---------------------------------------------------------------------------
 // models
 // ---------------------------------------------------------------------------
+
+fn cmd_secrets(app: &App, action: SecretsCmd) -> Result<i32, CliError> {
+    use std::io::Read;
+    match action {
+        SecretsCmd::List => {
+            let store = morpheus_runtime::SecretStore::load()?;
+            let names = store.names();
+            let path = morpheus_runtime::secrets::path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(no config dir)".into());
+            let insecure = morpheus_runtime::secrets::insecure_permissions();
+            let mut human = format!("[MORPHEUS] secrets\npath  {path}\nkeys  {}", names.len());
+            if !names.is_empty() {
+                human.push('\n');
+                human.push_str(&names.join("\n"));
+            }
+            if insecure {
+                human.push_str(
+                    "\nwarning: file permissions are wider than 0600; rewrite any key to tighten them",
+                );
+            }
+            app.emit(
+                &human,
+                json!({
+                    "status": "ok",
+                    "path": path,
+                    "keys": names,
+                    "insecure_permissions": insecure,
+                }),
+            );
+            Ok(0)
+        }
+        SecretsCmd::Set { env } => {
+            let mut raw = String::new();
+            std::io::stdin().read_to_string(&mut raw)?;
+            let value = raw.trim_end_matches(['\r', '\n']).to_string();
+            let mut store = morpheus_runtime::SecretStore::load()?;
+            store.set(&env, &value)?;
+            let path = store.save()?;
+            let human = format!(
+                "[MORPHEUS] stored {env}\npath  {}\nThe value was read from stdin and is never printed.",
+                path.display()
+            );
+            app.emit(
+                &human,
+                json!({"status": "ok", "env": env, "path": path.display().to_string()}),
+            );
+            Ok(0)
+        }
+        SecretsCmd::Remove { env } => {
+            let mut store = morpheus_runtime::SecretStore::load()?;
+            let removed = store.remove(&env);
+            let path = store.save()?;
+            let human = if removed {
+                format!("[MORPHEUS] removed {env}\npath  {}", path.display())
+            } else {
+                format!("[MORPHEUS] no key named {env}\npath  {}", path.display())
+            };
+            app.emit(
+                &human,
+                json!({
+                    "status": "ok",
+                    "env": env,
+                    "removed": removed,
+                    "path": path.display().to_string(),
+                }),
+            );
+            Ok(0)
+        }
+    }
+}
 
 fn cmd_models(app: &App, action: Option<ModelsCmd>) -> Result<i32, CliError> {
     match action.unwrap_or(ModelsCmd::List { harness: None }) {

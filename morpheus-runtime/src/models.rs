@@ -1573,7 +1573,7 @@ pub fn model_availability_with(
                 config.api_key_env = env.trim().to_string();
             }
             let key_set = config.api_key_env.trim().is_empty()
-                || std::env::var_os(&config.api_key_env).is_some();
+                || crate::secrets::has_key(&config.api_key_env);
             let available = if config.key_optional {
                 !probe_local || local_endpoint_reachable(&config.base_url)
             } else {

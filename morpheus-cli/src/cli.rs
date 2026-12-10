@@ -92,6 +92,12 @@ pub enum Command {
         action: Option<McpCmd>,
     },
 
+    /// Manage the local provider-key store (0600 secrets.toml).
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsCmd,
+    },
+
     /// Trust or untrust this workspace's repo-scoped plugins, harnesses, and profiles.
     Trust {
         /// Workspace to trust (defaults to --dir).
@@ -238,9 +244,24 @@ pub struct McpAddArgs {
     pub command: Vec<String>,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum SecretsCmd {
+    /// List stored key names (values are never shown).
+    List,
+    /// Read a key from stdin and store it (never from argv).
+    Set {
+        #[arg(value_name = "ENV")]
+        env: String,
+    },
+    /// Remove a stored key.
+    Remove {
+        #[arg(value_name = "ENV")]
+        env: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum McpTransportArg {
-    Stdio,
+pub enum McpTransportArg {    Stdio,
     Http,
     Sse,
 }

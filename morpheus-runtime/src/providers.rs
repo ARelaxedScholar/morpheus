@@ -602,17 +602,29 @@ impl ProviderConfig {
         }
     }
 
-    /// Read the API key from the configured environment variable. A missing
-    /// key is a clean error, never a silently empty Authorization header.
+    /// Read the API key from the environment, then the local secret store. A
+    /// missing key is a clean error, never a silently empty Authorization
+    /// header.
     pub fn api_key(&self) -> Result<String> {
-        match std::env::var(&self.api_key_env) {
-            Ok(value) if !value.trim().is_empty() => Ok(value),
-            _ if self.key_optional => Ok(String::new()),
-            _ => Err(RuntimeError::Provider(format!(
-                "provider {} needs an API key in {}",
-                self.name, self.api_key_env
-            ))),
+        if let Ok(value) = std::env::var(&self.api_key_env) {
+            if !value.trim().is_empty() {
+                return Ok(value);
+            }
         }
+        if let Ok(store) = crate::secrets::SecretStore::load() {
+            if let Some(value) = store.get(&self.api_key_env) {
+                if !value.trim().is_empty() {
+                    return Ok(value.to_string());
+                }
+            }
+        }
+        if self.key_optional {
+            return Ok(String::new());
+        }
+        Err(RuntimeError::Provider(format!(
+            "provider {} needs an API key in {} (env or `morpheus secrets set {}`)",
+            self.name, self.api_key_env, self.api_key_env
+        )))
     }
 
     pub fn endpoint(&self) -> String {

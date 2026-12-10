@@ -1,0 +1,263 @@
+//! Local secret store for provider keys.
+//!
+//! Keys normally come from the environment. This store is the fallback for
+//! terminals that cannot export a variable for every local model: a 0600
+//! `~/.config/morpheus/secrets.toml` mapping env names to values.
+//!
+//! Values are never printed, logged, or written to the ledger. Only the key
+//! names are surfaced by `morpheus secrets list`.
+
+use crate::error::{Result, RuntimeError};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const SECRETS_FILE: &str = "secrets.toml";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SecretsFile {
+    #[serde(default)]
+    keys: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SecretStore {
+    values: BTreeMap<String, String>,
+}
+
+impl SecretStore {
+    pub fn load() -> Result<Self> {
+        Self::load_from(path().as_deref())
+    }
+
+    pub fn load_from(path: Option<&Path>) -> Result<Self> {
+        let Some(path) = path.filter(|path| path.is_file()) else {
+            return Ok(Self::default());
+        };
+        let text = std::fs::read_to_string(path)?;
+        let file: SecretsFile = toml::from_str(&text).map_err(|error| {
+            RuntimeError::InvalidProfile(format!("secrets: {}: {error}", path.display()))
+        })?;
+        Ok(Self {
+            values: file.keys,
+        })
+    }
+
+    pub fn get(&self, env: &str) -> Option<&str> {
+        self.values.get(env).map(String::as_str)
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        self.values.keys().map(String::as_str).collect()
+    }
+
+    pub fn set(&mut self, env: &str, value: &str) -> Result<()> {
+        validate_env(env)?;
+        if value.trim().is_empty() {
+            return Err(RuntimeError::InvalidProfile(
+                "secret value must not be empty".into(),
+            ));
+        }
+        self.values.insert(env.to_string(), value.to_string());
+        Ok(())
+    }
+
+    pub fn remove(&mut self, env: &str) -> bool {
+        self.values.remove(env).is_some()
+    }
+
+    /// Write atomically with 0600 permissions (0700 directory on Unix).
+    pub fn save(&self) -> Result<PathBuf> {
+        let path = path().ok_or_else(|| {
+            RuntimeError::InvalidProfile(
+                "cannot locate a config dir: set XDG_CONFIG_HOME or HOME".into(),
+            )
+        })?;
+        let file = SecretsFile {
+            keys: self.values.clone(),
+        };
+        let text = toml::to_string_pretty(&file)
+            .map_err(|error| RuntimeError::InvalidProfile(format!("secrets: {error}")))?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        restrict_dir(parent);
+        let tmp = parent.join(format!(".{SECRETS_FILE}.tmp.{}", std::process::id()));
+        write_private(&tmp, text.as_bytes())?;
+        if let Err(error) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+        restrict_file(&path);
+        Ok(path)
+    }
+}
+
+/// Env names are the lookup key; reject anything that is not a shell identifier.
+pub fn validate_env(env: &str) -> Result<()> {
+    let valid = !env.is_empty()
+        && env
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && env
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(RuntimeError::InvalidProfile(format!(
+            "invalid secret name {env:?}; use a shell env name like API_KEY_UNSLOTH"
+        )))
+    }
+}
+
+pub fn path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join("morpheus").join(SECRETS_FILE));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("morpheus")
+                .join(SECRETS_FILE)
+        })
+}
+
+/// Env first, then the store. Empty env names mean "no key required".
+pub fn has_key(env: &str) -> bool {
+    if env.trim().is_empty() {
+        return true;
+    }
+    if std::env::var_os(env).is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    SecretStore::load()
+        .ok()
+        .and_then(|store| store.get(env).map(|_| true))
+        .unwrap_or(false)
+}
+
+/// True when an existing secrets file is readable by group/other.
+pub fn insecure_permissions() -> bool {
+    let Some(path) = path().filter(|path| path.is_file()) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let insecure = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o077 != 0)
+            .unwrap_or(false)
+    };
+    #[cfg(not(unix))]
+    let insecure = {
+        let _ = path;
+        false
+    };
+    insecure
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    use std::io::Write;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(())
+}
+
+fn restrict_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn restrict_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morpheus-secrets-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn round_trips_and_never_exposes_values_in_names() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("secrets.toml");
+        let mut store = SecretStore::default();
+        store.set("API_KEY_UNSLOTH", "sk-live-123").unwrap();
+        store.set("OPENAI_API_KEY", "sk-openai").unwrap();
+        // Save uses the global path, so write the same file shape directly for
+        // this path-level test.
+        let file = SecretsFile {
+            keys: store.values.clone(),
+        };
+        std::fs::write(&path, toml::to_string_pretty(&file).unwrap()).unwrap();
+
+        let loaded = SecretStore::load_from(Some(&path)).unwrap();
+        assert_eq!(loaded.get("API_KEY_UNSLOTH"), Some("sk-live-123"));
+        assert_eq!(loaded.names(), vec!["API_KEY_UNSLOTH", "OPENAI_API_KEY"]);
+        assert!(loaded.names().iter().all(|name| !name.contains("sk-")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_invalid_env_names_and_empty_values() {
+        assert!(validate_env("API_KEY").is_ok());
+        assert!(validate_env("_LOCAL").is_ok());
+        assert!(validate_env("1KEY").is_err());
+        assert!(validate_env("KEY-WITH-DASH").is_err());
+        assert!(validate_env("").is_err());
+        let mut store = SecretStore::default();
+        assert!(store.set("API_KEY", "  ").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn saved_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("perms");
+        let path = dir.join("secrets.toml");
+        write_private(&path, b"x").unwrap();
+        restrict_file(&path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

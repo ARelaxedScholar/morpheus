@@ -1836,6 +1836,45 @@ api_key_env = "LOCAL_TEST_KEY"
 }
 
 #[test]
+fn secrets_set_list_and_remove_never_print_the_value() {
+    let dir = temp_dir("secrets");
+    let secret = "sk-test-do-not-print";
+    let added = run_with_stdin(
+        &dir,
+        &["secrets", "set", "API_KEY_UNSLOTH"],
+        &format!("{secret}\n"),
+    );
+    assert!(added.status.success(), "{}", stdout(&added));
+    assert!(!stdout(&added).contains(secret), "set output leaked the key");
+
+    let listed = run_json(&dir, &["secrets", "list"]);
+    assert!(listed.status.success(), "{}", stdout(&listed));
+    assert!(!stdout(&listed).contains(secret), "list output leaked the key");
+    let value = json_of(&listed);
+    assert!(value["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|key| key == "API_KEY_UNSLOTH"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(".xdg-config/morpheus/secrets.toml");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "secrets must not be readable by group/other");
+    }
+
+    let removed = run_json(&dir, &["secrets", "remove", "API_KEY_UNSLOTH"]);
+    assert!(removed.status.success(), "{}", stdout(&removed));
+    assert_eq!(json_of(&removed)["removed"], true);
+
+    let listed = run_json(&dir, &["secrets", "list"]);
+    assert!(json_of(&listed)["keys"].as_array().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn workspace_repo_config_requires_trust_and_trust_round_trips() {
     let dir = temp_dir("workspace-trust");
     let profile_dir = dir.join(".morpheus").join("profiles");
