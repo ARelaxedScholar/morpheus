@@ -489,13 +489,22 @@ impl MorpheusEngine {
     /// Prepend relevant verified cards when the target harness has no system
     /// prompt channel. A native CLI only receives text, so recall travels with
     /// the prompt instead of being silently dropped on that transport.
-    fn prompt_with_memory(&self, grant: Grant, prompt: &str, deliver: bool) -> String {
+    ///
+    /// Returns the prompt plus the slugs the block actually carries. Rendering
+    /// is not delivery: the caller commits those slugs only once the transport
+    /// has started, so a refused or failed run never spends a one-shot note.
+    fn prepare_prompt(&self, grant: Grant, prompt: &str) -> (String, Vec<String>) {
         if !crate::profiles::prompt_section_granted(grant.prompt_sections, "memory") {
-            return prompt.to_string();
+            return (prompt.to_string(), Vec::new());
         }
-        match self.memory.context_block(self.workspace(), prompt, 5, 1_400, deliver) {
-            Ok(block) if !block.is_empty() => format!("{block}\n\n{prompt}"),
-            _ => prompt.to_string(),
+        match self
+            .memory
+            .render_context_block(self.workspace(), prompt, 5, 1_400)
+        {
+            Ok((block, cards)) if !block.is_empty() => {
+                (format!("{block}\n\n{prompt}"), cards)
+            }
+            _ => (prompt.to_string(), Vec::new()),
         }
     }
 
@@ -516,8 +525,9 @@ impl MorpheusEngine {
         cwd: impl AsRef<Path>,
     ) -> Result<NativeCliResult> {
         let spec = adapter_for(harness)?;
-        let prompt = self.prompt_with_memory(grant, prompt, true);
-        NativeCli::new(&self.ledger).run(
+        let (prompt, cards) = self.prepare_prompt(grant, prompt);
+        let commit = || self.memory.commit_delivery(&cards);
+        NativeCli::new(&self.ledger).run_with_hook(
             ctx,
             grant,
             spec,
@@ -525,6 +535,7 @@ impl MorpheusEngine {
             allowed_tools,
             cwd.as_ref(),
             self.policy_epoch,
+            (!cards.is_empty()).then_some(&commit as &dyn Fn()),
         )
     }
 
@@ -550,8 +561,9 @@ impl MorpheusEngine {
         F: FnMut(&str),
     {
         let spec = adapter_for(harness)?;
-        let prompt = self.prompt_with_memory(grant, prompt, true);
-        NativeCli::new(&self.ledger).run_streaming(
+        let (prompt, cards) = self.prepare_prompt(grant, prompt);
+        let commit = || self.memory.commit_delivery(&cards);
+        NativeCli::new(&self.ledger).run_streaming_with_hook(
             ctx,
             grant,
             spec,
@@ -561,6 +573,7 @@ impl MorpheusEngine {
             self.policy_epoch,
             session_id,
             on_stdout_line,
+            (!cards.is_empty()).then_some(&commit as &dyn Fn()),
         )
     }
 
@@ -577,7 +590,7 @@ impl MorpheusEngine {
     ) -> Result<NativeCliPreview> {
         let spec = adapter_for(harness)?;
         // A preview must show the block without spending the one-shot echo.
-        let prompt = self.prompt_with_memory(grant, prompt, false);
+        let (prompt, _cards) = self.prepare_prompt(grant, prompt);
         NativeCli::new(&self.ledger).prepare(
             ctx,
             grant,

@@ -8,8 +8,9 @@
 //!   the evidence footer. Deterministic unless `--model` / `model=` is given.
 //!
 //! An optional model only rewrites prose; the evidence footer is appended by the
-//! runtime afterwards and a failed call falls back to the claim. The mark is the
-//! only thing that makes a card possible, so the model never decides truth.
+//! runtime afterwards and a failed call falls back to the verifier's own
+//! deterministic summary and evidence. The mark is the only thing that makes a
+//! card possible, so the model never decides truth.
 
 use crate::commands::CliError;
 use morpheus_runtime::models::DiscoveredModel;
@@ -147,7 +148,7 @@ pub fn learn(engine: &MorpheusEngine, request: &LearnRequest) -> Result<LearnOut
                 }
                 Err(error) => {
                     note = Some(format!(
-                        "distiller failed ({error}); kept the claim verbatim"
+                        "distiller failed ({error}); wrote the verifier's deterministic card instead"
                     ));
                 }
             }

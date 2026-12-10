@@ -1635,6 +1635,35 @@ impl<'a> NativeCli<'a> {
         cwd: &Path,
         current_epoch: u64,
     ) -> Result<NativeCliResult> {
+        self.run_with_hook(
+            ctx,
+            grant,
+            spec,
+            prompt,
+            allowed_tools,
+            cwd,
+            current_epoch,
+            None,
+        )
+    }
+
+    /// Like [`Self::run`], but invokes `on_started` exactly once, at the point
+    /// the transport accepted the turn: after the child spawned for a line
+    /// CLI, and after `session/prompt` was written for ACP. A gate refusal or
+    /// spawn failure never reaches it. Used to commit one-shot memory delivery
+    /// only for a turn that really started.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_hook(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        spec: &'static HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        current_epoch: u64,
+        on_started: Option<&dyn Fn()>,
+    ) -> Result<NativeCliResult> {
         let metrics = match evaluate(ctx, grant, spec, current_epoch)? {
             Ok(metrics) => metrics,
             Err(reason) => {
@@ -1694,7 +1723,7 @@ impl<'a> NativeCli<'a> {
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
-            let acp = crate::acp::run_acp_prompt(
+            let acp = crate::acp::run_acp_prompt_with_hook(
                 &program,
                 &args,
                 cwd,
@@ -1702,6 +1731,7 @@ impl<'a> NativeCli<'a> {
                 &ctx.request_id,
                 metrics,
                 ctx.permission,
+                on_started,
             )?;
             self.ledger.append(LedgerRow::response_observed(
                 ctx.request_id.clone(),
@@ -1720,6 +1750,11 @@ impl<'a> NativeCli<'a> {
         let mut child = command
             .spawn()
             .map_err(|e| RuntimeError::Adapter(format!("spawn {}: {e}", spec.name)))?;
+        // The child is running: this is the first moment the prompt can reach
+        // a model, so it is the only safe point to commit one-shot delivery.
+        if let Some(hook) = on_started {
+            hook();
+        }
         let stdin_handle = if stdin_piped {
             child.stdin.take().map(|mut stdin| {
                 let bytes = prompt.as_bytes().to_vec();
@@ -1774,7 +1809,41 @@ impl<'a> NativeCli<'a> {
         cwd: &Path,
         current_epoch: u64,
         session_id: Option<&str>,
+        on_stdout_line: F,
+    ) -> Result<NativeCliResult>
+    where
+        F: FnMut(&str),
+    {
+        self.run_streaming_with_hook(
+            ctx,
+            grant,
+            spec,
+            prompt,
+            allowed_tools,
+            cwd,
+            current_epoch,
+            session_id,
+            on_stdout_line,
+            None,
+        )
+    }
+
+    /// Like [`Self::run_streaming`], but invokes `on_started` exactly once,
+    /// after the child spawned (or the ACP `session/prompt` was written) and
+    /// before any output is read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streaming_with_hook<F>(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        spec: &'static HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        current_epoch: u64,
+        session_id: Option<&str>,
         mut on_stdout_line: F,
+        on_started: Option<&dyn Fn()>,
     ) -> Result<NativeCliResult>
     where
         F: FnMut(&str),
@@ -1838,7 +1907,7 @@ impl<'a> NativeCli<'a> {
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
-            let acp = crate::acp::run_acp_prompt(
+            let acp = crate::acp::run_acp_prompt_with_hook(
                 &program,
                 &args,
                 cwd,
@@ -1846,6 +1915,7 @@ impl<'a> NativeCli<'a> {
                 &ctx.request_id,
                 metrics,
                 ctx.permission,
+                on_started,
             )?;
             for line in acp.text.lines() {
                 on_stdout_line(line);
@@ -1867,6 +1937,9 @@ impl<'a> NativeCli<'a> {
         let mut child = command
             .spawn()
             .map_err(|e| RuntimeError::Adapter(format!("spawn {}: {e}", spec.name)))?;
+        if let Some(hook) = on_started {
+            hook();
+        }
 
         // Write piped stdin concurrently so prompts larger than the OS pipe
         // buffer can never deadlock if the child produces output before EOF.

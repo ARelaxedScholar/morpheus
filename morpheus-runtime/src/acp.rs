@@ -192,6 +192,26 @@ pub fn run_acp_prompt(
     metrics: ShapedMetrics,
     permission: PermissionPosture,
 ) -> Result<AcpRunResult> {
+    run_acp_prompt_with_hook(
+        program, args, cwd, prompt, request_id, metrics, permission, None,
+    )
+}
+
+/// Like [`run_acp_prompt`], but invokes `on_turn_accepted` exactly once, right
+/// after `session/prompt` has been written on a live session. The transport
+/// has accepted the turn at that point, so a caller that must not spend a
+/// one-shot note on a spawn or handshake failure can commit it here.
+#[allow(clippy::too_many_arguments)]
+pub fn run_acp_prompt_with_hook(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    prompt: &str,
+    request_id: &str,
+    metrics: ShapedMetrics,
+    permission: PermissionPosture,
+    on_turn_accepted: Option<&dyn Fn()>,
+) -> Result<AcpRunResult> {
     let mut guard = ChildGuard::spawn(program, args, cwd)?;
     let child = guard
         .child_mut()
@@ -254,6 +274,9 @@ pub fn run_acp_prompt(
             "prompt": [{"type": "text", "text": prompt}],
         },
     }))?;
+    if let Some(hook) = on_turn_accepted {
+        hook();
+    }
     let prompt_response = wire.expect_response(SESSION_PROMPT_ID, "session/prompt")?;
 
     // Most ACP agents stream every token as `session/update`; a few return the

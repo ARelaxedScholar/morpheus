@@ -21,13 +21,18 @@ There are exactly **three card origins**, and a card always says which one it is
 Only `verified` is machine-written. That is the point: the trusted label can
 never carry caller text.
 
-An `operator` note is the human speaking. It is stored verbatim, trusted because
-a person said it, and delivered to the very next turn (`pending_echo`) **in the
-workspace where it was typed**, even if that prompt shares no keyword with it.
-It never claims to be verified, and the injected block shows `[operator]` versus
-`[verified]`. After first delivery, ranked recall is profile-wide — a fact
-learned once is useful in every repo — but a note never lands in another repo's
-first turn.
+An `operator` **note** (`learn <text>`) is the human speaking. It is stored
+verbatim, trusted because a person said it, and delivered to the very next turn
+(`pending_echo`) **in the workspace where it was typed**, even if that prompt
+shares no keyword with it. It never claims to be verified, and the injected
+block shows `[operator]` versus `[verified]`. After first delivery, ranked
+recall is profile-wide — a fact learned once is useful in every repo — but a
+note never lands in another repo's first turn.
+
+`cards promote` is the other operator path, and it is *not* a note: it creates a
+ranked-only, profile-wide card (`pending_echo: false`, no workspace). Recall can
+surface it by relevance in any repo, but nothing force-delivers it on the next
+turn. Use `learn <text>` for a note that must land next turn.
 
 ## 1. Evidence is the only source of truth
 
@@ -87,7 +92,8 @@ point the same path at a local server, including a tiny model.
 - the card keeps `mark_ref` = the ledger row hash
 
 Failure paths never block memory: no key, no lower-tier model, a timeout, or
-non-JSON output all fall back to the claim verbatim, and the command says why.
+non-JSON output all fall back to the verifier's deterministic card (origin
+`verified`, every artifact and hash kept), and the command says why.
 
 Model choice: an available lower-tier model with a BYOK route (`morpheus models
 list` shows tier and availability; `--model ID` overrides it). Availability means
@@ -158,7 +164,7 @@ body can contain text a model wrote earlier.
 | `morpheus unlearn --last` / `/unlearn last` | forget the most recently created card |
 | `/unlearn` | list what can be forgotten, with slugs |
 | `morpheus cards list` / `search` / `rebuild` | inspect cards and the disposable FTS5 index |
-| `morpheus cards promote --mark-ref …` | hand-written card (`operator` origin), still gated on a real Mark |
+| `morpheus cards promote --mark-ref …` | hand-written card (`operator` origin), still gated on a real Mark; ranked-only, never force-delivered |
 
 `--mark REF` accepts the ledger row hash, the task id, the artifact hash, or the
 artifact path. With no `--mark`, the newest Marked row is used.
