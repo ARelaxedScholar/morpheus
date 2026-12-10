@@ -2125,6 +2125,12 @@ fn models_add_writes_a_workspace_catalog_entry_and_it_is_discovered() {
 #[test]
 fn models_add_persists_a_custom_endpoint_and_key_env() {
     let dir = temp_dir("models-add-custom");
+    // The CLI probes local endpoints with a real TCP connect, so the test must
+    // own a live socket instead of assuming something already listens on a
+    // fixed port. The listener stays bound for the whole test (add and list).
+    let _listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a live local endpoint");
+    let port = _listener.local_addr().expect("listener address").port();
+    let base_url = format!("http://127.0.0.1:{port}/v1");
     let added = run_models_json(
         &dir,
         &[
@@ -2134,7 +2140,7 @@ fn models_add_persists_a_custom_endpoint_and_key_env() {
             "--label",
             "Unsloth Qwen4",
             "--base-url",
-            "http://127.0.0.1:8888/v1",
+            &base_url,
             "--api-key-env",
             "API_KEY_UNSLOTH",
             "--workspace",
@@ -2142,12 +2148,12 @@ fn models_add_persists_a_custom_endpoint_and_key_env() {
     );
     assert!(added.status.success(), "{}", stdout(&added));
     let value = json_of(&added);
-    assert_eq!(value["base_url"], "http://127.0.0.1:8888/v1");
+    assert_eq!(value["base_url"], base_url.as_str());
     assert_eq!(value["api_key_env"], "API_KEY_UNSLOTH");
     assert_eq!(value["available"], true, "localhost needs no key");
 
     let text = std::fs::read_to_string(dir.join(".morpheus/models.toml")).unwrap();
-    assert!(text.contains("base_url = \"http://127.0.0.1:8888/v1\""));
+    assert!(text.contains(&format!("base_url = {base_url:?}")));
     assert!(text.contains("api_key_env = \"API_KEY_UNSLOTH\""));
 
     let listed = run_models_json(&dir, &["list", "--harness", "morpheus"]);
@@ -2159,7 +2165,7 @@ fn models_add_persists_a_custom_endpoint_and_key_env() {
         .iter()
         .find(|model| model["id"] == "unsloth/Qwen4-35B-A3B-GGUF")
         .expect("custom endpoint model is discovered");
-    assert_eq!(model["base_url"], "http://127.0.0.1:8888/v1");
+    assert_eq!(model["base_url"], base_url.as_str());
     assert_eq!(model["api_key_env"], "API_KEY_UNSLOTH");
     assert_eq!(model["available"], true);
 
