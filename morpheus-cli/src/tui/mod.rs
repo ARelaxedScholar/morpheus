@@ -1536,34 +1536,6 @@ impl OrchestratorTeam {
     }
 }
 
-/// Poll the attached host once a second and forward new events to the UI.
-fn start_session_watch(
-    url: String,
-    token: String,
-    after: u64,
-) -> (mpsc::Receiver<serde_json::Value>, Arc<AtomicBool>) {
-    let (tx, rx) = mpsc::channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_thread = Arc::clone(&stop);
-    std::thread::spawn(move || {
-        let mut cursor = after;
-        while !stop_thread.load(Ordering::SeqCst) {
-            if !token.trim().is_empty() {
-                if let Ok(events) = morpheus_runtime::serve_events(&url, &token, cursor, 100) {
-                    for event in events {
-                        if let Some(seq) = event.get("seq").and_then(|value| value.as_u64()) {
-                            cursor = cursor.max(seq);
-                        }
-                        let _ = tx.send(event);
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
-    });
-    (rx, stop)
-}
-
 fn load_keymap(dir: &Path) -> (Keymap, Option<PathBuf>, Vec<String>) {    if cfg!(test) {
         return (Keymap::defaults(), None, Vec::new());
     }
@@ -2463,14 +2435,6 @@ struct TuiState {
     keymap_warnings: Vec<String>,
     /// Unsent composer drafts keyed by tab name.
     drafts: HashMap<String, DraftState>,
-    /// Attached session host (url, token) when the pane was started with --attach.
-    session_host: Option<(String, String)>,
-    /// Live events streamed from the attached host.
-    session_rx: Option<mpsc::Receiver<serde_json::Value>>,
-    session_watch_stop: Option<Arc<AtomicBool>>,
-    /// Accumulated stdout of the host-owned turn being rendered.
-    server_turn_text: String,
-    server_turn_harness: String,
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_acp_gen: Arc<AtomicU64>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
@@ -2550,7 +2514,6 @@ fn acp_command_args(harness: &str, posture: PermissionPosture) -> Vec<String> {
 }
 
 impl TuiState {
-    #[cfg(test)]
     fn new(
         app: &App,
         engine: &MorpheusEngine,
@@ -2558,18 +2521,6 @@ impl TuiState {
         harness: Option<String>,
         provider: Option<String>,
         base_url: Option<String>,
-    ) -> Result<Self, CliError> {
-        Self::new_with_attach(app, engine, role, harness, provider, base_url, None)
-    }
-
-    fn new_with_attach(
-        app: &App,
-        engine: &MorpheusEngine,
-        role: Option<String>,
-        harness: Option<String>,
-        provider: Option<String>,
-        base_url: Option<String>,
-        attach: Option<String>,
     ) -> Result<Self, CliError> {
         let prefs = TuiPrefs::load();
 
@@ -2719,10 +2670,6 @@ impl TuiState {
         let team_ignored_untrusted = team_load.workspace_ignored_untrusted;
         let team_fingerprint = team_file_fingerprint(&app.dir);
         let (keymap, keymap_source, keymap_warnings) = load_keymap(&app.dir);
-        let session_host = attach.map(|url| {
-            let token = std::env::var(morpheus_runtime::DEFAULT_TOKEN_ENV).unwrap_or_default();
-            (url, token)
-        });
         let (meta_tx, meta_rx) = mpsc::channel();
         let mut state = Self {
             dir: app.dir.clone(),
@@ -2825,11 +2772,6 @@ impl TuiState {
             keymap_source,
             keymap_warnings,
             drafts,
-            session_host,
-            session_rx: None,
-            session_watch_stop: None,
-            server_turn_text: String::new(),
-            server_turn_harness: String::new(),
             warm_acp: Arc::new(Mutex::new(None)),
             warm_acp_gen: Arc::new(AtomicU64::new(0)),
             warm_codex: Arc::new(Mutex::new(None)),
@@ -2870,47 +2812,6 @@ impl TuiState {
             state.provider.clone(),
             state.dir.clone(),
         );
-        if let Some((url, token)) = state.session_host.clone() {
-            match morpheus_runtime::serve_health(&url) {
-                Ok(health) => {
-                    let events =
-                        morpheus_runtime::serve_events(&url, &token, 0, 50).unwrap_or_default();
-                    let mut body = format!(
-                        "url    {url}\npid    {}\nevents {}\ntail   {}",
-                        health.get("pid").and_then(|value| value.as_u64()).unwrap_or(0),
-                        health
-                            .get("events")
-                            .and_then(|value| value.as_u64())
-                            .unwrap_or(0),
-                        events.len()
-                    );
-                    if token.trim().is_empty() {
-                        body.push_str(
-                            "\nwarning: MORPHEUS_SERVE_TOKEN is unset; turn events will not upload",
-                        );
-                    }
-                    state.push_system("attached", body, SystemTone::Success);
-                    let (events_rx, watch_stop) = start_session_watch(
-                        url,
-                        token,
-                        health
-                            .get("events")
-                            .and_then(|value| value.as_u64())
-                            .unwrap_or(0),
-                    );
-                    state.session_rx = Some(events_rx);
-                    state.session_watch_stop = Some(watch_stop);
-                }
-                Err(error) => {
-                    state.session_host = None;
-                    state.push_system(
-                        "attach failed",
-                        format!("{url}: {error}"),
-                        SystemTone::Warning,
-                    );
-                }
-            }
-        }
         if let Some(error) = team_load_error {
             state.push_system(
                 "orchestrator team",
@@ -3905,108 +3806,6 @@ impl TuiState {
         self.slash_selection = 0;
     }
 
-    /// Render server-owned turn events streamed from the attached host.
-    fn poll_session_events(&mut self) -> bool {
-        let mut events = Vec::new();
-        if let Some(rx) = self.session_rx.as_ref() {
-            while let Ok(event) = rx.try_recv() {
-                events.push(event);
-            }
-        }
-        if events.is_empty() {
-            return false;
-        }
-        for event in events {
-            let seq = event.get("seq").and_then(|value| value.as_u64()).unwrap_or(0);
-            match event["kind"].as_str().unwrap_or("") {
-                "turn_started" => {
-                    self.server_turn_text.clear();
-                    self.server_turn_harness = event["harness"]
-                        .as_str()
-                        .unwrap_or(&self.harness)
-                        .to_string();
-                    let prompt: String = event["prompt"]
-                        .as_str()
-                        .unwrap_or("")
-                        .chars()
-                        .take(160)
-                        .collect();
-                    self.live_status = Some(format!("server turn · {}", event["role"].as_str().unwrap_or("?")));
-                    self.reset_live_stream();
-                    self.push_system(
-                        format!("server turn #{seq}"),
-                        format!(
-                            "started · role {} · {}\n{prompt}",
-                            event["role"].as_str().unwrap_or("?"),
-                            event["model"].as_str().unwrap_or("")
-                        ),
-                        SystemTone::Accent,
-                    );
-                }
-                "turn_output" => {
-                    let line = event["line"].as_str().unwrap_or("");
-                    self.server_turn_text.push_str(line);
-                    self.server_turn_text.push('\n');
-                    if !self.server_turn_text.is_empty() {
-                        self.live_text = self
-                            .server_turn_text
-                            .chars()
-                            .rev()
-                            .take(8_000)
-                            .collect::<String>()
-                            .chars()
-                            .rev()
-                            .collect();
-                    }
-                    self.live_text_version = self.live_text_version.wrapping_add(1);
-                    self.live_phase_thought = false;
-                    self.live_status = Some("server turn · streaming".into());
-                    self.live_last_event_at = Some(Instant::now());
-                }
-                "turn_finished" => {
-                    let ok = event["status"].as_str() == Some("ok");
-                    let text = if self.server_turn_text.trim().is_empty() {
-                        event["stdout_tail"].as_str().unwrap_or("").to_string()
-                    } else {
-                        std::mem::take(&mut self.server_turn_text)
-                    };
-                    if !text.trim().is_empty() {
-                        self.push_entry(EntryKind::Assistant {
-                            harness: self.server_turn_harness.clone(),
-                            text,
-                            tools: Vec::new(),
-                            footer: format!(
-                                "server turn {} · exit {}",
-                                event["turn_id"].as_str().unwrap_or("?"),
-                                event["exit_code"]
-                            ),
-                        });
-                    }
-                    if !ok {
-                        let tail: String = event["stderr_tail"]
-                            .as_str()
-                            .unwrap_or("")
-                            .chars()
-                            .take(600)
-                            .collect();
-                        self.push_system(
-                            format!("server turn #{seq}"),
-                            if tail.trim().is_empty() {
-                                format!("failed · {}", event["status"].as_str().unwrap_or("?"))
-                            } else {
-                                tail
-                            },
-                            SystemTone::Warning,
-                        );
-                    }
-                    self.reset_live_stream();
-                }
-                _ => {}
-            }
-        }
-        true
-    }
-
     fn any_modal_open(&self) -> bool {
         self.approval_modal.is_some()
             || self.auth_modal.is_some()
@@ -4015,37 +3814,6 @@ impl TuiState {
             || self.resume_picker.is_some()
             || self.tree_modal.is_some()
             || self.settings_modal.is_some()
-    }
-
-    /// Upload one completed turn to the attached session host, off the UI
-    /// thread so a slow server can never stall the pane.
-    fn post_session_event(&self, result: &WorkerResult) {
-        let Some((url, token)) = self.session_host.as_ref() else {
-            return;
-        };
-        if token.trim().is_empty() {
-            return;
-        }
-        let (status, detail) = match result {
-            WorkerResult::Assistant { footer, .. } => ("ok", footer.clone()),
-            WorkerResult::Refused { detail, .. } => ("refused", detail.clone()),
-            WorkerResult::Error(error) => ("error", error.clone()),
-            WorkerResult::DryRun { title, .. } => ("dry", title.clone()),
-        };
-        let event = serde_json::json!({
-            "kind": "turn",
-            "harness": self.harness,
-            "model": self.model,
-            "role": self.role,
-            "tab": self.tab,
-            "status": status,
-            "detail": detail,
-        });
-        let url = url.clone();
-        let token = token.clone();
-        std::thread::spawn(move || {
-            let _ = morpheus_runtime::post_event(&url, &token, &event);
-        });
     }
 
     fn binding_context(&self) -> KeyContext {        KeyContext {
@@ -5564,7 +5332,6 @@ impl TuiState {
                         changed = true;
                     }
                     Ok(WorkerMsg::Finished(res)) => {
-                        self.post_session_event(&res);
                         done = Some(*res);
                         changed = true;
                         break;
@@ -8772,43 +8539,6 @@ impl TuiState {
             effective_prompt = format!("{}\n{effective_prompt}", team_lines.join("\n"));
         }
 
-        // Attached pane: the host owns the turn. Local prompts stay local only
-        // when images are attached (the host protocol is text-only today).
-        if let Some((url, token)) = self.session_host.clone() {
-            if images.is_empty() {
-                let request = serde_json::json!({
-                    "prompt": effective_prompt,
-                    "role": self.role.clone(),
-                    "harness": self.harness.clone(),
-                    "model": self.model.clone(),
-                    "tab": self.tab.clone(),
-                });
-                match morpheus_runtime::post_turn(&url, &token, &request) {
-                    Ok(response) => {
-                        let turn_id = response
-                            .get("turn_id")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("?");
-                        self.server_turn_text.clear();
-                        self.reset_live_stream();
-                        self.live_status = Some(format!("server turn {turn_id} · queued"));
-                        self.role_toast = Some(format!("sent to session host · {turn_id}"));
-                    }
-                    Err(error) => self.push_system(
-                        "session host",
-                        format!("turn was not sent: {error}"),
-                        SystemTone::Warning,
-                    ),
-                }
-                return;
-            }
-            self.push_system(
-                "session host",
-                "host turns are text-only; this turn runs locally",
-                SystemTone::Warning,
-            );
-        }
-
         let (tx, rx) = mpsc::channel();
         self.next_turn_id = self.next_turn_id.wrapping_add(1);
         let turn = TurnToken::new(self.next_turn_id);
@@ -9594,14 +9324,13 @@ pub fn run(
     harness: Option<String>,
     provider: Option<String>,
     base_url: Option<String>,
-    attach: Option<String>,
 ) -> Result<i32, CliError> {
     let prefs = TuiPrefs::load();
     let (memory_profile, state_dir) = resolve_tui_profile_state_dir(&app.dir, &prefs);
     let host = crate::sanitize_segment(&crate::host_name(), "local");
     let tab = crate::sanitize_segment(&app.tab, "main");
     let engine = MorpheusEngine::open_with_profile(&app.dir, &state_dir, &memory_profile, host, tab)?;
-    let mut state = TuiState::new_with_attach(app, &engine, role, harness, provider, base_url, attach)?;
+    let mut state = TuiState::new(app, &engine, role, harness, provider, base_url)?;
     // Warm DNS + TLS keep-alive sockets in the background while the user types.
     state.prewarm_provider_origin();
 
@@ -9745,9 +9474,6 @@ pub fn run(
             dirty = true;
         }
         if state.poll_team_file() {
-            dirty = true;
-        }
-        if state.poll_session_events() {
             dirty = true;
         }
         if state.poll_auth_hub() {

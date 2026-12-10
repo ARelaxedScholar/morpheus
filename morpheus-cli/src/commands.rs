@@ -71,7 +71,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
                 && std::io::stdin().is_terminal()
                 && std::io::stdout().is_terminal()
             {
-                pane::run(app, None, None, None, None, None, false)
+                pane::run(app, None, None, None, None)
             } else {
                 overview(app)
             }
@@ -82,33 +82,6 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Models { action }) => cmd_models(app, action),
         Some(Command::Mcp { action }) => cmd_mcp(app, action),
         Some(Command::Secrets { action }) => cmd_secrets(app, action),
-        Some(Command::Serve {
-            host,
-            port,
-            token_env,
-        }) => cmd_serve(app, &host, port, &token_env),
-        Some(Command::Attach {
-            url,
-            token_env,
-            after,
-            send,
-            turn,
-            role,
-            harness,
-            model,
-            dry_run,
-        }) => cmd_attach(
-            app,
-            &url,
-            &token_env,
-            after,
-            send.as_deref(),
-            turn.as_deref(),
-            &role,
-            harness.as_deref(),
-            model.as_deref(),
-            dry_run,
-        ),
         Some(Command::Trust {
             path,
             revoke,
@@ -125,9 +98,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
             harness,
             provider,
             base_url,
-            attach,
-            serve,
-        }) => pane::run(app, role, harness, provider, base_url, attach, serve),
+        }) => pane::run(app, role, harness, provider, base_url),
     }
 }
 
@@ -1093,98 +1064,6 @@ fn cmd_trust(
 // ---------------------------------------------------------------------------
 // models
 // ---------------------------------------------------------------------------
-
-fn cmd_serve(app: &App, host: &str, port: u16, token_env: &str) -> Result<i32, CliError> {
-    let (token, print_token) = match std::env::var(token_env) {
-        Ok(value) if !value.trim().is_empty() => (value, false),
-        _ => (morpheus_runtime::random_token(), true),
-    };
-    morpheus_runtime::run_serve(morpheus_runtime::ServeConfig {
-        host: host.to_string(),
-        port,
-        token,
-        workspace: app.dir.clone(),
-        print_token,
-    })?;
-    Ok(0)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cmd_attach(
-    app: &App,
-    url: &str,
-    token_env: &str,
-    after: u64,
-    send: Option<&str>,
-    turn: Option<&str>,
-    role: &str,
-    harness: Option<&str>,
-    model: Option<&str>,
-    dry_run: bool,
-) -> Result<i32, CliError> {
-    let token = std::env::var(token_env).map_err(|_| {
-        CliError::Message(format!("set {token_env} to the server token"))
-    })?;
-    if let Some(prompt) = turn {
-        let request = json!({
-            "prompt": prompt,
-            "role": role,
-            "harness": harness,
-            "model": model,
-            "dry_run": dry_run,
-        });
-        let response = morpheus_runtime::post_turn(url, &token, &request)?;
-        let turn_id = response
-            .get("turn_id")
-            .and_then(|value| value.as_str())
-            .unwrap_or("?");
-        let human = format!(
-            "[MORPHEUS] turn started\nid   {turn_id}\nurl  {url}\n\nThe host owns the run; `/events` carries completion."
-        );
-        app.emit(
-            &human,
-            json!({"status": "ok", "turn_id": turn_id, "response": response}),
-        );
-        return Ok(0);
-    }
-    if let Some(raw) = send {
-        let event: serde_json::Value = serde_json::from_str(raw)?;
-        let stored = morpheus_runtime::post_event(url, &token, &event)?;
-        let human = format!(
-            "[MORPHEUS] event recorded\nseq  {}\n{}",
-            stored.get("seq").and_then(|value| value.as_u64()).unwrap_or(0),
-            serde_json::to_string_pretty(&stored)?
-        );
-        app.emit(&human, json!({"status": "ok", "event": stored}));
-        return Ok(0);
-    }
-    let health = morpheus_runtime::serve_health(url)?;
-    let events = morpheus_runtime::serve_events(url, &token, after, 50)?;
-    let mut human = format!(
-        "[MORPHEUS] attached\nurl     {url}\nstatus  {}\npid     {}\nuptime  {}s\nevents  {}",
-        health.get("status").and_then(|value| value.as_str()).unwrap_or("?"),
-        health.get("pid").and_then(|value| value.as_u64()).unwrap_or(0),
-        health
-            .get("uptime_s")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0),
-        events.len(),
-    );
-    for event in events.iter().take(20) {
-        human.push_str(&format!(
-            "\n  #{} {} {} {}",
-            event["seq"],
-            event["ts_ms"],
-            event["kind"].as_str().unwrap_or("event"),
-            event["status"].as_str().unwrap_or("")
-        ));
-    }
-    app.emit(
-        &human,
-        json!({"status": "ok", "health": health, "events": events}),
-    );
-    Ok(0)
-}
 
 fn cmd_secrets(app: &App, action: SecretsCmd) -> Result<i32, CliError> {
     use std::io::Read;

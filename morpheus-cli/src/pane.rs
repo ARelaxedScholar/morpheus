@@ -29,39 +29,9 @@ pub fn run(
     harness: Option<String>,
     provider: Option<String>,
     base_url: Option<String>,
-    attach: Option<String>,
-    serve: bool,
 ) -> Result<i32, CliError> {
     if !app.json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        if serve {
-            let binary = std::env::current_exe().map_err(|error| {
-                CliError::Message(format!("locate the morpheus binary: {error}"))
-            })?;
-            let mut server = morpheus_runtime::RunningServer::start_with(&binary, &app.dir)?;
-            // The TUI reads the token from the same env var a manual --attach uses.
-            std::env::set_var(morpheus_runtime::DEFAULT_TOKEN_ENV, server.token());
-            let result = crate::tui::run(
-                app,
-                role,
-                harness,
-                provider,
-                base_url,
-                Some(server.url().to_string()),
-            );
-            server.stop();
-            return result;
-        }
-        return crate::tui::run(app, role, harness, provider, base_url, attach);
-    }
-    if serve {
-        return Err(CliError::Message(
-            "--serve requires an interactive terminal".into(),
-        ));
-    }
-    if attach.is_some() {
-        return Err(CliError::Message(
-            "--attach requires an interactive terminal".into(),
-        ));
+        return crate::tui::run(app, role, harness, provider, base_url);
     }
 
     let engine = app.engine()?;
