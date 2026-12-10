@@ -598,6 +598,7 @@ fn file_decision(answer: &AcpPermissionAnswer) -> &'static str {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -680,7 +681,8 @@ for line in sys.stdin:
                     assert_eq!(request.tool_name.as_deref(), Some("shell"));
                     approvals += 1;
                     AcpPermissionAnswer::Selected("accept".into())
-                },            )
+                },
+            )
             .unwrap();
         assert_eq!(text, "hello");
         assert_eq!(reply, "hello");
@@ -734,5 +736,302 @@ for line in sys.stdin:
         assert_eq!(title, "cargo test");
         let (name, _) = tool_item(&json!({"type": "fileChange"})).unwrap();
         assert_eq!(name, "apply_patch");
+    }
+
+    fn spawn_mock(dir: &Path, name: &str, body: &str) -> CodexSession {
+        let script = dir.join(format!("{name}.py"));
+        std::fs::write(&script, body).unwrap();
+        let arg = script.to_string_lossy().into_owned();
+        CodexSession::spawn_with("python3", &[&arg], dir).unwrap()
+    }
+
+    #[test]
+    fn decline_is_sent_as_decline() {
+        let dir = temp_dir("decline");
+        let mut session = spawn_mock(
+            &dir,
+            "decline",
+            r#"import json,sys
+thread="th";turn="tu"
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start": send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+        send({"jsonrpc":"2.0","id":55,"method":"item/commandExecution/requestApproval","params":{"command":"echo hi"}})
+        while True:
+            r=json.loads(sys.stdin.readline())
+            if r.get("id")==55:
+                decision=r.get("result",{}).get("decision","missing")
+                send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"decision="+decision}})
+                send({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":turn,"items":[]}}})
+                break
+"#,
+        );
+        let text = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "m",
+                None,
+                PermissionPosture::Ask,
+                "go",
+                |_| {},
+                |_| AcpPermissionAnswer::Selected("decline".into()),
+            )
+            .unwrap();
+        assert_eq!(text, "decision=decline");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancel_sends_turn_interrupt_and_ends_the_turn() {
+        let dir = temp_dir("cancel");
+        let mut session = spawn_mock(
+            &dir,
+            "cancel",
+            r#"import json,sys
+thread="th";turn="tu"
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start": send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+    elif meth=="turn/interrupt":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"interrupted"}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":turn,"items":[]}}})
+"#,
+        );
+        let handle = session.cancel_handle();
+        let thread_dir = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = session
+                .prompt_streaming_answering(
+                    &thread_dir,
+                    "m",
+                    None,
+                    PermissionPosture::Allow,
+                    "go",
+                    |_| {},
+                    |_| AcpPermissionAnswer::Cancelled,
+                )
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+        let mut cancelled = false;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(50));
+            if handle.cancel() {
+                cancelled = true;
+                break;
+            }
+        }
+        assert!(cancelled, "cancel handle never observed the turn id");
+        let text = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("turn must not hang after interrupt")
+            .expect("interrupted turn is not an error");
+        assert_eq!(text, "interrupted");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn server_death_mid_turn_is_an_error_not_a_hang() {
+        let dir = temp_dir("death");
+        let mut session = spawn_mock(
+            &dir,
+            "death",
+            r#"import json,sys
+thread="th";turn="tu"
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start": send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+        sys.exit(0)
+"#,
+        );
+        let thread_dir = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = session
+                .prompt_streaming_answering(
+                    &thread_dir,
+                    "m",
+                    None,
+                    PermissionPosture::Allow,
+                    "go",
+                    |_| {},
+                    |_| AcpPermissionAnswer::Cancelled,
+                )
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server death must not hang the turn");
+        assert!(result.is_err(), "expected a transport error");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn usage_without_a_window_stays_unknown() {
+        let dir = temp_dir("usage-null");
+        let mut session = spawn_mock(
+            &dir,
+            "usage_null",
+            r#"import json,sys
+thread="th";turn="tu"
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start": send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+        send({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"totalTokens":5,"inputTokens":4,"outputTokens":1,"cachedInputTokens":0,"reasoningOutputTokens":0,"cacheWriteInputTokens":0},"modelContextWindow":None}}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"ok"}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":turn,"items":[]}}})
+"#,
+        );
+        let mut usage = None;
+        let text = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "m",
+                None,
+                PermissionPosture::Allow,
+                "go",
+                |event| {
+                    if let AcpEvent::Usage(update) = event {
+                        usage = Some(update);
+                    }
+                },
+                |_| AcpPermissionAnswer::Cancelled,
+            )
+            .unwrap();
+        assert_eq!(text, "ok");
+        let usage = usage.expect("usage event");
+        assert_eq!(usage.window_tokens, None, "never invent a denominator");
+        assert_eq!(usage.used_tokens(), 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn thread_is_reused_across_turns() {
+        let dir = temp_dir("reuse");
+        let mut session = spawn_mock(
+            &dir,
+            "reuse",
+            r#"import json,sys
+thread="th";turn="tu";starts=0
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start":
+        starts+=1
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+        text="respawned" if starts>1 else "ok"
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":text}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":turn,"items":[]}}})
+"#,
+        );
+        for _ in 0..2 {
+            let text = session
+                .prompt_streaming_answering(
+                    dir.as_path(),
+                    "m",
+                    None,
+                    PermissionPosture::Allow,
+                    "go",
+                    |_| {},
+                    |_| AcpPermissionAnswer::Cancelled,
+                )
+                .unwrap();
+            assert_eq!(text, "ok", "the second turn must reuse the thread");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_server_output_is_an_error() {
+        let dir = temp_dir("garbage");
+        let mut session = spawn_mock(
+            &dir,
+            "garbage",
+            r#"import json,sys
+thread="th";turn="tu"
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start": send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+        print("this is not json", flush=True)
+        sys.exit(0)
+"#,
+        );
+        let result = session.prompt_streaming_answering(
+            dir.as_path(),
+            "m",
+            None,
+            PermissionPosture::Allow,
+            "go",
+            |_| {},
+            |_| AcpPermissionAnswer::Cancelled,
+        );
+        assert!(result.is_err(), "malformed output must not be accepted");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unknown_server_requests_are_refused_without_hanging() {
+        let dir = temp_dir("unknown");
+        let mut session = spawn_mock(
+            &dir,
+            "unknown",
+            r#"import json,sys
+thread="th";turn="tu"
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start": send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+        send({"jsonrpc":"2.0","id":77,"method":"item/unknownThing","params":{}})
+        while True:
+            r=json.loads(sys.stdin.readline())
+            if r.get("id")==77:
+                ok=r.get("error",{}).get("code")==-32601
+                send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"handled" if ok else "bad"}})
+                send({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":turn,"items":[]}}})
+                break
+"#,
+        );
+        let text = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "m",
+                None,
+                PermissionPosture::Allow,
+                "go",
+                |_| {},
+                |_| AcpPermissionAnswer::Cancelled,
+            )
+            .unwrap();
+        assert_eq!(text, "handled");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
