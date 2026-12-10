@@ -30,6 +30,7 @@ pub mod plugins;
 pub mod profiles;
 pub mod providers;
 pub mod secrets;
+pub mod serve;
 pub mod sessions;
 pub mod skills;
 pub mod team;
@@ -104,6 +105,10 @@ pub use providers::{
     MessageRole, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 pub use secrets::{has_key, SecretStore};
+pub use serve::{
+    bind as bind_serve, events as serve_events, health as serve_health, post_event, random_token,
+    run as run_serve, serve_on, EventLog, ServeConfig, DEFAULT_TOKEN_ENV, EVENTS_FILE,
+};
 pub use sessions::{
     append_morpheus_transcript_turn, append_morpheus_transcript_turn_rich,
     discover_resumable_sessions, discover_resumable_sessions_streaming,
