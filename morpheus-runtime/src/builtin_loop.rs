@@ -675,12 +675,16 @@ impl<'a> LoopState<'a> {
         );
         let mut expanded_policy = policy;
         expanded_policy.freehand = FreehandMode::Off;
-        let expanded_tools = active_tools_with_extensions(
-            request.grant,
-            expanded_policy,
-            &plugins,
-            &mcp_tools,
-        );
+        // Freehand is off by default, so the "expanded" tool set is usually the
+        // active one verbatim. Rebuilding it would deep-clone every schema.
+        let expanded_storage;
+        let expanded_tools: &[ToolDefinition] = if expanded_policy.freehand == policy.freehand {
+            &active
+        } else {
+            expanded_storage =
+                active_tools_with_extensions(request.grant, expanded_policy, &plugins, &mcp_tools);
+            &expanded_storage
+        };
         let workspace = engine.workspace().display().to_string();
         let project_instructions = engine.project_instructions_block();
         let mut full_system = full_system_prompt(
@@ -688,7 +692,7 @@ impl<'a> LoopState<'a> {
             request.grant,
             &workspace,
             project_instructions.as_deref(),
-            &expanded_tools,
+            expanded_tools,
             request.grant.max_fuel,
         );
         let mut shaped_system = if collapsed {
@@ -755,7 +759,7 @@ impl<'a> LoopState<'a> {
             .map(|b| b.len() as u64)
             .unwrap_or(0);
         let active_tools_tokens = estimate_tokens(active_tools_bytes as usize);
-        let expanded_tools_bytes = serde_json::to_vec(&expanded_tools)
+        let expanded_tools_bytes = serde_json::to_vec(expanded_tools)
             .map(|b| b.len() as u64)
             .unwrap_or(0);
         let expanded_tools_tokens = estimate_tokens(expanded_tools_bytes as usize);

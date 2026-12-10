@@ -105,6 +105,9 @@ Causes fixed:
 - Failed MCP probes are now persisted on disk for 5 minutes (successes stay at
   6 h). Before: a server whose command is missing was re-spawned on every
   process — 18 failed `execve` per warm turn; now 1.
+- The loop rebuilt the "expanded" tool set (freehand off) on every turn even
+  when freehand was already off, deep-cloning every MCP schema a second time.
+  It now reuses the active set: free role 18.3 → **15.4 ms**.
 
 Remaining: `free`-role turns still spend ~12 ms of CPU parsing ~40 harness
 config files and five nested plugin trees, so the lazy-manager change is
