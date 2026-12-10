@@ -154,7 +154,23 @@ fn status_reports_workspace_harnesses_profiles_and_chain() {
     assert_eq!(value["tab"], "main");
     assert!(value["workspace"].as_str().unwrap().contains("morpheus-cli-status"));
     assert_eq!(value["profiles"].as_array().unwrap().len(), 5);
-    assert_eq!(value["harnesses"].as_array().unwrap().len(), 7);
+    let harnesses = value["harnesses"].as_array().unwrap();
+    for name in [
+        "reasonix",
+        "morpheus",
+        "claude",
+        "codex",
+        "agy",
+        "pi",
+        "opencode",
+    ] {
+        assert!(
+            harnesses.iter().any(|harness| harness["name"] == name),
+            "missing harness {name}"
+        );
+    }
+    // Built-in manifests must appear without a second hardcoded list.
+    assert!(harnesses.iter().any(|harness| harness["name"] == "qwen-code"));
     let builtin = value["harnesses"]
         .as_array()
         .unwrap()

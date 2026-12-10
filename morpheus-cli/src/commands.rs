@@ -17,7 +17,7 @@ use morpheus_runtime::profiles::{
     default_profiles, prompt_section_names, toolset_names, workspace_mask, workspace_names,
 };
 use morpheus_runtime::{
-    adapter_for, all_harness_specs, discover_models_for_harness_in, harness_spec, now_unix_ms,
+    adapter_for, all_harness_specs, discover_models_for_harness_in, now_unix_ms,
     sha256_hex, CardDraft, DispatchConfig, DispatchTarget, HandoffMessage, HandoffPacket, LedgerRow,
     McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine,
     PermissionPosture, PolicySnapshot, RoleProfile, RowKind, RuntimeError, VerificationReport,
@@ -35,7 +35,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-/// The harnesses the pane advertises, in a stable order.
+/// Preferred display order for the harnesses the pane advertises. Harnesses
+/// registered later (built-in manifests such as `qwen-code`, or user
+/// manifests) are appended after these.
 const HARNESS_ORDER: &[&str] = &[
     "reasonix",
     "morpheus",
@@ -3618,21 +3620,37 @@ struct HarnessStatus {
 }
 
 fn detect_harnesses() -> Vec<HarnessStatus> {
-    HARNESS_ORDER
-        .iter()
-        .filter_map(|name| {
-            let spec = harness_spec(name)?;
+    // Derive the list from the registry instead of a second hardcoded list, so
+    // built-in manifests and user manifests appear here automatically.
+    let mut specs: Vec<_> = all_harness_specs()
+        .into_iter()
+        // `hashmal-py` is a wire-only harness with no CLI; it is not a pane
+        // target. The built-in loop is always listed even though it has no CLI.
+        .filter(|spec| spec.name == "morpheus" || spec.cli.is_some())
+        .collect();
+    specs.sort_by_key(|spec| {
+        HARNESS_ORDER
+            .iter()
+            .position(|name| *name == spec.name)
+            .unwrap_or(usize::MAX)
+    });
+    specs
+        .into_iter()
+        .map(|spec| {
             // The built-in loop is always available; it needs no PATH entry.
             let builtin = spec.name == "morpheus";
-            let path = if builtin { None } else { which(name) };
-            Some(HarnessStatus {
+            // A manifest's binary name can differ from the harness name
+            // (`qwen-code` runs `qwen`), so resolve the declared program.
+            let program = spec.cli.map(|cli| cli.program).unwrap_or(spec.name);
+            let path = if builtin { None } else { which(program) };
+            HarnessStatus {
                 name: spec.name,
                 builtin,
                 found: builtin || path.is_some(),
                 path,
                 tier: spec.tier,
                 has_cli: spec.cli.is_some(),
-            })
+            }
         })
         .collect()
 }
