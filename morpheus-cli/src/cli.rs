@@ -121,6 +121,18 @@ pub enum Command {
         /// Append a JSON object to the log instead of reading.
         #[arg(long, value_name = "JSON")]
         send: Option<String>,
+        /// Ask the host to run this prompt; returns a turn id immediately.
+        #[arg(long, value_name = "PROMPT", conflicts_with = "send")]
+        turn: Option<String>,
+        #[arg(long, default_value = "free")]
+        role: String,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Preview the turn without spawning a harness.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
     },
 
     /// Trust or untrust this workspace's repo-scoped plugins, harnesses, and profiles.

@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +27,10 @@ pub const DEFAULT_TOKEN_ENV: &str = "MORPHEUS_SERVE_TOKEN";
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_EVENTS_LIMIT: usize = 500;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// A local token holder can already run the CLI, but capping concurrent turns
+/// keeps a runaway script from forking without bound.
+const MAX_ACTIVE_TURNS: usize = 4;
+const TURN_OUTPUT_CAP: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
@@ -155,12 +160,14 @@ pub fn serve_on(listener: TcpListener, config: ServeConfig) -> Result<()> {
         token: config.token.clone(),
         log,
         started: Instant::now(),
+        workspace: config.workspace.clone(),
+        active_turns: Arc::new(Mutex::new(0)),
     });
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let state = Arc::clone(&state);
         std::thread::spawn(move || {
-            let _ = handle_connection(stream, &state);
+            let _ = handle_connection(stream, state);
         });
     }
     Ok(())
@@ -188,9 +195,11 @@ struct ServerState {
     token: String,
     log: EventLog,
     started: Instant,
+    workspace: PathBuf,
+    active_turns: Arc<Mutex<usize>>,
 }
 
-fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
+fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(READ_TIMEOUT))?;
     let request = match read_request(&stream) {
@@ -209,6 +218,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
                 "pid": std::process::id(),
                 "uptime_s": state.started.elapsed().as_secs(),
                 "events": state.log.last_seq()?,
+                "active_turns": *state.active_turns.lock().map_err(|_| RuntimeError::Adapter("turn counter poisoned".into()))?,
             }),
         ),
         ("GET", "/events") => {
@@ -249,6 +259,36 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
             let event = state.log.append(body)?;
             respond(stream, "200 OK", &json!({"status": "ok", "event": event}))
         }
+        ("POST", "/turns") => {
+            if !authorized(&request, &state.token) {
+                return respond(stream, "401 Unauthorized", &json!({"status": "error", "error": "missing or invalid token"}));
+            }
+            let body: Value = match serde_json::from_slice(&request.body) {
+                Ok(value) => value,
+                Err(error) => {
+                    return respond(
+                        stream,
+                        "400 Bad Request",
+                        &json!({"status": "error", "error": format!("invalid JSON: {error}")}),
+                    )
+                }
+            };
+            match start_turn(Arc::clone(&state), body) {
+                Ok(turn_id) => respond(
+                    stream,
+                    "200 OK",
+                    &json!({"status": "ok", "turn_id": turn_id}),
+                ),
+                Err((code, message)) => {
+                    let status = if code == 429 {
+                        "429 Too Many Requests"
+                    } else {
+                        "400 Bad Request"
+                    };
+                    respond(stream, status, &json!({"status": "error", "error": message}))
+                }
+            }
+        }
         ("GET", _) | ("POST", _) => {
             respond(stream, "404 Not Found", &json!({"status": "error", "error": "unknown route"}))
         }
@@ -260,8 +300,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     }
 }
 
-fn authorized(request: &HttpRequest, token: &str) -> bool {
-    let Some(header) = request.headers.get("authorization") else {
+fn authorized(request: &HttpRequest, token: &str) -> bool {    let Some(header) = request.headers.get("authorization") else {
         return false;
     };
     let Some(candidate) = header.strip_prefix("Bearer ").or_else(|| header.strip_prefix("bearer ")) else {
@@ -452,6 +491,182 @@ pub fn post_event(base_url: &str, token: &str, event: &Value) -> Result<Value> {
         .into_json()
         .map_err(|error| RuntimeError::Adapter(format!("POST {url}: {error}")))?;
     Ok(value.get("event").cloned().unwrap_or(Value::Null))
+}
+
+/// Ask the host to run a turn. The request returns as soon as the child is
+/// spawned; completion arrives through `/events`.
+pub fn post_turn(base_url: &str, token: &str, request: &Value) -> Result<Value> {
+    let url = format!("{}/turns", base_url.trim_end_matches('/'));
+    let response = ureq::post(&url)
+        .timeout(Duration::from_secs(5))
+        .set("Authorization", &format!("Bearer {token}"))
+        .send_json(request.clone())
+        .map_err(|error| RuntimeError::Adapter(format!("POST {url}: {error}")))?;
+    response
+        .into_json()
+        .map_err(|error| RuntimeError::Adapter(format!("POST {url}: {error}")))
+}
+
+fn start_turn(
+    state: Arc<ServerState>,
+    body: Value,
+) -> std::result::Result<String, (u16, String)> {
+    let prompt = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .ok_or((400u16, "prompt is required".to_string()))?
+        .to_string();
+    if prompt.len() > 128 * 1024 {
+        return Err((400, "prompt exceeds 128 KiB".into()));
+    }
+    let role = body
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("free")
+        .to_string();
+    let harness = body
+        .get("harness")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let dry_run = body
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    {
+        let mut active = state
+            .active_turns
+            .lock()
+            .map_err(|_| (500u16, "turn counter poisoned".to_string()))?;
+        if *active >= MAX_ACTIVE_TURNS {
+            return Err((
+                429,
+                format!("too many active turns (max {MAX_ACTIVE_TURNS})"),
+            ));
+        }
+        *active += 1;
+    }
+
+    let result = (|| -> std::result::Result<String, (u16, String)> {
+        let binary = std::env::current_exe()
+            .map_err(|error| (500u16, format!("locate binary: {error}")))?;
+        let mut command = Command::new(binary);
+        command
+            .arg("--dir")
+            .arg(&state.workspace)
+            .arg("run")
+            .arg("--role")
+            .arg(&role);
+        if let Some(harness) = harness.as_deref().filter(|value| !value.trim().is_empty()) {
+            command.args(["--harness", harness]);
+        }
+        if let Some(model) = model.as_deref().filter(|value| !value.trim().is_empty()) {
+            command.args(["--model", model]);
+        }
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command.arg("--").arg(&prompt);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|error| (500u16, format!("spawn turn: {error}")))?;
+        let pid = child.id();
+        let turn_id = format!("turn-{}", &random_token()[..12]);
+        let started = json!({
+            "kind": "turn_started",
+            "turn_id": turn_id,
+            "pid": pid,
+            "role": role,
+            "harness": harness,
+            "model": model,
+            "dry_run": dry_run,
+            "prompt": prompt.chars().take(200).collect::<String>(),
+        });
+        if let Err(error) = state.log.append(started) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err((500, error.to_string()));
+        }
+        let finish_state = Arc::clone(&state);
+        let finish_id = turn_id.clone();
+        std::thread::spawn(move || finish_turn(finish_state, &finish_id, child));
+        Ok(turn_id)
+    })();
+
+    if result.is_err() {
+        if let Ok(mut active) = state.active_turns.lock() {
+            *active = (*active).saturating_sub(1);
+        }
+    }
+    result
+}
+
+fn finish_turn(state: Arc<ServerState>, turn_id: &str, mut child: Child) {
+    let stdout = child
+        .stdout
+        .take()
+        .map(|reader| drain_capped(reader, TURN_OUTPUT_CAP));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|reader| drain_capped(reader, TURN_OUTPUT_CAP));
+    let status = child.wait();
+    let stdout = stdout
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let (ok, code) = match status {
+        Ok(status) => (status.success(), status.code().unwrap_or(-1)),
+        Err(_) => (false, -1),
+    };
+    let _ = state.log.append(json!({
+        "kind": "turn_finished",
+        "turn_id": turn_id,
+        "status": if ok { "ok" } else { "error" },
+        "exit_code": code,
+        "stdout_tail": stdout,
+        "stderr_tail": stderr,
+    }));
+    if let Ok(mut active) = state.active_turns.lock() {
+        *active = (*active).saturating_sub(1);
+    }
+}
+
+/// Read a pipe completely but keep only the first `cap` bytes, so a chatty
+/// child can never block on a full pipe or exhaust the server's memory.
+fn drain_capped<R: Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::with_capacity(cap.min(8192));
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if kept.len() < cap {
+                        let take = (cap - kept.len()).min(read);
+                        kept.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    })
 }
 
 fn now_ms() -> u64 {

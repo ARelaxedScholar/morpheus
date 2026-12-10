@@ -1986,6 +1986,68 @@ fn supervisor_restarts_a_killed_session_host() {
 }
 
 #[test]
+fn server_runs_a_turn_that_outlives_the_request() {
+    let dir = temp_dir("serve-turn");
+    let token = "turn-token";
+    let mut command = base(&dir);
+    command
+        .args(["serve", "--port", "0"])
+        .env("MORPHEUS_SERVE_TOKEN", token)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn serve");
+    let serve_stdout = child.stdout.take().expect("serve stdout");
+    let mut reader = BufReader::new(serve_stdout);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("read ready line");
+    let ready: Value = serde_json::from_str(ready_line.trim()).expect("ready json");
+    let url = ready["url"].as_str().expect("ready url").to_string();
+
+    let attach = |args: &[&str]| {
+        base(&dir)
+            .arg("--json")
+            .args(args)
+            .env("MORPHEUS_SERVE_TOKEN", token)
+            .output()
+            .expect("run attach")
+    };
+
+    let posted = attach(&[
+        "attach", &url, "--turn", "hi", "--role", "free", "--dry-run",
+    ]);
+    assert!(posted.status.success(), "{}", stdout(&posted));
+    let turn_id = json_of(&posted)["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_string();
+
+    let mut finished = None;
+    for _ in 0..100 {
+        let listed = attach(&["attach", &url]);
+        if listed.status.success() {
+            let events = json_of(&listed)["events"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if let Some(event) = events.iter().find(|event| {
+                event["kind"] == "turn_finished" && event["turn_id"] == turn_id.as_str()
+            }) {
+                finished = Some(event.clone());
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let finished = finished.expect("turn_finished event");
+    assert_eq!(finished["status"], "ok");
+    assert_eq!(finished["exit_code"], 0);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn workspace_repo_config_requires_trust_and_trust_round_trips() {
     let dir = temp_dir("workspace-trust");
     let profile_dir = dir.join(".morpheus").join("profiles");

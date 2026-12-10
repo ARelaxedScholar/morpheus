@@ -92,7 +92,23 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
             token_env,
             after,
             send,
-        }) => cmd_attach(app, &url, &token_env, after, send.as_deref()),
+            turn,
+            role,
+            harness,
+            model,
+            dry_run,
+        }) => cmd_attach(
+            app,
+            &url,
+            &token_env,
+            after,
+            send.as_deref(),
+            turn.as_deref(),
+            &role,
+            harness.as_deref(),
+            model.as_deref(),
+            dry_run,
+        ),
         Some(Command::Trust {
             path,
             revoke,
@@ -1093,16 +1109,44 @@ fn cmd_serve(app: &App, host: &str, port: u16, token_env: &str) -> Result<i32, C
     Ok(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_attach(
     app: &App,
     url: &str,
     token_env: &str,
     after: u64,
     send: Option<&str>,
+    turn: Option<&str>,
+    role: &str,
+    harness: Option<&str>,
+    model: Option<&str>,
+    dry_run: bool,
 ) -> Result<i32, CliError> {
     let token = std::env::var(token_env).map_err(|_| {
         CliError::Message(format!("set {token_env} to the server token"))
     })?;
+    if let Some(prompt) = turn {
+        let request = json!({
+            "prompt": prompt,
+            "role": role,
+            "harness": harness,
+            "model": model,
+            "dry_run": dry_run,
+        });
+        let response = morpheus_runtime::post_turn(url, &token, &request)?;
+        let turn_id = response
+            .get("turn_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("?");
+        let human = format!(
+            "[MORPHEUS] turn started\nid   {turn_id}\nurl  {url}\n\nThe host owns the run; `/events` carries completion."
+        );
+        app.emit(
+            &human,
+            json!({"status": "ok", "turn_id": turn_id, "response": response}),
+        );
+        return Ok(0);
+    }
     if let Some(raw) = send {
         let event: serde_json::Value = serde_json::from_str(raw)?;
         let stored = morpheus_runtime::post_event(url, &token, &event)?;

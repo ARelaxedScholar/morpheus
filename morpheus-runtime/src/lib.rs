@@ -108,8 +108,8 @@ pub use providers::{
 pub use secrets::{has_key, SecretStore};
 pub use supervisor::RunningServer;
 pub use serve::{
-    bind as bind_serve, events as serve_events, health as serve_health, post_event, random_token,
-    run as run_serve, serve_on, EventLog, ServeConfig, DEFAULT_TOKEN_ENV, EVENTS_FILE,
+    bind as bind_serve, events as serve_events, health as serve_health, post_event, post_turn,
+    random_token, run as run_serve, serve_on, EventLog, ServeConfig, DEFAULT_TOKEN_ENV, EVENTS_FILE,
 };
 pub use sessions::{
     append_morpheus_transcript_turn, append_morpheus_transcript_turn_rich,
