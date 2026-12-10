@@ -587,3 +587,32 @@ fn operator_notes_need_no_mark_and_echo_on_the_next_turn() {
     assert!(block.is_empty(), "{block}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn forgetting_a_verified_card_keeps_the_mark() {
+    let dir = temp_dir("forget-verified");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let artifact = dir.join("forget.txt");
+    std::fs::write(&artifact, b"forget me").unwrap();
+    let expected = sha256_hex(b"forget me");
+    engine
+        .verify_and_record_file_hash(
+            "req_forget",
+            "forget-task",
+            "the artifact contains forget me",
+            &artifact,
+            &expected,
+        )
+        .unwrap();
+    let card = engine.memory().list_cards().unwrap().pop().unwrap();
+
+    engine.forget_card(&card.slug).unwrap();
+    assert!(engine.memory().list_cards().unwrap().is_empty());
+    assert!(engine.forget_card(&card.slug).is_err());
+
+    // The evidence is still there: the card can be rebuilt from the Mark.
+    let row = engine.latest_marked_row().unwrap().unwrap();
+    let rebuilt = engine.learn_card(&row, None).unwrap();
+    assert_eq!(rebuilt.slug, card.slug);
+    let _ = std::fs::remove_dir_all(&dir);
+}

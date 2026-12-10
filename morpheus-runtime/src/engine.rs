@@ -692,6 +692,22 @@ impl MorpheusEngine {
         self.memory.read_card(slug)
     }
 
+    /// Cards matching a slug or summary text. Exact slugs win; the caller must
+    /// refuse to delete when this returns more than one.
+    pub fn find_cards(&self, reference: &str) -> Result<Vec<Card>> {
+        self.memory.find_cards(reference)
+    }
+
+    /// The most recently created card.
+    pub fn newest_card(&self) -> Result<Option<Card>> {
+        self.memory.newest_card()
+    }
+
+    /// Forget one card by slug. Marks and receipt blobs stay in place.
+    pub fn forget_card(&self, slug: &str) -> Result<Card> {
+        self.memory.remove_card(slug)
+    }
+
     pub fn rebuild_index(&self) -> Result<usize> {
         self.memory.rebuild_index()
     }

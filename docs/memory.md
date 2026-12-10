@@ -122,11 +122,27 @@ The grant's `memory` prompt section is the switch. Without it, nothing is read.
 | `morpheus learn [--mark REF] [--model auto\|ID] [--provider NAME] [--base-url URL]` | verified card; deterministic unless a model is asked for |
 | `/learn <text>` | store a note from the TUI (instant, inline) |
 | `/learn mark=REF [model=auto\|ID]` | verified card, in the background |
+| `morpheus unlearn <slug\|text>` | forget one card; refuses if the text matches more than one |
+| `morpheus unlearn --last` / `/unlearn last` | forget the most recently created card |
+| `/unlearn` | list what can be forgotten, with slugs |
 | `morpheus cards list` / `search` / `rebuild` | inspect cards and the disposable FTS5 index |
 | `morpheus cards promote --mark-ref …` | hand-written card, still gated on a real Mark |
 
 `--mark REF` accepts the ledger row hash, the task id, the artifact hash, or the
 artifact path. With no `--mark`, the newest Marked row is used.
+
+### Forgetting
+
+`unlearn` removes the card file and its index row, so the next turn stops
+seeing it immediately. Lookup is exact-slug first, then a summary substring,
+and a phrase that matches more than one card is listed and **not** deleted.
+
+A forgotten `verified` card is not a forgotten Mark: the evidence row stays in
+the ledger, and `learn --mark REF` rebuilds the card. That asymmetry is the
+point — you can stop recalling a fact without rewriting history. An `operator`
+note has no ledger row, so forgetting it is genuinely final (until you type it
+again). The receipt blob under `handles/` also stays: it is content-addressed,
+may be shared with other cards, and is never injected on its own.
 
 ## Guarantees
 
@@ -134,6 +150,7 @@ artifact path. With no `--mark`, the newest Marked row is used.
   resolves the reference against the chain and rejects invented ones.
 - An `operator` card can only be created by the operator's own `learn <text>`;
   no model, agent, or script path can mint one.
+- Forgetting never touches the ledger; only the card (and its index row) goes.
 - A failed verification can never back a card.
 - A model cannot decide that something is true; it can only phrase what a
   verifier already proved.

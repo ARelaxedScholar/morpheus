@@ -4,7 +4,7 @@
 
 use crate::cli::{
     CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd, McpAddArgs, McpCmd, ModelsCmd,
-    ProfilesCmd, PromoteArgs, RunArgs, SecretsCmd, SwapArgs, VerifyCmd,
+    ProfilesCmd, PromoteArgs, RunArgs, SecretsCmd, SwapArgs, UnlearnArgs, VerifyCmd,
 };
 use crate::pane;
 use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
@@ -91,6 +91,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Swap(args)) => cmd_swap(app, args),
         Some(Command::Verify { action }) => cmd_verify(app, action),
         Some(Command::Learn(args)) => cmd_learn(app, args),
+        Some(Command::Unlearn(args)) => cmd_unlearn(app, args),
         Some(Command::Ledger { action }) => cmd_ledger(app, action),
         Some(Command::Cards { action }) => cmd_cards(app, action),
         Some(Command::Handles { action }) => cmd_handles(app, action),
@@ -3334,6 +3335,79 @@ fn cmd_learn(app: &App, args: LearnArgs) -> Result<i32, CliError> {
     });
     app.emit(out.trim_end(), value);
     Ok(0)
+}
+
+fn cmd_unlearn(app: &App, args: UnlearnArgs) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    let target = if args.last {
+        crate::unlearn::UnlearnTarget::Last
+    } else {
+        match args
+            .reference
+            .as_deref()
+            .map(str::trim)
+            .filter(|reference| !reference.is_empty())
+        {
+            Some(reference) => crate::unlearn::UnlearnTarget::Reference(reference.to_string()),
+            None => {
+                return Err(CliError::Message(
+                    "unlearn needs a slug, summary text, or --last".into(),
+                ))
+            }
+        }
+    };
+    match crate::unlearn::unlearn(&engine, &target)? {
+        crate::unlearn::UnlearnOutcome::Removed(card) => {
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{} {}",
+                app.theme.bold(app.theme.teal("[MORPHEUS]")),
+                app.theme.bold("forgotten")
+            );
+            let _ = writeln!(out);
+            let _ = writeln!(out, "{}", kv(&app.theme, "slug", &card.slug));
+            let _ = writeln!(out, "{}", kv(&app.theme, "origin", &card.origin));
+            let _ = writeln!(out, "{}", kv(&app.theme, "summary", &card.summary));
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{}",
+                app.theme.dim(if card.origin == "operator" {
+                    "it will not be injected again"
+                } else {
+                    "the Mark stays in the ledger; `morpheus learn --mark` can rebuild the card"
+                })
+            );
+            let value = json!({
+                "status": "forgotten",
+                "card": serde_json::to_value(&card)?,
+            });
+            app.emit(out.trim_end(), value);
+            Ok(0)
+        }
+        crate::unlearn::UnlearnOutcome::NoMatch(message) => {
+            app.emit(
+                app.theme.amber(&message),
+                json!({"status": "missing", "reason": message}),
+            );
+            Ok(1)
+        }
+        crate::unlearn::UnlearnOutcome::Ambiguous(cards) => {
+            let body = crate::unlearn::describe(&cards);
+            app.emit(
+                format!(
+                    "{}\nnothing deleted — name one slug exactly",
+                    app.theme.dim(&body)
+                ),
+                json!({
+                    "status": "ambiguous",
+                    "candidates": serde_json::to_value(&cards)?,
+                }),
+            );
+            Ok(1)
+        }
+    }
 }
 
 fn cards_promote(app: &App, args: PromoteArgs) -> Result<i32, CliError> {

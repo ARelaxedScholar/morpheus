@@ -287,6 +287,62 @@ fn handle_slash(
                 }),
             );
         }
+        "unlearn" => {
+            let target = match rest.as_slice() {
+                [] => {
+                    let cards = engine.memory().list_cards().unwrap_or_default();
+                    let body = if cards.is_empty() {
+                        "no cards to forget".to_string()
+                    } else {
+                        let mut body = cards
+                            .iter()
+                            .rev()
+                            .take(10)
+                            .map(|card| {
+                                format!("{}  [{}]  {}", card.slug, card.origin, card.summary)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        body.push_str("\n\n/unlearn <slug>  ·  /unlearn last");
+                        body
+                    };
+                    return say(app, &body, json!({"pane": "unlearn", "cards": cards})).map(|_| true);
+                }
+                ["last"] => crate::unlearn::UnlearnTarget::Last,
+                words => crate::unlearn::UnlearnTarget::Reference(words.join(" ")),
+            };
+            match crate::unlearn::unlearn(engine, &target)? {
+                crate::unlearn::UnlearnOutcome::Removed(card) => {
+                    say(
+                        app,
+                        &format!(
+                            "forgotten {} [{}] · {}",
+                            app.theme.cyan(&card.slug),
+                            card.origin,
+                            card.summary
+                        ),
+                        json!({"pane": "unlearn", "status": "forgotten", "card": serde_json::to_value(&card).ok()}),
+                    )?;
+                }
+                crate::unlearn::UnlearnOutcome::NoMatch(message) => {
+                    say(
+                        app,
+                        &message,
+                        json!({"pane": "unlearn", "status": "missing", "reason": message}),
+                    )?;
+                }
+                crate::unlearn::UnlearnOutcome::Ambiguous(cards) => {
+                    say(
+                        app,
+                        &format!(
+                            "{}\nnothing deleted — name one slug exactly",
+                            crate::unlearn::describe(&cards)
+                        ),
+                        json!({"pane": "unlearn", "status": "ambiguous", "candidates": serde_json::to_value(&cards).ok()}),
+                    )?;
+                }
+            }
+        }
         "marks" => marks(app, engine)?,
         "verify" => {
             if rest.len() != 2 {
@@ -482,6 +538,7 @@ fn help(app: &App) -> Result<(), CliError> {
         ("/base-url <url>", "provider base URL override"),
         ("/cards [query]", "list or search Mark-promoted cards"),
         ("/learn <text>", "remember a note; mark=REF cards a Mark"),
+        ("/unlearn [slug|last]", "forget a card; the ledger Mark stays"),
         ("/marks", "recent Mark and verification rows"),
         ("/verify <crate> <lock>", "in-process Edelweiss verification"),
         ("/dry-run", "toggle gate-and-preview"),

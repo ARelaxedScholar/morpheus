@@ -12,6 +12,7 @@ mod pty_login;
 mod theme;
 mod tui;
 mod tui_theme;
+mod unlearn;
 
 use clap::Parser;
 use commands::CliError;

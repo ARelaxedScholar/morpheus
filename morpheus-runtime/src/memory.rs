@@ -417,6 +417,62 @@ impl MemoryStore {
         }
     }
 
+    /// Cards matching `reference`: an exact slug first, then a substring of
+    /// slug or summary. Callers must refuse to act when more than one matches.
+    pub fn find_cards(&self, reference: &str) -> Result<Vec<Card>> {
+        let reference = reference.trim();
+        if reference.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cards = self.list_cards()?;
+        let exact = sanitize_slug(reference);
+        let exact_hits: Vec<Card> = cards
+            .iter()
+            .filter(|card| card.slug == exact)
+            .cloned()
+            .collect();
+        if !exact_hits.is_empty() {
+            return Ok(exact_hits);
+        }
+        let needle = reference.to_lowercase();
+        Ok(cards
+            .into_iter()
+            .filter(|card| {
+                card.slug.contains(&needle) || card.summary.to_lowercase().contains(&needle)
+            })
+            .collect())
+    }
+
+    /// The most recently created card, the natural target of `unlearn --last`.
+    pub fn newest_card(&self) -> Result<Option<Card>> {
+        Ok(self
+            .list_cards()?
+            .into_iter()
+            .max_by_key(|card| card.created_unix_s))
+    }
+
+    /// Forget one card. The file goes away and the disposable index row is
+    /// dropped if an index exists; receipt blobs and ledger Marks are kept,
+    /// because forgetting a card must not rewrite history.
+    pub fn remove_card(&self, slug: &str) -> Result<Card> {
+        let slug = sanitize_slug(slug);
+        let path = self.cards_dir().join(format!("{slug}.md"));
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| RuntimeError::Memory(format!("card {slug} not readable: {e}")))?;
+        let card = parse_card(&path, &text)?;
+        std::fs::remove_file(&path)?;
+        let index = self.index_path();
+        if index.is_file() {
+            if let Ok(conn) = Connection::open(&index) {
+                let _ = conn.execute(
+                    "DELETE FROM cards_fts WHERE slug = ?1",
+                    params![card.slug],
+                );
+            }
+        }
+        Ok(card)
+    }
+
     /// Rebuild the disposable local FTS5 index from `cards/*.md`.
     ///
     /// The index is never a source of truth: deleting it and rebuilding must
@@ -1066,6 +1122,56 @@ mod tests {
         let store = MemoryStore::open(&dir).unwrap();
         assert!(store.write_note(Path::new("/ws"), "  ", "body", "operator").is_err());
         assert!(store.write_note(Path::new("/ws"), "summary", "   ", "operator").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forgetting_a_card_removes_it_and_its_index_row() {
+        let dir = crate::test_support::temp_dir("memory-forget");
+        let store = MemoryStore::open(&dir).unwrap();
+        let card = store
+            .write_note(
+                Path::new("/ws"),
+                "the flaky test is TestFoo",
+                "The flaky test is TestFoo, only under load.",
+                "operator",
+            )
+            .unwrap();
+        assert_eq!(store.rebuild_index().unwrap(), 1);
+        assert_eq!(store.search_cards("TestFoo", 10).unwrap().len(), 1);
+
+        let removed = store.remove_card(&card.slug).unwrap();
+        assert_eq!(removed.slug, card.slug);
+        assert!(store.list_cards().unwrap().is_empty());
+        assert!(
+            store.search_cards("TestFoo", 10).unwrap().is_empty(),
+            "the forgotten card must not linger in search"
+        );
+        assert!(store.remove_card(&card.slug).is_err(), "forgetting twice is an error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_lookup_prefers_an_exact_slug_and_reports_ambiguity() {
+        let dir = crate::test_support::temp_dir("memory-forget-lookup");
+        let store = MemoryStore::open(&dir).unwrap();
+        let first = store
+            .write_note(Path::new("/ws"), "release is Thursday", "Release is Thursday.", "operator")
+            .unwrap();
+        store
+            .write_note(Path::new("/ws"), "release is Friday", "Release is Friday.", "operator")
+            .unwrap();
+
+        let exact = store.find_cards(&first.slug).unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].slug, first.slug);
+
+        let ambiguous = store.find_cards("release").unwrap();
+        assert_eq!(ambiguous.len(), 2, "a phrase matching two cards is ambiguous");
+        assert!(store.find_cards("nothing here").unwrap().is_empty());
+        assert!(store.find_cards("  ").unwrap().is_empty());
+
+        assert_eq!(store.newest_card().unwrap().unwrap().summary, "release is Friday");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

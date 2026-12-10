@@ -127,6 +127,9 @@ pub enum Command {
     /// Remember something (`learn <text>`) or card a verified Mark (`--mark`).
     Learn(LearnArgs),
 
+    /// Forget a card by slug or summary text (the ledger Mark stays).
+    Unlearn(UnlearnArgs),
+
     /// Inspect the hash-chained sight ledger.
     Ledger {
         #[command(subcommand)]
@@ -541,6 +544,16 @@ pub enum CardsCmd {
     Rebuild,
     /// Promote a card. Only a Marked artifact may be promoted.
     Promote(PromoteArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UnlearnArgs {
+    /// Card slug, or text from exactly one card summary.
+    #[arg(value_name = "SLUG|TEXT", conflicts_with = "last")]
+    pub reference: Option<String>,
+    /// Forget the most recently created card.
+    #[arg(long)]
+    pub last: bool,
 }
 
 #[derive(Debug, clap::Args)]

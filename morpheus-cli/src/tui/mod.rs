@@ -138,6 +138,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/ledger", "[n]  recent hash-chained Sight ledger rows"),
     ("/cards", "[query]  list or search Mark-promoted cards"),
     ("/learn", "<text>  remember a note · mark=REF [model=auto|ID]  card a Mark"),
+    ("/unlearn", "[slug|last]  forget a card; the ledger Mark stays"),
     ("/marks", "recent Mark and verification rows"),
     ("/clear", "clear viewport transcript"),
     ("/help", "show keybindings and commands"),
@@ -7828,6 +7829,79 @@ impl TuiState {
                         Err(error) => (format!("learn failed: {error}"), SystemTone::Error),
                     }
                 });
+            }
+            "unlearn" => {
+                let engine = match self.open_engine() {
+                    Ok(engine) => engine,
+                    Err(error) => {
+                        self.push_system("unlearn failed", error.to_string(), SystemTone::Error);
+                        return;
+                    }
+                };
+                if rest.is_empty() {
+                    // Show what can be forgotten; deleting by an ambiguous
+                    // phrase is how memories disappear by accident.
+                    let cards = engine.memory().list_cards().unwrap_or_default();
+                    let body = if cards.is_empty() {
+                        "no cards to forget".to_string()
+                    } else {
+                        let mut body = cards
+                            .iter()
+                            .rev()
+                            .take(10)
+                            .map(|card| {
+                                format!(
+                                    "{}  [{}]  {}{}",
+                                    card.slug,
+                                    card.origin,
+                                    card.summary,
+                                    if card.pending_echo { "  · next turn" } else { "" }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        body.push_str("\n\n/unlearn <slug>  ·  /unlearn last");
+                        body
+                    };
+                    self.push_system("cards · forget", body, SystemTone::Accent);
+                    return;
+                }
+                let target = if rest.len() == 1 && rest[0] == "last" {
+                    crate::unlearn::UnlearnTarget::Last
+                } else {
+                    crate::unlearn::UnlearnTarget::Reference(rest.join(" "))
+                };
+                match crate::unlearn::unlearn(&engine, &target) {
+                    Ok(crate::unlearn::UnlearnOutcome::Removed(card)) => self.push_system(
+                        "forgotten",
+                        format!(
+                            "{} [{}] · {}{}",
+                            card.slug,
+                            card.origin,
+                            card.summary,
+                            if card.origin == "verified" {
+                                "\nthe Mark stays in the ledger"
+                            } else {
+                                ""
+                            }
+                        ),
+                        SystemTone::Success,
+                    ),
+                    Ok(crate::unlearn::UnlearnOutcome::NoMatch(message)) => {
+                        self.push_system("unlearn", message, SystemTone::Warning)
+                    }
+                    Ok(crate::unlearn::UnlearnOutcome::Ambiguous(cards)) => self.push_system(
+                        "unlearn · ambiguous",
+                        format!(
+                            "{}\nnothing deleted — name one slug exactly",
+                            crate::unlearn::describe(&cards)
+                        ),
+                        SystemTone::Warning,
+                    ),
+                    Err(error) => {
+                        self.push_system("unlearn failed", error.to_string(), SystemTone::Error)
+                    }
+                }
             }
             "marks" => {
                 if let Ok(engine) = self.open_engine() {

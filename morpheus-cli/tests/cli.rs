@@ -1427,6 +1427,132 @@ fn learn_stores_an_operator_note_without_a_mark_or_model() {
 }
 
 #[test]
+fn unlearn_forgets_one_card_and_refuses_ambiguity() {
+    let dir = temp_dir("unlearn");
+    assert!(run(&dir, &["init"]).status.success());
+
+    // An empty store has nothing to forget.
+    let empty = run_json(&dir, &["unlearn", "--last"]);
+    assert!(!empty.status.success());
+    assert_eq!(json_of(&empty)["status"], "missing");
+
+    let learned = run_json(&dir, &["learn", "the", "flaky", "test", "is", "TestFoo"]);
+    assert!(learned.status.success(), "{}", stdout(&learned));
+    let slug = json_of(&learned)["card"]["slug"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let forgotten = run_json(&dir, &["unlearn", &slug]);
+    assert!(forgotten.status.success(), "{}", stdout(&forgotten));
+    assert_eq!(json_of(&forgotten)["status"], "forgotten");
+    assert_eq!(json_of(&forgotten)["card"]["slug"], slug);
+    assert!(json_of(&run_json(&dir, &["cards", "list"]))["cards"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Two cards sharing a word: a substring must not guess.
+    assert!(run_json(&dir, &["learn", "release", "is", "Thursday"])
+        .status
+        .success());
+    assert!(run_json(&dir, &["learn", "release", "is", "Friday"])
+        .status
+        .success());
+    let ambiguous = run_json(&dir, &["unlearn", "release"]);
+    assert!(!ambiguous.status.success());
+    assert_eq!(json_of(&ambiguous)["status"], "ambiguous");
+    assert_eq!(
+        json_of(&ambiguous)["candidates"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        json_of(&run_json(&dir, &["cards", "list"]))["cards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "ambiguity must delete nothing"
+    );
+
+    // `--last` forgets the newest of the two.
+    let last = run_json(&dir, &["unlearn", "--last"]);
+    assert!(last.status.success(), "{}", stdout(&last));
+    assert_eq!(json_of(&last)["card"]["summary"], "release is Friday");
+}
+
+#[test]
+fn unlearn_keeps_a_verified_mark_and_the_card_can_be_rebuilt() {
+    let dir = temp_dir("unlearn-verified");
+    assert!(run(&dir, &["init"]).status.success());
+    let artifact = dir.join("artifact.txt");
+    std::fs::write(&artifact, b"hello").unwrap();
+    let verified = run_json(
+        &dir,
+        &[
+            "verify",
+            "hash",
+            "--task",
+            "forget",
+            "--claim",
+            "artifact is hello",
+            "--artifact",
+            artifact.to_str().unwrap(),
+            "--expected",
+            HELLO_SHA256,
+        ],
+    );
+    assert!(verified.status.success(), "{}", stdout(&verified));
+
+    let card = json_of(&run_json(&dir, &["cards", "list"]))["cards"][0].clone();
+    let slug = card["slug"].as_str().unwrap().to_string();
+    let forgotten = run_json(&dir, &["unlearn", &slug]);
+    assert!(forgotten.status.success(), "{}", stdout(&forgotten));
+    assert!(json_of(&run_json(&dir, &["cards", "list"]))["cards"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // The Mark survived, so learning from it rebuilds the same card.
+    let rebuilt = run_json(&dir, &["learn", "--mark", "forget"]);
+    assert!(rebuilt.status.success(), "{}", stdout(&rebuilt));
+    assert_eq!(json_of(&rebuilt)["card"]["slug"], slug);
+    assert_eq!(
+        json_of(&run_json(&dir, &["cards", "list"]))["cards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn pane_unlearn_lists_slugs_then_forgets_one() {
+    let dir = temp_dir("pane-unlearn");
+    assert!(run(&dir, &["init"]).status.success());
+    let learned = run_json(&dir, &["learn", "the", "release", "is", "on", "Thursdays"]);
+    assert!(learned.status.success(), "{}", stdout(&learned));
+    let slug = json_of(&learned)["card"]["slug"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let listing = run_with_stdin(&dir, &["pane"], "/unlearn\n/quit\n");
+    assert!(listing.status.success(), "{}", stdout(&listing));
+    let text = stdout(&listing);
+    assert!(text.contains(&slug), "{text}");
+    assert!(text.contains("/unlearn <slug>"), "{text}");
+
+    let removed = run_with_stdin(&dir, &["pane"], &format!("/unlearn {slug}\n/quit\n"));
+    assert!(removed.status.success(), "{}", stdout(&removed));
+    assert!(stdout(&removed).contains("forgotten"), "{}", stdout(&removed));
+    assert!(json_of(&run_json(&dir, &["cards", "list"]))["cards"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn pane_learn_distills_the_newest_mark() {
     let dir = temp_dir("pane-learn");
     assert!(run(&dir, &["init"]).status.success());
