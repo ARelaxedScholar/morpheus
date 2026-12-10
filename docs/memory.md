@@ -18,9 +18,12 @@ There are exactly **two card origins**, and a card always says which one it is:
 | `operator` | `learn <text>` / `/learn <text>` | no | no |
 
 An `operator` note is the human speaking. It is stored verbatim, trusted because
-a person said it, and delivered to the very next turn (`pending_echo`), even if
-that prompt shares no keyword with it. It never claims to be verified, and the
-injected block shows `[operator]` versus `[verified]`.
+a person said it, and delivered to the very next turn (`pending_echo`) **in the
+workspace where it was typed**, even if that prompt shares no keyword with it.
+It never claims to be verified, and the injected block shows `[operator]` versus
+`[verified]`. After first delivery, ranked recall is profile-wide — a fact
+learned once is useful in every repo — but a note never lands in another repo's
+first turn.
 
 ## 1. Evidence is the only source of truth
 
@@ -85,8 +88,8 @@ step in-process instead of shelling out to another agent.
 
 ## 4. Recall is automatic, ranked, and decaying
 
-Every granted turn (freehand included) asks for the top 5 cards matching that
-turn's prompt:
+Every granted turn (freehand included) asks for at most 5 cards: first any
+operator note still waiting for its first delivery, then the best matches:
 
 ```
 score = 0.5 ^ (days_since_last_use / 14)      # 14-day half-life
@@ -94,6 +97,8 @@ score = 0.5 ^ (days_since_last_use / 14)      # 14-day half-life
       × (1 + 0.75 × keyword_hits)             # relevance
 ```
 
+- A note's first delivery is scoped to its workspace and clears
+  `pending_echo`; after that it competes normally.
 - A card with **zero** keyword overlap is not injected. Silence beats noise.
 - Injected cards bump `use_count` and `last_used_unix_s` in their frontmatter.
 - Re-promoting a card (verification or `/learn`) preserves those counters, so

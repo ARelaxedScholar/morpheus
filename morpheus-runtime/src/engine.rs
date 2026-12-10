@@ -488,7 +488,7 @@ impl MorpheusEngine {
         if !crate::profiles::prompt_section_granted(grant.prompt_sections, "memory") {
             return prompt.to_string();
         }
-        match self.memory.context_block(prompt, 5, 1_400) {
+        match self.memory.context_block(self.workspace(), prompt, 5, 1_400) {
             Ok(block) if !block.is_empty() => format!("{block}\n\n{prompt}"),
             _ => prompt.to_string(),
         }
@@ -649,7 +649,7 @@ impl MorpheusEngine {
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or(text);
-        self.memory.write_note(summary, text, "operator")
+        self.memory.write_note(self.workspace(), summary, text, "operator")
     }
 
     /// Turn one Marked ledger row into a card. `distilled` is optional model

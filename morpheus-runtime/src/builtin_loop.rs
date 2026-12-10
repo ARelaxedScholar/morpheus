@@ -698,7 +698,7 @@ impl<'a> LoopState<'a> {
         if section_granted(request.grant.prompt_sections, "memory") {
             if let Ok(block) = engine
                 .memory()
-                .context_block(&request.user_prompt, 5, 1_400)
+                .context_block(engine.workspace(), &request.user_prompt, 5, 1_400)
             {
                 if !block.is_empty() {
                     full_system.push_str("\n\n");

@@ -64,6 +64,11 @@ pub struct Card {
     /// prompt shares no keyword with it. Cleared on first injection.
     #[serde(default)]
     pub pending_echo: bool,
+    /// Workspace the note was typed in (empty for cards that are global).
+    /// The first-delivery echo is scoped to this workspace; ranked recall is
+    /// not, because a fact learned once is useful everywhere.
+    #[serde(default)]
+    pub workspace: String,
 }
 
 fn default_origin() -> String {
@@ -229,6 +234,7 @@ impl MemoryStore {
             use_count,
             origin: "verified".to_string(),
             pending_echo: false,
+            workspace: String::new(),
         };
         let text = render_card(&card);
         atomic_write_file(&self.cards_dir().join(format!("{slug}.md")), text.as_bytes())?;
@@ -284,7 +290,13 @@ impl MemoryStore {
     /// Store a note the operator typed. No Mark is involved: the human is the
     /// source, so the card is labelled `operator` and a turn can tell
     /// provenance. The body is bound to a receipt handle like any card.
-    pub fn write_note(&self, summary: &str, body: &str, scope: &str) -> Result<Card> {
+    pub fn write_note(
+        &self,
+        workspace: &Path,
+        summary: &str,
+        body: &str,
+        scope: &str,
+    ) -> Result<Card> {
         let summary = ellipsize(&summary.split_whitespace().collect::<Vec<_>>().join(" "), 200);
         let body = body.trim();
         if summary.is_empty() || body.is_empty() {
@@ -325,6 +337,7 @@ impl MemoryStore {
             origin: "operator".to_string(),
             // The next turn must see this even if the prompt shares no term.
             pending_echo: true,
+            workspace: workspace.display().to_string(),
         };
         atomic_write_file(&self.cards_dir().join(format!("{slug}.md")), render_card(&card).as_bytes())?;
         Ok(card)
@@ -347,12 +360,23 @@ impl MemoryStore {
     /// when the prompt shares no keyword with them; the rest of the slots are
     /// filled by relevance × recency × use. Both kinds carry their origin
     /// label, so the model can tell a human note from a verified Mark.
-    pub fn context_block(&self, query: &str, limit: usize, max_chars: usize) -> Result<String> {
+    pub fn context_block(
+        &self,
+        workspace: &Path,
+        query: &str,
+        limit: usize,
+        max_chars: usize,
+    ) -> Result<String> {
         let limit = limit.max(1);
+        let here = workspace.display().to_string();
         let mut cards: Vec<Card> = self
             .list_cards()?
             .into_iter()
-            .filter(|card| card.pending_echo)
+            .filter(|card| {
+                // First delivery is scoped to the repo the note was typed in,
+                // so a note about repo A never lands in repo B's first turn.
+                card.pending_echo && (card.workspace.is_empty() || card.workspace == here)
+            })
             .collect();
         cards.sort_by_key(|card| card.created_unix_s);
         cards.truncate(limit);
@@ -595,7 +619,7 @@ fn yaml_unquote(value: &str) -> String {
 
 fn render_card(card: &Card) -> String {
     format!(
-        "---\nhandle: {}\nsha256: {}\nscope: {}\nmark_ref: {}\nsummary: {}\norigin: {}\npending_echo: {}\ncreated_unix_s: {}\nlast_used_unix_s: {}\nuse_count: {}\n---\n{}",
+        "---\nhandle: {}\nsha256: {}\nscope: {}\nmark_ref: {}\nsummary: {}\norigin: {}\npending_echo: {}\nworkspace: {}\ncreated_unix_s: {}\nlast_used_unix_s: {}\nuse_count: {}\n---\n{}",
         yaml_quote(&card.handle),
         yaml_quote(&card.sha256),
         yaml_quote(&card.scope),
@@ -603,6 +627,7 @@ fn render_card(card: &Card) -> String {
         yaml_quote(&card.summary),
         yaml_quote(&card.origin),
         card.pending_echo,
+        yaml_quote(&card.workspace),
         card.created_unix_s,
         card.last_used_unix_s,
         card.use_count,
@@ -670,6 +695,7 @@ fn parse_card(path: &Path, text: &str) -> Result<Card> {
         .get("pending_echo")
         .map(|value| value == "true")
         .unwrap_or(false);
+    let workspace = fields.get("workspace").cloned().unwrap_or_default();
     Ok(Card {
         slug,
         handle: get("handle")?,
@@ -683,6 +709,7 @@ fn parse_card(path: &Path, text: &str) -> Result<Card> {
         use_count,
         origin,
         pending_echo,
+        workspace,
     })
 }
 
@@ -920,7 +947,7 @@ mod tests {
             )
             .unwrap();
 
-        let block = store.context_block("ownership of buffers", 5, 1_400).unwrap();
+        let block = store.context_block(Path::new("/ws"), "ownership of buffers", 5, 1_400).unwrap();
         assert!(block.contains("Ownership rules"), "{block}");
         assert!(block.contains("Memory ("), "{block}");
         assert!(!block.contains("Banana handling"), "{block}");
@@ -931,7 +958,7 @@ mod tests {
 
         // Silence beats prompt noise: unrelated queries recall nothing.
         let empty = store
-            .context_block("unrelated-term-zzz", 5, 1_400)
+            .context_block(Path::new("/ws"), "unrelated-term-zzz", 5, 1_400)
             .unwrap();
         assert!(empty.is_empty(), "{empty}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -973,6 +1000,7 @@ mod tests {
         let store = MemoryStore::open(&dir).unwrap();
         let note = store
             .write_note(
+                Path::new("/repo/a"),
                 "the flaky test is TestFoo",
                 "The flaky test is TestFoo; it fails under load only.",
                 "operator",
@@ -984,7 +1012,7 @@ mod tests {
 
         // Delivered even though the prompt shares no term with the note.
         let first = store
-            .context_block("unrelated prompt xyz", 5, 1_400)
+            .context_block(Path::new("/repo/a"), "unrelated prompt xyz", 5, 1_400)
             .unwrap();
         assert!(first.contains("the flaky test is TestFoo"), "{first}");
         let after = store.read_card(&note.slug).unwrap();
@@ -993,13 +1021,42 @@ mod tests {
 
         // From then on it is ranked like any other card.
         let unrelated = store
-            .context_block("unrelated prompt xyz", 5, 1_400)
+            .context_block(Path::new("/repo/a"), "unrelated prompt xyz", 5, 1_400)
             .unwrap();
         assert!(unrelated.is_empty(), "{unrelated}");
         let relevant = store
-            .context_block("why is TestFoo flaky?", 5, 1_400)
+            .context_block(Path::new("/repo/a"), "why is TestFoo flaky?", 5, 1_400)
             .unwrap();
         assert!(relevant.contains("the flaky test is TestFoo"), "{relevant}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_echoes_only_in_the_workspace_it_was_typed_in() {
+        let dir = crate::test_support::temp_dir("memory-note-scope");
+        let store = MemoryStore::open(&dir).unwrap();
+        let note = store
+            .write_note(
+                Path::new("/repo/a"),
+                "release is on Thursdays",
+                "The release is cut on Thursdays.",
+                "operator",
+            )
+            .unwrap();
+
+        // Another repo's first turn must not inherit it, and it stays pending.
+        let other = store
+            .context_block(Path::new("/repo/b"), "unrelated prompt", 5, 1_400)
+            .unwrap();
+        assert!(other.is_empty(), "{other}");
+        assert!(store.read_card(&note.slug).unwrap().pending_echo);
+
+        // Its own repo gets the echo.
+        let home = store
+            .context_block(Path::new("/repo/a"), "unrelated prompt", 5, 1_400)
+            .unwrap();
+        assert!(home.contains("release is on Thursdays"), "{home}");
+        assert!(!store.read_card(&note.slug).unwrap().pending_echo);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1007,8 +1064,8 @@ mod tests {
     fn a_note_without_text_is_rejected() {
         let dir = crate::test_support::temp_dir("memory-note-empty");
         let store = MemoryStore::open(&dir).unwrap();
-        assert!(store.write_note("  ", "body", "operator").is_err());
-        assert!(store.write_note("summary", "   ", "operator").is_err());
+        assert!(store.write_note(Path::new("/ws"), "  ", "body", "operator").is_err());
+        assert!(store.write_note(Path::new("/ws"), "summary", "   ", "operator").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

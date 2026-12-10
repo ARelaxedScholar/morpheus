@@ -574,7 +574,7 @@ fn operator_notes_need_no_mark_and_echo_on_the_next_turn() {
     // The next turn carries it even when the prompt shares no keyword.
     let block = engine
         .memory()
-        .context_block("totally unrelated question", 5, 1_400)
+        .context_block(&dir, "totally unrelated question", 5, 1_400)
         .unwrap();
     assert!(block.contains("the release branch is cut on Thursdays"), "{block}");
     assert!(!engine.memory().read_card(&card.slug).unwrap().pending_echo);
@@ -582,7 +582,7 @@ fn operator_notes_need_no_mark_and_echo_on_the_next_turn() {
     // After delivery it behaves like any other card: relevance-gated.
     let block = engine
         .memory()
-        .context_block("totally unrelated question", 5, 1_400)
+        .context_block(&dir, "totally unrelated question", 5, 1_400)
         .unwrap();
     assert!(block.is_empty(), "{block}");
     let _ = std::fs::remove_dir_all(&dir);
