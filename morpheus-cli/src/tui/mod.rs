@@ -8413,7 +8413,8 @@ fn execute_worker(
         };
         let started = Instant::now();
         let _ = tx.send(WorkerMsg::Status("starting codex app-server…".into()));
-        let mut session = match CodexSession::spawn(dir) {
+        let codex_program = spec.cli.map(|cli| cli.program).unwrap_or("codex");
+        let mut session = match CodexSession::spawn_with(codex_program, &["app-server"], dir) {
             Ok(session) => session,
             Err(e) => return WorkerResult::Error(e.to_string()),
         };
