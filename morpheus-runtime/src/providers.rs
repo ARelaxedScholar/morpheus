@@ -571,6 +571,7 @@ impl ProviderConfig {
                     .unwrap_or(default_url)
                     .trim_end_matches('/')
                     .to_string();
+                validate_base_url(&base_url)?;
                 Ok(Self {
                     name: preset.name.to_string(),
                     kind: preset.kind,
@@ -591,6 +592,7 @@ impl ProviderConfig {
                     })?
                     .trim_end_matches('/')
                     .to_string();
+                validate_base_url(&base_url)?;
                 Ok(Self {
                     name: requested,
                     kind: ProviderKind::OpenAiCompatible,
@@ -664,8 +666,27 @@ fn ollama_default_base_url() -> String {
         .unwrap_or_else(|| "http://localhost:11434/v1".to_string())
 }
 
-fn is_local_url(url: &str) -> bool {
-    let has_boundary = |prefix: &str| {
+/// A provider endpoint must be an explicit HTTP(S) URL: a bare host or an
+/// `ftp://` typo should fail when the route is built, not on first request.
+fn validate_base_url(base_url: &str) -> Result<()> {
+    let lower = base_url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(RuntimeError::Provider(format!(
+            "base URL must start with http:// or https://: {base_url:?}"
+        )));
+    }
+    if base_url
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(RuntimeError::Provider(format!(
+            "base URL contains whitespace or control characters: {base_url:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_local_url(url: &str) -> bool {    let has_boundary = |prefix: &str| {
         url.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
     };
@@ -1867,6 +1888,15 @@ fn truncate(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn resolve_rejects_malformed_base_urls() {
+        assert!(ProviderConfig::resolve("custom", Some("127.0.0.1:8888/v1")).is_err());
+        assert!(ProviderConfig::resolve("custom", Some("ftp://example.com/v1")).is_err());
+        assert!(ProviderConfig::resolve("openai", Some("http://x/v1 y")).is_err());
+        let local = ProviderConfig::resolve("custom", Some("http://127.0.0.1:8888/v1")).unwrap();
+        assert!(local.key_optional, "localhost needs no key");
+    }
 
     fn request() -> ProviderRequest {
         ProviderRequest {
