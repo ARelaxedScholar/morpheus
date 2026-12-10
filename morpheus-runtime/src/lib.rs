@@ -13,6 +13,7 @@ pub mod acp;
 pub mod adapters;
 pub mod barricade;
 pub mod builtin_loop;
+pub mod codex;
 pub mod engine;
 pub mod error;
 pub mod git_safety;
@@ -48,6 +49,7 @@ pub use adapters::{
     RECEIPT_ELISION_THRESHOLD_BYTES,
 };
 pub use barricade::{BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
+pub use codex::CodexSession;
 pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
 pub use git_safety::{
