@@ -538,6 +538,10 @@ fn start_turn(
         .get("dry_run")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let tab = body
+        .get("tab")
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
     {
         let mut active = state
@@ -562,6 +566,7 @@ fn start_turn(
             &role,
             harness.as_deref(),
             model.as_deref(),
+            tab.as_deref(),
             dry_run,
             &prompt,
         ) {
@@ -573,6 +578,7 @@ fn start_turn(
                     "role": role,
                     "harness": harness,
                     "model": model,
+                    "tab": tab,
                     "dry_run": dry_run,
                     "prompt": prompt.chars().take(200).collect::<String>(),
                 });
@@ -612,12 +618,15 @@ fn spawn_turn_child(
     role: &str,
     harness: Option<&str>,
     model: Option<&str>,
+    tab: Option<&str>,
     dry_run: bool,
     prompt: &str,
 ) -> std::result::Result<(Child, u32), String> {
     let binary = std::env::current_exe().map_err(|error| format!("locate binary: {error}"))?;
     let mut command = Command::new(binary);
     command
+        .arg("--tab")
+        .arg(tab.unwrap_or("main"))
         .arg("--dir")
         .arg(workspace)
         .arg("run")

@@ -8781,6 +8781,7 @@ impl TuiState {
                     "role": self.role.clone(),
                     "harness": self.harness.clone(),
                     "model": self.model.clone(),
+                    "tab": self.tab.clone(),
                 });
                 match morpheus_runtime::post_turn(&url, &token, &request) {
                     Ok(response) => {
