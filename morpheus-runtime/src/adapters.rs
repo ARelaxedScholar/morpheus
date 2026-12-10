@@ -204,6 +204,20 @@ const AGY_CAPS: AdapterCapabilities = AdapterCapabilities {
     supports_prompt_section_restriction: false,
 };
 
+// `opencode run` documents no tool-allowlist or prompt-section flags. The
+// wire-overlay tier describes Morpheus-owned shaping on the JSON path, not an
+// authority the wrapped CLI can enforce, so every restrictive axis is false.
+// Claiming capability here is what let the sight gate pass a policy the CLI
+// could not honor.
+const OPENCODE_CAPS: AdapterCapabilities = AdapterCapabilities {
+    supports_freehand: false,
+    supports_handle_receipts: false,
+    supports_edg: false,
+    supports_budget_meter: false,
+    supports_toolset_restriction: false,
+    supports_prompt_section_restriction: false,
+};
+
 pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
     HarnessSpec {
         name: "reasonix",
@@ -308,7 +322,7 @@ pub static HARNESS_REGISTRY: &[HarnessSpec] = &[
         name: "opencode",
         aliases: &[],
         tier: AdapterTier::WireOverlay,
-        capabilities: FULL_WIRE_CAPS,
+        capabilities: OPENCODE_CAPS,
         // The prefix is the harness's documented headless mode. Permission
         // flags are appended separately from the configured posture (opencode
         // is the only CLI here with an explicit auto-approve flag).
@@ -487,6 +501,10 @@ impl HarnessManifest {
         let prompt_mode = self.resolved_prompt_mode();
 
         let (tier, capabilities, cli) = if transport == "wire" {
+            let has_tools_flag = self
+                .allowed_tools_flag
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
             let cli = if self.program.trim().is_empty() {
                 None
             } else {
@@ -512,7 +530,20 @@ impl HarnessManifest {
                         .map(leak_str),
                 })
             };
-            (AdapterTier::WireOverlay, FULL_WIRE_CAPS, cli)
+            // A custom wire manifest is still a wrapped CLI unless it is one of
+            // the built-in in-process harnesses. Derive authority from what the
+            // manifest actually declares; never inherit FULL_WIRE_CAPS just by
+            // naming a transport. Otherwise the sight gate approves EDG/tool
+            // narrowing the CLI cannot enforce.
+            let caps = AdapterCapabilities {
+                supports_freehand: has_tools_flag,
+                supports_handle_receipts: false,
+                supports_edg: false,
+                supports_budget_meter: false,
+                supports_toolset_restriction: has_tools_flag,
+                supports_prompt_section_restriction: false,
+            };
+            (AdapterTier::WireOverlay, caps, cli)
         } else {
             let has_tools_flag = self
                 .allowed_tools_flag
@@ -2041,6 +2072,38 @@ mod tests {
     }
 
     #[test]
+    fn custom_wire_caps_follow_declared_flags_not_the_transport_name() {
+        let with_flag: HarnessManifest = toml::from_str(
+            r#"
+name = "wire-with-flag"
+transport = "wire"
+program = "wire"
+allowed_tools_flag = "--allowed-tools"
+"#,
+        )
+        .unwrap();
+        let spec = with_flag.build_static_spec();
+        assert_eq!(spec.tier, AdapterTier::WireOverlay);
+        assert!(spec.capabilities.supports_toolset_restriction);
+        assert!(spec.capabilities.supports_freehand);
+        assert!(!spec.capabilities.supports_edg);
+        assert!(!spec.capabilities.supports_prompt_section_restriction);
+
+        let without_flag: HarnessManifest = toml::from_str(
+            r#"
+name = "wire-without-flag"
+transport = "wire"
+program = "wire"
+"#,
+        )
+        .unwrap();
+        let spec = without_flag.build_static_spec();
+        assert!(!spec.capabilities.supports_toolset_restriction);
+        assert!(!spec.capabilities.supports_freehand);
+        assert!(!spec.capabilities.supports_edg);
+    }
+
+    #[test]
     fn registry_has_explicit_tiers_and_capabilities() {
         for name in [
             "reasonix",
@@ -2111,6 +2174,13 @@ mod tests {
             &["run", "--format", "json", "--archived"]
         );
         assert_eq!(opencode_cli.allowed_tools_flag, None);
+        // No documented allowlist flag means the gate must refuse toolset
+        // narrowing instead of claiming the CLI can enforce it.
+        let opencode = harness_spec("opencode").unwrap();
+        assert!(!opencode.capabilities.supports_toolset_restriction);
+        assert!(!opencode.capabilities.supports_prompt_section_restriction);
+        assert!(!opencode.capabilities.supports_edg);
+        assert!(!opencode.capabilities.supports_freehand);
         assert!(
             harness_spec("claude")
                 .unwrap()
@@ -2266,10 +2336,10 @@ mod tests {
         let ledger = SightLedger::open(dir.join("logs"), "h", "t").unwrap();
         let memory = MemoryStore::open(&dir).unwrap();
         let overlay = WireOverlay::new(&ledger, &memory);
-        let spec = harness_spec("opencode").unwrap();
+        let spec = harness_spec("reasonix").unwrap();
         // terminal = bit 0, file = bit 1; identity = bit 0, safety = bit 2.
         let mut ctx = context(axes(FreehandMode::Off, 0b01, 0b011), 10);
-        ctx.harness = "opencode".into();
+        ctx.harness = "reasonix".into();
 
         let shaped = overlay
             .shape(
