@@ -580,6 +580,26 @@ for line in sys.stdin:
     }
 
     #[test]
+    #[ignore = "requires an authenticated codex CLI"]
+    fn live_codex_app_server_round_trip() {
+        let dir = temp_dir("live");
+        let mut session = CodexSession::spawn(dir.as_path()).unwrap();
+        let text = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "",
+                None,
+                PermissionPosture::Reject,
+                "Reply with exactly: ok",
+                |_| {},
+                |_| AcpPermissionAnswer::Cancelled,
+            )
+            .unwrap();
+        assert!(text.to_lowercase().contains("ok"), "got {text:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn approval_decisions_map_to_codex_vocabulary() {
         let accept = AcpPermissionAnswer::Selected("accept".into());
         assert_eq!(command_decision(&accept), "accept");
