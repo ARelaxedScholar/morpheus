@@ -7,3 +7,7 @@ directory = "."
 [[routes]]
 pattern = "getmorpheus.dev"
 custom_domain = true
+
+[[routes]]
+pattern = "www.getmorpheus.dev"
+custom_domain = true
