@@ -489,6 +489,7 @@ fn native_session_and_cli_session_id_extraction_work() {
     assert_eq!(native_session_harness(&SessionSource::Pi), Some("pi"));
     assert_eq!(native_session_harness(&SessionSource::Claude), Some("claude"));
     assert_eq!(native_session_harness(&SessionSource::Codex), Some("codex"));
+    assert_eq!(native_session_harness(&SessionSource::Qwen), Some("qwen-code"));
     assert_eq!(native_session_harness(&SessionSource::Agy), None);
 
     assert_eq!(

@@ -55,6 +55,7 @@ pub enum SessionSource {
     Codex,
     Reasonix,
     Agy,
+    Qwen,
 }
 
 impl SessionSource {
@@ -67,6 +68,7 @@ impl SessionSource {
             Self::Codex => "codex",
             Self::Reasonix => "reasonix",
             Self::Agy => "agy",
+            Self::Qwen => "qwen-code",
         }
     }
 }
@@ -466,6 +468,13 @@ fn collect_foreign_candidates(
             home.join(".local").join("share").join("reasonix"),
             3,
         ),
+        // qwen-code stores one `chats/<uuid>.jsonl` per conversation under
+        // `~/.qwen/projects/<project-slug>/`.
+        (
+            SessionSource::Qwen,
+            home.join(".qwen").join("projects"),
+            3,
+        ),
     ];
 
     for (source, root, max_depth) in roots {
@@ -744,6 +753,16 @@ fn user_text(value: &Value, source: &SessionSource) -> Option<String> {
             let text = text.trim();
             (!text.is_empty()).then(|| text.to_string())
         }
+        SessionSource::Qwen => {
+            if value.get("type").and_then(Value::as_str) != Some("user") {
+                return None;
+            }
+            let message = value.get("message")?;
+            if message.get("role").and_then(Value::as_str) != Some("user") {
+                return None;
+            }
+            parts_text(message)
+        }
     }
 }
 
@@ -797,6 +816,26 @@ fn content_text(content: &Value) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+/// qwen-code stores message content as `message.parts[]`: visible text is
+/// `{"text": ...}`, while tool traffic uses `functionCall`/`functionResponse`.
+/// Keep only the text parts so titles, intent, and replay ignore tool payloads.
+fn parts_text(message: &Value) -> Option<String> {
+    let parts = message.get("parts").and_then(Value::as_array)?;
+    let mut text_parts = Vec::new();
+    for part in parts {
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            if !text.trim().is_empty() {
+                text_parts.push(text);
+            }
+        }
+    }
+    if text_parts.is_empty() {
+        None
+    } else {
+        Some(text_parts.join("\n"))
     }
 }
 
@@ -1006,6 +1045,26 @@ fn replay_line_maybe_relevant(line: &str, source: &SessionSource) -> bool {
                 || line.contains("\"replace\"")
                 || line.contains("\"append\"")
         }
+        SessionSource::Qwen => {
+            let is_turn_row = line.contains("\"type\":\"user\"")
+                || line.contains("\"type\": \"user\"")
+                || line.contains("\"type\":\"assistant\"")
+                || line.contains("\"type\": \"assistant\"")
+                || line.contains("\"type\":\"tool_result\"")
+                || line.contains("\"type\": \"tool_result\"");
+            if !is_turn_row {
+                return false;
+            }
+            // Tool results can carry whole file bodies; replay only needs the
+            // status, so skip huge rows that have no visible text.
+            if line.len() > MAX_TOOL_OUTPUT_PARSE_BYTES
+                && line.contains("\"tool_result\"")
+                && !line.contains("\"text\"")
+            {
+                return false;
+            }
+            true
+        }
     }
 }
 
@@ -1045,6 +1104,7 @@ impl ReplayAccumulator {
             SessionSource::Codex => self.ingest_codex(value),
             SessionSource::Pi => self.ingest_pi(value),
             SessionSource::Reasonix => self.ingest_reasonix(value),
+            SessionSource::Qwen => self.ingest_qwen(value),
         }
     }
 
@@ -1301,6 +1361,92 @@ impl ReplayAccumulator {
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
                 self.push_assistant_step(text, tools, model, in_tok, out_tok, 0);
+            }
+            _ => {}
+        }
+    }
+
+    fn ingest_qwen(&mut self, value: &Value) {
+        match value.get("type").and_then(Value::as_str) {
+            Some("user") => {
+                let Some(message) = value.get("message") else {
+                    return;
+                };
+                if message.get("role").and_then(Value::as_str) != Some("user") {
+                    return;
+                }
+                if let Some(text) = parts_text(message) {
+                    self.push_user(text);
+                }
+            }
+            Some("assistant") => {
+                let Some(message) = value.get("message") else {
+                    return;
+                };
+                let text = parts_text(message);
+                let mut tools = Vec::new();
+                if let Some(parts) = message.get("parts").and_then(Value::as_array) {
+                    for part in parts {
+                        let Some(call) = part.get("functionCall") else {
+                            continue;
+                        };
+                        let Some(name) = call.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let id = call.get("id").and_then(Value::as_str).map(str::to_string);
+                        let summary = call
+                            .get("args")
+                            .map(|args| summarize_tool_args(name, args))
+                            .unwrap_or_default();
+                        tools.push((
+                            id,
+                            ReplayToolCall {
+                                tool: name.to_string(),
+                                summary,
+                                is_error: false,
+                                duration_ms: None,
+                            },
+                        ));
+                    }
+                }
+                let model = value
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let usage = value.get("usage");
+                let in_tok = usage
+                    .and_then(|u| u.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let out_tok = usage
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                self.push_assistant_step(text, tools, model, in_tok, out_tok, 0);
+            }
+            Some("tool_result") => {
+                let Some(parts) = value
+                    .get("message")
+                    .and_then(|message| message.get("parts"))
+                    .and_then(Value::as_array)
+                else {
+                    return;
+                };
+                for part in parts {
+                    let Some(response) = part.get("functionResponse") else {
+                        continue;
+                    };
+                    let Some(id) = response.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let status_error = value
+                        .get("toolCallResult")
+                        .and_then(|result| result.get("status"))
+                        .and_then(Value::as_str)
+                        == Some("error");
+                    let response_error = response.pointer("/response/error").is_some();
+                    self.mark_tool_result(id, status_error || response_error, None);
+                }
             }
             _ => {}
         }
@@ -2698,6 +2844,72 @@ mod tests {
             serde_json::from_str::<PreviewMessage>(line)
                 .expect("every transcript row must remain parseable");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_qwen_code_sessions_and_replays_parts_tool_calls() {
+        let root = crate::test_support::temp_dir("sessions-qwen");
+        let workspace = root.join("workspace");
+        let home = root.join("home");
+        let path = home
+            .join(".qwen")
+            .join("projects")
+            .join("-tmp-project")
+            .join("chats")
+            .join("qwen-sess-1.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = [
+            r#"{"type":"system","subtype":"ui_telemetry","systemPayload":{"uiEvent":{"model":"coder-model"}}}"#,
+            r#"{"type":"user","sessionId":"qwen-sess-1","message":{"role":"user","parts":[{"text":"Summarize the qwen routine."}]}}"#,
+            r#"{"type":"assistant","sessionId":"qwen-sess-1","model":"coder-model","message":{"role":"model","parts":[{"text":"Reading it now."},{"text":"Then I will report."}]}}"#,
+            r#"{"type":"assistant","sessionId":"qwen-sess-1","model":"coder-model","message":{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"read_file","args":{"file_path":"README.md"}}}]}}"#,
+            r#"{"type":"tool_result","sessionId":"qwen-sess-1","message":{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"read_file","response":{"error":"denied"}}}]},"toolCallResult":{"callId":"call_1","status":"error","resultDisplay":"denied"}}"#,
+            r#"{"type":"user","sessionId":"qwen-sess-1","message":{"role":"user","parts":[{"text":"Keep foreign sessions read-only."}]}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(&path, &rows).unwrap();
+
+        let sessions = discover_resumable_sessions_in(&workspace, "host", &home);
+        let qwen = sessions
+            .iter()
+            .find(|session| session.source == SessionSource::Qwen)
+            .expect("qwen-code session was discovered");
+        assert_eq!(qwen.id, "qwen-sess-1");
+        assert_eq!(qwen.full_label(), "qwen-code/qwen-sess-1");
+        assert_eq!(qwen.turns, 2, "tool results are not user turns");
+        assert!(qwen.title.contains("Summarize the qwen routine."));
+        assert!(qwen.title.contains("Keep foreign sessions read-only."));
+
+        let intent = extract_verbatim_intent(&qwen.path, SessionSource::Qwen).unwrap();
+        assert!(intent.contains("Summarize the qwen routine."));
+        assert!(intent.contains("Keep foreign sessions read-only."));
+
+        let preview =
+            extract_conversation_preview(&qwen.path, SessionSource::Qwen, 10, 600).unwrap();
+        assert!(preview
+            .messages
+            .iter()
+            .any(|message| message.text.contains("Reading it now.")));
+
+        let replay = extract_conversation_replay(&qwen.path, SessionSource::Qwen).unwrap();
+        let tool = replay
+            .messages
+            .iter()
+            .flat_map(|message| &message.tools)
+            .find(|tool| tool.tool == "read_file")
+            .expect("read_file tool call is replayed");
+        assert!(tool.is_error);
+        assert_eq!(
+            replay
+                .messages
+                .iter()
+                .filter(|message| message.role == PreviewRole::User)
+                .count(),
+            2
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

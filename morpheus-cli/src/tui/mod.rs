@@ -12920,6 +12920,7 @@ fn native_session_harness(source: &SessionSource) -> Option<&'static str> {
         SessionSource::Pi => Some("pi"),
         SessionSource::Claude => Some("claude"),
         SessionSource::Codex => Some("codex"),
+        SessionSource::Qwen => Some("qwen-code"),
         SessionSource::MorpheusTab | SessionSource::Agy | SessionSource::Reasonix => None,
     }
 }
@@ -16406,6 +16407,7 @@ fn draw_resume_picker(
                 SessionSource::Pi => p.success,
                 SessionSource::Codex => p.accent_alt,
                 SessionSource::Reasonix => p.code_fg,
+                SessionSource::Qwen => p.code_fg,
             };
             let label = item.full_label();
             let short_label = if label.chars().count() > 28 {
