@@ -49,7 +49,7 @@ pub use adapters::{
     RECEIPT_ELISION_THRESHOLD_BYTES,
 };
 pub use barricade::{BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
-pub use codex::CodexSession;
+pub use codex::{CodexCancelHandle, CodexSession};
 pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
 pub use git_safety::{

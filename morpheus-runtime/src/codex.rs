@@ -25,13 +25,73 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Debug, Default)]
+struct CodexTurnState {
+    thread_id: Option<String>,
+    turn_id: Option<String>,
+}
+
+/// A cheap, non-blocking handle the UI can use to interrupt a running turn
+/// without waiting on the session mutex the worker holds.
+#[derive(Clone)]
+pub struct CodexCancelHandle {
+    pid: u32,
+    stdin: Arc<Mutex<ChildStdin>>,
+    state: Arc<Mutex<CodexTurnState>>,
+}
+
+impl CodexCancelHandle {
+    /// Best-effort `turn/interrupt`. False means the ids are not known yet (or
+    /// the write failed), and the caller should escalate to [`Self::terminate`].
+    pub fn cancel(&self) -> bool {
+        let ids = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| Some((state.thread_id.clone()?, state.turn_id.clone()?)));
+        let Some((thread_id, turn_id)) = ids else {
+            return false;
+        };
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": "morpheus-interrupt",
+            "method": "turn/interrupt",
+            "params": {"threadId": thread_id, "turnId": turn_id}
+        });
+        let Ok(line) = serde_json::to_string(&message) else {
+            return false;
+        };
+        if let Ok(mut stdin) = self.stdin.lock() {
+            return stdin
+                .write_all(line.as_bytes())
+                .and_then(|_| stdin.write_all(b"\n"))
+                .and_then(|_| stdin.flush())
+                .is_ok();
+        }
+        false
+    }
+
+    /// Coarse fallback when the protocol interrupt cannot be delivered.
+    pub fn terminate(&self) {
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &self.pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 /// One live `codex app-server` process.
 pub struct CodexSession {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
-    thread_id: Option<String>,
+    state: Arc<Mutex<CodexTurnState>>,
 }
 
 impl CodexSession {
@@ -76,7 +136,7 @@ impl CodexSession {
             stdin: Arc::new(Mutex::new(stdin)),
             stdout: BufReader::new(stdout),
             next_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed) * 1000,
-            thread_id: None,
+            state: Arc::new(Mutex::new(CodexTurnState::default())),
         };
         session.call(
             "initialize",
@@ -94,6 +154,14 @@ impl CodexSession {
         self.child.id()
     }
 
+    pub fn cancel_handle(&self) -> CodexCancelHandle {
+        CodexCancelHandle {
+            pid: self.child.id(),
+            stdin: Arc::clone(&self.stdin),
+            state: Arc::clone(&self.state),
+        }
+    }
+
     /// Whether the app-server process is still running.
     pub fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
@@ -107,8 +175,13 @@ impl CodexSession {
         posture: PermissionPosture,
         effort: Option<&str>,
     ) -> Result<String> {
-        if let Some(id) = &self.thread_id {
-            return Ok(id.clone());
+        if let Some(id) = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.thread_id.clone())
+        {
+            return Ok(id);
         }
         let mut params = json!({
             "cwd": cwd.to_string_lossy(),
@@ -129,7 +202,9 @@ impl CodexSession {
                 RuntimeError::Adapter("thread/start response has no thread.id".into())
             })?
             .to_string();
-        self.thread_id = Some(id.clone());
+        if let Ok(mut state) = self.state.lock() {
+            state.thread_id = Some(id.clone());
+        }
         Ok(id)
     }
 
@@ -155,6 +230,9 @@ impl CodexSession {
                 "sandbox": sandbox_mode(posture),
             }),
         )?;
+        if let Ok(mut state) = self.state.lock() {
+            state.turn_id = None;
+        }
         let mut text = String::new();
         let mut final_text: Option<String> = None;
         loop {
@@ -166,6 +244,14 @@ impl CodexSession {
                         return Err(RuntimeError::Adapter(format!(
                             "turn/start failed: {error}"
                         )));
+                    }
+                    if let Some(turn_id) = message
+                        .pointer("/result/turn/id")
+                        .and_then(Value::as_str)
+                    {
+                        if let Ok(mut state) = self.state.lock() {
+                            state.turn_id = Some(turn_id.to_string());
+                        }
                     }
                 }
                 continue;
@@ -205,6 +291,15 @@ impl CodexSession {
                 continue;
             }
             match method {
+                "turn/started" => {
+                    if let Some(turn_id) = params.pointer("/turn/id").and_then(Value::as_str) {
+                        if let Ok(mut state) = self.state.lock() {
+                            if state.turn_id.is_none() {
+                                state.turn_id = Some(turn_id.to_string());
+                            }
+                        }
+                    }
+                }
                 "item/agentMessage/delta" => {
                     if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                         if !delta.is_empty() {
@@ -274,18 +369,6 @@ impl CodexSession {
             }
         }
         Ok(text)
-    }
-
-    /// Best-effort `turn/interrupt`; killing the pid is the coarse fallback.
-    pub fn interrupt(&mut self, turn_id: Option<&str>) -> Result<()> {
-        let Some(thread_id) = self.thread_id.clone() else {
-            return Ok(());
-        };
-        let mut params = json!({"threadId": thread_id});
-        if let Some(turn_id) = turn_id {
-            params["turnId"] = json!(turn_id);
-        }
-        self.call("turn/interrupt", params).map(|_| ())
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {

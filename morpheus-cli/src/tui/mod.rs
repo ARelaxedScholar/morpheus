@@ -54,8 +54,8 @@ use morpheus_runtime::{
     acp_command_for, acp_permission_args_for, adapter_for, all_harness_specs,
     detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
     reload_custom_harnesses, run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent,
-    AcpPermissionAnswer, AcpPermissionRequest, AcpSession, CodexSession, DispatchConfig,
-    DispatchTarget,
+    AcpPermissionAnswer, AcpPermissionRequest, AcpSession, CodexCancelHandle, CodexSession,
+    DispatchConfig, DispatchTarget,
     HandoffMessage, HarnessManifest, HarnessPermissionsManifest, ImagePart, McpConfigFile,
     McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture,
     RowKind, RuntimeError, ShapeAccounting, MAX_IMAGE_ATTACHMENT_BYTES,
@@ -323,6 +323,10 @@ enum ActiveCancel {
         handle: AcpCancelHandle,
         token: TurnToken,
     },
+    Codex {
+        handle: CodexCancelHandle,
+        token: TurnToken,
+    },
     Pid {
         pid: u32,
         token: TurnToken,
@@ -337,6 +341,7 @@ impl ActiveCancel {
     fn turn_id(&self) -> u64 {
         match self {
             ActiveCancel::Acp { token, .. }
+            | ActiveCancel::Codex { token, .. }
             | ActiveCancel::Pid { token, .. }
             | ActiveCancel::Builtin { token, .. } => token.id,
         }
@@ -3215,6 +3220,18 @@ impl TuiState {
                     // turn that legitimately acquired the session after this
                     // one finished its cancel — the "force-send closed the
                     // adapter" failure. `done` is set by the turn itself.
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(450));
+                        if !token.is_done() {
+                            handle.terminate();
+                        }
+                    });
+                }
+                ActiveCancel::Codex { handle, token } => {
+                    token.mark_cancelled();
+                    handle.cancel();
+                    // Escalate to SIGTERM only if the protocol interrupt did
+                    // not end *this* turn in time.
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(450));
                         if !token.is_done() {
@@ -8477,8 +8494,8 @@ fn execute_worker(
             return WorkerResult::Error("warm codex session unavailable".into());
         };
         if let Ok(mut cg) = active_cancel.lock() {
-            *cg = Some(ActiveCancel::Pid {
-                pid: warm.session.pid(),
+            *cg = Some(ActiveCancel::Codex {
+                handle: warm.session.cancel_handle(),
                 token: turn.clone(),
             });
         }
