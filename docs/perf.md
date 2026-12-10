@@ -83,24 +83,42 @@ memory mechanism must not depend on a round trip.
 ## Finding: per-turn discovery on a real `$HOME`
 
 A one-shot `run` re-discovers the user's harness trees every process. Measured
-with a local mock (no artificial delay), median of 8 runs, same workspace and
-profile store, only `HOME` changed:
+with a local mock (no artificial delay), median of 8–15 runs, same workspace
+and profile store, only `HOME` changed:
 
-| Role | real `$HOME` | empty `$HOME` |
+| Command / role | real `$HOME` | empty `$HOME` |
 |---|---|---|
-| verifier (no skills, no mcp) | 16.0 ms (was 19.9) | 9.3 ms |
-| implementer (skills) | 12.7 ms (was 17.9) | 8.0 ms |
-| free (skills + mcp) | 16.8 ms (was 21.2) | 7.9 ms |
+| `status` | **2.8 ms** (was 7.7) | 2.6 ms |
+| verifier (no skills, no mcp) | **11.3 ms** (was 19.9) | 9.2 ms |
+| implementer (skills) | **9.6 ms** (was 17.9) | 7.6 ms |
+| free (skills + mcp) | ~17–18 ms (was 21.2 before lazy skills) | 8.3 ms |
 
-Two causes, both fixed:
+Causes fixed:
 
+- `MorpheusEngine::open` built the MCP registry eagerly, so **every** command
+  paid the walk of every harness's MCP configs (`status` 7.7 → 2.8 ms). It is
+  now a `OnceLock`, built on first `engine.mcp()`.
 - The loop attached the skill catalog and the MCP manager to every turn,
-  whatever the grant: ~10 ms of scanning 370 `SKILL.md` files with a real home.
-  Skills are now discovered on first `list_skills`/`load_skill`, and both
-  registries load only when their toolset is granted.
-- The remaining gap is plugin/manifest and MCP registry discovery, which still
-  runs per process. A negative MCP disk cache and a registry snapshot keyed by
-  config mtimes are the next step; do not add them without the numbers above.
+  whatever the grant: ~10 ms of scanning ~370 `SKILL.md` files with a real
+  home. Skills now load on the first `list_skills`/`load_skill`, and both
+  registries attach only when their toolset is granted.
+- Failed MCP probes are now persisted on disk for 5 minutes (successes stay at
+  6 h). Before: a server whose command is missing was re-spawned on every
+  process — 18 failed `execve` per warm turn; now 1.
+
+Remaining: `free`-role turns still spend ~12 ms of CPU parsing ~40 harness
+config files and five nested plugin trees, so the lazy-manager change is
+marginally *negative* for that one role (within noise; the real win there is
+18 failed spawns per turn becoming 1). A parsed-registry snapshot keyed by the
+mtimes of those config files is the next step; it is a refactor of
+`McpRegistry::discover` and carries staleness risk, so it needs its own
+measurement and tests before landing.
+
+Separately, `morpheus models list` (all harnesses) takes ~2.1 s on this
+machine: `agy` live discovery alone is 1.84 s and `opencode` 128 ms, while the
+other harnesses answer in 2–4 ms. That is an introspection command, not a turn,
+but a disk cache of live catalogs (TTL, bypassed by `/reload`) would make it
+instant and is the same pattern as the MCP tool cache.
 
 The perf harness's `turn_total` includes its mock provider's fixed 20 ms sleep,
 so 41 ms there is ~21 ms of work on this machine.

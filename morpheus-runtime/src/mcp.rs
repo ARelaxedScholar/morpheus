@@ -2472,11 +2472,19 @@ fn tool_cache() -> &'static Mutex<ToolCache> {
 /// just to build the tool list. Config changes flip the fingerprint; `/mcp
 /// reload` removes the directory.
 const DISK_TOOL_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// A failed probe is cached on disk for much less time than a success, so
+/// fixing a misconfigured server takes effect within minutes.
+const DISK_TOOL_FAILURE_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Serialize, Deserialize)]
 struct DiskToolCache {
     fetched_at_unix_s: u64,
+    #[serde(default)]
     tools: Vec<McpToolInfo>,
+    /// Present when the server failed to start or list. Persisted briefly so a
+    /// broken entry costs one probe per TTL instead of one per process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 fn disk_tool_cache_dir() -> Option<PathBuf> {
@@ -2500,22 +2508,50 @@ fn disk_tool_cache_dir() -> Option<PathBuf> {
         })
 }
 
-fn read_disk_tools_in(dir: &Path, key: &str) -> Option<Vec<McpToolInfo>> {
+fn read_disk_tools_in(dir: &Path, key: &str) -> Option<std::result::Result<Vec<McpToolInfo>, String>> {
     let text = std::fs::read_to_string(dir.join(format!("{key}.json"))).ok()?;
     let cache: DiskToolCache = serde_json::from_str(&text).ok()?;
     let now = crate::now_unix_ms() / 1000;
-    if now.saturating_sub(cache.fetched_at_unix_s) > DISK_TOOL_CACHE_TTL.as_secs() {
+    let ttl = if cache.error.is_some() {
+        DISK_TOOL_FAILURE_TTL
+    } else {
+        DISK_TOOL_CACHE_TTL
+    };
+    if now.saturating_sub(cache.fetched_at_unix_s) > ttl.as_secs() {
         return None;
     }
-    Some(cache.tools)
+    match cache.error {
+        Some(error) => Some(Err(error)),
+        None => Some(Ok(cache.tools)),
+    }
 }
 
 fn write_disk_tools_in(dir: &Path, key: &str, tools: &[McpToolInfo]) {
+    write_disk_tool_cache(
+        dir,
+        key,
+        DiskToolCache {
+            fetched_at_unix_s: crate::now_unix_ms() / 1000,
+            tools: tools.to_vec(),
+            error: None,
+        },
+    );
+}
+
+fn write_disk_tool_failure_in(dir: &Path, key: &str, error: &str) {
+    write_disk_tool_cache(
+        dir,
+        key,
+        DiskToolCache {
+            fetched_at_unix_s: crate::now_unix_ms() / 1000,
+            tools: Vec::new(),
+            error: Some(error.to_string()),
+        },
+    );
+}
+
+fn write_disk_tool_cache(dir: &Path, key: &str, cache: DiskToolCache) {
     let _ = std::fs::create_dir_all(dir);
-    let cache = DiskToolCache {
-        fetched_at_unix_s: crate::now_unix_ms() / 1000,
-        tools: tools.to_vec(),
-    };
     let Ok(bytes) = serde_json::to_vec(&cache) else {
         return;
     };
@@ -2584,11 +2620,20 @@ fn list_tools_cached(server: &McpServer) -> Result<Vec<McpToolInfo>> {
         }
     }
     if let Some(dir) = disk_tool_cache_dir() {
-        if let Some(tools) = read_disk_tools_in(&dir, &key) {
-            if let Ok(mut cache) = tool_cache().lock() {
-                cache.insert(key.clone(), (Instant::now(), tools.clone()));
+        match read_disk_tools_in(&dir, &key) {
+            Some(Ok(tools)) => {
+                if let Ok(mut cache) = tool_cache().lock() {
+                    cache.insert(key.clone(), (Instant::now(), tools.clone()));
+                }
+                return Ok(tools);
             }
-            return Ok(tools);
+            Some(Err(message)) => {
+                if let Ok(mut cache) = failure_cache().lock() {
+                    cache.insert(key.clone(), (Instant::now(), message.clone()));
+                }
+                return Err(RuntimeError::Mcp(message));
+            }
+            None => {}
         }
     }
     if let Ok(cache) = failure_cache().lock() {
@@ -2601,8 +2646,12 @@ fn list_tools_cached(server: &McpServer) -> Result<Vec<McpToolInfo>> {
     let client = match session_for(server) {
         Ok(client) => client,
         Err(error) => {
+            let message = error.to_string();
             if let Ok(mut cache) = failure_cache().lock() {
-                cache.insert(key, (Instant::now(), error.to_string()));
+                cache.insert(key.clone(), (Instant::now(), message.clone()));
+            }
+            if let Some(dir) = disk_tool_cache_dir() {
+                write_disk_tool_failure_in(&dir, &key, &message);
             }
             return Err(error);
         }
@@ -2630,8 +2679,12 @@ fn list_tools_cached(server: &McpServer) -> Result<Vec<McpToolInfo>> {
             if let Ok(mut cache) = session_cache().lock() {
                 cache.remove(&key);
             }
+            let message = error.to_string();
             if let Ok(mut cache) = failure_cache().lock() {
-                cache.insert(key, (Instant::now(), error.to_string()));
+                cache.insert(key.clone(), (Instant::now(), message.clone()));
+            }
+            if let Some(dir) = disk_tool_cache_dir() {
+                write_disk_tool_failure_in(&dir, &key, &message);
             }
             Err(error)
         }
@@ -3493,12 +3546,15 @@ for line in sys.stdin:
             read_only: true,
         }];
         write_disk_tools_in(&dir, "fresh", &tools);
-        let loaded = read_disk_tools_in(&dir, "fresh").expect("fresh cache");
+        let loaded = read_disk_tools_in(&dir, "fresh")
+            .expect("fresh cache")
+            .expect("fresh cache is a success");
         assert_eq!(loaded, tools);
 
         let stale = DiskToolCache {
             fetched_at_unix_s: 0,
             tools: tools.clone(),
+            error: None,
         };
         std::fs::write(
             dir.join("stale.json"),
@@ -3509,6 +3565,14 @@ for line in sys.stdin:
 
         std::fs::write(dir.join("broken.json"), b"{").unwrap();
         assert!(read_disk_tools_in(&dir, "broken").is_none());
+
+        // A failed probe is persisted so a broken server is not re-spawned by
+        // every process.
+        write_disk_tool_failure_in(&dir, "failed", "agy-node not found");
+        let failed = read_disk_tools_in(&dir, "failed")
+            .expect("failure cache")
+            .expect_err("failure cache is an error");
+        assert_eq!(failed, "agy-node not found");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -46,7 +46,9 @@ pub struct MorpheusEngine {
     memory: MemoryStore,
     profiles: Vec<RoleProfile>,
     plugins: Vec<PluginManifest>,
-    mcp: McpManager,
+    /// Built on first use: discovering every harness's MCP configs is not
+    /// free, and most commands never ask for a server.
+    mcp: OnceLock<McpManager>,
     skills_cache: Arc<OnceLock<SkillRegistry>>,
     instructions_cache: InstructionsCache,
 }
@@ -158,12 +160,6 @@ impl MorpheusEngine {
         }
         let plugins =
             discover_plugins_for_profile(&workspace, &state_dir, profile_name.as_deref());
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let mcp = McpManager::new(McpRegistry::discover(
-            Some(&workspace),
-            home.as_deref(),
-            workspace_trusted,
-        ));
         Ok(Self {
             workspace,
             state_dir,
@@ -175,7 +171,7 @@ impl MorpheusEngine {
             memory,
             profiles,
             plugins,
-            mcp,
+            mcp: OnceLock::new(),
             skills_cache: Arc::new(OnceLock::new()),
             instructions_cache: Arc::new(Mutex::new(None)),
         })
@@ -255,9 +251,18 @@ impl MorpheusEngine {
         &self.plugins
     }
 
-    /// MCP servers discovered from every harness for this workspace.
+    /// MCP servers discovered from every harness for this workspace. Discovery
+    /// is lazy: a command that never touches MCP pays nothing for it.
     pub fn mcp(&self) -> &McpManager {
-        &self.mcp
+        self.mcp.get_or_init(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let trusted = crate::trust::is_workspace_trusted(&self.workspace);
+            McpManager::new(McpRegistry::discover(
+                Some(&self.workspace),
+                home.as_deref(),
+                trusted,
+            ))
+        })
     }
 
     fn append_and_notify(&self, row: LedgerRow) -> Result<LedgerRow> {
