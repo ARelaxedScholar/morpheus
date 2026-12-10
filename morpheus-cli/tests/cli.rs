@@ -1313,7 +1313,7 @@ fn learn_turns_a_mark_into_memory_without_duplicating_it() {
     assert!(run(&dir, &["init"]).status.success());
 
     // Nothing to learn from yet.
-    let empty = run(&dir, &["learn", "--no-model"]);
+    let empty = run(&dir, &["learn"]);
     assert!(!empty.status.success());
     assert!(String::from_utf8_lossy(&empty.stderr).contains("no Marked ledger row"));
 
@@ -1339,10 +1339,7 @@ fn learn_turns_a_mark_into_memory_without_duplicating_it() {
     let before = run_json(&dir, &["cards", "list"]);
     assert_eq!(json_of(&before)["cards"].as_array().unwrap().len(), 1);
 
-    let learned = run_json(
-        &dir,
-        &["learn", "--mark", "learn", "--no-model"],
-    );
+    let learned = run_json(&dir, &["learn", "--mark", "learn"]);
     assert!(learned.status.success(), "{}", stdout(&learned));
     let value = json_of(&learned);
     assert_eq!(value["status"], "learned");
@@ -1358,7 +1355,7 @@ fn learn_turns_a_mark_into_memory_without_duplicating_it() {
     assert_eq!(json_of(&after)["cards"].as_array().unwrap().len(), 1);
 
     // An unknown mark is refused, not guessed.
-    let missing = run(&dir, &["learn", "--mark", "not-a-mark", "--no-model"]);
+    let missing = run(&dir, &["learn", "--mark", "not-a-mark"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("no Marked ledger row matches"));
 }
@@ -1416,7 +1413,7 @@ fn pane_learn_distills_the_newest_mark() {
     );
     assert!(verified.status.success(), "{}", stdout(&verified));
 
-    let output = run_with_stdin(&dir, &["pane"], "/learn nomodel\n/quit\n");
+    let output = run_with_stdin(&dir, &["pane"], "/learn\n/quit\n");
     assert!(
         output.status.success(),
         "stdout:\n{}\nstderr:\n{}",

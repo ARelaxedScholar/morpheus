@@ -29,10 +29,13 @@ mark_ref: <the sealed ledger row hash>
 
 No model is involved. This is why memory exists even if you never run `/learn`.
 
-## 3. Prose is optional, bounded, and cannot erase provenance
+## 3. Prose is optional, opt-in, and cannot erase provenance
 
-`morpheus learn` (or `/learn` in the TUI) takes one Mark and asks a **lower-tier
-model** to rewrite it into a recall-friendly card:
+`morpheus learn` (or `/learn` in the TUI) is **deterministic by default**: it
+writes the claim plus the evidence footer and makes no network call. Add
+`--model auto` (TUI: `model=auto`) to have a **lower-tier model** rewrite the
+prose, or `--model ID` to pin one. `--provider` / `--base-url` point the same
+path at a local server, including a tiny model.
 
 - strict JSON, `summary` ≤ 120 chars, `body` ≤ 480 chars, temperature 0
 - the prompt says: restate only what the evidence supports; keep identifiers
@@ -83,8 +86,8 @@ The grant's `memory` prompt section is the switch. Without it, nothing is read.
 | Command | Purpose |
 |---|---|
 | `morpheus verify cmd\|hash\|edelweiss …` | record a Mark; the card is created automatically |
-| `morpheus learn [--mark REF] [--model ID] [--no-model]` | rewrite one Mark's card with a small model |
-| `/learn [mark] [model=ID\|nomodel]` | the same, inside the TUI (background, non-blocking) |
+| `morpheus learn [--mark REF] [--model auto\|ID] [--provider NAME] [--base-url URL]` | deterministic card by default; a model only when asked |
+| `/learn [mark] [model=auto\|ID\|none]` | the same, inside the TUI (background, non-blocking) |
 | `morpheus cards list` / `search` / `rebuild` | inspect cards and the disposable FTS5 index |
 | `morpheus cards promote --mark-ref …` | hand-written card, still gated on a real Mark |
 
@@ -99,6 +102,38 @@ artifact path. With no `--mark`, the newest Marked row is used.
 - A model cannot decide that something is true; it can only phrase what a
   verifier already proved.
 - Recall cannot inject unrelated cards, and cannot grow unbounded.
+
+## Why not a fine-tune
+
+The card problem is **extraction and lexical match**, not generation:
+
+- every identifier that matters (command, path, crate, hash, verifier) is
+  already in the evidence footer, verbatim;
+- recall matches query tokens against summary + body with substring semantics,
+  which already covers `test`/`tests`/`testing`;
+- what remains is synonymy ("build" vs "compile"), which is a lookup table, not
+  a model.
+
+Measured on the release binary (see [`perf.md`](perf.md)):
+
+| Path | Median |
+|---|---|
+| `learn` deterministic (process start → card written) | **7 ms** |
+| `learn --model` against a local mock with a 20 ms delay | **28 ms** |
+
+So the in-process overhead of the model path is ~8 ms; whatever the provider
+adds on top dominates. A CPU-resident 0.5B model would add hundreds of
+milliseconds and multiple gigabytes of weights to an 11 MB binary — an
+out-of-process sidecar at best.
+
+If a model is ever worth it, the bar is:
+
+1. beat deterministic recall@5 on a held-out set of real Marks and queries;
+2. keep p95 under 50 ms on the user's machine;
+3. never on the default path — no spawn, no extra process, no hidden network.
+
+Until that eval exists, a fine-tune is a slower, less predictable copy of a
+`format!`. The cheap lever first is stemming/synonyms in the index (a few KB).
 
 ## Cost
 

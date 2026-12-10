@@ -549,13 +549,16 @@ pub struct LearnArgs {
     /// Defaults to the newest Marked row.
     #[arg(long, value_name = "REF")]
     pub mark: Option<String>,
-    /// Model that writes the summary. Defaults to the cheapest available
-    /// lower-tier model.
-    #[arg(long, value_name = "MODEL")]
+    /// Write the card with a model: `auto` picks the cheapest available
+    /// lower-tier model, a bare id pins one. Omit for the deterministic card.
+    #[arg(long, value_name = "AUTO|MODEL")]
     pub model: Option<String>,
-    /// Skip the model and keep the claim as the summary.
-    #[arg(long = "no-model")]
-    pub no_model: bool,
+    /// BYOK provider for the optional model (e.g. `custom` for a local server).
+    #[arg(long, value_name = "NAME")]
+    pub provider: Option<String>,
+    /// Base URL override for the optional model.
+    #[arg(long = "base-url", value_name = "URL")]
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]

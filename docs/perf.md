@@ -65,6 +65,21 @@ populates the cache; that is the one-time cost per config change.
 reflects the cold run that spawned the servers; a warm run's RSS is not
 separately measured yet.
 
+## Cost: `learn` with and without a model
+
+`morpheus learn` is deterministic and makes no network call by default. The
+model path is opt-in (`--model`); measured against a local mock that sleeps
+20 ms, release binary, median of 7 / 5 runs:
+
+| Path | Median | p95 |
+|---|---|---|
+| `learn` deterministic | 7 ms | 7 ms |
+| `learn --model` (20 ms mock) | 28 ms | 28 ms |
+
+So the in-process overhead is ~8 ms on top of the mock; a real provider's
+latency dominates. This is the reason the default stays deterministic: the
+memory mechanism must not depend on a round trip.
+
 ## Cost: automatic memory recall
 
 Every granted turn now scans `profiles/<profile>/cards/` to rank verified cards

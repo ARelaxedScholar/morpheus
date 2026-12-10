@@ -186,6 +186,102 @@ fn turn_once(dir: &Path, base_url: &str) -> (u64, u64) {
     (first.unwrap_or(total), total)
 }
 
+/// Answer every request with one non-streaming JSON card after a fixed delay.
+fn spawn_mock_card_provider() -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock card provider");
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            if !drain_request(&mut stream) {
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let content = "{\"summary\":\"perf card\",\"body\":\"a deterministic check passed\"}";
+            let body = json!({
+                "id": "perf",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "perf",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (format!("http://{addr}/v1"), handle)
+}
+
+/// A workspace with one Marked row already in the ledger.
+fn marked_workspace(label: &str) -> PathBuf {
+    let dir = temp_dir(label);
+    let output = base(&dir).args(["init"]).output().expect("init");
+    assert!(output.status.success(), "init failed: {}", stderr(&output));
+    let artifact = dir.join("artifact.txt");
+    std::fs::write(&artifact, b"hello").unwrap();
+    let output = base(&dir)
+        .args([
+            "--json",
+            "verify",
+            "hash",
+            "--task",
+            "perf",
+            "--claim",
+            "artifact is hello",
+            "--artifact",
+            artifact.to_str().unwrap(),
+            "--expected",
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        ])
+        .output()
+        .expect("verify");
+    assert!(output.status.success(), "verify failed: {}", stderr(&output));
+    dir
+}
+
+/// Process start -> card written, deterministic (no network).
+fn learn_once(dir: &Path) -> u64 {
+    let started = Instant::now();
+    let output = base(dir)
+        .args(["--json", "learn"])
+        .output()
+        .expect("spawn learn");
+    let elapsed = started.elapsed().as_millis() as u64;
+    assert!(output.status.success(), "learn failed: {}", stderr(&output));
+    elapsed
+}
+
+/// The same, with one JSON round trip to a local mock model.
+fn learn_model_once(dir: &Path, base_url: &str) -> u64 {
+    let started = Instant::now();
+    let output = base(dir)
+        .args([
+            "--json",
+            "learn",
+            "--model",
+            "perf-model",
+            "--provider",
+            "custom",
+            "--base-url",
+            base_url,
+        ])
+        .output()
+        .expect("spawn model learn");
+    let elapsed = started.elapsed().as_millis() as u64;
+    assert!(output.status.success(), "model learn failed: {}", stderr(&output));
+    elapsed
+}
+
 #[cfg(target_os = "linux")]
 fn peak_rss_kb() -> Option<u64> {
     unsafe {
@@ -229,6 +325,20 @@ fn lightspeed_report() {
     }
     drop(provider);
 
+    // Learn: deterministic card vs one mock model round trip (~20 ms mock).
+    let learn_dir = marked_workspace("learn");
+    let mut learns = Vec::new();
+    for _ in 0..7 {
+        learns.push(learn_once(&learn_dir));
+    }
+    let (card_url, card_provider) = spawn_mock_card_provider();
+    let mut model_learns = Vec::new();
+    for _ in 0..5 {
+        model_learns.push(learn_model_once(&learn_dir, &card_url));
+    }
+    drop(card_provider);
+    let _ = std::fs::remove_dir_all(learn_dir);
+
     let report = json!({
         "status_median_ms": status_median,
         "status_p95_ms": status_p95,
@@ -238,12 +348,17 @@ fn lightspeed_report() {
         "first_content_p95_ms": p95(&mut firsts.clone()),
         "turn_total_ms": median(&mut totals.clone()),
         "turn_total_p95_ms": p95(&mut totals.clone()),
+        "learn_deterministic_ms": median(&mut learns.clone()),
+        "learn_deterministic_p95_ms": p95(&mut learns.clone()),
+        "learn_model_mock_ms": median(&mut model_learns.clone()),
+        "learn_model_mock_p95_ms": p95(&mut model_learns.clone()),
         "peak_rss_kb": peak_rss_kb(),
         "budgets": {
             "status_median_ms": 1000,
             "cold_first_content_ms": 3000,
             "first_content_ms": 1000,
             "turn_total_ms": 2000,
+            "learn_deterministic_ms": 500,
             "peak_rss_kb": 150_000
         }
     });
@@ -262,6 +377,8 @@ fn lightspeed_report() {
             "turn total {}ms",
             report["turn_total_ms"]
         );
+        let learn_ms = report["learn_deterministic_ms"].as_u64().unwrap_or(u64::MAX);
+        assert!(learn_ms < 500, "deterministic learn {learn_ms}ms");
         if let Some(rss) = report["peak_rss_kb"].as_u64() {
             assert!(rss < 150_000, "peak RSS {rss} KiB");
         }

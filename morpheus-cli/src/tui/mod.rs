@@ -137,7 +137,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/profiles", "show roles and what each role can do"),
     ("/ledger", "[n]  recent hash-chained Sight ledger rows"),
     ("/cards", "[query]  list or search Mark-promoted cards"),
-    ("/learn", "[mark] [model=ID|nomodel]  distill the newest Mark into a card"),
+    ("/learn", "[mark] [model=auto|ID]  card from the newest Mark (deterministic by default)"),
     ("/marks", "recent Mark and verification rows"),
     ("/clear", "clear viewport transcript"),
     ("/help", "show keybindings and commands"),

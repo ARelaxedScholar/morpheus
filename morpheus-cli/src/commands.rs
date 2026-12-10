@@ -3260,12 +3260,18 @@ fn cards_rebuild(app: &App) -> Result<i32, CliError> {
 
 fn cmd_learn(app: &App, args: LearnArgs) -> Result<i32, CliError> {
     let engine = app.engine()?;
+    let model = match args.model.as_deref().map(str::trim) {
+        None | Some("") => crate::learn::ModelChoice::None,
+        Some("auto") => crate::learn::ModelChoice::Auto,
+        Some(id) => crate::learn::ModelChoice::Id(id.to_string()),
+    };
     let outcome = crate::learn::learn(
         &engine,
         &crate::learn::LearnRequest {
             mark: args.mark,
-            model: args.model,
-            no_model: args.no_model,
+            model,
+            provider: args.provider,
+            base_url: args.base_url,
         },
     )?;
     let card = &outcome.card;

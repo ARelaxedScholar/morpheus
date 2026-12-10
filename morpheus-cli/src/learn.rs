@@ -1,39 +1,54 @@
 //! `morpheus learn` and the TUI's `/learn`: turn one verified Mark into a card.
 //!
-//! Deterministic by default. When a small model is available it rewrites the
-//! prose, but the evidence footer (claim, verifier, artifact, hash) is always
-//! appended afterwards and a failed call falls back to the claim verbatim. The
-//! mark itself is the only thing that makes a card possible; the model never
-//! decides whether something is true.
+//! The default is deterministic and in-process: the claim plus the evidence
+//! footer are written straight to the card. No network call is made unless a
+//! model is explicitly requested with `--model` / `model=`.
+//!
+//! An optional model only rewrites prose; the evidence footer is appended by the
+//! runtime afterwards and a failed call falls back to the claim. The mark is the
+//! only thing that makes a card possible, so the model never decides truth.
 
 use crate::commands::CliError;
+use morpheus_runtime::models::DiscoveredModel;
 use morpheus_runtime::providers::{provider_for, Provider, ProviderConfig};
 use morpheus_runtime::{Card, MorpheusEngine};
+
+/// Whether a model writes the prose, and which one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelChoice {
+    /// Deterministic card. The default; no network at all.
+    None,
+    /// Cheapest available lower-tier model with a BYOK route.
+    Auto,
+    /// An explicit model id, or any id when `--provider`/`--base-url` pin a route.
+    Id(String),
+}
 
 pub struct LearnRequest {
     /// Row hash, task id, artifact hash or artifact path. Newest Mark by default.
     pub mark: Option<String>,
-    /// Model that writes the prose. Cheapest available lower tier by default.
-    pub model: Option<String>,
-    /// Skip the model entirely and keep the claim as the summary.
-    pub no_model: bool,
+    pub model: ModelChoice,
+    /// Optional BYOK route override, e.g. a local llama.cpp server.
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
 }
 
 impl LearnRequest {
-    /// `[mark] [model=ID|nomodel]` — the same grammar everywhere.
+    /// `[mark] [model=auto|ID|none]` — the same grammar in the TUI and pane.
     pub fn parse(args: &[&str]) -> Self {
         let mut request = Self {
             mark: None,
-            model: None,
-            no_model: false,
+            model: ModelChoice::None,
+            provider: None,
+            base_url: None,
         };
         for arg in args {
-            if matches!(*arg, "nomodel" | "--no-model" | "no-model") {
-                request.no_model = true;
-            } else if let Some(model) = arg.strip_prefix("model=") {
-                if !model.is_empty() {
-                    request.model = Some(model.to_string());
-                }
+            if let Some(model) = arg.strip_prefix("model=") {
+                request.model = match model.trim() {
+                    "" | "none" | "off" => ModelChoice::None,
+                    "auto" => ModelChoice::Auto,
+                    id => ModelChoice::Id(id.to_string()),
+                };
             } else if !arg.is_empty() {
                 request.mark = Some(arg.to_string());
             }
@@ -48,7 +63,7 @@ pub struct LearnOutcome {
     /// The model that wrote the prose, when one did.
     pub model: Option<String>,
     pub distilled: bool,
-    /// Why the deterministic path was used, when it was.
+    /// Why the deterministic path was used, when a model was requested.
     pub note: Option<String>,
 }
 
@@ -73,8 +88,13 @@ pub fn learn(engine: &MorpheusEngine, request: &LearnRequest) -> Result<LearnOut
     let mut used_model = None;
     let mut note = None;
 
-    if !request.no_model {
-        let (route, why) = distiller(engine, request.model.as_deref())?;
+    if request.model != ModelChoice::None {
+        let (route, why) = distiller(
+            engine,
+            &request.model,
+            request.provider.as_deref(),
+            request.base_url.as_deref(),
+        )?;
         note = why;
         if let Some((model, provider)) = route {
             match morpheus_runtime::learn::distill(provider.as_ref(), &model, &mark, &detail) {
@@ -107,8 +127,11 @@ type Distiller = (String, Box<dyn Provider>);
 /// the missing key instead of reporting a vague absence.
 fn distiller(
     engine: &MorpheusEngine,
-    requested: Option<&str>,
+    choice: &ModelChoice,
+    provider_override: Option<&str>,
+    base_url_override: Option<&str>,
 ) -> Result<(Option<Distiller>, Option<String>), CliError> {
+    let pinned = provider_override.is_some() || base_url_override.is_some();
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let models = morpheus_runtime::models::discover_models_with(
         "morpheus",
@@ -116,31 +139,53 @@ fn distiller(
         home.as_deref(),
         false,
     );
-    let chosen = match requested.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(id) => {
-            let model = models.iter().find(|model| model.id == id).ok_or_else(|| {
-                CliError::Message(format!(
-                    "unknown model {id:?}; see `morpheus models list`"
-                ))
-            })?;
-            if !model.available {
+    let chosen: Option<DiscoveredModel> = match choice {
+        ModelChoice::None => None,
+        ModelChoice::Auto => match morpheus_runtime::learn::pick_distiller(&models, "") {
+            Some(model) => Some(model.clone()),
+            None => return Ok((None, missing_key_note(&models))),
+        },
+        ModelChoice::Id(id) => match models.iter().find(|model| &model.id == id) {
+            Some(model) if model.available || pinned => Some(model.clone()),
+            Some(model) => {
                 return Err(CliError::Message(format!(
                     "model {id:?} is unavailable: {}",
                     model.note.clone().unwrap_or_else(|| "no key".into())
-                )));
+                )))
             }
-            model.clone()
-        }
-        None => match morpheus_runtime::learn::pick_distiller(&models, "") {
-            Some(model) => model.clone(),
-            None => return Ok((None, missing_key_note(&models))),
+            // A pinned route may name a model the catalog has never seen: a
+            // local server, a private deployment, a test double.
+            None if pinned => Some(DiscoveredModel {
+                id: id.clone(),
+                provider: provider_override.map(str::to_string),
+                tier: morpheus_core::ModelTier::Lower,
+                is_default: false,
+                display_name: None,
+                available: true,
+                note: None,
+                source: "explicit".into(),
+                base_url: base_url_override.map(str::to_string),
+                api_key_env: None,
+            }),
+            None => {
+                return Err(CliError::Message(format!(
+                    "unknown model {id:?}; see `morpheus models list`"
+                )))
+            }
         },
     };
-    let provider_name = chosen
-        .provider
-        .clone()
+
+    let Some(chosen) = chosen else {
+        return Ok((None, None));
+    };
+    let provider_name = provider_override
+        .map(str::to_string)
+        .or_else(|| chosen.provider.clone())
         .unwrap_or_else(|| "openai".to_string());
-    let mut config = ProviderConfig::resolve(&provider_name, chosen.base_url.as_deref())?;
+    let base_url = base_url_override
+        .map(str::to_string)
+        .or_else(|| chosen.base_url.clone());
+    let mut config = ProviderConfig::resolve(&provider_name, base_url.as_deref())?;
     if let Some(env) = chosen
         .api_key_env
         .as_deref()
@@ -152,8 +197,8 @@ fn distiller(
     Ok((Some((chosen.id, provider)), None))
 }
 
-/// Name the smallest next step: which key unlocks the cheapest model.
-fn missing_key_note(models: &[morpheus_runtime::models::DiscoveredModel]) -> Option<String> {
+/// Name the smallest next step: which key unlocks the best lower-tier model.
+fn missing_key_note(models: &[DiscoveredModel]) -> Option<String> {
     let candidate = morpheus_runtime::learn::pick_distiller_candidate(models, "")?;
     let env = candidate
         .provider
@@ -165,4 +210,29 @@ fn missing_key_note(models: &[morpheus_runtime::models::DiscoveredModel]) -> Opt
         "{} is a lower-tier card writer but has no key; set it with `morpheus secrets set {}`",
         candidate.id, env
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn learns_are_deterministic_unless_a_model_is_asked_for() {
+        let default = LearnRequest::parse(&[]);
+        assert_eq!(default.model, ModelChoice::None);
+        assert!(default.mark.is_none());
+
+        let auto = LearnRequest::parse(&["abc123", "model=auto"]);
+        assert_eq!(auto.mark.as_deref(), Some("abc123"));
+        assert_eq!(auto.model, ModelChoice::Auto);
+
+        assert_eq!(
+            LearnRequest::parse(&["model=none"]).model,
+            ModelChoice::None
+        );
+        assert_eq!(
+            LearnRequest::parse(&["model=qwen2.5:0.5b"]).model,
+            ModelChoice::Id("qwen2.5:0.5b".into())
+        );
+    }
 }
