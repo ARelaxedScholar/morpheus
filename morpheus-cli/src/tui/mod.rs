@@ -54,7 +54,8 @@ use morpheus_runtime::{
     acp_command_for, acp_permission_args_for, adapter_for, all_harness_specs,
     detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
     reload_custom_harnesses, run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent,
-    AcpPermissionAnswer, AcpPermissionRequest, AcpSession, DispatchConfig, DispatchTarget,
+    AcpPermissionAnswer, AcpPermissionRequest, AcpSession, CodexSession, DispatchConfig,
+    DispatchTarget,
     HandoffMessage, HarnessManifest, HarnessPermissionsManifest, ImagePart, McpConfigFile,
     McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture,
     RowKind, RuntimeError, ShapeAccounting, MAX_IMAGE_ATTACHMENT_BYTES,
@@ -8386,6 +8387,127 @@ fn execute_worker(
                 };
             }
             Err(e) => return map_runtime_error(&engine, e),
+        }
+    }
+
+    // Codex `app-server`: a real JSON-RPC approval bridge. `codex exec --json`
+    // has no approval channel, so interactive turns use app-server instead and
+    // surface command/file approvals as the same cards ACP uses.
+    if spec.name == "codex" {
+        let mut hash_buf = prompt.as_bytes().to_vec();
+        for img in images {
+            hash_buf.extend_from_slice(img.media_type.as_bytes());
+            hash_buf.extend_from_slice(img.base64_data.as_bytes());
+        }
+        let total_prefix_bytes = (prompt.len() as u64).saturating_add(image_bytes_total);
+        let shape = ShapeAccounting {
+            prefix_bytes: total_prefix_bytes,
+            prefix_tokens: ctx.input_prefix_tokens,
+            tools_count: allowed_tools.len() as u64,
+            tools_bytes: allowed_tools.iter().map(|t| t.len() as u64).sum(),
+            request_sha256: morpheus_runtime::sha256_hex(&hash_buf),
+        };
+        let metrics = match engine.gate_sight(&ctx, grant, spec.name, shape, Vec::new()) {
+            Ok(m) => m,
+            Err(e) => return map_runtime_error(&engine, e),
+        };
+        let started = Instant::now();
+        let _ = tx.send(WorkerMsg::Status("starting codex app-server…".into()));
+        let mut session = match CodexSession::spawn(dir) {
+            Ok(session) => session,
+            Err(e) => return WorkerResult::Error(e.to_string()),
+        };
+        if let Ok(mut cg) = active_cancel.lock() {
+            *cg = Some(ActiveCancel::Pid {
+                pid: session.pid(),
+                token: turn.clone(),
+            });
+        }
+        let stream_tx = tx.clone();
+        let permission_tx = tx.clone();
+        let codex_permission = ctx.permission;
+        let codex_model = ctx.model.clone();
+        let codex_effort = ctx.thinking_effort.clone();
+        let codex_prompt = append_image_file_refs(prompt, images);
+        let _ = tx.send(WorkerMsg::Status("codex thinking…".into()));
+        match session.prompt_streaming_answering(
+            dir,
+            &codex_model,
+            codex_effort.as_deref(),
+            codex_permission,
+            &codex_prompt,
+            |event| match event {
+                AcpEvent::Text(chunk) => {
+                    let _ = stream_tx.send(WorkerMsg::TextChunk(chunk));
+                }
+                AcpEvent::Thought(chunk) => {
+                    let _ = stream_tx.send(WorkerMsg::ThoughtChunk(chunk));
+                }
+                AcpEvent::ToolStart { name, title } => {
+                    let _ = stream_tx.send(WorkerMsg::ToolStart {
+                        tool: name,
+                        summary: title,
+                    });
+                }
+                AcpEvent::ToolEnd { name, ok } => {
+                    let _ = stream_tx.send(WorkerMsg::ToolEnd {
+                        tool: name,
+                        is_error: !ok,
+                    });
+                }
+                AcpEvent::Commands(commands) => {
+                    let _ = stream_tx.send(WorkerMsg::HarnessCommands {
+                        harness: "codex".to_string(),
+                        commands,
+                    });
+                }
+            },
+            move |request| {
+                if permission_needs_operator(codex_permission, &request) {
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    if permission_tx
+                        .send(WorkerMsg::Permission {
+                            request,
+                            reply: reply_tx,
+                        })
+                        .is_err()
+                    {
+                        return AcpPermissionAnswer::Cancelled;
+                    }
+                    return reply_rx.recv().unwrap_or(AcpPermissionAnswer::Cancelled);
+                }
+                match codex_permission {
+                    PermissionPosture::Allow => request.first_allow_answer(),
+                    _ => AcpPermissionAnswer::Cancelled,
+                }
+            },
+        ) {
+            Ok(text) => {
+                let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
+                let seq = last_seq(&engine);
+                let footer = format!(
+                    "ok · codex app-server · {:.1}s · fuel {} · seq {}",
+                    started.elapsed().as_secs_f64(),
+                    metrics.next_fuel,
+                    seq,
+                );
+                turn.finish();
+                return WorkerResult::Assistant {
+                    harness: spec.name.to_string(),
+                    text: if text.trim().is_empty() {
+                        "(no output)".to_string()
+                    } else {
+                        text
+                    },
+                    tools: Vec::new(),
+                    footer,
+                    next_fuel: Some(metrics.next_fuel),
+                };
+            }
+            Err(e) => {
+                turn.finish();
+                return WorkerResult::Error(e.to_string());
+            }
         }
     }
 
