@@ -49,7 +49,7 @@
         const panel = panels[i];
         if (panel) {
           if (selected) panel.removeAttribute("hidden");
-          else panel.setAttribute("hidden", "until-found");
+          else panel.setAttribute("hidden", "");
         }
       });
       if (focusTab && tabs[index]) {
@@ -87,13 +87,20 @@
     btn.addEventListener("click", async () => {
       const text = btn.getAttribute("data-copy") || "";
       try {
-        await navigator.clipboard.writeText(text);
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          throw new Error("clipboard unavailable");
+        }
       } catch {
         const area = document.createElement("textarea");
         area.value = text;
+        area.setAttribute("readonly", "");
         area.style.position = "fixed";
+        area.style.top = "-9999px";
         area.style.opacity = "0";
         document.body.appendChild(area);
+        area.focus();
         area.select();
         document.execCommand("copy");
         area.remove();

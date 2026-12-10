@@ -490,6 +490,12 @@ input:focus-visible,
   min-inline-size: 0;
 }
 
+.console-panels > [role="tabpanel"][hidden],
+.tui-panels > [role="tabpanel"][hidden] {
+  display: none;
+  pointer-events: none;
+}
+
 .console-row {
   display: flex;
   align-items: center;
@@ -523,6 +529,8 @@ input:focus-visible,
 
 .copy-btn {
   flex: none;
+  user-select: none;
+  -webkit-user-select: none;
   font-family: var(--font-mono);
   font-size: 0.71rem;
   padding: 0.34rem 0.66rem;
