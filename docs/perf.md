@@ -109,13 +109,32 @@ Causes fixed:
   when freehand was already off, deep-cloning every MCP schema a second time.
   It now reuses the active set: free role 18.3 → **15.4 ms**.
 
-Remaining: `free`-role turns still spend ~12 ms of CPU parsing ~40 harness
-config files and five nested plugin trees, so the lazy-manager change is
-marginally *negative* for that one role (within noise; the real win there is
-18 failed spawns per turn becoming 1). A parsed-registry snapshot keyed by the
-mtimes of those config files is the next step; it is a refactor of
-`McpRegistry::discover` and carries staleness risk, so it needs its own
-measurement and tests before landing.
+### Registry snapshot
+
+`McpRegistry::discover` parses ~40 harness config files and five plugin trees
+on every MCP-granted process. The parsed registry is now cached under
+`$XDG_CACHE_HOME/morpheus/mcp-registry/`, keyed by a fingerprint of:
+
+- `(path, len, mtime)` for every config file discovery can read, including
+  `CODEX_HOME` and the XDG config home, plus the workspace's own configs;
+- each `<plugin>/mcp_config.json` under `.gemini/{config,extensions,<flavor>}/plugins`.
+
+Nothing else is hashed — unrelated churn in `$HOME` or the workspace does not
+invalidate it. A cache hit is valid only when the fingerprint matches, so any
+edit, addition, or removal flips it; `/mcp reload` deletes the directory.
+`source_path` is stored alongside the registry because `McpServer` skips it in
+its own serde (it is discovery metadata, not config).
+
+Measured with the tool cache warm and only the registry cache toggled, median
+of runs on the free role:
+
+| | cold registry | warm registry |
+|---|---|---|
+| free turn | 17.4 ms | **13.7 ms** |
+| `mcp list` | 12.1 ms | **2.0 ms** |
+
+Cold/warm outputs are identical (12 servers), and a synthetic home proves
+adds, removes, and new plugin directories all invalidate the snapshot.
 
 ## Finding: live model discovery is dominated by one slow harness
 

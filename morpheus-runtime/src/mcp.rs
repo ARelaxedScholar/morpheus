@@ -362,7 +362,7 @@ impl McpConfigFile {
 }
 
 /// The union of every MCP declaration Morpheus could find.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpRegistry {
     servers: Vec<McpServer>,
     disabled: BTreeSet<String>,
@@ -373,7 +373,30 @@ impl McpRegistry {
     /// Antigravity/Gemini, Reasonix, Copilot, Cursor, VS Code, Windsurf and
     /// the Claude desktop app. Workspace-scoped configs are read only when
     /// `workspace_trusted` is true.
+    ///
+    /// The parsed registry is cached on disk under a fingerprint of every
+    /// config path and plugin tree this reads, so a warm process does not
+    /// re-parse ~350 KB of JSON/TOML per MCP-granted turn. A hit is valid only
+    /// when the fingerprint matches; any edit, addition, or removal flips it.
     pub fn discover(
+        workspace: Option<&Path>,
+        home: Option<&Path>,
+        workspace_trusted: bool,
+    ) -> Self {
+        let fingerprint = registry_fingerprint(workspace, home, workspace_trusted);
+        if let Some(dir) = registry_cache_dir() {
+            if let Some(registry) = read_cached_registry(&dir, &fingerprint) {
+                return registry;
+            }
+        }
+        let registry = Self::discover_uncached(workspace, home, workspace_trusted);
+        if let Some(dir) = registry_cache_dir() {
+            write_cached_registry(&dir, &fingerprint, &registry);
+        }
+        registry
+    }
+
+    fn discover_uncached(
         workspace: Option<&Path>,
         home: Option<&Path>,
         workspace_trusted: bool,
@@ -2487,6 +2510,257 @@ struct DiskToolCache {
     error: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// registry snapshot cache
+// ---------------------------------------------------------------------------
+
+/// Bump when the shape of discovery changes; old snapshots are ignored.
+const MCP_REGISTRY_CACHE_VERSION: u32 = 1;
+/// A fingerprint match is already exact; the TTL only bounds files whose
+/// mtime was preserved while their contents changed.
+const MCP_REGISTRY_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MCP_REGISTRY_CACHE_PRUNE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DiskRegistryCache {
+    version: u32,
+    fetched_at_unix_s: u64,
+    fingerprint: String,
+    registry: McpRegistry,
+    /// `source_path` is skipped by `McpServer`'s own serde (it is discovery
+    /// metadata, not config); carry it alongside so a cached registry still
+    /// points at the file each server came from.
+    #[serde(default)]
+    source_paths: BTreeMap<String, PathBuf>,
+}
+
+fn registry_cache_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    if let Some(dir) =
+        std::env::var_os("MORPHEUS_MCP_REGISTRY_CACHE_DIR").filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(cache).join("morpheus").join("mcp-registry"));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".cache")
+                .join("morpheus")
+                .join("mcp-registry")
+        })
+}
+
+fn file_state(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) => format!(
+            "{}|{}|{}",
+            path.display(),
+            meta.len(),
+            mtime_nanos(&meta)
+        ),
+        Err(_) => format!("{}|-", path.display()),
+    }
+}
+
+fn mtime_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| age.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Hash every config path and plugin tree `discover_uncached` can read.
+///
+/// Files are identified by `(path, len, mtime)`; plugin trees by the state of
+/// each `<plugin>/mcp_config.json`. Adding, removing, or editing any config
+/// flips the fingerprint. Nothing else is hashed: unrelated churn in `$HOME`
+/// or the workspace must not invalidate the snapshot.
+///
+/// When `discover_uncached` learns a new config path, add it here (and bump
+/// [`MCP_REGISTRY_CACHE_VERSION`] if the change is not obvious) or the
+/// snapshot can mask it.
+fn registry_fingerprint(
+    workspace: Option<&Path>,
+    home: Option<&Path>,
+    workspace_trusted: bool,
+) -> String {
+    use crate::hash::sha256_hex;
+
+    let mut parts: Vec<String> = vec![
+        format!("v{MCP_REGISTRY_CACHE_VERSION}"),
+        format!("trusted:{workspace_trusted}"),
+    ];
+    if let Some(home) = home {
+        let config_home = config_home(Some(home));
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".codex"));
+        for file in [
+            home.join(".claude.json"),
+            home.join(".claude/settings.json"),
+            home.join(".claude/settings.local.json"),
+            codex_home.join("config.toml"),
+            home.join(".pi/agent/mcp.json"),
+            home.join(".pi/agent/mcp_config.json"),
+            home.join(".pi/agent/settings.json"),
+            home.join(".pi/mcp.json"),
+            home.join(".pi/settings.json"),
+            home.join(".gemini/settings.json"),
+            home.join(".gemini/config/mcp_config.json"),
+            home.join(".reasonix/config.toml"),
+            home.join(".copilot/mcp-config.json"),
+            home.join(".cursor/mcp.json"),
+            home.join(".codeium/windsurf/mcp_config.json"),
+        ] {
+            parts.push(file_state(&file));
+        }
+        if let Some(config) = &config_home {
+            for file in [
+                config.join("morpheus/mcp.toml"),
+                config.join("opencode/opencode.json"),
+                config.join("opencode/opencode.jsonc"),
+                config.join("Code/User/mcp.json"),
+                config.join("Code - OSS/User/mcp.json"),
+                config.join("Claude/claude_desktop_config.json"),
+                config.join("claude/claude_desktop_config.json"),
+                config.join("reasonix/config.toml"),
+            ] {
+                parts.push(file_state(&file));
+            }
+        }
+        // Only the plugin trees are dynamic: a new plugin directory has to be
+        // seen even though it was absent when the snapshot was written.
+        parts.push(plugin_config_state(&home.join(".gemini/config/plugins")));
+        parts.push(plugin_config_state(&home.join(".gemini/extensions")));
+        for flavor in [
+            "antigravity",
+            "antigravity-cli",
+            "antigravity-ide",
+            "antigravity-backup",
+        ] {
+            parts.push(plugin_config_state(
+                &home.join(format!(".gemini/{flavor}/plugins")),
+            ));
+        }
+    }
+    if let Some(workspace) = workspace {
+        let canonical =
+            std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        parts.push(format!("ws:{}", canonical.display()));
+        for file in [
+            canonical.join(".morpheus/mcp.toml"),
+            canonical.join(".mcp.json"),
+            canonical.join(".claude/settings.json"),
+            canonical.join(".claude/settings.local.json"),
+            canonical.join(".codex/config.toml"),
+            canonical.join("opencode.json"),
+            canonical.join("opencode.jsonc"),
+            canonical.join(".opencode/opencode.json"),
+            canonical.join(".opencode/opencode.jsonc"),
+            canonical.join(".pi/mcp.json"),
+            canonical.join(".gemini/settings.json"),
+            canonical.join(".agents/mcp_config.json"),
+            canonical.join("reasonix.toml"),
+            canonical.join(".cursor/mcp.json"),
+            canonical.join(".vscode/mcp.json"),
+        ] {
+            parts.push(file_state(&file));
+        }
+    }
+    sha256_hex(parts.join("\n").as_bytes())
+}
+
+/// State of every `<plugin>/mcp_config.json` under a plugin root. One
+/// `read_dir` plus one stat per plugin, instead of recursing into each tree.
+fn plugin_config_state(root: &Path) -> String {
+    let mut out = format!("p:{}|", root.display());
+    let Ok(entries) = std::fs::read_dir(root) else {
+        out.push_str("-;");
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path().join("mcp_config.json"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        out.push_str(&file_state(&path));
+        out.push(';');
+    }
+    out
+}
+
+fn read_cached_registry(dir: &Path, fingerprint: &str) -> Option<McpRegistry> {
+    let text = std::fs::read_to_string(dir.join(format!("{fingerprint}.json"))).ok()?;
+    let cache: DiskRegistryCache = serde_json::from_str(&text).ok()?;
+    if cache.version != MCP_REGISTRY_CACHE_VERSION || cache.fingerprint != fingerprint {
+        return None;
+    }
+    let now = crate::now_unix_ms() / 1000;
+    if now.saturating_sub(cache.fetched_at_unix_s) > MCP_REGISTRY_CACHE_TTL.as_secs() {
+        return None;
+    }
+    let mut registry = cache.registry;
+    for server in &mut registry.servers {
+        if let Some(path) = cache.source_paths.get(&server.name) {
+            server.source_path = path.clone();
+        }
+    }
+    Some(registry)
+}
+
+fn write_cached_registry(dir: &Path, fingerprint: &str, registry: &McpRegistry) {
+    let _ = std::fs::create_dir_all(dir);
+    let cache = DiskRegistryCache {
+        version: MCP_REGISTRY_CACHE_VERSION,
+        fetched_at_unix_s: crate::now_unix_ms() / 1000,
+        fingerprint: fingerprint.to_string(),
+        registry: registry.clone(),
+        source_paths: registry
+            .servers()
+            .iter()
+            .filter(|server| !server.source_path.as_os_str().is_empty())
+            .map(|server| (server.name.clone(), server.source_path.clone()))
+            .collect(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&cache) else {
+        return;
+    };
+    let tmp = dir.join(format!(".{fingerprint}.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(format!("{fingerprint}.json")));
+    }
+    prune_registry_cache(dir);
+}
+
+fn prune_registry_cache(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|time| now.duration_since(time).ok())
+            .is_some_and(|age| age > MCP_REGISTRY_CACHE_PRUNE_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn disk_tool_cache_dir() -> Option<PathBuf> {
     // Unit tests must never touch the developer's real cache.
     if cfg!(test) {
@@ -2565,6 +2839,10 @@ fn write_disk_tool_cache(dir: &Path, key: &str, cache: DiskToolCache) {
 /// clears memory, so the cache actually survives between runs.
 pub fn clear_mcp_disk_cache() {
     if let Some(dir) = disk_tool_cache_dir() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    // A reload must re-read configs, not serve the parsed snapshot.
+    if let Some(dir) = registry_cache_dir() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -3534,6 +3812,102 @@ for line in sys.stdin:
         assert_eq!(result.content, "found it");
         let _ = server.join();
         clear_mcp_caches();
+    }
+
+    #[test]
+    fn registry_fingerprint_tracks_edits_additions_and_trust() {
+        let root = temp_dir("mcp-fingerprint");
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(home.join(".gemini/config/plugins/first")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(home.join(".claude.json"), br#"{"mcpServers":{}}"#).unwrap();
+
+        let before = registry_fingerprint(Some(&ws), Some(&home), false);
+
+        // Editing a config (different length, so even coarse mtimes differ).
+        std::fs::write(
+            home.join(".claude.json"),
+            br#"{"mcpServers":{"x":{"command":"echo"}}}"#,
+        )
+        .unwrap();
+        let edited = registry_fingerprint(Some(&ws), Some(&home), false);
+        assert_ne!(before, edited, "an edited config must invalidate the snapshot");
+
+        // Trust changes which workspace files are read.
+        let trusted = registry_fingerprint(Some(&ws), Some(&home), true);
+        assert_ne!(edited, trusted);
+
+        // Adding a plugin config.
+        std::fs::write(
+            home.join(".gemini/config/plugins/first/mcp_config.json"),
+            b"{}",
+        )
+        .unwrap();
+        let added = registry_fingerprint(Some(&ws), Some(&home), true);
+        assert_ne!(trusted, added, "a new plugin must invalidate the snapshot");
+
+        // Editing that plugin config.
+        std::fs::write(
+            home.join(".gemini/config/plugins/first/mcp_config.json"),
+            br#"{"mcpServers":{"y":{"command":"echo"}}}"#,
+        )
+        .unwrap();
+        let edited_plugin = registry_fingerprint(Some(&ws), Some(&home), true);
+        assert_ne!(added, edited_plugin);
+
+        // A workspace config.
+        std::fs::write(ws.join(".mcp.json"), b"{}").unwrap();
+        let workspace = registry_fingerprint(Some(&ws), Some(&home), true);
+        assert_ne!(edited_plugin, workspace);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn registry_cache_round_trips_and_rejects_mismatches() {
+        let dir = temp_dir("mcp-registry-cache");
+        let registry = McpRegistry::from_servers(vec![McpServer {
+            name: "x".into(),
+            transport: None,
+            command: Some("echo".into()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
+            enabled: true,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+            source: "test".into(),
+            sources: Vec::new(),
+            source_path: PathBuf::from("/tmp/mcp.json"),
+        }]);
+        write_cached_registry(&dir, "fp1", &registry);
+
+        let hit = read_cached_registry(&dir, "fp1").expect("cache hit");
+        assert_eq!(hit.servers(), registry.servers());
+        assert_eq!(
+            hit.servers()[0].source_path,
+            PathBuf::from("/tmp/mcp.json"),
+            "source_path must survive the cache"
+        );
+        assert!(read_cached_registry(&dir, "fp2").is_none(), "wrong key misses");
+
+        // A stale TTL and an old version are both rejected.
+        let path = dir.join("fp1.json");
+        let mut cache: DiskRegistryCache =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cache.fetched_at_unix_s = 0;
+        std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        assert!(read_cached_registry(&dir, "fp1").is_none(), "stale TTL misses");
+
+        cache.fetched_at_unix_s = crate::now_unix_ms() / 1000;
+        cache.version = 999;
+        std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        assert!(read_cached_registry(&dir, "fp1").is_none(), "old version misses");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
