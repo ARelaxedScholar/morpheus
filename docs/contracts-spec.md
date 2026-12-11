@@ -78,6 +78,18 @@ Adapter gate. Requesting an axis that the bound adapter cannot enforce natively
 tool-restriction flag) must be refused cleanly with `unsupported_adapter_axis`,
 never silently degraded or worked around by transport interception.
 
+Turn end. A one-shot CLI turn ends when the harness reports the turn is over,
+not when its process happens to die. `pi -p --mode json` prints
+`{"type": "agent_settled"}` and then parks with its stdout pipe open
+indefinitely; an EOF-only reader therefore never returns, and the pane shows
+`streaming · ◌ wait Ns` forever after a complete answer. The adapter treats a
+documented terminal event as the end of the turn, gives the child a short grace
+to exit on its own (a well behaved harness keeps its real exit code), then kills
+the lingerer and reports the turn as `ok`. Invariant: a completed turn reaches
+the ledger and the TUI within seconds of its last event, whatever the child
+process does afterwards. Regression test:
+`morpheus-runtime/tests/native_delivery.rs::a_terminal_event_ends_the_turn_even_when_the_child_lingers`.
+
 Mid-thread agent hotswap. Morpheus owns the canonical thread, external
 handle-addressed memory, and deterministic Mark verifiers outside all child
 CLIs. Swapping agents mid-thread (`agy` -> `claude` -> `pi`) passes a compact,

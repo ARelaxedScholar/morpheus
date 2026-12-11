@@ -228,7 +228,11 @@ pub(super) fn layout_input(input: &str, width: usize) -> Vec<VisualLine> {
 
 /// Map a UTF-8 byte offset in `input` to `(visual_row, visual_col)` using the
 /// exact [`VisualLine`] layout returned by [`layout_input`].
-pub(super) fn cursor_to_visual(lines: &[VisualLine], input: &str, cursor_byte: usize) -> (usize, usize) {
+pub(super) fn cursor_to_visual(
+    lines: &[VisualLine],
+    input: &str,
+    cursor_byte: usize,
+) -> (usize, usize) {
     let mut safe = cursor_byte.min(input.len());
     while safe > 0 && !input.is_char_boundary(safe) {
         safe -= 1;
@@ -298,4 +302,3 @@ pub(super) fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
         .map(|line| wrapped_single_line_count(line, width))
         .sum()
 }
-

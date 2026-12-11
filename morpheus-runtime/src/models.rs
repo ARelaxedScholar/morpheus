@@ -1535,10 +1535,18 @@ fn morpheus_models(
                 if let Some(tier) = entry.tier.as_deref().and_then(parse_tier_label) {
                     existing.tier = tier;
                 }
-                if let Some(base_url) = entry.base_url.as_deref().filter(|url| !url.trim().is_empty()) {
+                if let Some(base_url) = entry
+                    .base_url
+                    .as_deref()
+                    .filter(|url| !url.trim().is_empty())
+                {
                     existing.base_url = Some(base_url.to_string());
                 }
-                if let Some(env) = entry.api_key_env.as_deref().filter(|env| !env.trim().is_empty()) {
+                if let Some(env) = entry
+                    .api_key_env
+                    .as_deref()
+                    .filter(|env| !env.trim().is_empty())
+                {
                     existing.api_key_env = Some(env.to_string());
                 }
                 existing.source = source.clone();
@@ -1914,7 +1922,10 @@ mod tests {
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["deepseek-flash/deepseek-flash", "deepseek-pro/deepseek-v4-pro"]
+            vec![
+                "deepseek-flash/deepseek-flash",
+                "deepseek-pro/deepseek-v4-pro"
+            ]
         );
         assert_eq!(models[0].provider.as_deref(), Some("deepseek-flash"));
         assert!(models[0].is_default);
@@ -2145,8 +2156,7 @@ api_key_env = "API_KEY_UNSLOTH"
         );
         assert!(available, "{note:?}");
         assert!(note.is_none());
-        let (available, note) =
-            model_availability_with("custom", None, None, false);
+        let (available, note) = model_availability_with("custom", None, None, false);
         assert!(!available, "custom without an endpoint must fail closed");
         assert!(note.is_some());
     }
@@ -2590,10 +2600,8 @@ tier = "lower"
 
     #[test]
     fn qwen_code_manifest_discovers_models_and_default_from_settings() {
-        let root = std::env::temp_dir().join(format!(
-            "morpheus-qwen-manifest-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("morpheus-qwen-manifest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let home = root.join("home");
         let workspace = root.join("workspace");

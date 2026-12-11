@@ -16,16 +16,13 @@ fn mouse_capture_defaults_on_and_ignores_stale_off_values() {
     assert!(stale.mouse_capture_enabled());
 
     // A real /mouse off still works.
-    let disabled: TuiPrefs = serde_json::from_str(
-        r#"{"mouse_capture": false, "mouse_capture_explicit": true}"#,
-    )
-    .unwrap();
+    let disabled: TuiPrefs =
+        serde_json::from_str(r#"{"mouse_capture": false, "mouse_capture_explicit": true}"#)
+            .unwrap();
     assert!(!disabled.mouse_capture_enabled());
 
-    let enabled: TuiPrefs = serde_json::from_str(
-        r#"{"mouse_capture": true, "mouse_capture_explicit": true}"#,
-    )
-    .unwrap();
+    let enabled: TuiPrefs =
+        serde_json::from_str(r#"{"mouse_capture": true, "mouse_capture_explicit": true}"#).unwrap();
     assert!(enabled.mouse_capture_enabled());
 }
 
@@ -67,7 +64,10 @@ fn permission_posture_cycles_and_persists() {
 
     let prefs: TuiPrefs = serde_json::from_str(r#"{"permission":"allow"}"#).unwrap();
     assert_eq!(
-        prefs.permission.as_deref().and_then(PermissionPosture::parse),
+        prefs
+            .permission
+            .as_deref()
+            .and_then(PermissionPosture::parse),
         Some(PermissionPosture::Allow)
     );
 
@@ -126,10 +126,7 @@ fn allow_posture_surfaces_ask_questions_but_auto_approves_tools() {
     ));
 
     // Ask surfaces everything; Reject surfaces nothing.
-    assert!(permission_needs_operator(
-        PermissionPosture::Ask,
-        &approval
-    ));
+    assert!(permission_needs_operator(PermissionPosture::Ask, &approval));
     assert!(!permission_needs_operator(
         PermissionPosture::Reject,
         &approval
@@ -312,7 +309,11 @@ fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
         modal.push_char(&rows, c);
     }
     let visible = modal.visible(&rows);
-    assert_eq!(visible.len(), 1, "only the long user turn holds that phrase");
+    assert_eq!(
+        visible.len(),
+        1,
+        "only the long user turn holds that phrase"
+    );
     assert!(matches!(
         &rows[visible[0]],
         TreeRow::Turn {
@@ -323,9 +324,9 @@ fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
     assert_eq!(modal.selected, 0);
 
     // Tool calls and branch tabs are jump points of their own.
-    assert!(filter_tree_rows(&rows, "cargo test").iter().any(|&idx| {
-        matches!(&rows[idx], TreeRow::Tool { tool, .. } if tool == "bash")
-    }));
+    assert!(filter_tree_rows(&rows, "cargo test")
+        .iter()
+        .any(|&idx| { matches!(&rows[idx], TreeRow::Tool { tool, .. } if tool == "bash") }));
     assert!(filter_tree_rows(&rows, "main-b1")
         .iter()
         .any(|&idx| matches!(&rows[idx], TreeRow::Branch { .. })));
@@ -487,9 +488,15 @@ fn naked_context_dump_preserves_every_turn_verbatim() {
 #[test]
 fn native_session_and_cli_session_id_extraction_work() {
     assert_eq!(native_session_harness(&SessionSource::Pi), Some("pi"));
-    assert_eq!(native_session_harness(&SessionSource::Claude), Some("claude"));
+    assert_eq!(
+        native_session_harness(&SessionSource::Claude),
+        Some("claude")
+    );
     assert_eq!(native_session_harness(&SessionSource::Codex), Some("codex"));
-    assert_eq!(native_session_harness(&SessionSource::Qwen), Some("qwen-code"));
+    assert_eq!(
+        native_session_harness(&SessionSource::Qwen),
+        Some("qwen-code")
+    );
     assert_eq!(native_session_harness(&SessionSource::Agy), None);
 
     assert_eq!(
@@ -578,10 +585,7 @@ fn failure_classifier_detects_auth_and_quota_cleanly() {
 
 #[test]
 fn pasted_image_paths_and_clipboard_persistence_work() {
-    let dir = std::env::temp_dir().join(format!(
-        "morpheus-tui-img-test-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-img-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -599,10 +603,7 @@ fn pasted_image_paths_and_clipboard_persistence_work() {
         extract_pasted_image_paths(&quoted, &dir),
         Some(vec![shot.clone()])
     );
-    let uri = format!(
-        "file://{}",
-        shot.display().to_string().replace(' ', "%20")
-    );
+    let uri = format!("file://{}", shot.display().to_string().replace(' ', "%20"));
     assert_eq!(
         extract_pasted_image_paths(&uri, &dir),
         Some(vec![shot.clone()])
@@ -664,10 +665,16 @@ fn bounded_live_tool_window_and_post_turn_folding_work() {
     assert!(visible.iter().any(|t| t.running));
     assert!(visible.iter().any(|t| t.is_error));
     assert_eq!(hidden.len() + visible.len(), tools.len());
-    assert_eq!(summarize_tool_counts(&tools.iter().collect::<Vec<_>>()), "read×3, edit, bash×2");
+    assert_eq!(
+        summarize_tool_counts(&tools.iter().collect::<Vec<_>>()),
+        "read×3, edit, bash×2"
+    );
 
     // Width clamping collapses multi-line summaries into one bounded line.
-    assert_eq!(truncate_single_line("line1\n  line2   line3", 12), "line1 line2…");
+    assert_eq!(
+        truncate_single_line("line1\n  line2   line3", 12),
+        "line1 line2…"
+    );
     assert_eq!(format_duration_ms(450), "450ms");
     assert_eq!(format_duration_ms(2400), "2.4s");
     assert_eq!(format_duration_ms(65_000), "1m05s");
@@ -805,7 +812,12 @@ fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
     let flatten = |lines: &[Line<'static>]| -> String {
         lines
             .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -840,7 +852,10 @@ fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
         let mut per_entry = Vec::new();
         render_entry(&mut per_entry, e, &p, false, HistoryViewMode::AgentContext);
         if idx < 2 {
-            assert!(per_entry.is_empty(), "replayed turns hidden in AgentContext view");
+            assert!(
+                per_entry.is_empty(),
+                "replayed turns hidden in AgentContext view"
+            );
         }
         agent_lines.extend(per_entry);
     }
@@ -856,8 +871,8 @@ fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
         .expect("replayed turns carry into explicit context dumps");
     assert!(dump.contains("Prior question"));
     assert!(dump.contains("Prior **answer**"));
-    let (compact, turns, _) = build_compacted_context(&entries, "agy", "")
-        .expect("replayed turns are compactable");
+    let (compact, turns, _) =
+        build_compacted_context(&entries, "agy", "").expect("replayed turns are compactable");
     assert!(turns >= 2);
     assert!(compact.contains("Prior question"));
 }
@@ -1016,9 +1031,7 @@ fn transcript_bottom_message_and_footer_are_never_hidden_behind_composer() {
     }
 
     let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let local_scroll = para
-        .line_count(width)
-        .saturating_sub(viewport_h as usize) as u16;
+    let local_scroll = para.line_count(width).saturating_sub(viewport_h as usize) as u16;
 
     let backend = TestBackend::new(width, viewport_h);
     let mut term = Terminal::new(backend).unwrap();
@@ -1336,7 +1349,9 @@ fn model_picker_orders_usable_models_first_and_searches_display_names() {
 
     picker.query = "5.5".into();
     let searched = picker.filtered();
-    assert!(searched.iter().any(|choice| choice.model_id == "claude-opus-5-5"));
+    assert!(searched
+        .iter()
+        .any(|choice| choice.model_id == "claude-opus-5-5"));
 }
 
 #[test]
@@ -1372,11 +1387,8 @@ fn auth_parsers_and_login_commands_cover_all_harnesses() {
     assert!(agy_model_bucket_exhausted(&buckets, "claude-opus-5-5").is_none());
 
     // agy signed-out
-    let (so_status, _, _, so_buckets) = parse_agy_usage_json(
-        "",
-        "Error: Please sign in to view account usage.",
-        false,
-    );
+    let (so_status, _, _, so_buckets) =
+        parse_agy_usage_json("", "Error: Please sign in to view account usage.", false);
     assert_eq!(so_status, AuthStatusKind::SignedOut);
     assert!(so_buckets.is_empty());
 
@@ -1440,7 +1452,10 @@ fn finished_turn_never_terminates_or_retires_a_replacement_turn() {
     assert!(finished.is_done(), "finished turns suppress the watchdog");
 
     let replacement = TurnToken::new(2);
-    assert!(!replacement.is_done(), "a live turn keeps its watchdog armed");
+    assert!(
+        !replacement.is_done(),
+        "a live turn keeps its watchdog armed"
+    );
 
     // Turn 1's cleanup only retires its own registration.
     let mut active = Some(replacement.clone());
@@ -1508,15 +1523,24 @@ fn sync_frame_writer_flushes_entire_frame_in_one_atomic_write() {
     for _ in 0..50 {
         writer.write_all(b"cell-escape-seq").unwrap();
     }
-    assert_eq!(writer.inner.writes, 0, "writes must stay buffered until flush");
+    assert_eq!(
+        writer.inner.writes, 0,
+        "writes must stay buffered until flush"
+    );
     writer.flush().unwrap();
     assert_eq!(
         writer.inner.writes, 1,
         "entire synchronized frame must emit in one single write()"
     );
     let out = String::from_utf8_lossy(&writer.inner.bytes);
-    assert!(out.starts_with("\x1b[?2026h"), "must start with BeginSynchronizedUpdate");
-    assert!(out.ends_with("\x1b[?2026l"), "must end with EndSynchronizedUpdate");
+    assert!(
+        out.starts_with("\x1b[?2026h"),
+        "must start with BeginSynchronizedUpdate"
+    );
+    assert!(
+        out.ends_with("\x1b[?2026l"),
+        "must end with EndSynchronizedUpdate"
+    );
 }
 
 #[test]
@@ -1605,7 +1629,9 @@ fn atomic_crossterm_backend_hides_moves_then_shows_cursor_in_one_write() {
 
     // Replicate ratatui::Terminal::try_draw's exact call order:
     // draw -> show_cursor -> set_cursor_position -> flush
-    backend.draw(std::iter::once((18u16, 12u16, &cell))).unwrap();
+    backend
+        .draw(std::iter::once((18u16, 12u16, &cell)))
+        .unwrap();
     backend.show_cursor().unwrap();
     backend.set_cursor_position((4u16, 8u16)).unwrap();
     assert_eq!(
@@ -1624,9 +1650,7 @@ fn atomic_crossterm_backend_hides_moves_then_shows_cursor_in_one_write() {
     let move_idx = out
         .find("\x1b[9;5H")
         .expect("MoveTo(4, 8) -> CSI 9;5H must be present");
-    let show_idx = out
-        .find("\x1b[?25h")
-        .expect("cursor Show must be present");
+    let show_idx = out.find("\x1b[?25h").expect("cursor Show must be present");
     assert!(
         move_idx < show_idx,
         "MoveTo must precede Show so non-DEC-2026 terminals never flash cursor at diff cell: {out:?}"
@@ -1667,7 +1691,6 @@ fn prev_word_boundary_is_utf8_safe_on_multibyte_whitespace() {
     assert!(s2.is_char_boundary(cut2));
     assert_eq!(&s2[cut2..], "beta");
 }
-
 
 #[test]
 fn grapheme_widths_collapse_joined_emoji_and_keycaps() {
@@ -1780,8 +1803,7 @@ fn dispatch_config_prefers_team_bindings_and_falls_back_to_profiles() {
     use morpheus_runtime::profiles::default_profiles;
 
     let profiles = default_profiles();
-    let workspace =
-        std::env::temp_dir().join(format!("morpheus-dispatch-config-{}", new_req_id()));
+    let workspace = std::env::temp_dir().join(format!("morpheus-dispatch-config-{}", new_req_id()));
     std::fs::create_dir_all(&workspace).unwrap();
     let team = OrchestratorTeam {
         implementer: Some(RoleBinding {
@@ -1813,10 +1835,6 @@ fn dispatch_config_prefers_team_bindings_and_falls_back_to_profiles() {
     assert_eq!(config.permission, Some(PermissionPosture::Ask));
     let _ = std::fs::remove_dir_all(&workspace);
 }
-
-
-
-
 
 #[test]
 fn raw_transcript_is_bounded_and_archives_into_one_marker() {
@@ -1980,7 +1998,6 @@ fn switch_handoff_queues_recent_turns_and_survives_a_retry() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[test]
 fn recalled_multiline_history_moves_between_lines_before_older_entries() {
     let dir = std::env::temp_dir().join(format!("morpheus-history-lines-{}", new_req_id()));
@@ -2002,7 +2019,10 @@ fn recalled_multiline_history_moves_between_lines_before_older_entries() {
     state.history_up();
     assert_eq!(state.input, "one\ntwo");
     state.move_up();
-    assert_eq!(state.input, "one\ntwo", "Up stays inside the recalled entry");
+    assert_eq!(
+        state.input, "one\ntwo",
+        "Up stays inside the recalled entry"
+    );
     assert!(state.cursor < state.input.len());
     state.move_up();
     assert_eq!(state.input, "older", "Up at the first line browses history");
@@ -2027,7 +2047,10 @@ fn slash_arguments_submit_and_help_lists_keys() {
 
     state.input = "/model opus".into();
     state.cursor = state.input.len();
-    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
     let picker = state.model_picker.as_ref().expect("model picker opens");
     assert_eq!(picker.query, "opus", "arguments reach the picker query");
 
@@ -2069,19 +2092,34 @@ fn composer_ignores_unbound_chords_and_preserves_a_normal_draft_on_esc() {
     // Unbound Ctrl/Alt chords must not type their letter into the composer.
     state.input.clear();
     state.cursor = 0;
-    handle_key(&mut state, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
-    handle_key(&mut state, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+    );
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT),
+    );
     assert_eq!(state.input, "");
-    handle_key(&mut state, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+    );
     assert_eq!(state.input, "x");
 
     // Ctrl+Backspace / Ctrl+Delete remove words.
     state.input = "alpha beta gamma".into();
     state.cursor = 6;
-    handle_key(&mut state, KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+    );
     assert_eq!(state.input, "alpha gamma");
     state.cursor = 6;
-    handle_key(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+    );
     assert_eq!(state.input, "gamma");
 
     // Esc preserves a real draft but still dismisses a slash palette.
@@ -2105,10 +2143,16 @@ fn composer_ignores_unbound_chords_and_preserves_a_normal_draft_on_esc() {
     state.input = "unsent work".into();
     state.cursor = state.input.len();
     state.should_quit = false;
-    handle_key(&mut state, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    );
     assert!(!state.should_quit);
     assert_eq!(state.input, "unsent work");
-    handle_key(&mut state, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    );
     assert!(state.should_quit);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2135,16 +2179,28 @@ fn orchestrator_role_integrates_team_strip_modal_shortcuts_and_role_cmd() {
     state.role_models.remove("orchestrator");
 
     // 1. Ctrl+G opens TeamModal; 1/2/3/Tab navigate slots; Ctrl+G toggles it closed.
-    handle_key(&mut state, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
     assert!(state.team_modal.is_some());
     assert_eq!(state.team_modal.as_ref().unwrap().selected, 0);
-    handle_key(&mut state, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+    );
     assert_eq!(state.team_modal.as_ref().unwrap().selected, 2);
     handle_key(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     assert_eq!(state.team_modal.as_ref().unwrap().selected, 0);
-    handle_key(&mut state, KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+    );
     assert_eq!(state.team_modal.as_ref().unwrap().selected, 1);
-    handle_key(&mut state, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
     assert!(state.team_modal.is_none());
 
     // 2. Tab cycling from free -> orchestrator does NOT trap the user in a modal,
@@ -2327,4 +2383,88 @@ fn osc52_sequence_formats_plain_tmux_and_rejects_oversized() {
     assert_eq!(clipboard_commands(false, true)[0].0, "pbcopy");
     assert_eq!(clipboard_commands(true, false)[0].0, "wl-copy");
     assert_eq!(clipboard_commands(false, false)[0].0, "xclip");
+}
+
+#[test]
+fn resume_picker_finds_a_session_by_what_was_said_inside_it() {
+    let dir = std::env::temp_dir().join(format!("morpheus-resume-deep-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let matching = dir.join("matching.jsonl");
+    let other = dir.join("other.jsonl");
+    // Titles never mention `kswapd`; only the conversation body does.
+    std::fs::write(
+        &matching,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"why is kswapd eating the box\"}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &other,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"unrelated plumbing\"}}\n",
+    )
+    .unwrap();
+
+    let row = |path: &Path, label: &str| ResumableSession {
+        id: label.to_string(),
+        source: SessionSource::Claude,
+        source_label: label.to_string(),
+        title: "some ordinary opening prompt".to_string(),
+        excerpt: String::new(),
+        path: path.to_path_buf(),
+        updated_unix_ms: 0,
+        turns: 1,
+    };
+    let sessions = vec![row(&matching, "a"), row(&other, "b")];
+
+    let mut picker = ResumePicker::open("kswapd".to_string());
+    assert!(
+        picker.match_score("kswapd", &sessions[0]).is_none(),
+        "the body is not parsed into the row"
+    );
+
+    picker.ensure_deep_search(&sessions);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && picker.deep_hits.is_empty() {
+        picker.poll_deep_search();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        picker.match_score("kswapd", &sessions[0]).is_some(),
+        "raw content matches must surface a session whose title does not"
+    );
+    assert!(
+        picker.match_score("kswapd", &sessions[1]).is_none(),
+        "a session without the phrase stays filtered out"
+    );
+
+    let indices = picker.filtered_indices_cached(&sessions, 0);
+    assert_eq!(indices, vec![0], "only the matching session is listed");
+    assert_eq!(
+        picker.filtered(&sessions).len(),
+        1,
+        "clamp_selection's view and the drawn list must agree"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_titles_keep_both_ends_when_elided() {
+    // A resume row is ~58 columns wide on the default modal, so a stored
+    // "first request … latest request" title must not lose its tail: two
+    // sessions that opened with the same pasted blob are only distinguishable
+    // by what was asked last.
+    let title = "refactor the resume picker so titles are searchable and readable xxxxxxxxxx the last thing I asked was about nix flake pins";
+    let short = elide_middle(title, 40);
+    assert_eq!(
+        short.chars().count(),
+        40,
+        "fits the budget exactly: {short}"
+    );
+    assert!(short.starts_with("refactor the resume"), "{short}");
+    assert!(
+        short.ends_with("nix flake pins"),
+        "the latest request survives: {short}"
+    );
+    assert_eq!(elide_middle("short", 40), "short");
+    assert_eq!(elide_middle("whatever", 0), "");
 }

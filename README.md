@@ -250,7 +250,7 @@ morpheus
 | Interactive settings editor / harness auth login | `/settings`, `/login [harness]` |
 | List or borrow skills / inspect project rules / manage MCP servers | `/skills`, `/rules`, `/mcp` |
 | Hot-reload profiles, tiers, themes, and model catalog | `/reload` |
-| Resume a session from Morpheus, `agy`, `pi`, `claude`, `codex`, `reasonix` | `/resume` (`Tab` filters by source) |
+| Resume a session from Morpheus, `agy`, `pi`, `claude`, `codex`, `reasonix` | `/resume` (`Tab` filters by source, query also matches conversation contents) |
 | Toggle naked mode (full-context hotswap + native session reuse) | `/naked` (`/naked on`, `/naked off`, `/naked archive`) |
 | Cycle reasoning / thinking effort | `Shift+Tab` or `/thinking` |
 | Cycle role (`orchestrator`, `implementer`, `reviewer`) | `Tab` (when input is empty) |

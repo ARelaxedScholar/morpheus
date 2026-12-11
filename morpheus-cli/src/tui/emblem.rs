@@ -345,13 +345,41 @@ pub(super) fn render_3d_morpheus_emblem(
         for j in (i + 1)..5 {
             let avg_depth = (pts[i].2 + pts[j].2) * 0.5;
             if avg_depth > 0.22 {
-                draw_line(&mut layer_glow[..total_cells], pts[i].0, pts[i].1, pts[j].0, pts[j].1, true);
+                draw_line(
+                    &mut layer_glow[..total_cells],
+                    pts[i].0,
+                    pts[i].1,
+                    pts[j].0,
+                    pts[j].1,
+                    true,
+                );
             } else if avg_depth > -0.05 {
-                draw_line(&mut layer_near[..total_cells], pts[i].0, pts[i].1, pts[j].0, pts[j].1, true);
+                draw_line(
+                    &mut layer_near[..total_cells],
+                    pts[i].0,
+                    pts[i].1,
+                    pts[j].0,
+                    pts[j].1,
+                    true,
+                );
             } else if avg_depth > -0.30 {
-                draw_line(&mut layer_mid[..total_cells], pts[i].0, pts[i].1, pts[j].0, pts[j].1, false);
+                draw_line(
+                    &mut layer_mid[..total_cells],
+                    pts[i].0,
+                    pts[i].1,
+                    pts[j].0,
+                    pts[j].1,
+                    false,
+                );
             } else {
-                draw_line(&mut layer_far[..total_cells], pts[i].0, pts[i].1, pts[j].0, pts[j].1, false);
+                draw_line(
+                    &mut layer_far[..total_cells],
+                    pts[i].0,
+                    pts[i].1,
+                    pts[j].0,
+                    pts[j].1,
+                    false,
+                );
             }
         }
     }
@@ -439,4 +467,3 @@ pub(super) fn render_3d_morpheus_emblem(
     }
     lines
 }
-

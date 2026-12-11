@@ -281,3 +281,62 @@ fn a_started_native_turn_delivers_the_echo_once() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A turn ends when the harness says the turn ended, not when its process
+/// finally dies. `pi -p --mode json` prints `{"type":"agent_settled"}` and then
+/// lingers with stdout open forever; an EOF-only reader left the caller stuck
+/// in "streaming" minutes after the answer was complete.
+#[test]
+fn a_terminal_event_ends_the_turn_even_when_the_child_lingers() {
+    let _guard = serial();
+    let dir = temp_dir("terminal-event");
+    let mut engine = MorpheusEngine::open(&dir, "host-a", "tab-1").unwrap();
+    engine.set_policy_epoch(9);
+
+    let script = dir.join("lingering-cli.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '{\"type\":\"agent_start\"}\\n'\nprintf '{\"type\":\"agent_settled\",\"aborted\":false}\\n'\nexec sleep 10\n",
+    )
+    .unwrap();
+    register_fake_cli(
+        "morpheus-test-lingering-cli",
+        "/bin/sh",
+        &[script.to_str().unwrap()],
+    );
+
+    let ctx = native_ctx("req_terminal_event", 9);
+    let mut lines: Vec<String> = Vec::new();
+    let started = std::time::Instant::now();
+    let result = engine
+        .run_native_cli_streaming(
+            &ctx,
+            full_grant(9),
+            "morpheus-test-lingering-cli",
+            "unrelated question",
+            &[],
+            &dir,
+            None,
+            |line| lines.push(line.to_string()),
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the turn must end on the terminal event, took {elapsed:?}"
+    );
+    assert_eq!(lines.len(), 2, "both events streamed: {lines:?}");
+    assert!(
+        result.stdout.contains("agent_settled"),
+        "the terminal event is part of the transcript: {}",
+        result.stdout
+    );
+    assert_eq!(
+        result.status_code,
+        Some(0),
+        "a turn closed by its own terminal event is a success, not a crash"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

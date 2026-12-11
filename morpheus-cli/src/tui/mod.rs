@@ -39,18 +39,18 @@ use morpheus_core::{
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
 };
-use morpheus_runtime::models::{
-    default_model_for_harness, default_model_with, discover_models_with,
-};
 use morpheus_runtime::keybindings::{
     self as keys, Context as KeyContext, KeyEvent as BindingKey, Keymap,
+};
+use morpheus_runtime::models::{
+    default_model_for_harness, default_model_with, discover_models_with,
 };
 use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::sessions::{
     append_morpheus_transcript_turn_rich, discover_resumable_sessions_streaming_with_cache,
-    extract_conversation_replay, resume_foreign_session, PreviewRole, ReplayToolCall,
-    ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
+    extract_conversation_replay, resume_foreign_session, session_contains, PreviewRole,
+    ReplayToolCall, ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
 use morpheus_runtime::team as team_config;
 use morpheus_runtime::{
@@ -58,10 +58,10 @@ use morpheus_runtime::{
     detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
     reload_custom_harnesses, run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent,
     AcpPermissionAnswer, AcpPermissionRequest, AcpSession, CodexCancelHandle, CodexSession,
-    ContextUsage, DispatchConfig, DispatchTarget,
-    HandoffMessage, HarnessManifest, HarnessPermissionsManifest, ImagePart, McpConfigFile,
-    McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture,
-    RowKind, RuntimeError, ShapeAccounting, MAX_IMAGE_ATTACHMENT_BYTES,
+    ContextUsage, DispatchConfig, DispatchTarget, HandoffMessage, HarnessManifest,
+    HarnessPermissionsManifest, ImagePart, McpConfigFile, McpManager, McpRegistry, McpServer,
+    McpTransport, MorpheusEngine, PermissionPosture, RowKind, RuntimeError, ShapeAccounting,
+    MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -256,9 +256,18 @@ enum WorkerMsg {
     Status(String),
     TextChunk(String),
     ThoughtChunk(String),
-    ToolStart { tool: String, summary: String },
-    ToolEnd { tool: String, is_error: bool },
-    HarnessCommands { harness: String, commands: Vec<(String, String)> },
+    ToolStart {
+        tool: String,
+        summary: String,
+    },
+    ToolEnd {
+        tool: String,
+        is_error: bool,
+    },
+    HarnessCommands {
+        harness: String,
+        commands: Vec<(String, String)>,
+    },
     /// Context-window accounting from the harness (Codex app-server today).
     Usage(ContextUsage),
     /// The agent is blocked on a `session/request_permission`. The UI answers
@@ -944,9 +953,7 @@ impl ModelPicker {
         if query.is_empty() {
             // Keep the catalog order, but put usable models first so the
             // picker opens on something the user can actually select.
-            scored.sort_by_key(|(_, index)| {
-                std::cmp::Reverse(self.all[*index].available)
-            });
+            scored.sort_by_key(|(_, index)| std::cmp::Reverse(self.all[*index].available));
         } else {
             scored.sort_by_key(|(score, index)| {
                 (
@@ -956,8 +963,7 @@ impl ModelPicker {
             });
         }
         let indices: Vec<usize> = scored.into_iter().map(|(_, index)| index).collect();
-        *self.filter_cache.borrow_mut() =
-            Some((query, harness_key, indices.clone()));
+        *self.filter_cache.borrow_mut() = Some((query, harness_key, indices.clone()));
         indices
             .iter()
             .filter_map(|index| self.all.get(*index))
@@ -1037,10 +1043,8 @@ impl SessionIndex {
                     .and_then(|raw| serde_json::from_str::<Vec<ResumableSession>>(&raw).ok())
                     .unwrap_or_default(),
             };
-            let cached_map: HashMap<PathBuf, ResumableSession> = cached
-                .iter()
-                .map(|s| (s.path.clone(), s.clone()))
-                .collect();
+            let cached_map: HashMap<PathBuf, ResumableSession> =
+                cached.iter().map(|s| (s.path.clone(), s.clone())).collect();
             if seed_from_disk
                 && !cached.is_empty()
                 && tx.send(SessionIndexMsg::Seed(cached)).is_err()
@@ -1172,9 +1176,25 @@ struct ResumePicker {
     query: String,
     cursor: usize,
     selected: usize,
-    cached_key: Option<(u64, Option<usize>, String)>,
+    cached_key: Option<(u64, Option<usize>, String, u64)>,
     cached_indices: Vec<usize>,
+    /// Query the background raw-text search is running for.
+    deep_query: String,
+    /// Sessions whose *contents* matched `deep_query` (not their title).
+    deep_hits: std::collections::HashSet<PathBuf>,
+    deep_rx: Option<Receiver<PathBuf>>,
+    deep_stop: Option<Arc<AtomicBool>>,
+    /// Bumped on every hit so the filtered-index cache invalidates.
+    deep_version: u64,
+    /// True once a query ran to completion (so a longer query can reuse it).
+    deep_complete: bool,
 }
+
+/// Shortest query worth a raw-text scan of the whole session store.
+const MIN_DEEP_QUERY_CHARS: usize = 3;
+
+/// Per-file ceiling for a raw-text scan.
+const DEEP_SCAN_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 impl ResumePicker {
     fn open(initial_query: String) -> Self {
@@ -1186,7 +1206,125 @@ impl ResumePicker {
             selected: 0,
             cached_key: None,
             cached_indices: Vec::new(),
+            deep_query: String::new(),
+            deep_hits: std::collections::HashSet::new(),
+            deep_rx: None,
+            deep_stop: None,
+            deep_version: 0,
+            deep_complete: false,
         }
+    }
+
+    /// Score a row against the query: `None` means filtered out, higher sorts
+    /// first. Title/label matches outrank raw-content matches.
+    fn match_score(&self, query: &str, session: &ResumableSession) -> Option<i32> {
+        if query.is_empty() {
+            return Some(0);
+        }
+        let hay = format!(
+            "{}\u{20}{}\u{20}{}",
+            session.full_label(),
+            session.title,
+            session.excerpt
+        );
+        if let Some(score) = fuzzy_score(query, &hay) {
+            return Some(score.saturating_add(2));
+        }
+        self.deep_hits.contains(&session.path).then_some(0)
+    }
+
+    /// Start (or replace) the background raw-text search for the current query.
+    ///
+    /// Titles only describe a session's opening turns; a conversation is
+    /// findable "even though I know what was in it" only if the picker also
+    /// searches the bodies of the files.
+    fn ensure_deep_search(&mut self, all: &[ResumableSession]) {
+        let query = self.query.trim().to_lowercase();
+        if query.chars().count() < MIN_DEEP_QUERY_CHARS {
+            if self.deep_rx.is_some() {
+                self.stop_deep_search();
+            }
+            return;
+        }
+        if query == self.deep_query {
+            return;
+        }
+        // Extending a finished query can only narrow the result set, so rescan
+        // just the previous hits. Typing past the third character then costs
+        // nothing instead of re-reading the whole store per keystroke.
+        let narrowed: Option<Vec<PathBuf>> = (self.deep_complete
+            && !self.deep_query.is_empty()
+            && query.starts_with(self.deep_query.as_str()))
+        .then(|| self.deep_hits.iter().cloned().collect());
+        self.stop_deep_search();
+        self.deep_query = query.clone();
+        self.deep_hits.clear();
+        self.deep_complete = false;
+        self.deep_version = self.deep_version.wrapping_add(1);
+        let paths: Vec<PathBuf> = match narrowed {
+            Some(narrowed) => narrowed,
+            None => all
+                .iter()
+                .filter(|session| session.source != SessionSource::MorpheusTab)
+                .map(|session| session.path.clone())
+                .collect(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        self.deep_stop = Some(Arc::clone(&stop));
+        self.deep_rx = Some(rx);
+        std::thread::spawn(move || {
+            for path in paths {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if session_contains(&path, &query, DEEP_SCAN_MAX_BYTES) && tx.send(path).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn stop_deep_search(&mut self) {
+        if let Some(stop) = self.deep_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.deep_rx = None;
+        self.deep_query.clear();
+    }
+
+    /// Drain finished raw-text hits. Returns `true` when the visible set
+    /// changed and the frame should be redrawn.
+    fn poll_deep_search(&mut self) -> bool {
+        let Some(rx) = &self.deep_rx else {
+            return false;
+        };
+        let mut changed = false;
+        loop {
+            match rx.try_recv() {
+                Ok(path) => {
+                    self.deep_hits.insert(path);
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.deep_rx = None;
+                    self.deep_stop = None;
+                    self.deep_complete = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if changed {
+            self.deep_version = self.deep_version.wrapping_add(1);
+            self.cached_key = None;
+        }
+        changed
+    }
+
+    fn deep_search_running(&self) -> bool {
+        self.deep_rx.is_some()
     }
 
     /// Return cached filtered session indexes, recomputing only when the
@@ -1196,8 +1334,11 @@ impl ResumePicker {
         all: &[ResumableSession],
         index_version: u64,
     ) -> &'a [usize] {
-        let cache_hit = self.cached_key.as_ref().is_some_and(|(v, f, q)| {
-            *v == index_version && *f == self.source_filter && q == &self.query
+        let cache_hit = self.cached_key.as_ref().is_some_and(|(v, f, q, d)| {
+            *v == index_version
+                && *f == self.source_filter
+                && q == &self.query
+                && *d == self.deep_version
         });
         if !cache_hit {
             let src_filter = self.active_source_filter();
@@ -1214,15 +1355,21 @@ impl ResumePicker {
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| src_filter.is_none_or(|f| &s.source == f))
-                    .filter_map(|(i, s)| {
-                        let hay = format!("{} {}", s.full_label(), s.title);
-                        fuzzy_score(q, &hay).map(|score| (score, i))
-                    })
+                    .filter_map(|(i, s)| self.match_score(q, s).map(|score| (score, i)))
                     .collect();
+                // Stable sort keeps newest-first order inside each score band.
                 scored.sort_by_key(|a| std::cmp::Reverse(a.0));
                 self.cached_indices = scored.into_iter().map(|(_, i)| i).collect();
             }
-            self.cached_key = Some((index_version, self.source_filter, self.query.clone()));
+            self.cached_key = Some((
+                index_version,
+                self.source_filter,
+                self.query.clone(),
+                self.deep_version,
+            ));
+            if self.selected >= self.cached_indices.len() {
+                self.selected = self.cached_indices.len().saturating_sub(1);
+            }
         }
         &self.cached_indices
     }
@@ -1351,8 +1498,7 @@ impl ResumePicker {
                 if q.is_empty() {
                     Some((0, s))
                 } else {
-                    let hay = format!("{} {}", s.full_label(), s.title);
-                    fuzzy_score(q, &hay).map(|score| (score, s))
+                    self.match_score(q, s).map(|score| (score, s))
                 }
             })
             .collect();
@@ -1392,8 +1538,7 @@ impl From<&RoleBinding> for team_config::TeamMember {
         Self {
             harness: binding.harness.clone(),
             model: binding.model.clone(),
-            model_tier: (!binding.model_tier.trim().is_empty())
-                .then(|| binding.model_tier.clone()),
+            model_tier: (!binding.model_tier.trim().is_empty()).then(|| binding.model_tier.clone()),
             provider: binding.provider.clone(),
         }
     }
@@ -1453,9 +1598,13 @@ impl TeamSlot {
 
     fn description(self) -> &'static str {
         match self {
-            TeamSlot::Supervisor => "read-only; plans, dispatches & synthesizes (active model in orchestrator role)",
+            TeamSlot::Supervisor => {
+                "read-only; plans, dispatches & synthesizes (active model in orchestrator role)"
+            }
             TeamSlot::Implementer => "writes code & runs tests when dispatched by the supervisor",
-            TeamSlot::Reviewer => "adversarial audit & repro when dispatched (read-only, barricaded verdict)",
+            TeamSlot::Reviewer => {
+                "adversarial audit & repro when dispatched (read-only, barricaded verdict)"
+            }
         }
     }
 }
@@ -1538,16 +1687,16 @@ impl OrchestratorTeam {
     }
 }
 
-fn load_keymap(dir: &Path) -> (Keymap, Option<PathBuf>, Vec<String>) {    if cfg!(test) {
+fn load_keymap(dir: &Path) -> (Keymap, Option<PathBuf>, Vec<String>) {
+    if cfg!(test) {
         return (Keymap::defaults(), None, Vec::new());
     }
     match keys::load(dir) {
         Ok(load) => {
             let mut warnings = load.keymap.warnings.clone();
             if load.workspace_ignored_untrusted {
-                warnings.push(
-                    "workspace keybindings ignored until this workspace is trusted".into(),
-                );
+                warnings
+                    .push("workspace keybindings ignored until this workspace is trusted".into());
             }
             (load.keymap, load.source, warnings)
         }
@@ -1589,7 +1738,8 @@ fn binding_event(key: &KeyEvent) -> Option<BindingKey> {
     })
 }
 
-fn team_config_from_state(team: &OrchestratorTeam) -> team_config::TeamConfig {    team_config::TeamConfig {
+fn team_config_from_state(team: &OrchestratorTeam) -> team_config::TeamConfig {
+    team_config::TeamConfig {
         supervisor: team.supervisor.as_ref().map(Into::into),
         implementer: team.implementer.as_ref().map(Into::into),
         reviewer: team.reviewer.as_ref().map(Into::into),
@@ -1816,7 +1966,12 @@ impl TuiPrefs {
         std::env::var("HOME")
             .ok()
             .filter(|h| !h.trim().is_empty())
-            .map(|h| PathBuf::from(h).join(".config").join("morpheus").join("prefs.json"))
+            .map(|h| {
+                PathBuf::from(h)
+                    .join(".config")
+                    .join("morpheus")
+                    .join("prefs.json")
+            })
     }
 
     fn load() -> Self {
@@ -1960,10 +2115,7 @@ mod draft_tests {
 
     #[test]
     fn draft_keys_are_workspace_scoped() {
-        assert_eq!(
-            draft_key(Path::new("/a/repo"), "main"),
-            "/a/repo::main"
-        );
+        assert_eq!(draft_key(Path::new("/a/repo"), "main"), "/a/repo::main");
         assert_ne!(
             draft_key(Path::new("/a/repo"), "main"),
             draft_key(Path::new("/b/repo"), "main")
@@ -2256,7 +2408,9 @@ fn load_prompt_history_from(path: &std::path::Path) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        let parsed = serde_json::from_str::<String>(trimmed).ok().unwrap_or_else(|| trimmed.to_string());
+        let parsed = serde_json::from_str::<String>(trimmed)
+            .ok()
+            .unwrap_or_else(|| trimmed.to_string());
         if !parsed.trim().is_empty() && out.last().map(String::as_str) != Some(parsed.as_str()) {
             out.push(parsed);
         }
@@ -2526,10 +2680,7 @@ impl TuiState {
     ) -> Result<Self, CliError> {
         let prefs = TuiPrefs::load();
 
-        let requested_theme = app
-            .tui_theme_name
-            .as_deref()
-            .or(prefs.theme.as_deref());
+        let requested_theme = app.tui_theme_name.as_deref().or(prefs.theme.as_deref());
         let palette = TuiPalette::resolve(&app.dir, requested_theme)
             .unwrap_or_else(|_| TuiPalette::morpheus());
 
@@ -2543,22 +2694,12 @@ impl TuiState {
             .map(|p| p.role.clone())
             .unwrap_or_else(|| "free".to_string());
         let role = role
-            .or_else(|| {
-                prefs
-                    .role
-                    .clone()
-                    .filter(|r| engine.profile(r).is_ok())
-            })
+            .or_else(|| prefs.role.clone().filter(|r| engine.profile(r).is_ok()))
             .unwrap_or(default_role);
         let profile = engine.profile(&role)?.clone();
 
         let resolved_harness = harness
-            .or_else(|| {
-                prefs
-                    .harness
-                    .clone()
-                    .filter(|h| adapter_for(h).is_ok())
-            })
+            .or_else(|| prefs.harness.clone().filter(|h| adapter_for(h).is_ok()))
             .unwrap_or_else(|| profile.harness.clone());
         let spec = adapter_for(&resolved_harness)?;
         let mark = engine.latest_mark_state()?;
@@ -2579,24 +2720,22 @@ impl TuiState {
         let base_url = base_url.or_else(|| prefs.base_url.clone());
         let api_key_env = prefs.api_key_env.clone();
         let discovery_home = std::env::var_os("HOME").map(PathBuf::from);
-        let (model, model_tier) = if let Some(saved_model) = prefs.model.clone().filter(|_| same_saved_harness) {
-            let tier = match prefs.model_tier.as_deref() {
-                Some("lower") => ModelTier::Lower,
-                Some("frontier") => ModelTier::Frontier,
-                _ => morpheus_runtime::models::resolve_model_tier(&saved_model, Some(&app.dir)),
+        let (model, model_tier) =
+            if let Some(saved_model) = prefs.model.clone().filter(|_| same_saved_harness) {
+                let tier = match prefs.model_tier.as_deref() {
+                    Some("lower") => ModelTier::Lower,
+                    Some("frontier") => ModelTier::Frontier,
+                    _ => morpheus_runtime::models::resolve_model_tier(&saved_model, Some(&app.dir)),
+                };
+                (saved_model, tier)
+            } else if let Some(discovered) =
+                default_model_with(spec.name, Some(&app.dir), discovery_home.as_deref(), false)
+            {
+                (discovered.id, discovered.tier)
+            } else {
+                let tier = profile.model_tier();
+                (profile.model.clone(), tier)
             };
-            (saved_model, tier)
-        } else if let Some(discovered) = default_model_with(
-            spec.name,
-            Some(&app.dir),
-            discovery_home.as_deref(),
-            false,
-        ) {
-            (discovered.id, discovered.tier)
-        } else {
-            let tier = profile.model_tier();
-            (profile.model.clone(), tier)
-        };
         let freehand_override = prefs.freehand.map(|on| {
             if on {
                 FreehandMode::On
@@ -2841,7 +2980,8 @@ impl TuiState {
         Ok(state)
     }
 
-    fn open_engine(&self) -> Result<MorpheusEngine, CliError> {        Ok(MorpheusEngine::open_with_profile(
+    fn open_engine(&self) -> Result<MorpheusEngine, CliError> {
+        Ok(MorpheusEngine::open_with_profile(
             &self.dir,
             &self.state_dir,
             &self.memory_profile,
@@ -2891,8 +3031,7 @@ impl TuiState {
     /// `dispatch` tool) instead of silently inheriting the previous role.
     fn apply_profile_default(&mut self, profile: &RoleProfile) {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let picked =
-            default_model_with(&profile.harness, Some(&self.dir), home.as_deref(), false);
+        let picked = default_model_with(&profile.harness, Some(&self.dir), home.as_deref(), false);
         let model = picked
             .as_ref()
             .map(|model| model.id.clone())
@@ -3041,12 +3180,8 @@ impl TuiState {
                         snap.chain_ok = false;
                         let rows = engine.ledger().rows().unwrap_or_default();
                         snap.row_count = rows.len();
-                        snap.recent_rows = rows
-                            .iter()
-                            .rev()
-                            .take(6)
-                            .map(|r| (r.seq, r.kind))
-                            .collect();
+                        snap.recent_rows =
+                            rows.iter().rev().take(6).map(|r| (r.seq, r.kind)).collect();
                     }
                 }
                 snap.models = model_catalog.models_for_harness(&harness);
@@ -3495,9 +3630,8 @@ impl TuiState {
             return;
         }
 
-        self.role_toast = Some(
-            "nothing to force-send · type a message and press Ctrl+S or Alt+Enter".into(),
-        );
+        self.role_toast =
+            Some("nothing to force-send · type a message and press Ctrl+S or Alt+Enter".into());
     }
 
     fn push_system(&mut self, title: impl Into<String>, body: impl Into<String>, tone: SystemTone) {
@@ -3585,7 +3719,8 @@ impl TuiState {
                 return;
             }
         }
-        self.role_toast = Some("clipboard is empty (copy an image or text, or drag an image file)".into());
+        self.role_toast =
+            Some("clipboard is empty (copy an image or text, or drag an image file)".into());
     }
 
     fn attach_image_bytes(&mut self, media_type: String, bytes: Vec<u8>, path: PathBuf) {
@@ -3818,7 +3953,8 @@ impl TuiState {
             || self.settings_modal.is_some()
     }
 
-    fn binding_context(&self) -> KeyContext {        KeyContext {
+    fn binding_context(&self) -> KeyContext {
+        KeyContext {
             modal_open: self.any_modal_open(),
             busy: self.is_busy(),
             dry_run: self.dry_run,
@@ -3979,7 +4115,11 @@ impl TuiState {
             Ok(load) => {
                 self.orchestrator_team = state_team_from_config(&load.config);
                 self.team_ignored_untrusted = load.workspace_ignored_untrusted;
-                self.push_system("orchestrator team", "team.toml reloaded", SystemTone::Accent);
+                self.push_system(
+                    "orchestrator team",
+                    "team.toml reloaded",
+                    SystemTone::Accent,
+                );
             }
             Err(error) => {
                 self.push_system(
@@ -4006,9 +4146,7 @@ impl TuiState {
             PermissionPosture::Reject => {
                 "permission: reject (read-only · approvals refused)".into()
             }
-            PermissionPosture::Ask => {
-                "permission: ask (approval cards; CLIs fail closed)".into()
-            }
+            PermissionPosture::Ask => "permission: ask (approval cards; CLIs fail closed)".into(),
             PermissionPosture::Allow => {
                 "permission: allow (YOLO · auto-approves tools · still asks questions)".into()
             }
@@ -4058,9 +4196,7 @@ impl TuiState {
         let candidates: Vec<&'static str> = all_harness_specs()
             .into_iter()
             .filter(|h| {
-                h.name != "hashmal-py"
-                    && h.name != failed_harness
-                    && harness_is_available(h.name)
+                h.name != "hashmal-py" && h.name != failed_harness && harness_is_available(h.name)
             })
             .map(|h| h.name)
             .collect();
@@ -4090,7 +4226,9 @@ impl TuiState {
         self.record_current_role_binding();
         self.save_prefs();
         self.prewarm_acp();
-        let switch_note = if login_command_for_harness(failed_harness, self.provider.as_deref()).is_some() {
+        let switch_note = if login_command_for_harness(failed_harness, self.provider.as_deref())
+            .is_some()
+        {
             format!(" · or run /login {failed_harness} if you have another account to switch to")
         } else {
             String::new()
@@ -4122,11 +4260,8 @@ impl TuiState {
                 false
             }
             HarnessFailure::Quota => {
-                self.auth_hub.probe_one(
-                    harness,
-                    self.provider.clone(),
-                    self.dir.clone(),
-                );
+                self.auth_hub
+                    .probe_one(harness, self.provider.clone(), self.dir.clone());
                 if self.try_quota_failover(harness) {
                     return true;
                 }
@@ -4195,8 +4330,8 @@ impl TuiState {
             }
             if harness != "reasonix" && !model.is_empty() && model != "default" {
                 if let Some(lvl) = effort.as_deref() {
-                    let _ = session.set_model(&format!("{model}-{lvl}"))
-                        || session.set_model(&model);
+                    let _ =
+                        session.set_model(&format!("{model}-{lvl}")) || session.set_model(&model);
                 } else {
                     let _ = session.set_model(&model);
                 }
@@ -4225,7 +4360,11 @@ impl TuiState {
         });
     }
 
-    fn build_full_context_dump(&self, from_harness: &str, to_harness: &str) -> Option<(String, usize)> {
+    fn build_full_context_dump(
+        &self,
+        from_harness: &str,
+        to_harness: &str,
+    ) -> Option<(String, usize)> {
         build_full_context_dump_from_entries(&self.entries, from_harness, to_harness)
     }
 
@@ -4301,9 +4440,7 @@ impl TuiState {
         let rest = &self.input[self.cursor..];
         let leading = rest.len() - rest.trim_start().len();
         let word = rest.trim_start();
-        let word_len = word
-            .find(char::is_whitespace)
-            .unwrap_or(word.len());
+        let word_len = word.find(char::is_whitespace).unwrap_or(word.len());
         let mut cut = self.cursor + leading + word_len;
         // Collapse the separator so word-forward leaves no double space.
         if self.input[cut..]
@@ -4583,7 +4720,8 @@ impl TuiState {
 
     fn open_auth_modal(&mut self) {
         self.auth_modal = Some(AuthModal::open_for(&self.harness));
-        self.auth_hub.probe_all(self.provider.clone(), self.dir.clone());
+        self.auth_hub
+            .probe_all(self.provider.clone(), self.dir.clone());
     }
 
     fn open_team_modal(&mut self) {
@@ -4759,11 +4897,8 @@ impl TuiState {
                     if let Some(next) = follow_up_login {
                         follow_ups.push(next);
                     } else {
-                        self.auth_hub.probe_one(
-                            &harness,
-                            self.provider.clone(),
-                            self.dir.clone(),
-                        );
+                        self.auth_hub
+                            .probe_one(&harness, self.provider.clone(), self.dir.clone());
                         self.model_catalog.refresh();
                         self.role_toast = Some(message);
                     }
@@ -4812,12 +4947,7 @@ impl TuiState {
             .unwrap_or_else(|| "anthropic".to_string())
     }
 
-    fn trigger_auth_login(
-        &mut self,
-        harness: &str,
-        pi_provider: Option<&str>,
-        reopen_modal: bool,
-    ) {
+    fn trigger_auth_login(&mut self, harness: &str, pi_provider: Option<&str>, reopen_modal: bool) {
         if harness == "morpheus" {
             let mut modal = self
                 .auth_modal
@@ -4840,7 +4970,8 @@ impl TuiState {
         } else {
             self.provider.clone()
         };
-        let Some((program, args)) = login_command_for_harness(harness, resolved_prov.as_deref()) else {
+        let Some((program, args)) = login_command_for_harness(harness, resolved_prov.as_deref())
+        else {
             let msg = format!(
                 "no interactive login for '{harness}' · configure API keys in env or run /provider"
             );
@@ -4930,14 +5061,12 @@ impl TuiState {
             return dirty;
         };
 
-        let Some(login) = self
-            .auth_modal
-            .as_mut()
-            .and_then(|m| m.active_login.take())
-        else {
+        let Some(login) = self.auth_modal.as_mut().and_then(|m| m.active_login.take()) else {
             return dirty;
         };
-        let snap = login.session.snapshot(self.palette.text, self.palette.surface_alt);
+        let snap = login
+            .session
+            .snapshot(self.palette.text, self.palette.surface_alt);
         let ok = exit_code == Some(0);
         let msg = if ok {
             format!("signed into {} (`{}`)", login.harness, login.command_label)
@@ -4959,11 +5088,8 @@ impl TuiState {
         }
         self.model_catalog.refresh();
         self.auth_hub.startup_notified = false;
-        self.auth_hub.probe_one(
-            &login.harness,
-            self.provider.clone(),
-            self.dir.clone(),
-        );
+        self.auth_hub
+            .probe_one(&login.harness, self.provider.clone(), self.dir.clone());
         if login.harness == self.harness && ok {
             self.prewarm_acp();
         }
@@ -4982,11 +5108,7 @@ impl TuiState {
     }
 
     fn cancel_active_auth_login(&mut self) {
-        let Some(mut login) = self
-            .auth_modal
-            .as_mut()
-            .and_then(|m| m.active_login.take())
-        else {
+        let Some(mut login) = self.auth_modal.as_mut().and_then(|m| m.active_login.take()) else {
             return;
         };
         login.session.cancel();
@@ -5106,7 +5228,11 @@ impl TuiState {
                 action,
                 ok,
                 message,
-                follow_up_login: if ok || follow_up_login { follow_up } else { None },
+                follow_up_login: if ok || follow_up_login {
+                    follow_up
+                } else {
+                    None
+                },
             });
         });
     }
@@ -5161,7 +5287,8 @@ impl TuiState {
                                 remaining_fuel,
                             } => {
                                 self.fuel = remaining_fuel;
-                                self.live_status = Some(format!("turn {turn} · fuel {remaining_fuel}"));
+                                self.live_status =
+                                    Some(format!("turn {turn} · fuel {remaining_fuel}"));
                             }
                             BuiltinEvent::ToolCall {
                                 tool, arguments, ..
@@ -5188,7 +5315,9 @@ impl TuiState {
                                     .live_tools
                                     .iter()
                                     .rposition(|t| t.tool == tool && t.running)
-                                    .or_else(|| self.live_tools.iter().rposition(|t| t.tool == tool));
+                                    .or_else(|| {
+                                        self.live_tools.iter().rposition(|t| t.tool == tool)
+                                    });
                                 if let Some(idx) = target_idx {
                                     let last = &mut self.live_tools[idx];
                                     last.running = false;
@@ -5202,12 +5331,10 @@ impl TuiState {
                                 if self.live_text.is_empty() {
                                     reap_stale_running_tools(&mut self.live_tools);
                                 }
-                                self.live_stream_chars = self
-                                    .live_stream_chars
-                                    .saturating_add(text.chars().count());
+                                self.live_stream_chars =
+                                    self.live_stream_chars.saturating_add(text.chars().count());
                                 self.live_text.push_str(&text);
-                                self.live_text_version =
-                                    self.live_text_version.wrapping_add(1);
+                                self.live_text_version = self.live_text_version.wrapping_add(1);
                                 self.live_phase_thought = false;
                                 self.live_last_event_at = Some(Instant::now());
                                 self.live_status = Some("streaming".into());
@@ -5379,10 +5506,15 @@ impl TuiState {
                     if let Some(f) = next_fuel {
                         self.fuel = f;
                     }
-                    let footer_failed = footer.starts_with("exit ") || footer.starts_with("terminated");
+                    let footer_failed =
+                        footer.starts_with("exit ") || footer.starts_with("terminated");
                     let check_text = text.clone();
                     let check_harness = harness.clone();
-                    let final_tools = if tools.is_empty() { streamed_tools } else { tools };
+                    let final_tools = if tools.is_empty() {
+                        streamed_tools
+                    } else {
+                        tools
+                    };
                     let transcript_tools: Vec<ReplayToolCall> = final_tools
                         .iter()
                         .map(|t| ReplayToolCall {
@@ -5652,7 +5784,8 @@ impl TuiState {
         let target = rest.first().copied();
         match morpheus_runtime::restore_checkpoint(&self.dir, &self.tab, target) {
             Ok(outcome) => {
-                let short = &outcome.restored.commit_oid[..8.min(outcome.restored.commit_oid.len())];
+                let short =
+                    &outcome.restored.commit_oid[..8.min(outcome.restored.commit_oid.len())];
                 let mut body = format!(
                     "restored   {} ({})\nremoved    {} newer file(s)\nlabel      {}",
                     short, outcome.restored.id, outcome.files_removed, outcome.restored.label
@@ -5775,8 +5908,7 @@ impl TuiState {
                 .take(20)
                 .enumerate()
                 .map(|(index, checkpoint)| {
-                    let short =
-                        &checkpoint.commit_oid[..8.min(checkpoint.commit_oid.len())];
+                    let short = &checkpoint.commit_oid[..8.min(checkpoint.commit_oid.len())];
                     let turn = prompt_entry_for_label(&self.entries, &checkpoint.label)
                         .map(|entry| entry + 1)
                         .unwrap_or(0);
@@ -5876,7 +6008,11 @@ impl TuiState {
             }
             None => Err(format!(
                 "no {} checkpoint for turn #{} · files would desync",
-                if keep_response { "after-turn" } else { "pre-turn" },
+                if keep_response {
+                    "after-turn"
+                } else {
+                    "pre-turn"
+                },
                 user_idx + 1
             )),
         }
@@ -5902,7 +6038,8 @@ impl TuiState {
                     let lines: Vec<String> = worktrees
                         .iter()
                         .map(|w| {
-                            let w_canon = std::fs::canonicalize(&w.path).unwrap_or_else(|_| w.path.clone());
+                            let w_canon =
+                                std::fs::canonicalize(&w.path).unwrap_or_else(|_| w.path.clone());
                             let marker = if w_canon == cur { "▸ " } else { "  " };
                             let role = if w.is_main { "main" } else { "worktree" };
                             let branch = w.branch.as_deref().unwrap_or("(detached)");
@@ -5934,7 +6071,10 @@ impl TuiState {
                 match morpheus_runtime::create_worktree(&self.dir, &self.state_dir, name, base) {
                     Ok(wt) => {
                         let tab = crate::sanitize_segment(&format!("wt-{name}"), "wt");
-                        let branch = wt.branch.clone().unwrap_or_else(|| format!("morpheus/{name}"));
+                        let branch = wt
+                            .branch
+                            .clone()
+                            .unwrap_or_else(|| format!("morpheus/{name}"));
                         let path_display = wt.path.display().to_string();
                         self.switch_workspace_dir(wt.path, tab);
                         self.push_system(
@@ -5947,7 +6087,9 @@ impl TuiState {
                         );
                         self.role_toast = Some(format!("worktree {branch} active"));
                     }
-                    Err(err) => self.push_system("worktree new failed", err.to_string(), SystemTone::Error),
+                    Err(err) => {
+                        self.push_system("worktree new failed", err.to_string(), SystemTone::Error)
+                    }
                 }
             }
             "switch" | "use" | "cd" => {
@@ -5965,7 +6107,13 @@ impl TuiState {
                             "main".to_string()
                         } else {
                             crate::sanitize_segment(
-                                &format!("wt-{}", wt.path.file_name().and_then(|n| n.to_str()).unwrap_or(target)),
+                                &format!(
+                                    "wt-{}",
+                                    wt.path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(target)
+                                ),
                                 "wt",
                             )
                         };
@@ -5979,7 +6127,9 @@ impl TuiState {
                         );
                         self.role_toast = Some(format!("workspace -> {branch}"));
                     }
-                    Err(err) => self.push_system("worktree switch", err.to_string(), SystemTone::Error),
+                    Err(err) => {
+                        self.push_system("worktree switch", err.to_string(), SystemTone::Error)
+                    }
                 }
             }
             "remove" | "rm" | "delete" => {
@@ -6010,7 +6160,11 @@ impl TuiState {
                             SystemTone::Success,
                         );
                     }
-                    Err(err) => self.push_system("worktree remove failed", err.to_string(), SystemTone::Error),
+                    Err(err) => self.push_system(
+                        "worktree remove failed",
+                        err.to_string(),
+                        SystemTone::Error,
+                    ),
                 }
             }
             other => {
@@ -6058,14 +6212,22 @@ impl TuiState {
             "show" => {
                 let name = rest[1..].join(" ");
                 if name.trim().is_empty() {
-                    self.push_system("usage: /mcp show <name>", "list names with /mcp", SystemTone::Warning);
+                    self.push_system(
+                        "usage: /mcp show <name>",
+                        "list names with /mcp",
+                        SystemTone::Warning,
+                    );
                     return;
                 }
                 let registry = self.mcp_registry();
                 let Some(server) = registry.get(name.trim()) else {
                     self.push_system(
                         "unknown MCP server",
-                        format!("no server named {:?}; /mcp lists {} discovered servers", name.trim(), registry.len()),
+                        format!(
+                            "no server named {:?}; /mcp lists {} discovered servers",
+                            name.trim(),
+                            registry.len()
+                        ),
                         SystemTone::Error,
                     );
                     return;
@@ -6089,7 +6251,12 @@ impl TuiState {
                 if !server.headers.is_empty() {
                     lines.push(format!(
                         "headers    {}",
-                        server.headers.keys().cloned().collect::<Vec<_>>().join(", ")
+                        server
+                            .headers
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
                 self.push_system(
@@ -6154,11 +6321,14 @@ impl TuiState {
                         SystemTone::Warning
                     };
                     let body = if lines.is_empty() {
-                        "No enabled MCP servers returned tools. Check /mcp and /mcp show <name>.".to_string()
+                        "No enabled MCP servers returned tools. Check /mcp and /mcp show <name>."
+                            .to_string()
                     } else {
                         if lines.len() > 120 {
                             lines.truncate(120);
-                            lines.push("... (tool list truncated; /mcp tools <server> narrows it)".into());
+                            lines.push(
+                                "... (tool list truncated; /mcp tools <server> narrows it)".into(),
+                            );
                         }
                         lines.join("\n")
                     };
@@ -6175,7 +6345,11 @@ impl TuiState {
                     return;
                 };
                 let Some(tool) = rest.get(2).copied() else {
-                    self.push_system("usage: /mcp call <server> <tool> [json-args]", "missing tool name", SystemTone::Warning);
+                    self.push_system(
+                        "usage: /mcp call <server> <tool> [json-args]",
+                        "missing tool name",
+                        SystemTone::Warning,
+                    );
                     return;
                 };
                 let args = if rest.len() > 3 {
@@ -6183,17 +6357,26 @@ impl TuiState {
                 } else {
                     "{}".to_string()
                 };
-                let arguments: serde_json::Value = match serde_json::from_str::<serde_json::Value>(&args) {
-                    Ok(value) if value.is_object() => value,
-                    Ok(_) => {
-                        self.push_system("mcp call", "arguments must be a JSON object", SystemTone::Warning);
-                        return;
-                    }
-                    Err(error) => {
-                        self.push_system("mcp call", format!("invalid JSON arguments: {error}"), SystemTone::Warning);
-                        return;
-                    }
-                };
+                let arguments: serde_json::Value =
+                    match serde_json::from_str::<serde_json::Value>(&args) {
+                        Ok(value) if value.is_object() => value,
+                        Ok(_) => {
+                            self.push_system(
+                                "mcp call",
+                                "arguments must be a JSON object",
+                                SystemTone::Warning,
+                            );
+                            return;
+                        }
+                        Err(error) => {
+                            self.push_system(
+                                "mcp call",
+                                format!("invalid JSON arguments: {error}"),
+                                SystemTone::Warning,
+                            );
+                            return;
+                        }
+                    };
                 let dir = self.dir.clone();
                 let home = std::env::var_os("HOME").map(PathBuf::from);
                 let trusted = morpheus_runtime::is_workspace_trusted(&dir);
@@ -6210,11 +6393,18 @@ impl TuiState {
                         Ok(result) => {
                             let mut body = truncate_chars(&result.content, 8_000);
                             if !result.images.is_empty() {
-                                body.push_str(&format!("\n[{} image(s) returned]", result.images.len()));
+                                body.push_str(&format!(
+                                    "\n[{} image(s) returned]",
+                                    result.images.len()
+                                ));
                             }
                             (
                                 body,
-                                if result.is_error { SystemTone::Error } else { SystemTone::Success },
+                                if result.is_error {
+                                    SystemTone::Error
+                                } else {
+                                    SystemTone::Success
+                                },
                             )
                         }
                         Err(error) => (error.to_string(), SystemTone::Error),
@@ -6238,11 +6428,13 @@ impl TuiState {
                         }
                         "--transport" => {
                             index += 1;
-                            transport = rest.get(index).and_then(|value| match value.to_ascii_lowercase().as_str() {
-                                "stdio" => Some(McpTransport::Stdio),
-                                "http" | "streamable-http" => Some(McpTransport::Http),
-                                "sse" => Some(McpTransport::Sse),
-                                _ => None,
+                            transport = rest.get(index).and_then(|value| {
+                                match value.to_ascii_lowercase().as_str() {
+                                    "stdio" => Some(McpTransport::Stdio),
+                                    "http" | "streamable-http" => Some(McpTransport::Http),
+                                    "sse" => Some(McpTransport::Sse),
+                                    _ => None,
+                                }
                             });
                         }
                         "--env" | "--header" => {
@@ -6268,7 +6460,8 @@ impl TuiState {
                         }
                         "--workspace" => workspace = true,
                         "--" => {
-                            command.extend(rest[index + 1..].iter().map(|value| (*value).to_string()));
+                            command
+                                .extend(rest[index + 1..].iter().map(|value| (*value).to_string()));
                             break;
                         }
                         value if name.is_none() => name = Some(value.to_string()),
@@ -6319,7 +6512,11 @@ impl TuiState {
                     source_path: PathBuf::new(),
                 };
                 let Some(path) = self.mcp_config_path(workspace) else {
-                    self.push_system("mcp add", "cannot resolve the Morpheus config directory", SystemTone::Error);
+                    self.push_system(
+                        "mcp add",
+                        "cannot resolve the Morpheus config directory",
+                        SystemTone::Error,
+                    );
                     return;
                 };
                 let mut config = match McpConfigFile::load(&path) {
@@ -6336,11 +6533,15 @@ impl TuiState {
                         morpheus_runtime::clear_mcp_disk_cache();
                         let mut body = format!("saved to {}", path.display());
                         if workspace && !morpheus_runtime::is_workspace_trusted(&self.dir) {
-                            body.push_str("\nworkspace is not trusted; run `morpheus trust` before it loads");
+                            body.push_str(
+                                "\nworkspace is not trusted; run `morpheus trust` before it loads",
+                            );
                         }
                         self.push_system(format!("mcp · {name}"), body, SystemTone::Success);
                     }
-                    Err(error) => self.push_system("mcp add failed", error.to_string(), SystemTone::Error),
+                    Err(error) => {
+                        self.push_system("mcp add failed", error.to_string(), SystemTone::Error)
+                    }
                 }
             }
             "remove" | "import" | "enable" | "disable" | "reload" => {
@@ -6373,7 +6574,11 @@ impl TuiState {
                         return;
                     };
                     let Some(path) = self.mcp_config_path(workspace) else {
-                        self.push_system("mcp import", "cannot resolve the Morpheus config directory", SystemTone::Error);
+                        self.push_system(
+                            "mcp import",
+                            "cannot resolve the Morpheus config directory",
+                            SystemTone::Error,
+                        );
                         return;
                     };
                     let mut config = match McpConfigFile::load(&path) {
@@ -6394,12 +6599,20 @@ impl TuiState {
                             }
                             self.push_system("mcp · imported", body, SystemTone::Success);
                         }
-                        Err(error) => self.push_system("mcp import failed", error.to_string(), SystemTone::Error),
+                        Err(error) => self.push_system(
+                            "mcp import failed",
+                            error.to_string(),
+                            SystemTone::Error,
+                        ),
                     }
                     return;
                 }
                 let Some(path) = self.mcp_config_path(workspace) else {
-                    self.push_system("mcp", "cannot resolve the Morpheus config directory", SystemTone::Error);
+                    self.push_system(
+                        "mcp",
+                        "cannot resolve the Morpheus config directory",
+                        SystemTone::Error,
+                    );
                     return;
                 };
                 let mut config = match McpConfigFile::load(&path) {
@@ -6443,7 +6656,9 @@ impl TuiState {
                             SystemTone::Success,
                         );
                     }
-                    Err(error) => self.push_system("mcp update failed", error.to_string(), SystemTone::Error),
+                    Err(error) => {
+                        self.push_system("mcp update failed", error.to_string(), SystemTone::Error)
+                    }
                 }
             }
             "help" | "?" => {
@@ -6533,7 +6748,10 @@ impl TuiState {
                 self.load_draft_for_current_tab();
                 self.push_system(
                     "forked session",
-                    format!("{old_tab} -> {}{dump_note}\nUse /tree to switch back anytime.", self.tab),
+                    format!(
+                        "{old_tab} -> {}{dump_note}\nUse /tree to switch back anytime.",
+                        self.tab
+                    ),
                     SystemTone::Success,
                 );
             }
@@ -6614,7 +6832,11 @@ impl TuiState {
                     let list: Vec<String> = profiles
                         .iter()
                         .map(|name| {
-                            let marker = if name == &self.memory_profile { "▸ " } else { "  " };
+                            let marker = if name == &self.memory_profile {
+                                "▸ "
+                            } else {
+                                "  "
+                            };
                             let path = memory_profile_dir(name, &self.dir);
                             format!("{marker}{name:<18} {}", path.display())
                         })
@@ -6716,25 +6938,41 @@ impl TuiState {
                             self.orchestrator_team.supervisor = None;
                             self.persist_team();
                             self.save_prefs();
-                            self.push_system("orchestrator team", "cleared supervisor slot", SystemTone::Success);
+                            self.push_system(
+                                "orchestrator team",
+                                "cleared supervisor slot",
+                                SystemTone::Success,
+                            );
                         }
                         Some("implementer") => {
                             self.orchestrator_team.implementer = None;
                             self.persist_team();
                             self.save_prefs();
-                            self.push_system("orchestrator team", "cleared implementer slot", SystemTone::Success);
+                            self.push_system(
+                                "orchestrator team",
+                                "cleared implementer slot",
+                                SystemTone::Success,
+                            );
                         }
                         Some("reviewer") => {
                             self.orchestrator_team.reviewer = None;
                             self.persist_team();
                             self.save_prefs();
-                            self.push_system("orchestrator team", "cleared reviewer slot", SystemTone::Success);
+                            self.push_system(
+                                "orchestrator team",
+                                "cleared reviewer slot",
+                                SystemTone::Success,
+                            );
                         }
                         None | Some("all") => {
                             self.orchestrator_team = OrchestratorTeam::default();
                             self.persist_team();
                             self.save_prefs();
-                            self.push_system("orchestrator team", "cleared all team slots", SystemTone::Success);
+                            self.push_system(
+                                "orchestrator team",
+                                "cleared all team slots",
+                                SystemTone::Success,
+                            );
                         }
                         Some(other) => {
                             self.push_system(
@@ -6780,7 +7018,11 @@ impl TuiState {
                         return;
                     };
                     let Ok(spec) = adapter_for(h) else {
-                        self.push_system("team", format!("unknown harness '{h}'"), SystemTone::Error);
+                        self.push_system(
+                            "team",
+                            format!("unknown harness '{h}'"),
+                            SystemTone::Error,
+                        );
                         return;
                     };
                     let tier = morpheus_runtime::models::resolve_model_tier(m, Some(&self.dir));
@@ -6830,11 +7072,9 @@ impl TuiState {
                     match registry.get(name.trim()) {
                         Some(skill) => {
                             let label = format!("{} · {}", skill.name, skill.source);
-                            self.pending_skill =
-                                Some((skill.name.clone(), skill.prompt_block()));
-                            self.role_toast = Some(format!(
-                                "skill queued for next prompt: {label}"
-                            ));
+                            self.pending_skill = Some((skill.name.clone(), skill.prompt_block()));
+                            self.role_toast =
+                                Some(format!("skill queued for next prompt: {label}"));
                         }
                         None => self.push_system(
                             "unknown skill",
@@ -6903,7 +7143,10 @@ impl TuiState {
                         .map(|(name, desc, src)| format!("{name:<28} [{src}]  {desc}"))
                         .collect();
                     if filtered.len() > 30 {
-                        lines.push(format!("... and {} more (filter with /skills <query>)", filtered.len() - 30));
+                        lines.push(format!(
+                            "... and {} more (filter with /skills <query>)",
+                            filtered.len() - 30
+                        ));
                     }
                     self.push_system(
                         format!("skills ({})", filtered.len()),
@@ -6951,7 +7194,11 @@ impl TuiState {
                     self.push_system(
                         format!("project rules ({})", files.len()),
                         lines.join("\n"),
-                        if trusted { SystemTone::Success } else { SystemTone::Warning },
+                        if trusted {
+                            SystemTone::Success
+                        } else {
+                            SystemTone::Warning
+                        },
                     );
                 }
             }
@@ -6977,7 +7224,11 @@ impl TuiState {
                     _ => None,
                 });
                 let Some(text) = last_reply else {
-                    self.push_system("copy", "no assistant reply to copy yet", SystemTone::Warning);
+                    self.push_system(
+                        "copy",
+                        "no assistant reply to copy yet",
+                        SystemTone::Warning,
+                    );
                     return;
                 };
                 let chars = text.chars().count();
@@ -7026,9 +7277,18 @@ impl TuiState {
                     self.dir.join(format!("morpheus-{}.md", self.tab))
                 } else {
                     let p = PathBuf::from(rest.join(" "));
-                    if p.is_absolute() { p } else { self.dir.join(p) }
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        self.dir.join(p)
+                    }
                 };
-                let md = export_transcript_markdown(&self.tab, &self.harness, &self.model, &self.entries);
+                let md = export_transcript_markdown(
+                    &self.tab,
+                    &self.harness,
+                    &self.model,
+                    &self.entries,
+                );
                 match std::fs::write(&target, md) {
                     Ok(()) => {
                         self.push_system(
@@ -7067,7 +7327,11 @@ impl TuiState {
                 let Some((compacted, turns, before_chars)) =
                     build_compacted_context(&self.entries, &self.harness, &focus)
                 else {
-                    self.push_system("compact", "no conversation turns to compact yet", SystemTone::Warning);
+                    self.push_system(
+                        "compact",
+                        "no conversation turns to compact yet",
+                        SystemTone::Warning,
+                    );
                     return;
                 };
                 let after_chars = compacted.len();
@@ -7101,26 +7365,36 @@ impl TuiState {
                     "reloaded profiles, theme, and model catalog".into()
                 });
             }
-            "auth" => {
-                match rest.first().copied() {
-                    Some("login") => {
-                        let target = rest.get(1).copied().unwrap_or(self.harness.as_str()).to_string();
-                        let pi_prov = rest.get(2).copied().map(str::to_string);
-                        self.trigger_auth_login(&target, pi_prov.as_deref(), false);
-                    }
-                    Some("logout") => {
-                        let target = rest.get(1).copied().unwrap_or(self.harness.as_str()).to_string();
-                        let pi_prov = rest.get(2).copied().map(str::to_string);
-                        self.trigger_auth_logout(&target, pi_prov.as_deref(), false, false);
-                    }
-                    Some("switch") => {
-                        let target = rest.get(1).copied().unwrap_or(self.harness.as_str()).to_string();
-                        let pi_prov = rest.get(2).copied().map(str::to_string);
-                        self.trigger_auth_logout(&target, pi_prov.as_deref(), true, true);
-                    }
-                    _ => self.open_auth_modal(),
+            "auth" => match rest.first().copied() {
+                Some("login") => {
+                    let target = rest
+                        .get(1)
+                        .copied()
+                        .unwrap_or(self.harness.as_str())
+                        .to_string();
+                    let pi_prov = rest.get(2).copied().map(str::to_string);
+                    self.trigger_auth_login(&target, pi_prov.as_deref(), false);
                 }
-            }
+                Some("logout") => {
+                    let target = rest
+                        .get(1)
+                        .copied()
+                        .unwrap_or(self.harness.as_str())
+                        .to_string();
+                    let pi_prov = rest.get(2).copied().map(str::to_string);
+                    self.trigger_auth_logout(&target, pi_prov.as_deref(), false, false);
+                }
+                Some("switch") => {
+                    let target = rest
+                        .get(1)
+                        .copied()
+                        .unwrap_or(self.harness.as_str())
+                        .to_string();
+                    let pi_prov = rest.get(2).copied().map(str::to_string);
+                    self.trigger_auth_logout(&target, pi_prov.as_deref(), true, true);
+                }
+                _ => self.open_auth_modal(),
+            },
             "login" => {
                 if rest.is_empty() {
                     self.open_auth_modal();
@@ -7140,7 +7414,11 @@ impl TuiState {
                 }
             }
             "switch-account" | "switch_account" | "account" => {
-                let target = rest.first().copied().unwrap_or(self.harness.as_str()).to_string();
+                let target = rest
+                    .first()
+                    .copied()
+                    .unwrap_or(self.harness.as_str())
+                    .to_string();
                 let pi_prov = rest.get(1).copied().map(str::to_string);
                 self.trigger_auth_logout(&target, pi_prov.as_deref(), true, true);
             }
@@ -7174,7 +7452,8 @@ impl TuiState {
                 if !trimmed.is_empty() {
                     if self.is_busy() {
                         self.cancel_active_turn(true, "steered");
-                        self.role_toast = Some("interrupted active turn · force-sent message".into());
+                        self.role_toast =
+                            Some("interrupted active turn · force-sent message".into());
                     }
                     self.failover_used_for_turn = false;
                     self.dispatch_prompt(trimmed.to_string());
@@ -7234,10 +7513,10 @@ impl TuiState {
                 let picker = ModelPicker::open_from(&self.model_catalog, query.clone());
                 if !query.is_empty() {
                     let matches = picker.filtered();
-                    if let Some(exact) = matches
-                        .iter()
-                        .find(|m| m.full_label().eq_ignore_ascii_case(&query) || m.model_id.eq_ignore_ascii_case(&query))
-                    {
+                    if let Some(exact) = matches.iter().find(|m| {
+                        m.full_label().eq_ignore_ascii_case(&query)
+                            || m.model_id.eq_ignore_ascii_case(&query)
+                    }) {
                         let choice = ModelChoice {
                             harness: exact.harness.clone(),
                             adapter_tier: exact.adapter_tier,
@@ -7280,7 +7559,10 @@ impl TuiState {
                     self.push_system("usage", "/role <role>", SystemTone::Warning);
                     return;
                 };
-                match self.open_engine().and_then(|e| Ok(e.profile(role)?.clone())) {
+                match self
+                    .open_engine()
+                    .and_then(|e| Ok(e.profile(role)?.clone()))
+                {
                     Ok(profile) => {
                         self.role = profile.role.clone();
                         self.fuel = profile.max_fuel;
@@ -7359,13 +7641,16 @@ impl TuiState {
                     if !matches!(transport.as_str(), "acp" | "cli" | "wire") {
                         self.push_system(
                             "harness add",
-                            format!("unsupported transport '{transport}' (expected acp, cli, or wire)"),
+                            format!(
+                                "unsupported transport '{transport}' (expected acp, cli, or wire)"
+                            ),
                             SystemTone::Error,
                         );
                         return;
                     }
                     let program = rest[3].to_string();
-                    let prefix_args: Vec<String> = rest[4..].iter().map(|s| (*s).to_string()).collect();
+                    let prefix_args: Vec<String> =
+                        rest[4..].iter().map(|s| (*s).to_string()).collect();
                     let manifest = HarnessManifest {
                         name: name.clone(),
                         aliases: Vec::new(),
@@ -7396,7 +7681,9 @@ impl TuiState {
                                 SystemTone::Success,
                             );
                         }
-                        Err(err) => self.push_system("harness add", err.to_string(), SystemTone::Error),
+                        Err(err) => {
+                            self.push_system("harness add", err.to_string(), SystemTone::Error)
+                        }
                     }
                     return;
                 }
@@ -7415,7 +7702,11 @@ impl TuiState {
                     return;
                 };
                 let Ok(spec) = adapter_for(target) else {
-                    self.push_system("swap", format!("unknown harness '{target}'"), SystemTone::Error);
+                    self.push_system(
+                        "swap",
+                        format!("unknown harness '{target}'"),
+                        SystemTone::Error,
+                    );
                     return;
                 };
                 let from = self.harness.clone();
@@ -7432,13 +7723,17 @@ impl TuiState {
                             self.open_engine()
                                 .ok()
                                 .and_then(|e| e.memory().put_receipt(dump.as_bytes()).ok())
-                                .map(|h| format!(" · archived sha256:{}", theme::short_hash(&h.sha256)))
+                                .map(|h| {
+                                    format!(" · archived sha256:{}", theme::short_hash(&h.sha256))
+                                })
                                 .unwrap_or_default()
                         } else {
                             String::new()
                         };
                         self.resumed_context = Some(dump);
-                        format!("\nnaked   full context queued ({turns} turns verbatim{receipt_note})")
+                        format!(
+                            "\nnaked   full context queued ({turns} turns verbatim{receipt_note})"
+                        )
                     } else {
                         String::new()
                     }
@@ -7492,7 +7787,10 @@ impl TuiState {
                     _ => {
                         self.push_system(
                             "usage",
-                            format!("/thinking [{}] (or bare /thinking to cycle)", LEVELS.join("|")),
+                            format!(
+                                "/thinking [{}] (or bare /thinking to cycle)",
+                                LEVELS.join("|")
+                            ),
                             SystemTone::Warning,
                         );
                         return;
@@ -7709,7 +8007,10 @@ impl TuiState {
                 }
             }
             "ledger" => {
-                let n = rest.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(10);
+                let n = rest
+                    .first()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(10);
                 if let Ok(engine) = self.open_engine() {
                     let rows = engine.ledger().rows().unwrap_or_default();
                     let tail: Vec<String> = rows
@@ -7759,7 +8060,8 @@ impl TuiState {
                                     .collect::<Vec<_>>()
                                     .join("\n")
                             }
-                            _ => "no Mark-promoted cards yet · run `morpheus verify` to create one".into(),
+                            _ => "no Mark-promoted cards yet · run `morpheus verify` to create one"
+                                .into(),
                         }
                     } else {
                         match engine.memory().search_cards(&query, 20) {
@@ -7791,11 +8093,9 @@ impl TuiState {
                             ),
                             SystemTone::Success,
                         ),
-                        Err(error) => self.push_system(
-                            "learn failed",
-                            error.to_string(),
-                            SystemTone::Error,
-                        ),
+                        Err(error) => {
+                            self.push_system("learn failed", error.to_string(), SystemTone::Error)
+                        }
                     }
                     return;
                 }
@@ -7813,9 +8113,7 @@ impl TuiState {
                         &tab,
                     ) {
                         Ok(engine) => engine,
-                        Err(error) => {
-                            return (format!("learn failed: {error}"), SystemTone::Error)
-                        }
+                        Err(error) => return (format!("learn failed: {error}"), SystemTone::Error),
                     };
                     match crate::learn::learn(&engine, &request) {
                         Ok(outcome) => {
@@ -7863,7 +8161,11 @@ impl TuiState {
                                     card.slug,
                                     card.origin,
                                     commands::single_line(&card.summary),
-                                    if card.pending_echo { "  · next turn" } else { "" }
+                                    if card.pending_echo {
+                                        "  · next turn"
+                                    } else {
+                                        ""
+                                    }
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -7918,14 +8220,18 @@ impl TuiState {
                         .rows()
                         .unwrap_or_default()
                         .into_iter()
-                        .filter(|r| matches!(r.kind, RowKind::MarkRecorded | RowKind::VerificationFailed))
+                        .filter(|r| {
+                            matches!(r.kind, RowKind::MarkRecorded | RowKind::VerificationFailed)
+                        })
                         .rev()
                         .take(10)
                         .map(|r| {
                             let detail = r
                                 .mark
                                 .as_ref()
-                                .map(|m| format!("{} · {} · {}", m.task_id, m.mark_state, m.verifier))
+                                .map(|m| {
+                                    format!("{} · {} · {}", m.task_id, m.mark_state, m.verifier)
+                                })
                                 .unwrap_or_else(|| r.verifier.unwrap_or_else(|| "failed".into()));
                             format!("#{:<3} {:?}  {}", r.seq, r.kind, detail)
                         })
@@ -7940,7 +8246,11 @@ impl TuiState {
             }
             "verify" => {
                 if rest.len() != 2 {
-                    self.push_system("usage", "/verify <crate_dir> <lockfile>", SystemTone::Warning);
+                    self.push_system(
+                        "usage",
+                        "/verify <crate_dir> <lockfile>",
+                        SystemTone::Warning,
+                    );
                     return;
                 }
                 let crate_dir = PathBuf::from(rest[0]);
@@ -8069,9 +8379,9 @@ impl TuiState {
             {
                 Ok(c) => c,
                 Err(err) => {
-                    let _ = tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Error(
-                        format!("$ {cmd_owned}: {err}"),
-                    ))));
+                    let _ = tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Error(format!(
+                        "$ {cmd_owned}: {err}"
+                    )))));
                     return;
                 }
             };
@@ -8142,12 +8452,7 @@ impl TuiState {
     /// Seal a handoff for a harness switch, queue its wire block for the next
     /// prompt, and return a one-line display note. Empty when there is nothing
     /// to hand off yet.
-    fn queue_switch_handoff(
-        &mut self,
-        engine: &MorpheusEngine,
-        from: &str,
-        to: &str,
-    ) -> String {
+    fn queue_switch_handoff(&mut self, engine: &MorpheusEngine, from: &str, to: &str) -> String {
         let messages = handoff_messages_from_entries(&self.entries);
         let intent = self
             .last_prompt
@@ -8197,9 +8502,7 @@ impl TuiState {
         let harness_changed = from_harness != choice.harness;
         let handoff_note = if harness_changed {
             match self.open_engine() {
-                Ok(engine) => {
-                    self.queue_switch_handoff(&engine, &from_harness, &choice.harness)
-                }
+                Ok(engine) => self.queue_switch_handoff(&engine, &from_harness, &choice.harness),
                 Err(_) => String::new(),
             }
         } else {
@@ -8207,7 +8510,9 @@ impl TuiState {
         };
 
         let naked_note = if self.naked_mode && harness_changed {
-            if let Some((dump, turns)) = self.build_full_context_dump(&from_harness, &choice.harness) {
+            if let Some((dump, turns)) =
+                self.build_full_context_dump(&from_harness, &choice.harness)
+            {
                 let receipt_note = if self.naked_archive {
                     self.open_engine()
                         .ok()
@@ -8315,6 +8620,7 @@ impl TuiState {
             source: SessionSource::MorpheusTab,
             source_label: self.tab.clone(),
             title: self.tab.clone(),
+            excerpt: String::new(),
             path: ledger_path,
             updated_unix_ms: 0,
             turns: 0,
@@ -8391,7 +8697,11 @@ impl TuiState {
                 }
             }
         }
-        (replay.total_messages, replay.total_tools, replay.source_bytes)
+        (
+            replay.total_messages,
+            replay.total_tools,
+            replay.source_bytes,
+        )
     }
 
     fn apply_resume_session(&mut self, session: ResumableSession) {
@@ -8555,9 +8865,10 @@ impl TuiState {
             }
         }
 
-        match self.open_engine().and_then(|engine| {
-            Ok(resume_foreign_session(&engine, &session, &self.harness)?)
-        }) {
+        match self
+            .open_engine()
+            .and_then(|engine| Ok(resume_foreign_session(&engine, &session, &self.harness)?))
+        {
             Ok(packet) => {
                 self.clear_entries();
                 let (turns, tools, source_bytes) = self.push_resume_replay(&session, true);
@@ -8649,7 +8960,11 @@ impl TuiState {
             effective_prompt.push_str(ctx);
         }
         if effective_prompt.is_empty() {
-            if self.resumed_meta.as_ref().is_some_and(|m| m.is_native && !m.delivered) {
+            if self
+                .resumed_meta
+                .as_ref()
+                .is_some_and(|m| m.is_native && !m.delivered)
+            {
                 self.mark_resumed_handoff_delivered();
             }
             effective_prompt.push_str(&prompt);
@@ -8684,10 +8999,7 @@ impl TuiState {
                 ));
             }
             if let Some(target) = dispatch_config.reviewer.as_ref() {
-                team_lines.push(format!(
-                    "- reviewer: {} / {}",
-                    target.harness, target.model
-                ));
+                team_lines.push(format!("- reviewer: {} / {}", target.harness, target.model));
             }
             if !matches!(self.harness.as_str(), "morpheus" | "builtin") {
                 team_lines.push(
@@ -8706,7 +9018,10 @@ impl TuiState {
         self.busy_since = Some(Instant::now());
         self.live_tools.clear();
         self.reset_live_stream();
-        self.live_status = Some(format!("dispatching to {}", theme::harness_display(&self.harness)));
+        self.live_status = Some(format!(
+            "dispatching to {}",
+            theme::harness_display(&self.harness)
+        ));
 
         let dir = self.dir.clone();
         let state_dir = self.state_dir.clone();
@@ -8775,10 +9090,7 @@ impl TuiState {
             // Stable "after" state for the turn, so diffs and future rewinds do
             // not depend on whatever the next turn happens to leave behind.
             if !dry_run && permission != PermissionPosture::Reject {
-                let label = format!(
-                    "after {}",
-                    checkpoint_label_for_prompt(&checkpoint_label)
-                );
+                let label = format!("after {}", checkpoint_label_for_prompt(&checkpoint_label));
                 let _ = morpheus_runtime::create_checkpoint(&dir, &tab, &label);
             }
         });
@@ -8814,7 +9126,8 @@ fn execute_worker(
     turn: TurnToken,
     tx: Sender<WorkerMsg>,
 ) -> WorkerResult {
-    let engine = match MorpheusEngine::open_with_profile(dir, state_dir, memory_profile, host, tab) {
+    let engine = match MorpheusEngine::open_with_profile(dir, state_dir, memory_profile, host, tab)
+    {
         Ok(e) => e,
         Err(e) => return WorkerResult::Error(e.to_string()),
     };
@@ -9043,9 +9356,7 @@ fn execute_worker(
         let codex_program = spec.cli.map(|cli| cli.program).unwrap_or("codex");
         let mut guard = match warm_codex.lock() {
             Ok(guard) => guard,
-            Err(error) => {
-                return WorkerResult::Error(format!("warm codex lock poisoned: {error}"))
-            }
+            Err(error) => return WorkerResult::Error(format!("warm codex lock poisoned: {error}")),
         };
         let needs_spawn = match guard.as_mut() {
             Some(warm) => {
@@ -9389,10 +9700,11 @@ fn execute_worker(
         }
     }
 
-    let existing_sid = cli_session
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().filter(|(h, _)| h == spec.name).map(|(_, id)| id.clone()));
+    let existing_sid = cli_session.lock().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|(h, _)| h == spec.name)
+            .map(|(_, id)| id.clone())
+    });
     let started = Instant::now();
     let stream_tx = tx.clone();
     let sid_store = Arc::clone(&cli_session);
@@ -9445,7 +9757,13 @@ fn execute_worker(
                 normalized
             };
             let seq = last_seq(&engine);
-            let footer = format_footer(res.status_code, started.elapsed(), stats.as_ref(), res.metrics.next_fuel, seq);
+            let footer = format_footer(
+                res.status_code,
+                started.elapsed(),
+                stats.as_ref(),
+                res.metrics.next_fuel,
+                seq,
+            );
             WorkerResult::Assistant {
                 harness: spec.name.to_string(),
                 text,
@@ -9461,12 +9779,13 @@ fn execute_worker(
 fn map_runtime_error(engine: &MorpheusEngine, error: RuntimeError) -> WorkerResult {
     match error {
         RuntimeError::Refused { reason, detail } => {
-            let ledger = engine
-                .ledger()
-                .last_row()
-                .ok()
-                .flatten()
-                .map(|r| format!("seq {} · sha256:{}", r.seq, theme::short_hash(&r.row_sha256)));
+            let ledger = engine.ledger().last_row().ok().flatten().map(|r| {
+                format!(
+                    "seq {} · sha256:{}",
+                    r.seq,
+                    theme::short_hash(&r.row_sha256)
+                )
+            });
             WorkerResult::Refused {
                 reason,
                 detail,
@@ -9489,7 +9808,8 @@ pub fn run(
     let (memory_profile, state_dir) = resolve_tui_profile_state_dir(&app.dir, &prefs);
     let host = crate::sanitize_segment(&crate::host_name(), "local");
     let tab = crate::sanitize_segment(&app.tab, "main");
-    let engine = MorpheusEngine::open_with_profile(&app.dir, &state_dir, &memory_profile, host, tab)?;
+    let engine =
+        MorpheusEngine::open_with_profile(&app.dir, &state_dir, &memory_profile, host, tab)?;
     let mut state = TuiState::new(app, &engine, role, harness, provider, base_url)?;
     // Warm DNS + TLS keep-alive sockets in the background while the user types.
     state.prewarm_provider_origin();
@@ -9539,11 +9859,9 @@ pub fn run(
             }
             state.model_catalog.refresh();
             state.auth_hub.startup_notified = false;
-            state.auth_hub.probe_one(
-                &action.harness,
-                state.provider.clone(),
-                state.dir.clone(),
-            );
+            state
+                .auth_hub
+                .probe_one(&action.harness, state.provider.clone(), state.dir.clone());
             if action.harness == state.harness && outcome.1 {
                 state.prewarm_acp();
             }
@@ -9559,7 +9877,11 @@ pub fn run(
                 state.push_system(
                     action.title,
                     outcome.0,
-                    if outcome.1 { SystemTone::Success } else { SystemTone::Warning },
+                    if outcome.1 {
+                        SystemTone::Success
+                    } else {
+                        SystemTone::Warning
+                    },
                 );
             }
             dirty = true;
@@ -9649,6 +9971,14 @@ pub fn run(
             dirty = true;
         }
         let picker_open = state.resume_picker.is_some();
+        if let Some(picker) = state.resume_picker.as_mut() {
+            // Raw-text search runs on its own thread; keep polling it here so a
+            // late hit reaches the screen even when the picker is idle.
+            picker.ensure_deep_search(&state.session_index.sessions);
+            if picker.poll_deep_search() {
+                dirty = true;
+            }
+        }
         let index_changed = state.session_index.poll(picker_open);
         if !state.session_index.scanning && state.session_index.pending_refresh {
             state.session_index.refresh(&state.state_dir, &state.host);
@@ -9726,8 +10056,8 @@ pub fn run(
                 Duration::from_millis(250)
             };
             if stream_dirty {
-                let rem = EMBLEM_FRAME_INTERVAL
-                    .saturating_sub(now.saturating_duration_since(last_draw));
+                let rem =
+                    EMBLEM_FRAME_INTERVAL.saturating_sub(now.saturating_duration_since(last_draw));
                 budget = budget.min(rem);
             }
             if let Some(interval) = anim_interval {
@@ -9812,9 +10142,10 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             let had_selection = state.text_selection.take().is_some();
             // Active floating modals receive clicks first; clicking outside closes them.
             if state.auth_modal.is_some() {
-                let in_subflow = state.auth_modal.as_ref().is_some_and(|m| {
-                    m.active_login.is_some() || m.api_key_prompt.is_some()
-                });
+                let in_subflow = state
+                    .auth_modal
+                    .as_ref()
+                    .is_some_and(|m| m.active_login.is_some() || m.api_key_prompt.is_some());
                 if !in_subflow {
                     if let Some(modal_rect) = state.hit_map.modal_rect {
                         if !rect_contains(modal_rect, col, row) {
@@ -9900,7 +10231,8 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                 if let Some(search_rect) = state.hit_map.modal_search_inner {
                     if rect_contains(search_rect, col, row) {
                         if let Some(picker) = state.resume_picker.as_mut() {
-                            let rel_col = col.saturating_sub(search_rect.x.saturating_add(2)) as usize;
+                            let rel_col =
+                                col.saturating_sub(search_rect.x.saturating_add(2)) as usize;
                             picker.set_cursor_col(rel_col);
                         }
                         return true;
@@ -9958,7 +10290,8 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                 if let Some(search_rect) = state.hit_map.modal_search_inner {
                     if rect_contains(search_rect, col, row) {
                         if let Some(picker) = state.model_picker.as_mut() {
-                            let rel_col = col.saturating_sub(search_rect.x.saturating_add(2)) as usize;
+                            let rel_col =
+                                col.saturating_sub(search_rect.x.saturating_add(2)) as usize;
                             picker.set_cursor_col(rel_col);
                         }
                         return true;
@@ -10013,8 +10346,10 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                             .map(|m| m.cached_visible().len())
                             .unwrap_or(0);
                         if clicked_idx < matches {
-                            let was_sel =
-                                state.tree_modal.as_ref().is_some_and(|m| m.selected == clicked_idx);
+                            let was_sel = state
+                                .tree_modal
+                                .as_ref()
+                                .is_some_and(|m| m.selected == clicked_idx);
                             if let Some(m) = state.tree_modal.as_mut() {
                                 m.selected = clicked_idx;
                             }
@@ -10130,7 +10465,8 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             return had_selection;
         }
         MouseEventKind::Drag(MouseButton::Left) => {
-            if let (Some(rect), Some(sel)) = (state.transcript_rect, state.text_selection.as_mut()) {
+            if let (Some(rect), Some(sel)) = (state.transcript_rect, state.text_selection.as_mut())
+            {
                 if sel.dragging {
                     sel.head = clamp_to_rect(col, row, rect);
                     return true;
@@ -10139,7 +10475,8 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             return false;
         }
         MouseEventKind::Up(MouseButton::Left) => {
-            if let (Some(rect), Some(sel)) = (state.transcript_rect, state.text_selection.as_mut()) {
+            if let (Some(rect), Some(sel)) = (state.transcript_rect, state.text_selection.as_mut())
+            {
                 if sel.dragging {
                     sel.head = clamp_to_rect(col, row, rect);
                     sel.dragging = false;
@@ -10155,7 +10492,8 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                         let chars = text.chars().count();
                         match copy_to_clipboard(&text) {
                             Ok(method) => {
-                                state.role_toast = Some(format!("copied {chars} chars via {method}"));
+                                state.role_toast =
+                                    Some(format!("copied {chars} chars via {method}"));
                             }
                             Err(err) => {
                                 state.role_toast = Some(format!("copy failed: {err}"));
@@ -10543,7 +10881,8 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     frame.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
 
     let show_orchestrator_strip = state.role == "orchestrator";
-    let slash_matches = matching_slash_commands(&state.input, &state.harness, &state.harness_commands);
+    let slash_matches =
+        matching_slash_commands(&state.input, &state.harness, &state.harness_commands);
     let slash_height = if !slash_matches.is_empty() {
         (slash_matches.len().min(10) as u16) + 1
     } else if !state.queued_prompts.is_empty()
@@ -10636,7 +10975,10 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
                     .bg(p.surface_alt)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" force-send now · ", Style::default().fg(p.muted).bg(p.surface_alt)),
+            Span::styled(
+                " force-send now · ",
+                Style::default().fg(p.muted).bg(p.surface_alt),
+            ),
             Span::styled(
                 "Ctrl+X",
                 Style::default()
@@ -10654,10 +10996,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         let toast = truncate_single_line(toast, chunks[1].width.saturating_sub(3) as usize);
         let line = Line::from(vec![
             Span::styled(" ▸ ", Style::default().fg(p.accent).bg(p.surface_alt)),
-            Span::styled(
-                toast,
-                Style::default().fg(p.text_dim).bg(p.surface_alt),
-            ),
+            Span::styled(toast, Style::default().fg(p.text_dim).bg(p.surface_alt)),
         ]);
         frame.render_widget(
             Paragraph::new(line).style(Style::default().bg(p.surface_alt)),
@@ -10674,7 +11013,14 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         || state.resume_picker.is_some()
         || state.tree_modal.is_some()
         || state.settings_modal.is_some();
-    draw_composer(frame, chunks[2], state, &p, !any_modal_open, composer_visual);
+    draw_composer(
+        frame,
+        chunks[2],
+        state,
+        &p,
+        !any_modal_open,
+        composer_visual,
+    );
     draw_top_bar(frame, chunks[3], state, &p);
     draw_bottom_bar(frame, chunks[4], state, &p);
 
@@ -10749,7 +11095,8 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
         MarkState::VerificationFailed => "✗",
     };
 
-    let emblem = ["◇", "◈", "◆", "❖"][((state.started_at.elapsed().as_millis() / 240) as usize) % 4];
+    let emblem =
+        ["◇", "◈", "◆", "❖"][((state.started_at.elapsed().as_millis() / 240) as usize) % 4];
     let freehand_on = state.effective_freehand() == FreehandMode::On;
 
     let mut left = vec![
@@ -10774,7 +11121,10 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
                 .sum::<u16>(),
         );
         let team_label = if state.orchestrator_team.delegation_active() {
-            format!(" ⚙ team {}/3 · ^G ", state.orchestrator_team.configured_count())
+            format!(
+                " ⚙ team {}/3 · ^G ",
+                state.orchestrator_team.configured_count()
+            )
         } else {
             " ⚙ setup team · ^G ".to_string()
         };
@@ -10975,12 +11325,18 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
         format!("fuel {}/{} ", state.fuel, state.max_fuel),
         Style::default().fg(p.text_dim).bg(p.surface),
     ));
-    spans.push(Span::styled("· ", Style::default().fg(p.muted).bg(p.surface)));
+    spans.push(Span::styled(
+        "· ",
+        Style::default().fg(p.muted).bg(p.surface),
+    ));
     spans.push(Span::styled(
         format!("{mark_glyph} {} ", theme::mark_label(state.mark)),
         Style::default().fg(mark_color).bg(p.surface),
     ));
-    spans.push(Span::styled("· ", Style::default().fg(p.muted).bg(p.surface)));
+    spans.push(Span::styled(
+        "· ",
+        Style::default().fg(p.muted).bg(p.surface),
+    ));
     spans.push(Span::styled(
         format!("{} ", p.name),
         Style::default().fg(p.muted).bg(p.surface),
@@ -11019,7 +11375,10 @@ fn welcome_tail(role: &str, p: &TuiPalette) -> Vec<Line<'static>> {
         )));
     }
     tail.push(Line::from(vec![
-        Span::styled("◆ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "◆ ",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ),
         Span::styled(
             "T H E   P A R E T O - O P T I M A L   H A R N E S S",
             Style::default().fg(p.muted),
@@ -11355,8 +11714,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         }
         _ => {
             let rows = welcome_block_rows(&state.role, inner.width, inner.height, p);
-            state.welcome_rows_cache =
-                Some((inner.width, inner.height, state.role.clone(), rows));
+            state.welcome_rows_cache = Some((inner.width, inner.height, state.role.clone(), rows));
             rows
         }
     };
@@ -11462,7 +11820,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                 cursor_on_last_complete = true;
             }
         }
-        if !state.live_thought.is_empty() && (state.live_text.is_empty() || state.live_phase_thought) {
+        if !state.live_thought.is_empty()
+            && (state.live_text.is_empty() || state.live_phase_thought)
+        {
             let thought_w = max_w.saturating_sub(4).max(16);
             let cache_key = (state.live_thought_version, thought_w);
             if state.cached_thought_key != cache_key {
@@ -11515,10 +11875,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             .busy_since
             .map(|t| format!("{:.1}s", t.elapsed().as_secs_f64()))
             .unwrap_or_default();
-        let status = state
-            .live_status
-            .as_deref()
-            .unwrap_or("working");
+        let status = state.live_status.as_deref().unwrap_or("working");
         let mut status_spans = vec![
             Span::styled(format!("{wave} "), Style::default().fg(p.accent)),
             Span::styled(
@@ -11687,7 +12044,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             for (idx, line) in state.cached_live_complete_lines.iter().enumerate() {
                 let mut b = borrow_line(line);
                 if cursor_on_last_complete && idx == last_idx {
-                    b.spans.push(Span::styled("▍", Style::default().fg(p.accent)));
+                    b.spans
+                        .push(Span::styled("▍", Style::default().fg(p.accent)));
                 }
                 borrowed.push(b);
             }
@@ -11800,7 +12158,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                     started_collecting = true;
                     let mut b = borrow_line(line);
                     if cursor_on_last_complete && idx == last_idx {
-                        b.spans.push(Span::styled("▍", Style::default().fg(p.accent)));
+                        b.spans
+                            .push(Span::styled("▍", Style::default().fg(p.accent)));
                     }
                     borrowed.push(b);
                     row_cursor = line_end;
@@ -11954,9 +12313,7 @@ fn render_entry(
                 Span::styled("▎ ", Style::default().fg(bar_color)),
                 Span::styled(
                     title.clone(),
-                    Style::default()
-                        .fg(bar_color)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
                 ),
             ]));
             let is_diff_card = title.starts_with("git diff");
@@ -12142,9 +12499,7 @@ fn render_entry(
                         Span::styled("▎ ", Style::default().fg(accent)),
                         Span::styled(
                             format!("↓ agent sees ({status_tag}): "),
-                            Style::default()
-                                .fg(p.text_dim)
-                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(p.text_dim).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(wire_summary.clone(), Style::default().fg(p.text)),
                     ]));
@@ -12154,7 +12509,10 @@ fn render_entry(
                             "Ctrl+T",
                             Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(" toggle Agent Context view · ", Style::default().fg(p.muted)),
+                        Span::styled(
+                            " toggle Agent Context view · ",
+                            Style::default().fg(p.muted),
+                        ),
                         Span::styled(
                             "Ctrl+O",
                             Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
@@ -12228,10 +12586,7 @@ fn render_entry(
                         Span::styled(file_path.clone(), Style::default().fg(p.text_dim)),
                     ]));
                     if let Some(verbatim) = handoff_verbatim {
-                        lines.push(Line::from(Span::styled(
-                            "▎ ",
-                            Style::default().fg(p.muted),
-                        )));
+                        lines.push(Line::from(Span::styled("▎ ", Style::default().fg(p.muted))));
                         lines.push(Line::from(vec![
                             Span::styled("▎ ", Style::default().fg(accent)),
                             Span::styled(
@@ -12248,10 +12603,7 @@ fn render_entry(
                             ]));
                         }
                     }
-                    lines.push(Line::from(Span::styled(
-                        "▎ ",
-                        Style::default().fg(p.muted),
-                    )));
+                    lines.push(Line::from(Span::styled("▎ ", Style::default().fg(p.muted))));
                     lines.push(Line::from(vec![
                         Span::styled("▎ ", Style::default().fg(p.muted)),
                         Span::styled(
@@ -12370,6 +12722,27 @@ fn truncate_single_line(raw: &str, max_chars: usize) -> String {
     out
 }
 
+/// Fit one line into `max_chars` by keeping both ends. Session titles are
+/// stored as `first request … latest request`, so a head-only cut threw away
+/// the half that tells two sessions apart.
+fn elide_middle(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() <= max_chars {
+        return chars.into_iter().collect();
+    }
+    if max_chars <= 2 {
+        return "…".chars().take(max_chars).collect();
+    }
+    let head = max_chars / 2;
+    let tail = max_chars - head - 1;
+    let head: String = chars[..head].iter().collect();
+    let tail: String = chars[chars.len() - tail..].iter().collect();
+    format!("{head}…{tail}")
+}
+
 fn format_duration_ms(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
@@ -12384,7 +12757,10 @@ fn format_duration_ms(ms: u64) -> String {
 fn summarize_tool_counts(tools: &[&ToolPill]) -> String {
     let mut counts: Vec<(&str, usize)> = Vec::new();
     for tool in tools {
-        if let Some((_, count)) = counts.iter_mut().find(|(name, _)| *name == tool.tool.as_str()) {
+        if let Some((_, count)) = counts
+            .iter_mut()
+            .find(|(name, _)| *name == tool.tool.as_str())
+        {
             *count += 1;
         } else {
             counts.push((tool.tool.as_str(), 1));
@@ -12411,10 +12787,7 @@ fn summarize_tool_counts(tools: &[&ToolPill]) -> String {
 /// Partition live tools into `(hidden, visible)` while preserving chronological
 /// order. Active (`running`) tools always stay visible, then the most recent
 /// errors and trailing completed calls fill up to `window` visible rows.
-fn select_live_tools(
-    tools: &[ToolPill],
-    window: usize,
-) -> (Vec<&ToolPill>, Vec<&ToolPill>) {
+fn select_live_tools(tools: &[ToolPill], window: usize) -> (Vec<&ToolPill>, Vec<&ToolPill>) {
     if tools.len() <= window {
         return (Vec::new(), tools.iter().collect());
     }
@@ -12473,13 +12846,19 @@ fn render_collapsed_tools_header(
     let total_ms: u64 = tools.iter().filter_map(|t| t.duration_ms).sum();
 
     let lead = if is_live {
-        format!("  ▸ +{total} earlier {}", if total == 1 { "tool" } else { "tools" })
+        format!(
+            "  ▸ +{total} earlier {}",
+            if total == 1 { "tool" } else { "tools" }
+        )
     } else {
         format!("  ▸ {total} {}", if total == 1 { "tool" } else { "tools" })
     };
     let hint = " · Ctrl+O expand";
     let err_part = if errors > 0 {
-        format!(" · {errors} {}", if errors == 1 { "error" } else { "errors" })
+        format!(
+            " · {errors} {}",
+            if errors == 1 { "error" } else { "errors" }
+        )
     } else {
         String::new()
     };
@@ -12559,9 +12938,7 @@ fn render_tool_pill(
         Span::styled(icon, Style::default().fg(icon_color)),
         Span::styled(
             tool.tool.clone(),
-            Style::default()
-                .fg(p.code_fg)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.code_fg).add_modifier(Modifier::BOLD),
         ),
     ];
 
@@ -12638,9 +13015,7 @@ fn render_markdown_line(
             Span::styled("  ", Style::default()),
             Span::styled(
                 heading.to_string(),
-                Style::default()
-                    .fg(p.accent)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
         ]));
         return;
@@ -12700,9 +13075,7 @@ fn parse_inline_markdown(line: &str, p: &TuiPalette) -> Vec<Span<'static>> {
             }
             spans.push(Span::styled(
                 bold,
-                Style::default()
-                    .fg(p.text)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(p.text).add_modifier(Modifier::BOLD),
             ));
         } else {
             buf.push(ch);
@@ -12735,9 +13108,7 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
     let mut lines: Vec<Line<'static>> = vec![
         Line::from(Span::styled(
             "X-RAY INSPECTOR",
-            Style::default()
-                .fg(p.accent)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         )),
         Line::default(),
     ];
@@ -12745,7 +13116,9 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
     if let Some(meta) = &state.resumed_meta {
         lines.push(Line::from(Span::styled(
             "RESUMED CONTEXT",
-            Style::default().fg(p.accent_alt).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(p.accent_alt)
+                .add_modifier(Modifier::BOLD),
         )));
         lines.push(kv_line("session", &meta.session_label, p));
         lines.push(kv_line(
@@ -12794,30 +13167,54 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
         let fh = state.freehand_override.unwrap_or(a.freehand);
         lines.push(kv_line(
             "freehand",
-            if fh == FreehandMode::On { "on (bash)" } else { "off" },
+            if fh == FreehandMode::On {
+                "on (bash)"
+            } else {
+                "off"
+            },
             p,
         ));
         lines.push(kv_line(
             "receipts",
-            if a.receipts == ReceiptsMode::Handle { "handle" } else { "full" },
+            if a.receipts == ReceiptsMode::Handle {
+                "handle"
+            } else {
+                "full"
+            },
             p,
         ));
         lines.push(kv_line(
             "edg",
-            if a.edg == EdgMode::GdrCcs { "gdr_ccs" } else { "off" },
+            if a.edg == EdgMode::GdrCcs {
+                "gdr_ccs"
+            } else {
+                "off"
+            },
             p,
         ));
         lines.push(kv_line(
             "meter",
-            if a.budget_meter == BudgetMeterMode::Visible { "visible" } else { "off" },
+            if a.budget_meter == BudgetMeterMode::Visible {
+                "visible"
+            } else {
+                "off"
+            },
             p,
         ));
     }
     if let Some(g) = snap.grant {
-        lines.push(kv_line("fuel cap", &format!("{}/{}", state.fuel, g.max_fuel), p));
+        lines.push(kv_line(
+            "fuel cap",
+            &format!("{}/{}", state.fuel, g.max_fuel),
+            p,
+        ));
         lines.push(kv_line("epoch", &g.policy_epoch.to_string(), p));
     }
-    lines.push(kv_line("barricade", if snap.barricade { "on" } else { "off" }, p));
+    lines.push(kv_line(
+        "barricade",
+        if snap.barricade { "on" } else { "off" },
+        p,
+    ));
     lines.push(Line::default());
 
     lines.push(Line::from(Span::styled(
@@ -12861,7 +13258,11 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
                 "RULES (UNTRUSTED)"
             },
             Style::default()
-                .fg(if snap.workspace_trusted { p.muted } else { p.warning })
+                .fg(if snap.workspace_trusted {
+                    p.muted
+                } else {
+                    p.warning
+                })
                 .add_modifier(Modifier::BOLD),
         )));
         for item in snap.instructions.iter().take(5) {
@@ -12888,7 +13289,11 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
                 m.clone(),
                 Style::default()
                     .fg(if active { p.accent } else { p.text_dim })
-                    .add_modifier(if active { Modifier::BOLD } else { Modifier::empty() }),
+                    .add_modifier(if active {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
             ),
         ]));
     }
@@ -12912,7 +13317,11 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
                 h.name,
                 Style::default()
                     .fg(if active { p.accent } else { p.text_dim })
-                    .add_modifier(if active { Modifier::BOLD } else { Modifier::empty() }),
+                    .add_modifier(if active {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
             ),
             Span::styled(
                 format!(" · {}", execution_mode_label(h.name)),
@@ -12950,7 +13359,11 @@ fn draw_slash_hints(
     let mut lines = Vec::new();
     for (offset, m) in matches.iter().skip(start).take(10).enumerate() {
         let is_selected = start + offset == selected;
-        let row_bg = if is_selected { p.surface } else { p.surface_alt };
+        let row_bg = if is_selected {
+            p.surface
+        } else {
+            p.surface_alt
+        };
         let mut spans = vec![
             Span::styled(
                 if is_selected { " ▸ " } else { "   " },
@@ -12997,10 +13410,7 @@ fn draw_slash_hints(
             + str_display_width(&format!(" {}", m.desc)) as u16;
         let pad = area.width.saturating_sub(used) as usize;
         if pad > 0 {
-            spans.push(Span::styled(
-                " ".repeat(pad),
-                Style::default().bg(row_bg),
-            ));
+            spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
         }
         lines.push(Line::from(spans));
     }
@@ -13159,7 +13569,9 @@ fn draw_composer(
     if show_cursor {
         let vis_row = cursor_row.saturating_sub(scroll_y) as u16;
         let cx = inner.x.saturating_add(2).saturating_add(cursor_col as u16);
-        let cy = inner.y.saturating_add(vis_row.min(inner.height.saturating_sub(1)));
+        let cy = inner
+            .y
+            .saturating_add(vis_row.min(inner.height.saturating_sub(1)));
         frame.set_cursor_position((cx.min(inner.x + inner.width.saturating_sub(1)), cy));
     }
 }
@@ -13189,9 +13601,7 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
             " Type to answer the login prompt · Ctrl+O URL · Ctrl+Y copy URL · Ctrl+K copy code · Ctrl+V paste · Esc cancel",
         )
     } else if auth_key_open {
-        Cow::Borrowed(
-            " Type API key · Tab/←/→ provider · Ctrl+V paste · Enter save · Esc cancel",
-        )
+        Cow::Borrowed(" Type API key · Tab/←/→ provider · Ctrl+V paste · Enter save · Esc cancel")
     } else if state.auth_modal.is_some() {
         Cow::Borrowed(
             " ↑/↓ select · l login · x logout · s switch account · Enter use harness · r refresh · Esc close",
@@ -13269,7 +13679,13 @@ fn memory_profiles_root() -> Option<PathBuf> {
     std::env::var("HOME")
         .ok()
         .filter(|h| !h.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".local").join("share").join("morpheus").join("profiles"))
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join("morpheus")
+                .join("profiles")
+        })
 }
 
 fn memory_profile_dir(name: &str, fallback_workspace: &std::path::Path) -> PathBuf {
@@ -13288,10 +13704,7 @@ fn memory_profile_dir(name: &str, fallback_workspace: &std::path::Path) -> PathB
 /// always read and write the same ledger, receipts, cards, and transcripts.
 /// The workspace is only used when no profile root can be resolved at all
 /// (for example, both `HOME` and `XDG_DATA_HOME` are unset).
-fn resolve_profile_state_dir(
-    workspace: &std::path::Path,
-    prefs: &TuiPrefs,
-) -> (String, PathBuf) {
+fn resolve_profile_state_dir(workspace: &std::path::Path, prefs: &TuiPrefs) -> (String, PathBuf) {
     let requested = std::env::var("MORPHEUS_PROFILE")
         .ok()
         .map(|value| value.trim().to_string())
@@ -13428,13 +13841,19 @@ fn discover_harness_commands(dir: &std::path::Path, harness: &str) -> Vec<(Strin
     match harness {
         "agy" => {
             for (name, desc) in [
-                ("goal", "Run until the specified goal is completely finished"),
+                (
+                    "goal",
+                    "Run until the specified goal is completely finished",
+                ),
                 ("plan", "Step-by-step planning before execution"),
                 ("grill-me", "Align on a plan through interactive Q&A"),
                 ("teamwork", "Coordinate a team of autonomous agents"),
                 ("learn", "Persist a lesson or behavior for future tasks"),
                 ("boost", "Deep thinking and rigorous verification mode"),
-                ("schedule", "Run an instruction on a timer or recurring schedule"),
+                (
+                    "schedule",
+                    "Run an instruction on a timer or recurring schedule",
+                ),
                 ("browser", "Web browsing and web app interaction"),
             ] {
                 push_unique(name.into(), desc.into());
@@ -13524,7 +13943,14 @@ fn discover_harness_commands(dir: &std::path::Path, harness: &str) -> Vec<(Strin
                     .and_then(|s| {
                         s.lines()
                             .find(|l| !l.trim().is_empty() && !l.trim().starts_with("---"))
-                            .map(|l| l.trim().trim_start_matches('#').trim().chars().take(60).collect::<String>())
+                            .map(|l| {
+                                l.trim()
+                                    .trim_start_matches('#')
+                                    .trim()
+                                    .chars()
+                                    .take(60)
+                                    .collect::<String>()
+                            })
                     })
                     .unwrap_or_else(|| format!("{harness} custom command"));
                 push_unique(stem.to_string(), first_line);
@@ -13609,7 +14035,8 @@ fn classify_harness_failure(text: &str, footer_failed: bool) -> Option<HarnessFa
         || lower.contains("limit reached")
         || lower.contains("exhausted your capacity")
         || lower.contains("too many requests")
-        || (footer_failed && (lower.contains("429") || lower.contains("quota") || lower.contains("overloaded")));
+        || (footer_failed
+            && (lower.contains("429") || lower.contains("quota") || lower.contains("overloaded")));
     if is_quota {
         return Some(HarnessFailure::Quota);
     }
@@ -13620,7 +14047,10 @@ fn classify_harness_failure(text: &str, footer_failed: bool) -> Option<HarnessFa
         || lower.contains("login required")
         || lower.contains("expired token")
         || lower.contains("authentication failed")
-        || (footer_failed && (lower.contains("401") || lower.contains("unauthorized") || lower.contains("please login")));
+        || (footer_failed
+            && (lower.contains("401")
+                || lower.contains("unauthorized")
+                || lower.contains("please login")));
     if is_auth {
         return Some(HarnessFailure::Auth);
     }
@@ -13740,9 +14170,12 @@ fn entry_size(entry: &EntryKind) -> usize {
                     .map(|tool| tool.tool.len() + tool.summary.len())
                     .sum::<usize>()
         }
-        EntryKind::Refusal { reason, detail, hint, .. } => {
-            reason.len() + detail.len() + hint.len()
-        }
+        EntryKind::Refusal {
+            reason,
+            detail,
+            hint,
+            ..
+        } => reason.len() + detail.len() + hint.len(),
         EntryKind::System { title, body, .. } => title.len() + body.len(),
         EntryKind::ReplayedUser { text, .. } => text.len(),
         EntryKind::ReplayedAssistant {
@@ -13790,9 +14223,7 @@ fn handoff_messages_from_entries(entries: &[EntryKind]) -> Vec<HandoffMessage> {
             EntryKind::Assistant { harness, text, .. } => {
                 Some(HandoffMessage::new(format!("assistant ({harness})"), text))
             }
-            EntryKind::ReplayedUser { text, .. } => {
-                Some(HandoffMessage::new("user", text))
-            }
+            EntryKind::ReplayedUser { text, .. } => Some(HandoffMessage::new("user", text)),
             EntryKind::ReplayedAssistant { harness, text, .. } => {
                 Some(HandoffMessage::new(format!("assistant ({harness})"), text))
             }
@@ -13863,7 +14294,10 @@ fn harness_supports_freehand_in_tui(harness: &str) -> bool {
 }
 
 fn harness_supports_thinking_in_tui(harness: &str) -> bool {
-    matches!(harness, "morpheus" | "builtin" | "pi" | "claude" | "codex" | "opencode" | "agy")
+    matches!(
+        harness,
+        "morpheus" | "builtin" | "pi" | "claude" | "codex" | "opencode" | "agy"
+    )
 }
 
 #[cfg(test)]
@@ -13878,7 +14312,11 @@ fn extract_cli_session_id(line: &str) -> Option<String> {
 
 fn extract_cli_session_id_val(val: &serde_json::Value) -> Option<String> {
     for key in ["session_id", "sessionID", "thread_id"] {
-        if let Some(s) = val.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(s) = val
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
             return Some(s.to_string());
         }
     }
@@ -13902,7 +14340,11 @@ fn extract_cli_live_events_val(val: &serde_json::Value) -> Vec<WorkerMsg> {
     let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match kind {
         "thinking" | "reasoning" => {
-            if let Some(t) = val.get("text").or_else(|| val.get("delta")).and_then(|v| v.as_str()) {
+            if let Some(t) = val
+                .get("text")
+                .or_else(|| val.get("delta"))
+                .and_then(|v| v.as_str())
+            {
                 if !t.is_empty() {
                     out.push(WorkerMsg::ThoughtChunk(t.to_string()));
                 }
@@ -13942,7 +14384,11 @@ fn extract_cli_live_events_val(val: &serde_json::Value) -> Vec<WorkerMsg> {
             if let Some(item) = val.get("item") {
                 let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if itype == "command_execution" {
-                    let cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let cmd = item
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     out.push(WorkerMsg::ToolStart {
                         tool: "bash".into(),
                         summary: cmd,
@@ -13973,7 +14419,8 @@ fn extract_cli_live_events_val(val: &serde_json::Value) -> Vec<WorkerMsg> {
                 match ev.get("type").and_then(|v| v.as_str()) {
                     Some("content_block_delta") => {
                         if let Some(delta) = ev.get("delta") {
-                            if delta.get("type").and_then(|v| v.as_str()) == Some("thinking_delta") {
+                            if delta.get("type").and_then(|v| v.as_str()) == Some("thinking_delta")
+                            {
                                 if let Some(t) = delta.get("thinking").and_then(|v| v.as_str()) {
                                     if !t.is_empty() {
                                         out.push(WorkerMsg::ThoughtChunk(t.to_string()));
@@ -14242,7 +14689,10 @@ fn run_foreground_command<B: ratatui::backend::Backend>(
                 "`{} {}` exited with code {}.",
                 program,
                 args.join(" "),
-                status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into())
+                status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".into())
             ),
             false,
         ),
@@ -14262,7 +14712,10 @@ fn login_command_for_harness(
             let prov = provider
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("anthropic");
-            Some(("pi".into(), vec!["auth".into(), "login".into(), prov.into()]))
+            Some((
+                "pi".into(),
+                vec!["auth".into(), "login".into(), prov.into()],
+            ))
         }
         "agy" => Some(("agy".into(), vec!["acp".into(), "--login".into()])),
         "opencode" => Some(("opencode".into(), vec!["auth".into(), "login".into()])),
@@ -14305,12 +14758,20 @@ fn run_simple_logout(program: &str, args: &[&str], dir: &PathBuf) -> (bool, Stri
             let err_txt = String::from_utf8_lossy(&out.stderr);
             let out_txt = String::from_utf8_lossy(&out.stdout);
             let detail = err_txt.trim();
-            let detail = if detail.is_empty() { out_txt.trim() } else { detail };
+            let detail = if detail.is_empty() {
+                out_txt.trim()
+            } else {
+                detail
+            };
             let snippet = truncate_single_line(detail, 90);
             (
                 false,
                 if snippet.is_empty() {
-                    format!("`{program} {}` exited with {:?}", args.join(" "), out.status.code())
+                    format!(
+                        "`{program} {}` exited with {:?}",
+                        args.join(" "),
+                        out.status.code()
+                    )
                 } else {
                     format!("{program} logout: {snippet}")
                 },
@@ -14773,7 +15234,9 @@ fn export_transcript_markdown(
     model: &str,
     entries: &[EntryKind],
 ) -> String {
-    let mut out = format!("# Morpheus Session: {tab}\n\n- Harness: `{harness}`\n- Model: `{model}`\n\n---\n\n");
+    let mut out = format!(
+        "# Morpheus Session: {tab}\n\n- Harness: `{harness}`\n- Model: `{model}`\n\n---\n\n"
+    );
     for entry in entries {
         match entry {
             EntryKind::User { text } => {
@@ -14781,7 +15244,12 @@ fn export_transcript_markdown(
                 out.push_str(text.trim());
                 out.push_str("\n\n");
             }
-            EntryKind::Assistant { harness, text, footer, .. } => {
+            EntryKind::Assistant {
+                harness,
+                text,
+                footer,
+                ..
+            } => {
                 out.push_str(&format!("## Assistant (`{harness}`)\n\n"));
                 out.push_str(text.trim());
                 out.push_str(&format!("\n\n_{footer}_\n\n"));
@@ -14820,8 +15288,7 @@ fn build_compacted_context(
                     .collect();
                 bullets.push(format!("- USER: {one_line}"));
             }
-            EntryKind::Assistant { text, .. }
-            | EntryKind::ReplayedAssistant { text, .. } => {
+            EntryKind::Assistant { text, .. } | EntryKind::ReplayedAssistant { text, .. } => {
                 turns += 1;
                 before_chars += text.len();
                 let one_line: String = text
@@ -15055,8 +15522,9 @@ fn build_tree_rows_from(entries: &[EntryKind], branches: &[SavedBranch]) -> Vec<
             .entries
             .iter()
             .find_map(|entry| match entry {
-                EntryKind::User { text }
-                | EntryKind::ReplayedUser { text, .. } => Some(tree_preview(text, 72)),
+                EntryKind::User { text } | EntryKind::ReplayedUser { text, .. } => {
+                    Some(tree_preview(text, 72))
+                }
                 _ => None,
             })
             .filter(|preview| !preview.is_empty())
@@ -15219,8 +15687,8 @@ fn user_entry_for_tree_index(entries: &[EntryKind], entry_idx: usize) -> Option<
 
 #[cfg(test)]
 mod rewind_label_tests {
-    use super::{checkpoint_label_for_prompt, prompt_entry_for_label, user_entry_for_tree_index};
     use super::EntryKind;
+    use super::{checkpoint_label_for_prompt, prompt_entry_for_label, user_entry_for_tree_index};
 
     fn user(text: &str) -> EntryKind {
         EntryKind::User {
@@ -15318,8 +15786,12 @@ fn draw_tree_modal(
 ) {
     let rows = modal.cached_rows();
     let visible = modal.cached_visible();
-    let modal_w = ((area.width as f32 * 0.72) as u16).clamp(48, 92).min(area.width);
-    let modal_h = ((area.height as f32 * 0.68) as u16).clamp(12, 26).min(area.height);
+    let modal_w = ((area.width as f32 * 0.72) as u16)
+        .clamp(48, 92)
+        .min(area.width);
+    let modal_h = ((area.height as f32 * 0.68) as u16)
+        .clamp(12, 26)
+        .min(area.height);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(modal_w) / 2,
         y: area.y + area.height.saturating_sub(modal_h) / 2,
@@ -15475,7 +15947,10 @@ fn draw_tree_modal(
                     lines.push(Line::from(spans));
                 }
                 TreeRow::Branch {
-                    tab, turns, preview, ..
+                    tab,
+                    turns,
+                    preview,
+                    ..
                 } => {
                     lines.push(Line::from(vec![
                         Span::styled(prefix, Style::default().fg(p.success).bg(row_bg)),
@@ -15620,7 +16095,11 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
             }
         }
         KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left => {
-            let idx = state.settings_modal.as_ref().map(|m| m.selected).unwrap_or(0);
+            let idx = state
+                .settings_modal
+                .as_ref()
+                .map(|m| m.selected)
+                .unwrap_or(0);
             match idx {
                 0 => {
                     let available: Vec<&'static str> = all_harness_specs()
@@ -15631,7 +16110,10 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                     if available.len() <= 1 {
                         state.role_toast = Some("no other harness is installed".into());
                     } else {
-                        let pos = available.iter().position(|&h| h == state.harness).unwrap_or(0);
+                        let pos = available
+                            .iter()
+                            .position(|&h| h == state.harness)
+                            .unwrap_or(0);
                         let next = available[(pos + 1) % available.len()];
                         if let Ok(spec) = adapter_for(next) {
                             state.harness = spec.name.to_string();
@@ -15686,7 +16168,10 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                     if themes.len() <= 1 {
                         state.role_toast = Some("no other theme is available".into());
                     } else {
-                        let pos = themes.iter().position(|t| t == &state.palette.name).unwrap_or(0);
+                        let pos = themes
+                            .iter()
+                            .position(|t| t == &state.palette.name)
+                            .unwrap_or(0);
                         let next = &themes[(pos + 1) % themes.len()];
                         if let Ok(pal) = TuiPalette::resolve(&state.dir, Some(next)) {
                             state.palette = pal;
@@ -15758,10 +16243,7 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, modal: &ApprovalModal,
         (None, Some(kind)) => kind.clone(),
         (None, None) => String::new(),
     };
-    let title = truncate_single_line(
-        &modal.request.title,
-        inner.width.saturating_sub(2) as usize,
-    );
+    let title = truncate_single_line(&modal.request.title, inner.width.saturating_sub(2) as usize);
     let hint = if is_question {
         "↑/↓ choose · Enter answer · Esc dismiss"
     } else {
@@ -15800,7 +16282,11 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, modal: &ApprovalModal,
                 Style::default()
                     .fg(if selected { p.text } else { p.text_dim })
                     .bg(row_bg)
-                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                    .add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
             ),
         ]));
     }
@@ -15811,10 +16297,7 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, modal: &ApprovalModal,
         )));
     }
     lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        hint,
-        Style::default().fg(p.muted),
-    )));
+    lines.push(Line::from(Span::styled(hint, Style::default().fg(p.muted))));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -15826,7 +16309,9 @@ fn draw_settings_modal(
     p: &TuiPalette,
     hit: &mut UiHitMap,
 ) {
-    let modal_w = ((area.width as f32 * 0.62) as u16).clamp(48, 76).min(area.width);
+    let modal_w = ((area.width as f32 * 0.62) as u16)
+        .clamp(48, 76)
+        .min(area.width);
     let modal_h = 19u16.min(area.height);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(modal_w) / 2,
@@ -15862,18 +16347,69 @@ fn draw_settings_modal(
         PermissionPosture::Allow => "allow (YOLO · asks questions)",
     };
     let items: [(&str, String); SETTINGS_COUNT] = [
-        ("Harness", format!("{} ({})", state.harness, execution_mode_label(&state.harness))),
+        (
+            "Harness",
+            format!(
+                "{} ({})",
+                state.harness,
+                execution_mode_label(&state.harness)
+            ),
+        ),
         ("Role", state.role.clone()),
-        ("Orchestrator team", state.orchestrator_team.settings_summary()),
-        ("Thinking effort", state.thinking_level.clone().unwrap_or_else(|| "off".into())),
+        (
+            "Orchestrator team",
+            state.orchestrator_team.settings_summary(),
+        ),
+        (
+            "Thinking effort",
+            state.thinking_level.clone().unwrap_or_else(|| "off".into()),
+        ),
         ("Naked mode", naked_val.into()),
-        ("Freehand mode", if state.effective_freehand() == FreehandMode::On { "on (bash-only)".into() } else { "off".into() }),
-        ("Model tier", theme::model_tier_label(state.model_tier).into()),
+        (
+            "Freehand mode",
+            if state.effective_freehand() == FreehandMode::On {
+                "on (bash-only)".into()
+            } else {
+                "off".into()
+            },
+        ),
+        (
+            "Model tier",
+            theme::model_tier_label(state.model_tier).into(),
+        ),
         ("Theme", state.palette.name.clone()),
-        ("Dry-run preview", if state.dry_run { "on".into() } else { "off".into() }),
-        ("Inspector drawer", if state.show_inspector { "on".into() } else { "off".into() }),
-        ("Smart hints", if state.show_hints { "on".into() } else { "off".into() }),
-        ("Quota auto-failover", if state.auto_failover { "on".into() } else { "off".into() }),
+        (
+            "Dry-run preview",
+            if state.dry_run {
+                "on".into()
+            } else {
+                "off".into()
+            },
+        ),
+        (
+            "Inspector drawer",
+            if state.show_inspector {
+                "on".into()
+            } else {
+                "off".into()
+            },
+        ),
+        (
+            "Smart hints",
+            if state.show_hints {
+                "on".into()
+            } else {
+                "off".into()
+            },
+        ),
+        (
+            "Quota auto-failover",
+            if state.auto_failover {
+                "on".into()
+            } else {
+                "off".into()
+            },
+        ),
         (
             "Mouse capture",
             if state.mouse_capture {
@@ -15910,12 +16446,13 @@ fn draw_settings_modal(
                 Style::default()
                     .fg(if is_sel { p.text } else { p.text_dim })
                     .bg(row_bg)
-                    .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
             ),
-            Span::styled(
-                val.clone(),
-                Style::default().fg(p.accent_alt).bg(row_bg),
-            ),
+            Span::styled(val.clone(), Style::default().fg(p.accent_alt).bg(row_bg)),
         ]));
     }
     frame.render_widget(Paragraph::new(lines), inner);
@@ -16005,20 +16542,13 @@ fn execute_auth_modal_action(state: &mut TuiState, action: AuthAction) {
         }
         _ => {}
     }
-    let idx = state
-        .auth_modal
-        .as_ref()
-        .map(|m| m.selected)
-        .unwrap_or(0);
+    let idx = state.auth_modal.as_ref().map(|m| m.selected).unwrap_or(0);
     let Some(entry) = state.auth_hub.entries.get(idx).cloned() else {
         return;
     };
     if !entry.installed && entry.harness != "morpheus" {
         if let Some(m) = state.auth_modal.as_mut() {
-            m.status_line = Some((
-                format!("{} is not installed in PATH", entry.harness),
-                false,
-            ));
+            m.status_line = Some((format!("{} is not installed in PATH", entry.harness), false));
         }
         return;
     }
@@ -16121,8 +16651,8 @@ fn handle_auth_key(state: &mut TuiState, key: KeyEvent) {
                     .as_mut()
                     .and_then(|m| m.api_key_prompt.as_mut())
                 {
-                    p.env_idx = (p.env_idx + MORPHEUS_API_KEY_ENVS.len() - 1)
-                        % MORPHEUS_API_KEY_ENVS.len();
+                    p.env_idx =
+                        (p.env_idx + MORPHEUS_API_KEY_ENVS.len() - 1) % MORPHEUS_API_KEY_ENVS.len();
                 }
             }
             KeyCode::Backspace => {
@@ -16160,9 +16690,11 @@ fn handle_auth_key(state: &mut TuiState, key: KeyEvent) {
                         }
                     } else {
                         std::env::set_var(env_key, trimmed);
-                        state
-                            .auth_hub
-                            .probe_one("morpheus", state.provider.clone(), state.dir.clone());
+                        state.auth_hub.probe_one(
+                            "morpheus",
+                            state.provider.clone(),
+                            state.dir.clone(),
+                        );
                         state.model_catalog.refresh();
                         if let Some(m) = state.auth_modal.as_mut() {
                             m.status_line = Some((
@@ -16235,12 +16767,7 @@ fn handle_auth_key(state: &mut TuiState, key: KeyEvent) {
     }
 }
 
-fn draw_auth_login_subview(
-    frame: &mut Frame,
-    area: Rect,
-    state: &mut TuiState,
-    p: &TuiPalette,
-) {
+fn draw_auth_login_subview(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
     let modal_w = area.width.saturating_sub(4).clamp(62, 108).min(area.width);
     let modal_h = area.height.saturating_sub(4).clamp(16, 28).min(area.height);
     let x = area.x + area.width.saturating_sub(modal_w) / 2;
@@ -16339,7 +16866,12 @@ fn draw_auth_login_subview(
     let banner_line = if let Some(code) = &last_code {
         let url_part = last_url
             .as_deref()
-            .map(|u| format!(" · {}", truncate_single_line(u, chunks[1].width.saturating_sub(28) as usize)))
+            .map(|u| {
+                format!(
+                    " · {}",
+                    truncate_single_line(u, chunks[1].width.saturating_sub(28) as usize)
+                )
+            })
             .unwrap_or_default();
         Line::from(vec![
             Span::styled("  code ", Style::default().fg(p.muted).bg(p.surface)),
@@ -16375,13 +16907,33 @@ fn draw_auth_login_subview(
     // Clickable actions bar
     let mut actions: Vec<(&str, AuthAction, bool, ratatui::style::Color)> = Vec::new();
     if last_url.is_some() {
-        actions.push((" [Ctrl+O] Open Browser ", AuthAction::OpenLoginUrl, true, p.accent));
-        actions.push((" [Ctrl+Y] Copy URL ", AuthAction::CopyLoginUrl, true, p.accent_alt));
+        actions.push((
+            " [Ctrl+O] Open Browser ",
+            AuthAction::OpenLoginUrl,
+            true,
+            p.accent,
+        ));
+        actions.push((
+            " [Ctrl+Y] Copy URL ",
+            AuthAction::CopyLoginUrl,
+            true,
+            p.accent_alt,
+        ));
     }
     if last_code.is_some() {
-        actions.push((" [Ctrl+K] Copy Code ", AuthAction::CopyDeviceCode, true, p.success));
+        actions.push((
+            " [Ctrl+K] Copy Code ",
+            AuthAction::CopyDeviceCode,
+            true,
+            p.success,
+        ));
     }
-    actions.push((" [Esc] Cancel Login ", AuthAction::CancelLogin, true, p.warning));
+    actions.push((
+        " [Esc] Cancel Login ",
+        AuthAction::CancelLogin,
+        true,
+        p.warning,
+    ));
 
     let mut btn_spans: Vec<Span<'static>> = Vec::new();
     let mut cur_x = chunks[2].x;
@@ -16468,12 +17020,7 @@ fn draw_auth_login_subview(
     frame.render_widget(Paragraph::new(footer), chunks[5]);
 }
 
-fn draw_api_key_subview(
-    frame: &mut Frame,
-    area: Rect,
-    state: &mut TuiState,
-    p: &TuiPalette,
-) {
+fn draw_api_key_subview(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
     let Some(prompt) = state
         .auth_modal
         .as_ref()
@@ -16536,7 +17083,10 @@ fn draw_api_key_subview(
                     .bg(p.surface)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("· Tab cycles provider", Style::default().fg(p.muted).bg(p.surface)),
+            Span::styled(
+                "· Tab cycles provider",
+                Style::default().fg(p.muted).bg(p.surface),
+            ),
         ]),
         Line::default(),
         Line::from(prov_spans),
@@ -16546,7 +17096,11 @@ fn draw_api_key_subview(
                 Style::default().fg(p.text_dim).bg(p.surface),
             ),
             Span::styled(
-                if already_set { "(currently set)" } else { "(not set)" },
+                if already_set {
+                    "(currently set)"
+                } else {
+                    "(not set)"
+                },
                 Style::default()
                     .fg(if already_set { p.success } else { p.warning })
                     .bg(p.surface),
@@ -16558,7 +17112,11 @@ fn draw_api_key_subview(
             Span::styled(
                 masked,
                 Style::default()
-                    .fg(if prompt.value.is_empty() { p.muted } else { p.text })
+                    .fg(if prompt.value.is_empty() {
+                        p.muted
+                    } else {
+                        p.text
+                    })
                     .bg(p.surface_alt),
             ),
         ]),
@@ -16571,12 +17129,7 @@ fn draw_api_key_subview(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_auth_modal(
-    frame: &mut Frame,
-    area: Rect,
-    state: &mut TuiState,
-    p: &TuiPalette,
-) {
+fn draw_auth_modal(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
     if state
         .auth_modal
         .as_ref()
@@ -16624,17 +17177,18 @@ fn draw_auth_modal(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // header
-            Constraint::Length(1), // spacer
+            Constraint::Length(1),                                   // header
+            Constraint::Length(1),                                   // spacer
             Constraint::Length(state.auth_hub.entries.len() as u16), // harness rows
-            Constraint::Length(1), // spacer
+            Constraint::Length(1),                                   // spacer
             Constraint::Length(2), // selected harness detail / quota / pi provider
             Constraint::Length(1), // action bar (clickable)
             Constraint::Min(1),    // status / busy feedback
         ])
         .split(inner);
 
-    let spin = SPINNER_FRAMES[((state.started_at.elapsed().as_millis() / 80) as usize) % SPINNER_FRAMES.len()];
+    let spin = SPINNER_FRAMES
+        [((state.started_at.elapsed().as_millis() / 80) as usize) % SPINNER_FRAMES.len()];
     let mut header_spans = vec![
         Span::styled(
             "◆ harness auth & accounts ",
@@ -16685,7 +17239,11 @@ fn draw_auth_modal(
             Span::styled(
                 prefix,
                 Style::default()
-                    .fg(if is_sel || is_active { p.accent } else { p.muted })
+                    .fg(if is_sel || is_active {
+                        p.accent
+                    } else {
+                        p.muted
+                    })
                     .bg(row_bg),
             ),
             Span::styled(
@@ -16752,7 +17310,10 @@ fn draw_auth_modal(
         if entry.harness == "pi" {
             let target_prov = state.selected_pi_provider(None);
             detail_lines.push(Line::from(vec![
-                Span::styled("  target provider: ", Style::default().fg(p.muted).bg(p.surface)),
+                Span::styled(
+                    "  target provider: ",
+                    Style::default().fg(p.muted).bg(p.surface),
+                ),
                 Span::styled(
                     target_prov,
                     Style::default()
@@ -16772,7 +17333,10 @@ fn draw_auth_modal(
             )];
             for (bi, b) in entry.quota_buckets.iter().enumerate() {
                 if bi > 0 {
-                    qspans.push(Span::styled(" · ", Style::default().fg(p.muted).bg(p.surface)));
+                    qspans.push(Span::styled(
+                        " · ",
+                        Style::default().fg(p.muted).bg(p.surface),
+                    ));
                 }
                 let qcolor = if b.remaining_pct == 0 {
                     p.error
@@ -16826,8 +17390,18 @@ fn draw_auth_modal(
     let buttons: [(&str, AuthAction, bool, ratatui::style::Color); 5] = [
         (login_btn_label, AuthAction::Login, can_login, p.success),
         (" [x] Logout ", AuthAction::Logout, can_logout, p.warning),
-        (" [s] Switch Account ", AuthAction::SwitchAccount, can_switch, p.accent),
-        (" [Enter] Use ", AuthAction::UseHarness, can_use, p.accent_alt),
+        (
+            " [s] Switch Account ",
+            AuthAction::SwitchAccount,
+            can_switch,
+            p.accent,
+        ),
+        (
+            " [Enter] Use ",
+            AuthAction::UseHarness,
+            can_use,
+            p.accent_alt,
+        ),
         (" [r] Refresh ", AuthAction::Refresh, true, p.text_dim),
     ];
     let mut btn_spans: Vec<Span<'static>> = Vec::new();
@@ -16865,7 +17439,10 @@ fn draw_auth_modal(
     // Status / busy line
     let status_line = if let Some(busy) = &modal.busy_label {
         Line::from(vec![
-            Span::styled(format!("{spin} "), Style::default().fg(p.accent).bg(p.surface)),
+            Span::styled(
+                format!("{spin} "),
+                Style::default().fg(p.accent).bg(p.surface),
+            ),
             Span::styled(busy.clone(), Style::default().fg(p.text).bg(p.surface)),
         ])
     } else if let Some((msg, ok)) = &modal.status_line {
@@ -17032,7 +17609,10 @@ fn draw_resume_picker(
     hit.modal_rect = Some(modal);
 
     frame.render_widget(Clear, modal);
-    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), modal);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(p.surface)),
+        modal,
+    );
 
     let inner = Rect {
         x: modal.x + 2,
@@ -17163,12 +17743,19 @@ fn draw_resume_picker(
     hit.modal_list_area = Some(chunks[3]);
     hit.modal_scroll_offset = scroll_offset;
 
+    let deep_running = picker.deep_search_running();
     let item_indices = picker.filtered_indices_cached(&index.sessions, index.version);
     let mut rows: Vec<Line<'static>> = Vec::new();
     if item_indices.is_empty() && index.scanning {
         let spin = SPINNER_FRAMES[spin_tick % SPINNER_FRAMES.len()];
         rows.push(Line::from(Span::styled(
             format!("  {spin} scanning Morpheus tabs & foreign sessions..."),
+            Style::default().fg(p.accent).bg(p.surface),
+        )));
+    } else if item_indices.is_empty() && deep_running {
+        let spin = SPINNER_FRAMES[spin_tick % SPINNER_FRAMES.len()];
+        rows.push(Line::from(Span::styled(
+            format!("  {spin} reading conversation contents..."),
             Style::default().fg(p.accent).bg(p.surface),
         )));
     } else if item_indices.is_empty() {
@@ -17216,13 +17803,7 @@ fn draw_resume_picker(
             };
             let title_budget = (inner.width as usize).saturating_sub(36);
             let title_clean = item.title.replace(['\n', '\r'], " ");
-            let short_title = if title_clean.chars().count() > title_budget {
-                let mut s: String = title_clean.chars().take(title_budget.saturating_sub(1)).collect();
-                s.push('…');
-                s
-            } else {
-                title_clean
-            };
+            let short_title = elide_middle(&title_clean, title_budget);
             rows.push(Line::from(vec![
                 Span::styled(
                     prefix,
@@ -17235,7 +17816,11 @@ fn draw_resume_picker(
                     Style::default()
                         .fg(source_color)
                         .bg(row_bg)
-                        .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+                        .add_modifier(if is_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
                 ),
                 Span::styled(
                     format!(" {}", short_title),
@@ -17251,7 +17836,10 @@ fn draw_resume_picker(
     let safe_cursor = picker.cursor.min(picker.query.len());
     let cursor_cols = str_display_width(&picker.query[..safe_cursor]) as u16;
     let cx = chunks[1].x.saturating_add(2).saturating_add(cursor_cols);
-    frame.set_cursor_position((cx.min(chunks[1].x + chunks[1].width.saturating_sub(1)), chunks[1].y));
+    frame.set_cursor_position((
+        cx.min(chunks[1].x + chunks[1].width.saturating_sub(1)),
+        chunks[1].y,
+    ));
 }
 
 fn execute_team_modal_action(state: &mut TuiState, action: TeamAction) {
@@ -17351,7 +17939,10 @@ fn draw_orchestrator_team_strip(
         let (val, is_set) = match state.orchestrator_team.get(slot) {
             Some(b) => (truncate_single_line(&b.label(), per_slot_budget), true),
             None if slot == TeamSlot::Supervisor => (
-                truncate_single_line(&format!("{}/{}", state.harness, state.model), per_slot_budget),
+                truncate_single_line(
+                    &format!("{}/{}", state.harness, state.model),
+                    per_slot_budget,
+                ),
                 false,
             ),
             None => ("unset".to_string(), false),
@@ -17381,7 +17972,11 @@ fn draw_orchestrator_team_strip(
             Style::default()
                 .fg(chip_fg)
                 .bg(p.surface_alt)
-                .add_modifier(if is_set { Modifier::BOLD } else { Modifier::empty() }),
+                .add_modifier(if is_set {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         ));
         state.hit_map.orchestrator_strip_slots.push((
             Rect {
@@ -17489,12 +18084,7 @@ fn handle_team_key(state: &mut TuiState, key: KeyEvent) {
     }
 }
 
-fn draw_team_modal(
-    frame: &mut Frame,
-    area: Rect,
-    state: &mut TuiState,
-    p: &TuiPalette,
-) {
+fn draw_team_modal(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
     let Some(modal) = state.team_modal.as_ref() else {
         return;
     };
@@ -17551,8 +18141,16 @@ fn draw_team_modal(
             Span::styled(
                 role_badge.0,
                 Style::default()
-                    .fg(if state.role == "orchestrator" { p.bg } else { p.text_dim })
-                    .bg(if state.role == "orchestrator" { role_badge.1 } else { p.surface_alt })
+                    .fg(if state.role == "orchestrator" {
+                        p.bg
+                    } else {
+                        p.text_dim
+                    })
+                    .bg(if state.role == "orchestrator" {
+                        role_badge.1
+                    } else {
+                        p.surface_alt
+                    })
                     .add_modifier(Modifier::BOLD),
             ),
         ])),
@@ -17590,7 +18188,10 @@ fn draw_team_modal(
                 format!("(inherits active: {}/{})", state.harness, state.model),
                 p.muted,
             ),
-            None => ("(unset · click or press Enter to pick)".to_string(), p.muted),
+            None => (
+                "(unset · click or press Enter to pick)".to_string(),
+                p.muted,
+            ),
         };
         rows.push(Line::from(vec![
             Span::styled(
@@ -17602,20 +18203,31 @@ fn draw_team_modal(
                 Style::default()
                     .fg(if is_sel { p.text } else { p.text_dim })
                     .bg(row_bg)
-                    .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
             ),
             Span::styled(
                 truncate_single_line(&val_text, chunks[3].width.saturating_sub(17) as usize),
                 Style::default()
                     .fg(val_color)
                     .bg(row_bg)
-                    .add_modifier(if binding.is_some() { Modifier::BOLD } else { Modifier::empty() }),
+                    .add_modifier(if binding.is_some() {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
             ),
         ]));
         rows.push(Line::from(vec![
             Span::styled("  ", Style::default().bg(row_bg)),
             Span::styled(
-                truncate_single_line(slot.description(), chunks[3].width.saturating_sub(3) as usize),
+                truncate_single_line(
+                    slot.description(),
+                    chunks[3].width.saturating_sub(3) as usize,
+                ),
                 Style::default().fg(p.muted).bg(row_bg),
             ),
         ]));
@@ -17630,10 +18242,25 @@ fn draw_team_modal(
         " [a] Switch to Orchestrator "
     };
     let buttons: [(&str, TeamAction, bool, ratatui::style::Color); 4] = [
-        (" [Enter] Pick Model ", TeamAction::PickModel, true, p.accent),
-        (" [c] Use Current ", TeamAction::UseCurrent, true, p.accent_alt),
+        (
+            " [Enter] Pick Model ",
+            TeamAction::PickModel,
+            true,
+            p.accent,
+        ),
+        (
+            " [c] Use Current ",
+            TeamAction::UseCurrent,
+            true,
+            p.accent_alt,
+        ),
         (" [x] Clear ", TeamAction::ClearSlot, can_clear, p.warning),
-        (activate_label, TeamAction::ActivateOrchestrator, true, p.success),
+        (
+            activate_label,
+            TeamAction::ActivateOrchestrator,
+            true,
+            p.success,
+        ),
     ];
     let mut btn_spans: Vec<Span<'static>> = Vec::new();
     let mut cur_x = chunks[5].x;
@@ -17851,7 +18478,10 @@ fn draw_model_picker(
     hit.modal_rect = Some(modal);
 
     frame.render_widget(Clear, modal);
-    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), modal);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(p.surface)),
+        modal,
+    );
 
     let inner = Rect {
         x: modal.x + 2,
@@ -17959,10 +18589,7 @@ fn draw_model_picker(
     let search_line = Line::from(vec![
         Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
         if picker.query.is_empty() {
-            Span::styled(
-                placeholder,
-                Style::default().fg(p.muted).bg(p.surface_alt),
-            )
+            Span::styled(placeholder, Style::default().fg(p.muted).bg(p.surface_alt))
         } else {
             Span::styled(
                 picker.query.clone(),
@@ -18047,7 +18674,11 @@ fn draw_model_picker(
                             p.text_dim
                         })
                         .bg(row_bg)
-                        .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+                        .add_modifier(if is_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
                 ),
                 Span::styled(
                     format!(" {:<8}", tier_label),
@@ -18068,7 +18699,10 @@ fn draw_model_picker(
     let safe_cursor = picker.cursor.min(picker.query.len());
     let cursor_cols = str_display_width(&picker.query[..safe_cursor]) as u16;
     let cx = chunks[1].x.saturating_add(2).saturating_add(cursor_cols);
-    frame.set_cursor_position((cx.min(chunks[1].x + chunks[1].width.saturating_sub(1)), chunks[1].y));
+    frame.set_cursor_position((
+        cx.min(chunks[1].x + chunks[1].width.saturating_sub(1)),
+        chunks[1].y,
+    ));
 }
 
 fn harness_is_available(name: &str) -> bool {
@@ -18097,14 +18731,13 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
         let tok_lower = token.to_ascii_lowercase();
         if let Some(pos) = cand_lower.find(&tok_lower) {
             // Contiguous substring match gets a strong bonus, especially at start or after '/'.
-            let boundary_bonus = if pos == 0
-                || cand_lower[..pos].ends_with('/')
-                || cand_lower[..pos].ends_with('-')
-            {
-                40
-            } else {
-                0
-            };
+            let boundary_bonus =
+                if pos == 0 || cand_lower[..pos].ends_with('/') || cand_lower[..pos].ends_with('-')
+                {
+                    40
+                } else {
+                    0
+                };
             total_score += 100 + boundary_bonus - (pos as i32);
             continue;
         }
@@ -18139,4 +18772,3 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
 
     Some(total_score)
 }
-

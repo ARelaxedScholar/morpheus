@@ -55,7 +55,10 @@ pub(super) fn write_osc52_clipboard(text: &str) -> Result<&'static str, String> 
     Ok(if in_tmux { "osc52 (tmux)" } else { "osc52" })
 }
 
-pub(super) fn clipboard_commands(wayland: bool, macos: bool) -> [(&'static str, &'static [&'static str], &'static str); 4] {
+pub(super) fn clipboard_commands(
+    wayland: bool,
+    macos: bool,
+) -> [(&'static str, &'static [&'static str], &'static str); 4] {
     if macos {
         [
             ("pbcopy", &[][..], "pbcopy"),
@@ -108,7 +111,8 @@ pub(super) fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
     })
 }
 
-pub(super) const CLIPBOARD_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+pub(super) const CLIPBOARD_IMAGE_MIMES: &[&str] =
+    &["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 pub(super) fn pick_supported_image_mime(types_output: &str) -> Option<&'static str> {
     let offered: Vec<&str> = types_output.lines().map(str::trim).collect();
@@ -250,11 +254,7 @@ pub(super) fn read_clipboard_text() -> Option<String> {
         ]
     };
     for (cmd, args) in commands {
-        if let Ok(out) = Command::new(cmd)
-            .args(*args)
-            .stdin(Stdio::null())
-            .output()
-        {
+        if let Ok(out) = Command::new(cmd).args(*args).stdin(Stdio::null()).output() {
             if out.status.success() {
                 if let Ok(text) = String::from_utf8(out.stdout) {
                     if !text.is_empty() {
@@ -355,7 +355,11 @@ pub(super) fn resolve_user_path(raw: &str, cwd: &std::path::Path) -> Option<Path
             .unwrap_or_else(|| PathBuf::from(&cleaned))
     } else {
         let p = PathBuf::from(&cleaned);
-        if p.is_absolute() { p } else { cwd.join(p) }
+        if p.is_absolute() {
+            p
+        } else {
+            cwd.join(p)
+        }
     };
     if expanded.is_file() {
         Some(expanded)
@@ -482,4 +486,3 @@ pub(super) fn append_image_file_refs(prompt: &str, images: &[AttachedImage]) -> 
         format!("{}\n\n{}", prompt.trim_end(), refs.join("\n"))
     }
 }
-

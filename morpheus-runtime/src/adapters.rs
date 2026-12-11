@@ -26,6 +26,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 /// Receipts larger than this are elided to handles when handle mode is active.
 pub const RECEIPT_ELISION_THRESHOLD_BYTES: usize = 1024;
@@ -84,10 +85,7 @@ impl PermissionPosture {
 /// out-of-band prompt bridge for a non-interactive CLI, so it at least prevents
 /// a prompt that nobody can answer (Claude `--permission-prompts none`, Codex
 /// `--ask-for-approval never`).
-pub fn cli_permission_args(
-    harness: &str,
-    posture: PermissionPosture,
-) -> &'static [&'static str] {
+pub fn cli_permission_args(harness: &str, posture: PermissionPosture) -> &'static [&'static str] {
     use PermissionPosture::{Allow, Ask, Reject};
     match (harness, posture) {
         ("reasonix", Reject) => &["--permission-mode", "read-only"],
@@ -109,10 +107,7 @@ pub fn cli_permission_args(
 }
 
 /// Documented permission flags for an ACP harness (`reasonix acp`, `agy acp`).
-pub fn acp_permission_args(
-    harness: &str,
-    posture: PermissionPosture,
-) -> &'static [&'static str] {
+pub fn acp_permission_args(harness: &str, posture: PermissionPosture) -> &'static [&'static str] {
     use PermissionPosture::{Allow, Ask, Reject};
     match (harness, posture) {
         ("reasonix", Reject) => &["-permission-mode", "read-only"],
@@ -489,7 +484,8 @@ impl HarnessManifest {
     }
 
     fn build_static_spec(&self) -> &'static HarnessSpec {
-        let leak_str = |s: &str| -> &'static str { Box::leak(s.trim().to_string().into_boxed_str()) };
+        let leak_str =
+            |s: &str| -> &'static str { Box::leak(s.trim().to_string().into_boxed_str()) };
         let leak_slice = |items: &[String]| -> &'static [&'static str] {
             let v: Vec<&'static str> = items.iter().map(|s| leak_str(s)).collect();
             Box::leak(v.into_boxed_slice())
@@ -683,7 +679,9 @@ fn sanitize_custom_manifest(mut manifest: HarnessManifest) -> Option<HarnessMani
     if builtin_name_conflict(manifest.name.trim()) {
         return None;
     }
-    manifest.aliases.retain(|alias| !builtin_name_conflict(alias.trim()));
+    manifest
+        .aliases
+        .retain(|alias| !builtin_name_conflict(alias.trim()));
     Some(manifest)
 }
 
@@ -870,7 +868,8 @@ pub fn acp_command_for(
     if let Some(spec) = harness_spec(harness) {
         if let Some(cli) = spec.cli {
             if cli.prompt_mode == CliPrompt::Acp {
-                let mut args: Vec<String> = cli.prefix_args.iter().map(|s| (*s).to_string()).collect();
+                let mut args: Vec<String> =
+                    cli.prefix_args.iter().map(|s| (*s).to_string()).collect();
                 args.extend(acp_permission_args_for(spec.name, posture));
                 args.extend(cli.suffix_args.iter().map(|s| (*s).to_string()));
                 return Some((cli.program, args));
@@ -878,7 +877,11 @@ pub fn acp_command_for(
         }
     }
     if matches!(harness, "reasonix" | "agy") {
-        let program = if harness == "reasonix" { "reasonix" } else { "agy" };
+        let program = if harness == "reasonix" {
+            "reasonix"
+        } else {
+            "agy"
+        };
         let mut args = vec!["acp".to_string()];
         args.extend(acp_permission_args_for(harness, posture));
         return Some((program, args));
@@ -1338,6 +1341,41 @@ fn tool_allowed(tool: &Value, mask: u64) -> bool {
     }
 }
 
+/// How long a harness may linger after its terminal event before Morpheus
+/// stops waiting and kills the one-shot child. A well behaved harness has
+/// already exited by then (its stdout pipe is closed at exit), so it still
+/// reports its own exit code; only a harness that parks after its final event
+/// gets killed.
+const TERMINAL_EVENT_EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// Does this stdout line close the turn, even if the child keeps running?
+///
+/// A turn ends when the harness *says* it ended, not when the process happens
+/// to die: `pi -p --mode json` emits `{"type": "agent_settled"}` (documented in
+/// `pi/docs/json.md`) and then lingers indefinitely with its stdout pipe open,
+/// so an EOF-only reader kept the turn — and the TUI's "streaming" block —
+/// alive long after the answer was complete. Only documented markers count; an
+/// unknown event, or an unparseable line, keeps the plain EOF contract.
+fn terminal_stream_event(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    match value.get("type").and_then(Value::as_str) {
+        // pi: "Pi will not continue automatically". `agent_end` does not close
+        // the turn — retries, compaction recovery or steering may follow.
+        Some("agent_settled") => true,
+        // claude `-p --output-format stream-json`: the turn's result carries a
+        // `subtype`. A bare `{"type": "result"}` from some other payload must
+        // not be mistaken for the end of a live turn.
+        Some("result") => value.get("subtype").is_some(),
+        _ => false,
+    }
+}
+
 /// Official native CLI invocation. No transport interception: Morpheus builds
 /// the documented command and reads its stdout.
 #[derive(Debug, Clone)]
@@ -1476,9 +1514,7 @@ impl<'a> NativeCli<'a> {
         // requested effort into the variant when the caller did not already
         // choose one.
         let model_arg = match (model, effort) {
-            (Some(model), Some(effort))
-                if spec.name == "opencode" && !model.contains('#') =>
-            {
+            (Some(model), Some(effort)) if spec.name == "opencode" && !model.contains('#') => {
                 Some(format!("{model}#{effort}"))
             }
             (Some(model), _) => Some(model.to_string()),
@@ -1664,127 +1700,22 @@ impl<'a> NativeCli<'a> {
         current_epoch: u64,
         on_started: Option<&dyn Fn()>,
     ) -> Result<NativeCliResult> {
-        let metrics = match evaluate(ctx, grant, spec, current_epoch)? {
-            Ok(metrics) => metrics,
-            Err(reason) => {
-                let detail = format!(
-                    "{reason:?} while invoking native CLI {} for {}",
-                    spec.name, ctx.request_id
-                );
-                record_refusal(self.ledger, ctx, reason, &detail)?;
-                return Err(RuntimeError::refusal(reason, detail));
-            }
-        };
-
-        let mut command = Self::build_command_with_options(
+        // One read path for every line CLI: buffering the whole turn is the
+        // streaming reader with a no-op hook. Sharing it means a harness that
+        // reports its terminal event and then lingers (pi) ends the turn here
+        // too, instead of hanging `morpheus run --harness pi` forever.
+        self.run_streaming_with_hook(
+            ctx,
+            grant,
             spec,
             prompt,
             allowed_tools,
             cwd,
-            Some(ctx.model.as_str()),
-            ctx.thinking_effort.as_deref(),
+            current_epoch,
             None,
-            ctx.permission,
-        )?;
-        let stdin_piped = spec
-            .cli
-            .map(|cli| cli.prompt_mode == CliPrompt::Stdin)
-            .unwrap_or(false);
-        command
-            .stdin(if stdin_piped {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let shape = ShapeAccounting {
-            prefix_bytes: prompt.len() as u64,
-            prefix_tokens: metrics.output_prefix_tokens,
-            tools_count: allowed_tools.len() as u64,
-            tools_bytes: allowed_tools.iter().map(|t| t.len() as u64).sum(),
-            request_sha256: sha256_hex(prompt.as_bytes()),
-        };
-        self.ledger.append(LedgerRow::request_shaped(
-            ctx.request_id.clone(),
-            ctx.harness.clone(),
-            ctx.route(),
-            PolicySnapshot::from_axes(&ctx.policy),
-            shape,
-        ))?;
-
-        // ACP agents are JSON-RPC servers, not one-shot prompt commands. The
-        // gate and the `RequestShaped` row above are identical; only the
-        // transport differs.
-        if spec.cli.map(|cli| cli.prompt_mode) == Some(CliPrompt::Acp) {
-            let program = command.get_program().to_string_lossy().into_owned();
-            let args: Vec<String> = command
-                .get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-            let acp = crate::acp::run_acp_prompt_with_hook(
-                &program,
-                &args,
-                cwd,
-                prompt,
-                &ctx.request_id,
-                metrics,
-                ctx.permission,
-                on_started,
-            )?;
-            self.ledger.append(LedgerRow::response_observed(
-                ctx.request_id.clone(),
-                ctx.harness.clone(),
-                1,
-            ))?;
-            return Ok(NativeCliResult {
-                request_id: ctx.request_id.clone(),
-                status_code: acp.status_code,
-                stdout: acp.text,
-                stderr: acp.stderr,
-                metrics,
-            });
-        }
-
-        let mut child = command
-            .spawn()
-            .map_err(|e| RuntimeError::Adapter(format!("spawn {}: {e}", spec.name)))?;
-        // The child is running: this is the first moment the prompt can reach
-        // a model, so it is the only safe point to commit one-shot delivery.
-        if let Some(hook) = on_started {
-            hook();
-        }
-        let stdin_handle = if stdin_piped {
-            child.stdin.take().map(|mut stdin| {
-                let bytes = prompt.as_bytes().to_vec();
-                std::thread::spawn(move || {
-                    let _ = stdin.write_all(&bytes);
-                })
-            })
-        } else {
-            None
-        };
-        let output = child
-            .wait_with_output()
-            .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?;
-        if let Some(handle) = stdin_handle {
-            let _ = handle.join();
-        }
-
-        self.ledger.append(LedgerRow::response_observed(
-            ctx.request_id.clone(),
-            ctx.harness.clone(),
-            1,
-        ))?;
-
-        Ok(NativeCliResult {
-            request_id: ctx.request_id.clone(),
-            status_code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            metrics,
-        })
+            |_| {},
+            on_started,
+        )
     }
 
     /// Gate, then run the official CLI while streaming every stdout line to
@@ -1960,7 +1891,10 @@ impl<'a> NativeCli<'a> {
             if let Some(h) = stdin_handle {
                 let _ = h.join();
             }
-            return Err(RuntimeError::Adapter(format!("{} has no stdout pipe", spec.name)));
+            return Err(RuntimeError::Adapter(format!(
+                "{} has no stdout pipe",
+                spec.name
+            )));
         };
         let Some(stderr) = child.stderr.take() else {
             let _ = child.kill();
@@ -1968,7 +1902,10 @@ impl<'a> NativeCli<'a> {
             if let Some(h) = stdin_handle {
                 let _ = h.join();
             }
-            return Err(RuntimeError::Adapter(format!("{} has no stderr pipe", spec.name)));
+            return Err(RuntimeError::Adapter(format!(
+                "{} has no stderr pipe",
+                spec.name
+            )));
         };
 
         // Drain stderr concurrently (lossy UTF-8 so non-UTF-8 bytes never stall
@@ -1984,6 +1921,7 @@ impl<'a> NativeCli<'a> {
         let mut reader = BufReader::with_capacity(32 * 1024, stdout);
         let mut raw_line = Vec::with_capacity(4096);
         let mut read_err = None;
+        let mut turn_closed = false;
         loop {
             raw_line.clear();
             match reader.read_until(b'\n', &mut raw_line) {
@@ -1999,6 +1937,10 @@ impl<'a> NativeCli<'a> {
                     on_stdout_line(&line);
                     collected.push_str(&line);
                     collected.push('\n');
+                    if terminal_stream_event(&line) {
+                        turn_closed = true;
+                        break;
+                    }
                 }
                 Err(e) => {
                     read_err = Some(e);
@@ -2019,6 +1961,19 @@ impl<'a> NativeCli<'a> {
             )));
         }
 
+        // The turn is already over and recorded; a one-shot child that keeps
+        // running afterwards (pi holds its stdout pipe open forever) must not
+        // keep the caller waiting for an EOF that is never coming.
+        if turn_closed {
+            let deadline = Instant::now() + TERMINAL_EVENT_EXIT_GRACE;
+            while Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+            }
+        }
+
         let status = child
             .wait()
             .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?;
@@ -2035,7 +1990,10 @@ impl<'a> NativeCli<'a> {
 
         Ok(NativeCliResult {
             request_id: ctx.request_id.clone(),
-            status_code: status.code(),
+            // A child killed after its own terminal event ended the turn
+            // successfully; reporting "no exit code" here would make callers
+            // treat a good turn as a crash (`exit_ok` is a real gate).
+            status_code: status.code().or(turn_closed.then_some(0)),
             stdout: collected,
             stderr,
             metrics,
@@ -2103,7 +2061,12 @@ mod tests {
 
         assert_eq!(
             cli_permission_args("claude", Reject),
-            &["--permission-mode", "dontAsk", "--permission-prompts", "none"]
+            &[
+                "--permission-mode",
+                "dontAsk",
+                "--permission-prompts",
+                "none"
+            ]
         );
         assert_eq!(
             cli_permission_args("claude", Ask),
@@ -2826,13 +2789,7 @@ program = "wire"
         assert_eq!(opencode.get_program().to_string_lossy(), "opencode");
         assert_eq!(
             args,
-            vec![
-                "run",
-                "--format",
-                "json",
-                "--archived",
-                "do the thing"
-            ]
+            vec!["run", "--format", "json", "--archived", "do the thing"]
         );
 
         // opencode documents no CLI tool-allowlist flag. Requesting one is a
@@ -2859,13 +2816,10 @@ program = "wire"
         assert!(harness_spec("hashmal-py").is_some());
     }
 
-
     #[test]
     fn workspace_manifest_cannot_hijack_a_builtin_harness() {
-        let dir = std::env::temp_dir().join(format!(
-            "morpheus-harness-hijack-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("morpheus-harness-hijack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let harness_dir = dir.join(".morpheus").join("harnesses");
         crate::trust::trust_workspace_for_test(&dir);
@@ -3026,13 +2980,16 @@ allow = ["--auto"]
         );
 
         // Custom harness models show up automatically in discovery.
-        let models = crate::models::discover_models_for_harness_in("gemini-test", Some(dir.as_path()));
+        let models =
+            crate::models::discover_models_for_harness_in("gemini-test", Some(dir.as_path()));
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gemini-2.5-pro");
         assert!(models[0].is_default);
         assert_eq!(models[1].id, "gemini-2.5-flash");
         assert_eq!(models[1].tier, ModelTier::Lower);
-        assert!(all_harness_specs().iter().any(|s| s.name == gemini_spec.name));
+        assert!(all_harness_specs()
+            .iter()
+            .any(|s| s.name == gemini_spec.name));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

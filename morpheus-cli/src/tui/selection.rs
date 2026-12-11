@@ -172,11 +172,7 @@ mod tests {
 
     #[test]
     fn extracts_single_and_multiline_forward_and_backward_and_strips_gutter() {
-        let cells = rows_from(&[
-            "▎ fn main() {",
-            "▎     println!(\"hi\");",
-            "▎ }",
-        ]);
+        let cells = rows_from(&["▎ fn main() {", "▎     println!(\"hi\");", "▎ }"]);
         let rect = Rect::new(2, 5, 22, 3);
 
         // Single-line forward drag inside line 0 ("fn main")

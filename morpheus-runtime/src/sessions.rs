@@ -25,9 +25,26 @@ use std::path::{Path, PathBuf};
 /// so every session is reachable as the user scrolls.
 const COLLECTED_SESSION_LIMIT: usize = 200;
 
-/// How many bytes of a session file are inspected when building a picker row.
-/// Titles come from the head of the file, never from a full read.
+/// How many bytes of parsed session records are inspected when building a
+/// picker row. Titles come from the head of the file, never from a full read.
 const HEAD_PREVIEW_BYTES: u64 = 16 * 1024;
+
+/// Largest single JSONL record the head scan will parse. Codex opens every
+/// session with an 18 KB `session_meta` line and interleaves multi-kilobyte
+/// developer/tool blobs before the first prompt; a scan that stops at the first
+/// oversized line never reaches a user message and titles the whole session
+/// `<uuid> (no user messages)`.
+const HEAD_MAX_RECORD_BYTES: u64 = 8 * 1024;
+
+/// Hard ceiling on raw bytes consumed while skipping oversized records, so one
+/// pathological file cannot stall discovery.
+const HEAD_MAX_RAW_BYTES: u64 = 1024 * 1024;
+
+/// Bytes read from the end of a session to build the searchable excerpt.
+const TAIL_PREVIEW_BYTES: u64 = 16 * 1024;
+
+/// Longest searchable excerpt kept per session row.
+const MAX_EXCERPT_CHARS: usize = 400;
 
 /// Session files larger than this are not read end-to-end when resuming; only
 /// a bounded tail is inspected.
@@ -176,7 +193,10 @@ pub fn append_morpheus_transcript_turn_rich(
         text: trimmed.to_string(),
         tools: tools.to_vec(),
         model: None,
-        footer: footer.map(str::trim).filter(|f| !f.is_empty()).map(str::to_string),
+        footer: footer
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(str::to_string),
     };
     // Serialize first, then append under an exclusive lock with one write.
     // Several TUI turns (and several windows sharing a profile) can race here;
@@ -202,6 +222,11 @@ pub struct ResumableSession {
     pub source: SessionSource,
     pub source_label: String,
     pub title: String,
+    /// Bounded, whitespace-collapsed text from the most recent user turns, so
+    /// `/resume` can match on what was actually said late in the session, not
+    /// only on the opening title.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub excerpt: String,
     pub path: PathBuf,
     pub updated_unix_ms: u64,
     pub turns: usize,
@@ -278,12 +303,17 @@ fn stream_resumable_sessions<F>(
     F: FnMut(ResumableSession) -> bool,
 {
     for candidate in collect_candidates(workspace_dir, host, home) {
-        let session = if let Some(hit) = cached
-            .and_then(|map| map.get(&candidate.path))
-            .filter(|prev| {
-                prev.updated_unix_ms == candidate.updated_unix_ms
+        let session = if let Some(hit) =
+            cached
+                .and_then(|map| map.get(&candidate.path))
+                .filter(|prev| {
+                    prev.updated_unix_ms == candidate.updated_unix_ms
                     && prev.source == candidate.source
-            }) {
+                    // Rows cached before excerpts existed carry no searchable
+                    // tail text; rescan them once instead of matching on titles
+                    // forever.
+                    && !prev.excerpt.is_empty()
+                }) {
             hit.clone()
         } else {
             let Some(session) = candidate.into_resumable() else {
@@ -332,19 +362,24 @@ impl SessionCandidate {
     /// Phase C: read only the head of the file to build a picker row.
     fn into_resumable(self) -> Option<ResumableSession> {
         let scan = scan_session_head(&self.path, &self.source)?;
-        let (title, turns) = match self.source {
+        let (title, turns, excerpt) = match self.source {
             SessionSource::MorpheusTab => (
                 scan.morpheus_preview
                     .unwrap_or_else(|| "no ledger rows yet".to_string()),
                 scan.rows,
+                String::new(),
             ),
             _ => {
+                let excerpt = scan_session_tail(&self.path, &self.source).unwrap_or_default();
                 let title = if scan.first_user.is_none() && scan.last_user.is_none() {
-                    format!("{} (no user messages)", self.label)
+                    match excerpt.is_empty() {
+                        true => format!("{} (no user messages)", self.label),
+                        false => excerpt.clone(),
+                    }
                 } else {
                     preview_title(scan.first_user.as_deref(), scan.last_user.as_deref())
                 };
-                (title, scan.user_turns)
+                (title, scan.user_turns, excerpt)
             }
         };
         Some(ResumableSession {
@@ -352,6 +387,7 @@ impl SessionCandidate {
             source: self.source,
             source_label: self.label,
             title,
+            excerpt,
             path: self.path,
             updated_unix_ms: self.updated_unix_ms,
             turns,
@@ -449,8 +485,16 @@ fn collect_foreign_candidates(
             home.join(".pi").join("agent").join("sessions"),
             3,
         ),
-        (SessionSource::Claude, home.join(".claude").join("projects"), 3),
-        (SessionSource::Codex, home.join(".codex").join("sessions"), 4),
+        (
+            SessionSource::Claude,
+            home.join(".claude").join("projects"),
+            3,
+        ),
+        (
+            SessionSource::Codex,
+            home.join(".codex").join("sessions"),
+            4,
+        ),
         // Reasonix has used a couple of layouts. Read the documented
         // locations and the real per-project session store when it exists.
         (
@@ -470,11 +514,7 @@ fn collect_foreign_candidates(
         ),
         // qwen-code stores one `chats/<uuid>.jsonl` per conversation under
         // `~/.qwen/projects/<project-slug>/`.
-        (
-            SessionSource::Qwen,
-            home.join(".qwen").join("projects"),
-            3,
-        ),
+        (SessionSource::Qwen, home.join(".qwen").join("projects"), 3),
     ];
 
     for (source, root, max_depth) in roots {
@@ -643,23 +683,37 @@ struct HeadScan {
     morpheus_preview: Option<String>,
 }
 
-/// Read only the first [`HEAD_PREVIEW_BYTES`] of a session file to build the
-/// picker row. Never reads a long transcript end-to-end, and handles mid-UTF-8
-/// truncation at the byte boundary cleanly.
+/// Read the head of a session file to build the picker row: parse up to
+/// [`HEAD_PREVIEW_BYTES`] of records, skipping any single record larger than
+/// [`HEAD_MAX_RECORD_BYTES`] instead of letting it consume the whole window.
+/// Bounded by [`HEAD_MAX_RAW_BYTES`] of raw reads and tolerant of mid-UTF-8
+/// truncation at the cap.
 fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
-    let mut file = File::open(path).ok()?;
-    let mut buf = Vec::with_capacity(HEAD_PREVIEW_BYTES as usize);
-    (&mut file)
-        .take(HEAD_PREVIEW_BYTES)
-        .read_to_end(&mut buf)
-        .ok()?;
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file).take(HEAD_MAX_RAW_BYTES);
+    let mut record = Vec::new();
+    let mut budget = HEAD_PREVIEW_BYTES;
     let mut scan = HeadScan::default();
-    for raw_line in buf.split(|&b| b == b'\n') {
-        let trimmed_bytes = raw_line.trim_ascii();
-        if trimmed_bytes.is_empty() {
+    loop {
+        record.clear();
+        let read = reader.read_until(b'\n', &mut record).ok()?;
+        if read == 0 {
+            break;
+        }
+        let raw_line = record.trim_ascii();
+        if raw_line.is_empty() {
             continue;
         }
-        let Ok(line) = std::str::from_utf8(trimmed_bytes) else {
+        // One oversized record is noise (session metadata, tool blobs), not the
+        // end of the conversation.
+        if raw_line.len() as u64 > HEAD_MAX_RECORD_BYTES {
+            continue;
+        }
+        if raw_line.len() as u64 > budget {
+            break;
+        }
+        budget -= raw_line.len() as u64;
+        let Ok(line) = std::str::from_utf8(raw_line) else {
             continue;
         };
         let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -690,6 +744,90 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
         }
     }
     Some(scan)
+}
+
+/// Case-insensitive raw-text search across one session file, stopping at the
+/// first hit.
+///
+/// This is deliberately dialect-blind: conversation text is written as text, so
+/// a conversation stays findable by what was said inside it even when the
+/// per-harness JSON parser does not understand a record. Reads at most
+/// `max_bytes` so a pathological file cannot stall a search.
+pub fn session_contains(path: &Path, needle: &str, max_bytes: u64) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file).take(max_bytes);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        if line
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+        {
+            return true;
+        }
+    }
+}
+
+/// Read the last [`TAIL_PREVIEW_BYTES`] of a session file and return the user
+/// text it contains, newest turn first, collapsed to one searchable line.
+///
+/// The head gives a session its title; the tail is what makes `/resume`
+/// findable by what was said. Neither needs a full-file read.
+fn scan_session_tail(path: &Path, source: &SessionSource) -> Option<String> {
+    if *source == SessionSource::MorpheusTab {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_PREVIEW_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    // Starting mid-file can split a line; drop the fragment so a partial record
+    // is never parsed as if it were whole.
+    if start > 0 {
+        {
+            let index = bytes.iter().position(|byte| *byte == b'\n')?;
+            bytes.drain(..=index);
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut recent: Vec<String> = Vec::new();
+    let mut chars = 0usize;
+    for line in text.lines().rev() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(text) = user_text(&value, source) else {
+            continue;
+        };
+        let text = collapse_whitespace(&text);
+        if text.is_empty() {
+            continue;
+        }
+        chars += text.len();
+        recent.push(text);
+        if chars >= MAX_EXCERPT_CHARS {
+            break;
+        }
+    }
+    if recent.is_empty() {
+        return None;
+    }
+    recent.reverse();
+    let joined = recent.join(" ");
+    Some(truncate_chars(&joined, MAX_EXCERPT_CHARS))
 }
 
 /// Pull verbatim user text out of each harness's JSONL dialect.
@@ -1256,7 +1394,10 @@ impl ReplayAccumulator {
                         ));
                     }
                 }
-                let model = value.get("model").and_then(Value::as_str).map(str::to_string);
+                let model = value
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let in_tok = value
                     .get("input_tokens")
                     .and_then(Value::as_u64)
@@ -1294,8 +1435,10 @@ impl ReplayAccumulator {
                     for item in items {
                         if item.get("type").and_then(Value::as_str) == Some("tool_result") {
                             if let Some(id) = item.get("tool_use_id").and_then(Value::as_str) {
-                                let is_err =
-                                    item.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                                let is_err = item
+                                    .get("is_error")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
                                 self.mark_tool_result(id, is_err, None);
                             }
                         }
@@ -2139,7 +2282,10 @@ pub fn resume_foreign_session(
         session.source_label.clone(),
         target_harness,
     )
-    .with_recent_messages(recent_verbatim_messages(&session.path, session.source.clone()));
+    .with_recent_messages(recent_verbatim_messages(
+        &session.path,
+        session.source.clone(),
+    ));
     let mut packet = packet;
     engine.seal_handoff_reference(&mut packet)?;
     Ok(packet)
@@ -2147,10 +2293,7 @@ pub fn resume_foreign_session(
 
 /// The trailing user/assistant turns exactly as the source transcript stores
 /// them (best effort; empty when the transcript cannot be replayed).
-fn recent_verbatim_messages(
-    path: &Path,
-    source: SessionSource,
-) -> Vec<HandoffMessage> {
+fn recent_verbatim_messages(path: &Path, source: SessionSource) -> Vec<HandoffMessage> {
     let Ok(replay) = extract_conversation_replay(path, source) else {
         return Vec::new();
     };
@@ -2164,9 +2307,7 @@ fn recent_verbatim_messages(
             }
             match message.role {
                 PreviewRole::User => Some(HandoffMessage::new("user", text)),
-                PreviewRole::Assistant => {
-                    Some(HandoffMessage::new("assistant", text))
-                }
+                PreviewRole::Assistant => Some(HandoffMessage::new("assistant", text)),
             }
         })
         .collect();
@@ -2334,7 +2475,9 @@ mod tests {
             .clone()
             .expect("resume persists a reference document");
         let stored = String::from_utf8_lossy(
-            &engine.read_handle(&receipt).expect("packet reference is readable"),
+            &engine
+                .read_handle(&receipt)
+                .expect("packet reference is readable"),
         )
         .into_owned();
         assert!(stored.contains("Working on it."));
@@ -2443,7 +2586,8 @@ mod tests {
 
     fn set_mtime(path: &Path, unix_ms: u64) {
         let file = File::options().write(true).open(path).unwrap();
-        let modified = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(unix_ms);
+        let modified =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(unix_ms);
         file.set_times(std::fs::FileTimes::new().set_modified(modified))
             .unwrap();
     }
@@ -2496,9 +2640,13 @@ mod tests {
             vec![4_000, 3_000, 2_000, 1_000],
             "sessions stream strictly newest-first across harnesses"
         );
-        assert!(all.windows(2).all(|pair| pair[0].updated_unix_ms > pair[1].updated_unix_ms));
+        assert!(all
+            .windows(2)
+            .all(|pair| pair[0].updated_unix_ms > pair[1].updated_unix_ms));
         assert_eq!(
-            all.iter().map(|session| session.path.clone()).collect::<Vec<_>>(),
+            all.iter()
+                .map(|session| session.path.clone())
+                .collect::<Vec<_>>(),
             vec![tab, newest, middle, oldest]
         );
 
@@ -2676,7 +2824,11 @@ mod tests {
         assert_eq!(agy.total_messages, 2);
         assert_eq!(agy.total_tools, 1);
         assert!(!agy.truncated);
-        assert_eq!(agy.messages[1].text.len(), 2500, "full reply is never truncated");
+        assert_eq!(
+            agy.messages[1].text.len(),
+            2500,
+            "full reply is never truncated"
+        );
         assert_eq!(agy.messages[1].tools[0].tool, "run_command");
         assert_eq!(agy.messages[1].tools[0].summary, "cargo test");
         assert!(agy.messages[1]
@@ -2838,13 +2990,68 @@ mod tests {
 
         let path = morpheus_transcript_path(&state_dir, "host", "race");
         let body = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = body.lines().filter(|line| !line.trim().is_empty()).collect();
+        let lines: Vec<&str> = body
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
         assert_eq!(lines.len(), 8 * 25);
         for line in lines {
             serde_json::from_str::<PreviewMessage>(line)
                 .expect("every transcript row must remain parseable");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn head_scan_skips_oversized_meta_records_and_still_finds_the_first_prompt() {
+        let root = crate::test_support::temp_dir("sessions-codex-head");
+        let home = root.join("home");
+        let file = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("09")
+            .join("rollout-2026-12-09T23-08-22-01a25e23.jsonl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+        // Codex writes an 18 KB `session_meta` line first and interleaves large
+        // developer blobs before the prompt. A fixed head window that stops at
+        // the first oversized line titles every codex session
+        // `<uuid> (no user messages)`.
+        let padding = "x".repeat(18 * 1024);
+        let text = [
+            format!(r#"{{"type":"session_meta","payload":{{"id":"abc","blob":"{padding}"}}}}"#),
+            format!(r#"{{"type":"response_item","payload":{{"type":"additional_tools","role":"developer","blob":"{padding}"}}}}"#),
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"}]}}"#.to_string(),
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Make the resume picker find a conversation by what was said inside it."}]}}"#.to_string(),
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"And never title a session with its uuid."}]}}"#.to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(&file, text).unwrap();
+
+        let workspace = root.join("workspace");
+        let sessions = discover_resumable_sessions_in(&workspace, "host", &home);
+        let codex = sessions
+            .iter()
+            .find(|session| session.source == SessionSource::Codex)
+            .expect("codex session discovered");
+
+        assert!(
+            !codex.title.contains("no user messages"),
+            "oversized records must not hide the first prompt: {}",
+            codex.title
+        );
+        assert_eq!(codex.turns, 2, "environment context is not a user turn");
+        assert!(codex.title.contains("resume picker"));
+        assert!(
+            codex
+                .excerpt
+                .contains("never title a session with its uuid"),
+            "excerpt carries the most recent user turn: {}",
+            codex.excerpt
+        );
     }
 
     #[test]
