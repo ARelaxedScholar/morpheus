@@ -54,7 +54,8 @@ use morpheus_runtime::models::{
     default_model_for_harness, default_model_with, discover_models_with,
 };
 use morpheus_runtime::plan::{
-    execute_plan, render_results_block, validate_plan, PlanOutcome, TeamPlan,
+    execute_plan, extract_plan, render_results_block, strip_plan_blocks, validate_plan,
+    PlanOutcome, PlanParse, TeamPlan,
 };
 use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
@@ -68,12 +69,12 @@ use morpheus_runtime::tools::MAX_DISPATCH_TIMEOUT_MS;
 use morpheus_runtime::{
     acp_command_for, acp_permission_args_for, adapter_for, all_harness_specs,
     detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
-    reload_custom_harnesses, run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent,
-    AcpPermissionAnswer, AcpPermissionRequest, AcpSession, CodexCancelHandle, CodexSession,
-    ContextUsage, DispatchConfig, DispatchTarget, HandoffMessage, HarnessManifest,
-    HarnessPermissionsManifest, ImagePart, McpConfigFile, McpManager, McpRegistry, McpServer,
-    McpTransport, MorpheusEngine, PermissionPosture, RowKind, RuntimeError, ShapeAccounting,
-    MAX_IMAGE_ATTACHMENT_BYTES,
+    read_only_native_tools, reload_custom_harnesses, run_acp_logout, save_user_harness_manifest,
+    AcpCancelHandle, AcpEvent, AcpPermissionAnswer, AcpPermissionRequest, AcpSession,
+    CodexCancelHandle, CodexSession, ContextUsage, DispatchConfig, DispatchTarget, HandoffMessage,
+    HarnessManifest, HarnessPermissionsManifest, ImagePart, McpConfigFile, McpManager, McpRegistry,
+    McpServer, McpTransport, MorpheusEngine, PermissionPosture, RowKind, RuntimeError,
+    ShapeAccounting, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -181,6 +182,12 @@ enum EntryKind {
         ledger: Option<String>,
         hint: String,
     },
+    /// A parsed team plan, rendered as a card instead of echoing the raw
+    /// `morpheus-plan` JSON. `state` tracks the operator's decision.
+    Plan {
+        plan: TeamPlan,
+        state: PlanCardState,
+    },
     System {
         title: String,
         body: String,
@@ -224,6 +231,17 @@ enum EntryKind {
         is_native: bool,
         delivered: bool,
     },
+}
+
+/// Operator decision on a proposed plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanCardState {
+    /// Waiting for the operator: accept, edit, or refuse.
+    Proposed,
+    /// Accepted and handed to the plan runner.
+    Accepted,
+    /// Refused (or cancelled) without dispatching anything.
+    Refused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +297,13 @@ struct McpProbeMsg {
     title: String,
     body: String,
     tone: SystemTone,
+}
+
+/// A validated plan waiting for the operator's decision.
+struct PendingPlan {
+    plan: TeamPlan,
+    /// Index of the [`EntryKind::Plan`] card in `entries`.
+    entry_index: usize,
 }
 
 /// A finished plan run handed back from the background execution thread.
@@ -2600,6 +2625,10 @@ struct TuiState {
     pending_foreground: Option<PendingForegroundAction>,
     /// `/team edit` target: suspend, run $EDITOR, reload on return.
     pending_team_edit: Option<PathBuf>,
+    /// A validated plan waiting for the operator's decision.
+    pending_plan: Option<PendingPlan>,
+    /// Plan review edit target: suspend, run $EDITOR, re-validate on return.
+    pending_plan_edit: Option<PathBuf>,
     hit_map: UiHitMap,
     session_index: SessionIndex,
     task_rx: Option<Receiver<McpProbeMsg>>,
@@ -2974,6 +3003,8 @@ impl TuiState {
             branches: Vec::new(),
             pending_foreground: None,
             pending_team_edit: None,
+            pending_plan: None,
+            pending_plan_edit: None,
             hit_map: UiHitMap::default(),
             session_index,
             task_rx: None,
@@ -5942,25 +5973,60 @@ impl TuiState {
                         })
                         .collect();
                     let transcript_footer = footer.clone();
-                    self.push_entry(EntryKind::Assistant {
-                        harness,
-                        text,
-                        tools: final_tools,
-                        footer,
-                        thought: turn_thought.clone(),
-                    });
+                    // A plan is rendered as its own card; never echo the raw
+                    // JSON fence in the transcript or in replay/handoff.
+                    let plan_summary = if self.role == "orchestrator"
+                        && !is_builtin_harness(&check_harness)
+                        && matches!(self.plan_mode, PlanMode::AwaitingPlan | PlanMode::Repairing)
+                    {
+                        match extract_plan(&check_text) {
+                            PlanParse::Found(plan) => Some(plan_transcript_summary(&plan)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let display_text = if plan_summary.is_some() {
+                        strip_plan_blocks(&check_text)
+                    } else {
+                        check_text.clone()
+                    };
+                    // A plan-only reply has no prose of its own: the card below
+                    // is the whole message, so do not leave an empty bubble.
+                    let has_visible_reply =
+                        !display_text.trim().is_empty() || !final_tools.is_empty();
+                    if has_visible_reply {
+                        self.push_entry(EntryKind::Assistant {
+                            harness,
+                            text: display_text.clone(),
+                            tools: final_tools,
+                            footer,
+                            thought: turn_thought.clone(),
+                        });
+                    }
+                    // The live card is not persisted, so keep a readable plan
+                    // summary in the visual transcript instead of the raw JSON.
+                    let transcript_text = match plan_summary {
+                        Some(summary) if display_text.trim().is_empty() => summary,
+                        Some(summary) => {
+                            format!("{}\n\n{summary}", display_text.trim_end())
+                        }
+                        None => display_text.clone(),
+                    };
                     self.pending_handoff = None;
                     self.skill_for_turn = None;
                     self.mark_resumed_handoff_delivered();
                     if !check_harness.starts_with("$ ") {
-                        self.record_visual_transcript(
-                            PreviewRole::Assistant,
-                            Some(check_harness.clone()),
-                            check_text.clone(),
-                            transcript_tools,
-                            Some(transcript_footer),
-                            turn_thought,
-                        );
+                        if !transcript_text.trim().is_empty() || !transcript_tools.is_empty() {
+                            self.record_visual_transcript(
+                                PreviewRole::Assistant,
+                                Some(check_harness.clone()),
+                                transcript_text,
+                                transcript_tools,
+                                Some(transcript_footer),
+                                turn_thought,
+                            );
+                        }
                         failovered = self.maybe_emit_failure_hint(
                             &check_harness,
                             &check_text,
@@ -5995,7 +6061,7 @@ impl TuiState {
                                 &check_text,
                             ) {
                                 OrchestratorAction::Execute(plan) => {
-                                    self.start_plan_execution(plan);
+                                    self.propose_plan(plan);
                                 }
                                 OrchestratorAction::Repair { error } => {
                                     self.request_plan_repair_or_degrade(&error);
@@ -9563,6 +9629,161 @@ impl TuiState {
         }
     }
 
+    /// The dispatch roster used to validate plans and resolve repair targets.
+    fn plan_dispatch_config(&self) -> DispatchConfig {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        dispatch_config_for_team(
+            &self.orchestrator_team,
+            &self.cached_profiles,
+            &self.tab,
+            self.permission,
+            &self.dir,
+            home.as_deref(),
+        )
+    }
+
+    /// Validate a plan and show it as a card waiting for the operator.
+    ///
+    /// Nothing is dispatched here. A plan that fails validation goes through
+    /// the same automatic repair ladder as before, so a malformed plan never
+    /// reaches the operator as a dead end.
+    fn propose_plan(&mut self, plan: TeamPlan) -> bool {
+        let config = self.plan_dispatch_config();
+        if let Err(reason) = validate_plan(&plan, |role| config.target(role).is_some()) {
+            return self.request_plan_repair_or_degrade(&reason);
+        }
+        self.plan_mode = PlanMode::Off;
+        self.push_entry(EntryKind::Plan {
+            plan: plan.clone(),
+            state: PlanCardState::Proposed,
+        });
+        let entry_index = self.entries.len().saturating_sub(1);
+        self.pending_plan = Some(PendingPlan { plan, entry_index });
+        self.role_toast = Some("plan ready · [a]ccept [e]dit [r]efuse".into());
+        self.toast_seen = None;
+        self.auto_scroll = true;
+        true
+    }
+
+    fn set_plan_entry_state(&mut self, entry_index: usize, state: PlanCardState) {
+        if let Some(EntryKind::Plan { state: current, .. }) = self.entries.get_mut(entry_index) {
+            *current = state;
+            if let Some(slot) = self.rendered_entries.get_mut(entry_index) {
+                *slot = None;
+            }
+            if let Some(slot) = self.rendered_entry_heights.get_mut(entry_index) {
+                *slot = (0, 0);
+            }
+        }
+    }
+
+    fn accept_pending_plan(&mut self) {
+        let Some(pending) = self.pending_plan.take() else {
+            return;
+        };
+        self.role_toast = None;
+        let started = self.start_plan_execution(pending.plan);
+        self.set_plan_entry_state(
+            pending.entry_index,
+            if started {
+                PlanCardState::Accepted
+            } else {
+                PlanCardState::Refused
+            },
+        );
+    }
+
+    fn refuse_pending_plan(&mut self) {
+        let Some(pending) = self.pending_plan.take() else {
+            return;
+        };
+        self.set_plan_entry_state(pending.entry_index, PlanCardState::Refused);
+        self.plan_mode = PlanMode::Off;
+        self.role_toast = None;
+        self.toast_seen = None;
+        self.push_system(
+            "plan refused",
+            "nothing was dispatched · ask for another plan or edit the request",
+            SystemTone::Warning,
+        );
+        if let Some(next_prompt) = self.queued_prompts.pop_front() {
+            self.failover_used_for_turn = false;
+            self.dispatch_prompt_with_images(
+                next_prompt.display,
+                next_prompt.text,
+                next_prompt.images,
+            );
+        }
+    }
+
+    /// Open the proposed plan's strict JSON in `$EDITOR`.
+    ///
+    /// The schema is enforced on return: an edit that does not parse and
+    /// validate is rejected, and the previous plan stays pending.
+    fn edit_pending_plan(&mut self) {
+        let Some(pending) = self.pending_plan.as_ref() else {
+            return;
+        };
+        let path = self.state_dir.join("plan-review.json");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = match serde_json::to_string_pretty(&pending.plan) {
+            Ok(body) => body,
+            Err(error) => {
+                self.push_system(
+                    "plan edit",
+                    format!("could not serialize the plan: {error}"),
+                    SystemTone::Error,
+                );
+                return;
+            }
+        };
+        if let Err(error) = std::fs::write(&path, format!("{body}\n")) {
+            self.push_system(
+                "plan edit",
+                format!("could not write {}: {error}", path.display()),
+                SystemTone::Error,
+            );
+            return;
+        }
+        self.pending_plan_edit = Some(path);
+        self.role_toast = Some("editing plan · save and quit to review".into());
+    }
+
+    /// Apply edited plan JSON, keeping the pending card in sync.
+    ///
+    /// Validation failures leave the existing plan untouched so the operator
+    /// can retry the edit instead of losing the proposal.
+    fn apply_edited_plan(&mut self, raw: &str) -> std::result::Result<(), String> {
+        let plan: TeamPlan =
+            serde_json::from_str(raw).map_err(|error| format!("invalid plan JSON: {error}"))?;
+        let config = self.plan_dispatch_config();
+        validate_plan(&plan, |role| config.target(role).is_some())?;
+        let Some(pending) = self.pending_plan.as_mut() else {
+            return Err("no plan is waiting for review".to_string());
+        };
+        pending.plan = plan.clone();
+        let entry_index = pending.entry_index;
+        if let Some(EntryKind::Plan {
+            plan: current,
+            state,
+        }) = self.entries.get_mut(entry_index)
+        {
+            *current = plan;
+            *state = PlanCardState::Proposed;
+        }
+        if let Some(slot) = self.rendered_entries.get_mut(entry_index) {
+            *slot = None;
+        }
+        if let Some(slot) = self.rendered_entry_heights.get_mut(entry_index) {
+            *slot = (0, 0);
+        }
+        self.transcript_bytes = self.entries.iter().map(entry_size).sum();
+        self.role_toast = Some("plan updated · [a]ccept [e]dit [r]efuse".into());
+        Ok(())
+    }
+
     fn start_plan_execution(&mut self, plan: TeamPlan) -> bool {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let config = dispatch_config_for_team(
@@ -10051,7 +10272,22 @@ fn execute_worker(
     // Interactive TUI chat delegates tool availability to the external CLI's
     // native surface instead of passing Morpheus abstract toolset names (which
     // fail on CLIs without `--tools`, like `opencode` and `codex`).
-    let allowed_tools: Vec<String> = Vec::new();
+    //
+    // The exception is the orchestrator/planner, which `context_for_role`
+    // marks read-only: it is narrowed to the harness's own read-only
+    // filesystem tools, so plan-mode context gathering works without handing
+    // the planner write or shell authority. A harness with no documented tool
+    // allowlist gets no names and keeps its native surface (opencode/codex are
+    // instead given their own read-only mode by the adapter).
+    let allowed_tools: Vec<String> =
+        if ctx.read_only_planner && spec.cli.is_some_and(|cli| cli.allowed_tools_flag.is_some()) {
+            read_only_native_tools(spec.name)
+                .iter()
+                .map(|tool| (*tool).to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     if dry_run {
         if spec.cli.is_some() {
@@ -10702,6 +10938,59 @@ pub fn run(
             dirty = true;
         }
 
+        if let Some(path) = state.pending_plan_edit.take() {
+            if let Some((program, mut args)) = resolve_editor() {
+                args.push(path.display().to_string());
+                let banner = "editing plan · save and quit to review".to_string();
+                match run_foreground_command(
+                    &mut terminal,
+                    &program,
+                    &args,
+                    &state.dir,
+                    enhanced_keys,
+                    active_mouse_capture,
+                    Some(&banner),
+                ) {
+                    Ok((_message, ok)) if ok => match std::fs::read_to_string(&path) {
+                        Ok(raw) => match state.apply_edited_plan(&raw) {
+                            Ok(()) => state.push_system(
+                                "plan updated",
+                                "schema valid · nothing has been dispatched",
+                                SystemTone::Accent,
+                            ),
+                            Err(reason) => state.push_system(
+                                "plan edit rejected",
+                                format!("{reason}\nthe previous plan is still pending"),
+                                SystemTone::Error,
+                            ),
+                        },
+                        Err(error) => state.push_system(
+                            "plan edit",
+                            format!("could not read {}: {error}", path.display()),
+                            SystemTone::Warning,
+                        ),
+                    },
+                    Ok((_message, _)) => state.push_system(
+                        "plan edit",
+                        "editor exited without saving · the plan is unchanged",
+                        SystemTone::Warning,
+                    ),
+                    Err(error) => state.push_system(
+                        "plan edit",
+                        format!("could not launch {program}: {error}"),
+                        SystemTone::Warning,
+                    ),
+                }
+            } else {
+                state.push_system(
+                    "plan edit",
+                    "no editor found: set $VISUAL or $EDITOR",
+                    SystemTone::Warning,
+                );
+            }
+            dirty = true;
+        }
+
         let was_busy = state.is_busy();
         if state.poll_worker() {
             // Turn completion or approval card renders immediately; burst
@@ -11345,6 +11634,25 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
     true
 }
 
+/// Keys for the plan review card: accept, edit in `$EDITOR`, or refuse.
+fn handle_plan_review_key(state: &mut TuiState, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl {
+        // Ctrl+C cancels the proposal instead of quitting; a second Ctrl+C
+        // (with no plan pending) keeps its usual quit behavior.
+        if matches!(key.code, KeyCode::Char('c')) {
+            state.refuse_pending_plan();
+        }
+        return;
+    }
+    match key.code {
+        KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Enter => state.accept_pending_plan(),
+        KeyCode::Char('e') | KeyCode::Char('E') => state.edit_pending_plan(),
+        KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Esc => state.refuse_pending_plan(),
+        _ => {}
+    }
+}
+
 fn handle_key(state: &mut TuiState, key: KeyEvent) {
     state.text_selection = None;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -11378,6 +11686,11 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
     }
     if state.settings_modal.is_some() {
         handle_settings_key(state, key);
+        return;
+    }
+    // A proposed plan owns the keyboard until the operator decides.
+    if state.pending_plan.is_some() {
+        handle_plan_review_key(state, key);
         return;
     }
 
@@ -12972,6 +13285,30 @@ fn format_compact_chars(chars: usize) -> String {
     }
 }
 
+/// A compact, persisted form of a proposed plan.
+///
+/// The live TUI renders the plan as a card and strips the raw JSON from the
+/// transcript. Replay cannot rebuild a card, so it stores this readable digest
+/// instead of the fence.
+fn plan_transcript_summary(plan: &TeamPlan) -> String {
+    let mut out = format!("◆ plan proposed\nGoal: {}\n", plan.goal);
+    for (index, step) in plan.steps.iter().enumerate() {
+        let task = step.task.lines().next().unwrap_or("").trim();
+        out.push_str(&format!(
+            "{}. {} · {} — {}",
+            index + 1,
+            step.id,
+            step.role,
+            truncate_single_line(task, 120)
+        ));
+        if !step.depends_on.is_empty() {
+            out.push_str(&format!(" (after {})", step.depends_on.join(", ")));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn render_entry(
     lines: &mut Vec<Line<'static>>,
     entry: &EntryKind,
@@ -13047,6 +13384,96 @@ fn render_entry(
                 Span::styled("  ", Style::default()),
                 Span::styled(footer.clone(), Style::default().fg(p.muted)),
             ]));
+        }
+        EntryKind::Plan { plan, state } => {
+            let (label, color) = match state {
+                PlanCardState::Proposed => ("plan proposed", p.accent),
+                PlanCardState::Accepted => ("plan accepted", p.success),
+                PlanCardState::Refused => ("plan refused", p.warning),
+            };
+            lines.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(color)),
+                Span::styled(
+                    format!("◆ {label}"),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        " · {} steps · rounds {} · parallel {}",
+                        plan.steps.len(),
+                        plan.max_rounds,
+                        plan.max_parallel
+                    ),
+                    Style::default().fg(p.muted),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("▎   ", Style::default().fg(color)),
+                Span::styled("goal  ", Style::default().fg(p.muted)),
+                Span::styled(
+                    plan.goal.clone(),
+                    Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            for (index, step) in plan.steps.iter().enumerate() {
+                let mut spans = vec![
+                    Span::styled("▎   ", Style::default().fg(p.muted)),
+                    Span::styled(format!("{}  ", index + 1), Style::default().fg(p.muted)),
+                    Span::styled(
+                        step.id.clone(),
+                        Style::default()
+                            .fg(p.accent_alt)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" · {}", step.role), Style::default().fg(p.text_dim)),
+                ];
+                if step.read_only && step.role == "reviewer" {
+                    spans.push(Span::styled(" · read-only", Style::default().fg(p.success)));
+                } else if step.role == "reviewer" && step.repair {
+                    spans.push(Span::styled(" · repairs", Style::default().fg(p.warning)));
+                    if let Some(target) = step.repairs.as_deref() {
+                        spans.push(Span::styled(
+                            format!(" {target}"),
+                            Style::default().fg(p.warning),
+                        ));
+                    }
+                }
+                lines.push(Line::from(spans));
+                if let Some(task) = step
+                    .task
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    lines.push(Line::from(vec![
+                        Span::styled("▎       ", Style::default().fg(p.muted)),
+                        Span::styled(truncate_single_line(task, 110), Style::default().fg(p.text)),
+                    ]));
+                }
+                if !step.depends_on.is_empty() {
+                    lines.push(Line::from(vec![
+                        Span::styled("▎       ", Style::default().fg(p.muted)),
+                        Span::styled(
+                            format!("after {}", step.depends_on.join(", ")),
+                            Style::default().fg(p.muted),
+                        ),
+                    ]));
+                }
+            }
+            let footer = match state {
+                PlanCardState::Proposed => "▎   [a] accept   [e] edit in $EDITOR   [r] refuse",
+                PlanCardState::Accepted => "▎   accepted · see the plan result below",
+                PlanCardState::Refused => "▎   refused · nothing was dispatched",
+            };
+            lines.push(Line::from(Span::styled(
+                footer,
+                Style::default().fg(if *state == PlanCardState::Proposed {
+                    p.accent
+                } else {
+                    p.muted
+                }),
+            )));
         }
         EntryKind::Refusal {
             reason,
@@ -15035,6 +15462,19 @@ fn entry_size(entry: &EntryKind) -> usize {
                     .map(|tool| tool.tool.len() + tool.summary.len())
                     .sum::<usize>()
         }
+        EntryKind::Plan { plan, .. } => {
+            plan.goal.len()
+                + plan
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        step.id.len()
+                            + step.role.len()
+                            + step.task.len()
+                            + step.depends_on.iter().map(String::len).sum::<usize>()
+                    })
+                    .sum::<usize>()
+        }
         EntryKind::Refusal {
             reason,
             detail,
@@ -16121,6 +16561,21 @@ fn export_transcript_markdown(
             }
             EntryKind::Refusal { reason, detail, .. } => {
                 out.push_str(&format!("> **Refused (`{reason}`):** {detail}\n\n"));
+            }
+            EntryKind::Plan { plan, state } => {
+                let label = match state {
+                    PlanCardState::Proposed => "proposed",
+                    PlanCardState::Accepted => "accepted",
+                    PlanCardState::Refused => "refused",
+                };
+                out.push_str(&format!("## Plan ({label})\n\n**Goal:** {}\n\n", plan.goal));
+                for step in &plan.steps {
+                    out.push_str(&format!(
+                        "- `{}` · {} — {}\n",
+                        step.id, step.role, step.task
+                    ));
+                }
+                out.push('\n');
             }
             EntryKind::System { .. }
             | EntryKind::ReplayedUser { .. }

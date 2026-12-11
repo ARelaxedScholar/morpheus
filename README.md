@@ -350,7 +350,13 @@ Only the built-in `morpheus` harness has a real `dispatch` tool. An external
 orchestrator harness is asked for at most one `morpheus-plan` fenced block (and
 may answer directly when no delegation is needed); Morpheus then validates the
 plan, runs each step as a bounded child `morpheus run` process, and sends the
-deterministic result back to the same harness for a short synthesis. The TUI and
+deterministic result back to the same harness for a short synthesis. The
+external planner is a reader: it may inspect the workspace through its
+harness's own read-only surface — a filesystem tool allowlist (`read`, `grep`,
+`glob`, `ls`) where the CLI documents one, or its native read-only mode
+(`claude --permission-mode plan`, `opencode --agent plan`, `codex --sandbox
+read-only`) where it does not. It is never handed write, edit, or shell
+authority. The TUI and
 `morpheus run --role orchestrator --harness <external>` share this logic, so
 both behave the same:
 
@@ -358,6 +364,19 @@ both behave the same:
 morpheus run --role orchestrator --harness reasonix "ship the fix"
 morpheus --json run --role orchestrator --harness reasonix "ship the fix"
 ```
+
+In the TUI, a validated plan is shown as a card — goal, steps, roles,
+dependencies — instead of the raw `morpheus-plan` JSON. Nothing is dispatched
+until you decide:
+
+| Key | Action |
+|---|---|
+| `a` / `Enter` | Accept and run the plan |
+| `e` | Open the plan JSON in `$EDITOR`; the edit is re-validated on return |
+| `r` / `Esc` | Refuse; nothing is dispatched |
+
+An edit that fails parsing or validation is rejected and the previous plan
+stays pending, so a schema mistake never loses the proposal.
 
 `--json` keeps the ordinary turn fields and adds
 `"plan": {"status", "steps", "verdict", "stopped", "rounds", "repairs",
