@@ -16,6 +16,10 @@ struct PaneState {
     base_url: Option<String>,
     dry_run: bool,
     last_prompt: Option<String>,
+    /// Exit status of the last dispatched turn. A plan can finish `pass` while
+    /// its synthesis turn fails, so the pane must not treat every return as
+    /// success.
+    last_exit: i32,
     /// Handoff block queued for the next prompt after `/swap`.
     resumed_context: Option<String>,
 }
@@ -56,6 +60,7 @@ pub fn run(
         base_url,
         dry_run: false,
         last_prompt: None,
+        last_exit: 0,
         resumed_context: None,
     };
 
@@ -93,7 +98,8 @@ pub fn run(
             report_error(app, &error);
         }
     }
-    Ok(0)
+    // Scripted callers must see the last turn's failure, not a blanket success.
+    Ok(state.last_exit)
 }
 
 /// Returns `true` when the compact status header should be reprinted.
@@ -444,7 +450,16 @@ fn dispatch_text(
         prompt,
         interactive: true,
     };
-    commands::execute_run(app, engine, &spec)?;
+    state.last_exit = commands::execute_run(app, engine, &spec)?;
+    if state.last_exit != 0 {
+        // The turn's own output already explains why; this keeps a scripted or
+        // human pane reader from treating a failed synthesis as a success.
+        eprintln!(
+            "{}",
+            app.theme
+                .dim(format!("turn failed with exit {}", state.last_exit))
+        );
+    }
     Ok(())
 }
 

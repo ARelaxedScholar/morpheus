@@ -34,6 +34,7 @@ use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -1442,21 +1443,7 @@ impl<'a> ToolExecutor<'a> {
             .unwrap_or(config.timeout_ms)
             .clamp(1, MAX_DISPATCH_TIMEOUT_MS);
 
-        let role_brief = match role {
-            "implementer" => {
-                "You are the Morpheus implementer. You have write and test authority for this task. Keep the change scoped, run the relevant tests, and report exactly what changed, what passed or failed, and the evidence the reviewer needs."
-            }
-            "reviewer" => {
-                "You are the Morpheus reviewer. You are read-only: never edit files. Review the full work — the implementation report, the actual diff/files, and the test evidence — synthesize the findings, and red-team it adversarially. Reproduce failures when possible. Return only one JSON object: {\"verdict\":\"PASS\"|\"NEEDS_FIX\",\"findings\":[{\"file\":string,\"line\":integer,\"severity\":string,\"invariant\":string,\"repro\":string}]}."
-            }
-            _ => "",
-        };
-        let delegated_task = format!(
-            "[MORPHEUS {}]\n{}\n\n{}",
-            role.to_ascii_uppercase(),
-            role_brief,
-            task
-        );
+        let delegated_task = delegation_task(role, task);
 
         // Lightspeed fast path: when delegating to the native `morpheus` harness
         // (and no explicit binary override is configured), run the child role
@@ -1477,117 +1464,21 @@ impl<'a> ToolExecutor<'a> {
             }
         }
 
-        let exe = match config.binary.as_ref() {
-            Some(path) => path.clone(),
-            None => std::env::current_exe()
-                .map_err(|e| RuntimeError::Tool(format!("locate current morpheus binary: {e}")))?,
-        };
-        let args = dispatch_args(&self.root, config, role, target, &delegated_task);
-        let mut child = Command::new(&exe)
-            .args(&args)
-            .current_dir(&self.root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("MORPHEUS_DISPATCH_DEPTH", "1")
-            .spawn()
-            .map_err(|e| RuntimeError::Tool(format!("spawn dispatch {role}: {e}")))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| RuntimeError::Tool("dispatch stdout unavailable".into()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| RuntimeError::Tool("dispatch stderr unavailable".into()))?;
-        let stdout_reader = std::thread::spawn(move || drain(stdout));
-        let stderr_reader = std::thread::spawn(move || drain(stderr));
-
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let mut timed_out = false;
-        let mut poll_ms = 1u64;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        let _ = child.kill();
-                        break child.wait().ok();
-                    }
-                    std::thread::sleep(Duration::from_millis(poll_ms));
-                    poll_ms = (poll_ms * 2).min(10);
-                }
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
-                    return Err(RuntimeError::Tool(format!(
-                        "wait for dispatch {role}: {error}"
-                    )));
-                }
-            }
-        };
-        let stdout = stdout_reader.join().unwrap_or_default();
-        let stderr = stderr_reader.join().unwrap_or_default();
-        let stdout_text = String::from_utf8_lossy(&stdout);
-        let stderr_text = String::from_utf8_lossy(&stderr);
-        let exit_ok = status.map(|status| status.success()).unwrap_or(false);
-
-        let parsed = serde_json::from_str::<Value>(stdout_text.trim()).ok();
-        let mut output = String::new();
-        let mut child_status = if exit_ok {
-            "ok".to_string()
-        } else {
-            "failed".to_string()
-        };
-        if let Some(value) = parsed {
-            child_status = value
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or(&child_status)
-                .to_string();
-            if let Some(error) = value.get("error").and_then(Value::as_str) {
-                output.push_str(error);
-            } else if let Some(text) = value.get("output").and_then(Value::as_str) {
-                output.push_str(text);
-            } else {
-                output.push_str(&value.to_string());
-            }
-        } else {
-            output.push_str(&stdout_text);
-        }
-        if !stderr_text.trim().is_empty() {
-            if !output.is_empty() && !output.ends_with('\n') {
-                output.push('\n');
-            }
-            output.push_str("[stderr]\n");
-            output.push_str(&stderr_text);
-        }
-        if timed_out {
-            output.push_str(&format!("\n[dispatch timed out after {timeout_ms} ms]"));
-        } else if !exit_ok {
-            if !output.is_empty() && !output.ends_with('\n') {
-                output.push('\n');
-            }
-            match status.and_then(|status| status.code()) {
-                Some(code) => output.push_str(&format!("[exit {code}]")),
-                None => output.push_str("[terminated by signal]"),
-            }
-        }
-        if output.trim().is_empty() {
-            output = "(no output)".to_string();
-        }
-
-        let ok = exit_ok && !timed_out && child_status == "ok";
+        let res = run_dispatch_subprocess(
+            &self.root,
+            config,
+            role,
+            target,
+            &delegated_task,
+            timeout_ms,
+        )?;
         let header = format!(
-            "[dispatch {role} · {} / {} · {child_status}]\n",
-            target.harness, target.model
+            "[dispatch {role} · {} / {} · {}]\n",
+            target.harness, target.model, res.status
         );
         Ok((
-            truncate_output(format!("{header}{output}")),
-            !ok,
+            truncate_output(format!("{header}{}", res.output)),
+            res.is_error,
             Vec::new(),
         ))
     }
@@ -2138,6 +2029,205 @@ fn optional_u64(input: &Value, key: &str) -> Result<Option<u64>> {
             RuntimeError::Tool(format!("argument {key:?} must be a non-negative integer"))
         }),
     }
+}
+
+/// Frame a task with the role brief used for every delegated child run.
+///
+/// Both the `dispatch` tool and the deterministic plan runner build their child
+/// tasks through this function, so a planned step and a model-chosen dispatch
+/// carry the exact same instructions.
+pub fn delegation_task(role: &str, task: &str) -> String {
+    let role_brief = match role {
+        "implementer" => {
+            "You are the Morpheus implementer. You have write and test authority for this task. Keep the change scoped, run the relevant tests, and report exactly what changed, what passed or failed, and the evidence the reviewer needs."
+        }
+        "reviewer" => {
+            "You are the Morpheus reviewer. You are read-only: never edit files. Review the full work — the implementation report, the actual diff/files, and the test evidence — synthesize the findings, and red-team it adversarially. Reproduce failures when possible. Return only one JSON object: {\"verdict\":\"PASS\"|\"NEEDS_FIX\",\"findings\":[{\"file\":string,\"line\":integer,\"severity\":string,\"invariant\":string,\"repro\":string}]}."
+        }
+        _ => "",
+    };
+    format!(
+        "[MORPHEUS {}]\n{}\n\n{}",
+        role.to_ascii_uppercase(),
+        role_brief,
+        task
+    )
+}
+
+/// Run one delegated role as a bounded child `morpheus run` process.
+///
+/// Pure subprocess plumbing: spawn with `MORPHEUS_DISPATCH_DEPTH=1`, drain both
+/// streams, enforce `timeout_ms`, and parse the child's JSON status/output.
+/// The caller owns presentation (the dispatch header and output truncation).
+pub fn run_dispatch_subprocess(
+    workspace: &Path,
+    config: &DispatchConfig,
+    role: &str,
+    target: &DispatchTarget,
+    delegated_task: &str,
+    timeout_ms: u64,
+) -> Result<InProcessDispatchResult> {
+    run_dispatch_subprocess_cancellable(
+        workspace,
+        config,
+        role,
+        target,
+        delegated_task,
+        timeout_ms,
+        None,
+    )
+}
+
+/// Like [`run_dispatch_subprocess`], but a set `cancel` flag kills the child
+/// and reports `status="cancelled"` with `is_error=true`.
+///
+/// The wait loop polls at 1–10 ms, so cancellation reaches a sleeping child
+/// promptly without a separate signal thread.
+#[allow(clippy::too_many_arguments)]
+pub fn run_dispatch_subprocess_cancellable(
+    workspace: &Path,
+    config: &DispatchConfig,
+    role: &str,
+    target: &DispatchTarget,
+    delegated_task: &str,
+    timeout_ms: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<InProcessDispatchResult> {
+    let exe = match config.binary.as_ref() {
+        Some(path) => path.clone(),
+        None => std::env::current_exe()
+            .map_err(|e| RuntimeError::Tool(format!("locate current morpheus binary: {e}")))?,
+    };
+    let args = dispatch_args(workspace, config, role, target, delegated_task);
+    // A plan cancelled between steps must never spawn a child at all.
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Ok(InProcessDispatchResult {
+            status: "cancelled".to_string(),
+            output: "[cancelled]".to_string(),
+            is_error: true,
+        });
+    }
+    let mut child = Command::new(&exe)
+        .args(&args)
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("MORPHEUS_DISPATCH_DEPTH", "1")
+        .spawn()
+        .map_err(|e| RuntimeError::Tool(format!("spawn dispatch {role}: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| RuntimeError::Tool("dispatch stdout unavailable".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| RuntimeError::Tool("dispatch stderr unavailable".into()))?;
+    let stdout_reader = std::thread::spawn(move || drain(stdout));
+    let stderr_reader = std::thread::spawn(move || drain(stderr));
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let mut poll_ms = 1u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                // Cancellation wins over the deadline: kill and reap now.
+                if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    cancelled = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(10);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(RuntimeError::Tool(format!(
+                    "wait for dispatch {role}: {error}"
+                )));
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let stdout_text = String::from_utf8_lossy(&stdout);
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    let exit_ok = status.map(|status| status.success()).unwrap_or(false);
+
+    let parsed = serde_json::from_str::<Value>(stdout_text.trim()).ok();
+    let mut output = String::new();
+    let mut child_status = if cancelled {
+        "cancelled".to_string()
+    } else if exit_ok {
+        "ok".to_string()
+    } else {
+        "failed".to_string()
+    };
+    if let Some(value) = parsed {
+        child_status = value
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or(&child_status)
+            .to_string();
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            output.push_str(error);
+        } else if let Some(text) = value.get("output").and_then(Value::as_str) {
+            output.push_str(text);
+        } else {
+            output.push_str(&value.to_string());
+        }
+    } else {
+        output.push_str(&stdout_text);
+    }
+    if cancelled {
+        // Partial stdout must never masquerade as a successful child result.
+        child_status = "cancelled".to_string();
+    }
+    if !stderr_text.trim().is_empty() {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str("[stderr]\n");
+        output.push_str(&stderr_text);
+    }
+    if cancelled {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str("[cancelled]");
+    } else if timed_out {
+        output.push_str(&format!("\n[dispatch timed out after {timeout_ms} ms]"));
+    } else if !exit_ok {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        match status.and_then(|status| status.code()) {
+            Some(code) => output.push_str(&format!("[exit {code}]")),
+            None => output.push_str("[terminated by signal]"),
+        }
+    }
+    if output.trim().is_empty() {
+        output = "(no output)".to_string();
+    }
+
+    let is_error = cancelled || !(exit_ok && !timed_out && child_status == "ok");
+    Ok(InProcessDispatchResult {
+        status: child_status,
+        output,
+        is_error,
+    })
 }
 
 /// Build the argv for one delegated child run. Pure and testable; the task is
@@ -2955,6 +3045,25 @@ mod tests {
     }
 
     #[test]
+    fn delegation_task_frames_the_role_brief_and_the_task() {
+        let implementer = delegation_task("implementer", "write the parser");
+        assert!(implementer.starts_with("[MORPHEUS IMPLEMENTER]\n"));
+        assert!(implementer.contains("You are the Morpheus implementer."));
+        assert!(implementer.ends_with("write the parser"));
+
+        let reviewer = delegation_task("reviewer", "audit the diff");
+        assert!(reviewer.starts_with("[MORPHEUS REVIEWER]\n"));
+        assert!(reviewer.contains("You are the Morpheus reviewer."));
+        assert!(reviewer.contains("\"verdict\":\"PASS\"|\"NEEDS_FIX\""));
+        assert!(reviewer.ends_with("audit the diff"));
+
+        let unknown = delegation_task("verifier", "check it");
+        assert!(unknown.starts_with("[MORPHEUS VERIFIER]\n"));
+        assert!(!unknown.contains("You are the Morpheus"));
+        assert!(unknown.ends_with("check it"));
+    }
+
+    #[test]
     fn dispatch_args_use_the_configured_target_and_never_a_shell() {
         let config = DispatchConfig {
             implementer: Some(DispatchTarget {
@@ -3004,6 +3113,110 @@ mod tests {
             Some("ask")
         );
         assert_eq!(args.last().map(String::as_str), Some("do the thing"));
+    }
+
+    #[test]
+    fn cancellable_dispatch_kills_a_sleeping_child_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        let dir = crate::test_support::temp_dir("dispatch-cancel");
+        let script = dir.join("sleepy-dispatch.sh");
+        // `exec` replaces the shell, so the killed pid owns the stdio pipes and
+        // the reader threads observe EOF immediately.
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let config = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "reasonix".into(),
+                model: "deepseek-v4.1-pro".into(),
+                provider: None,
+            }),
+            reviewer: None,
+            tab: "main".into(),
+            permission: Some(PermissionPosture::Ask),
+            timeout_ms: 30_000,
+            binary: Some(script),
+        };
+        let target = config.implementer.as_ref().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            setter.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let result = run_dispatch_subprocess_cancellable(
+            &dir,
+            &config,
+            "implementer",
+            target,
+            "do the thing",
+            30_000,
+            Some(cancel.as_ref()),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "cancellation must not wait for the 30s child: {elapsed:?}"
+        );
+        assert_eq!(result.status, "cancelled");
+        assert!(result.is_error, "{result:?}");
+        assert!(result.output.contains("[cancelled]"), "{result:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pre_cancelled_dispatch_never_spawns() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("dispatch-precancel");
+        let sentinel = dir.join("spawned");
+        let script = dir.join("spawn-sentinel.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\n: > '{}'\nexit 0\n", sentinel.display()),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let config = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "reasonix".into(),
+                model: "deepseek-v4.1-pro".into(),
+                provider: None,
+            }),
+            reviewer: None,
+            tab: "main".into(),
+            permission: Some(PermissionPosture::Ask),
+            timeout_ms: 5_000,
+            binary: Some(script),
+        };
+        let target = config.implementer.as_ref().unwrap();
+        let cancel = AtomicBool::new(true);
+        let result = run_dispatch_subprocess_cancellable(
+            &dir,
+            &config,
+            "implementer",
+            target,
+            "do the thing",
+            5_000,
+            Some(&cancel),
+        )
+        .unwrap();
+        assert_eq!(result.status, "cancelled");
+        assert!(result.is_error);
+        assert!(!sentinel.exists(), "cancelled dispatch must not spawn");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub mod mark;
 pub mod mcp;
 pub mod memory;
 pub mod models;
+pub mod plan;
 pub mod plugins;
 pub mod profiles;
 pub mod providers;
@@ -82,6 +83,11 @@ pub use models::{
     default_model_for_harness, discover_models_for_harness, discover_models_for_harness_in,
     infer_model_tier, resolve_model_tier, DiscoveredModel,
 };
+pub use plan::{
+    execute_plan, extract_plan, render_results_block, validate_plan, PlanOutcome, PlanParse,
+    PlanRunner, PlanStep, StepOutcome, TeamPlan, MAX_PLAN_GOAL_BYTES, MAX_PLAN_RESULT_BYTES,
+    MAX_PLAN_STEPS, MAX_PLAN_TASK_BYTES, PLAN_PROTOCOL_PROMPT,
+};
 pub use plugins::{
     active_plugin_tools, discover_plugins, discover_plugins_for_profile, invoke_plugin_json,
     notify_hooks, plugin_tool_active, run_plugin_verifier, PluginFilterChain, PluginHookResult,
@@ -112,7 +118,7 @@ pub use team::{
     save_workspace as save_workspace_team, user_team_path, workspace_team_path, TeamConfig,
     TeamLoad, TeamMember, TeamSlot, TEAM_FILE_NAME,
 };
-pub use tools::{DispatchConfig, DispatchTarget};
+pub use tools::{DispatchConfig, DispatchTarget, InProcessDispatchResult};
 pub use trust::{is_workspace_trusted, trust_workspace, trusted_workspaces, untrust_workspace};
 
 use std::time::{SystemTime, UNIX_EPOCH};

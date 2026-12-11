@@ -7,6 +7,10 @@ use crate::cli::{
     ProfilesCmd, PromoteArgs, RunArgs, SecretsCmd, SwapArgs, UnlearnArgs, VerifyCmd,
 };
 use crate::pane;
+use crate::plan_turn::{
+    is_builtin_harness, orchestrator_preamble, plan_blocked_message, run_plan_round,
+    team_overrides, NativeTurn, OrchestrationResult, PlanMode, SubprocessPlanRunner,
+};
 use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
 use crate::App;
 use morpheus_core::{
@@ -16,6 +20,7 @@ use morpheus_core::{
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
 };
+use morpheus_runtime::plan::plan_status;
 use morpheus_runtime::profiles::{
     default_profiles, prompt_section_names, toolset_names, workspace_mask, workspace_names,
 };
@@ -32,7 +37,8 @@ use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Preferred display order for the harnesses the pane advertises. Harnesses
@@ -2085,6 +2091,21 @@ fn dispatch_config_for(
     }
 }
 
+/// Headless plan targets: the same precedence the TUI uses. A trusted
+/// workspace/user `/team` roster wins slot-by-slot; empty slots fall back to
+/// role profiles. Built-in `dispatch` keeps [`dispatch_config_for`] unchanged.
+fn plan_dispatch_config_for(
+    engine: &MorpheusEngine,
+    tab: &str,
+    permission: PermissionPosture,
+) -> DispatchConfig {
+    let fallback = dispatch_config_for(engine, tab, permission);
+    match morpheus_runtime::team::load(engine.workspace()) {
+        Ok(load) => team_overrides(fallback, &load.config),
+        Err(_) => fallback,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_builtin(
     app: &App,
@@ -2677,6 +2698,25 @@ fn run_live(
         return Ok(0);
     }
 
+    // An external orchestrator is that harness's own model: it has no
+    // `dispatch` tool. Ask it for a plan, run the plan as bounded child
+    // processes, then feed the deterministic result back for a synthesis
+    // turn. The built-in harness and every other role stay on the one-shot
+    // path.
+    if should_run_plan_protocol(spec, &ctx.harness, harness) {
+        return run_plan_live(
+            app,
+            engine,
+            profile,
+            ctx,
+            grant,
+            adapter_tier,
+            ribbon,
+            allowed_tools,
+            spec,
+        );
+    }
+
     let started = Instant::now();
     let result = match engine.run_native_cli(
         ctx,
@@ -2689,6 +2729,48 @@ fn run_live(
         Ok(result) => result,
         Err(error) => return refuse_run(app, engine, ctx, error),
     };
+    emit_native_turn(
+        app,
+        engine,
+        profile,
+        ctx,
+        adapter_tier,
+        ribbon,
+        spec,
+        result.into(),
+        started,
+    )
+}
+
+/// The headless plan protocol is only for an external orchestrator on a live
+/// CLI. The shape-only path, the built-in loop, and every other role are
+/// untouched.
+fn should_run_plan_protocol(
+    spec: &RunSpec,
+    harness_name: &str,
+    harness: &morpheus_runtime::HarnessSpec,
+) -> bool {
+    spec.role == "orchestrator"
+        && !is_builtin_harness(harness_name)
+        && !spec.dry_run
+        && harness.cli.is_some()
+}
+
+/// Render exactly one native turn. Shared by the ordinary one-shot path and
+/// by the direct-answer/failed outcomes of the plan protocol, so both keep the
+/// same output, JSON shape, ledger point, and exit status.
+#[allow(clippy::too_many_arguments)]
+fn emit_native_turn(
+    app: &App,
+    engine: &MorpheusEngine,
+    profile: &RoleProfile,
+    ctx: &morpheus_runtime::CallContext,
+    adapter_tier: AdapterTier,
+    ribbon: &str,
+    spec: &RunSpec,
+    result: NativeTurn,
+    started: Instant,
+) -> Result<i32, CliError> {
     let point = last_row_point(engine)?;
     let exit_ok = result.status_code == Some(0);
     let stats = theme::parse_run_stats(&result.stdout);
@@ -2796,6 +2878,377 @@ fn run_live(
     });
     app.emit(human.trim_end(), value);
     Ok(if exit_ok { 0 } else { 1 })
+}
+
+/// One headless plan round: orchestrator turn, deterministic execution, then a
+/// synthesis turn through the same native CLI. No in-process dispatcher is
+/// used; every executed step is a child process (see
+/// [`crate::plan_turn::SubprocessPlanRunner`]).
+#[allow(clippy::too_many_arguments)]
+fn run_plan_live(
+    app: &App,
+    engine: &MorpheusEngine,
+    profile: &RoleProfile,
+    ctx: &morpheus_runtime::CallContext,
+    grant: Grant,
+    adapter_tier: AdapterTier,
+    ribbon: &str,
+    allowed_tools: &[String],
+    spec: &RunSpec,
+) -> Result<i32, CliError> {
+    let config = plan_dispatch_config_for(engine, &app.tab, ctx.permission);
+    let preamble = orchestrator_preamble(
+        "orchestrator",
+        &ctx.harness,
+        PlanMode::AwaitingPlan,
+        &config,
+    )
+    .unwrap_or_default();
+    let prompt = if preamble.is_empty() {
+        spec.prompt.clone()
+    } else {
+        format!("{preamble}\n{}", spec.prompt)
+    };
+    let mut runner = SubprocessPlanRunner {
+        workspace: engine.workspace().to_path_buf(),
+        config: config.clone(),
+        progress: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+        dispatched: 0,
+        total_steps: 0,
+    };
+    let started = Instant::now();
+    let mut turn = |prompt: &str| -> Result<NativeTurn, CliError> {
+        let result = engine.run_native_cli(
+            ctx,
+            grant,
+            &ctx.harness,
+            prompt,
+            allowed_tools,
+            engine.workspace(),
+        )?;
+        let mut turn: NativeTurn = result.into();
+        // A plan block lives in the assistant text, not in a JSON envelope.
+        turn.text = theme::normalize_harness_output(&ctx.harness, &turn.stdout);
+        Ok(turn)
+    };
+    let result = match run_plan_round(&prompt, &config, &mut turn, &mut runner) {
+        Ok(result) => result,
+        Err(CliError::Runtime(error)) => return refuse_run(app, engine, ctx, error),
+        Err(error) => return Err(error),
+    };
+    let exit = result.exit_code();
+
+    match result {
+        // A non-zero first turn and a plan-less answer are ordinary native
+        // turns: reuse the one-shot renderer and its exit status.
+        OrchestrationResult::Failed(turn) | OrchestrationResult::DirectAnswer(turn) => {
+            emit_native_turn(
+                app,
+                engine,
+                profile,
+                ctx,
+                adapter_tier,
+                ribbon,
+                spec,
+                turn,
+                started,
+            )
+        }
+        OrchestrationResult::Blocked { first, reason } => {
+            emit_plan_blocked(
+                app,
+                engine,
+                ctx,
+                adapter_tier,
+                ribbon,
+                spec,
+                &first,
+                "blocked",
+                &reason,
+            )?;
+            Ok(exit)
+        }
+        OrchestrationResult::Invalid { first, reason, .. } => {
+            emit_plan_blocked(
+                app,
+                engine,
+                ctx,
+                adapter_tier,
+                ribbon,
+                spec,
+                &first,
+                "invalid",
+                &reason,
+            )?;
+            Ok(exit)
+        }
+        OrchestrationResult::Executed {
+            first,
+            outcome,
+            synthesis,
+            ..
+        } => emit_plan_executed(
+            app,
+            engine,
+            ctx,
+            adapter_tier,
+            ribbon,
+            spec,
+            &first,
+            &outcome,
+            &synthesis,
+            exit,
+        ),
+    }
+}
+
+/// Normalize one child turn for display. Harness envelopes are stripped so the
+/// operator sees prose and step output, not raw JSON event lines.
+fn plan_turn_output(ctx: &morpheus_runtime::CallContext, turn: &NativeTurn) -> String {
+    let mut output = theme::normalize_harness_output(&ctx.harness, &turn.stdout);
+    if output.trim().is_empty() {
+        output = "(no output)".to_string();
+    }
+    output
+}
+
+fn plan_turn_metrics(turn: &NativeTurn) -> Value {
+    json!({
+        "output_prefix_tokens": turn.metrics.output_prefix_tokens,
+        "elided_tokens": turn.metrics.elided_tokens,
+        "next_fuel": turn.metrics.next_fuel,
+    })
+}
+
+/// Emit a malformed or roster-invalid plan: the native text, the exact reason,
+/// and the expected block shape. Nothing was dispatched.
+#[allow(clippy::too_many_arguments)]
+fn emit_plan_blocked(
+    app: &App,
+    engine: &MorpheusEngine,
+    ctx: &morpheus_runtime::CallContext,
+    adapter_tier: AdapterTier,
+    ribbon: &str,
+    spec: &RunSpec,
+    first: &NativeTurn,
+    status: &str,
+    reason: &str,
+) -> Result<(), CliError> {
+    let output = plan_turn_output(ctx, first);
+    let point = last_row_point(engine)?;
+    let mut human = String::new();
+    if spec.interactive {
+        let _ = writeln!(human, "{output}");
+    } else {
+        let _ = writeln!(human, "{ribbon}");
+        let _ = writeln!(human);
+        let _ = writeln!(
+            human,
+            "{}",
+            app.theme.section(&format!(
+                "output · {} ({})",
+                ctx.harness,
+                theme::adapter_tier_label(adapter_tier)
+            ))
+        );
+        let _ = writeln!(human, "{output}");
+    }
+    let _ = writeln!(human);
+    let _ = writeln!(human, "{}", app.theme.section("orchestrator plan blocked"));
+    let _ = writeln!(human, "{}", plan_blocked_message(reason));
+    let value = json!({
+        "status": status,
+        "ok": false,
+        "mode": "plan_protocol",
+        "role": spec.role,
+        "request_id": first.request_id,
+        "harness": ctx.harness,
+        "adapter_tier": theme::adapter_tier_label(adapter_tier),
+        "model": ctx.model,
+        "tier": theme::model_tier_label(ctx.tier),
+        "exit_code": 1,
+        "output": output,
+        "stderr": first.stderr,
+        "barricade": Value::Null,
+        "metrics": plan_turn_metrics(first),
+        "ledger": ledger_point_json(point.as_ref()),
+        "plan": Value::Null,
+        "synthesis": Value::Null,
+        "error": reason,
+    });
+    app.emit(human.trim_end(), value);
+    Ok(())
+}
+
+/// Emit a plan that actually ran: first turn, the deterministic plan summary,
+/// and the synthesis turn.
+#[allow(clippy::too_many_arguments)]
+fn emit_plan_executed(
+    app: &App,
+    engine: &MorpheusEngine,
+    ctx: &morpheus_runtime::CallContext,
+    adapter_tier: AdapterTier,
+    ribbon: &str,
+    spec: &RunSpec,
+    first: &NativeTurn,
+    outcome: &morpheus_runtime::plan::PlanOutcome,
+    synthesis: &NativeTurn,
+    exit: i32,
+) -> Result<i32, CliError> {
+    let point = last_row_point(engine)?;
+    let status = plan_status(outcome);
+    let first_output = plan_turn_output(ctx, first);
+    let synthesis_output = plan_turn_output(ctx, synthesis);
+
+    let mut human = String::new();
+    if spec.interactive {
+        let _ = writeln!(human, "{first_output}");
+    } else {
+        let _ = writeln!(human, "{ribbon}");
+        let _ = writeln!(human);
+        let _ = writeln!(
+            human,
+            "{}",
+            app.theme.section(&format!(
+                "output · {} ({})",
+                ctx.harness,
+                theme::adapter_tier_label(adapter_tier)
+            ))
+        );
+        let _ = writeln!(human, "{first_output}");
+    }
+    let _ = writeln!(human);
+    if !spec.interactive {
+        let _ = writeln!(human, "{}", app.theme.section("plan executed"));
+    }
+    let _ = writeln!(
+        human,
+        "status={} steps={} rounds={}",
+        status,
+        outcome.steps.len(),
+        outcome.rounds
+    );
+    if let Some(verdict) = outcome.verdict.as_ref() {
+        let _ = writeln!(
+            human,
+            "verdict={} findings={}",
+            verdict.verdict,
+            verdict.findings.len()
+        );
+    }
+    if let Some(stopped) = outcome.stopped.as_ref() {
+        let _ = writeln!(human, "stopped={stopped}");
+    }
+    for step in outcome.steps.iter().take(8) {
+        let flag = if step.is_error { " (error)" } else { "" };
+        let _ = writeln!(human, "- {} {} {}{}", step.id, step.role, step.status, flag);
+    }
+    let _ = writeln!(human);
+    if !spec.interactive {
+        let _ = writeln!(human, "{}", app.theme.section("synthesis"));
+    }
+    let _ = writeln!(human, "{synthesis_output}");
+    let _ = writeln!(
+        human,
+        "synthesis {}",
+        theme::exit_label(synthesis.status_code)
+    );
+    if synthesis.status_code != Some(0) {
+        let _ = writeln!(
+            human,
+            "{}",
+            app.theme
+                .red("synthesis failed; the plan result was not summarized for the operator")
+        );
+    }
+    if !synthesis.stderr.trim().is_empty() {
+        let _ = writeln!(human);
+        let _ = writeln!(human, "{}", app.theme.section("stderr"));
+        let _ = writeln!(human, "{}", app.theme.dim(synthesis.stderr.trim()));
+    }
+
+    let value = plan_executed_value(
+        &spec.role,
+        &ctx.harness,
+        &ctx.model,
+        theme::model_tier_label(ctx.tier),
+        theme::adapter_tier_label(adapter_tier),
+        first,
+        &first_output,
+        outcome,
+        &synthesis_output,
+        synthesis.status_code,
+        exit,
+        ledger_point_json(point.as_ref()),
+    );
+    app.emit(human.trim_end(), value);
+    Ok(exit)
+}
+
+/// Build the `--json` contract for an executed plan. Kept pure so the plan +
+/// synthesis shape is asserted without a live model.
+#[allow(clippy::too_many_arguments)]
+fn plan_executed_value(
+    role: &str,
+    harness: &str,
+    model: &str,
+    tier: &str,
+    adapter_tier_label: &str,
+    first: &NativeTurn,
+    first_output: &str,
+    outcome: &morpheus_runtime::plan::PlanOutcome,
+    synthesis_output: &str,
+    synthesis_exit: Option<i32>,
+    exit: i32,
+    ledger: Value,
+) -> Value {
+    let status = plan_status(outcome);
+    // A pass plan whose synthesis failed is not a successful command. Keep
+    // `plan.status` honest and make the top-level status reflect the exit.
+    let overall_status = if exit != 0 && status == "pass" {
+        "failed"
+    } else {
+        status
+    };
+    let steps: Vec<Value> = outcome
+        .steps
+        .iter()
+        .map(|step| {
+            json!({
+                "id": step.id,
+                "role": step.role,
+                "status": step.status,
+                "is_error": step.is_error,
+            })
+        })
+        .collect();
+    json!({
+        "status": overall_status,
+        "ok": exit == 0,
+        "mode": "plan_protocol",
+        "role": role,
+        "request_id": first.request_id,
+        "harness": harness,
+        "adapter_tier": adapter_tier_label,
+        "model": model,
+        "tier": tier,
+        "exit_code": exit,
+        "output": first_output,
+        "stderr": first.stderr,
+        "barricade": Value::Null,
+        "metrics": plan_turn_metrics(first),
+        "ledger": ledger,
+        "plan": {
+            "status": status,
+            "steps": steps,
+            "verdict": outcome.verdict.as_ref().map(|verdict| verdict.verdict.clone()),
+            "stopped": outcome.stopped,
+            "rounds": outcome.rounds,
+        },
+        "synthesis": synthesis_output,
+        "synthesis_exit": synthesis_exit,
+    })
 }
 
 fn refuse_run(
@@ -4134,4 +4587,75 @@ pub(crate) fn handoff_packet(
 
 pub(crate) fn render_handoff(app: &App, packet: &HandoffPacket) -> Result<i32, CliError> {
     display_handoff(app, packet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan_turn::NativeTurn;
+    use morpheus_core::ShapedMetrics;
+    use morpheus_runtime::plan::{PlanOutcome, StepOutcome};
+
+    fn turn(status_code: Option<i32>, stdout: &str) -> NativeTurn {
+        NativeTurn {
+            request_id: "req-test".into(),
+            status_code,
+            stdout: stdout.into(),
+            text: stdout.into(),
+            stderr: String::new(),
+            metrics: ShapedMetrics {
+                output_prefix_tokens: 0,
+                next_fuel: 0,
+                elided_tokens: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn plan_executed_json_includes_plan_synthesis_and_synthesis_exit() {
+        let outcome = PlanOutcome {
+            goal: "g".into(),
+            steps: vec![StepOutcome {
+                id: "s1".into(),
+                role: "implementer".into(),
+                status: "ok".into(),
+                output: "done".into(),
+                is_error: false,
+            }],
+            rounds: 1,
+            verdict: Some(morpheus_runtime::ReviewerVerdict {
+                verdict: "PASS".into(),
+                findings: Vec::new(),
+            }),
+            stopped: None,
+        };
+        let value = plan_executed_value(
+            "orchestrator",
+            "reasonix",
+            "deepseek-v4.1-pro",
+            "frontier",
+            "wire_overlay",
+            &turn(Some(0), "plan text"),
+            "plan text",
+            &outcome,
+            "synthesis text",
+            Some(1),
+            1,
+            Value::Null,
+        );
+        assert_eq!(value["plan"]["status"], "pass");
+        assert_eq!(value["plan"]["steps"][0]["id"], "s1");
+        assert_eq!(value["plan"]["steps"][0]["is_error"], false);
+        assert_eq!(value["plan"]["verdict"], "PASS");
+        assert_eq!(value["plan"]["stopped"], Value::Null);
+        assert_eq!(value["plan"]["rounds"], 1);
+        assert_eq!(value["synthesis"], "synthesis text");
+        assert_eq!(value["synthesis_exit"], 1);
+        // A pass plan with a failed synthesis is not a successful command:
+        // `plan.status` stays pass, but the command status and exit do not.
+        assert_eq!(value["status"], "failed");
+        assert_eq!(value["plan"]["status"], "pass");
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["exit_code"], 1);
+    }
 }

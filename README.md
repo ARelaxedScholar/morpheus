@@ -293,6 +293,31 @@ the directory's `/profile` pin, then `default`. Role definitions and plugins
 still come from `<workspace>/profiles/*.toml` and
 `<workspace>/.morpheus/plugins/`.
 
+### Orchestrator plans
+
+Only the built-in `morpheus` harness has a real `dispatch` tool. An external
+orchestrator harness is asked for at most one `morpheus-plan` fenced block (and
+may answer directly when no delegation is needed); Morpheus then validates the
+plan, runs each step as a bounded child `morpheus run` process, and sends the
+deterministic result back to the same harness for a short synthesis. The TUI and
+`morpheus run --role orchestrator --harness <external>` share this logic, so
+both behave the same:
+
+```sh
+morpheus run --role orchestrator --harness reasonix "ship the fix"
+morpheus --json run --role orchestrator --harness reasonix "ship the fix"
+```
+
+`--json` keeps the ordinary turn fields and adds
+`"plan": {"status", "steps", "verdict", "stopped", "rounds"}`, a
+`"synthesis"` string, and `"synthesis_exit"`. Exit status is `0` for a direct
+answer or a clean `pass`, and `1` for `needs_fix`, `failed`, `blocked`, a
+malformed plan, an invalid plan, or a non-zero harness turn. A failed synthesis
+turn also exits `1` even when the plan itself passed (the top-level `status`
+becomes `failed` while `plan.status` stays `pass`). No in-process dispatcher is used here; each executed
+step is a subprocess, which keeps child failures attributable and lets a plan
+finish after the supervisor's own turn has exited.
+
 ---
 
 ## How Memory & Verification Work

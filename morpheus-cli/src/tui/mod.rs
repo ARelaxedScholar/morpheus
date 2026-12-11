@@ -18,6 +18,11 @@ use self::layout::*;
 use self::selection::*;
 
 use crate::commands::{self, CliError};
+use crate::plan_turn::{
+    classify_orchestrator_reply, is_builtin_harness, orchestrator_preamble, plan_blocked_message,
+    plan_outcome_tone, plan_reply_gate, synthesis_prompt, OrchestratorAction, PlanMode,
+    PlanReplyGate, PlanTone, SubprocessPlanRunner,
+};
 use crate::theme::{self, RunStats};
 use crate::tui_theme::{available_themes, TuiPalette};
 use crate::App;
@@ -46,6 +51,9 @@ use morpheus_runtime::keybindings::{
 use morpheus_runtime::models::{
     default_model_for_harness, default_model_with, discover_models_with,
 };
+use morpheus_runtime::plan::{
+    execute_plan, render_results_block, validate_plan, PlanOutcome, TeamPlan,
+};
 use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::sessions::{
@@ -54,6 +62,7 @@ use morpheus_runtime::sessions::{
     ReplayToolCall, ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
 use morpheus_runtime::team as team_config;
+use morpheus_runtime::tools::MAX_DISPATCH_TIMEOUT_MS;
 use morpheus_runtime::{
     acp_command_for, acp_permission_args_for, adapter_for, all_harness_specs,
     detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
@@ -243,6 +252,16 @@ enum SystemTone {
     Error,
 }
 
+impl From<PlanTone> for SystemTone {
+    fn from(tone: PlanTone) -> Self {
+        match tone {
+            PlanTone::Success => SystemTone::Success,
+            PlanTone::Warning => SystemTone::Warning,
+            PlanTone::Error => SystemTone::Error,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ToolPill {
     tool: String,
@@ -258,6 +277,13 @@ struct McpProbeMsg {
     title: String,
     body: String,
     tone: SystemTone,
+}
+
+/// A finished plan run handed back from the background execution thread.
+struct PlanCompletion {
+    plan: TeamPlan,
+    outcome: PlanOutcome,
+    synthesis_prompt: String,
 }
 
 enum WorkerMsg {
@@ -285,6 +311,10 @@ enum WorkerMsg {
         request: AcpPermissionRequest,
         reply: Sender<AcpPermissionAnswer>,
     },
+    /// A validated plan finished executing through real child dispatches.
+    PlanDone(Box<PlanCompletion>),
+    /// A plan could not be parsed, validated, or executed.
+    PlanBlocked(String),
     Finished(Box<WorkerResult>),
 }
 
@@ -361,6 +391,12 @@ enum ActiveCancel {
         flag: Arc<AtomicBool>,
         token: TurnToken,
     },
+    /// A plan execution thread. The flag kills the running child and stops the
+    /// plan before the next dispatch.
+    Plan {
+        flag: Arc<AtomicBool>,
+        token: TurnToken,
+    },
 }
 
 impl ActiveCancel {
@@ -369,7 +405,8 @@ impl ActiveCancel {
             ActiveCancel::Acp { token, .. }
             | ActiveCancel::Codex { token, .. }
             | ActiveCancel::Pid { token, .. }
-            | ActiveCancel::Builtin { token, .. } => token.id,
+            | ActiveCancel::Builtin { token, .. }
+            | ActiveCancel::Plan { token, .. } => token.id,
         }
     }
 }
@@ -1877,6 +1914,29 @@ fn dispatch_config_for_team(
     }
 }
 
+/// Compact operator-facing summary of a finished plan, without the per-step
+/// bodies (those go back to the orchestrator in the synthesis prompt).
+fn plan_completion_summary(plan: &TeamPlan, outcome: &PlanOutcome) -> String {
+    let rendered = render_results_block(plan, outcome);
+    let header = rendered.lines().next().unwrap_or("plan result");
+    let mut summary = format!("{header}\nsteps={}", outcome.steps.len());
+    if let Some(verdict) = outcome.verdict.as_ref() {
+        summary.push_str(&format!(
+            " verdict={} findings={}",
+            verdict.verdict,
+            verdict.findings.len()
+        ));
+    }
+    if let Some(reason) = outcome.stopped.as_ref() {
+        summary.push_str(&format!(" stopped={reason}"));
+    }
+    summary.push('\n');
+    for step in outcome.steps.iter().take(8) {
+        summary.push_str(&format!("- {} {} {}\n", step.id, step.role, step.status));
+    }
+    truncate_chars(&summary, 2_000)
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct TuiPrefs {
     harness: Option<String>,
@@ -2641,6 +2701,14 @@ struct TuiState {
     busy_since: Option<Instant>,
     started_at: Instant,
     worker_rx: Option<Receiver<WorkerMsg>>,
+    /// Plan execution thread. Kept until its completion message arrives so a
+    /// cancelled plan cannot be replaced by a concurrent new plan.
+    plan_thread: Option<std::thread::JoinHandle<()>>,
+    /// A cancel was requested for the running plan; its completion must not
+    /// start a synthesis turn.
+    plan_cancel_requested: bool,
+    /// Plan protocol state for an external-harness orchestrator turn.
+    plan_mode: PlanMode,
     tick: usize,
     should_quit: bool,
     should_suspend: bool,
@@ -2963,6 +3031,9 @@ impl TuiState {
             busy_since: None,
             started_at: Instant::now(),
             worker_rx: None,
+            plan_thread: None,
+            plan_cancel_requested: false,
+            plan_mode: PlanMode::Off,
             tick: 0,
             should_quit: false,
             should_suspend: false,
@@ -3309,7 +3380,22 @@ impl TuiState {
     }
 
     fn is_busy(&self) -> bool {
+        // A cancelled plan keeps its worker channel until the thread's
+        // completion message arrives; that window must stay busy.
         self.worker_rx.is_some()
+            || self
+                .plan_thread
+                .as_ref()
+                .is_some_and(|handle| !handle.is_finished())
+    }
+
+    /// Reap a finished plan thread. Only called after its completion message
+    /// (or a channel disconnect), so the join is bounded and cannot strand the
+    /// UI while a child is still being killed.
+    fn finish_plan_thread(&mut self) {
+        if let Some(handle) = self.plan_thread.take() {
+            let _ = handle.join();
+        }
     }
 
     fn push_entry(&mut self, entry: EntryKind) {
@@ -3638,12 +3724,34 @@ impl TuiState {
                     token.mark_cancelled();
                     flag.store(true, Ordering::SeqCst);
                 }
+                ActiveCancel::Plan { flag, token } => {
+                    token.mark_cancelled();
+                    flag.store(true, Ordering::SeqCst);
+                    self.plan_cancel_requested = true;
+                }
             }
         }
+
+        // A plan can still be reaping a killed child (or finishing its last
+        // step). Never clear busy/worker_rx underneath it: that would let a
+        // force-send start a second plan concurrently. The completion message
+        // ends the turn and reaps the thread.
+        if self
+            .plan_thread
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            self.plan_cancel_requested = true;
+            self.live_status = Some("cancelling plan…".into());
+            return;
+        }
+        self.finish_plan_thread();
 
         self.worker_rx = None;
         self.busy_since = None;
         self.live_status = None;
+        self.plan_mode = PlanMode::Off;
+        self.plan_cancel_requested = false;
         self.reset_live_stream();
         // The loop is being torn down: steers it never reached go back on the
         // queue instead of vanishing with the turn.
@@ -3660,6 +3768,13 @@ impl TuiState {
         };
         if self.is_busy() {
             self.cancel_active_turn(true, "steered");
+            if self.is_busy() {
+                // A cancelled plan is still reaping its child. Starting this
+                // prompt now would run two plans at once; queue it instead.
+                self.queued_prompts.push_back(msg);
+                self.role_toast = Some("plan still stopping · message queued".into());
+                return;
+            }
             self.role_toast = Some("interrupted active turn · force-sent message".into());
         }
         self.failover_used_for_turn = false;
@@ -5399,6 +5514,8 @@ impl TuiState {
         let mut disconnected = false;
         let mut changed = false;
         let mut pending_cmds: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let mut plan_done: Option<Box<PlanCompletion>> = None;
+        let mut plan_blocked: Option<String> = None;
 
         if let Some(rx) = &self.worker_rx {
             loop {
@@ -5596,6 +5713,22 @@ impl TuiState {
                         });
                         changed = true;
                     }
+                    Ok(WorkerMsg::PlanDone(completion)) => {
+                        self.worker_rx = None;
+                        self.busy_since = None;
+                        self.live_status = None;
+                        plan_done = Some(completion);
+                        changed = true;
+                        break;
+                    }
+                    Ok(WorkerMsg::PlanBlocked(reason)) => {
+                        self.worker_rx = None;
+                        self.busy_since = None;
+                        self.live_status = None;
+                        plan_blocked = Some(reason);
+                        changed = true;
+                        break;
+                    }
                     Ok(WorkerMsg::Finished(res)) => {
                         done = Some(*res);
                         changed = true;
@@ -5613,6 +5746,94 @@ impl TuiState {
 
         for (h, cmds) in pending_cmds {
             self.merge_acp_commands(&h, cmds);
+        }
+
+        if let Some(completion) = plan_done {
+            let cancelled = self.plan_cancel_requested
+                || completion.outcome.stopped.as_deref() == Some("cancelled");
+            self.finish_plan_thread();
+            self.plan_cancel_requested = false;
+            let PlanCompletion {
+                plan,
+                outcome,
+                synthesis_prompt,
+            } = *completion;
+            self.worker_rx = None;
+            self.busy_since = None;
+            self.live_status = None;
+            self.reset_live_stream();
+            self.live_tools.clear();
+            // A plan turn consumes the same one-shot skill/handoff context as a
+            // normal assistant turn; never leak it into the synthesis turn.
+            self.pending_handoff = None;
+            self.skill_for_turn = None;
+            if cancelled {
+                // The operator stopped the plan: never synthesize a result as
+                // if it had finished, and let a queued prompt run next.
+                self.plan_mode = PlanMode::Off;
+                self.push_system(
+                    "plan cancelled",
+                    "the plan was stopped before it finished",
+                    SystemTone::Warning,
+                );
+                self.requeue_steers();
+                if let Some(next_prompt) = self.queued_prompts.pop_front() {
+                    self.role_toast = None;
+                    self.toast_seen = None;
+                    self.failover_used_for_turn = false;
+                    self.dispatch_prompt_with_images(
+                        next_prompt.display,
+                        next_prompt.text,
+                        next_prompt.images,
+                    );
+                }
+            } else {
+                self.plan_mode = PlanMode::Synthesizing;
+                let summary = plan_completion_summary(&plan, &outcome);
+                self.push_system("plan executed", summary, plan_outcome_tone(&outcome).into());
+                if self.show_inspector {
+                    self.refresh_meta();
+                }
+                // Second turn: the same orchestrator reads the deterministic
+                // result block and writes the operator-facing answer. It never
+                // plans again.
+                self.requeue_steers();
+                self.dispatch_prompt_with_images(
+                    "/plan results".to_string(),
+                    synthesis_prompt,
+                    Vec::new(),
+                );
+            }
+            changed = true;
+        }
+
+        if let Some(reason) = plan_blocked {
+            self.finish_plan_thread();
+            self.plan_cancel_requested = false;
+            self.pending_handoff = None;
+            self.skill_for_turn = None;
+            self.plan_mode = PlanMode::Off;
+            self.push_system(
+                "plan blocked",
+                plan_blocked_message(&reason),
+                SystemTone::Error,
+            );
+            // A blocked plan ends the turn like a finished worker, so a prompt
+            // queued behind it must still get a chance to run.
+            self.requeue_steers();
+            if self.worker_rx.is_none() {
+                if let Some(next_prompt) = self.queued_prompts.pop_front() {
+                    self.role_toast = None;
+                    self.toast_seen = None;
+                    self.failover_used_for_turn = false;
+                    self.dispatch_prompt_with_images(
+                        next_prompt.display,
+                        next_prompt.text,
+                        next_prompt.images,
+                    );
+                }
+            }
+            changed = true;
         }
 
         if let Some(result) = done {
@@ -5689,8 +5910,52 @@ impl TuiState {
                             footer_failed,
                         );
                     }
+                    match plan_reply_gate(
+                        &self.role,
+                        &check_harness,
+                        self.plan_mode,
+                        failovered,
+                        footer_failed,
+                    ) {
+                        PlanReplyGate::Classify => match classify_orchestrator_reply(
+                            &self.role,
+                            &check_harness,
+                            self.plan_mode,
+                            &check_text,
+                        ) {
+                            OrchestratorAction::Execute(plan) => {
+                                self.start_plan_execution(plan);
+                            }
+                            OrchestratorAction::Blocked(reason) => {
+                                self.plan_mode = PlanMode::Off;
+                                self.push_system(
+                                    "orchestrator plan blocked",
+                                    plan_blocked_message(&reason),
+                                    SystemTone::Error,
+                                );
+                            }
+                            // A direct answer is a valid outcome, not a failure.
+                            OrchestratorAction::DirectAnswer => {
+                                self.plan_mode = PlanMode::Off;
+                                self.role_toast =
+                                    Some("answered directly; no plan executed".into());
+                                self.toast_seen = None;
+                            }
+                            // The synthesis turn never accepts a second plan.
+                            OrchestratorAction::SynthesizeOnly => {
+                                self.plan_mode = PlanMode::Off;
+                            }
+                            OrchestratorAction::None => {}
+                        },
+                        // A failover already re-dispatched this turn; the retry
+                        // still owes the plan protocol an answer.
+                        PlanReplyGate::KeepPlanMode => {}
+                        PlanReplyGate::ClearPlanMode => self.plan_mode = PlanMode::Off,
+                        PlanReplyGate::Ignore => {}
+                    }
                 }
                 WorkerResult::DryRun { title, body } => {
+                    self.plan_mode = PlanMode::Off;
                     self.restore_pending_handoff();
                     self.push_system(title, body, SystemTone::Warning);
                 }
@@ -5699,6 +5964,7 @@ impl TuiState {
                     detail,
                     ledger,
                 } => {
+                    self.plan_mode = PlanMode::Off;
                     self.restore_pending_handoff();
                     self.push_entry(EntryKind::Refusal {
                         reason: refusal_code(reason).to_string(),
@@ -5708,6 +5974,7 @@ impl TuiState {
                     });
                 }
                 WorkerResult::Error(err) => {
+                    self.plan_mode = PlanMode::Off;
                     self.restore_pending_handoff();
                     let check_err = err.clone();
                     let active_harness = self.harness.clone();
@@ -5723,7 +5990,7 @@ impl TuiState {
             self.requeue_steers();
             // The resume picker refreshes on open; don't rescan every harness
             // home after every single turn.
-            if !failovered {
+            if !failovered && self.worker_rx.is_none() {
                 if let Some(next_prompt) = self.queued_prompts.pop_front() {
                     self.role_toast = None;
                     self.toast_seen = None;
@@ -5743,9 +6010,12 @@ impl TuiState {
                 }
             }
         } else if disconnected {
+            self.finish_plan_thread();
+            self.plan_cancel_requested = false;
             self.worker_rx = None;
             self.busy_since = None;
             self.live_status = None;
+            self.plan_mode = PlanMode::Off;
             self.approval_modal = None;
             self.reset_live_stream();
             self.live_tools.clear();
@@ -9109,6 +9379,105 @@ impl TuiState {
         self.dispatch_prompt_with_images(prompt.clone(), prompt, Vec::new());
     }
 
+    /// Validate and run one plan on a background thread.
+    ///
+    /// Returns `false` only when validation failed (no thread started); the
+    /// caller then leaves the turn un-busy so queued prompts may proceed.
+    fn start_plan_execution(&mut self, plan: TeamPlan) -> bool {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let config = dispatch_config_for_team(
+            &self.orchestrator_team,
+            &self.cached_profiles,
+            &self.tab,
+            self.permission,
+            &self.dir,
+            home.as_deref(),
+        );
+        if let Err(reason) = validate_plan(&plan, |role| config.target(role).is_some()) {
+            self.plan_mode = PlanMode::Off;
+            self.push_system(
+                "orchestrator plan blocked",
+                plan_blocked_message(&reason),
+                SystemTone::Error,
+            );
+            return false;
+        }
+        let steps = plan.steps.len();
+        let (tx, rx) = mpsc::channel();
+        self.worker_rx = Some(rx);
+        self.busy_since = Some(Instant::now());
+        // Stay AwaitingPlan while executing: the next assistant reply we accept
+        // is the synthesis turn, which flips to Synthesizing on PlanDone.
+        self.plan_mode = PlanMode::AwaitingPlan;
+        self.live_status = Some(format!("executing plan (0/{steps})…"));
+        // A plan runs as a real worker: Ctrl+C / force-send must reach it.
+        self.next_turn_id = self.next_turn_id.wrapping_add(1);
+        let turn = TurnToken::new(self.next_turn_id);
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut g) = self.active_cancel.lock() {
+            *g = Some(ActiveCancel::Plan {
+                flag: Arc::clone(&cancel),
+                token: turn.clone(),
+            });
+        }
+        let active_cancel = Arc::clone(&self.active_cancel);
+        let workspace = self.dir.clone();
+        let timeout_ms = config.timeout_ms.clamp(1, MAX_DISPATCH_TIMEOUT_MS);
+        self.plan_cancel_requested = false;
+        self.plan_thread = Some(std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let total_steps = plan.steps.len();
+                let progress_tx = tx.clone();
+                let progress = move |dispatched: usize, total: usize| {
+                    let _ = progress_tx.send(WorkerMsg::Status(format!(
+                        "executing plan {}/{}…",
+                        dispatched.min(total),
+                        total
+                    )));
+                };
+                let mut runner = SubprocessPlanRunner {
+                    workspace,
+                    config,
+                    progress: Some(Box::new(progress)),
+                    cancel: Arc::clone(&cancel),
+                    dispatched: 0,
+                    total_steps,
+                };
+                let outcome = execute_plan(&plan, &mut runner, timeout_ms);
+                let block = render_results_block(&plan, &outcome);
+                PlanCompletion {
+                    plan,
+                    outcome,
+                    synthesis_prompt: synthesis_prompt(&block),
+                }
+            }));
+            // Retire only this plan's registration; a newer turn may have
+            // replaced it already.
+            if let Ok(mut g) = active_cancel.lock() {
+                if g.as_ref().is_some_and(|c| c.turn_id() == turn.id) {
+                    *g = None;
+                }
+            }
+            turn.finish();
+            match result {
+                Ok(completion) => {
+                    let _ = tx.send(WorkerMsg::PlanDone(Box::new(completion)));
+                }
+                Err(payload) => {
+                    let reason = payload
+                        .downcast_ref::<&str>()
+                        .map(|reason| (*reason).to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".to_string());
+                    let _ = tx.send(WorkerMsg::PlanBlocked(format!(
+                        "plan execution panicked: {reason}"
+                    )));
+                }
+            }
+        }));
+        true
+    }
+
     fn dispatch_prompt_with_images(
         &mut self,
         display: String,
@@ -9170,31 +9539,20 @@ impl TuiState {
         } else {
             DispatchConfig::default()
         };
-        if self.role == "orchestrator" {
-            let mut team_lines = vec![
-                "[MORPHEUS ORCHESTRATOR TEAM]".to_string(),
-                "You are the supervisor and you are read-only: do not write files or run shell commands."
-                    .to_string(),
-                "Use the `dispatch` tool to run the implementer, then give the reviewer the implementer result, diff, and test evidence. Compare the reviewer verdict with the implementer report and synthesize from those returned results. If the reviewer returns NEEDS_FIX, dispatch the implementer again with the findings and re-review; if they conflict or the reviewer is blocked, ask the user a concrete question or dispatch a focused follow-up."
-                    .to_string(),
-            ];
-            if let Some(target) = dispatch_config.implementer.as_ref() {
-                team_lines.push(format!(
-                    "- implementer: {} / {}",
-                    target.harness, target.model
-                ));
+        // An external orchestrator has no `dispatch` tool, so every fresh turn
+        // asks for a plan instead. The built-in harness and every other role
+        // stay out of the plan protocol entirely.
+        if self.role == "orchestrator" && !is_builtin_harness(&self.harness) {
+            if self.plan_mode == PlanMode::Off {
+                self.plan_mode = PlanMode::AwaitingPlan;
             }
-            if let Some(target) = dispatch_config.reviewer.as_ref() {
-                team_lines.push(format!("- reviewer: {} / {}", target.harness, target.model));
-            }
-            if !matches!(self.harness.as_str(), "morpheus" | "builtin") {
-                team_lines.push(
-                    "Note: `dispatch` is only available on the built-in `morpheus` harness; switch with `/harness morpheus`."
-                        .to_string(),
-                );
-            }
-            team_lines.push("---".to_string());
-            effective_prompt = format!("{}\n{effective_prompt}", team_lines.join("\n"));
+        } else {
+            self.plan_mode = PlanMode::Off;
+        }
+        if let Some(preamble) =
+            orchestrator_preamble(&self.role, &self.harness, self.plan_mode, &dispatch_config)
+        {
+            effective_prompt = format!("{preamble}\n{effective_prompt}");
         }
 
         let (tx, rx) = mpsc::channel();

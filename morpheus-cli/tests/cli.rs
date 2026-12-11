@@ -762,6 +762,313 @@ fn fake_reasonix() -> PathBuf {
     dir
 }
 
+/// Build a bin directory where `reasonix` is the orchestrator/reasonix stand-in
+/// and `claude` is a reviewer sentinel. Any delegated dispatch writes
+/// `sentinel`, so a "no dispatch" test can prove the child never ran.
+fn fake_plan_bins(result: &str, sentinel: &Path) -> PathBuf {
+    let dir = temp_dir("fake-plan-bins");
+    let envelope = serde_json::json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "duration_ms": 1,
+        "num_turns": 1,
+        "result": result,
+        "usage": {
+            "input_tokens": 1,
+            "output_tokens": 1,
+            "cache_read_input_tokens": 0
+        }
+    })
+    .to_string();
+    let reasonix = dir.join("reasonix");
+    std::fs::write(
+        &reasonix,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*|*\"[MORPHEUS REVIEWER]\"*) : > '{sentinel}' ;;\n\
+             esac\n\
+             cat <<'JSON'\n{envelope}\nJSON\n",
+            sentinel = sentinel.display()
+        ),
+    )
+    .unwrap();
+    let claude = dir.join("claude");
+    std::fs::write(
+        &claude,
+        format!(
+            "#!/bin/sh\n: > '{}'\nprintf '%s' '{{\"verdict\":\"PASS\",\"findings\":[]}}'\n",
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    for script in [&reasonix, &claude] {
+        let mut permissions = std::fs::metadata(script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(script, permissions).unwrap();
+    }
+    dir
+}
+
+fn orchestrator_run_json(dir: &Path, bin: &Path) -> Output {
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    base(dir)
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "reasonix",
+            "say hello",
+        ])
+        .env("PATH", path)
+        .output()
+        .expect("spawn morpheus")
+}
+
+#[test]
+fn external_orchestrator_without_a_plan_answers_directly() {
+    let dir = temp_dir("orchestrator-direct");
+    assert!(run(&dir, &["init"]).status.success());
+    let sentinel = dir.join("dispatched.sentinel");
+    let bin = fake_plan_bins("This needs no delegation.", &sentinel);
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
+    // Absent plan: the ordinary native turn, no plan/synthesis fields.
+    assert_eq!(value["mode"], "native_cli_output");
+    assert_eq!(value["status"], "ok");
+    assert!(value["output"]
+        .as_str()
+        .unwrap()
+        .contains("This needs no delegation."));
+    assert!(value.get("plan").is_none());
+    assert!(
+        !sentinel.exists(),
+        "a direct answer must never dispatch implementer/reviewer"
+    );
+}
+
+#[test]
+fn external_orchestrator_malformed_plan_exits_one_without_dispatching() {
+    let dir = temp_dir("orchestrator-malformed");
+    assert!(run(&dir, &["init"]).status.success());
+    let sentinel = dir.join("dispatched.sentinel");
+    let bin = fake_plan_bins("```morpheus-plan\nnot json\n```", &sentinel);
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
+    assert_eq!(value["mode"], "plan_protocol");
+    assert_eq!(value["status"], "blocked");
+    assert_eq!(value["ok"], false);
+    assert!(value["error"].as_str().unwrap().contains("not valid JSON"));
+    assert!(value["plan"].is_null());
+    assert!(
+        !sentinel.exists(),
+        "a malformed plan must never dispatch implementer/reviewer"
+    );
+}
+
+#[test]
+fn external_orchestrator_invalid_plan_exits_one_without_dispatching() {
+    let dir = temp_dir("orchestrator-invalid");
+    assert!(run(&dir, &["init"]).status.success());
+    let sentinel = dir.join("dispatched.sentinel");
+    let bin = fake_plan_bins(
+        "```morpheus-plan\n{\"goal\":\"   \",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"t\"}]}\n```",
+        &sentinel,
+    );
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
+    assert_eq!(value["mode"], "plan_protocol");
+    assert_eq!(value["status"], "invalid");
+    assert_eq!(value["ok"], false);
+    assert!(value["error"].as_str().unwrap().contains("goal"));
+    assert!(
+        !sentinel.exists(),
+        "an invalid plan must never dispatch implementer/reviewer"
+    );
+}
+
+/// A full fake `reasonix`: orchestrator plan, implementer/reviewer children, and
+/// the synthesis turn, routed by the prompt marker each role receives.
+fn fake_full_plan_bins(plan_result: &str, sentinel: &Path) -> PathBuf {
+    let dir = temp_dir("fake-full-plan-bins");
+    let envelope = |result: &str| {
+        serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 1,
+            "num_turns": 1,
+            "result": result,
+            "usage": {
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "cache_read_input_tokens": 0
+            }
+        })
+        .to_string()
+    };
+    let plan_json = envelope(plan_result);
+    let impl_json = envelope("implemented the task");
+    let rev_json = envelope("{\"verdict\":\"PASS\",\"findings\":[]}");
+    let synth_json = envelope("Synthesis: PASS. The reviewer found no issues.");
+    let script = format!(
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+           *\"[MORPHEUS REVIEWER]\"*)\n\
+             : > '{sentinel}'\n\
+             cat <<'JSON'\n{rev_json}\nJSON\n\
+             ;;\n\
+           *\"[MORPHEUS IMPLEMENTER]\"*)\n\
+             : > '{sentinel}'\n\
+             cat <<'JSON'\n{impl_json}\nJSON\n\
+             ;;\n\
+           *\"MORPHEUS PLAN RESULT\"*)\n\
+             cat <<'JSON'\n{synth_json}\nJSON\n\
+             ;;\n\
+           *)\n\
+             cat <<'JSON'\n{plan_json}\nJSON\n\
+             ;;\n\
+         esac\n",
+        sentinel = sentinel.display()
+    );
+    let script_path = dir.join("reasonix");
+    std::fs::write(&script_path, script).unwrap();
+    // If the team roster were ignored, the reviewer would fall back to its
+    // profile harness (`claude`). This sentinel makes that regression visible.
+    let claude = dir.join("claude");
+    std::fs::write(
+        &claude,
+        format!("#!/bin/sh\n: > '{}.profile'\nexit 1\n", sentinel.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    for script in [&script_path, &claude] {
+        let mut permissions = std::fs::metadata(script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(script, permissions).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn pane_eof_returns_the_last_failed_turn_status() {
+    let dir = temp_dir("pane-failed-exit");
+    assert!(run(&dir, &["init"]).status.success());
+    let bin = temp_dir("fake-failing-reasonix");
+    let script = bin.join("reasonix");
+    std::fs::write(&script, "#!/bin/sh\nexit 2\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let mut child = base(&dir)
+        .arg("pane")
+        .args(["--role", "orchestrator", "--harness", "reasonix"])
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn morpheus pane");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"hello\n")
+        .unwrap();
+    let output = child.wait_with_output().expect("wait morpheus pane");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a failed pane turn must not report success at EOF\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn external_orchestrator_runs_a_valid_plan_and_synthesizes() {
+    let dir = temp_dir("orchestrator-valid");
+    assert!(run(&dir, &["init"]).status.success());
+    // A trusted workspace team.toml must win over the reviewer profile
+    // (claude). The reviewer child therefore reaches the fake reasonix, not a
+    // real claude install.
+    assert!(run(&dir, &["trust"]).status.success());
+    // Keep the reviewer profile on `claude` (the team roster must override it
+    // to `reasonix`), but disable the barricade: the fake reviewer emits the
+    // verdict JSON as its result, and barricade inspects raw CLI stdout.
+    let reviewer_profile = dir.join("profiles").join("reviewer.toml");
+    let profile = std::fs::read_to_string(&reviewer_profile)
+        .unwrap()
+        .replace("barricade = true", "barricade = false");
+    assert!(!profile.contains("barricade = true"));
+    std::fs::write(&reviewer_profile, profile).unwrap();
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n\
+         reviewer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n",
+    )
+    .unwrap();
+    let sentinel = dir.join("dispatched.sentinel");
+    let plan = "```morpheus-plan\n{\"goal\":\"ship it\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"},{\"id\":\"s2\",\"role\":\"reviewer\",\"task\":\"check it\",\"depends_on\":[\"s1\"]}],\"max_rounds\":1}\n```";
+    let bin = fake_full_plan_bins(plan, &sentinel);
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
+    assert_eq!(value["mode"], "plan_protocol");
+    assert_eq!(value["status"], "pass");
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["exit_code"], 0);
+    assert_eq!(value["plan"]["status"], "pass");
+    assert_eq!(value["plan"]["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(value["plan"]["verdict"], "PASS");
+    assert!(value["synthesis"]
+        .as_str()
+        .unwrap()
+        .contains("Synthesis: PASS"));
+    assert_eq!(value["synthesis_exit"], 0);
+    assert!(
+        sentinel.exists(),
+        "the plan's reviewer child must have dispatched through /team"
+    );
+    assert!(
+        !PathBuf::from(format!("{}.profile", sentinel.display())).exists(),
+        "the reviewer must use the /team harness, not the profile fallback"
+    );
+}
+
 #[test]
 fn pane_live_turn_prints_clean_text_and_one_muted_footer() {
     let dir = temp_dir("pane-live");

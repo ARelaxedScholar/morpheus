@@ -2646,3 +2646,126 @@ fn model_switch_keeps_a_cli_session_but_restarts_model_bound_substrates() {
     // The built-in loop has no substrate to restart.
     assert!(!harness_restarts_on_model_change("morpheus"));
 }
+
+#[test]
+fn start_plan_execution_rejects_an_invalid_plan_without_starting_a_worker() {
+    let dir = std::env::temp_dir().join(format!("morpheus-plan-gate-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state = TuiState::new(
+        &app,
+        &engine,
+        Some("orchestrator".to_string()),
+        Some("morpheus".to_string()),
+        None,
+        None,
+    )
+    .unwrap();
+    // The external harness is what makes this path plan-protocol driven; the
+    // validation gate itself is harness-independent.
+    state.harness = "codex".into();
+    state.plan_mode = PlanMode::AwaitingPlan;
+
+    let invalid = TeamPlan {
+        goal: "   ".into(),
+        steps: Vec::new(),
+        max_rounds: 1,
+    };
+    assert!(!state.start_plan_execution(invalid));
+    assert_eq!(state.plan_mode, PlanMode::Off);
+    assert!(state.worker_rx.is_none(), "no plan thread may start");
+    assert!(state.busy_since.is_none(), "the turn must not stay busy");
+    match state.entries.last() {
+        Some(EntryKind::System { title, body, tone }) => {
+            assert_eq!(title, "orchestrator plan blocked");
+            assert!(body.contains("goal must not be empty"), "{body}");
+            assert!(body.contains("```morpheus-plan"), "{body}");
+            assert!(matches!(tone, SystemTone::Error));
+        }
+        other => panic!("expected a visible system error, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancelling_a_plan_stays_busy_until_the_thread_is_gone() {
+    let dir = std::env::temp_dir().join(format!("morpheus-plan-cancel-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state = TuiState::new(
+        &app,
+        &engine,
+        Some("orchestrator".to_string()),
+        Some("morpheus".to_string()),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Model a plan that is still reaping a sleeping child.
+    let (_tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    state.busy_since = Some(Instant::now());
+    state.plan_mode = PlanMode::AwaitingPlan;
+    state.next_turn_id = 7;
+    let flag = Arc::new(AtomicBool::new(false));
+    let token = TurnToken::new(7);
+    *state.active_cancel.lock().unwrap() = Some(ActiveCancel::Plan {
+        flag: Arc::clone(&flag),
+        token,
+    });
+    state.plan_thread = Some(std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(250));
+    }));
+
+    state.cancel_active_turn(false, "cancelled");
+    assert!(flag.load(Ordering::SeqCst), "the plan flag must be set");
+    assert!(state.plan_cancel_requested);
+    assert!(
+        state.is_busy(),
+        "a cancelled plan must stay busy while its thread is alive"
+    );
+    assert!(
+        state.worker_rx.is_some(),
+        "the completion channel must survive cancellation"
+    );
+
+    // A force-send during that window must queue, not start a second plan.
+    state.input = "second plan".into();
+    state.cursor = state.input.len();
+    state.force_send();
+    assert_eq!(
+        state.queued_prompts.len(),
+        1,
+        "the new prompt must wait for the plan thread"
+    );
+    assert!(state.is_busy());
+
+    // The completion message ends the window.
+    state.finish_plan_thread();
+    state.worker_rx = None;
+    state.busy_since = None;
+    assert!(
+        !state.is_busy(),
+        "the turn can go idle only after the thread is gone"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

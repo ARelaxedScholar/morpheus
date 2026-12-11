@@ -8,6 +8,7 @@ mod cli;
 mod commands;
 mod learn;
 mod pane;
+mod plan_turn;
 mod pty_login;
 mod theme;
 mod tui;
