@@ -85,7 +85,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -9612,9 +9612,9 @@ impl TuiState {
                 let mut runner = SubprocessPlanRunner {
                     workspace,
                     config,
-                    progress: Some(Box::new(progress)),
+                    progress: Some(Arc::new(Mutex::new(Box::new(progress)))),
                     cancel: Arc::clone(&cancel),
-                    dispatched: 0,
+                    dispatched: Arc::new(AtomicUsize::new(0)),
                     total_steps,
                 };
                 let outcome = execute_plan(&plan, &mut runner, timeout_ms);

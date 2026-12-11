@@ -29,3 +29,21 @@ Morpheus is a superset of the harnesses it wraps: the union of adapters, one
 process instead of many, handoff instead of context loss, grants/ledger/verified
 Marks instead of trust. If a sub-harness can do something Morpheus cannot, that
 is roadmap, not a disclaimer.
+
+## Parallel plan execution
+
+A plan wave made entirely of read-only reviewers runs concurrently only when
+the runner can enforce read-only, up to `max_parallel` (default 4, clamped to
+1..=8). Today that means the built-in `morpheus` child with `--read-only`; an
+external reviewer target cannot be constrained and therefore serializes. This
+is the only default parallelism: no concurrent writers, no concurrent repair
+loops, and a read-only reviewer that returns `NEEDS_FIX` stops the plan instead
+of writing. Parallel writers require worktree isolation (Stage 2) and a
+measurement before they can become a default; until then any wave containing a
+writer is sequential. Within a wave, repair-capable reviewers run before other
+same-wave steps, so a same-wave dependent sees the repaired implementer.
+
+Read-only here means no repository writes. The enforced surface still includes
+`edelweiss_verify` (in-process, read-only) and can recall memory/marks;
+profile-store effects such as ledger rows and memory receipts are not repo
+mutations. The verify tool is deliberately kept.

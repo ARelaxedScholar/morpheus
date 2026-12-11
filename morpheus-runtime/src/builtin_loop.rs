@@ -161,6 +161,10 @@ pub struct BuiltinLoopRequest<'a> {
     pub temperature: Option<f32>,
     /// Bounded orchestrator delegation targets. Empty for every other role.
     pub dispatch: Option<DispatchConfig>,
+    /// Enforce the read-only surface even if the caller passed a wider grant:
+    /// no terminal/dispatch/mcp, no workspace beyond `repo_read`, and no
+    /// plugin tools. This is a boundary, not a prompt hint.
+    pub read_only: bool,
     /// Optional cooperative cancellation flag checked between turns, between
     /// streamed provider chunks, before tool batches, and inside in-process
     /// subagent dispatches.
@@ -189,6 +193,7 @@ impl<'a> BuiltinLoopRequest<'a> {
             max_output_tokens,
             temperature: None,
             dispatch: None,
+            read_only: false,
             cancel: None,
             steer: None,
         }
@@ -211,6 +216,12 @@ impl<'a> BuiltinLoopRequest<'a> {
     /// Give the orchestrator a bounded set of team roles it may dispatch.
     pub fn with_dispatch(mut self, dispatch: Option<DispatchConfig>) -> Self {
         self.dispatch = dispatch;
+        self
+    }
+
+    /// Enforce the read-only grant and drop plugin tools for this loop.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 
@@ -666,23 +677,42 @@ struct LoopState<'a> {
 
 impl<'a> LoopState<'a> {
     fn new(engine: &'a MorpheusEngine, request: BuiltinLoopRequest<'a>) -> Result<Self> {
-        let policy = request.ctx.policy;
+        // Enforce the read-only boundary even if a caller passed a wider grant.
+        // This is the second line of defence behind the CLI's narrowed profile.
+        let grant = if request.read_only {
+            crate::tools::read_only_grant(request.grant)
+        } else {
+            request.grant
+        };
+        let policy = if request.read_only {
+            PolicyAxes {
+                freehand: FreehandMode::Off,
+                ..request.ctx.policy
+            }
+        } else {
+            request.ctx.policy
+        };
         let tier = request.ctx.tier;
         let collapsed = policy.freehand == FreehandMode::On;
-        let plugins = engine.plugins().to_vec();
+        // Plugin tools are arbitrary executables, so a read-only loop does not
+        // load them at all. Built-ins already gate write/edit on repo_write.
+        let plugins = if request.read_only {
+            Vec::new()
+        } else {
+            engine.plugins().to_vec()
+        };
         // MCP tools are user-configured authority, so they only enter the
         // surface when the role explicitly grants the `mcp` toolset. Read-only
         // roles see only tools that declare MCP's `readOnlyHint`.
-        let mcp_tools = if policy.freehand == FreehandMode::Off
-            && toolset_granted(request.grant.toolsets, "mcp")
-        {
-            engine
-                .mcp()
-                .tool_definitions(!workspace_granted(request.grant.workspaces, "repo_write"))
-        } else {
-            Vec::new()
-        };
-        let active = active_tools_with_extensions(request.grant, policy, &plugins, &mcp_tools);
+        let mcp_tools =
+            if policy.freehand == FreehandMode::Off && toolset_granted(grant.toolsets, "mcp") {
+                engine
+                    .mcp()
+                    .tool_definitions(!workspace_granted(grant.workspaces, "repo_write"))
+            } else {
+                Vec::new()
+            };
+        let active = active_tools_with_extensions(grant, policy, &plugins, &mcp_tools);
         let mut expanded_policy = policy;
         expanded_policy.freehand = FreehandMode::Off;
         // Freehand is off by default, so the "expanded" tool set is usually the
@@ -692,21 +722,21 @@ impl<'a> LoopState<'a> {
             &active
         } else {
             expanded_storage =
-                active_tools_with_extensions(request.grant, expanded_policy, &plugins, &mcp_tools);
+                active_tools_with_extensions(grant, expanded_policy, &plugins, &mcp_tools);
             &expanded_storage
         };
         let workspace = engine.workspace().display().to_string();
         let project_instructions = engine.project_instructions_block();
         let mut full_system = full_system_prompt(
             request.role,
-            request.grant,
+            grant,
             &workspace,
             project_instructions.as_deref(),
             expanded_tools,
-            request.grant.max_fuel,
+            grant.max_fuel,
         );
         let mut shaped_system = if collapsed {
-            minimal_system_prompt(request.role, request.grant, &workspace)
+            minimal_system_prompt(request.role, grant, &workspace)
         } else {
             full_system.clone()
         };
@@ -717,7 +747,7 @@ impl<'a> LoopState<'a> {
         // the turn's model call actually returns, so a refusal or a provider
         // error never spends the first-delivery echo.
         let mut pending_delivery: Vec<String> = Vec::new();
-        if section_granted(request.grant.prompt_sections, "memory") {
+        if section_granted(grant.prompt_sections, "memory") {
             if let Ok((block, slugs)) = engine.memory().render_context_block(
                 engine.workspace(),
                 &request.user_prompt,
@@ -760,7 +790,7 @@ impl<'a> LoopState<'a> {
             });
         // Discovery is not free (~10 ms of scanning on a real home), so only
         // load a registry whose toolset is actually granted.
-        if toolset_granted(request.grant.toolsets, "skills") {
+        if toolset_granted(grant.toolsets, "skills") {
             executor = executor.with_skills_lazy(|| engine.skills());
         }
         if !mcp_tools.is_empty() {
@@ -789,7 +819,7 @@ impl<'a> LoopState<'a> {
         Ok(Self {
             engine,
             role: request.role,
-            grant: request.grant,
+            grant,
             policy,
             tier,
             provider_name: request.ctx.provider.clone(),
@@ -818,7 +848,7 @@ impl<'a> LoopState<'a> {
             turns: 0,
             total_input_tokens: 0,
             total_output_tokens: 0,
-            remaining_fuel: request.grant.max_fuel,
+            remaining_fuel: grant.max_fuel,
             last_prefix_bytes: 0,
             last_prefix_tokens: 0,
             last_tools_bytes: 0,

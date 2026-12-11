@@ -454,6 +454,12 @@ pub struct RunArgs {
     #[arg(long = "max-output-tokens", value_name = "TOKENS")]
     pub max_output_tokens: Option<u64>,
 
+    /// Enforce a read-only turn. Only the built-in `morpheus` harness can
+    /// enforce this: terminal, dispatch, and MCP are removed and writes are
+    /// denied by the grant, not by prompt text.
+    #[arg(long)]
+    pub read_only: bool,
+
     /// Gate and preview without spawning a harness.
     #[arg(long)]
     pub dry_run: bool,

@@ -290,6 +290,76 @@ fn builtin_dry_run_shows_four_tools_when_freehand_is_off() {
 }
 
 #[test]
+fn builtin_read_only_dry_run_has_no_writing_tools() {
+    let dir = temp_dir("builtin-read-only");
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--read-only",
+            "--dry-run",
+            "inspect only",
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    let tools: Vec<&str> = value["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool.as_str().unwrap())
+        .collect();
+    for absent in ["write", "edit", "bash", "dispatch", "webfetch"] {
+        assert!(!tools.contains(&absent), "{tools:?}");
+    }
+    assert!(tools.contains(&"read"), "{tools:?}");
+    assert!(tools.contains(&"search"), "{tools:?}");
+    let grant = &value["grant"];
+    assert!(
+        !grant["toolsets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|toolset| matches!(toolset.as_str(), Some("terminal" | "dispatch" | "mcp"))),
+        "{grant}"
+    );
+    assert_eq!(
+        grant["workspaces"],
+        serde_json::json!(["repo_read"]),
+        "{grant}"
+    );
+}
+
+#[test]
+fn external_harnesses_refuse_read_only_instead_of_pretending() {
+    let dir = temp_dir("external-read-only");
+    let output = run(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "claude",
+            "--read-only",
+            "--dry-run",
+            "inspect only",
+        ],
+    );
+    assert!(!output.status.success());
+    let text = format!(
+        "{}\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(text.contains("only enforceable"), "{text}");
+}
+
+#[test]
 fn builtin_dry_run_collapses_to_bash_when_freehand_is_on() {
     let dir = temp_dir("builtin-freehand-on");
     let off = run_json(

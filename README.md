@@ -380,6 +380,29 @@ Exit semantics:
 - A failed synthesis turn exits `1` even when the plan itself passed (the
   top-level `status` becomes `failed` while `plan.status` stays `pass`).
 
+Plan steps may depend on any step id; Morpheus derives dependency waves from
+the graph. A reviewer can set `"read_only": true` to declare that it only
+reads, which forces `repair` off, and a repair-capable reviewer must either
+have exactly one transitive implementer dependency or name one with
+`"repairs": "<step-id>"`. A wave made entirely of read-only reviewers runs
+concurrently only when the runner can enforce read-only (the built-in
+`morpheus` target with `--read-only`); external reviewer targets serialize.
+Concurrency is capped by `max_parallel` (default 4, clamped to 1..=8), with
+results restored to plan order. A wave with any writer or repair-capable
+reviewer stays sequential: parallel writers are Stage 2 (worktree isolation)
+and must be measured before they can become a default. A read-only reviewer
+that returns `NEEDS_FIX` is recorded but never triggers a repair; the plan stops
+with `stopped="read-only reviewer requested repair"`. Within a wave,
+repair-capable reviewers run before other same-wave steps, so a same-wave
+dependent sees the repaired implementer. Read-only means no repository writes:
+`edelweiss_verify` (in-process, read-only) and memory/mark recall remain
+available, and profile-store effects such as ledger rows and memory receipts are
+not repo mutations.
+
+For legacy plans, a reviewer with no `depends_on` is treated as depending on the
+nearest preceding implementer. Execution is dependency-ordered, so this is not
+a promise of literal vector order.
+
 Reviewer verdict format errors are repaired without re-running the implementer.
 No in-process dispatcher is used here; each executed step is a subprocess,
 which keeps child failures attributable and lets a plan finish after the

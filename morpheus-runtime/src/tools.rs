@@ -199,6 +199,27 @@ pub fn workspace_granted(mask: u64, name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Narrow a grant to the built-in loop's enforced read-only surface.
+///
+/// `terminal`, `dispatch`, and `mcp` are removed (they can mutate or spawn a
+/// writer), and every workspace except `repo_read` is cleared. `file` stays so
+/// `read`/`search` work; `write`/`edit` are already gated on `repo_write`,
+/// which is now absent. This is the mask the child actually runs under, not a
+/// prompt hint.
+pub fn read_only_grant(mut grant: Grant) -> Grant {
+    for name in ["terminal", "dispatch", "mcp"] {
+        if let Some(index) = TOOLSETS.iter().position(|candidate| *candidate == name) {
+            grant.toolsets &= !(1u64 << index);
+        }
+    }
+    for name in ["repo_write", "tests", "docs", "artifacts", "remote"] {
+        if let Some(index) = WORKSPACES.iter().position(|candidate| *candidate == name) {
+            grant.workspaces &= !(1u64 << index);
+        }
+    }
+    grant
+}
+
 fn read_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "read",
@@ -533,6 +554,9 @@ pub struct DispatchConfig {
     pub tab: String,
     pub permission: Option<PermissionPosture>,
     pub timeout_ms: u64,
+    /// Add `--read-only` to every child `morpheus run`. The executor sets this
+    /// on the clone used for a pure-reader wave only.
+    pub read_only: bool,
     /// Override the child binary. `None` uses the running `morpheus` binary;
     /// tests and embedders can point at a wrapper.
     pub binary: Option<PathBuf>,
@@ -546,6 +570,7 @@ impl Default for DispatchConfig {
             tab: "main".into(),
             permission: None,
             timeout_ms: DEFAULT_DISPATCH_TIMEOUT_MS,
+            read_only: false,
             binary: None,
         }
     }
@@ -2265,6 +2290,9 @@ fn dispatch_args(
         args.push("--permission".to_string());
         args.push(permission.label().to_string());
     }
+    if config.read_only {
+        args.push("--read-only".to_string());
+    }
     args.push("--".to_string());
     args.push(task.to_string());
     args
@@ -3075,6 +3103,7 @@ mod tests {
             tab: "main".into(),
             permission: Some(PermissionPosture::Ask),
             timeout_ms: 1_000,
+            read_only: false,
             binary: None,
         };
         let target = config.implementer.as_ref().unwrap();
@@ -3116,6 +3145,88 @@ mod tests {
     }
 
     #[test]
+    fn read_only_dispatch_args_add_the_enforced_flag() {
+        let config = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "morpheus".into(),
+                model: "fake".into(),
+                provider: None,
+            }),
+            tab: "main".into(),
+            read_only: true,
+            ..DispatchConfig::default()
+        };
+        let target = config.implementer.as_ref().unwrap();
+        let args = dispatch_args(Path::new("/work"), &config, "reviewer", target, "audit");
+        assert!(args.contains(&"--read-only".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("audit"));
+    }
+
+    #[test]
+    fn read_only_grant_removes_writers_and_execution_tools() {
+        let mut grant = grant(
+            toolset_mask(&[
+                "terminal".into(),
+                "file".into(),
+                "dispatch".into(),
+                "mcp".into(),
+                "skills".into(),
+            ])
+            .unwrap(),
+            10,
+        );
+        grant.workspaces = workspace_mask(&[
+            "repo_read".into(),
+            "repo_write".into(),
+            "tests".into(),
+            "remote".into(),
+        ])
+        .unwrap();
+        let read_only = read_only_grant(grant);
+        for kept in ["file", "skills"] {
+            assert!(toolset_granted(read_only.toolsets, kept), "{kept}");
+        }
+        for dropped in ["terminal", "dispatch", "mcp"] {
+            assert!(!toolset_granted(read_only.toolsets, dropped), "{dropped}");
+        }
+        assert!(workspace_granted(read_only.workspaces, "repo_read"));
+        for dropped in ["repo_write", "tests", "remote"] {
+            assert!(
+                !workspace_granted(read_only.workspaces, dropped),
+                "{dropped}"
+            );
+        }
+        let tools = active_tools(
+            read_only,
+            axes(FreehandMode::Off, read_only.toolsets, ReceiptsMode::Full),
+        );
+        let names = tool_names(&tools);
+        for absent in ["write", "edit", "bash", "dispatch"] {
+            assert!(!names.iter().any(|name| name == absent), "{names:?}");
+        }
+        assert!(names.iter().any(|name| name == "read"), "{names:?}");
+        assert!(
+            names.iter().any(|name| name == "edelweiss_verify"),
+            "read-only keeps the in-process verifier: {names:?}"
+        );
+
+        // A model that still asks to write gets a refusal, and the file stays
+        // absent: the tool never entered the shaped surface.
+        let dir = crate::test_support::temp_dir("read-only-write-refused");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let executor = ToolExecutor::new(&dir, &memory, tools);
+        for (name, input) in [
+            ("write", json!({"path": "blocked.txt", "content": "x"})),
+            ("bash", json!({"command": "touch blocked.txt"})),
+        ] {
+            let outcome = executor.execute(&ToolCall::new("ro", name, input));
+            assert!(outcome.is_error, "{name} must be refused");
+            assert!(!dir.join("blocked.txt").exists(), "{name} wrote a file");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cancellable_dispatch_kills_a_sleeping_child_promptly() {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
@@ -3139,6 +3250,7 @@ mod tests {
             tab: "main".into(),
             permission: Some(PermissionPosture::Ask),
             timeout_ms: 30_000,
+            read_only: false,
             binary: Some(script),
         };
         let target = config.implementer.as_ref().unwrap();
@@ -3198,6 +3310,7 @@ mod tests {
             tab: "main".into(),
             permission: Some(PermissionPosture::Ask),
             timeout_ms: 5_000,
+            read_only: false,
             binary: Some(script),
         };
         let target = config.implementer.as_ref().unwrap();
@@ -3669,6 +3782,7 @@ mod tests {
             tab: "main".into(),
             permission: None,
             timeout_ms: 5_000,
+            read_only: false,
             binary: None,
         };
 

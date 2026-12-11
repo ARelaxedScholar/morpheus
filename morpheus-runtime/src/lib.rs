@@ -91,9 +91,9 @@ pub use models::{
 };
 pub use plan::{
     execute_plan, extract_plan, render_results_block, validate_plan, verdict_repair_suffix,
-    PlanOutcome, PlanParse, PlanRunner, PlanStep, StepOutcome, TeamPlan, MAX_PLAN_GOAL_BYTES,
-    MAX_PLAN_RESULT_BYTES, MAX_PLAN_STEPS, MAX_PLAN_TASK_BYTES, MAX_VERDICT_REPAIRS,
-    PLAN_PROTOCOL_PROMPT,
+    PlanOutcome, PlanParse, PlanRunner, PlanStep, StepOutcome, TeamPlan, DEFAULT_PLAN_MAX_PARALLEL,
+    MAX_PLAN_GOAL_BYTES, MAX_PLAN_PARALLEL, MAX_PLAN_RESULT_BYTES, MAX_PLAN_STEPS,
+    MAX_PLAN_TASK_BYTES, MAX_VERDICT_REPAIRS, PLAN_PROTOCOL_PROMPT, READ_ONLY_REPAIR_STOP,
 };
 pub use plugins::{
     active_plugin_tools, discover_plugins, discover_plugins_for_profile, invoke_plugin_json,

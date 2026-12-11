@@ -15,7 +15,7 @@
 //! a CommonMark parser.
 
 use crate::barricade::{self, ReviewerFinding, ReviewerVerdict};
-use crate::error::Result;
+use crate::error::{Result, RuntimeError};
 use crate::tools::InProcessDispatchResult;
 use serde::{Deserialize, Serialize};
 
@@ -48,10 +48,22 @@ const MAX_PLAN_ID_BYTES: usize = 128;
 const DEFAULT_PLAN_MAX_ROUNDS: u8 = 1;
 /// Hard cap on the number of extra repair cycles.
 const HARD_MAX_PLAN_ROUNDS: u8 = 3;
+/// Default cap on concurrent read-only steps in one wave.
+pub const DEFAULT_PLAN_MAX_PARALLEL: usize = 4;
+/// Hard cap on concurrent read-only steps in one wave.
+pub const MAX_PLAN_PARALLEL: usize = 8;
 /// Reviewer verdict-format repair attempts before the plan is blocked.
 pub const MAX_VERDICT_REPAIRS: u8 = 2;
+/// Reported when a read-only reviewer asks for a repair it is not allowed to
+/// make. The plan stops without writing; the verdict is still recorded.
+pub const READ_ONLY_REPAIR_STOP: &str = "read-only reviewer requested repair";
 
 /// One ordered step in a team plan.
+///
+/// `depends_on` may name any step, forward or backward; execution derives
+/// topological waves from it. `read_only` is only valid for a reviewer and
+/// forces `repair` off, because a read-only step must never write. `repair`
+/// defaults to true so existing plans keep their repair semantics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanStep {
@@ -60,6 +72,18 @@ pub struct PlanStep {
     pub task: String,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Declare a reviewer as a pure reader. Only reviewers may set this.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Whether a reviewer NEEDS_FIX may re-run an implementer. Ignored (forced
+    /// false) when `read_only` is set. Defaults true for existing plans.
+    #[serde(default = "default_true")]
+    pub repair: bool,
+    /// Explicit repair target id. Required when a repair-capable reviewer has
+    /// more than one transitive implementer dependency; it must name one of
+    /// them. Ignored for read-only reviewers.
+    #[serde(default)]
+    pub repairs: Option<String>,
 }
 
 /// A strict orchestrator plan.
@@ -70,10 +94,44 @@ pub struct TeamPlan {
     pub steps: Vec<PlanStep>,
     #[serde(default = "default_max_rounds")]
     pub max_rounds: u8,
+    /// Concurrency cap for waves made up entirely of read-only steps.
+    /// Defaults to 4 and is clamped to `1..=MAX_PLAN_PARALLEL` at execution.
+    #[serde(default = "default_max_parallel")]
+    pub max_parallel: usize,
 }
 
 fn default_max_rounds() -> u8 {
     DEFAULT_PLAN_MAX_ROUNDS
+}
+
+fn default_max_parallel() -> usize {
+    DEFAULT_PLAN_MAX_PARALLEL
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A reviewer is a pure reader only when both flags agree. `read_only` forces
+/// `repair` off, so a plan cannot smuggle a writing repair through the reader
+/// path.
+fn is_read_only(step: &PlanStep) -> bool {
+    step.read_only && step.role == "reviewer"
+}
+
+/// Effective repair permission. A read-only step can never repair.
+fn can_repair(step: &PlanStep) -> bool {
+    step.repair && !is_read_only(step)
+}
+
+/// A reviewer allowed to write through a repair loop.
+fn is_repair_capable_reviewer(step: &PlanStep) -> bool {
+    step.role == "reviewer" && can_repair(step)
+}
+
+/// Concurrency cap actually used by execution.
+fn parallel_limit(plan: &TeamPlan) -> usize {
+    plan.max_parallel.clamp(1, MAX_PLAN_PARALLEL)
 }
 
 /// Result of looking for a plan in model output.
@@ -113,7 +171,11 @@ pub struct PlanOutcome {
 ///
 /// Implementations may run a role in-process, spawn a child binary, or return
 /// scripted results in tests. `execute_plan` never talks to a model directly.
-pub trait PlanRunner {
+///
+/// `Clone + Send` lets a parallel read-only wave give each step its own runner.
+/// Sequential waves keep using the caller's single runner, so existing callers
+/// do not pay for a clone.
+pub trait PlanRunner: Clone + Send {
     fn dispatch(
         &mut self,
         role: &str,
@@ -126,6 +188,17 @@ pub trait PlanRunner {
     fn is_cancelled(&self) -> bool {
         false
     }
+
+    /// Whether a cloned runner can physically prevent its child from writing.
+    /// Only then may a read-only wave run concurrently. External harnesses
+    /// return false and therefore serialize.
+    fn supports_read_only(&self) -> bool {
+        false
+    }
+
+    /// Mark a runner clone for a read-only wave. A no-op by default; a runner
+    /// that reports `supports_read_only` must make the flag effective.
+    fn set_read_only(&mut self, _read_only: bool) {}
 }
 
 /// A fenced block: its info string and body.
@@ -277,6 +350,12 @@ pub fn validate_plan(
                 ))
             }
         }
+        if step.read_only && step.role != "reviewer" {
+            return Err(format!(
+                "plan step {:?} is read_only but role is {:?}; only a reviewer may be read_only",
+                step.id, step.role
+            ));
+        }
         if !target_exists(&step.role) {
             return Err(format!(
                 "[config:missing-target:{}] no {} target configured; set the /team {} slot before running a plan",
@@ -294,29 +373,26 @@ pub fn validate_plan(
         }
     }
 
-    if has_dependency_cycle(plan) {
-        return Err("plan dependency cycle".to_string());
-    }
-
-    for (index, step) in plan.steps.iter().enumerate() {
+    for step in &plan.steps {
         for dependency in &step.depends_on {
-            let Some(dependency_index) = plan
+            if dependency == &step.id {
+                return Err(format!("plan step {:?} must not depend on itself", step.id));
+            }
+            if !plan
                 .steps
                 .iter()
-                .position(|candidate| &candidate.id == dependency)
-            else {
+                .any(|candidate| &candidate.id == dependency)
+            {
                 return Err(format!(
                     "plan step {:?} depends on unknown step {dependency:?}",
                     step.id
                 ));
-            };
-            if dependency_index >= index {
-                return Err(format!(
-                    "plan step {:?} must depend only on earlier steps in a sequential plan",
-                    step.id
-                ));
             }
         }
+    }
+
+    if has_dependency_cycle(plan) {
+        return Err("plan dependency cycle".to_string());
     }
 
     if !plan.steps.iter().any(|step| step.role == "implementer") {
@@ -327,14 +403,31 @@ pub fn validate_plan(
         if step.role != "reviewer" {
             continue;
         }
-        if !plan.steps[..index]
-            .iter()
-            .any(|candidate| candidate.role == "implementer")
-        {
+        let implementers = transitive_implementer_indices(plan, index);
+        if implementers.is_empty() {
             return Err(format!(
-                "reviewer step {:?} must follow an implementer step",
+                "reviewer step {:?} must follow an implementer step (transitively depend on one)",
                 step.id
             ));
+        }
+        if can_repair(step) {
+            if let Some(repairs) = &step.repairs {
+                let target = plan.steps.iter().position(|candidate| {
+                    &candidate.id == repairs && candidate.role == "implementer"
+                });
+                if !target.is_some_and(|target| implementers.contains(&target)) {
+                    return Err(format!(
+                        "reviewer step {:?} repairs target {repairs:?} is not a transitive implementer dependency",
+                        step.id
+                    ));
+                }
+            }
+            if step.repairs.is_none() && implementers.len() != 1 {
+                return Err(format!(
+                    "repair-capable reviewer step {:?} must have exactly one transitive implementer dependency or set repairs",
+                    step.id
+                ));
+            }
         }
     }
 
@@ -533,32 +626,124 @@ fn truncate_plan_task(task: &str) -> String {
     truncate_text(task, MAX_PLAN_TASK_BYTES, TASK_TRUNCATION_MARKER)
 }
 
-/// The most recent completed implementer output, which is the evidence the
-/// team contract requires the reviewer to audit.
-fn latest_implementer_evidence(outcome: &PlanOutcome) -> Option<&str> {
-    outcome
-        .steps
-        .iter()
-        .rev()
-        .find(|step| step.role == "implementer")
-        .map(|step| step.output.as_str())
+/// Direct dependencies of one step, including the legacy reviewer rule: a
+/// reviewer with no `depends_on` audits the nearest preceding implementer.
+fn direct_dependency_indices(plan: &TeamPlan, index: usize) -> Vec<usize> {
+    let step = &plan.steps[index];
+    if !step.depends_on.is_empty() {
+        return step
+            .depends_on
+            .iter()
+            .filter_map(|id| plan.steps.iter().position(|candidate| &candidate.id == id))
+            .collect();
+    }
+    if step.role == "reviewer" {
+        if let Some(prior) = plan.steps[..index]
+            .iter()
+            .rposition(|candidate| candidate.role == "implementer")
+        {
+            return vec![prior];
+        }
+    }
+    Vec::new()
 }
 
-/// Append the implementer evidence to a reviewer task within the task budget.
-///
-/// Both the base task and the evidence are truncated independently so the
-/// final string can never exceed [`MAX_PLAN_TASK_BYTES`]. Re-reviews pass the
-/// latest implementer outcome, so there is exactly one evidence section.
-fn reviewer_task_with_evidence(base_task: &str, evidence: Option<&str>) -> String {
-    let Some(evidence) = evidence else {
+/// Every dependency reachable from `index`, sorted by plan order.
+fn transitive_dependency_indices(plan: &TeamPlan, index: usize) -> Vec<usize> {
+    let mut seen = vec![false; plan.steps.len()];
+    let mut found = Vec::new();
+    let mut stack = direct_dependency_indices(plan, index);
+    while let Some(dependency) = stack.pop() {
+        if seen[dependency] {
+            continue;
+        }
+        seen[dependency] = true;
+        found.push(dependency);
+        stack.extend(direct_dependency_indices(plan, dependency));
+    }
+    found.sort_unstable();
+    found
+}
+
+/// Implementers in the reviewer's transitive dependency closure, in plan
+/// order. Evidence comes from this set only; never from unrelated later work.
+fn transitive_implementer_indices(plan: &TeamPlan, index: usize) -> Vec<usize> {
+    let mut implementers: Vec<usize> = transitive_dependency_indices(plan, index)
+        .into_iter()
+        .filter(|&dependency| plan.steps[dependency].role == "implementer")
+        .collect();
+    implementers.sort_unstable();
+    implementers.dedup();
+    implementers
+}
+
+/// The implementer a NEEDS_FIX repair re-runs: the explicit `repairs` target,
+/// or the sole transitive implementer. Validation guarantees one exists for a
+/// repair-capable reviewer.
+fn repair_target_index(plan: &TeamPlan, index: usize) -> Option<usize> {
+    let step = &plan.steps[index];
+    if let Some(repairs) = &step.repairs {
+        return plan
+            .steps
+            .iter()
+            .position(|candidate| &candidate.id == repairs && candidate.role == "implementer");
+    }
+    let implementers = transitive_implementer_indices(plan, index);
+    (implementers.len() == 1).then_some(implementers[0])
+}
+
+/// Build a reviewer task with every implementer in its dependency closure,
+/// bounded and labeled by step id. The base task and the evidence share the
+/// task cap, so a huge evidence blob can never overrun the child argv limit.
+fn reviewer_task_for(
+    plan: &TeamPlan,
+    reviewer_index: usize,
+    base_task: &str,
+    outcome: &PlanOutcome,
+) -> String {
+    let implementers = transitive_implementer_indices(plan, reviewer_index);
+    let mut evidence: Vec<(&str, &str)> = Vec::new();
+    for index in implementers {
+        let id = plan.steps[index].id.as_str();
+        if let Some(step) = outcome
+            .steps
+            .iter()
+            .rev()
+            .find(|step| step.role == "implementer" && step.id == id)
+        {
+            evidence.push((id, step.output.as_str()));
+        }
+    }
+    if evidence.is_empty() {
         return truncate_plan_task(base_task);
-    };
-    let base_budget = MAX_PLAN_TASK_BYTES.saturating_sub(IMPLEMENTER_EVIDENCE_HEADER.len());
-    let base = truncate_text(base_task, base_budget, TASK_TRUNCATION_MARKER);
-    let evidence_budget =
-        MAX_PLAN_TASK_BYTES.saturating_sub(base.len() + IMPLEMENTER_EVIDENCE_HEADER.len());
-    let evidence = truncate_text(evidence, evidence_budget, TASK_TRUNCATION_MARKER);
-    format!("{base}{IMPLEMENTER_EVIDENCE_HEADER}{evidence}")
+    }
+
+    let labels: Vec<String> = evidence
+        .iter()
+        .map(|(id, _)| format!("[step {id}]\n"))
+        .collect();
+    let label_bytes: usize = labels.iter().map(String::len).sum();
+    let header_bytes = IMPLEMENTER_EVIDENCE_HEADER.len();
+    let available = MAX_PLAN_TASK_BYTES.saturating_sub(header_bytes + label_bytes);
+    // Preserve the task and at least some evidence; neither side can starve
+    // the other even when one is huge.
+    let base = truncate_text(base_task, available / 2, TASK_TRUNCATION_MARKER);
+    let remaining = available.saturating_sub(base.len());
+    let per_section = remaining / evidence.len().max(1);
+
+    let mut task = String::new();
+    task.push_str(&base);
+    task.push_str(IMPLEMENTER_EVIDENCE_HEADER);
+    for ((_, output), label) in evidence.iter().zip(labels.iter()) {
+        let body_budget = per_section.saturating_sub(label.len() + 1);
+        task.push_str(label);
+        task.push_str(&truncate_text(output, body_budget, TASK_TRUNCATION_MARKER));
+        task.push('\n');
+    }
+    // The budget arithmetic is meant to be exact, but the hard cap is a safety
+    // invariant: clamp once at the end even if a pathological id/label slips
+    // through with eight sections.
+    truncate_text(&task, MAX_PLAN_TASK_BYTES, TASK_TRUNCATION_MARKER)
 }
 
 /// The exact suffix appended to a reviewer task for a verdict-format repair.
@@ -578,14 +763,22 @@ fn reviewer_task_with_repair(base: &str, attempt: u8) -> String {
     format!("{base}{suffix}")
 }
 
-/// Execute a plan in strict vector order. Dependencies are validated as
-/// earlier-only, so no scheduler is needed.
+/// Execute a plan in dependency waves.
 ///
-/// A runner error or `is_error` step stops the whole plan. A reviewer `PASS`
-/// records the verdict and advances to the next step. `NEEDS_FIX` re-runs the
-/// nearest preceding implementer with the findings, then re-runs the reviewer,
-/// at most `max_rounds` times; if it still needs fixing, the plan stops before
-/// later steps.
+/// Every step whose dependencies already ran joins the next wave.
+/// Repair-capable reviewers run before other same-wave steps; the rest run in
+/// plan-index order. A wave is parallel only when every step is a read-only
+/// reviewer, the runner can enforce read-only, and `max_parallel > 1`. Then
+/// each step gets its own cloned runner and runs concurrently, up to
+/// `max_parallel`, and results are restored to plan-index order. Every other
+/// wave (any writer, any repair-capable reviewer, or a single step) runs
+/// sequentially with the shared runner exactly as before: NEEDS_FIX re-runs
+/// the dependency closure's repair target, evidence is injected, and
+/// cancellation is checked before every dispatch.
+///
+/// A runner error or `is_error` step stops the whole plan. A read-only
+/// reviewer never repairs: `NEEDS_FIX` is recorded as the verdict, the plan
+/// stops with [`READ_ONLY_REPAIR_STOP`], and nothing is written.
 pub fn execute_plan<R: PlanRunner>(
     plan: &TeamPlan,
     runner: &mut R,
@@ -600,199 +793,423 @@ pub fn execute_plan<R: PlanRunner>(
         stopped: None,
     };
     let max_rounds = plan.max_rounds.min(HARD_MAX_PLAN_ROUNDS);
+    let max_parallel = parallel_limit(plan);
 
-    let mut index = 0;
-    'plan: while index < plan.steps.len() {
+    for wave in plan_waves(plan) {
         if runner.is_cancelled() {
             outcome.stopped = Some("cancelled".to_string());
             break;
         }
-        let step = &plan.steps[index];
-        let initial_task = if step.role == "reviewer" {
-            reviewer_task_with_evidence(&step.task, latest_implementer_evidence(&outcome))
+        let all_readers =
+            !wave.is_empty() && wave.iter().all(|&index| is_read_only(&plan.steps[index]));
+        // A parallel reader wave is safe only when the runner can make the
+        // child physically unable to write. External targets serialize.
+        if all_readers && max_parallel > 1 && wave.len() > 1 && runner.supports_read_only() {
+            if !execute_parallel_wave(plan, &wave, runner, timeout_ms, max_parallel, &mut outcome) {
+                break;
+            }
+            continue;
+        }
+        // Repair-capable reviewers run first inside a wave so a same-wave
+        // dependent sees the repaired implementer, never the stale one.
+        let mut ordered = wave;
+        ordered.sort_by_key(|&index| (!is_repair_capable_reviewer(&plan.steps[index]), index));
+        let mut continue_plan = true;
+        for index in ordered {
+            if runner.is_cancelled() {
+                outcome.stopped = Some("cancelled".to_string());
+                continue_plan = false;
+                break;
+            }
+            if !execute_sequential_step(plan, index, runner, timeout_ms, max_rounds, &mut outcome) {
+                continue_plan = false;
+                break;
+            }
+        }
+        if !continue_plan {
+            break;
+        }
+    }
+
+    outcome
+}
+
+/// Kahn-style levels: one wave per dependency depth. Validation rejects
+/// unknown ids and cycles, so every step is placed.
+fn plan_waves(plan: &TeamPlan) -> Vec<Vec<usize>> {
+    let mut placed = vec![false; plan.steps.len()];
+    let mut waves = Vec::new();
+    let mut remaining = plan.steps.len();
+    while remaining > 0 {
+        let mut wave = Vec::new();
+        for index in 0..plan.steps.len() {
+            if placed[index] {
+                continue;
+            }
+            let ready = direct_dependency_indices(plan, index)
+                .into_iter()
+                .all(|dependency| placed[dependency]);
+            if ready {
+                wave.push(index);
+            }
+        }
+        if wave.is_empty() {
+            // Defensive: validation already rejected cycles. Never loop.
+            break;
+        }
+        for &index in &wave {
+            placed[index] = true;
+        }
+        remaining -= wave.len();
+        waves.push(wave);
+    }
+    waves
+}
+
+/// Run one sequential step. Returns false when the plan must stop (an error, a
+/// cancelled dispatch, or an exhausted repair budget).
+fn execute_sequential_step<R: PlanRunner>(
+    plan: &TeamPlan,
+    index: usize,
+    runner: &mut R,
+    timeout_ms: u64,
+    max_rounds: u8,
+    outcome: &mut PlanOutcome,
+) -> bool {
+    let step = &plan.steps[index];
+    if runner.is_cancelled() {
+        outcome.stopped = Some("cancelled".to_string());
+        return false;
+    }
+    let initial_task = if step.role == "reviewer" {
+        reviewer_task_for(plan, index, &step.task, outcome)
+    } else {
+        truncate_plan_task(&step.task)
+    };
+    // A sequential read-only reviewer still runs under an enforced read-only
+    // child when the runner supports it. Use a clone so the flag can never
+    // leak to a later implementer on the shared runner.
+    let result = if is_read_only(step) && runner.supports_read_only() {
+        let mut reader = runner.clone();
+        reader.set_read_only(true);
+        reader.dispatch(&step.role, &initial_task, timeout_ms)
+    } else {
+        runner.dispatch(&step.role, &initial_task, timeout_ms)
+    };
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            outcome.stopped = Some(format!("dispatch {:?} failed: {error}", step.id));
+            return false;
+        }
+    };
+    outcome.steps.push(step_outcome(step, &result));
+    if result.is_error {
+        outcome.stopped = Some(if result.status == "cancelled" {
+            "cancelled".to_string()
         } else {
-            truncate_plan_task(&step.task)
+            format!("step {:?} failed with status {:?}", step.id, result.status)
+        });
+        return false;
+    }
+    if step.role != "reviewer" {
+        return true;
+    }
+    if !can_repair(step) {
+        let reason = if is_read_only(step) {
+            READ_ONLY_REPAIR_STOP
+        } else {
+            "reviewer requested repair but repair is disabled"
         };
-        let mut result = match runner.dispatch(&step.role, &initial_task, timeout_ms) {
+        return record_no_repair_verdict(&result.output, outcome, reason);
+    }
+    execute_reviewer_repairs(
+        plan,
+        index,
+        runner,
+        timeout_ms,
+        max_rounds,
+        outcome,
+        initial_task,
+        result,
+    )
+}
+
+/// Record a reviewer verdict without any repair. Returns false when the plan
+/// must stop; a NEEDS_FIX verdict stops it because the reviewer cannot write.
+fn record_no_repair_verdict(output: &str, outcome: &mut PlanOutcome, stop_reason: &str) -> bool {
+    match parse_reviewer_verdict(output) {
+        Ok(Some(verdict)) => {
+            let needs_fix = verdict.verdict == "NEEDS_FIX";
+            outcome.verdict = Some(verdict);
+            if needs_fix {
+                outcome.stopped = Some(stop_reason.to_string());
+                return false;
+            }
+            true
+        }
+        Ok(None) => {
+            outcome.stopped = Some("reviewer verdict unparseable".to_string());
+            false
+        }
+        Err(reason) => {
+            outcome.stopped = Some(reason);
+            false
+        }
+    }
+}
+
+/// Run a repair-capable reviewer: verdict-format repairs and NEEDS_FIX repair
+/// loops, unchanged from the strict sequential executor.
+#[allow(clippy::too_many_arguments)]
+fn execute_reviewer_repairs<R: PlanRunner>(
+    plan: &TeamPlan,
+    index: usize,
+    runner: &mut R,
+    timeout_ms: u64,
+    max_rounds: u8,
+    outcome: &mut PlanOutcome,
+    initial_task: String,
+    mut result: InProcessDispatchResult,
+) -> bool {
+    let step = &plan.steps[index];
+    // The task that produced `result`; a verdict-format repair appends the
+    // suffix to this same reviewer task (never the implementer).
+    let mut review_base = initial_task;
+    // Local to this reviewer encounter: a later reviewer step gets its own
+    // two repair attempts even if this one used both. `outcome.repairs`
+    // stays the aggregate reported to the operator.
+    let mut verdict_repairs = 0u8;
+
+    loop {
+        let verdict = match parse_reviewer_verdict(&result.output) {
+            Ok(Some(verdict)) => verdict,
+            other => {
+                let reason = match other {
+                    Ok(None) => "reviewer verdict unparseable".to_string(),
+                    Err(reason) => reason,
+                    Ok(Some(_)) => {
+                        // Defensive: a successful parse cannot land here,
+                        // but stop gracefully instead of panicking.
+                        outcome.stopped = Some("reviewer verdict parse error".to_string());
+                        return false;
+                    }
+                };
+                if verdict_repairs >= MAX_VERDICT_REPAIRS {
+                    outcome.stopped = Some(reason);
+                    return false;
+                }
+                let attempt = verdict_repairs.saturating_add(1);
+                let repair_task = reviewer_task_with_repair(&review_base, attempt);
+                if runner.is_cancelled() {
+                    outcome.stopped = Some("cancelled".to_string());
+                    return false;
+                }
+                result = match runner.dispatch("reviewer", &repair_task, timeout_ms) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        outcome.stopped = Some(format!("dispatch {:?} failed: {error}", step.id));
+                        return false;
+                    }
+                };
+                verdict_repairs = attempt;
+                outcome.repairs = outcome.repairs.saturating_add(1);
+                outcome.steps.push(StepOutcome {
+                    id: step.id.clone(),
+                    role: "reviewer".to_string(),
+                    status: result.status.clone(),
+                    output: result.output.clone(),
+                    is_error: result.is_error,
+                });
+                if result.is_error {
+                    outcome.stopped = Some(if result.status == "cancelled" {
+                        "cancelled".to_string()
+                    } else {
+                        format!("step {:?} failed with status {:?}", step.id, result.status)
+                    });
+                    return false;
+                }
+                continue;
+            }
+        };
+        outcome.verdict = Some(verdict.clone());
+        if verdict.verdict == "PASS" {
+            return true;
+        }
+        if outcome.rounds >= max_rounds {
+            return false;
+        }
+
+        let Some(implementer_index) = repair_target_index(plan, index) else {
+            outcome.stopped = Some("no implementer step to re-run".to_string());
+            return false;
+        };
+        let implementer_id = plan.steps[implementer_index].id.clone();
+        let implementer_task = plan.steps[implementer_index].task.as_str();
+        // Bound components before formatting so a huge reviewer findings blob
+        // can never build a full over-cap string.
+        let findings_json =
+            serde_json::to_string(&verdict.findings).unwrap_or_else(|_| "[]".to_string());
+        let base_budget = MAX_PLAN_TASK_BYTES.saturating_sub(REVIEW_FINDINGS_HEADER.len());
+        let base_task = truncate_text(implementer_task, base_budget, TASK_TRUNCATION_MARKER);
+        let findings_budget =
+            MAX_PLAN_TASK_BYTES.saturating_sub(base_task.len() + REVIEW_FINDINGS_HEADER.len());
+        let findings = truncate_text(&findings_json, findings_budget, TASK_TRUNCATION_MARKER);
+        let repair_task = format!("{base_task}{REVIEW_FINDINGS_HEADER}{findings}");
+
+        if runner.is_cancelled() {
+            outcome.stopped = Some("cancelled".to_string());
+            return false;
+        }
+        let repair = match runner.dispatch("implementer", &repair_task, timeout_ms) {
+            Ok(result) => result,
+            Err(error) => {
+                outcome.stopped = Some(format!("dispatch {implementer_id:?} failed: {error}"));
+                return false;
+            }
+        };
+        outcome.steps.push(StepOutcome {
+            id: implementer_id.clone(),
+            role: "implementer".to_string(),
+            status: repair.status.clone(),
+            output: repair.output,
+            is_error: repair.is_error,
+        });
+        if repair.is_error {
+            outcome.stopped = Some(if repair.status == "cancelled" {
+                "cancelled".to_string()
+            } else {
+                format!(
+                    "step {implementer_id:?} failed with status {:?}",
+                    repair.status
+                )
+            });
+            return false;
+        }
+        outcome.rounds = outcome.rounds.saturating_add(1);
+
+        let review_task = reviewer_task_for(plan, index, &step.task, outcome);
+        review_base = review_task.clone();
+        if runner.is_cancelled() {
+            outcome.stopped = Some("cancelled".to_string());
+            return false;
+        }
+        result = match runner.dispatch("reviewer", &review_task, timeout_ms) {
             Ok(result) => result,
             Err(error) => {
                 outcome.stopped = Some(format!("dispatch {:?} failed: {error}", step.id));
-                break;
+                return false;
             }
         };
-        outcome.steps.push(step_outcome(step, &result));
+        outcome.steps.push(StepOutcome {
+            id: step.id.clone(),
+            role: "reviewer".to_string(),
+            status: result.status.clone(),
+            output: result.output.clone(),
+            is_error: result.is_error,
+        });
         if result.is_error {
             outcome.stopped = Some(if result.status == "cancelled" {
                 "cancelled".to_string()
             } else {
                 format!("step {:?} failed with status {:?}", step.id, result.status)
             });
-            break;
+            return false;
         }
-        if step.role != "reviewer" {
-            index += 1;
-            continue;
+    }
+}
+
+/// Run a wave of read-only reviewers concurrently, at most `max_parallel` at a
+/// time. Results are appended in plan-index order, never completion order.
+fn execute_parallel_wave<R: PlanRunner>(
+    plan: &TeamPlan,
+    wave: &[usize],
+    runner: &R,
+    timeout_ms: u64,
+    max_parallel: usize,
+    outcome: &mut PlanOutcome,
+) -> bool {
+    for chunk in wave.chunks(max_parallel) {
+        if runner.is_cancelled() {
+            outcome.stopped = Some("cancelled".to_string());
+            return false;
         }
+        let mut results: Vec<(usize, Result<InProcessDispatchResult>)> = Vec::new();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for &index in chunk {
+                // Checked before every spawn: a cancel mid-wave starts no
+                // further readers.
+                if runner.is_cancelled() {
+                    break;
+                }
+                let step = &plan.steps[index];
+                let task = reviewer_task_for(plan, index, &step.task, outcome);
+                let mut child = runner.clone();
+                child.set_read_only(true);
+                handles.push((
+                    index,
+                    scope.spawn(move || child.dispatch("reviewer", &task, timeout_ms)),
+                ));
+            }
+            for (index, handle) in handles {
+                let result = handle.join().unwrap_or_else(|_| {
+                    Err(RuntimeError::Tool("plan worker panicked".to_string()))
+                });
+                results.push((index, result));
+            }
+        });
 
-        // The task that produced `result`; a verdict-format repair appends the
-        // suffix to this same reviewer task (never the implementer).
-        let mut review_base = initial_task.clone();
-        // Local to this reviewer encounter: a later reviewer step gets its own
-        // two repair attempts even if this one used both. `outcome.repairs`
-        // stays the aggregate reported to the operator.
-        let mut verdict_repairs = 0u8;
-
-        loop {
-            let verdict = match parse_reviewer_verdict(&result.output) {
-                Ok(Some(verdict)) => verdict,
-                other => {
-                    let reason = match other {
-                        Ok(None) => "reviewer verdict unparseable".to_string(),
-                        Err(reason) => reason,
-                        Ok(Some(_)) => {
-                            // Defensive: a successful parse cannot land here,
-                            // but stop gracefully instead of panicking.
-                            outcome.stopped = Some("reviewer verdict parse error".to_string());
-                            break 'plan;
-                        }
-                    };
-                    if verdict_repairs >= MAX_VERDICT_REPAIRS {
-                        outcome.stopped = Some(reason);
-                        break 'plan;
-                    }
-                    let attempt = verdict_repairs.saturating_add(1);
-                    let repair_task = reviewer_task_with_repair(&review_base, attempt);
-                    if runner.is_cancelled() {
-                        outcome.stopped = Some("cancelled".to_string());
-                        break 'plan;
-                    }
-                    result = match runner.dispatch("reviewer", &repair_task, timeout_ms) {
-                        Ok(result) => result,
-                        Err(error) => {
-                            outcome.stopped =
-                                Some(format!("dispatch {:?} failed: {error}", step.id));
-                            break 'plan;
-                        }
-                    };
-                    verdict_repairs = attempt;
-                    outcome.repairs = outcome.repairs.saturating_add(1);
-                    outcome.steps.push(StepOutcome {
-                        id: step.id.clone(),
-                        role: "reviewer".to_string(),
-                        status: result.status.clone(),
-                        output: result.output.clone(),
-                        is_error: result.is_error,
-                    });
+        let cancelled = runner.is_cancelled();
+        let mut stop_reason: Option<String> = None;
+        let mut needs_fix = false;
+        for (index, result) in results {
+            let step = &plan.steps[index];
+            match result {
+                Ok(result) => {
+                    outcome.steps.push(step_outcome(step, &result));
                     if result.is_error {
-                        outcome.stopped = Some(if result.status == "cancelled" {
+                        stop_reason = Some(if result.status == "cancelled" {
                             "cancelled".to_string()
                         } else {
                             format!("step {:?} failed with status {:?}", step.id, result.status)
                         });
-                        break 'plan;
+                        continue;
                     }
-                    continue;
+                    match parse_reviewer_verdict(&result.output) {
+                        Ok(Some(verdict)) => {
+                            // A NEEDS_FIX from any reader dominates a PASS from
+                            // another; never downgrade an already-bad verdict.
+                            if verdict.verdict == "NEEDS_FIX" || outcome.verdict.is_none() {
+                                needs_fix |= verdict.verdict == "NEEDS_FIX";
+                                outcome.verdict = Some(verdict);
+                            }
+                        }
+                        Ok(None) => {
+                            stop_reason = Some("reviewer verdict unparseable".to_string());
+                        }
+                        Err(reason) => stop_reason = Some(reason),
+                    }
                 }
-            };
-            outcome.verdict = Some(verdict.clone());
-            if verdict.verdict == "PASS" {
-                index += 1;
-                break;
-            }
-            if outcome.rounds >= max_rounds {
-                break 'plan;
-            }
-
-            let Some(implementer_position) = outcome
-                .steps
-                .iter()
-                .rposition(|step| step.role == "implementer")
-            else {
-                outcome.stopped = Some("no implementer step to re-run".to_string());
-                break 'plan;
-            };
-            let implementer_id = outcome.steps[implementer_position].id.clone();
-            let implementer_task = plan
-                .steps
-                .iter()
-                .find(|candidate| candidate.id == implementer_id)
-                .map(|candidate| candidate.task.as_str())
-                .unwrap_or_default();
-            // Bound components before formatting so a huge reviewer findings
-            // blob can never build a full over-cap string.
-            let findings_json =
-                serde_json::to_string(&verdict.findings).unwrap_or_else(|_| "[]".to_string());
-            let base_budget = MAX_PLAN_TASK_BYTES.saturating_sub(REVIEW_FINDINGS_HEADER.len());
-            let base_task = truncate_text(implementer_task, base_budget, TASK_TRUNCATION_MARKER);
-            let findings_budget =
-                MAX_PLAN_TASK_BYTES.saturating_sub(base_task.len() + REVIEW_FINDINGS_HEADER.len());
-            let findings = truncate_text(&findings_json, findings_budget, TASK_TRUNCATION_MARKER);
-            let repair_task = format!("{base_task}{REVIEW_FINDINGS_HEADER}{findings}");
-
-            if runner.is_cancelled() {
-                outcome.stopped = Some("cancelled".to_string());
-                break 'plan;
-            }
-            let repair = match runner.dispatch("implementer", &repair_task, timeout_ms) {
-                Ok(result) => result,
                 Err(error) => {
-                    outcome.stopped = Some(format!("dispatch {implementer_id:?} failed: {error}"));
-                    break 'plan;
+                    stop_reason = Some(format!("dispatch {:?} failed: {error}", step.id));
                 }
-            };
-            let implementer_output = repair.output.clone();
-            outcome.steps.push(StepOutcome {
-                id: implementer_id.clone(),
-                role: "implementer".to_string(),
-                status: repair.status.clone(),
-                output: repair.output,
-                is_error: repair.is_error,
-            });
-            if repair.is_error {
-                outcome.stopped = Some(if repair.status == "cancelled" {
-                    "cancelled".to_string()
-                } else {
-                    format!(
-                        "step {implementer_id:?} failed with status {:?}",
-                        repair.status
-                    )
-                });
-                break 'plan;
-            }
-            outcome.rounds = outcome.rounds.saturating_add(1);
-
-            let review_task = reviewer_task_with_evidence(&step.task, Some(&implementer_output));
-            review_base = review_task.clone();
-            if runner.is_cancelled() {
-                outcome.stopped = Some("cancelled".to_string());
-                break 'plan;
-            }
-            result = match runner.dispatch("reviewer", &review_task, timeout_ms) {
-                Ok(result) => result,
-                Err(error) => {
-                    outcome.stopped = Some(format!("dispatch {:?} failed: {error}", step.id));
-                    break 'plan;
-                }
-            };
-            outcome.steps.push(StepOutcome {
-                id: step.id.clone(),
-                role: "reviewer".to_string(),
-                status: result.status.clone(),
-                output: result.output.clone(),
-                is_error: result.is_error,
-            });
-            if result.is_error {
-                outcome.stopped = Some(if result.status == "cancelled" {
-                    "cancelled".to_string()
-                } else {
-                    format!("step {:?} failed with status {:?}", step.id, result.status)
-                });
-                break 'plan;
             }
         }
+        if cancelled {
+            outcome.stopped = Some("cancelled".to_string());
+            return false;
+        }
+        if let Some(reason) = stop_reason {
+            outcome.stopped = Some(reason);
+            return false;
+        }
+        if needs_fix {
+            outcome.stopped = Some(READ_ONLY_REPAIR_STOP.to_string());
+            return false;
+        }
     }
-
-    outcome
+    true
 }
 
 fn step_outcome(step: &PlanStep, result: &InProcessDispatchResult) -> StepOutcome {
@@ -1027,12 +1444,14 @@ No tools are available to you. Do not attempt tool calls. To delegate work, emit
 
 Rules:
 - If the request needs no delegation, or you need clarification, answer normally with NO plan block.
-- The block contains one strict JSON object: goal, steps, max_rounds. No other keys, no prose inside the block.
-- 1 to 8 steps. Steps execute in order.
-- role is \"implementer\" or \"reviewer\". At least one implementer is required; a reviewer must come after an implementer.
-- Each step needs a unique id, a self-contained task, and depends_on naming earlier ids only.
-- max_rounds (default 1, max 3) bounds implementer/reviewer repair cycles after a reviewer NEEDS_FIX verdict.
-- Prose outside the block is ignored. Morpheus executes the plan deterministically and returns the results.
+- One strict JSON object: goal, steps, max_rounds, max_parallel. No other keys or prose.
+- 1 to 8 steps. Steps run in dependency waves. Repair-capable reviewers run before other same-wave steps; the rest run in plan order.
+- role is \"implementer\" or \"reviewer\". At least one implementer; a reviewer must transitively depend on one.
+- Each step needs a unique id, a self-contained task, and depends_on (forward or backward; cycles rejected).
+- Optional \"read_only\":true on a reviewer that only reads. It never repairs; its NEEDS_FIX stops the plan. \"repair\" defaults true and is forced false by read_only.
+- A repair-capable reviewer with several transitive implementers must set \"repairs\":\"<step-id>\" to name the one it re-runs.
+- max_rounds (default 1, max 3) bounds repair cycles after NEEDS_FIX. max_parallel (default 4, max 8) caps concurrent read-only reviewers.
+- Prose outside the block is ignored. Morpheus executes the plan deterministically.
 ";
 
 #[cfg(test)]
@@ -1040,6 +1459,9 @@ mod tests {
     use super::*;
     use crate::RuntimeError;
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
 
     fn step(id: &str, role: &str, task: &str, depends_on: &[&str]) -> PlanStep {
         PlanStep {
@@ -1047,6 +1469,17 @@ mod tests {
             role: role.to_string(),
             task: task.to_string(),
             depends_on: depends_on.iter().map(|id| id.to_string()).collect(),
+            read_only: false,
+            repair: true,
+            repairs: None,
+        }
+    }
+
+    fn reader(id: &str, task: &str, depends_on: &[&str]) -> PlanStep {
+        PlanStep {
+            read_only: true,
+            repair: false,
+            ..step(id, "reviewer", task, depends_on)
         }
     }
 
@@ -1055,6 +1488,7 @@ mod tests {
             goal: "ship the slice".to_string(),
             steps,
             max_rounds,
+            max_parallel: DEFAULT_PLAN_MAX_PARALLEL,
         }
     }
 
@@ -1092,16 +1526,35 @@ mod tests {
         r#"{"verdict":"NEEDS_FIX","findings":[{"file":"src/lib.rs","line":3,"severity":"high","invariant":"bounded","repro":"cargo test"}]}"#.to_string()
     }
 
+    /// Script entries must be cloneable so a parallel wave can clone the
+    /// runner. `RuntimeError` itself is not Clone, so an error keeps its
+    /// message and is rebuilt at dispatch time.
+    #[derive(Clone)]
+    enum Scripted {
+        Result(InProcessDispatchResult),
+        Error(String),
+    }
+
+    impl From<crate::Result<InProcessDispatchResult>> for Scripted {
+        fn from(result: crate::Result<InProcessDispatchResult>) -> Self {
+            match result {
+                Ok(result) => Self::Result(result),
+                Err(error) => Self::Error(error.to_string()),
+            }
+        }
+    }
+
+    #[derive(Clone)]
     struct FakeRunner {
         calls: Vec<(String, String)>,
-        script: VecDeque<crate::Result<InProcessDispatchResult>>,
+        script: VecDeque<Scripted>,
     }
 
     impl FakeRunner {
         fn new(script: Vec<crate::Result<InProcessDispatchResult>>) -> Self {
             Self {
                 calls: Vec::new(),
-                script: script.into(),
+                script: script.into_iter().map(Scripted::from).collect(),
             }
         }
     }
@@ -1114,18 +1567,21 @@ mod tests {
             _timeout_ms: u64,
         ) -> crate::Result<InProcessDispatchResult> {
             self.calls.push((role.to_string(), task.to_string()));
-            self.script.pop_front().unwrap_or_else(|| {
-                Ok(InProcessDispatchResult {
+            match self.script.pop_front() {
+                Some(Scripted::Result(result)) => Ok(result),
+                Some(Scripted::Error(error)) => Err(RuntimeError::Tool(error)),
+                None => Ok(InProcessDispatchResult {
                     status: "ok".to_string(),
                     output: String::new(),
                     is_error: false,
-                })
-            })
+                }),
+            }
         }
     }
 
     /// Cancels itself after the first dispatch, modelling a TUI/kill flag set
     /// while step 1 is running.
+    #[derive(Clone)]
     struct CancellingRunner {
         calls: usize,
         cancelled: bool,
@@ -1149,6 +1605,178 @@ mod tests {
 
         fn is_cancelled(&self) -> bool {
             self.cancelled
+        }
+    }
+
+    /// Blocks every dispatch until the test grants a permit, so a test can
+    /// prove that two readers entered dispatch before either returned.
+    #[derive(Clone)]
+    struct ProbeRunner {
+        started: mpsc::Sender<String>,
+        permits: Arc<Mutex<mpsc::Receiver<()>>>,
+        dispatches: Arc<AtomicUsize>,
+        needs_fix_for: Option<String>,
+    }
+
+    impl ProbeRunner {
+        fn new(needs_fix_for: Option<&str>) -> (Self, mpsc::Receiver<String>, mpsc::Sender<()>) {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (permit_tx, permit_rx) = mpsc::channel();
+            (
+                Self {
+                    started: started_tx,
+                    permits: Arc::new(Mutex::new(permit_rx)),
+                    dispatches: Arc::new(AtomicUsize::new(0)),
+                    needs_fix_for: needs_fix_for.map(str::to_string),
+                },
+                started_rx,
+                permit_tx,
+            )
+        }
+    }
+
+    impl PlanRunner for ProbeRunner {
+        fn dispatch(
+            &mut self,
+            role: &str,
+            task: &str,
+            _timeout_ms: u64,
+        ) -> crate::Result<InProcessDispatchResult> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            self.started.send(format!("{role}:{task}")).ok();
+            if self
+                .permits
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .is_err()
+            {
+                return Err(RuntimeError::Tool("probe release timed out".to_string()));
+            }
+            let needs_fix = self
+                .needs_fix_for
+                .as_deref()
+                .is_some_and(|marker| task.contains(marker));
+            let output = if role == "reviewer" {
+                if needs_fix {
+                    verdict_needs_fix()
+                } else {
+                    verdict_pass()
+                }
+            } else {
+                "impl output".to_string()
+            };
+            Ok(InProcessDispatchResult {
+                status: "ok".to_string(),
+                output,
+                is_error: false,
+            })
+        }
+
+        fn supports_read_only(&self) -> bool {
+            true
+        }
+
+        fn set_read_only(&mut self, _read_only: bool) {}
+    }
+
+    /// Serial-only runner: dispatch is allowed only on the thread that built
+    /// it. The parallel executor runs each step on its own scoped thread, so
+    /// any accidental concurrency fails deterministically instead of relying
+    /// on a scheduler race.
+    #[derive(Clone)]
+    struct OverlapRunner {
+        owner: std::thread::ThreadId,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl OverlapRunner {
+        fn new() -> Self {
+            Self {
+                owner: std::thread::current().id(),
+                active: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl PlanRunner for OverlapRunner {
+        fn dispatch(
+            &mut self,
+            role: &str,
+            task: &str,
+            _timeout_ms: u64,
+        ) -> crate::Result<InProcessDispatchResult> {
+            if std::thread::current().id() != self.owner {
+                return Err(RuntimeError::Tool(
+                    "concurrent dispatch on a serial-only runner".to_string(),
+                ));
+            }
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            self.calls.lock().unwrap().push(format!("{role}:{task}"));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(InProcessDispatchResult {
+                status: "ok".to_string(),
+                output: if role == "reviewer" {
+                    verdict_pass()
+                } else {
+                    "impl output".to_string()
+                },
+                is_error: false,
+            })
+        }
+    }
+
+    /// Records the read-only flag in force for every dispatch. The executor
+    /// must set it on a clone for a sequential reader, never on the shared
+    /// runner.
+    #[derive(Clone)]
+    struct RecordingRunner {
+        read_only: bool,
+        flags: Arc<Mutex<Vec<bool>>>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl RecordingRunner {
+        fn new() -> Self {
+            Self {
+                read_only: false,
+                flags: Arc::new(Mutex::new(Vec::new())),
+                calls: Arc::new(Mutex::new(0)),
+            }
+        }
+    }
+
+    impl PlanRunner for RecordingRunner {
+        fn dispatch(
+            &mut self,
+            role: &str,
+            _task: &str,
+            _timeout_ms: u64,
+        ) -> crate::Result<InProcessDispatchResult> {
+            self.flags.lock().unwrap().push(self.read_only);
+            *self.calls.lock().unwrap() += 1;
+            Ok(InProcessDispatchResult {
+                status: "ok".to_string(),
+                output: if role == "reviewer" {
+                    verdict_pass()
+                } else {
+                    "impl output".to_string()
+                },
+                is_error: false,
+            })
+        }
+
+        fn supports_read_only(&self) -> bool {
+            true
+        }
+
+        fn set_read_only(&mut self, read_only: bool) {
+            self.read_only = read_only;
         }
     }
 
@@ -1182,6 +1810,616 @@ mod tests {
         assert_eq!(outcome.steps.len(), 1);
         assert_eq!(outcome.stopped.as_deref(), Some("cancelled"));
         assert_eq!(plan_status(&outcome), "failed");
+    }
+
+    #[test]
+    fn a_pre_cancelled_plan_spawns_nothing() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build", &[]),
+                reader("r1", "audit", &["i1"]),
+            ],
+            1,
+        );
+        let mut runner = CancellingRunner {
+            calls: 0,
+            cancelled: true,
+        };
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(runner.calls, 0);
+        assert!(outcome.steps.is_empty());
+        assert_eq!(outcome.stopped.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn legacy_plan_json_gets_safe_defaults() {
+        let text = "```morpheus-plan\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"t\"},{\"id\":\"s2\",\"role\":\"reviewer\",\"task\":\"r\",\"depends_on\":[\"s1\"]}]}\n```";
+        let PlanParse::Found(plan) = parse(text) else {
+            panic!("legacy plan did not parse");
+        };
+        assert_eq!(plan.max_parallel, DEFAULT_PLAN_MAX_PARALLEL);
+        assert!(!plan.steps[0].read_only);
+        assert!(plan.steps[0].repair);
+        assert!(!plan.steps[1].read_only);
+        assert!(plan.steps[1].repair);
+        assert!(validate_plan(&plan, |_| true).is_ok());
+    }
+
+    #[test]
+    fn read_only_forces_repair_off() {
+        let step = PlanStep {
+            read_only: true,
+            ..step("r1", "reviewer", "audit", &["i1"])
+        };
+        assert!(step.repair, "default repair stays true in the plan");
+        assert!(!can_repair(&step), "read_only must force repair off");
+    }
+
+    #[test]
+    fn diamond_dag_runs_readers_in_parallel_and_keeps_plan_order() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build IT", &[]),
+                reader("r1", "audit one", &["i1"]),
+                reader("r2", "audit two", &["i1"]),
+            ],
+            1,
+        );
+        let (mut runner, started, permits) = ProbeRunner::new(None);
+        let dispatches = Arc::clone(&runner.dispatches);
+        let outcome = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| execute_plan(&plan, &mut runner, 1_000));
+            let first = started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("implementer must start");
+            assert!(first.starts_with("implementer:"), "{first}");
+            permits.send(()).unwrap();
+
+            // Both readers must enter dispatch before either is released.
+            let a = started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first reader must start");
+            let b = started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second reader must start");
+            assert!(
+                (a.contains("audit one") && b.contains("audit two"))
+                    || (a.contains("audit two") && b.contains("audit one")),
+                "both readers must start: {a:?} {b:?}"
+            );
+            permits.send(()).unwrap();
+            permits.send(()).unwrap();
+            handle.join().unwrap()
+        });
+
+        assert_eq!(dispatches.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            outcome
+                .steps
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            ["i1", "r1", "r2"],
+            "results must be restored to plan-index order"
+        );
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+        assert_eq!(
+            outcome
+                .verdict
+                .as_ref()
+                .map(|verdict| verdict.verdict.as_str()),
+            Some("PASS")
+        );
+    }
+
+    #[test]
+    fn a_wave_with_an_implementer_runs_sequentially() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build one", &[]),
+                step("i2", "implementer", "build two", &[]),
+            ],
+            1,
+        );
+        let mut runner = OverlapRunner::new();
+        let active = Arc::clone(&runner.active);
+        let max_active = Arc::clone(&runner.max_active);
+        let calls = Arc::clone(&runner.calls);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert!(active.load(Ordering::SeqCst) == 0);
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|call| call.split(':').next().unwrap())
+                .collect::<Vec<_>>(),
+            ["implementer", "implementer"]
+        );
+        assert_eq!(outcome.steps.len(), 2);
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn max_parallel_one_runs_the_reader_wave_sequentially() {
+        let mut plan = plan(
+            vec![
+                step("i1", "implementer", "build", &[]),
+                reader("r1", "audit one", &["i1"]),
+                reader("r2", "audit two", &["i1"]),
+            ],
+            1,
+        );
+        plan.max_parallel = 1;
+        let mut runner = OverlapRunner::new();
+        let max_active = Arc::clone(&runner.max_active);
+        let calls = Arc::clone(&runner.calls);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        let tasks = calls.lock().unwrap().clone();
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks[0].contains("build"));
+        assert!(tasks[1].contains("audit one"));
+        assert!(tasks[2].contains("audit two"));
+        assert_eq!(
+            outcome
+                .steps
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            ["i1", "r1", "r2"]
+        );
+    }
+
+    #[test]
+    fn read_only_reviewer_needs_fix_never_repairs() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build", &[]),
+                reader("r1", "audit", &["i1"]),
+            ],
+            1,
+        );
+        let mut runner = FakeRunner::new(vec![ok("impl v1"), ok(&verdict_needs_fix())]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(
+            runner.calls.len(),
+            2,
+            "a read-only reviewer must not repair"
+        );
+        assert_eq!(
+            runner
+                .calls
+                .iter()
+                .filter(|(role, _)| role == "implementer")
+                .count(),
+            1,
+            "the implementer must not be re-run"
+        );
+        assert_eq!(outcome.stopped.as_deref(), Some(READ_ONLY_REPAIR_STOP));
+        assert_eq!(
+            outcome
+                .verdict
+                .as_ref()
+                .map(|verdict| verdict.verdict.as_str()),
+            Some("NEEDS_FIX")
+        );
+        assert_eq!(plan_status(&outcome), "blocked");
+    }
+
+    #[test]
+    fn parallel_read_only_needs_fix_records_both_verdicts_without_repair() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build", &[]),
+                reader("r1", "audit one", &["i1"]),
+                reader("r2", "audit two", &["i1"]),
+            ],
+            1,
+        );
+        let (mut runner, started, permits) = ProbeRunner::new(Some("audit one"));
+        let dispatches = Arc::clone(&runner.dispatches);
+        let outcome = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| execute_plan(&plan, &mut runner, 1_000));
+            started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("implementer must start");
+            permits.send(()).unwrap();
+            started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first reader must start");
+            started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second reader must start");
+            permits.send(()).unwrap();
+            permits.send(()).unwrap();
+            handle.join().unwrap()
+        });
+        assert_eq!(
+            dispatches.load(Ordering::SeqCst),
+            3,
+            "a NEEDS_FIX reader must not trigger a repair dispatch"
+        );
+        assert_eq!(outcome.steps.len(), 3, "both readers must be recorded");
+        assert_eq!(outcome.steps[1].id, "r1");
+        assert_eq!(outcome.steps[2].id, "r2");
+        assert_eq!(outcome.stopped.as_deref(), Some(READ_ONLY_REPAIR_STOP));
+        assert_eq!(
+            outcome
+                .verdict
+                .as_ref()
+                .map(|verdict| verdict.verdict.as_str()),
+            Some("NEEDS_FIX")
+        );
+    }
+
+    #[test]
+    fn max_parallel_is_clamped_to_one_through_eight() {
+        let mut plan = simple_plan();
+        for (configured, effective) in [(0, 1), (1, 1), (4, 4), (8, 8), (9, 8), (100, 8)] {
+            plan.max_parallel = configured;
+            assert_eq!(parallel_limit(&plan), effective, "{configured}");
+        }
+    }
+
+    #[test]
+    fn a_runner_without_read_only_support_serializes_readers() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build", &[]),
+                reader("r1", "audit one", &["i1"]),
+                reader("r2", "audit two", &["i1"]),
+            ],
+            1,
+        );
+        let mut runner = OverlapRunner::new();
+        let max_active = Arc::clone(&runner.max_active);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "a write-capable runner must serialize readers"
+        );
+        assert_eq!(outcome.steps.len(), 3);
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn sequential_read_only_reviewer_dispatches_on_a_read_only_clone() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build", &[]),
+                reader("r1", "audit", &["i1"]),
+            ],
+            1,
+        );
+        let mut runner = RecordingRunner::new();
+        let flags = Arc::clone(&runner.flags);
+        let calls = Arc::clone(&runner.calls);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(*calls.lock().unwrap(), 2);
+        assert_eq!(
+            *flags.lock().unwrap(),
+            vec![false, true],
+            "the one-reader wave must dispatch its reader read-only"
+        );
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn read_only_clone_does_not_leak_to_a_later_implementer() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build A", &[]),
+                reader("r1", "audit", &["i1"]),
+                step("i2", "implementer", "build B", &["r1"]),
+            ],
+            1,
+        );
+        let mut runner = RecordingRunner::new();
+        let flags = Arc::clone(&runner.flags);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(
+            *flags.lock().unwrap(),
+            vec![false, true, false],
+            "the shared runner must stay write-capable"
+        );
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn mixed_wave_read_only_reviewer_does_not_leak_to_a_same_wave_writer() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build A", &[]),
+                reader("r0", "audit A", &["i1"]),
+                step("i2", "implementer", "build B", &["i1"]),
+            ],
+            1,
+        );
+        let mut runner = RecordingRunner::new();
+        let flags = Arc::clone(&runner.flags);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(
+            *flags.lock().unwrap(),
+            vec![false, true, false],
+            "mixed wave must dispatch r0 on a read-only clone, then i2 write-capable"
+        );
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn max_parallel_one_reader_wave_dispatches_each_reader_on_a_clone() {
+        let mut plan = plan(
+            vec![
+                step("i1", "implementer", "build", &[]),
+                reader("r1", "audit one", &["i1"]),
+                reader("r2", "audit two", &["i1"]),
+            ],
+            1,
+        );
+        plan.max_parallel = 1;
+        let mut runner = RecordingRunner::new();
+        let flags = Arc::clone(&runner.flags);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(
+            *flags.lock().unwrap(),
+            vec![false, true, true],
+            "max_parallel=1 must take the sequential clone path for each reader"
+        );
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn read_only_reviewer_ignores_an_invalid_repairs_hint() {
+        let mut plan = plan(
+            vec![
+                step("i1", "implementer", "build A", &[]),
+                step("i2", "implementer", "build B", &[]),
+                reader("r1", "audit both", &["i1", "i2"]),
+            ],
+            1,
+        );
+        plan.steps[2].repairs = Some("missing".into());
+        validate_plan(&plan, |_| true).unwrap();
+    }
+
+    #[test]
+    fn reviewer_task_is_hard_capped_with_many_evidence_sections() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build 1", &[]),
+                step("i2", "implementer", "build 2", &[]),
+                step("i3", "implementer", "build 3", &[]),
+                step("i4", "implementer", "build 4", &[]),
+                reader("r1", "audit", &["i1", "i2", "i3", "i4"]),
+            ],
+            1,
+        );
+        let huge = "z".repeat(MAX_PLAN_TASK_BYTES);
+        let mut script = Vec::new();
+        for _ in 0..4 {
+            script.push(ok(&huge));
+        }
+        script.push(ok(&verdict_pass()));
+        let mut runner = FakeRunner::new(script);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(runner.calls.len(), 5);
+        assert!(
+            runner.calls[4].1.len() <= MAX_PLAN_TASK_BYTES,
+            "reviewer task is {} bytes",
+            runner.calls[4].1.len()
+        );
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn legacy_no_dependency_reviewer_uses_nearest_prior_implementer() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build A", &[]),
+                step("r1", "reviewer", "audit", &[]),
+            ],
+            1,
+        );
+        validate_plan(&plan, |_| true).unwrap();
+        let mut runner = FakeRunner::new(vec![ok("IMPL-A"), ok(&verdict_pass())]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(runner.calls.len(), 2);
+        assert!(
+            runner.calls[1].1.contains("IMPL-A"),
+            "legacy reviewer must see the preceding implementer: {:?}",
+            runner.calls[1]
+        );
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn two_implementer_dag_gives_each_reviewer_its_closure_evidence() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build A", &[]),
+                step("i2", "implementer", "build B", &[]),
+                reader("r1", "audit A", &["i1"]),
+                reader("r2", "audit B", &["i2"]),
+            ],
+            1,
+        );
+        validate_plan(&plan, |_| true).unwrap();
+        let mut runner = FakeRunner::new(vec![
+            ok("IMPL-A"),
+            ok("IMPL-B"),
+            ok(&verdict_pass()),
+            ok(&verdict_pass()),
+        ]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        let r1_task = &runner.calls[2].1;
+        let r2_task = &runner.calls[3].1;
+        assert!(r1_task.contains("IMPL-A"), "{r1_task}");
+        assert!(!r1_task.contains("IMPL-B"), "{r1_task}");
+        assert!(r2_task.contains("IMPL-B"), "{r2_task}");
+        assert!(!r2_task.contains("IMPL-A"), "{r2_task}");
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn parallel_readers_keep_evidence_from_their_own_closure() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build A", &[]),
+                step("i2", "implementer", "build B", &[]),
+                reader("r1", "audit A", &["i1"]),
+                reader("r2", "audit B", &["i2"]),
+            ],
+            1,
+        );
+        let (mut runner, started, permits) = ProbeRunner::new(None);
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| execute_plan(&plan, &mut runner, 1_000));
+            for _ in 0..2 {
+                let message = started
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("implementer must start");
+                assert!(message.starts_with("implementer:"), "{message}");
+                permits.send(()).unwrap();
+            }
+            let a = started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first reader must start");
+            let b = started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second reader must start");
+            let (r1, r2) = if a.contains("audit A") {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            assert!(r1.contains("[step i1]"), "{r1}");
+            assert!(!r1.contains("[step i2]"), "{r1}");
+            assert!(r2.contains("[step i2]"), "{r2}");
+            assert!(!r2.contains("[step i1]"), "{r2}");
+            permits.send(()).unwrap();
+            permits.send(()).unwrap();
+            handle.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn repair_capable_reviewer_must_name_its_target_when_multiple_implementers() {
+        let mut plan = plan(
+            vec![
+                step("i1", "implementer", "build A", &[]),
+                step("i2", "implementer", "build B", &[]),
+                step("r1", "reviewer", "audit both", &["i1", "i2"]),
+            ],
+            1,
+        );
+        let error = validate_plan(&plan, |_| true).unwrap_err();
+        assert!(error.contains("exactly one"), "{error}");
+
+        plan.steps[2].repairs = Some("i2".into());
+        validate_plan(&plan, |_| true).unwrap();
+
+        plan.steps[2].repairs = Some("i3".into());
+        let error = validate_plan(&plan, |_| true).unwrap_err();
+        assert!(error.contains("not a transitive implementer"), "{error}");
+    }
+
+    #[test]
+    fn repair_reruns_only_the_named_implementer() {
+        let mut plan = plan(
+            vec![
+                step("i1", "implementer", "build A", &[]),
+                step("i2", "implementer", "build B", &[]),
+                step("r1", "reviewer", "audit both", &["i1", "i2"]),
+            ],
+            1,
+        );
+        plan.steps[2].repairs = Some("i2".into());
+        let mut runner = FakeRunner::new(vec![
+            ok("IMPL-A"),
+            ok("IMPL-B"),
+            ok(&verdict_needs_fix()),
+            ok("IMPL-B-REPAIRED"),
+            ok(&verdict_pass()),
+        ]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(runner.calls.len(), 5);
+        assert_eq!(runner.calls[3].0, "implementer");
+        assert!(
+            runner.calls[3].1.contains("build B"),
+            "{:?}",
+            runner.calls[3]
+        );
+        assert!(
+            !runner.calls[3].1.contains("build A"),
+            "{:?}",
+            runner.calls[3]
+        );
+        assert_eq!(outcome.rounds, 1);
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn read_only_malformed_verdict_gets_no_format_repair() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build", &[]),
+                reader("r1", "audit", &["i1"]),
+            ],
+            1,
+        );
+        let mut runner =
+            FakeRunner::new(vec![ok("IMPL"), ok("prose verdict"), ok(&verdict_pass())]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(
+            runner.calls.len(),
+            2,
+            "read-only reviewers must not retry a verdict format"
+        );
+        assert_eq!(
+            outcome.stopped.as_deref(),
+            Some("reviewer verdict unparseable")
+        );
+        assert!(outcome.verdict.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn wave_runs_repair_capable_reviewer_before_a_same_wave_writer() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build A", &[]),
+                step("i2", "implementer", "build B", &["i1"]),
+                step("r1", "reviewer", "audit A", &["i1"]),
+            ],
+            1,
+        );
+        let mut runner = FakeRunner::new(vec![
+            ok("IMPL-A"),
+            ok(&verdict_needs_fix()),
+            ok("IMPL-A-REPAIRED"),
+            ok(&verdict_pass()),
+            ok("IMPL-B"),
+        ]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(runner.calls.len(), 5, "calls: {:?}", runner.calls);
+        // The writer precedes the reviewer in plan order; the sort must still
+        // run the repair-capable reviewer first.
+        assert_eq!(runner.calls[1].0, "reviewer");
+        assert_eq!(runner.calls[2].0, "implementer");
+        assert!(
+            runner.calls[2].1.contains("build A"),
+            "{:?}",
+            runner.calls[2]
+        );
+        assert_eq!(runner.calls[4].0, "implementer");
+        assert!(
+            runner.calls[4].1.contains("build B"),
+            "{:?}",
+            runner.calls[4]
+        );
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
     }
 
     #[test]
@@ -1303,16 +2541,74 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_forward_dependencies() {
+    fn validate_accepts_forward_references() {
+        // The reviewer is listed first but depends on an implementer below it.
         let plan = plan(
             vec![
-                step("s1", "implementer", "a", &["s2"]),
-                step("s2", "reviewer", "b", &[]),
+                reader("r1", "audit", &["i1"]),
+                step("i1", "implementer", "build", &[]),
+            ],
+            1,
+        );
+        validate_plan(&plan, |_| true).unwrap();
+    }
+
+    #[test]
+    fn execution_orders_a_forward_reference_topologically() {
+        let plan = plan(
+            vec![
+                reader("r1", "audit IT", &["i1"]),
+                step("i1", "implementer", "build IT", &[]),
+            ],
+            1,
+        );
+        let mut runner = FakeRunner::new(vec![ok("impl"), ok(&verdict_pass())]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(runner.calls.len(), 2);
+        assert_eq!(runner.calls[0].0, "implementer");
+        assert!(runner.calls[1].1.contains("impl"), "{:?}", runner.calls[1]);
+        assert_eq!(
+            outcome
+                .steps
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            ["i1", "r1"]
+        );
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn validate_rejects_self_dependency() {
+        let plan = plan(vec![step("s1", "implementer", "a", &["s1"])], 1);
+        let error = validate_plan(&plan, |_| true).unwrap_err();
+        assert!(error.contains("itself"), "{error}");
+    }
+
+    #[test]
+    fn validate_rejects_unknown_dependency() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "a", &[]),
+                reader("r1", "b", &["nope"]),
             ],
             1,
         );
         let error = validate_plan(&plan, |_| true).unwrap_err();
-        assert!(error.contains("earlier steps"), "{error}");
+        assert!(error.contains("unknown step"), "{error}");
+    }
+
+    #[test]
+    fn validate_rejects_read_only_outside_a_reviewer() {
+        let plan = plan(
+            vec![PlanStep {
+                read_only: true,
+                ..step("i1", "implementer", "a", &[])
+            }],
+            1,
+        );
+        let error = validate_plan(&plan, |_| true).unwrap_err();
+        assert!(error.contains("only a reviewer"), "{error}");
     }
 
     #[test]
@@ -1394,7 +2690,7 @@ mod tests {
 
     #[test]
     fn execute_executes_pairs_after_a_reviewer_pass() {
-        let plan = plan(
+        let mut plan = plan(
             vec![
                 step("i1", "implementer", "first", &[]),
                 step("r1", "reviewer", "review first", &["i1"]),
@@ -1403,6 +2699,8 @@ mod tests {
             ],
             1,
         );
+        // r2 transitively reaches both implementers; name the one it repairs.
+        plan.steps[3].repairs = Some("i2".into());
         let mut runner = FakeRunner::new(vec![
             ok("impl one"),
             ok(&verdict_pass()),
@@ -1436,7 +2734,7 @@ mod tests {
 
     #[test]
     fn execute_repairs_only_the_pair_that_needs_fix() {
-        let plan = plan(
+        let mut plan = plan(
             vec![
                 step("i1", "implementer", "first task", &[]),
                 step("r1", "reviewer", "review first", &["i1"]),
@@ -1445,6 +2743,7 @@ mod tests {
             ],
             1,
         );
+        plan.steps[3].repairs = Some("i2".into());
         let mut runner = FakeRunner::new(vec![
             ok("impl one"),
             ok(&verdict_pass()),
@@ -1480,7 +2779,7 @@ mod tests {
     fn validate_calls_target_exists_once_per_step() {
         use std::cell::Cell;
 
-        let plan = plan(
+        let mut plan = plan(
             vec![
                 step("i1", "implementer", "a", &[]),
                 step("r1", "reviewer", "b", &["i1"]),
@@ -1489,6 +2788,7 @@ mod tests {
             ],
             1,
         );
+        plan.steps[3].repairs = Some("i2".into());
         let calls = Cell::new(0);
         validate_plan(&plan, |_| {
             calls.set(calls.get() + 1);
@@ -1973,7 +3273,7 @@ mod tests {
 
     #[test]
     fn each_reviewer_gets_its_own_verdict_repair_budget() {
-        let plan = plan(
+        let mut plan = plan(
             vec![
                 step("s1", "implementer", "first", &[]),
                 step("s2", "reviewer", "review first", &["s1"]),
@@ -1982,6 +3282,7 @@ mod tests {
             ],
             1,
         );
+        plan.steps[3].repairs = Some("s3".into());
         let mut runner = FakeRunner::new(vec![
             ok("impl one"),
             ok("prose one"),

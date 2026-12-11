@@ -14,8 +14,8 @@ use crate::plan_turn::{
 use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
 use crate::App;
 use morpheus_core::{
-    AdapterTier, BudgetMeterMode, EdgMode, FreehandMode, Grant, ModelTier, PolicyAxes,
-    ReceiptsMode, RefusalReason,
+    AdapterTier, BudgetMeterMode, DefaultGrantPolicy, EdgMode, FreehandMode, Grant, GrantPolicy,
+    ModelTier, PolicyAxes, ReceiptsMode, RefusalReason,
 };
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
@@ -37,7 +37,7 @@ use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1789,6 +1789,7 @@ pub struct RunSpec {
     pub edg: Option<EdgMode>,
     pub budget_meter: Option<BudgetMeterMode>,
     pub max_output_tokens: Option<u64>,
+    pub read_only: bool,
     pub dry_run: bool,
     pub prompt: String,
     /// A trusted handoff block prepended after project-command expansion. The
@@ -1814,6 +1815,7 @@ impl RunSpec {
             edg: args.edg.map(Into::into),
             budget_meter: args.budget_meter.map(Into::into),
             max_output_tokens: args.max_output_tokens,
+            read_only: args.read_only,
             dry_run: args.dry_run,
             prompt: args.prompt.join(" "),
             prompt_prefix: None,
@@ -1916,6 +1918,7 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
         edg: spec.edg,
         budget_meter: spec.budget_meter,
         max_output_tokens: spec.max_output_tokens,
+        read_only: spec.read_only,
         dry_run: spec.dry_run,
         prompt,
         prompt_prefix: None,
@@ -1923,7 +1926,10 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     });
     let spec = expanded_spec.as_ref().unwrap_or(spec);
 
-    let profile = engine.profile(&spec.role)?.clone();
+    let mut profile = engine.profile(&spec.role)?.clone();
+    if spec.read_only {
+        profile = profile.read_only();
+    }
     let mut ctx = engine.context_for_role(new_request_id(), &spec.role)?;
 
     if let Some(harness) = &spec.harness {
@@ -1952,6 +1958,12 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     if let Some(budget_meter) = spec.budget_meter {
         ctx.policy.budget_meter = budget_meter;
     }
+    if spec.read_only {
+        // The grant below is the enforced boundary; this keeps the shaped
+        // policy honest too (no terminal, dispatch, mcp, or freehand collapse).
+        ctx.policy.toolsets = profile.policy_axes()?.toolsets;
+        ctx.policy.freehand = FreehandMode::Off;
+    }
     // The CLI owns the receipt store and can bind a handle for any payload the
     // adapter elides; that is what makes handle-mode receipts attributable.
     ctx.receipt_handle_bound = ctx.policy.receipts == ReceiptsMode::Handle;
@@ -1959,13 +1971,20 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     ctx.remaining_fuel = profile.max_fuel;
     ctx.permission = app.permission.unwrap_or_default();
 
-    let grant = engine.grant_for_role(
+    let grant = DefaultGrantPolicy::narrow_grant(
         engine.operator_grant(),
-        &spec.role,
+        profile.declaration_grant(engine.policy_epoch())?,
         ctx.tier,
         workspace_mask(&profile.workspaces)?,
-    )?;
+    );
     let harness = adapter_for(&ctx.harness)?;
+    let builtin_harness = matches!(ctx.harness.as_str(), "morpheus" | "builtin");
+    if spec.read_only && !builtin_harness {
+        return Err(CliError::Message(
+            "--read-only is only enforceable with the built-in morpheus harness; external harnesses serialize instead"
+                .to_string(),
+        ));
+    }
     // `dispatch` is a Morpheus-internal tool (it runs a child `morpheus run`);
     // never leak it into an external harness's `--allowed-tools` list. Native
     // `file` tools are read-plus-write, so a shell-less read-only role (the
@@ -1973,7 +1992,6 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     // `read` tool is granted; it keeps read access through `read_handle` and
     // delegated results instead. Reviewer/verifier roles keep `file` because
     // they already hold `terminal` for test reproduction.
-    let builtin_harness = matches!(ctx.harness.as_str(), "morpheus" | "builtin");
     let role_may_write = profile
         .workspaces
         .iter()
@@ -2330,7 +2348,11 @@ fn run_builtin(
     builtin_ctx.provider = config.name.clone();
     builtin_ctx.harness = "morpheus".into();
     let mut request = BuiltinLoopRequest::new(profile, builtin_ctx, grant, spec.prompt.clone())
-        .with_dispatch(Some(dispatch_config_for(engine, &app.tab, ctx.permission)));
+        .with_read_only(spec.read_only);
+    if !spec.read_only {
+        request =
+            request.with_dispatch(Some(dispatch_config_for(engine, &app.tab, ctx.permission)));
+    }
     if let Some(max_tokens) = spec.max_output_tokens {
         request = request.with_max_output_tokens(max_tokens);
     }
@@ -3097,7 +3119,7 @@ fn run_plan_live(
         config: config.clone(),
         progress: None,
         cancel: Arc::new(AtomicBool::new(false)),
-        dispatched: 0,
+        dispatched: Arc::new(AtomicUsize::new(0)),
         total_steps: 0,
     };
     let started = Instant::now();

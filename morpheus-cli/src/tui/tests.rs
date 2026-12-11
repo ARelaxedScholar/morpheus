@@ -2849,6 +2849,7 @@ fn invalid_plan_after_repair_cap_asks_for_a_direct_answer() {
         goal: "   ".into(),
         steps: Vec::new(),
         max_rounds: 1,
+        max_parallel: morpheus_runtime::plan::DEFAULT_PLAN_MAX_PARALLEL,
     };
     assert!(state.start_plan_execution(invalid));
     assert_eq!(state.plan_mode, PlanMode::FinalAnswer);
@@ -3103,8 +3104,12 @@ fn missing_team_target_is_not_model_repaired() {
             role: "implementer".into(),
             task: "do it".into(),
             depends_on: Vec::new(),
+            read_only: false,
+            repair: true,
+            repairs: None,
         }],
         max_rounds: 1,
+        max_parallel: morpheus_runtime::plan::DEFAULT_PLAN_MAX_PARALLEL,
     };
     assert!(!state.start_plan_execution(plan));
     assert_eq!(state.plan_mode, PlanMode::Off);

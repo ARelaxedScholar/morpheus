@@ -26,8 +26,8 @@ use morpheus_runtime::{
     DispatchConfig, DispatchTarget, InProcessDispatchResult, NativeCliResult, RuntimeError,
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Where the external-harness orchestrator is in the plan protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -496,6 +496,10 @@ impl OrchestrationResult {
     }
 }
 
+/// Shared progress sink. `Arc<Mutex<_>>` keeps it callable from a cloned
+/// read-only runner without duplicating the callback.
+pub type PlanProgress = Arc<Mutex<Box<dyn FnMut(usize, usize) + Send>>>;
+
 /// Executes plan steps as real, bounded child `morpheus run` processes.
 ///
 /// The plan runner owns no transport and never talks to a model directly; it
@@ -505,15 +509,19 @@ impl OrchestrationResult {
 /// headless/TUI orchestrator: a plan must keep running when the supervisor's
 /// own CLI has already exited, and per-step isolation keeps child failures
 /// attributable.
+#[derive(Clone)]
 pub struct SubprocessPlanRunner {
     pub workspace: PathBuf,
     pub config: DispatchConfig,
     /// Progress sink; `None` in unit tests and in one-shot headless runs.
-    pub progress: Option<Box<dyn FnMut(usize, usize) + Send>>,
+    /// Shared behind `Arc<Mutex<_>>` so a parallel read-only wave can clone the
+    /// runner without duplicating the sink.
+    pub progress: Option<PlanProgress>,
     /// Set by the TUI cancel path (or a test); kills the running child and
     /// stops the plan before the next dispatch.
     pub cancel: Arc<AtomicBool>,
-    pub dispatched: usize,
+    /// Shared across cloned readers so `r/N` is cumulative, not per-clone.
+    pub dispatched: Arc<AtomicUsize>,
     pub total_steps: usize,
 }
 
@@ -538,12 +546,22 @@ impl PlanRunner for SubprocessPlanRunner {
                 "no {role} target configured; set the /team {role} slot before running a plan"
             ))
         })?;
+        if self.config.read_only && !matches!(target.harness.as_str(), "morpheus" | "builtin") {
+            return Err(RuntimeError::Tool(
+                "read-only is only enforceable with the built-in morpheus harness".to_string(),
+            ));
+        }
         // Keep `Instant + Duration` in `run_dispatch_subprocess` panic-free even
         // if a hand-edited roster contains a zero or absurd timeout.
         let timeout_ms = timeout_ms.clamp(1, MAX_DISPATCH_TIMEOUT_MS);
-        self.dispatched = self.dispatched.saturating_add(1);
-        if let Some(progress) = self.progress.as_mut() {
-            progress(self.dispatched, self.total_steps);
+        let dispatched = self
+            .dispatched
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        if let Some(progress) = self.progress.as_ref() {
+            if let Ok(mut progress) = progress.lock() {
+                progress(dispatched, self.total_steps);
+            }
         }
         run_dispatch_subprocess_cancellable(
             &self.workspace,
@@ -558,6 +576,18 @@ impl PlanRunner for SubprocessPlanRunner {
 
     fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn supports_read_only(&self) -> bool {
+        // Only a built-in child can enforce `--read-only` by narrowing its own
+        // grant. An external harness would merely be told not to write.
+        self.config
+            .target("reviewer")
+            .is_some_and(|target| matches!(target.harness.as_str(), "morpheus" | "builtin"))
+    }
+
+    fn set_read_only(&mut self, read_only: bool) {
+        self.config.read_only = read_only;
     }
 }
 
@@ -708,6 +738,7 @@ mod tests {
             tab: "main".into(),
             permission: Some(PermissionPosture::Ask),
             timeout_ms: 5_000,
+            read_only: false,
             binary,
         }
     }
@@ -1128,22 +1159,29 @@ mod tests {
                     role: "implementer".into(),
                     task: "write it".into(),
                     depends_on: Vec::new(),
+                    read_only: false,
+                    repair: true,
+                    repairs: None,
                 },
                 PlanStep {
                     id: "s2".into(),
                     role: "reviewer".into(),
                     task: "review it".into(),
                     depends_on: vec!["s1".into()],
+                    read_only: false,
+                    repair: true,
+                    repairs: None,
                 },
             ],
             max_rounds: 1,
+            max_parallel: morpheus_runtime::plan::DEFAULT_PLAN_MAX_PARALLEL,
         };
         let mut runner = SubprocessPlanRunner {
             workspace: dir.clone(),
             config: plan_test_config(Some(script)),
             progress: None,
             cancel: Arc::new(AtomicBool::new(false)),
-            dispatched: 0,
+            dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: plan.steps.len(),
         };
 
@@ -1188,6 +1226,160 @@ mod tests {
     }
 
     #[test]
+    fn subprocess_runner_advertises_read_only_only_for_builtin_targets() {
+        let config = plan_test_config(None);
+        let mut runner = SubprocessPlanRunner {
+            workspace: PathBuf::from("."),
+            config,
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: 1,
+        };
+        assert!(
+            !runner.supports_read_only(),
+            "external reviewer targets must serialize"
+        );
+
+        runner.config.reviewer = Some(DispatchTarget {
+            harness: "morpheus".into(),
+            model: "builtin-model".into(),
+            provider: None,
+        });
+        assert!(runner.supports_read_only());
+        runner.set_read_only(true);
+        assert!(runner.config.read_only);
+
+        runner.config.reviewer = Some(DispatchTarget {
+            harness: "claude".into(),
+            model: "opus".into(),
+            provider: None,
+        });
+        let error = runner.dispatch("reviewer", "audit", 1_000).unwrap_err();
+        assert!(
+            error.to_string().contains("built-in morpheus harness"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn cloned_runners_share_a_cumulative_progress_counter() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("progress-shared");
+        let script = dir.join("ok.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"status\":\"ok\",\"output\":\"ok\"}'\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&calls);
+        let progress = move |dispatched: usize, total: usize| {
+            sink.lock().unwrap().push((dispatched, total));
+        };
+        let runner = SubprocessPlanRunner {
+            workspace: dir.clone(),
+            config: plan_test_config(Some(script)),
+            progress: Some(Arc::new(Mutex::new(Box::new(progress)))),
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: 3,
+        };
+        let mut first = runner.clone();
+        let mut second = runner.clone();
+        first.dispatch("implementer", "one", 5_000).unwrap();
+        second.dispatch("implementer", "two", 5_000).unwrap();
+        assert_eq!(runner.dispatched.load(Ordering::SeqCst), 2);
+        assert_eq!(*calls.lock().unwrap(), vec![(1, 3), (2, 3)]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_one_reader_plan_passes_read_only_to_the_child_argv() {
+        use morpheus_runtime::plan::{PlanStep, TeamPlan};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("reader-argv");
+        let log = dir.join("argv.log");
+        let script = dir.join("fake-reader.sh");
+        let shell = r#"#!/bin/sh
+case "$*" in
+  *"--role reviewer"*) role=reviewer ;;
+  *"--role implementer"*) role=implementer ;;
+  *) role=unknown ;;
+esac
+case "$*" in
+  *"--read-only"*) ro=yes ;;
+  *) ro=no ;;
+esac
+printf '%s %s\n' "$role" "$ro" >> '__LOG__'
+case "$role" in
+  reviewer) printf '%s' '{"status":"ok","output":"{\"verdict\":\"PASS\",\"findings\":[]}"}' ;;
+  implementer) printf '%s' '{"status":"ok","output":"IMPL"}' ;;
+  *) printf '%s' '{"status":"failed","output":"WRONG"}' ;;
+esac
+"#
+        .replace("__LOG__", &log.display().to_string());
+        std::fs::write(&script, shell).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let mut config = plan_test_config(Some(script));
+        config.reviewer = Some(DispatchTarget {
+            harness: "morpheus".into(),
+            model: "builtin-model".into(),
+            provider: None,
+        });
+        let plan = TeamPlan {
+            goal: "one reader".into(),
+            steps: vec![
+                PlanStep {
+                    id: "i1".into(),
+                    role: "implementer".into(),
+                    task: "build".into(),
+                    depends_on: Vec::new(),
+                    read_only: false,
+                    repair: true,
+                    repairs: None,
+                },
+                PlanStep {
+                    id: "r1".into(),
+                    role: "reviewer".into(),
+                    task: "audit".into(),
+                    depends_on: vec!["i1".into()],
+                    read_only: true,
+                    repair: false,
+                    repairs: None,
+                },
+            ],
+            max_rounds: 1,
+            max_parallel: 1,
+        };
+        let mut runner = SubprocessPlanRunner {
+            workspace: dir.clone(),
+            config: config.clone(),
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: 2,
+        };
+        let outcome = execute_plan(&plan, &mut runner, 5_000);
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+        let log = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines, vec!["implementer no", "reviewer yes"], "{log}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_cancelled_runner_never_spawns_a_step() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1208,13 +1400,13 @@ mod tests {
             config: plan_test_config(Some(script)),
             progress: None,
             cancel: Arc::new(AtomicBool::new(true)),
-            dispatched: 0,
+            dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 1,
         };
         let result = runner.dispatch("implementer", "do it", 5_000).unwrap();
         assert_eq!(result.status, "cancelled");
         assert!(result.is_error);
-        assert_eq!(runner.dispatched, 0);
+        assert_eq!(runner.dispatched.load(Ordering::SeqCst), 0);
         assert!(!sentinel.exists(), "a cancelled runner must not spawn");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1257,7 +1449,7 @@ mod tests {
             config: config.clone(),
             progress: None,
             cancel: Arc::new(AtomicBool::new(false)),
-            dispatched: 0,
+            dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 0,
         };
 
@@ -1270,7 +1462,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prompts.len(), 2, "one plan turn plus one synthesis turn");
-        assert_eq!(runner.dispatched, 2, "two plan steps must dispatch");
+        assert_eq!(
+            runner.dispatched.load(Ordering::SeqCst),
+            2,
+            "two plan steps must dispatch"
+        );
         match result {
             OrchestrationResult::Executed {
                 outcome,
@@ -1298,7 +1494,7 @@ mod tests {
             config: config.clone(),
             progress: None,
             cancel: Arc::new(AtomicBool::new(false)),
-            dispatched: 0,
+            dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 0,
         };
 
@@ -1312,7 +1508,7 @@ mod tests {
         assert!(matches!(result, OrchestrationResult::DirectAnswer(_)));
         assert_eq!(calls, 1);
         assert_eq!(result.exit_code(), 0);
-        assert_eq!(runner.dispatched, 0);
+        assert_eq!(runner.dispatched.load(Ordering::SeqCst), 0);
 
         // Always malformed: 1 plan turn + 2 repairs + 1 final-answer turn.
         // The final turn is still a plan block, so it is not a usable answer.
@@ -1336,7 +1532,7 @@ mod tests {
             "initial reply, two repairs, one final-answer turn"
         );
         assert_eq!(result.exit_code(), 1, "no usable final answer is non-zero");
-        assert_eq!(runner.dispatched, 0);
+        assert_eq!(runner.dispatched.load(Ordering::SeqCst), 0);
 
         // Syntactically valid but the roster is missing a target: configuration
         // is not model-repairable, so stop after one call.
@@ -1355,7 +1551,7 @@ mod tests {
         assert!(matches!(result, OrchestrationResult::ConfigMissing { .. }));
         assert_eq!(invalid_calls, 1, "config errors must not repair-loop");
         assert_eq!(result.exit_code(), 1);
-        assert_eq!(runner.dispatched, 0);
+        assert_eq!(runner.dispatched.load(Ordering::SeqCst), 0);
 
         // Non-zero first turn: a failure, never classified as a plan.
         let mut failed =
@@ -1363,7 +1559,7 @@ mod tests {
         let result = run_plan_round("hi", "hi", &config, &mut failed, &mut runner).unwrap();
         assert!(matches!(result, OrchestrationResult::Failed(_)));
         assert_eq!(result.exit_code(), 1);
-        assert_eq!(runner.dispatched, 0);
+        assert_eq!(runner.dispatched.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1374,7 +1570,7 @@ mod tests {
             config: config.clone(),
             progress: None,
             cancel: Arc::new(AtomicBool::new(false)),
-            dispatched: 0,
+            dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 0,
         };
         let mut prompts: Vec<String> = Vec::new();
@@ -1405,7 +1601,7 @@ mod tests {
             }
             other => panic!("expected Skipped, got {other:?}"),
         }
-        assert_eq!(runner.dispatched, 0);
+        assert_eq!(runner.dispatched.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1448,7 +1644,7 @@ mod tests {
             config: config.clone(),
             progress: None,
             cancel: Arc::new(AtomicBool::new(false)),
-            dispatched: 0,
+            dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 0,
         };
 
@@ -1465,7 +1661,7 @@ mod tests {
             OrchestrationResult::Executed { repairs, .. } => assert_eq!(repairs, 1),
             other => panic!("expected Executed, got {other:?}"),
         }
-        assert_eq!(runner.dispatched, 2);
+        assert_eq!(runner.dispatched.load(Ordering::SeqCst), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

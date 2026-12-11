@@ -252,6 +252,37 @@ pub fn workspace_names(mask: u64) -> Vec<String> {
 }
 
 impl RoleProfile {
+    /// A copy that can only read: `file`, `skills`, `memory`, and `marks`
+    /// remain, every other toolset is dropped, and the only workspace is
+    /// `repo_read` when the original profile had it. Freehand is disabled
+    /// because that axis is the bash collapse. The caller still narrows the
+    /// resulting declaration against the operator grant; this method only
+    /// removes authority.
+    pub fn read_only(&self) -> Self {
+        const READ_TOOLSETS: &[&str] = &["file", "search", "skills", "memory", "marks"];
+        let mut profile = self.clone();
+        let toolsets: Vec<String> = self
+            .effective_toolset_names()
+            .iter()
+            .filter(|toolset| READ_TOOLSETS.contains(&toolset.as_str()))
+            .cloned()
+            .collect();
+        profile.toolsets = toolsets.clone();
+        profile.policy.toolsets = toolsets;
+        profile.workspaces = if self
+            .workspaces
+            .iter()
+            .any(|workspace| workspace == "repo_read")
+        {
+            vec!["repo_read".to_string()]
+        } else {
+            Vec::new()
+        };
+        profile.policy.freehand = FreehandCfg::Off;
+        profile.allow_freehand = false;
+        profile
+    }
+
     /// The effective toolset names: policy-level list wins when non-empty.
     pub fn effective_toolset_names(&self) -> &[String] {
         if self.policy.toolsets.is_empty() {
@@ -640,6 +671,33 @@ mod tests {
         );
         assert!(!reviewer.workspaces.contains(&"repo_write".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_profile_drops_writing_authority() {
+        let profiles = default_profiles();
+        let free = find_profile(&profiles, "free").unwrap();
+        let read_only = free.read_only();
+        let toolsets = read_only.effective_toolset_names();
+        assert!(toolsets.iter().any(|toolset| toolset == "file"));
+        for forbidden in ["terminal", "dispatch", "mcp", "web"] {
+            assert!(
+                !toolsets.iter().any(|toolset| toolset == forbidden),
+                "{forbidden} survived: {toolsets:?}"
+            );
+        }
+        assert_eq!(read_only.workspaces, vec!["repo_read".to_string()]);
+        assert_eq!(read_only.policy.freehand, FreehandCfg::Off);
+        assert!(!read_only.allow_freehand);
+        let grant = read_only.declaration_grant(1).unwrap();
+        assert_eq!(
+            grant.workspaces & workspace_mask(&["repo_write".into()]).unwrap(),
+            0
+        );
+        assert_eq!(
+            grant.toolsets & toolset_mask(&["terminal".into()]).unwrap(),
+            0
+        );
     }
 
     #[test]

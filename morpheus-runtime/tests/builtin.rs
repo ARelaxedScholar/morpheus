@@ -194,6 +194,75 @@ fn multi_turn_read_write_edit_bash_completes_and_keeps_the_ledger_valid() {
 }
 
 #[test]
+fn read_only_builtin_child_refuses_write_and_bash() {
+    let dir = temp_dir("read-only-child");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    // Deliberately wide: the loop must enforce read-only even if the caller
+    // hands it an implementer grant with repo_write and terminal.
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let mut ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    // Match what `morpheus run --read-only` shapes; the grant stays wide so
+    // the loop's own read-only narrowing is still exercised.
+    ctx.policy = profile.read_only().policy_axes().unwrap();
+
+    for (tool, input) in [
+        ("write", json!({"path": "blocked.txt", "content": "x"})),
+        ("bash", json!({"command": "touch blocked.txt"})),
+    ] {
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![ProviderResponse::tool_use(
+                "attempt",
+                vec![ToolCall::new("c1", tool, input)],
+                10,
+                2,
+            )],
+        );
+        let mut sink = CollectingSink::default();
+        let error = run_builtin_loop(
+            &engine,
+            request(&engine, &profile, ctx.clone(), grant, "try to write").with_read_only(true),
+            &provider,
+            &mut sink,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.refusal_reason(),
+            Some(RefusalReason::ToolsetNotGranted),
+            "{tool}: {error}"
+        );
+        assert!(error.to_string().contains(tool), "{tool}: {error}");
+        assert!(
+            !dir.join("blocked.txt").exists(),
+            "read-only child wrote a file via {tool}"
+        );
+    }
+
+    let preview = preview_builtin_turn(
+        &engine,
+        request(&engine, &profile, ctx, grant, "inspect").with_read_only(true),
+    )
+    .unwrap();
+    for absent in ["write", "edit", "bash"] {
+        assert!(
+            !preview.tools.iter().any(|tool| tool == absent),
+            "{:?}",
+            preview.tools
+        );
+    }
+    assert!(preview.tools.iter().any(|tool| tool == "edelweiss_verify"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn freehand_off_vs_on_shrinks_tools_bytes_and_prefix_tokens() {
     let dir = temp_dir("freehand-collapse");
     let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
