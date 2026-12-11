@@ -70,6 +70,12 @@ Native harnesses keep their own skill roots, but `/skills use <name>` queues the
 
 **Project instruction files (`/rules`):** Morpheus also discovers `AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, and `.cursorrules` (deduplicated by SHA-256, symlink-contained inside the workspace). For trusted workspaces (`morpheus trust`), they are automatically absorbed into the built-in `morpheus` system prompt (skipped under `/freehand`) and shown in the `Ctrl+I` inspector.
 
+### Built-in `webfetch`
+
+The built-in loop can read a URL directly: `webfetch` fetches an absolute `http(s)` URL with the existing in-process HTTP client (no new process or dependency), strips HTML down to text, and returns a short `url -> status content-type` header plus the body. Bodies are hard-capped at **256 KiB** (the cap is enforced after lossy UTF-8 conversion, so the returned body can never exceed it), `image/*` and `application/octet-stream` bodies are refused, and only `http`/`https` is allowed (scheme is case-insensitive). Loopback, private, link-local, and multicast hosts are blocked after DNS resolution; resolution failure fails closed as `blocked_host`.
+
+`webfetch` is gated by **both** the `web` toolset **and** the `remote` workspace bit, so it is a strict read capability and is absent under `/freehand`. The default orchestrator, implementer, and free roles opt in; reviewer and verifier stay offline. To opt a custom profile in, add `"web"` to its `toolsets` and `"remote"` to its `workspaces` in the profile TOML.
+
 ---
 
 ## Cross-harness MCP

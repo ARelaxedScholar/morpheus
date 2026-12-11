@@ -150,6 +150,7 @@ fn multi_turn_read_write_edit_bash_completes_and_keeps_the_ledger_valid() {
             "write",
             "edit",
             "bash",
+            "webfetch",
             "list_skills",
             "load_skill",
             "edelweiss_verify",
@@ -219,12 +220,13 @@ fn freehand_off_vs_on_shrinks_tools_bytes_and_prefix_tokens() {
             "write",
             "edit",
             "bash",
+            "webfetch",
             "list_skills",
             "load_skill",
             "edelweiss_verify",
         ]
     );
-    assert_eq!(off.tools_count, 8);
+    assert_eq!(off.tools_count, 9);
 
     let mut on_ctx = context(
         &engine,

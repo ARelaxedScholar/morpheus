@@ -239,13 +239,14 @@ fn builtin_dry_run_shows_four_tools_when_freehand_is_off() {
             "write",
             "edit",
             "bash",
+            "webfetch",
             "list_skills",
             "load_skill",
             "edelweiss_verify"
         ])
     );
-    assert_eq!(value["tools_count"], 8);
-    assert_eq!(value["request"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(value["tools_count"], 9);
+    assert_eq!(value["request"]["tools"].as_array().unwrap().len(), 9);
     assert_eq!(value["fuel"]["before"], 200);
     assert_eq!(value["fuel"]["after"], 199);
     assert!(value["prefix_tokens"].as_u64().unwrap() > 0);
@@ -435,6 +436,7 @@ fn builtin_handle_receipts_add_read_handle_to_the_shaped_surface() {
             "write",
             "edit",
             "bash",
+            "webfetch",
             "list_skills",
             "load_skill",
             "edelweiss_verify",
@@ -737,7 +739,7 @@ fn reasonix_dry_run_uses_print_json_not_the_redacted_event_stream() {
             "--model",
             "deepseek-v4.1-pro",
             "--allowed-tools",
-            "search,memory,marks"
+            "search,memory,marks,web"
         ]
     );
     assert!(!args.contains(&"--events-jsonl"));

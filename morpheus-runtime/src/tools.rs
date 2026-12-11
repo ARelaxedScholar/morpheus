@@ -31,8 +31,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::io::Read;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// A `bash` call with no explicit timeout uses this value.
@@ -49,6 +51,16 @@ pub const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 /// Hard cap on a single file `read`; larger files must be inspected in slices
 /// (for example with `bash`), so a multi-GB artifact cannot exhaust RAM.
 pub const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
+/// A `webfetch` call with no explicit timeout uses this value.
+pub const DEFAULT_WEBFETCH_TIMEOUT_MS: u64 = 10_000;
+/// Hard cap on an explicit `webfetch` timeout.
+pub const MAX_WEBFETCH_TIMEOUT_MS: u64 = 30_000;
+/// Maximum number of 3xx redirects a single `webfetch` follows. Every hop is
+/// revalidated, so this also bounds the SSRF surface.
+pub const MAX_WEBFETCH_REDIRECTS: usize = 3;
+/// Cap on a fetched body. Matches the normal tool-result cap so a large page
+/// can never bloat the conversation.
+pub const MAX_WEBFETCH_BYTES: usize = MAX_TOOL_OUTPUT_BYTES;
 
 /// One tool call requested by the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +326,30 @@ fn dispatch_tool() -> ToolDefinition {
     )
 }
 
+fn webfetch_tool() -> ToolDefinition {
+    ToolDefinition::builtin(
+        "webfetch",
+        "Fetch an absolute http(s) URL and return its text. HTML is reduced to plain text; image/* and application/octet-stream bodies are refused. Bodies are hard-capped at 256 KiB and loopback/private hosts are blocked.",
+        json!({
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Absolute http:// or https:// URL to fetch."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_WEBFETCH_TIMEOUT_MS,
+                    "description": "Optional wall-clock timeout; defaults to 10000 ms."
+                }
+            },
+            "required": ["url"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 fn list_skills_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "list_skills",
@@ -434,6 +470,11 @@ pub fn active_tools_with_extensions(
         }
         if toolset_granted(grant.toolsets, "terminal") {
             tools.push(bash_tool());
+        }
+        // Network reads are a strict read capability: the `web` toolset plus
+        // the `remote` workspace bit. Deliberately absent under Freehand.
+        if toolset_granted(grant.toolsets, "web") && workspace_granted(grant.workspaces, "remote") {
+            tools.push(webfetch_tool());
         }
     }
     // Skills are read-only and stay out of the Freehand collapse.
@@ -680,7 +721,7 @@ impl<'a> ToolExecutor<'a> {
     pub fn is_parallel_safe(&self, call: &ToolCall) -> bool {
         matches!(
             call.name.as_str(),
-            "read" | "search" | "list_skills" | "load_skill" | "read_handle"
+            "read" | "search" | "list_skills" | "load_skill" | "read_handle" | "webfetch"
         ) || (call.name == "dispatch"
             && call.input.get("role").and_then(Value::as_str) == Some("reviewer"))
     }
@@ -712,6 +753,7 @@ impl<'a> ToolExecutor<'a> {
                 .edelweiss_verify(&call.input)
                 .map(|(c, e)| (c, e, Vec::new())),
             "read_handle" => self.read_handle(&call.input),
+            "webfetch" => self.webfetch(&call.input).map(|(c, e)| (c, e, Vec::new())),
             other => {
                 if let Some(manifest) = self.plugin_tools.iter().find(|m| m.name == other) {
                     self.execute_plugin_tool(manifest, &call.input)
@@ -1599,6 +1641,487 @@ impl<'a> ToolExecutor<'a> {
             Vec::new(),
         ))
     }
+
+    fn webfetch(&self, input: &Value) -> Result<(String, bool)> {
+        run_webfetch(input, SsrfPolicy::Strict)
+    }
+}
+
+/// SSRF validation policy. The permissive variant exists only in test builds,
+/// so a release binary cannot disable host checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SsrfPolicy {
+    Strict,
+    #[cfg(test)]
+    AllowLoopback,
+}
+
+impl SsrfPolicy {
+    fn allows_loopback(self) -> bool {
+        match self {
+            SsrfPolicy::Strict => false,
+            #[cfg(test)]
+            SsrfPolicy::AllowLoopback => true,
+        }
+    }
+}
+
+fn run_webfetch(input: &Value, policy: SsrfPolicy) -> Result<(String, bool)> {
+    let raw_url = required_str(input, "url")?.trim();
+    if raw_url.is_empty() {
+        return Err(RuntimeError::Tool("invalid_url: empty url".into()));
+    }
+    let timeout_ms = optional_u64(input, "timeout_ms")?
+        .unwrap_or(DEFAULT_WEBFETCH_TIMEOUT_MS)
+        .clamp(1, MAX_WEBFETCH_TIMEOUT_MS);
+    // One wall-clock deadline covers every redirect hop. Each hop's request
+    // timeout is derived from the remaining budget; ureq applies it to connect
+    // and body reads. The pre-connect DNS lookup in `validate_for` is bounded
+    // only by the OS resolver and is not covered by this deadline.
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let agent = webfetch_agent();
+    let mut url = raw_url.to_string();
+    for hop in 0..=MAX_WEBFETCH_REDIRECTS {
+        let parsed = validate_for(&url, policy)
+            .map_err(|code| RuntimeError::Tool(format!("{code}: {url}")))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(RuntimeError::Tool("timeout".into()));
+        }
+        let request = agent
+            .get(&parsed.url)
+            .timeout(remaining)
+            .set("User-Agent", "morpheus/0.1 (+webfetch)")
+            .set(
+                "Accept",
+                "text/html, text/plain, application/json;q=0.9, */*;q=0.1",
+            );
+        match request.call() {
+            Ok(response) => {
+                let status = response.status();
+                if (300..400).contains(&status) {
+                    let location = response.header("location").map(str::to_string);
+                    let Some(location) = location else {
+                        // A 3xx with no Location is not a followable redirect;
+                        // report it like any other non-2xx response.
+                        return read_webfetch_error(&parsed.url, status, response);
+                    };
+                    if hop == MAX_WEBFETCH_REDIRECTS {
+                        return Err(RuntimeError::Tool("too_many_redirects".into()));
+                    }
+                    url = resolve_redirect(&parsed.origin, &location)
+                        .map_err(|code| RuntimeError::Tool(code.into()))?;
+                    continue;
+                }
+                return read_webfetch_response(&parsed.url, status, response);
+            }
+            Err(ureq::Error::Status(status, response)) => {
+                return read_webfetch_error(&parsed.url, status, response);
+            }
+            Err(ureq::Error::Transport(transport)) => {
+                let code = if is_webfetch_timeout(&transport) {
+                    "timeout".to_string()
+                } else {
+                    format!("network:{}", transport.kind())
+                };
+                return Err(RuntimeError::Tool(code));
+            }
+        }
+    }
+    Err(RuntimeError::Tool("too_many_redirects".into()))
+}
+
+#[cfg(test)]
+fn webfetch_for_test(input: &Value, allow_private: bool) -> Result<(String, bool)> {
+    let policy = if allow_private {
+        SsrfPolicy::AllowLoopback
+    } else {
+        SsrfPolicy::Strict
+    };
+    run_webfetch(input, policy)
+}
+
+/// Dedicated client for `webfetch`: redirects are disabled so every hop can be
+/// revalidated by [`validate_for`] before the next request. Deliberately
+/// separate from the provider client so a slow fetch cannot evict a warm
+/// model-API connection.
+fn webfetch_agent() -> ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(10))
+                .max_idle_connections(4)
+                .build()
+        })
+        .clone()
+}
+
+struct WebUrl {
+    host: String,
+    port: u16,
+    origin: String,
+    url: String,
+}
+
+fn strip_http_scheme(raw: &str) -> Option<(&'static str, &str)> {
+    if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        Some(("https", &raw[8..]))
+    } else if raw
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        Some(("http", &raw[7..]))
+    } else {
+        None
+    }
+}
+
+/// Normalize a host before it is both validated and connected to, so the
+/// resolver and ureq's URL parser cannot disagree about which host is meant.
+///
+/// Lowercases, strips exactly one trailing dot, and rejects percent escapes and
+/// non-ASCII names. Literal IPs are accepted (they are ASCII by definition).
+fn normalize_host(host: &str) -> std::result::Result<String, &'static str> {
+    let lower = host.to_ascii_lowercase();
+    let host = lower.strip_suffix('.').unwrap_or(&lower);
+    // A second trailing dot would let the two parsers disagree again.
+    if host.is_empty() || host.ends_with('.') || host.contains('%') {
+        return Err("blocked_host");
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(host.to_string());
+    }
+    if !host.is_ascii() {
+        return Err("blocked_host");
+    }
+    Ok(host.to_string())
+}
+
+/// Parse, normalize, and structurally validate an absolute http(s) URL.
+/// Rejects control characters, whitespace, userinfo, and anything but
+/// http/https (scheme is case-insensitive).
+fn parse_http_url(raw: &str) -> std::result::Result<WebUrl, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("invalid_url");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("invalid_url");
+    }
+    let (scheme, rest) = strip_http_scheme(trimmed).ok_or("invalid_url")?;
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let tail = &rest[auth_end..];
+    if authority.is_empty() || authority.contains('@') {
+        return Err("invalid_url");
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (raw_host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let close = stripped.find(']').ok_or("invalid_url")?;
+        let host = &stripped[..close];
+        let after = &stripped[close + 1..];
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| "invalid_url")?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return Err("invalid_url");
+        };
+        (host, port)
+    } else if let Some((host, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().map_err(|_| "invalid_url")?;
+        (host, port)
+    } else {
+        (authority, default_port)
+    };
+    let host = normalize_host(raw_host)?;
+    let host_in_authority = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let authority = if port == default_port {
+        host_in_authority
+    } else {
+        format!("{host_in_authority}:{port}")
+    };
+    let origin = format!("{scheme}://{authority}");
+    Ok(WebUrl {
+        host,
+        port,
+        origin: origin.clone(),
+        url: format!("{origin}{tail}"),
+    })
+}
+
+/// Strict production validation: reject loopback, private, link-local,
+/// unspecified, and multicast targets.
+///
+/// DNS is resolved here and every resulting address must pass. Resolution
+/// failure fails closed (`blocked_host`) because an unresolvable name cannot be
+/// proven safe. The connection still resolves independently, so a DNS-rebinding
+/// TOCTOU window remains; fully closing it needs a resolver pinned to the
+/// validated address.
+#[cfg(test)]
+fn validate_url(raw: &str) -> std::result::Result<(), &'static str> {
+    validate_for(raw, SsrfPolicy::Strict).map(|_| ())
+}
+
+fn validate_for(raw: &str, policy: SsrfPolicy) -> std::result::Result<WebUrl, &'static str> {
+    let parsed = parse_http_url(raw)?;
+    if host_name_is_blocked(&parsed.host) {
+        return Err("blocked_host");
+    }
+    let addresses = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|_| "blocked_host")?;
+    for address in addresses {
+        let ip = address.ip();
+        if policy.allows_loopback() && ip_is_loopback(ip) {
+            continue;
+        }
+        if ip_is_blocked(ip) {
+            return Err("blocked_host");
+        }
+    }
+    Ok(parsed)
+}
+
+fn host_name_is_blocked(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+}
+
+fn ip_is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn ip_is_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || octets[0] == 0
+                // Carrier-grade NAT 100.64.0.0/10.
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return ip_is_blocked(IpAddr::V4(mapped));
+            }
+            let segments = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7 and link-local fe80::/10.
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn resolve_redirect(
+    base_origin: &str,
+    location: &str,
+) -> std::result::Result<String, &'static str> {
+    let location = location.trim();
+    if location.is_empty() {
+        return Err("bad_redirect");
+    }
+    if strip_http_scheme(location).is_some() {
+        return Ok(location.to_string());
+    }
+    if location.starts_with('/') {
+        return Ok(format!("{base_origin}{location}"));
+    }
+    Err("bad_redirect")
+}
+
+fn is_webfetch_timeout(transport: &ureq::Transport) -> bool {
+    if let Some(source) = std::error::Error::source(transport) {
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+    transport
+        .message()
+        .map(|message| message.contains("timed out") || message.contains("timeout"))
+        .unwrap_or(false)
+}
+
+fn read_webfetch_response(
+    url: &str,
+    status: u16,
+    response: ureq::Response,
+) -> Result<(String, bool)> {
+    if !(200..300).contains(&status) {
+        return read_webfetch_error(url, status, response);
+    }
+    let content_type = response
+        .header("content-type")
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let lower_type = content_type.to_ascii_lowercase();
+    let bytes = read_webfetch_body(response)
+        .map_err(|err| RuntimeError::Tool(format!("network:{:?}", err.kind())))?;
+    // Convert first, then cap the final text: lossy UTF-8 can expand invalid
+    // bytes to 3-byte replacement characters, so the raw byte length alone is
+    // not enough to guarantee the body cap.
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let over_cap = bytes.len() > MAX_WEBFETCH_BYTES || text.len() > MAX_WEBFETCH_BYTES;
+    let body = if text.len() > MAX_WEBFETCH_BYTES {
+        truncate_char_boundary(&text, MAX_WEBFETCH_BYTES)
+    } else {
+        text
+    };
+    let body = if lower_type.contains("text/html") {
+        html_to_text(&body)
+    } else if lower_type.starts_with("image/") || lower_type.starts_with("application/octet-stream")
+    {
+        return Err(RuntimeError::Tool(format!(
+            "unsupported_content_type:{content_type}"
+        )));
+    } else {
+        body
+    };
+    let content_token = if content_type.is_empty() {
+        String::new()
+    } else {
+        format!(" {content_type}")
+    };
+    let mut output = format!("{url} -> {status}{content_token}\n\n{body}");
+    if over_cap {
+        output.push_str(&format!("\n\n[truncated at {MAX_WEBFETCH_BYTES} bytes]"));
+    }
+    Ok((output, false))
+}
+
+fn read_webfetch_error(url: &str, status: u16, response: ureq::Response) -> Result<(String, bool)> {
+    let bytes = read_webfetch_body(response).unwrap_or_default();
+    let preview = truncate_char_boundary(&String::from_utf8_lossy(&bytes), 2048);
+    Ok((
+        format!("{url} -> {status}\n\nhttp_status:{status}\n{preview}"),
+        true,
+    ))
+}
+
+/// Read at most `MAX_WEBFETCH_BYTES + 1` bytes so overflow is detectable
+/// without ever buffering more than one byte past the hard cap.
+fn read_webfetch_body(response: ureq::Response) -> std::io::Result<Vec<u8>> {
+    let mut reader = response.into_reader();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        let remaining = MAX_WEBFETCH_BYTES + 1 - bytes.len();
+        let take = remaining.min(read);
+        bytes.extend_from_slice(&chunk[..take]);
+        if take < read || bytes.len() > MAX_WEBFETCH_BYTES {
+            break;
+        }
+    }
+    Ok(bytes)
+}
+
+fn truncate_char_boundary(text: &str, max_bytes: usize) -> String {
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// Reduce HTML to readable text. Bounded by the already-capped input and
+/// linear in its length (each scan advances the cursor).
+fn html_to_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut raw = String::with_capacity(html.len());
+    let mut index = 0;
+    while index < html.len() {
+        let Some(open_rel) = lower[index..].find('<') else {
+            raw.push_str(&html[index..]);
+            break;
+        };
+        let open = index + open_rel;
+        raw.push_str(&html[index..open]);
+        if matches!(tag_name_at(&lower, open), Some("script" | "style")) {
+            let name = tag_name_at(&lower, open).unwrap_or("");
+            let closing = format!("</{name}");
+            if let Some(close_rel) = lower[open..].find(&closing) {
+                let after_close = open + close_rel;
+                index = match lower[after_close..].find('>') {
+                    Some(gt) => after_close + gt + 1,
+                    None => html.len(),
+                };
+            } else {
+                index = html.len();
+            }
+            raw.push(' ');
+            continue;
+        }
+        index = match lower[open..].find('>') {
+            Some(gt) => open + gt + 1,
+            None => html.len(),
+        };
+        raw.push(' ');
+    }
+    let decoded = raw
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let mut collapsed = String::with_capacity(decoded.len());
+    let mut pending_space = false;
+    for ch in decoded.chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+        } else {
+            if pending_space && !collapsed.is_empty() {
+                collapsed.push(' ');
+            }
+            pending_space = false;
+            collapsed.push(ch);
+        }
+    }
+    collapsed
+}
+
+fn tag_name_at(lower: &str, open: usize) -> Option<&str> {
+    let rest = lower.get(open + 1..)?;
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        None
+    } else {
+        Some(&rest[..end])
+    }
 }
 
 fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str> {
@@ -1990,7 +2513,7 @@ fn collect_search_files(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profiles::toolset_mask;
+    use crate::profiles::{toolset_mask, workspace_mask};
     use morpheus_core::BudgetMeterMode;
     use morpheus_core::EdgMode;
 
@@ -2057,6 +2580,258 @@ mod tests {
     fn missing_toolsets_still_expose_native_verification() {
         let tools = active_tools(grant(0, 10), axes(FreehandMode::Off, 0, ReceiptsMode::Full));
         assert_eq!(tool_names(&tools), vec!["edelweiss_verify"]);
+    }
+
+    #[test]
+    fn webfetch_is_gated_by_web_toolset_and_remote_workspace() {
+        let web = toolset_mask(&["web".into()]).unwrap();
+        let remote = workspace_mask(&["remote".into()]).unwrap();
+
+        // No web toolset.
+        let mut no_web = grant(0, 10);
+        no_web.workspaces = remote;
+        let tools = active_tools(no_web, axes(FreehandMode::Off, 0, ReceiptsMode::Full));
+        assert!(!tool_names(&tools).contains(&"webfetch".to_string()));
+
+        // Web toolset but no remote workspace.
+        let mut no_remote = grant(web, 10);
+        no_remote.workspaces = 0;
+        let tools = active_tools(no_remote, axes(FreehandMode::Off, web, ReceiptsMode::Full));
+        assert!(!tool_names(&tools).contains(&"webfetch".to_string()));
+
+        // Both gates open.
+        let mut both = grant(web, 10);
+        both.workspaces = remote;
+        let tools = active_tools(both, axes(FreehandMode::Off, web, ReceiptsMode::Full));
+        assert!(tool_names(&tools).contains(&"webfetch".to_string()));
+
+        // Freehand collapses it away even with both bits set.
+        let tools = active_tools(both, axes(FreehandMode::On, web, ReceiptsMode::Full));
+        assert!(!tool_names(&tools).contains(&"webfetch".to_string()));
+    }
+
+    #[test]
+    fn webfetch_validate_url_blocks_loopback_and_private_hosts() {
+        for url in [
+            "http://127.0.0.1/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://localhost/",
+            "http://[::1]/",
+            // Parser-differential forms: trailing dots, percent escapes, and
+            // unicode dots must not slip past validation.
+            "http://127.0.0.1./",
+            "http://10.0.0.1.:8080/",
+            "http://169.254.169.254./x",
+            "http://127.0.0.1%2e/",
+            "http://127。0。0。1/",
+        ] {
+            assert_eq!(
+                validate_url(url),
+                Err("blocked_host"),
+                "expected {url} to be blocked"
+            );
+        }
+        // A public numeric literal avoids any resolver dependency.
+        assert!(validate_url("https://93.184.216.34/docs").is_ok());
+    }
+
+    #[test]
+    fn webfetch_accepts_case_insensitive_schemes_and_normalizes_hosts() {
+        let parsed = parse_http_url("HTTPS://93.184.216.34./Docs").unwrap();
+        assert_eq!(parsed.url, "https://93.184.216.34/Docs");
+        assert_eq!(parsed.origin, "https://93.184.216.34");
+        assert!(validate_url("HTTP://93.184.216.34./").is_ok());
+    }
+
+    #[test]
+    fn html_to_text_strips_blocks_decodes_entities_and_collapses_whitespace() {
+        let html = "<html><head><style>.x { color: red; }</style>\
+                    <script>alert('nope')</script></head>\
+                    <body><h1>Hello</h1>\n\n  <p>Tom &amp; Jerry &lt;3</p>\
+                    <p>&quot;quoted&quot; &#39;single&#39;&nbsp;done</p></body></html>";
+        let text = html_to_text(html);
+        assert_eq!(text, "Hello Tom & Jerry <3 \"quoted\" 'single' done");
+        assert!(!text.contains("alert"));
+        assert!(!text.contains("color: red"));
+    }
+
+    fn spawn_webfetch_server(
+        responses: Vec<String>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                stream.write_all(response.as_bytes()).unwrap();
+                let _ = stream.flush();
+            }
+        });
+        (addr, handle)
+    }
+
+    fn spawn_webfetch_raw_server(
+        response: Vec<u8>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            stream.write_all(&response).unwrap();
+            let _ = stream.flush();
+        });
+        (addr, handle)
+    }
+
+    /// Split a webfetch result into `(body_len, truncation_marker_present)`.
+    fn webfetch_body_len(content: &str) -> (usize, bool) {
+        let marker = format!("\n\n[truncated at {MAX_WEBFETCH_BYTES} bytes]");
+        let body = content
+            .split_once("\n\n")
+            .expect("webfetch output has a header separator")
+            .1;
+        match body.strip_suffix(&marker) {
+            Some(body) => (body.len(), true),
+            None => (body.len(), false),
+        }
+    }
+
+    #[test]
+    fn webfetch_follows_redirects_and_extracts_html_text() {
+        let redirect = "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        let page = "<html><head><script>bad()</script><style>.x{}</style></head><body><p>Hello&amp;world</p></body></html>";
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        );
+        let (addr, handle) = spawn_webfetch_server(vec![redirect, ok]);
+
+        let (content, is_error) =
+            webfetch_for_test(&json!({"url": format!("http://{addr}/start")}), true).unwrap();
+        assert!(!is_error, "{content}");
+        assert!(content.contains("-> 200"), "{content}");
+        assert!(content.contains("Hello&world"), "{content}");
+        assert!(!content.contains("bad()"), "{content}");
+        assert!(!content.contains(".x{}"), "{content}");
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn webfetch_rejects_redirect_targets_to_blocked_hosts() {
+        let redirect = "HTTP/1.1 302 Found\r\nLocation: http://10.0.0.1./next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        let (addr, handle) = spawn_webfetch_server(vec![redirect]);
+
+        let error =
+            webfetch_for_test(&json!({"url": format!("http://{addr}/start")}), true).unwrap_err();
+        assert!(error.to_string().contains("blocked_host"), "{error}");
+
+        // Only the first request is served; the redirect target is rejected
+        // before a second connection is opened.
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn webfetch_redirect_targets_go_through_strict_validation() {
+        for location in [
+            "http://127.0.0.1%2e/",
+            "http://169.254.169.254./x",
+            "http://[::1]/",
+        ] {
+            let target = resolve_redirect("http://example.com", location).unwrap();
+            assert_eq!(
+                validate_url(&target),
+                Err("blocked_host"),
+                "redirect target {location} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn webfetch_truncates_bodies_over_the_cap() {
+        let body = "a".repeat(MAX_WEBFETCH_BYTES + 4096);
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (addr, handle) = spawn_webfetch_server(vec![ok]);
+
+        let (content, is_error) =
+            webfetch_for_test(&json!({"url": format!("http://{addr}/big")}), true).unwrap();
+        assert!(!is_error, "{content}");
+        let (len, truncated) = webfetch_body_len(&content);
+        assert!(truncated, "missing truncation marker");
+        assert!(len <= MAX_WEBFETCH_BYTES, "body {len} exceeds cap");
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn webfetch_caps_lossy_utf8_expansion() {
+        let body = vec![0xFF_u8; MAX_WEBFETCH_BYTES + 1];
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&body);
+        let (addr, handle) = spawn_webfetch_raw_server(response);
+
+        let (content, is_error) =
+            webfetch_for_test(&json!({"url": format!("http://{addr}/bad-utf8")}), true).unwrap();
+        assert!(!is_error, "{content}");
+        let (len, truncated) = webfetch_body_len(&content);
+        assert!(
+            truncated,
+            "expected truncation marker after lossy expansion"
+        );
+        assert!(
+            len <= MAX_WEBFETCH_BYTES,
+            "lossy body {len} exceeds cap {MAX_WEBFETCH_BYTES}"
+        );
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn webfetch_non_2xx_is_an_error_with_status_and_preview() {
+        let body = "missing page";
+        let response = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (addr, handle) = spawn_webfetch_server(vec![response]);
+
+        let (content, is_error) =
+            webfetch_for_test(&json!({"url": format!("http://{addr}/nope")}), true).unwrap();
+        assert!(is_error, "{content}");
+        assert!(content.contains("http_status:404"), "{content}");
+        assert!(content.contains("missing page"), "{content}");
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn webfetch_3xx_without_location_reports_http_status() {
+        let response =
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string();
+        let (addr, handle) = spawn_webfetch_server(vec![response]);
+
+        let (content, is_error) =
+            webfetch_for_test(&json!({"url": format!("http://{addr}/cached")}), true).unwrap();
+        assert!(is_error, "{content}");
+        assert!(content.contains("http_status:304"), "{content}");
+
+        handle.join().unwrap();
     }
 
     #[test]

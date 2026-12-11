@@ -343,6 +343,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
                 "file".into(),
                 "dispatch".into(),
                 "skills".into(),
+                "web".into(),
             ],
             prompt_sections: vec![
                 "identity".into(),
@@ -350,7 +351,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
                 "safety".into(),
                 "memory".into(),
             ],
-            workspaces: vec!["repo_read".into()],
+            workspaces: vec!["repo_read".into(), "remote".into()],
             allow_freehand: false,
             allow_handle_receipts: true,
             allow_edg: false,
@@ -380,6 +381,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
                 "file".into(),
                 "memory".into(),
                 "skills".into(),
+                "web".into(),
             ],
             prompt_sections: vec![
                 "identity".into(),
@@ -389,7 +391,12 @@ pub fn default_profiles() -> Vec<RoleProfile> {
                 "budget".into(),
                 "memory".into(),
             ],
-            workspaces: vec!["repo_read".into(), "repo_write".into(), "tests".into()],
+            workspaces: vec![
+                "repo_read".into(),
+                "repo_write".into(),
+                "tests".into(),
+                "remote".into(),
+            ],
             allow_freehand: true,
             allow_handle_receipts: true,
             allow_edg: true,
@@ -491,6 +498,7 @@ pub fn default_profiles() -> Vec<RoleProfile> {
                 "marks".into(),
                 "mcp".into(),
                 "skills".into(),
+                "web".into(),
             ],
             prompt_sections: vec![
                 "identity".into(),
@@ -498,7 +506,12 @@ pub fn default_profiles() -> Vec<RoleProfile> {
                 "safety".into(),
                 "memory".into(),
             ],
-            workspaces: vec!["repo_read".into(), "repo_write".into(), "tests".into()],
+            workspaces: vec![
+                "repo_read".into(),
+                "repo_write".into(),
+                "tests".into(),
+                "remote".into(),
+            ],
             allow_freehand: true,
             allow_handle_receipts: true,
             allow_edg: true,
@@ -647,6 +660,7 @@ mod tests {
                 "marks".to_string(),
                 "mcp".to_string(),
                 "skills".to_string(),
+                "web".to_string(),
             ]
         );
         assert_eq!(
@@ -655,6 +669,7 @@ mod tests {
                 "repo_read".to_string(),
                 "repo_write".to_string(),
                 "tests".to_string(),
+                "remote".to_string(),
             ]
         );
         assert!(free.allow_freehand);
