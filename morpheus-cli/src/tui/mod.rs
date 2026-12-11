@@ -38,6 +38,7 @@ use morpheus_core::{
 };
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
+    SteerMailbox,
 };
 use morpheus_runtime::keybindings::{
     self as keys, Context as KeyContext, KeyEvent as BindingKey, Keymap,
@@ -95,7 +96,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/new", "[name]  start a fresh session / tab (clears context & warm ACP)"),
     ("/resume", "[query]  resume a Morpheus tab or foreign session (agy/pi/claude/codex/reasonix)"),
     ("/view", "[full|agent]  toggle Full Conversation vs Agent Context view (Ctrl+T)"),
-    ("/steer", "[msg]  interrupt active turn and force-send now (Ctrl+S / Alt+Enter)"),
+    ("/steer", "[msg]  deliver to the running turn before its next step (no interrupt)"),
+    ("/force", "[msg]  interrupt the active turn and send now (Ctrl+S / Alt+Enter)"),
     ("/fork", "[name]  branch current conversation into a new tab"),
     ("/tree", "browse full history & branches; type to fuzzy-find a jump point, Enter to rewind or switch"),
     ("/compact", "[focus]  compact context & reset warm session to free tokens"),
@@ -2595,6 +2597,10 @@ struct TuiState {
     warm_acp_gen: Arc<AtomicU64>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
     active_cancel: Arc<Mutex<Option<ActiveCancel>>>,
+    /// Operator steering mailbox for the built-in loop. `/steer` pushes here and
+    /// the running turn drains it at its next tool boundary; anything left when
+    /// the turn ends is sent as the next prompt, so a steer is never dropped.
+    steer_mailbox: Arc<Mutex<Vec<String>>>,
     cli_session: Arc<Mutex<Option<(String, String)>>>,
     next_turn_id: u64,
     input: String,
@@ -2917,6 +2923,7 @@ impl TuiState {
             warm_acp_gen: Arc::new(AtomicU64::new(0)),
             warm_codex: Arc::new(Mutex::new(None)),
             active_cancel: Arc::new(Mutex::new(None)),
+            steer_mailbox: Arc::new(Mutex::new(Vec::new())),
             cli_session: Arc::new(Mutex::new(None)),
             next_turn_id: 0,
             input: restored_draft.text.clone(),
@@ -3596,42 +3603,106 @@ impl TuiState {
         self.busy_since = None;
         self.live_status = None;
         self.reset_live_stream();
+        // The loop is being torn down: steers it never reached go back on the
+        // queue instead of vanishing with the turn.
+        self.requeue_steers();
     }
 
     /// Interrupt any active turn and immediately dispatch either the current
     /// composer text or the front queued prompt.
     fn force_send(&mut self) {
+        let Some(msg) = self.take_outbound() else {
+            self.role_toast =
+                Some("nothing to force-send · type a message and press Ctrl+S or Alt+Enter".into());
+            return;
+        };
+        if self.is_busy() {
+            self.cancel_active_turn(true, "steered");
+            self.role_toast = Some("interrupted active turn · force-sent message".into());
+        }
+        self.failover_used_for_turn = false;
+        self.dispatch_prompt_with_images(msg.display, msg.text, msg.images);
+    }
+
+    /// Take the next message the operator meant to send: the composer draft when
+    /// it has content, otherwise the front queued prompt.
+    fn take_outbound(&mut self) -> Option<QueuedPrompt> {
         let raw_display = self.input.trim().to_string();
-        if !raw_display.is_empty() || !self.attached_images.is_empty() {
-            let raw = self.expand_pasted_blocks(raw_display.clone());
-            let (clean_prompt, images) = self.extract_attached_images(raw.clone());
-            self.record_history(&raw_display, true);
-            self.input.clear();
-            self.cursor = 0;
-            self.composer_scroll = 0;
-            self.desired_col = None;
+        if raw_display.is_empty() && self.attached_images.is_empty() {
+            return self.queued_prompts.pop_front();
+        }
+        let raw = self.expand_pasted_blocks(raw_display.clone());
+        let (clean_prompt, images) = self.extract_attached_images(raw);
+        self.record_history(&raw_display, true);
+        self.input.clear();
+        self.cursor = 0;
+        self.composer_scroll = 0;
+        self.desired_col = None;
+        Some(QueuedPrompt {
+            display: raw_display,
+            text: clean_prompt,
+            images,
+        })
+    }
 
-            if self.is_busy() {
-                self.cancel_active_turn(true, "steered");
-                self.role_toast = Some("interrupted active turn · force-sent message".into());
-            }
+    fn steers(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.steer_mailbox
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn take_steers(&self) -> Vec<String> {
+        std::mem::take(&mut *self.steers())
+    }
+
+    /// Put undelivered steers back at the front of the queue, in order. Used
+    /// when the turn ends before a step boundary they could land on.
+    fn requeue_steers(&mut self) {
+        for (idx, text) in self.take_steers().into_iter().enumerate() {
+            self.queued_prompts.insert(
+                idx,
+                QueuedPrompt {
+                    display: text.clone(),
+                    text,
+                    images: Vec::new(),
+                },
+            );
+        }
+    }
+
+    /// `/steer`: put a message in front of the running turn's next step instead
+    /// of waiting for the turn to end (which is what a plain Enter / queued
+    /// prompt does).
+    ///
+    /// Only the built-in loop owns a step boundary it can be steered at; the
+    /// external CLI and ACP harnesses run the whole turn themselves, so there a
+    /// steer degrades to a queued prompt and says so.
+    fn steer_prompt(&mut self, display: String, text: String, images: Vec<AttachedImage>) {
+        if !self.is_busy() {
+            self.role_toast = None;
+            self.toast_seen = None;
             self.failover_used_for_turn = false;
-            self.dispatch_prompt_with_images(raw_display, clean_prompt, images);
+            self.dispatch_prompt_with_images(display, text, images);
             return;
         }
-
-        if let Some(queued) = self.queued_prompts.pop_front() {
-            if self.is_busy() {
-                self.cancel_active_turn(true, "force-sent queued");
-            }
-            self.role_toast = Some("interrupted active turn · force-sent queued message".into());
-            self.failover_used_for_turn = false;
-            self.dispatch_prompt_with_images(queued.display, queued.text, queued.images);
+        if !harness_supports_freehand_in_tui(&self.harness) || !images.is_empty() {
+            self.queued_prompts.push_back(QueuedPrompt {
+                display,
+                text,
+                images,
+            });
+            self.role_toast = Some(
+                "queued · this harness owns the whole turn, so it cannot be steered mid-turn"
+                    .into(),
+            );
+            self.toast_seen = None;
             return;
         }
-
-        self.role_toast =
-            Some("nothing to force-send · type a message and press Ctrl+S or Alt+Enter".into());
+        self.steers().push(text);
+        self.record_visual_transcript(PreviewRole::User, None, display.clone(), Vec::new(), None);
+        self.push_entry(EntryKind::User { text: display });
+        self.role_toast = Some("steered · the agent sees it before its next step".into());
+        self.toast_seen = None;
     }
 
     fn push_system(&mut self, title: impl Into<String>, body: impl Into<String>, tone: SystemTone) {
@@ -5577,6 +5648,9 @@ impl TuiState {
             if self.show_inspector {
                 self.refresh_meta();
             }
+            // A steer that arrived too late for a step boundary is still the
+            // operator's intent: send it as the next prompt, never drop it.
+            self.requeue_steers();
             // The resume picker refreshes on open; don't rescan every harness
             // home after every single turn.
             if !failovered {
@@ -7446,7 +7520,21 @@ impl TuiState {
                 };
                 self.toggle_history_view(target);
             }
-            "steer" | "force" | "send" => {
+            "steer" => {
+                let msg = rest.join(" ");
+                let trimmed = msg.trim();
+                if !trimmed.is_empty() {
+                    self.steer_prompt(trimmed.to_string(), trimmed.to_string(), Vec::new());
+                } else if let Some(next) = self.take_outbound() {
+                    self.steer_prompt(next.display, next.text, next.images);
+                } else {
+                    self.role_toast = Some(
+                        "nothing to steer · type a message, or /steer <msg> while a turn runs"
+                            .into(),
+                    );
+                }
+            }
+            "force" | "send" => {
                 let msg = rest.join(" ");
                 let trimmed = msg.trim();
                 if !trimmed.is_empty() {
@@ -9043,6 +9131,7 @@ impl TuiState {
         let warm_acp = Arc::clone(&self.warm_acp);
         let warm_codex = Arc::clone(&self.warm_codex);
         let active_cancel = Arc::clone(&self.active_cancel);
+        let steer_mailbox = Arc::clone(&self.steer_mailbox);
         let cli_session = Arc::clone(&self.cli_session);
 
         let checkpoint_label = prompt.clone();
@@ -9074,6 +9163,7 @@ impl TuiState {
                 warm_acp,
                 warm_codex,
                 Arc::clone(&active_cancel),
+                steer_mailbox,
                 cli_session,
                 turn.clone(),
                 tx.clone(),
@@ -9122,6 +9212,7 @@ fn execute_worker(
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
     active_cancel: Arc<Mutex<Option<ActiveCancel>>>,
+    steer_mailbox: SteerMailbox,
     cli_session: Arc<Mutex<Option<(String, String)>>>,
     turn: TurnToken,
     tx: Sender<WorkerMsg>,
@@ -9260,7 +9351,8 @@ fn execute_worker(
         let req = BuiltinLoopRequest::new(&profile, ctx.clone(), grant, prompt)
             .with_images(image_parts)
             .with_dispatch(Some(dispatch))
-            .with_cancel(cancel_flag);
+            .with_cancel(cancel_flag)
+            .with_steer(steer_mailbox);
         let mut sink = ChannelSink { tx };
         let started = Instant::now();
         match run_builtin_loop(&engine, req, provider.as_ref(), &mut sink) {

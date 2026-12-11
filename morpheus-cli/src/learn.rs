@@ -112,7 +112,12 @@ pub fn learn(engine: &MorpheusEngine, request: &LearnRequest) -> Result<LearnOut
             note: None,
         });
     }
-    let row = match request.mark.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+    let row = match request
+        .mark
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
         Some(reference) => engine.find_marked_row(reference)?.ok_or_else(|| {
             CliError::Message(format!(
                 "no Marked ledger row matches {reference:?}; run `morpheus verify` first"

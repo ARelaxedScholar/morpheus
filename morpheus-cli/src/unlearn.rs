@@ -28,7 +28,9 @@ pub fn unlearn(
 ) -> Result<UnlearnOutcome, CliError> {
     match target {
         UnlearnTarget::Last => match engine.newest_card()? {
-            Some(card) => Ok(UnlearnOutcome::Removed(Box::new(engine.forget_card(&card.slug)?))),
+            Some(card) => Ok(UnlearnOutcome::Removed(Box::new(
+                engine.forget_card(&card.slug)?,
+            ))),
             None => Ok(UnlearnOutcome::NoMatch("no cards to forget".into())),
         },
         UnlearnTarget::Reference(reference) => {

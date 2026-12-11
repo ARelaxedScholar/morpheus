@@ -436,11 +436,11 @@ pub fn default_profiles() -> Vec<RoleProfile> {
             policy: PolicyConfig {
                 freehand: FreehandCfg::Off,
                 toolsets: vec![
-                "file".into(),
-                "search".into(),
-                "terminal".into(),
-                "skills".into(),
-            ],
+                    "file".into(),
+                    "search".into(),
+                    "terminal".into(),
+                    "skills".into(),
+                ],
                 prompt_sections: Vec::new(),
                 receipts: ReceiptsCfg::Full,
                 edg: EdgCfg::Off,

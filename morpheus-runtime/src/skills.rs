@@ -92,7 +92,13 @@ impl SkillRegistry {
         let mut seen_names = HashSet::new();
         let mut seen_hashes = HashSet::new();
         for (root, source) in roots {
-            collect_root(&root, source, &mut skills, &mut seen_names, &mut seen_hashes);
+            collect_root(
+                &root,
+                source,
+                &mut skills,
+                &mut seen_names,
+                &mut seen_hashes,
+            );
         }
         skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.source.cmp(&b.source)));
         Self { skills }
@@ -166,9 +172,15 @@ fn collect_root(
             if !skill_md.is_file() {
                 continue;
             }
-            Some((skill_md, path.file_name().and_then(|n| n.to_str()).unwrap_or("")))
+            Some((
+                skill_md,
+                path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            ))
         } else if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
-            Some((path.clone(), path.file_stem().and_then(|n| n.to_str()).unwrap_or("")))
+            Some((
+                path.clone(),
+                path.file_stem().and_then(|n| n.to_str()).unwrap_or(""),
+            ))
         } else {
             None
         };
@@ -232,7 +244,10 @@ fn clamp_body(body: String) -> String {
     while boundary > 0 && !body.is_char_boundary(boundary) {
         boundary -= 1;
     }
-    format!("{}\n\n[skill body truncated at {MAX_SKILL_BODY_BYTES} bytes]", &body[..boundary])
+    format!(
+        "{}\n\n[skill body truncated at {MAX_SKILL_BODY_BYTES} bytes]",
+        &body[..boundary]
+    )
 }
 
 fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
@@ -318,7 +333,11 @@ fn unquote(value: &str) -> String {
     value
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
-        .or_else(|| value.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
         .unwrap_or(value)
         .trim()
         .to_string()
@@ -358,7 +377,10 @@ mod tests {
         let grill = registry.get("grill-me").unwrap();
         assert_eq!(grill.description, "Ask hard questions");
         assert!(grill.body.contains("Grill the plan."));
-        assert!(registry.catalog("hard").iter().any(|line| line.contains("grill-me")));
+        assert!(registry
+            .catalog("hard")
+            .iter()
+            .any(|line| line.contains("grill-me")));
 
         let _ = std::fs::remove_dir_all(&root);
     }

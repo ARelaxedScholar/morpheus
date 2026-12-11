@@ -67,8 +67,14 @@ const MAX_PERMISSION_REQUESTS: usize = 128;
 pub enum AcpEvent {
     Text(String),
     Thought(String),
-    ToolStart { name: String, title: String },
-    ToolEnd { name: String, ok: bool },
+    ToolStart {
+        name: String,
+        title: String,
+    },
+    ToolEnd {
+        name: String,
+        ok: bool,
+    },
     Commands(Vec<(String, String)>),
     /// Context-window accounting from the harness (`thread/tokenUsage/updated`
     /// on Codex; ACP harnesses that report usage can emit it too).
@@ -705,8 +711,8 @@ impl AcpSession {
                             let name = tool_field(update, params, "name")
                                 .or_else(|| tool_field(update, params, "kind"))
                                 .unwrap_or_else(|| "tool".to_string());
-                            let title = tool_field(update, params, "title")
-                                .unwrap_or_else(|| name.clone());
+                            let title =
+                                tool_field(update, params, "title").unwrap_or_else(|| name.clone());
                             let terminal_ok = tool_terminal_status(update);
                             let already_started = call_id
                                 .as_deref()
@@ -725,10 +731,7 @@ impl AcpSession {
                                     .as_deref()
                                     .and_then(|cid| active_tools.remove(cid))
                                     .unwrap_or(name);
-                                on_event(AcpEvent::ToolEnd {
-                                    name: resolved,
-                                    ok,
-                                });
+                                on_event(AcpEvent::ToolEnd { name: resolved, ok });
                             }
                             continue;
                         }
@@ -1208,7 +1211,10 @@ fn update_text(update: &Value) -> Option<String> {
             return Some(text);
         }
     }
-    update.get("text").and_then(Value::as_str).map(str::to_string)
+    update
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 fn tool_call_id(update: &Value, params: &Value) -> Option<String> {
@@ -1460,7 +1466,8 @@ fn is_etxtbsy(error: &std::io::Error) -> bool {
     }
 }
 
-impl ChildGuard {    fn spawn(program: &str, args: &[String], cwd: &Path) -> Result<Self> {
+impl ChildGuard {
+    fn spawn(program: &str, args: &[String], cwd: &Path) -> Result<Self> {
         let mut command = Command::new(program);
         command
             .args(args)
@@ -2314,7 +2321,8 @@ for raw in sys.stdin:
         let dir = crate::test_support::temp_dir("acp-session");
         let script = write_multi_turn_mock(&dir);
 
-        let mut session = AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
+        let mut session =
+            AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
         assert_eq!(session.session_id(), "sess_multi");
         assert!(session.is_alive(), "the session child must stay warm");
 
@@ -2381,20 +2389,25 @@ for raw in sys.stdin:
         let dir = crate::test_support::temp_dir("acp-set-model");
         let script = write_set_model_mock(&dir);
 
-        let mut session = AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
-        assert!(session.set_model("good-model"), "acknowledged switch is true");
+        let mut session =
+            AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
+        assert!(
+            session.set_model("good-model"),
+            "acknowledged switch is true"
+        );
         assert!(
             !session.set_model("bad-model"),
             "a JSON-RPC error is reported as false, not a fatal error"
         );
-        assert!(session.is_alive(), "a rejected switch must not break the session");
+        assert!(
+            session.is_alive(),
+            "a rejected switch must not break the session"
+        );
 
         // The session must still serve a prompt turn after the failed switch.
         let mut chunks: Vec<String> = Vec::new();
         let text = session
-            .prompt_streaming("after the switch", |chunk| {
-                chunks.push(chunk.to_string())
-            })
+            .prompt_streaming("after the switch", |chunk| chunks.push(chunk.to_string()))
             .unwrap();
         assert_eq!(text, "still here");
         assert_eq!(chunks, vec!["still here".to_string()]);
@@ -2408,7 +2421,8 @@ for raw in sys.stdin:
         let dir = crate::test_support::temp_dir("acp-events");
         let script = write_events_mock(&dir);
 
-        let mut session = AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
+        let mut session =
+            AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
         let mut events: Vec<AcpEvent> = Vec::new();
         let text = session
             .prompt_events("do it", |event| events.push(event))
@@ -2455,7 +2469,8 @@ for raw in sys.stdin:
         let dir = crate::test_support::temp_dir("acp-commands");
         let script = write_commands_mock(&dir);
 
-        let mut session = AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
+        let mut session =
+            AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
         let mut events: Vec<AcpEvent> = Vec::new();
         let text = session
             .prompt_events("list commands", |event| events.push(event))

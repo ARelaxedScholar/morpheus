@@ -4,9 +4,7 @@
 //! final answers, while the real `DefaultSightPolicy`, `DefaultGrantPolicy`
 //! and `DefaultBarricadePolicy` gates run in-process.
 
-use morpheus_core::{
-    FreehandMode, Grant, ModelTier, ReceiptsMode, RefusalReason,
-};
+use morpheus_core::{FreehandMode, Grant, ModelTier, ReceiptsMode, RefusalReason};
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, CollectingSink,
 };
@@ -32,17 +30,10 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn narrow_grant(
-    engine: &MorpheusEngine,
-    role: &str,
-    tier: ModelTier,
-    parent_fuel: u64,
-) -> Grant {
+fn narrow_grant(engine: &MorpheusEngine, role: &str, tier: ModelTier, parent_fuel: u64) -> Grant {
     let mut parent = engine.operator_grant();
     parent.max_fuel = parent_fuel;
-    engine
-        .grant_for_role(parent, role, tier, u64::MAX)
-        .unwrap()
+    engine.grant_for_role(parent, role, tier, u64::MAX).unwrap()
 }
 
 fn context(
@@ -298,13 +289,18 @@ fn freehand_on_lower_tier_is_refused_before_any_provider_call() {
     )
     .unwrap_err();
 
-    assert_eq!(error.refusal_reason(), Some(RefusalReason::BelowTierCrossover));
-    assert_eq!(provider.call_count(), 0, "refusal must precede the provider");
+    assert_eq!(
+        error.refusal_reason(),
+        Some(RefusalReason::BelowTierCrossover)
+    );
+    assert_eq!(
+        provider.call_count(),
+        0,
+        "refusal must precede the provider"
+    );
     let rows = engine.ledger().rows().unwrap();
-    assert!(rows
-        .iter()
-        .any(|row| row.kind == RowKind::DeliveryRefused
-            && row.reason.as_deref() == Some("below_tier_crossover")));
+    assert!(rows.iter().any(|row| row.kind == RowKind::DeliveryRefused
+        && row.reason.as_deref() == Some("below_tier_crossover")));
     assert!(sink.events.iter().any(|event| matches!(
         event,
         BuiltinEvent::Refused {
@@ -346,10 +342,7 @@ impl Provider for ObservingProvider<'_> {
         self.inner.name()
     }
 
-    fn complete(
-        &self,
-        request: &ProviderRequest,
-    ) -> morpheus_runtime::Result<ProviderResponse> {
+    fn complete(&self, request: &ProviderRequest) -> morpheus_runtime::Result<ProviderResponse> {
         let card = self.memory.read_card(&self.slug).unwrap();
         self.seen
             .lock()
@@ -390,8 +383,15 @@ fn a_refused_builtin_turn_keeps_the_echo_and_the_use_count() {
     )
     .unwrap_err();
 
-    assert_eq!(error.refusal_reason(), Some(RefusalReason::BelowTierCrossover));
-    assert_eq!(provider.call_count(), 0, "refusal must precede the provider");
+    assert_eq!(
+        error.refusal_reason(),
+        Some(RefusalReason::BelowTierCrossover)
+    );
+    assert_eq!(
+        provider.call_count(),
+        0,
+        "refusal must precede the provider"
+    );
     let (pending, uses) = read_note(&engine, &note.slug);
     assert!(pending, "a refused turn must not consume the one-shot echo");
     assert_eq!(uses, 0, "a refused turn must not count as a use");
@@ -497,7 +497,13 @@ fn a_second_builtin_turn_does_not_deliver_the_note_again() {
     );
     run_builtin_loop(
         &engine,
-        request(&engine, &profile, second_ctx, grant, "another unrelated question"),
+        request(
+            &engine,
+            &profile,
+            second_ctx,
+            grant,
+            "another unrelated question",
+        ),
         &provider,
         &mut sink,
     )
@@ -541,13 +547,21 @@ fn receipts_handle_elides_large_output_and_read_handle_recovers_it() {
             // Two small turns age the 4000-byte receipt past the 2-turn inline window.
             ProviderResponse::tool_use(
                 "",
-                vec![ToolCall::new("c2", "bash", json!({"command": "echo step2"}))],
+                vec![ToolCall::new(
+                    "c2",
+                    "bash",
+                    json!({"command": "echo step2"}),
+                )],
                 12,
                 2,
             ),
             ProviderResponse::tool_use(
                 "",
-                vec![ToolCall::new("c3", "bash", json!({"command": "echo step3"}))],
+                vec![ToolCall::new(
+                    "c3",
+                    "bash",
+                    json!({"command": "echo step3"}),
+                )],
                 12,
                 2,
             ),
@@ -567,7 +581,13 @@ fn receipts_handle_elides_large_output_and_read_handle_recovers_it() {
     let mut sink = CollectingSink::default();
     let result = run_builtin_loop(
         &engine,
-        request(&engine, &profile, ctx, grant, "dump a large receipt, then recover it"),
+        request(
+            &engine,
+            &profile,
+            ctx,
+            grant,
+            "dump a large receipt, then recover it",
+        ),
         &provider,
         &mut sink,
     )
@@ -586,7 +606,10 @@ fn receipts_handle_elides_large_output_and_read_handle_recovers_it() {
             morpheus_runtime::providers::ContentBlock::ToolResult { content, .. } if content == &big
         )
     });
-    assert!(inline_on_turn_2, "fresh 4000-byte receipt must remain inline on turn 2");
+    assert!(
+        inline_on_turn_2,
+        "fresh 4000-byte receipt must remain inline on turn 2"
+    );
 
     // Once two newer logical turns arrive, the older 4000-byte receipt is
     // folded into a handle stub before turn 4.
@@ -619,11 +642,7 @@ fn receipts_handle_elides_large_output_and_read_handle_recovers_it() {
     );
     assert!(recovered, "read_handle must return the original bytes");
 
-    let ledger_elisions: usize = result
-        .ledger_rows
-        .iter()
-        .map(|row| row.elided.len())
-        .sum();
+    let ledger_elisions: usize = result.ledger_rows.iter().map(|row| row.elided.len()).sum();
     assert_eq!(ledger_elisions, 1);
     assert!(engine
         .read_handle(&expected_handle)
@@ -747,10 +766,8 @@ fn barricaded_role_refuses_prose_and_accepts_a_clean_json_verdict() {
         ctx.request_id = "req_builtin_json".into();
         ctx
     };
-    let structured = ScriptedProvider::new(
-        "scripted",
-        vec![ProviderResponse::final_text(clean, 10, 8)],
-    );
+    let structured =
+        ScriptedProvider::new("scripted", vec![ProviderResponse::final_text(clean, 10, 8)]);
     let mut sink = CollectingSink::default();
     let result = run_builtin_loop(
         &engine,

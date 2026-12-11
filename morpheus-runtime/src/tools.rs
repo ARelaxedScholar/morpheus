@@ -24,8 +24,8 @@ use crate::mcp::McpManager;
 use crate::memory::MemoryStore;
 use crate::plugins::{active_plugin_tools, invoke_plugin_json, PluginManifest};
 use crate::profiles::{TOOLSETS, WORKSPACES};
-use crate::skills::SkillRegistry;
 use crate::providers::{detect_image_media_type, ImagePart, MAX_IMAGE_ATTACHMENT_BYTES};
+use crate::skills::SkillRegistry;
 use morpheus_core::{FreehandMode, Grant, MarkState, PolicyAxes, ReceiptsMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -79,11 +79,7 @@ pub struct ToolDefinition {
 }
 
 impl ToolDefinition {
-    pub fn builtin(
-        name: &'static str,
-        description: &'static str,
-        parameters: Value,
-    ) -> Self {
+    pub fn builtin(name: &'static str, description: &'static str, parameters: Value) -> Self {
         Self {
             name: Cow::Borrowed(name),
             description: Cow::Borrowed(description),
@@ -455,7 +451,10 @@ pub fn active_tools_with_extensions(
         tools.push(read_handle_tool());
     }
     for manifest in active_plugin_tools(plugins, grant, policy) {
-        if !tools.iter().any(|existing| existing.name.as_ref() == manifest.name) {
+        if !tools
+            .iter()
+            .any(|existing| existing.name.as_ref() == manifest.name)
+        {
             tools.push(ToolDefinition::from_plugin(manifest));
         }
     }
@@ -647,10 +646,7 @@ impl<'a> ToolExecutor<'a> {
     }
 
     /// Attach a loader that discovers skills on first use.
-    pub fn with_skills_lazy(
-        mut self,
-        load: impl Fn() -> SkillRegistry + Send + Sync + 'a,
-    ) -> Self {
+    pub fn with_skills_lazy(mut self, load: impl Fn() -> SkillRegistry + Send + Sync + 'a) -> Self {
         self.skills = Some(Box::new(load));
         self
     }
@@ -717,16 +713,11 @@ impl<'a> ToolExecutor<'a> {
                 .map(|(c, e)| (c, e, Vec::new())),
             "read_handle" => self.read_handle(&call.input),
             other => {
-                if let Some(manifest) = self
-                    .plugin_tools
-                    .iter()
-                    .find(|m| m.name == other)
-                {
+                if let Some(manifest) = self.plugin_tools.iter().find(|m| m.name == other) {
                     self.execute_plugin_tool(manifest, &call.input)
                 } else if let Some(mcp) = self.mcp.as_ref().filter(|mcp| mcp.handles(other)) {
-                    mcp.call_tool(other, call.input.clone()).map(|result| {
-                        (result.content, result.is_error, result.images)
-                    })
+                    mcp.call_tool(other, call.input.clone())
+                        .map(|result| (result.content, result.is_error, result.images))
                 } else {
                     Err(RuntimeError::Tool(format!("unknown tool {other:?}")))
                 }
@@ -1321,9 +1312,10 @@ impl<'a> ToolExecutor<'a> {
     }
 
     fn list_skills(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
-        let load = self.skills.as_ref().ok_or_else(|| {
-            RuntimeError::Tool("skills are not configured for this run".into())
-        })?;
+        let load = self
+            .skills
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Tool("skills are not configured for this run".into()))?;
         let registry = load();
         let query = input.get("query").and_then(Value::as_str).unwrap_or("");
         let lines = registry.catalog(query);
@@ -1347,9 +1339,10 @@ impl<'a> ToolExecutor<'a> {
     }
 
     fn load_skill(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
-        let load = self.skills.as_ref().ok_or_else(|| {
-            RuntimeError::Tool("skills are not configured for this run".into())
-        })?;
+        let load = self
+            .skills
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Tool("skills are not configured for this run".into()))?;
         let registry = load();
         let name = required_str(input, "name")?;
         let skill = registry.get(name).ok_or_else(|| {
@@ -2034,7 +2027,14 @@ mod tests {
         );
         assert_eq!(
             tool_names(&tools),
-            vec!["read", "search", "write", "edit", "bash", "edelweiss_verify"]
+            vec![
+                "read",
+                "search",
+                "write",
+                "edit",
+                "bash",
+                "edelweiss_verify"
+            ]
         );
         assert!(tools.iter().all(|tool| !tool.parameters.is_null()));
     }
@@ -2059,7 +2059,6 @@ mod tests {
         assert_eq!(tool_names(&tools), vec!["edelweiss_verify"]);
     }
 
-
     #[test]
     fn skills_tools_list_and_load_a_foreign_harness_skill() {
         let root = crate::test_support::temp_dir("tools-skills");
@@ -2076,14 +2075,16 @@ mod tests {
 
         let memory = MemoryStore::open(&workspace).unwrap();
         let tools = active_tools(
-            grant(crate::profiles::toolset_mask(&["skills".into()]).unwrap(), 10),
+            grant(
+                crate::profiles::toolset_mask(&["skills".into()]).unwrap(),
+                10,
+            ),
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
         );
         assert!(tool_names(&tools).contains(&"list_skills".to_string()));
         assert!(tool_names(&tools).contains(&"load_skill".to_string()));
-        let executor = ToolExecutor::new(&workspace, &memory, tools).with_skills(
-            SkillRegistry::discover(Some(&workspace), Some(&home)),
-        );
+        let executor = ToolExecutor::new(&workspace, &memory, tools)
+            .with_skills(SkillRegistry::discover(Some(&workspace), Some(&home)));
 
         let listed = executor.execute(&ToolCall::new(
             "s1",
@@ -2101,11 +2102,7 @@ mod tests {
         assert!(!loaded.is_error, "{}", loaded.content);
         assert!(loaded.content.contains("Use the foreign kit."));
 
-        let missing = executor.execute(&ToolCall::new(
-            "s3",
-            "load_skill",
-            json!({"name": "nope"}),
-        ));
+        let missing = executor.execute(&ToolCall::new("s3", "load_skill", json!({"name": "nope"})));
         assert!(missing.is_error);
         assert!(missing.content.contains("unknown skill"));
 
@@ -2129,7 +2126,10 @@ mod tests {
         .unwrap();
         let memory = MemoryStore::open(&workspace).unwrap();
         let tools = active_tools(
-            grant(crate::profiles::toolset_mask(&["skills".into()]).unwrap(), 10),
+            grant(
+                crate::profiles::toolset_mask(&["skills".into()]).unwrap(),
+                10,
+            ),
             axes(FreehandMode::Off, 0, ReceiptsMode::Full),
         );
 
@@ -2141,7 +2141,11 @@ mod tests {
             seen.fetch_add(1, Ordering::SeqCst);
             SkillRegistry::discover(Some(&load_workspace), Some(&load_home))
         });
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "building a turn must not scan");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "building a turn must not scan"
+        );
 
         let listed = executor.execute(&ToolCall::new(
             "s1",
@@ -2468,7 +2472,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[cfg(unix)]
     #[test]
     fn dangling_symlink_cannot_write_outside_the_workspace() {
@@ -2488,7 +2491,11 @@ mod tests {
             "write",
             json!({"path": "dangling", "content": "pwned"}),
         ));
-        assert!(out.is_error, "dangling symlink write must fail: {}", out.content);
+        assert!(
+            out.is_error,
+            "dangling symlink write must fail: {}",
+            out.content
+        );
         assert!(!target.exists(), "no file may be created outside the root");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2514,20 +2521,27 @@ mod tests {
             "read",
             json!({"path": "escape_link/secret.txt"}),
         ));
-        assert!(read_out.is_error, "symlink read escape should fail: {}", read_out.content);
+        assert!(
+            read_out.is_error,
+            "symlink read escape should fail: {}",
+            read_out.content
+        );
 
         let write_out = executor.execute(&ToolCall::new(
             "s2",
             "write",
             json!({"path": "escape_link/pwn.txt", "content": "nope"}),
         ));
-        assert!(write_out.is_error, "symlink write escape should fail: {}", write_out.content);
+        assert!(
+            write_out.is_error,
+            "symlink write escape should fail: {}",
+            write_out.content
+        );
         assert!(!outside.join("pwn.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
     }
-
 
     #[test]
     fn oversized_files_are_refused_before_loading_them() {
@@ -2542,11 +2556,7 @@ mod tests {
             axes(FreehandMode::Off, 0b11, ReceiptsMode::Full),
         );
         let executor = ToolExecutor::new(&dir, &memory, tools);
-        let out = executor.execute(&ToolCall::new(
-            "r1",
-            "read",
-            json!({"path": "huge.bin"}),
-        ));
+        let out = executor.execute(&ToolCall::new("r1", "read", json!({"path": "huge.bin"})));
         assert!(out.is_error, "oversized read must fail closed");
         assert!(out.content.contains("capped"), "{}", out.content);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2585,7 +2595,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("ignored_dir")).unwrap();
         std::fs::write(dir.join(".gitignore"), "ignored_dir/\n*.log\n!keep.log\n").unwrap();
-        std::fs::write(dir.join("src/main.rs"), "fn hello() { println!(\"Morpheus\"); }\n").unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "fn hello() { println!(\"Morpheus\"); }\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("src/notes.md"), "morpheus lowercase match\n").unwrap();
         std::fs::write(dir.join("debug.log"), "Morpheus ignored log\n").unwrap();
         std::fs::write(dir.join("keep.log"), "Morpheus negated keep\n").unwrap();
@@ -2689,8 +2703,16 @@ mod tests {
             json!({"role": "implementer", "task": "do fast work"}),
         ));
         assert!(!outcome.is_error, "{}", outcome.content);
-        assert!(outcome.content.contains("mode=in-process"), "{}", outcome.content);
-        assert!(outcome.content.contains("completed in-process"), "{}", outcome.content);
+        assert!(
+            outcome.content.contains("mode=in-process"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            outcome.content.contains("completed in-process"),
+            "{}",
+            outcome.content
+        );
 
         // Nested in-process dispatch must be refused cleanly via RAII guard.
         {

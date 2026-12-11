@@ -153,19 +153,22 @@ fn status_reports_workspace_harnesses_profiles_and_chain() {
     let value = json_of(&output);
     assert_eq!(value["status"], "ok");
     let tab = value["tab"].as_str().unwrap_or_default();
-    assert_ne!(tab, "main", "a fresh workspace must not resume the shared main tab");
-    assert!(tab.starts_with("morpheus-cli-status-"), "unexpected tab {tab}");
-    assert!(value["workspace"].as_str().unwrap().contains("morpheus-cli-status"));
+    assert_ne!(
+        tab, "main",
+        "a fresh workspace must not resume the shared main tab"
+    );
+    assert!(
+        tab.starts_with("morpheus-cli-status-"),
+        "unexpected tab {tab}"
+    );
+    assert!(value["workspace"]
+        .as_str()
+        .unwrap()
+        .contains("morpheus-cli-status"));
     assert_eq!(value["profiles"].as_array().unwrap().len(), 5);
     let harnesses = value["harnesses"].as_array().unwrap();
     for name in [
-        "reasonix",
-        "morpheus",
-        "claude",
-        "codex",
-        "agy",
-        "pi",
-        "opencode",
+        "reasonix", "morpheus", "claude", "codex", "agy", "pi", "opencode",
     ] {
         assert!(
             harnesses.iter().any(|harness| harness["name"] == name),
@@ -173,7 +176,9 @@ fn status_reports_workspace_harnesses_profiles_and_chain() {
         );
     }
     // Built-in manifests must appear without a second hardcoded list.
-    assert!(harnesses.iter().any(|harness| harness["name"] == "qwen-code"));
+    assert!(harnesses
+        .iter()
+        .any(|harness| harness["name"] == "qwen-code"));
     let builtin = value["harnesses"]
         .as_array()
         .unwrap()
@@ -327,10 +332,7 @@ fn builtin_dry_run_collapses_to_bash_when_freehand_is_on() {
     assert_eq!(on["status"], "preview");
     assert_eq!(on["mode"], "builtin_loop");
     assert_eq!(on["harness"], "morpheus");
-    assert_eq!(
-        on["tools"],
-        serde_json::json!(["bash", "edelweiss_verify"])
-    );
+    assert_eq!(on["tools"], serde_json::json!(["bash", "edelweiss_verify"]));
     assert_eq!(on["tools_count"], 2);
     assert_eq!(on["request"]["tools"].as_array().unwrap().len(), 2);
     // The A2 collapse is a real prefix reduction, not a renamed tool list.
@@ -1221,7 +1223,10 @@ fn cards_require_a_mark_and_search_after_rebuild() {
             "Durable body about ownership and borrowing.",
         ],
     );
-    assert!(!rejected.status.success(), "an invented mark ref must not promote");
+    assert!(
+        !rejected.status.success(),
+        "an invented mark ref must not promote"
+    );
     assert!(std::fs::read_dir(profile_state_dir(&dir).join("cards"))
         .unwrap()
         .next()
@@ -1250,7 +1255,11 @@ fn cards_require_a_mark_and_search_after_rebuild() {
 
     let auto = run_json(&dir, &["cards", "list"]);
     let auto_cards = json_of(&auto)["cards"].as_array().unwrap().clone();
-    assert_eq!(auto_cards.len(), 1, "verify should promote a card automatically");
+    assert_eq!(
+        auto_cards.len(),
+        1,
+        "verify should promote a card automatically"
+    );
     assert!(auto_cards[0]["slug"]
         .as_str()
         .unwrap()
@@ -1386,7 +1395,9 @@ fn pane_runs_a_scripted_session_under_the_same_chrome() {
     );
     let text = stdout(&output);
     // One calm status line that carries the whole pane state.
-    assert!(text.contains("morpheus · implementer · reasonix · deepseek-v4.1-pro · fuel 200 · Pending"));
+    assert!(
+        text.contains("morpheus · implementer · reasonix · deepseek-v4.1-pro · fuel 200 · Pending")
+    );
     // The old ribbon and per-turn output banner are gone.
     assert!(!text.contains("[MORPHEUS] implementer"));
     assert!(!text.contains("── output · "));
@@ -1404,10 +1415,7 @@ fn learn_stores_an_operator_note_without_a_mark_or_model() {
     let dir = temp_dir("learn-note");
     assert!(run(&dir, &["init"]).status.success());
 
-    let learned = run_json(
-        &dir,
-        &["learn", "the", "flaky", "test", "is", "TestFoo"],
-    );
+    let learned = run_json(&dir, &["learn", "the", "flaky", "test", "is", "TestFoo"]);
     assert!(learned.status.success(), "{}", stdout(&learned));
     let value = json_of(&learned);
     assert_eq!(value["status"], "learned");
@@ -1432,7 +1440,13 @@ fn learn_stores_an_operator_note_without_a_mark_or_model() {
     let again = run_json(&dir, &["learn", "the", "flaky", "test", "is", "TestFoo"]);
     assert!(again.status.success(), "{}", stdout(&again));
     assert_eq!(json_of(&again)["card"]["slug"], value["card"]["slug"]);
-    assert_eq!(json_of(&run_json(&dir, &["cards", "list"]))["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        json_of(&run_json(&dir, &["cards", "list"]))["cards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -1554,7 +1568,11 @@ fn pane_unlearn_lists_slugs_then_forgets_one() {
 
     let removed = run_with_stdin(&dir, &["pane"], &format!("/unlearn {slug}\n/quit\n"));
     assert!(removed.status.success(), "{}", stdout(&removed));
-    assert!(stdout(&removed).contains("forgotten"), "{}", stdout(&removed));
+    assert!(
+        stdout(&removed).contains("forgotten"),
+        "{}",
+        stdout(&removed)
+    );
     assert!(json_of(&run_json(&dir, &["cards", "list"]))["cards"]
         .as_array()
         .unwrap()
@@ -1607,7 +1625,11 @@ fn status_and_unlearn_listing_survive_a_corrupt_card() {
         .as_str()
         .unwrap()
         .to_string();
-    std::fs::write(profile_state_dir(&dir).join("cards/broken.md"), b"not a card\n").unwrap();
+    std::fs::write(
+        profile_state_dir(&dir).join("cards/broken.md"),
+        b"not a card\n",
+    )
+    .unwrap();
 
     // `status` is the diagnostic command; one bad card file must not hide it.
     let status = run_json(&dir, &["status"]);
@@ -1883,12 +1905,10 @@ fn unpinned_cli_uses_isolated_default_profile_state() {
     assert!(status.status.success(), "{}", stdout(&status));
     let status = json_of(&status);
     assert_eq!(status["profile"], "default");
-    assert!(
-        status["state_dir"]
-            .as_str()
-            .unwrap()
-            .ends_with("morpheus/profiles/default")
-    );
+    assert!(status["state_dir"]
+        .as_str()
+        .unwrap()
+        .ends_with("morpheus/profiles/default"));
 }
 
 #[test]
@@ -2277,11 +2297,17 @@ fn secrets_set_list_and_remove_never_print_the_value() {
         &format!("{secret}\n"),
     );
     assert!(added.status.success(), "{}", stdout(&added));
-    assert!(!stdout(&added).contains(secret), "set output leaked the key");
+    assert!(
+        !stdout(&added).contains(secret),
+        "set output leaked the key"
+    );
 
     let listed = run_json(&dir, &["secrets", "list"]);
     assert!(listed.status.success(), "{}", stdout(&listed));
-    assert!(!stdout(&listed).contains(secret), "list output leaked the key");
+    assert!(
+        !stdout(&listed).contains(secret),
+        "list output leaked the key"
+    );
     let value = json_of(&listed);
     assert!(value["keys"]
         .as_array()
@@ -2366,7 +2392,9 @@ barricade = false
         .as_array()
         .unwrap()
         .iter()
-        .any(|path| path.as_str().is_some_and(|path| path.contains("workspace-trust"))));
+        .any(|path| path
+            .as_str()
+            .is_some_and(|path| path.contains("workspace-trust"))));
 
     let revoked = run_json(&dir, &["trust", "--revoke"]);
     assert_eq!(json_of(&revoked)["changed"], true);
@@ -2601,7 +2629,14 @@ for line in sys.stdin:
     let called = base(&dir)
         .env("HOME", &home)
         .arg("--json")
-        .args(["mcp", "call", "fixture", "echo", "--args", r#"{"text":"world"}"#])
+        .args([
+            "mcp",
+            "call",
+            "fixture",
+            "echo",
+            "--args",
+            r#"{"text":"world"}"#,
+        ])
         .output()
         .expect("spawn morpheus");
     assert!(called.status.success(), "{}", stdout(&called));

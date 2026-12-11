@@ -47,9 +47,7 @@ impl SecretStore {
         let file: SecretsFile = toml::from_str(&text).map_err(|error| {
             RuntimeError::InvalidProfile(format!("secrets: {}: {error}", path.display()))
         })?;
-        Ok(Self {
-            values: file.keys,
-        })
+        Ok(Self { values: file.keys })
     }
 
     pub fn get(&self, env: &str) -> Option<&str> {
@@ -301,7 +299,10 @@ mod tests {
         symlink(&victim, &link).unwrap();
         let mut store = SecretStore::default();
         store.set("API_KEY", "value").unwrap();
-        assert!(store.save_to(&link).is_err(), "symlink write must fail closed");
+        assert!(
+            store.save_to(&link).is_err(),
+            "symlink write must fail closed"
+        );
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
         let _ = std::fs::remove_dir_all(dir);
     }

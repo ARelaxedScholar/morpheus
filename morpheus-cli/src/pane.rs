@@ -65,11 +65,7 @@ pub fn run(
 
     loop {
         if !app.json && std::io::stdout().is_terminal() {
-            print!(
-                "{} {} ",
-                app.theme.teal("morpheus"),
-                app.theme.dim("›")
-            );
+            print!("{} {} ", app.theme.teal("morpheus"), app.theme.dim("›"));
             let _ = std::io::stdout().flush();
         }
 
@@ -135,7 +131,11 @@ fn handle_slash(
         }
         "role" => {
             let Some(role) = rest.first() else {
-                return say(app, "usage: /role <role>", json!({"pane": "usage", "command": "role"}));
+                return say(
+                    app,
+                    "usage: /role <role>",
+                    json!({"pane": "usage", "command": "role"}),
+                );
             };
             let profile = engine.profile(role)?;
             state.role = profile.role.clone();
@@ -175,26 +175,27 @@ fn handle_slash(
         }
         "swap" => {
             let Some(target) = rest.first() else {
-                return say(app, "usage: /swap <harness>", json!({"pane": "usage", "command": "swap"}));
+                return say(
+                    app,
+                    "usage: /swap <harness>",
+                    json!({"pane": "usage", "command": "swap"}),
+                );
             };
             adapter_for(target)?;
             let handles = recent_handles(engine)?;
             let intent = state.last_prompt.clone().unwrap_or_else(|| {
-                format!("Continue role {} under Morpheus after the swap.", state.role)
+                format!(
+                    "Continue role {} under Morpheus after the swap.",
+                    state.role
+                )
             });
             let recent = state
                 .last_prompt
                 .clone()
                 .map(|prompt| vec![HandoffMessage::new("user", prompt)])
                 .unwrap_or_default();
-            let packet = commands::handoff_packet(
-                engine,
-                &state.harness,
-                target,
-                &intent,
-                handles,
-                recent,
-            )?;
+            let packet =
+                commands::handoff_packet(engine, &state.harness, target, &intent, handles, recent)?;
             commands::render_handoff(app, &packet)?;
             state.resumed_context = Some(packet.render_prompt_block(None));
             state.harness = (*target).to_string();
@@ -259,7 +260,12 @@ fn handle_slash(
             } else {
                 CardsCmd::Search { query }
             };
-            commands::dispatch(app, Some(Command::Cards { action: Some(action) }))?;
+            commands::dispatch(
+                app,
+                Some(Command::Cards {
+                    action: Some(action),
+                }),
+            )?;
         }
         "learn" => {
             let request = crate::learn::LearnRequest::parse(&rest);
@@ -317,7 +323,8 @@ fn handle_slash(
                         body.push_str("\n\n/unlearn <slug>  ·  /unlearn last");
                         body
                     };
-                    return say(app, &body, json!({"pane": "unlearn", "cards": cards})).map(|_| true);
+                    return say(app, &body, json!({"pane": "unlearn", "cards": cards}))
+                        .map(|_| true);
                 }
                 ["last"] => crate::unlearn::UnlearnTarget::Last,
                 words => crate::unlearn::UnlearnTarget::Reference(words.join(" ")),
@@ -523,7 +530,9 @@ fn marks(app: &App, engine: &MorpheusEngine) -> Result<(), CliError> {
         .collect();
 
     let human = if rows.is_empty() {
-        app.theme.dim("no marks or verification failures on this tab yet").to_string()
+        app.theme
+            .dim("no marks or verification failures on this tab yet")
+            .to_string()
     } else {
         theme::render_table(&app.theme, &["SEQ", "KIND", "DETAIL"], &rows)
     };
@@ -542,19 +551,34 @@ fn help(app: &App) -> Result<(), CliError> {
         ("/status", "unified dashboard"),
         ("/profiles", "role table"),
         ("/role <role>", "switch role and its default harness"),
-        ("/harness <name>", "switch harness (morpheus/builtin is in-process)"),
-        ("/swap <harness>", "seal a handoff packet and switch harness"),
+        (
+            "/harness <name>",
+            "switch harness (morpheus/builtin is in-process)",
+        ),
+        (
+            "/swap <harness>",
+            "seal a handoff packet and switch harness",
+        ),
         ("/ledger [n]", "most recent ledger rows"),
         ("/provider <name>", "BYOK provider for the built-in loop"),
         ("/base-url <url>", "provider base URL override"),
         ("/cards [query]", "list or search Mark-promoted cards"),
         ("/learn <text>", "remember a note; mark=REF cards a Mark"),
-        ("/unlearn [slug|last]", "forget a card; the ledger Mark stays"),
+        (
+            "/unlearn [slug|last]",
+            "forget a card; the ledger Mark stays",
+        ),
         ("/marks", "recent Mark and verification rows"),
-        ("/verify <crate> <lock>", "in-process Edelweiss verification"),
+        (
+            "/verify <crate> <lock>",
+            "in-process Edelweiss verification",
+        ),
         ("/dry-run", "toggle gate-and-preview"),
         ("/quit", "leave the pane"),
-        ("plain text", "dispatch through the active profile and adapter"),
+        (
+            "plain text",
+            "dispatch through the active profile and adapter",
+        ),
     ];
     let mut out = String::new();
     out.push_str(&app.theme.section("pane commands"));
@@ -583,10 +607,7 @@ fn say(app: &App, human: &str, value: serde_json::Value) -> Result<bool, CliErro
 
 fn report_error(app: &App, error: &CliError) {
     if app.json {
-        app.emit(
-            "",
-            json!({"pane": "error", "error": error.to_string()}),
-        );
+        app.emit("", json!({"pane": "error", "error": error.to_string()}));
     } else {
         eprintln!("{} {}", app.theme.red("error:"), error);
     }

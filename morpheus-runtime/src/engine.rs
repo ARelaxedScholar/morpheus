@@ -80,7 +80,13 @@ impl MorpheusEngine {
         host: impl Into<String>,
         tab: impl Into<String>,
     ) -> Result<Self> {
-        Self::open_inner(workspace.as_ref(), state_dir.as_ref(), None, host.into(), tab.into())
+        Self::open_inner(
+            workspace.as_ref(),
+            state_dir.as_ref(),
+            None,
+            host.into(),
+            tab.into(),
+        )
     }
 
     /// Open a workspace with an isolated memory-profile state root and active
@@ -139,10 +145,10 @@ impl MorpheusEngine {
             overlay_dirs.push(workspace.join(".morpheus").join("profiles"));
         }
         if state_dir != workspace {
-            let state_root = std::fs::canonicalize(&state_dir)
-                .unwrap_or_else(|_| state_dir.clone());
-            let workspace_root = std::fs::canonicalize(&workspace)
-                .unwrap_or_else(|_| workspace.clone());
+            let state_root =
+                std::fs::canonicalize(&state_dir).unwrap_or_else(|_| state_dir.clone());
+            let workspace_root =
+                std::fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
             if workspace_trusted || !state_root.starts_with(&workspace_root) {
                 overlay_dirs.push(state_dir.join(".morpheus").join("profiles"));
             }
@@ -158,8 +164,7 @@ impl MorpheusEngine {
                 }
             }
         }
-        let plugins =
-            discover_plugins_for_profile(&workspace, &state_dir, profile_name.as_deref());
+        let plugins = discover_plugins_for_profile(&workspace, &state_dir, profile_name.as_deref());
         Ok(Self {
             workspace,
             state_dir,
@@ -179,8 +184,7 @@ impl MorpheusEngine {
 
     pub fn set_profile_name(&mut self, name: impl Into<String>) {
         let name = name.into();
-        self.plugins =
-            discover_plugins_for_profile(&self.workspace, &self.state_dir, Some(&name));
+        self.plugins = discover_plugins_for_profile(&self.workspace, &self.state_dir, Some(&name));
         self.profile_name = Some(name);
     }
 
@@ -229,7 +233,8 @@ impl MorpheusEngine {
                 return block.clone();
             }
         }
-        let block = crate::instructions::render_project_instructions_block(&self.workspace, trusted);
+        let block =
+            crate::instructions::render_project_instructions_block(&self.workspace, trusted);
         *guard = Some((trusted, block.clone()));
         block
     }
@@ -501,9 +506,7 @@ impl MorpheusEngine {
             .memory
             .render_context_block(self.workspace(), prompt, 5, 1_400)
         {
-            Ok((block, cards)) if !block.is_empty() => {
-                (format!("{block}\n\n{prompt}"), cards)
-            }
+            Ok((block, cards)) if !block.is_empty() => (format!("{block}\n\n{prompt}"), cards),
             _ => (prompt.to_string(), Vec::new()),
         }
     }
@@ -675,7 +678,8 @@ impl MorpheusEngine {
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or(text);
-        self.memory.write_note(self.workspace(), summary, text, "operator")
+        self.memory
+            .write_note(self.workspace(), summary, text, "operator")
     }
 
     /// Turn one Marked ledger row into a card. `distilled` is optional model
@@ -1049,16 +1053,39 @@ enum = ["bus", "transformer", "breaker"]
 
         let ctx = engine.context_for_role("req_h", "hashmal").unwrap();
         let grant = engine
-            .grant_for_role(engine.operator_grant(), "hashmal", ModelTier::Frontier, 0b111)
+            .grant_for_role(
+                engine.operator_grant(),
+                "hashmal",
+                ModelTier::Frontier,
+                0b111,
+            )
             .unwrap();
         let tools = active_tools_with_plugins(grant, ctx.policy, engine.plugins());
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-        assert!(names.contains(&"assert_node"), "expected plugin tool: {names:?}");
-        assert!(names.contains(&"read_handle"), "expected read_handle: {names:?}");
-        assert!(!names.contains(&"bash"), "hashmal role must not expose bash: {names:?}");
-        assert!(!names.contains(&"read"), "hashmal role must not expose read: {names:?}");
-        assert!(!names.contains(&"write"), "hashmal role must not expose write: {names:?}");
-        assert!(!names.contains(&"edit"), "hashmal role must not expose edit: {names:?}");
+        assert!(
+            names.contains(&"assert_node"),
+            "expected plugin tool: {names:?}"
+        );
+        assert!(
+            names.contains(&"read_handle"),
+            "expected read_handle: {names:?}"
+        );
+        assert!(
+            !names.contains(&"bash"),
+            "hashmal role must not expose bash: {names:?}"
+        );
+        assert!(
+            !names.contains(&"read"),
+            "hashmal role must not expose read: {names:?}"
+        );
+        assert!(
+            !names.contains(&"write"),
+            "hashmal role must not expose write: {names:?}"
+        );
+        assert!(
+            !names.contains(&"edit"),
+            "hashmal role must not expose edit: {names:?}"
+        );
 
         let assert_node = tools.iter().find(|t| t.name == "assert_node").unwrap();
         let oa = assert_node.to_openai();

@@ -66,7 +66,11 @@ fn status_once(dir: &Path) -> u64 {
         .output()
         .expect("spawn status");
     let elapsed = started.elapsed().as_millis() as u64;
-    assert!(output.status.success(), "status failed: {}", stderr(&output));
+    assert!(
+        output.status.success(),
+        "status failed: {}",
+        stderr(&output)
+    );
     elapsed
 }
 
@@ -245,7 +249,11 @@ fn marked_workspace(label: &str) -> PathBuf {
         ])
         .output()
         .expect("verify");
-    assert!(output.status.success(), "verify failed: {}", stderr(&output));
+    assert!(
+        output.status.success(),
+        "verify failed: {}",
+        stderr(&output)
+    );
     dir
 }
 
@@ -278,7 +286,11 @@ fn learn_model_once(dir: &Path, base_url: &str) -> u64 {
         .output()
         .expect("spawn model learn");
     let elapsed = started.elapsed().as_millis() as u64;
-    assert!(output.status.success(), "model learn failed: {}", stderr(&output));
+    assert!(
+        output.status.success(),
+        "model learn failed: {}",
+        stderr(&output)
+    );
     elapsed
 }
 
@@ -377,7 +389,9 @@ fn lightspeed_report() {
             "turn total {}ms",
             report["turn_total_ms"]
         );
-        let learn_ms = report["learn_deterministic_ms"].as_u64().unwrap_or(u64::MAX);
+        let learn_ms = report["learn_deterministic_ms"]
+            .as_u64()
+            .unwrap_or(u64::MAX);
         assert!(learn_ms < 500, "deterministic learn {learn_ms}ms");
         if let Some(rss) = report["peak_rss_kb"].as_u64() {
             assert!(rss < 150_000, "peak RSS {rss} KiB");

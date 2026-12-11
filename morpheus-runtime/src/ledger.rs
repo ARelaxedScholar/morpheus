@@ -501,18 +501,17 @@ impl SightLedger {
                     continue;
                 }
                 // Fast byte prefilter before JSON parsing: only mark rows carry these kinds.
-                let is_mark_candidate = trimmed
-                    .windows(12)
-                    .any(|w| w == b"MarkRecorded")
-                    || trimmed
-                        .windows(18)
-                        .any(|w| w == b"VerificationFailed");
+                let is_mark_candidate = trimmed.windows(12).any(|w| w == b"MarkRecorded")
+                    || trimmed.windows(18).any(|w| w == b"VerificationFailed");
                 if !is_mark_candidate {
                     continue;
                 }
                 if let Ok(line_str) = std::str::from_utf8(trimmed) {
                     if let Ok(row) = serde_json::from_str::<LedgerRow>(line_str) {
-                        if matches!(row.kind, RowKind::MarkRecorded | RowKind::VerificationFailed) {
+                        if matches!(
+                            row.kind,
+                            RowKind::MarkRecorded | RowKind::VerificationFailed
+                        ) {
                             return Ok(Some(row.kind));
                         }
                     }
@@ -551,9 +550,8 @@ impl SightLedger {
             if trimmed.is_empty() {
                 continue;
             }
-            let row: LedgerRow = serde_json::from_str(trimmed).map_err(|e| {
-                RuntimeError::Ledger(format!("invalid row at line {line_no}: {e}"))
-            })?;
+            let row: LedgerRow = serde_json::from_str(trimmed)
+                .map_err(|e| RuntimeError::Ledger(format!("invalid row at line {line_no}: {e}")))?;
             rows.push(row);
         }
         Ok(rows)
@@ -588,7 +586,8 @@ impl SightLedger {
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut prev = GENESIS_SHA256.to_string();
         let mut count = 0u64;
-        let mut recent: VecDeque<(u64, RowKind)> = VecDeque::with_capacity(tail_limit.saturating_add(1));
+        let mut recent: VecDeque<(u64, RowKind)> =
+            VecDeque::with_capacity(tail_limit.saturating_add(1));
         let mut line = String::new();
         let mut line_no = 0usize;
         loop {
@@ -602,9 +601,8 @@ impl SightLedger {
             if trimmed.is_empty() {
                 continue;
             }
-            let mut row: LedgerRow = serde_json::from_str(trimmed).map_err(|e| {
-                RuntimeError::Ledger(format!("invalid row at line {line_no}: {e}"))
-            })?;
+            let mut row: LedgerRow = serde_json::from_str(trimmed)
+                .map_err(|e| RuntimeError::Ledger(format!("invalid row at line {line_no}: {e}")))?;
             count += 1;
             if row.seq != count {
                 return Err(RuntimeError::ChainBroken {
@@ -878,7 +876,11 @@ mod tests {
         // Write a mark row followed by > 16 KiB of non-mark rows so the
         // backward tail scanner must grow its window past TAIL_WINDOW_BYTES.
         ledger
-            .append(LedgerRow::verification_failed("req_0", "checker", "initial failure"))
+            .append(LedgerRow::verification_failed(
+                "req_0",
+                "checker",
+                "initial failure",
+            ))
             .unwrap();
         for i in 1..=30u64 {
             ledger

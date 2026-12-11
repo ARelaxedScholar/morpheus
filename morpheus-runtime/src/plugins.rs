@@ -163,7 +163,8 @@ fn discover_plugins_in(
         }
     }
     if state_dir != workspace_dir {
-        let state_root = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+        let state_root =
+            std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
         let workspace_root =
             std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
         // A profile state dir outside the workspace is operator-owned; one
@@ -287,13 +288,12 @@ fn run_plugin(manifest: &PluginManifest, input: &Value, cwd: &Path) -> Result<Pl
             command.env_remove(&key);
         }
     }
-    let mut child = command.spawn()
-        .map_err(|error| {
-            RuntimeError::Tool(format!(
-                "spawn plugin {:?} ({}): {error}",
-                manifest.name, manifest.command
-            ))
-        })?;
+    let mut child = command.spawn().map_err(|error| {
+        RuntimeError::Tool(format!(
+            "spawn plugin {:?} ({}): {error}",
+            manifest.name, manifest.command
+        ))
+    })?;
 
     let mut stdin = child.stdin.take().ok_or_else(|| {
         RuntimeError::Tool(format!("plugin {:?} stdin unavailable", manifest.name))

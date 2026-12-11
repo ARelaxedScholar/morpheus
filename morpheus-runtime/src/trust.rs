@@ -161,7 +161,9 @@ mod tests {
         assert!(!is_workspace_trusted(&workspace));
         trust_workspace(&workspace).unwrap();
         assert!(is_workspace_trusted(&workspace));
-        assert!(trusted_workspaces().iter().any(|path| path == &canonical(&workspace)));
+        assert!(trusted_workspaces()
+            .iter()
+            .any(|path| path == &canonical(&workspace)));
         assert!(untrust_workspace(&workspace).unwrap());
         assert!(!is_workspace_trusted(&workspace));
         match previous {

@@ -1894,6 +1894,58 @@ fn raw_transcript_is_bounded_and_archives_into_one_marker() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 #[test]
+fn steer_lands_in_the_running_turn_instead_of_the_queue() {
+    let dir = std::env::temp_dir().join(format!("morpheus-steer-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state =
+        TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+    state.harness = "morpheus".into();
+
+    // A running built-in turn: the steer is handed to the loop's mailbox so the
+    // agent sees it before its next step, and it does *not* become a queued
+    // prompt (the queue only fires once the turn is over).
+    let (_tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    state.handle_slash("steer stop editing the parser");
+    assert_eq!(
+        state.take_steers(),
+        vec!["stop editing the parser".to_string()],
+        "the steer must reach the running loop's mailbox"
+    );
+    assert!(
+        state.queued_prompts.is_empty(),
+        "steering mid-turn must not wait for the turn to end"
+    );
+
+    // An external harness owns the whole turn, so there is no boundary to be
+    // steered at: the message is queued for the next turn and nothing is faked.
+    state.harness = "codex".into();
+    state.handle_slash("steer after the turn");
+    assert!(state.take_steers().is_empty());
+    assert_eq!(state.queued_prompts.len(), 1);
+
+    // Whatever the loop never reached is re-queued on the way out, never lost.
+    state.harness = "morpheus".into();
+    state.handle_slash("steer one more thing");
+    assert_eq!(state.steers().len(), 1);
+    state.requeue_steers();
+    assert_eq!(state.queued_prompts.len(), 2);
+    assert_eq!(state.queued_prompts[0].text, "one more thing");
+    assert!(state.take_steers().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn render_cache_keeps_the_tail_and_measures_evicted_entries() {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -1911,6 +1963,13 @@ fn render_cache_keeps_the_tail_and_measures_evicted_entries() {
     let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
     let mut state =
         TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+    // `TuiState::new` replays the active profile's tab ledger, so the transcript
+    // starts non-empty. Start from a clean slate: this test is about the render
+    // cache, not about what a previous session left behind.
+    state.entries.clear();
+    state.rendered_entries.clear();
+    state.rendered_entry_heights.clear();
+    state.transcript_bytes = 0;
     for index in 0..260 {
         state.push_entry(EntryKind::System {
             title: format!("note {index}"),
@@ -1918,12 +1977,14 @@ fn render_cache_keeps_the_tail_and_measures_evicted_entries() {
             tone: SystemTone::Accent,
         });
     }
+    let last = state.rendered_entries.len() - 1;
+    assert_eq!(last, 259);
     assert!(
         state.rendered_entries[0].is_none(),
         "old rendered lines are evicted from RAM"
     );
     assert!(
-        state.rendered_entries[259].is_some(),
+        state.rendered_entries[last].is_some(),
         "the recent tail stays rendered"
     );
 

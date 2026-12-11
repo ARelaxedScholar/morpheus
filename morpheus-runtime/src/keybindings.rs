@@ -188,9 +188,7 @@ impl Keymap {
             let chord = match parse_chord(&rule.key) {
                 Ok(chord) => chord,
                 Err(error) => {
-                    keymap
-                        .warnings
-                        .push(format!("rule {}: {error}", index + 1));
+                    keymap.warnings.push(format!("rule {}: {error}", index + 1));
                     continue;
                 }
             };
@@ -244,7 +242,9 @@ fn has_modifier(chord: &Chord) -> bool {
 fn is_function_key(key: &str) -> bool {
     key.len() > 1
         && key.starts_with('f')
-        && key[1..].parse::<u8>().is_ok_and(|number| (1..=12).contains(&number))
+        && key[1..]
+            .parse::<u8>()
+            .is_ok_and(|number| (1..=12).contains(&number))
 }
 
 pub fn user_keybindings_path() -> Option<PathBuf> {
@@ -271,11 +271,7 @@ pub fn load(workspace: impl AsRef<Path>) -> Result<KeymapLoad> {
     let workspace = workspace.as_ref();
     let ws_path = workspace_keybindings_path(workspace);
     let trusted = ws_path.is_file() && is_workspace_trusted(workspace);
-    load_from(
-        user_keybindings_path().as_deref(),
-        Some(&ws_path),
-        trusted,
-    )
+    load_from(user_keybindings_path().as_deref(), Some(&ws_path), trusted)
 }
 
 fn load_from(
@@ -479,9 +475,7 @@ impl WhenParser {
         if self.pos == start {
             return Err(format!("expected identifier at {}", self.pos));
         }
-        Ok(When::Ident(
-            self.chars[start..self.pos].iter().collect(),
-        ))
+        Ok(When::Ident(self.chars[start..self.pos].iter().collect()))
     }
 }
 
@@ -561,10 +555,7 @@ mod tests {
             when_source: None,
         });
         assert_eq!(
-            keymap.resolve(
-                &event("p", true, false, false, false),
-                &Context::default()
-            ),
+            keymap.resolve(&event("p", true, false, false, false), &Context::default()),
             Some("app.team")
         );
     }
@@ -576,7 +567,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(keymap.bindings.len(), 1);
-        assert!(keymap.warnings.iter().any(|warning| warning.contains("reserved")));
+        assert!(keymap
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("reserved")));
     }
 
     #[test]

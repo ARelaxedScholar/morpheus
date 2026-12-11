@@ -686,7 +686,8 @@ fn validate_base_url(base_url: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_local_url(url: &str) -> bool {    let has_boundary = |prefix: &str| {
+fn is_local_url(url: &str) -> bool {
+    let has_boundary = |prefix: &str| {
         url.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
     };
@@ -800,10 +801,7 @@ pub fn origin_from_url(raw: &str) -> Option<String> {
         ("http://", rest)
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
-    if authority.is_empty()
-        || authority.contains(char::is_whitespace)
-        || authority.contains('@')
-    {
+    if authority.is_empty() || authority.contains(char::is_whitespace) || authority.contains('@') {
         return None;
     }
     Some(format!("{scheme}{authority}"))
@@ -859,7 +857,11 @@ impl HttpProvider {
         self
     }
 
-    fn post_json_once(&self, endpoint: &str, body: &Value) -> std::result::Result<Value, HttpAttemptError> {
+    fn post_json_once(
+        &self,
+        endpoint: &str,
+        body: &Value,
+    ) -> std::result::Result<Value, HttpAttemptError> {
         let mut request = self
             .agent
             .post(endpoint)
@@ -1081,9 +1083,7 @@ impl Provider for HttpProvider {
             ProviderKind::OpenAiCompatible => {
                 parse_openai_stream_cancellable(reader, cancel, on_delta)
             }
-            ProviderKind::Anthropic => {
-                parse_anthropic_stream_cancellable(reader, cancel, on_delta)
-            }
+            ProviderKind::Anthropic => parse_anthropic_stream_cancellable(reader, cancel, on_delta),
         }
     }
 }
@@ -1302,9 +1302,8 @@ fn read_sse_events_cancellable<R: BufRead>(
         if is_cancelled(cancel) {
             return Err(RuntimeError::Cancelled);
         }
-        let line = line.map_err(|error| {
-            RuntimeError::Provider(format!("read streaming response: {error}"))
-        })?;
+        let line = line
+            .map_err(|error| RuntimeError::Provider(format!("read streaming response: {error}")))?;
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
             if !data.is_empty() {
@@ -1338,9 +1337,7 @@ fn read_sse_events_cancellable<R: BufRead>(
     Ok(())
 }
 
-fn tool_calls_from_stream(
-    tools: BTreeMap<usize, (String, String, String)>,
-) -> Vec<ToolCall> {
+fn tool_calls_from_stream(tools: BTreeMap<usize, (String, String, String)>) -> Vec<ToolCall> {
     tools
         .into_values()
         .filter(|(_, name, _)| !name.trim().is_empty())
@@ -1406,10 +1403,7 @@ fn parse_openai_stream_cancellable<R: BufRead>(
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
-                        let index = call
-                            .get("index")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as usize;
+                        let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                         let entry = tools.entry(index).or_default();
                         if let Some(id) = call.get("id").and_then(Value::as_str) {
                             if !id.is_empty() {
@@ -1533,9 +1527,7 @@ fn parse_anthropic_stream_cancellable<R: BufRead>(
                         }
                     }
                     Some("input_json_delta") => {
-                        if let Some(partial) =
-                            delta.get("partial_json").and_then(Value::as_str)
-                        {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
                             tools.entry(index).or_default().2.push_str(partial);
                         }
                     }
@@ -1543,8 +1535,7 @@ fn parse_anthropic_stream_cancellable<R: BufRead>(
                 }
             }
             "message_delta" => {
-                if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str)
-                {
+                if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
                     stop_reason = Some(reason.to_string());
                 }
                 output_tokens = value
@@ -1708,8 +1699,10 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
                     // messages instead of dropping ContentBlock::Text on the wire.
                     if pushed_tool {
                         if let Some(last) = pending_tool_results.last_mut() {
-                            if let Some(existing) =
-                                last.get("content").and_then(Value::as_str).map(str::to_string)
+                            if let Some(existing) = last
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
                             {
                                 let merged = if existing.is_empty() {
                                     extra_text
@@ -1777,10 +1770,7 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
     if let Some(last_msg) = messages.last_mut() {
         if let Some(blocks) = last_msg.get_mut("content").and_then(Value::as_array_mut) {
             if let Some(last_block) = blocks.last_mut().and_then(Value::as_object_mut) {
-                last_block.insert(
-                    "cache_control".into(),
-                    json!({"type": "ephemeral"}),
-                );
+                last_block.insert("cache_control".into(), json!({"type": "ephemeral"}));
             }
         }
     }
@@ -2104,10 +2094,19 @@ mod tests {
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
 
-        assert_eq!(detect_image_media_type(b"\x89PNG\r\n\x1a\nxxxx"), Some("image/png"));
-        assert_eq!(detect_image_media_type(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(
+            detect_image_media_type(b"\x89PNG\r\n\x1a\nxxxx"),
+            Some("image/png")
+        );
+        assert_eq!(
+            detect_image_media_type(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
         assert_eq!(detect_image_media_type(b"GIF89a..."), Some("image/gif"));
-        assert_eq!(detect_image_media_type(b"RIFF\x00\x00\x00\x00WEBP"), Some("image/webp"));
+        assert_eq!(
+            detect_image_media_type(b"RIFF\x00\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
         assert_eq!(detect_image_media_type(b"plain text"), None);
 
         let part = ImagePart::from_bytes("image/png", b"foo");
@@ -2172,7 +2171,11 @@ mod tests {
         ]);
         let body = anthropic_body(&req);
         let msgs = body["messages"].as_array().unwrap();
-        assert_eq!(msgs.len(), 3, "tool_result + image must merge into one user turn: {body}");
+        assert_eq!(
+            msgs.len(),
+            3,
+            "tool_result + image must merge into one user turn: {body}"
+        );
         for pair in msgs.windows(2) {
             assert_ne!(
                 pair[0]["role"], pair[1]["role"],
@@ -2192,7 +2195,6 @@ mod tests {
         assert!(!is_provider_secret_env("PATH"));
     }
 
-
     #[test]
     fn openai_sse_stream_accumulates_text_tools_and_usage() {
         let events = [
@@ -2209,10 +2211,9 @@ mod tests {
         raw.push_str("data: [DONE]\n\n");
 
         let mut deltas = String::new();
-        let response = parse_openai_stream(
-            std::io::Cursor::new(raw.as_bytes()),
-            &mut |delta| deltas.push_str(delta),
-        )
+        let response = parse_openai_stream(std::io::Cursor::new(raw.as_bytes()), &mut |delta| {
+            deltas.push_str(delta)
+        })
         .unwrap();
         assert_eq!(deltas, "Hello");
         assert_eq!(response.text, "Hello");
@@ -2227,13 +2228,34 @@ mod tests {
     #[test]
     fn anthropic_sse_stream_accumulates_text_and_tool_input() {
         let events = [
-            ("message_start", json!({"type":"message_start","message":{"usage":{"input_tokens":21}}})),
-            ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hi "}})),
-            ("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"there"}})),
-            ("content_block_start", json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read"}})),
-            ("content_block_delta", json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}})),
-            ("content_block_delta", json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"x.txt\"}"}})),
-            ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}})),
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"usage":{"input_tokens":21}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hi "}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"there"}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"x.txt\"}"}}),
+            ),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}),
+            ),
             ("message_stop", json!({"type":"message_stop"})),
         ];
         let raw = events
@@ -2242,10 +2264,9 @@ mod tests {
             .collect::<String>();
 
         let mut deltas = String::new();
-        let response = parse_anthropic_stream(
-            std::io::Cursor::new(raw.as_bytes()),
-            &mut |delta| deltas.push_str(delta),
-        )
+        let response = parse_anthropic_stream(std::io::Cursor::new(raw.as_bytes()), &mut |delta| {
+            deltas.push_str(delta)
+        })
         .unwrap();
         assert_eq!(deltas, "Hi there");
         assert_eq!(response.text, "Hi there");
@@ -2258,7 +2279,11 @@ mod tests {
 
     fn spawn_mock_http_server(
         responses: Vec<Vec<u8>>,
-    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::thread::JoinHandle<()>) {
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::{
@@ -2350,10 +2375,8 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let err_429 = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwait".to_vec();
-        let (base_url, hits, handle) = spawn_mock_http_server(vec![
-            err_429,
-            ok_openai_http_response("ok after 429"),
-        ]);
+        let (base_url, hits, handle) =
+            spawn_mock_http_server(vec![err_429, ok_openai_http_response("ok after 429")]);
         let provider = local_http_provider(base_url);
         let resp = provider.complete(&request()).unwrap();
         assert_eq!(resp.text, "ok after 429");
@@ -2366,7 +2389,11 @@ mod tests {
         let err = provider.complete(&request()).unwrap_err();
         assert!(err.to_string().contains("HTTP 400"));
         assert!(!err.to_string().contains("after"));
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "HTTP 400 must not be retried");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "HTTP 400 must not be retried"
+        );
         let _ = handle.join();
     }
 

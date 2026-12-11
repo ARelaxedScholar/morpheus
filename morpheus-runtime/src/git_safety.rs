@@ -303,11 +303,7 @@ pub fn list_checkpoints(dir: &Path, tab: &str) -> Result<Vec<GitCheckpoint>> {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
         let label = parts.next().unwrap_or("").to_string();
-        let id = ref_name
-            .rsplit('/')
-            .next()
-            .unwrap_or(ref_name)
-            .to_string();
+        let id = ref_name.rsplit('/').next().unwrap_or(ref_name).to_string();
         out.push(GitCheckpoint {
             id,
             ref_name: ref_name.to_string(),
@@ -361,7 +357,13 @@ fn list_tree_paths(root: &Path, tree_oid: &str) -> Result<HashSet<String>> {
 
 fn list_working_non_ignored_paths(root: &Path) -> Result<Vec<String>> {
     let output = git_cmd(root)
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .output()
         .map_err(|err| RuntimeError::Adapter(format!("git ls-files: {err}")))?;
     if !output.status.success() {
@@ -381,11 +383,7 @@ fn list_working_non_ignored_paths(root: &Path) -> Result<Vec<String>> {
 /// Restore the working tree to a prior checkpoint without mutating `HEAD` or
 /// `.git/index`. Saves a `pre-undo` safety checkpoint first when the working
 /// tree differs from the target so `/undo` itself is reversible.
-pub fn restore_checkpoint(
-    dir: &Path,
-    tab: &str,
-    target: Option<&str>,
-) -> Result<RestoreOutcome> {
+pub fn restore_checkpoint(dir: &Path, tab: &str, target: Option<&str>) -> Result<RestoreOutcome> {
     let root = git_repo_root(dir)
         .ok_or_else(|| RuntimeError::Adapter("not inside a git repository".into()))?;
     let checkpoints = list_checkpoints(&root, tab)?;
@@ -401,7 +399,10 @@ pub fn restore_checkpoint(
         Some(create_checkpoint(
             &root,
             tab,
-            &format!("pre-undo before {}", &chosen.commit_oid[..8.min(chosen.commit_oid.len())]),
+            &format!(
+                "pre-undo before {}",
+                &chosen.commit_oid[..8.min(chosen.commit_oid.len())]
+            ),
         )?)
     } else {
         None
@@ -493,7 +494,8 @@ pub fn git_diff(dir: &Path, tab: &str, mode: DiffMode) -> Result<DiffReport> {
             if !patch.trim().is_empty() {
                 combined.push_str(patch.trim_end());
             }
-            let untracked_list: Vec<&str> = untracked.lines().filter(|l| !l.trim().is_empty()).collect();
+            let untracked_list: Vec<&str> =
+                untracked.lines().filter(|l| !l.trim().is_empty()).collect();
             if !untracked_list.is_empty() {
                 if !combined.is_empty() {
                     combined.push_str("\n\n");
@@ -521,7 +523,8 @@ pub fn git_diff(dir: &Path, tab: &str, mode: DiffMode) -> Result<DiffReport> {
             let mut untracked_cmd = git_cmd(&root);
             untracked_cmd.args(["ls-files", "--others", "--exclude-standard"]);
             let untracked = run_git_text(untracked_cmd, "git ls-files")?;
-            let untracked_list: Vec<&str> = untracked.lines().filter(|l| !l.trim().is_empty()).collect();
+            let untracked_list: Vec<&str> =
+                untracked.lines().filter(|l| !l.trim().is_empty()).collect();
             if !untracked_list.is_empty() {
                 if !stat.is_empty() && !stat.ends_with('\n') {
                     stat.push('\n');
@@ -535,9 +538,8 @@ pub fn git_diff(dir: &Path, tab: &str, mode: DiffMode) -> Result<DiffReport> {
         }
         DiffMode::Checkpoint(target) => {
             let checkpoints = list_checkpoints(&root, tab)?;
-            let chosen = find_checkpoint(&checkpoints, target.as_deref()).ok_or_else(|| {
-                RuntimeError::Adapter("no checkpoint found for this tab".into())
-            })?;
+            let chosen = find_checkpoint(&checkpoints, target.as_deref())
+                .ok_or_else(|| RuntimeError::Adapter("no checkpoint found for this tab".into()))?;
             let current_tree = snapshot_working_tree(&root)?;
             let mut cmd = git_cmd(&root);
             cmd.args(["diff", "--no-color", &chosen.tree_oid, &current_tree]);
@@ -548,12 +550,14 @@ pub fn git_diff(dir: &Path, tab: &str, mode: DiffMode) -> Result<DiffReport> {
         DiffMode::Turn(target) => {
             let checkpoints = list_checkpoints(&root, tab)?;
             let pairs = turn_pairs(&checkpoints);
-            let index = match target.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+            let index = match target
+                .as_deref()
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+            {
                 None => 1usize,
                 Some(raw) => raw.parse::<usize>().map_err(|_| {
-                    RuntimeError::Adapter(format!(
-                        "turn diff expects a number, got {raw:?}"
-                    ))
+                    RuntimeError::Adapter(format!("turn diff expects a number, got {raw:?}"))
                 })?,
             };
             if index == 0 || index > pairs.len() {
@@ -566,10 +570,7 @@ pub fn git_diff(dir: &Path, tab: &str, mode: DiffMode) -> Result<DiffReport> {
             let mut cmd = git_cmd(&root);
             cmd.args(["diff", "--no-color", &pre.tree_oid, &post.tree_oid]);
             let patch = run_git_text(cmd, "git diff turn")?;
-            (
-                format!("git diff turn {index} · {}", pre.label),
-                patch,
-            )
+            (format!("git diff turn {index} · {}", pre.label), patch)
         }
         DiffMode::Ref(git_ref) => {
             let git_ref = git_ref.trim();
@@ -905,7 +906,10 @@ mod tests {
         assert_eq!(outcome.restored.commit_oid, cp1.commit_oid);
         assert!(outcome.safety_checkpoint.is_some());
         assert_eq!(outcome.files_removed, 1);
-        assert_eq!(std::fs::read_to_string(repo.join("hello.txt")).unwrap(), "v1\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "v1\n"
+        );
         assert!(!repo.join("sub/new.txt").exists());
         assert_eq!(
             std::fs::read_to_string(repo.join("ignored.tmp")).unwrap(),

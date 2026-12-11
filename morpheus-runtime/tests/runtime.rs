@@ -8,9 +8,7 @@ use morpheus_core::{
     RefusalReason,
 };
 use morpheus_runtime::builtin_loop::{preview_builtin_turn, BuiltinLoopRequest};
-use morpheus_runtime::{
-    sha256_hex, CallContext, CardDraft, MorpheusEngine, RowKind, RuntimeError,
-};
+use morpheus_runtime::{sha256_hex, CallContext, CardDraft, MorpheusEngine, RowKind, RuntimeError};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,12 +65,7 @@ fn grant_narrowing_and_lower_tier_freehand_refusal() {
     engine.set_policy_epoch(3);
 
     let frontier_grant = engine
-        .grant_for_role(
-            full_grant(3),
-            "implementer",
-            ModelTier::Frontier,
-            u64::MAX,
-        )
+        .grant_for_role(full_grant(3), "implementer", ModelTier::Frontier, u64::MAX)
         .unwrap();
     assert!(frontier_grant.allow_freehand);
     assert!(frontier_grant.max_fuel <= 200);
@@ -83,9 +76,7 @@ fn grant_narrowing_and_lower_tier_freehand_refusal() {
     // Narrowed grants never widen authority, and Lower never admits freehand.
     assert!(!lower_grant.allow_freehand);
 
-    let mut ctx = engine
-        .context_for_role("req_lower", "implementer")
-        .unwrap();
+    let mut ctx = engine.context_for_role("req_lower", "implementer").unwrap();
     ctx.tier = ModelTier::Lower;
     ctx.model = "deepseek-v4.1-flash".into();
     ctx.policy.freehand = FreehandMode::On;
@@ -407,10 +398,7 @@ fn fuel_above_grant_ceiling_is_refused_as_budget_exhausted() {
     let err = engine
         .shape(&ctx, grant, "reasonix", json!({"tools": []}))
         .unwrap_err();
-    assert_eq!(
-        err.refusal_reason(),
-        Some(RefusalReason::BudgetExhausted)
-    );
+    assert_eq!(err.refusal_reason(), Some(RefusalReason::BudgetExhausted));
 
     let rows = engine.ledger().rows().unwrap();
     assert_eq!(rows.len(), 1);
@@ -526,7 +514,8 @@ fn learn_upgrades_the_mark_card_in_place() {
     let row = engine.latest_marked_row().unwrap().unwrap();
     let distilled = morpheus_runtime::DistilledCard {
         summary: "learn.txt is the learn-me fixture".into(),
-        body: "The file learn.txt holds the bytes `learn me`; compare its hash before trusting it.".into(),
+        body: "The file learn.txt holds the bytes `learn me`; compare its hash before trusting it."
+            .into(),
     };
     let card = engine.learn_card(&row, Some(&distilled)).unwrap();
     assert_eq!(card.summary, "learn.txt is the learn-me fixture");
@@ -585,7 +574,10 @@ fn operator_notes_need_no_mark_and_echo_on_the_next_turn() {
         .memory()
         .context_block(&dir, "totally unrelated question", 5, 1_400, true)
         .unwrap();
-    assert!(block.contains("the release branch is cut on Thursdays"), "{block}");
+    assert!(
+        block.contains("the release branch is cut on Thursdays"),
+        "{block}"
+    );
     assert!(!engine.memory().read_card(&card.slug).unwrap().pending_echo);
 
     // After delivery it behaves like any other card: relevance-gated.
@@ -645,7 +637,10 @@ fn a_preview_shows_memory_without_delivering_it() {
     let req = BuiltinLoopRequest::new(&role, ctx.clone(), grant, "totally unrelated");
     let preview = preview_builtin_turn(&engine, req).unwrap();
     assert!(
-        preview.request.system.contains("the release is cut on Thursdays"),
+        preview
+            .request
+            .system
+            .contains("the release is cut on Thursdays"),
         "preview should show the note"
     );
     // ...but must not spend its one-shot delivery.
@@ -657,14 +652,7 @@ fn a_preview_shows_memory_without_delivering_it() {
     let mut ctx = ctx;
     ctx.receipt_handle_bound = true;
     let preview = engine
-        .preview_native_cli(
-            &ctx,
-            grant,
-            "reasonix",
-            "totally unrelated",
-            &[],
-            &dir,
-        )
+        .preview_native_cli(&ctx, grant, "reasonix", "totally unrelated", &[], &dir)
         .unwrap();
     assert!(preview
         .args

@@ -646,10 +646,8 @@ impl MiniTerminal {
                 let mut active_style: Option<Style> = None;
 
                 for cell in row {
-                    let (mut fg, mut bg) = (
-                        cell.fg.unwrap_or(default_fg),
-                        cell.bg.unwrap_or(default_bg),
-                    );
+                    let (mut fg, mut bg) =
+                        (cell.fg.unwrap_or(default_fg), cell.bg.unwrap_or(default_bg));
                     if cell.reverse {
                         std::mem::swap(&mut fg, &mut bg);
                     }
@@ -764,9 +762,7 @@ pub fn extract_urls_from_lines(lines: &[String], cols: usize) -> Vec<String> {
             };
             let start = search_from + offset;
             let tail = &line[start..];
-            let end_rel = tail
-                .find(|c: char| !is_url_char(c))
-                .unwrap_or(tail.len());
+            let end_rel = tail.find(|c: char| !is_url_char(c)).unwrap_or(tail.len());
             let mut url = tail[..end_rel].to_string();
             let hit_eol = start + end_rel == line.len();
             search_from = start + end_rel;
@@ -785,9 +781,7 @@ pub fn extract_urls_from_lines(lines: &[String], cols: usize) -> Vec<String> {
                     {
                         break;
                     }
-                    let cont_end = cont
-                        .find(|c: char| !is_url_char(c))
-                        .unwrap_or(cont.len());
+                    let cont_end = cont.find(|c: char| !is_url_char(c)).unwrap_or(cont.len());
                     if cont_end == 0 {
                         break;
                     }
@@ -820,13 +814,12 @@ pub fn extract_device_code(lines: &[String]) -> Option<String> {
     }
     for line in lines.iter().rev() {
         for raw_tok in line.split_whitespace() {
-            let tok = raw_tok.trim_matches(|c: char| {
-                !c.is_ascii_alphanumeric() && c != '-'
-            });
+            let tok = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
             if let Some((left, right)) = tok.split_once('-') {
                 let valid_part = |s: &str| {
                     (3..=5).contains(&s.len())
-                        && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                        && s.chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
                 };
                 if valid_part(left)
                     && valid_part(right)
@@ -928,7 +921,8 @@ impl PtyLoginSession {
         let cols = cols.max(30);
 
         // Open POSIX PTY master.
-        let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        let master_fd =
+            unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
         if master_fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1242,7 +1236,9 @@ mod tests {
     fn url_extraction_stitches_wrapped_oauth_urls_and_osc8() {
         let mut term = MiniTerminal::new(8, 40);
         // 65-char URL wrapped across 40-col width.
-        term.feed(b"Open:\r\nhttps://accounts.google.com/o/oauth2/v2/auth?client_id=abc123&scope=xyz\r\n");
+        term.feed(
+            b"Open:\r\nhttps://accounts.google.com/o/oauth2/v2/auth?client_id=abc123&scope=xyz\r\n",
+        );
         let urls = term.detected_urls();
         assert_eq!(
             urls,
@@ -1250,7 +1246,9 @@ mod tests {
         );
 
         // OSC-8 hyperlink extraction.
-        term.feed(b"\x1b]8;;https://claude.ai/oauth/authorize?code=1\x07Click here\x1b]8;;\x07\r\n");
+        term.feed(
+            b"\x1b]8;;https://claude.ai/oauth/authorize?code=1\x07Click here\x1b]8;;\x07\r\n",
+        );
         let urls = term.detected_urls();
         assert!(urls
             .iter()

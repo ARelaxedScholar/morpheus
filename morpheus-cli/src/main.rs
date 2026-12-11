@@ -78,10 +78,7 @@ fn main() -> ExitCode {
     let cli = cli::Cli::parse();
     let theme = theme::Theme::detect(cli.no_color || cli.json);
     let tui_theme_name = cli.theme.or_else(|| std::env::var("MORPHEUS_THEME").ok());
-    let tab = cli
-        .tab
-        .clone()
-        .unwrap_or_else(|| default_tab_for(&cli.dir));
+    let tab = cli.tab.clone().unwrap_or_else(|| default_tab_for(&cli.dir));
     let app = App {
         dir: cli.dir,
         tab,
@@ -99,7 +96,10 @@ fn main() -> ExitCode {
                     "status": "error",
                     "error": error.to_string(),
                 });
-                println!("{}", serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into()));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
+                );
             } else {
                 eprintln!("{} {}", app.theme.red("error:"), error);
             }
@@ -109,7 +109,8 @@ fn main() -> ExitCode {
 }
 
 /// Best-effort machine name, used only to name this host's ledger file.
-pub fn host_name() -> String {    std::env::var("HOSTNAME")
+pub fn host_name() -> String {
+    std::env::var("HOSTNAME")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
@@ -288,7 +289,11 @@ mod tests {
         let before = default_tab_for(&climbing);
         assert_eq!(before, default_tab_for(&work.join("x")));
         std::fs::create_dir_all(&climbing).unwrap();
-        assert_eq!(before, default_tab_for(&climbing), "init tab must be reused");
+        assert_eq!(
+            before,
+            default_tab_for(&climbing),
+            "init tab must be reused"
+        );
 
         // A tail that ends in `..` climbs the same way.
         let lone = work.join("new2/../..");

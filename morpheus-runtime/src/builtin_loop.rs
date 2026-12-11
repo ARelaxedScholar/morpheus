@@ -34,7 +34,7 @@ use morpheus_core::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[inline]
@@ -142,6 +142,11 @@ impl EventSink for CollectingSink {
     }
 }
 
+/// Operator steering mailbox: text pushed here while a loop is running is
+/// delivered as a user message at the next step boundary — after the current
+/// tool batch's results are committed and before the next model call.
+pub type SteerMailbox = Arc<Mutex<Vec<String>>>;
+
 /// Everything needed to run one built-in Loop under a narrowed grant.
 pub struct BuiltinLoopRequest<'a> {
     pub role: &'a RoleProfile,
@@ -160,6 +165,8 @@ pub struct BuiltinLoopRequest<'a> {
     /// streamed provider chunks, before tool batches, and inside in-process
     /// subagent dispatches.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Optional steering mailbox drained at every tool boundary.
+    pub steer: Option<SteerMailbox>,
 }
 
 impl<'a> BuiltinLoopRequest<'a> {
@@ -183,6 +190,7 @@ impl<'a> BuiltinLoopRequest<'a> {
             temperature: None,
             dispatch: None,
             cancel: None,
+            steer: None,
         }
     }
 
@@ -210,6 +218,14 @@ impl<'a> BuiltinLoopRequest<'a> {
     /// [`RuntimeError::Cancelled`].
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    /// Attach an operator steering mailbox. Nothing is dropped: whatever the
+    /// loop has not drained when it returns stays in the mailbox for the
+    /// caller to re-send.
+    pub fn with_steer(mut self, steer: SteerMailbox) -> Self {
+        self.steer = Some(steer);
         self
     }
 }
@@ -645,6 +661,7 @@ struct LoopState<'a> {
     last_prefix_tokens: u64,
     last_tools_bytes: u64,
     cancel: Option<Arc<AtomicBool>>,
+    steer: Option<SteerMailbox>,
 }
 
 impl<'a> LoopState<'a> {
@@ -665,12 +682,7 @@ impl<'a> LoopState<'a> {
         } else {
             Vec::new()
         };
-        let active = active_tools_with_extensions(
-            request.grant,
-            policy,
-            &plugins,
-            &mcp_tools,
-        );
+        let active = active_tools_with_extensions(request.grant, policy, &plugins, &mcp_tools);
         let mut expanded_policy = policy;
         expanded_policy.freehand = FreehandMode::Off;
         // Freehand is off by default, so the "expanded" tool set is usually the
@@ -799,7 +811,7 @@ impl<'a> LoopState<'a> {
             delivered: false,
             executor,
             messages: Arc::new(vec![
-                Message::user_text(request.user_prompt).with_images(request.images),
+                Message::user_text(request.user_prompt).with_images(request.images)
             ]),
             pending: PendingElision::empty(),
             elided_bytes: 0,
@@ -811,7 +823,35 @@ impl<'a> LoopState<'a> {
             last_prefix_tokens: 0,
             last_tools_bytes: 0,
             cancel: request.cancel,
+            steer: request.steer,
         })
+    }
+
+    /// Take every message the operator steered in since the last boundary.
+    /// A poisoned lock is recovered, not swallowed: the messages are still
+    /// there and dropping them would lose operator intent.
+    fn take_steers(&self) -> Vec<String> {
+        match self.steer.as_ref() {
+            Some(mailbox) => {
+                let mut pending = mailbox.lock().unwrap_or_else(|poison| poison.into_inner());
+                std::mem::take(&mut *pending)
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Append steered text as user turns, skipping blanks.
+    fn push_steered(&mut self, texts: Vec<String>) -> bool {
+        let mut pushed = false;
+        for text in texts {
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            Arc::make_mut(&mut self.messages).push(Message::user_text(text));
+            pushed = true;
+        }
+        pushed
     }
 
     fn plan_turn(&self) -> Result<TurnPlan> {
@@ -936,11 +976,7 @@ pub fn run_builtin_loop(
     provider: &dyn Provider,
     sink: &mut dyn EventSink,
 ) -> Result<BuiltinRunResult> {
-    let start_seq = engine
-        .ledger()
-        .last_row()?
-        .map(|row| row.seq)
-        .unwrap_or(0);
+    let start_seq = engine.ledger().last_row()?.map(|row| row.seq).unwrap_or(0);
     let request_id = request.ctx.request_id.clone();
     let mut state = LoopState::new(engine, request)?;
     let mut consecutive_truncations: u32 = 0;
@@ -970,9 +1006,7 @@ pub fn run_builtin_loop(
                     .pending
                     .tokens
                     .saturating_add(img_eviction.removed_tokens);
-                state.elided_bytes = state
-                    .elided_bytes
-                    .saturating_add(img_eviction.elided_bytes);
+                state.elided_bytes = state.elided_bytes.saturating_add(img_eviction.elided_bytes);
             }
             let receipt_elision = elide_stale_receipts_with_accounting(
                 Arc::make_mut(&mut state.messages).as_mut_slice(),
@@ -1042,7 +1076,10 @@ pub fn run_builtin_loop(
         // commit failure is ignored (the card index is best-effort) so a turn
         // that already ran is never aborted for bookkeeping.
         if !state.delivered {
-            state.engine.memory().commit_delivery(&state.pending_delivery);
+            state
+                .engine
+                .memory()
+                .commit_delivery(&state.pending_delivery);
             state.delivered = true;
         }
         // The request's Arc references are the only thing keeping the history
@@ -1115,6 +1152,21 @@ pub fn run_builtin_loop(
                 Arc::make_mut(&mut state.messages).push(Message::user_text(nudge));
                 continue;
             }
+            // An operator steer that landed while the model was writing its
+            // answer is not lost to a fresh dispatch: commit the answer, then
+            // let the steer be the next step of this same turn.
+            let steered = state.take_steers();
+            if !steered.is_empty() {
+                let assistant_stub = if response.text.trim().is_empty() {
+                    "[no visible output]"
+                } else {
+                    response.text.as_str()
+                };
+                Arc::make_mut(&mut state.messages).push(Message::assistant_text(assistant_stub));
+                state.push_steered(steered);
+                consecutive_truncations = 0;
+                continue;
+            }
             let final_text = finalize(&mut state, turn, &turn_request_id, response.text, sink)?;
             return finish(&state, request_id, start_seq, final_text);
         }
@@ -1182,12 +1234,8 @@ pub fn run_builtin_loop(
                     arguments: call.input.clone(),
                 });
             }
-            let outcomes = execute_tool_batch(
-                &state.executor,
-                batch,
-                truncated,
-                state.max_output_tokens,
-            );
+            let outcomes =
+                execute_tool_batch(&state.executor, batch, truncated, state.max_output_tokens);
             for (call, outcome) in batch.iter().zip(outcomes) {
                 let handle = state.elide_outcome(turn, call, &outcome)?;
                 let content = match &handle {
@@ -1210,6 +1258,13 @@ pub fn run_builtin_loop(
         }
         Arc::make_mut(&mut state.messages)
             .push(Message::tool_results(&results).with_images(tool_images));
+
+        // Operator steering lands here: every result for this turn's tool calls
+        // is committed and the next model call has not been shaped yet.
+        // Injecting mid-batch would break the protocol rule that an assistant
+        // turn with `tool_calls` is followed immediately by its results.
+        let steered = state.take_steers();
+        state.push_steered(steered);
     }
 }
 
@@ -1512,7 +1567,7 @@ fn preview_text(content: &str) -> String {
 mod tests {
     use super::*;
     use crate::hash::sha256_hex;
-        use crate::providers::{ContentBlock, ImagePart};
+    use crate::providers::{ContentBlock, ImagePart};
 
     #[test]
     fn orchestrator_prompt_states_read_only_workflow_and_dispatch_roles() {
@@ -1598,7 +1653,11 @@ mod tests {
             Message::tool_results(&[("c1".into(), "ok".into(), false)]),
         ];
         assert_eq!(
-            evict_stale_images(&mut one_tool, engine.memory(), IMAGE_EVICTION_KEEP_RECENT_TURNS),
+            evict_stale_images(
+                &mut one_tool,
+                engine.memory(),
+                IMAGE_EVICTION_KEEP_RECENT_TURNS
+            ),
             0,
             "single tool call must not evict opening screenshot"
         );
@@ -1621,7 +1680,10 @@ mod tests {
         assert_eq!(report.elided_bytes, png_bytes.len() as u64);
         assert_eq!(report.elided_refs.len(), 1);
         assert_eq!(report.elided_refs[0].handle, expected_handle);
-        assert_eq!(engine.memory().read_handle(&expected_handle).unwrap(), png_bytes);
+        assert_eq!(
+            engine.memory().read_handle(&expected_handle).unwrap(),
+            png_bytes
+        );
 
         // End-to-end: run_builtin_loop keeps opening image on turn 2 (after 1st tool),
         // evicts it on turn 3 (after 2nd tool), accounts for elided_bytes/ElidedRef,
@@ -1864,11 +1926,16 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         let preview = preview_builtin_turn(&engine, req).unwrap();
         assert_eq!(preview.request.messages.len(), 1);
         assert_eq!(preview.request.messages[0].images.len(), 1);
-        assert_eq!(preview.request.messages[0].images[0].media_type, "image/png");
-        assert_eq!(preview.request.messages[0].images[0].base64_data, "iVBORw0KGgo=");
+        assert_eq!(
+            preview.request.messages[0].images[0].media_type,
+            "image/png"
+        );
+        assert_eq!(
+            preview.request.messages[0].images[0].base64_data,
+            "iVBORw0KGgo="
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn streaming_provider_emits_visible_deltas_before_the_final_turn() {
@@ -1882,7 +1949,10 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             fn name(&self) -> &str {
                 "delta"
             }
-            fn complete(&self, _request: &crate::providers::ProviderRequest) -> crate::Result<ProviderResponse> {
+            fn complete(
+                &self,
+                _request: &crate::providers::ProviderRequest,
+            ) -> crate::Result<ProviderResponse> {
                 self.response
                     .lock()
                     .unwrap()
@@ -2007,7 +2077,9 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         let dir = crate::test_support::temp_dir("truncation-exhausted");
         let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
         let role = engine.profile("implementer").unwrap().clone();
-        let ctx = engine.context_for_role("req_trunc_fail", "implementer").unwrap();
+        let ctx = engine
+            .context_for_role("req_trunc_fail", "implementer")
+            .unwrap();
         let grant = engine
             .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
             .unwrap();
@@ -2027,7 +2099,10 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         let err = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("truncated"), "unexpected error: {msg}");
-        assert!(msg.contains("3 continuation attempts"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("3 continuation attempts"),
+            "unexpected error: {msg}"
+        );
         assert_eq!(provider.call_count(), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2175,10 +2250,14 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
         assert_eq!(run.elided_bytes, huge.len() as u64);
         let second = &provider.requests()[1];
-        let has_stub = second.messages.iter().flat_map(|m| m.content.iter()).any(|b| {
-            matches!(b, ContentBlock::ToolResult { content, .. }
+        let has_stub = second
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .any(|b| {
+                matches!(b, ContentBlock::ToolResult { content, .. }
                 if content.contains("receipt elided") && content.contains(&expected_handle))
-        });
+            });
         assert!(has_stub, "output above 64 KiB must elide immediately");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2261,7 +2340,9 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         let dir = crate::test_support::temp_dir("builtin-cancel");
         let engine = MorpheusEngine::open(&dir, "test-host", "cancel").unwrap();
         let role = engine.profile("implementer").unwrap().clone();
-        let ctx = engine.context_for_role("req_cancel_1", "implementer").unwrap();
+        let ctx = engine
+            .context_for_role("req_cancel_1", "implementer")
+            .unwrap();
         let grant = engine
             .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
             .unwrap();
@@ -2272,8 +2353,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             "scripted",
             vec![ProviderResponse::final_text("should never run", 10, 5)],
         );
-        let req = BuiltinLoopRequest::new(&role, ctx, grant, "hello")
-            .with_cancel(cancel_pre);
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "hello").with_cancel(cancel_pre);
         let mut sink = CollectingSink::default();
         let err = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap_err();
         assert!(matches!(err, RuntimeError::Cancelled), "got {err:?}");
@@ -2291,7 +2371,9 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             }
         }
         let cancel_mid = Arc::new(AtomicBool::new(false));
-        let ctx2 = engine.context_for_role("req_cancel_2", "implementer").unwrap();
+        let ctx2 = engine
+            .context_for_role("req_cancel_2", "implementer")
+            .unwrap();
         let provider2 = ScriptedProvider::new(
             "scripted",
             vec![
@@ -2318,6 +2400,159 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             !dir.join("must_not_exist.txt").exists(),
             "cancelled turn must not execute pending tool batch"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A provider that injects one operator steer the moment the Nth model call
+    /// returns, i.e. while the loop is still working between steps.
+    struct SteerAfterCall {
+        inner: crate::providers::ScriptedProvider,
+        mailbox: SteerMailbox,
+        after_call: usize,
+        calls: Mutex<usize>,
+    }
+
+    impl Provider for SteerAfterCall {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn complete(
+            &self,
+            request: &ProviderRequest,
+        ) -> Result<crate::providers::ProviderResponse> {
+            let response = self.inner.complete(request)?;
+            let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+            *calls += 1;
+            if *calls == self.after_call {
+                self.mailbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push("steer: leave the parser alone and fix the caller".into());
+            }
+            Ok(response)
+        }
+    }
+
+    #[test]
+    fn a_steer_lands_at_the_next_tool_boundary_not_mid_batch() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use crate::tools::ToolCall;
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("steer-boundary");
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req_steer", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let mailbox: SteerMailbox = Arc::new(Mutex::new(Vec::new()));
+        let provider = SteerAfterCall {
+            inner: ScriptedProvider::new(
+                "scripted",
+                vec![
+                    ProviderResponse::tool_use(
+                        "writing",
+                        vec![ToolCall::new(
+                            "c1",
+                            "write",
+                            json!({"path": "steered.txt", "content": "one"}),
+                        )],
+                        10,
+                        5,
+                    ),
+                    ProviderResponse::final_text("done", 10, 5),
+                ],
+            ),
+            mailbox: Arc::clone(&mailbox),
+            after_call: 1,
+            calls: Mutex::new(0),
+        };
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "write the file")
+            .with_steer(Arc::clone(&mailbox));
+        let mut sink = CollectingSink::default();
+        run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+
+        let requests = provider.inner.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the steer must not buy an extra exchange"
+        );
+        assert!(
+            !requests[0]
+                .messages
+                .iter()
+                .any(|m| message_text(m).contains("leave the parser alone")),
+            "turn 1 is already shaped when the steer arrives"
+        );
+        let turn2 = &requests[1].messages;
+        let idx = turn2
+            .iter()
+            .position(|m| message_text(m).contains("leave the parser alone"))
+            .expect("turn 2 never saw the steer");
+        assert_eq!(turn2[idx].role, MessageRole::User);
+        assert_eq!(
+            turn2[idx - 1].role,
+            MessageRole::Tool,
+            "the steer must arrive after the tool results, never split from them"
+        );
+        assert!(
+            mailbox.lock().unwrap().is_empty(),
+            "delivered steers are drained, not replayed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_steer_typed_during_the_final_answer_is_not_lost() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+
+        let dir = crate::test_support::temp_dir("steer-final-answer");
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine
+            .context_for_role("req_steer_final", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let mailbox: SteerMailbox = Arc::new(Mutex::new(Vec::new()));
+        let provider = SteerAfterCall {
+            inner: ScriptedProvider::new(
+                "scripted",
+                vec![
+                    ProviderResponse::final_text("here is the plan", 10, 5),
+                    ProviderResponse::final_text("plan revised", 10, 5),
+                ],
+            ),
+            mailbox: Arc::clone(&mailbox),
+            after_call: 1,
+            calls: Mutex::new(0),
+        };
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "what is the plan?")
+            .with_steer(Arc::clone(&mailbox));
+        let mut sink = CollectingSink::default();
+        let result = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+
+        let requests = provider.inner.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the steer must be answered in the same run"
+        );
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .any(|m| message_text(m).contains("leave the parser alone")),
+            "a steer that arrives while the answer is written is still delivered"
+        );
+        assert_eq!(result.final_text, "plan revised");
+        assert!(mailbox.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2355,10 +2590,8 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         let grant = engine
             .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
             .unwrap();
-        let provider = ScriptedProvider::new(
-            "scripted",
-            vec![ProviderResponse::final_text("ok", 10, 5)],
-        );
+        let provider =
+            ScriptedProvider::new("scripted", vec![ProviderResponse::final_text("ok", 10, 5)]);
         // The prompt shares no keyword with the note.
         let req = BuiltinLoopRequest::new(&role, ctx, grant, "what should I have for lunch?");
         let mut sink = CollectingSink::default();
@@ -2408,10 +2641,8 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                 .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
                 .unwrap();
             assert!(grant.allow_freehand);
-            let provider = ScriptedProvider::new(
-                "scripted",
-                vec![ProviderResponse::final_text("ok", 10, 5)],
-            );
+            let provider =
+                ScriptedProvider::new("scripted", vec![ProviderResponse::final_text("ok", 10, 5)]);
             let req = BuiltinLoopRequest::new(&role, ctx, grant, "how do buffer borrows work?");
             let mut sink = CollectingSink::default();
             run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();

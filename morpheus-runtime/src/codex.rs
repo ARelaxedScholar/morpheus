@@ -112,9 +112,7 @@ impl CodexSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| {
-                RuntimeError::Adapter(format!("spawn {program}: {error}"))
-            })?;
+            .map_err(|error| RuntimeError::Adapter(format!("spawn {program}: {error}")))?;
         let stdin = child
             .stdin
             .take()
@@ -200,9 +198,7 @@ impl CodexSession {
         let id = response
             .pointer("/thread/id")
             .and_then(Value::as_str)
-            .ok_or_else(|| {
-                RuntimeError::Adapter("thread/start response has no thread.id".into())
-            })?
+            .ok_or_else(|| RuntimeError::Adapter("thread/start response has no thread.id".into()))?
             .to_string();
         if let Ok(mut state) = self.state.lock() {
             state.thread_id = Some(id.clone());
@@ -243,13 +239,10 @@ impl CodexSession {
                 // Response to turn/start (or an earlier request).
                 if message["id"] == json!(request_id) {
                     if let Some(error) = message.get("error") {
-                        return Err(RuntimeError::Adapter(format!(
-                            "turn/start failed: {error}"
-                        )));
+                        return Err(RuntimeError::Adapter(format!("turn/start failed: {error}")));
                     }
-                    if let Some(turn_id) = message
-                        .pointer("/result/turn/id")
-                        .and_then(Value::as_str)
+                    if let Some(turn_id) =
+                        message.pointer("/result/turn/id").and_then(Value::as_str)
                     {
                         if let Ok(mut state) = self.state.lock() {
                             state.turn_id = Some(turn_id.to_string());
@@ -327,8 +320,7 @@ impl CodexSession {
                 "item/completed" => {
                     if let Some(item) = params.get("item") {
                         if let Some((name, _)) = tool_item(item) {
-                            let ok = item.get("status").and_then(Value::as_str)
-                                != Some("failed");
+                            let ok = item.get("status").and_then(Value::as_str) != Some("failed");
                             on_event(AcpEvent::ToolEnd { name, ok });
                         }
                         if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
@@ -343,17 +335,13 @@ impl CodexSession {
                 "thread/tokenUsage/updated" => {
                     if let Some(usage) = params.get("tokenUsage") {
                         let last = usage.get("last").unwrap_or(usage);
-                        let field = |key: &str| {
-                            last.get(key).and_then(Value::as_u64).unwrap_or(0)
-                        };
+                        let field = |key: &str| last.get(key).and_then(Value::as_u64).unwrap_or(0);
                         on_event(AcpEvent::Usage(ContextUsage {
                             input_tokens: field("inputTokens"),
                             output_tokens: field("outputTokens"),
                             cached_input_tokens: field("cachedInputTokens"),
                             total_tokens: field("totalTokens"),
-                            window_tokens: usage
-                                .get("modelContextWindow")
-                                .and_then(Value::as_u64),
+                            window_tokens: usage.get("modelContextWindow").and_then(Value::as_u64),
                         }));
                     }
                 }
@@ -449,7 +437,9 @@ impl CodexSession {
                 ));
             }
             if line.len() > MAX_LINE_BYTES {
-                return Err(RuntimeError::Adapter("codex message exceeded 16 MiB".into()));
+                return Err(RuntimeError::Adapter(
+                    "codex message exceeded 16 MiB".into(),
+                ));
             }
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -503,11 +493,7 @@ fn tool_item(item: &Value) -> Option<(String, String)> {
         .or_else(|| item.get("name"))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| {
-            item.get("tool")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
+        .or_else(|| item.get("tool").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| kind.to_string());
     let title = if title.chars().count() > 200 {
         title.chars().take(200).collect()

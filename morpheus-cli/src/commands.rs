@@ -13,24 +13,24 @@ use morpheus_core::{
     AdapterTier, BudgetMeterMode, EdgMode, FreehandMode, Grant, ModelTier, PolicyAxes,
     ReceiptsMode, RefusalReason,
 };
-use morpheus_runtime::profiles::{
-    default_profiles, prompt_section_names, toolset_names, workspace_mask, workspace_names,
-};
-use morpheus_runtime::{
-    adapter_for, all_harness_specs, discover_models_for_harness_in, now_unix_ms,
-    sha256_hex, CardDraft, DispatchConfig, DispatchTarget, HandoffMessage, HandoffPacket, LedgerRow,
-    McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine,
-    PermissionPosture, PolicySnapshot, RoleProfile, RowKind, RuntimeError, VerificationReport,
-};
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
 };
+use morpheus_runtime::profiles::{
+    default_profiles, prompt_section_names, toolset_names, workspace_mask, workspace_names,
+};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
+use morpheus_runtime::{
+    adapter_for, all_harness_specs, discover_models_for_harness_in, now_unix_ms, sha256_hex,
+    CardDraft, DispatchConfig, DispatchTarget, HandoffMessage, HandoffPacket, LedgerRow,
+    McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine,
+    PermissionPosture, PolicySnapshot, RoleProfile, RowKind, RuntimeError, VerificationReport,
+};
 use serde_json::{json, Value};
 use std::fmt::Display;
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::io::IsTerminal;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -39,13 +39,7 @@ use std::time::Instant;
 /// registered later (built-in manifests such as `qwen-code`, or user
 /// manifests) are appended after these.
 const HARNESS_ORDER: &[&str] = &[
-    "reasonix",
-    "morpheus",
-    "claude",
-    "codex",
-    "agy",
-    "pi",
-    "opencode",
+    "reasonix", "morpheus", "claude", "codex", "agy", "pi", "opencode",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -76,10 +70,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
             // Bare `morpheus` on an interactive terminal drops straight into
             // the pane. Piped output (and `--json`) keeps the compact overview
             // so scripted use and the CLI integration tests stay stable.
-            if !app.json
-                && std::io::stdin().is_terminal()
-                && std::io::stdout().is_terminal()
-            {
+            if !app.json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
                 pane::run(app, None, None, None, None)
             } else {
                 overview(app)
@@ -91,11 +82,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Models { action }) => cmd_models(app, action),
         Some(Command::Mcp { action }) => cmd_mcp(app, action),
         Some(Command::Secrets { action }) => cmd_secrets(app, action),
-        Some(Command::Trust {
-            path,
-            revoke,
-            list,
-        }) => cmd_trust(app, path, revoke, list),
+        Some(Command::Trust { path, revoke, list }) => cmd_trust(app, path, revoke, list),
         Some(Command::Run(args)) => cmd_run(app, args),
         Some(Command::Swap(args)) => cmd_swap(app, args),
         Some(Command::Verify { action }) => cmd_verify(app, action),
@@ -135,14 +122,19 @@ fn mcp_config_path(app: &App, workspace: bool) -> Result<PathBuf, CliError> {
     }
 }
 
-fn parse_pairs(values: &[String], label: &str) -> Result<std::collections::BTreeMap<String, String>, CliError> {
+fn parse_pairs(
+    values: &[String],
+    label: &str,
+) -> Result<std::collections::BTreeMap<String, String>, CliError> {
     let mut out = std::collections::BTreeMap::new();
     for value in values {
         let (key, value) = value.split_once('=').ok_or_else(|| {
             CliError::Message(format!("{label} must be KEY=VALUE, got {value:?}"))
         })?;
         if key.trim().is_empty() {
-            return Err(CliError::Message(format!("{label} has an empty key: {value:?}")));
+            return Err(CliError::Message(format!(
+                "{label} has an empty key: {value:?}"
+            )));
         }
         out.insert(key.trim().to_string(), value.to_string());
     }
@@ -253,16 +245,40 @@ fn cmd_mcp_show(app: &App, name: &str) -> Result<i32, CliError> {
         app.theme.bold(app.theme.teal("[MCP]")),
         app.theme.bold(&server.name)
     );
-    let _ = writeln!(out, "{}", kv(&app.theme, "transport", server.effective_transport().label()));
-    let _ = writeln!(out, "{}", kv(&app.theme, "endpoint", server.display_endpoint()));
-    let _ = writeln!(out, "{}", kv(&app.theme, "enabled", yes_no(&app.theme, server.enabled)));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(
+            &app.theme,
+            "transport",
+            server.effective_transport().label()
+        )
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "endpoint", server.display_endpoint())
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "enabled", yes_no(&app.theme, server.enabled))
+    );
     let _ = writeln!(out, "{}", kv(&app.theme, "sources", server.source_label()));
-    let _ = writeln!(out, "{}", kv(&app.theme, "config", server.source_path.display()));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "config", server.source_path.display())
+    );
     if let Some(command) = &server.command {
         let _ = writeln!(out, "{}", kv(&app.theme, "command", command));
     }
     if !server.args.is_empty() {
-        let _ = writeln!(out, "{}", kv(&app.theme, "args", server.display_args().join(" ")));
+        let _ = writeln!(
+            out,
+            "{}",
+            kv(&app.theme, "args", server.display_args().join(" "))
+        );
     }
     if server.url.is_some() {
         let _ = writeln!(out, "{}", kv(&app.theme, "url", server.display_url()));
@@ -275,7 +291,12 @@ fn cmd_mcp_show(app: &App, name: &str) -> Result<i32, CliError> {
         let _ = writeln!(out, "{}", kv(&app.theme, "env", keys));
     }
     if !server.headers.is_empty() {
-        let keys = server.headers.keys().cloned().collect::<Vec<_>>().join(", ");
+        let keys = server
+            .headers
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
         let _ = writeln!(out, "{}", kv(&app.theme, "headers", keys));
     }
     let value = json!({"status": "ok", "server": mcp_server_json(server)});
@@ -304,13 +325,7 @@ fn cmd_mcp_tools(app: &App, server: Option<&str>) -> Result<i32, CliError> {
             match result {
                 Ok(tools) => rows.extend(tools.into_iter().map(|tool| (server.clone(), tool))),
                 Err(error) => {
-                    let _ = writeln!(
-                        out,
-                        "  {} {}: {}",
-                        app.theme.red("!"),
-                        server,
-                        error
-                    );
+                    let _ = writeln!(out, "  {} {}: {}", app.theme.red("!"), server, error);
                     errors.push(json!({"server": server, "error": error.to_string()}));
                 }
             }
@@ -366,7 +381,10 @@ fn cmd_mcp_call(app: &App, server: &str, tool: &str, args: &str) -> Result<i32, 
     let result = manager.call_raw(server, tool, arguments)?;
     let mut out = result.content.clone();
     if result.is_error {
-        out = format!("{} (tool reported an error)\n{out}", app.theme.red("[error]"));
+        out = format!(
+            "{} (tool reported an error)\n{out}",
+            app.theme.red("[error]")
+        );
     }
     if !result.images.is_empty() {
         out.push_str(&format!("\n[{} image(s) returned]", result.images.len()));
@@ -416,9 +434,7 @@ fn cmd_mcp_add(app: &App, args: McpAddArgs) -> Result<i32, CliError> {
         source_path: PathBuf::new(),
     };
     if !server.is_reachable_definition() {
-        return Err(CliError::Message(
-            "server needs a command or a url".into(),
-        ));
+        return Err(CliError::Message("server needs a command or a url".into()));
     }
     let path = mcp_config_path(app, args.workspace)?;
     let mut config = McpConfigFile::load(&path)?;
@@ -600,9 +616,8 @@ fn cmd_init(app: &App) -> Result<i32, CliError> {
         let _ = writeln!(
             out,
             "\n{}",
-            app.theme.dim(
-                "profiles/ already existed; delete it if you want the defaults regenerated."
-            )
+            app.theme
+                .dim("profiles/ already existed; delete it if you want the defaults regenerated.")
         );
     }
 
@@ -616,7 +631,8 @@ fn cmd_init(app: &App) -> Result<i32, CliError> {
             kv(
                 &app.theme,
                 "trusted",
-                app.theme.amber("could not persist trust; repo config will be ignored")
+                app.theme
+                    .amber("could not persist trust; repo config will be ignored")
             )
         );
     }
@@ -685,7 +701,8 @@ fn overview(app: &App) -> Result<i32, CliError> {
     let _ = writeln!(
         out,
         "{}",
-        app.theme.dim("one chrome over reasonix, claude, codex, agy, pi and opencode")
+        app.theme
+            .dim("one chrome over reasonix, claude, codex, agy, pi and opencode")
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", app.theme.section("workspace"));
@@ -704,11 +721,7 @@ fn overview(app: &App) -> Result<i32, CliError> {
             }
         )
     );
-    let _ = writeln!(
-        out,
-        "{}",
-        kv(&app.theme, "store", display_path(&state_dir))
-    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "store", display_path(&state_dir)));
     let _ = writeln!(
         out,
         "{}",
@@ -722,20 +735,24 @@ fn overview(app: &App) -> Result<i32, CliError> {
             }
         )
     );
+    let _ = writeln!(out, "{}", kv(&app.theme, "cards", format!("{cards}")));
     let _ = writeln!(
         out,
         "{}",
-        kv(&app.theme, "cards", format!("{cards}"))
+        kv(
+            &app.theme,
+            "ledger",
+            format!("{ledger_rows} rows on tab {tab}")
+        )
     );
     let _ = writeln!(
         out,
         "{}",
-        kv(&app.theme, "ledger", format!("{ledger_rows} rows on tab {tab}"))
-    );
-    let _ = writeln!(
-        out,
-        "{}",
-        kv(&app.theme, "harnesses", format!("{found}/{} on PATH", harnesses.len()))
+        kv(
+            &app.theme,
+            "harnesses",
+            format!("{found}/{} on PATH", harnesses.len())
+        )
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", app.theme.section("quick start"));
@@ -807,7 +824,11 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
             app.theme.green(format!("ok · {} rows", report.rows)),
             report.head_sha256.clone(),
         ),
-        Err(err) => (false, app.theme.red(format!("BROKEN · {err}")), String::new()),
+        Err(err) => (
+            false,
+            app.theme.red(format!("BROKEN · {err}")),
+            String::new(),
+        ),
     };
 
     let mut out = String::new();
@@ -841,7 +862,11 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
     let _ = writeln!(
         out,
         "{}",
-        kv(&app.theme, "profiles", format!("{} loaded", engine.profiles().len()))
+        kv(
+            &app.theme,
+            "profiles",
+            format!("{} loaded", engine.profiles().len())
+        )
     );
 
     let _ = writeln!(out);
@@ -926,7 +951,11 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
 
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", app.theme.section("ledger"));
-    let _ = writeln!(out, "{}", kv(&app.theme, "file", display_path(engine.ledger().path())));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "file", display_path(engine.ledger().path()))
+    );
     let _ = writeln!(out, "{}", kv(&app.theme, "rows", format!("{}", rows.len())));
     let _ = writeln!(out, "{}", kv(&app.theme, "chain", chain_text));
     if chain_ok {
@@ -936,19 +965,20 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
             kv(
                 &app.theme,
                 "head",
-                app.theme.dim(format!("sha256:{}", theme::short_hash(&head)))
+                app.theme
+                    .dim(format!("sha256:{}", theme::short_hash(&head)))
             )
         );
     }
-    let _ = writeln!(
-        out,
-        "{}",
-        kv(&app.theme, "refusals", format!("{refusals}"))
-    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "refusals", format!("{refusals}")));
 
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", app.theme.section("memory & marks"));
-    let _ = writeln!(out, "{}", kv(&app.theme, "cards", format!("{}", cards.len())));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "cards", format!("{}", cards.len()))
+    );
     if !skipped_cards.is_empty() {
         let _ = writeln!(
             out,
@@ -970,8 +1000,10 @@ fn cmd_status(app: &App) -> Result<i32, CliError> {
         kv(
             &app.theme,
             "latest mark",
-            app.theme
-                .tone(theme::mark_tone(latest_mark), theme::mark_label(latest_mark))
+            app.theme.tone(
+                theme::mark_tone(latest_mark),
+                theme::mark_label(latest_mark)
+            )
         )
     );
     let _ = writeln!(out, "{}", kv(&app.theme, "marks", format!("{marks}")));
@@ -1023,12 +1055,7 @@ fn cmd_profiles(app: &App, action: Option<ProfilesCmd>) -> Result<i32, CliError>
 // trust
 // ---------------------------------------------------------------------------
 
-fn cmd_trust(
-    app: &App,
-    path: Option<PathBuf>,
-    revoke: bool,
-    list: bool,
-) -> Result<i32, CliError> {
+fn cmd_trust(app: &App, path: Option<PathBuf>, revoke: bool, list: bool) -> Result<i32, CliError> {
     if list {
         let workspaces = morpheus_runtime::trusted_workspaces();
         let mut human = String::new();
@@ -1168,9 +1195,9 @@ fn cmd_secrets(app: &App, action: SecretsCmd) -> Result<i32, CliError> {
 
 fn cmd_models(app: &App, action: Option<ModelsCmd>) -> Result<i32, CliError> {
     match action.unwrap_or(ModelsCmd::List {
-            harness: None,
-            fresh: false,
-        }) {
+        harness: None,
+        fresh: false,
+    }) {
         ModelsCmd::List { harness, fresh } => models_list(app, harness.as_deref(), fresh),
         ModelsCmd::Add {
             provider,
@@ -1204,9 +1231,7 @@ fn harness_installed(name: &str) -> bool {
         return false;
     };
     std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| dir.join(cli.program).is_file())
-        })
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(cli.program).is_file()))
         .unwrap_or(false)
 }
 
@@ -1347,9 +1372,7 @@ fn models_add(
     }
     .cloned()
     .ok_or_else(|| {
-        CliError::Message(
-            "cannot resolve a models.toml path; set HOME or pass --workspace".into(),
-        )
+        CliError::Message("cannot resolve a models.toml path; set HOME or pass --workspace".into())
     })?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1443,7 +1466,14 @@ fn profiles_list(app: &App) -> Result<i32, CliError> {
         theme::render_table(
             &app.theme,
             &[
-                "ROLE", "HARNESS", "ADAPTER", "MODEL", "TIER", "FREEHAND", "BARRICADE", "FUEL",
+                "ROLE",
+                "HARNESS",
+                "ADAPTER",
+                "MODEL",
+                "TIER",
+                "FREEHAND",
+                "BARRICADE",
+                "FUEL",
             ],
             &rows
         )
@@ -1527,12 +1557,20 @@ fn profiles_show(app: &App, role: &str) -> Result<i32, CliError> {
     let _ = writeln!(
         out,
         "{}",
-        kv(&app.theme, "freehand", format!("{:?}", axes.freehand).to_lowercase())
+        kv(
+            &app.theme,
+            "freehand",
+            format!("{:?}", axes.freehand).to_lowercase()
+        )
     );
     let _ = writeln!(
         out,
         "{}",
-        kv(&app.theme, "toolsets", join_names(&toolset_names(axes.toolsets)))
+        kv(
+            &app.theme,
+            "toolsets",
+            join_names(&toolset_names(axes.toolsets))
+        )
     );
     let _ = writeln!(
         out,
@@ -1546,7 +1584,11 @@ fn profiles_show(app: &App, role: &str) -> Result<i32, CliError> {
     let _ = writeln!(
         out,
         "{}",
-        kv(&app.theme, "receipts", format!("{:?}", axes.receipts).to_lowercase())
+        kv(
+            &app.theme,
+            "receipts",
+            format!("{:?}", axes.receipts).to_lowercase()
+        )
     );
     let _ = writeln!(
         out,
@@ -1568,7 +1610,11 @@ fn profiles_show(app: &App, role: &str) -> Result<i32, CliError> {
     let _ = writeln!(
         out,
         "{}",
-        kv(&app.theme, "toolsets", join_names(&toolset_names(grant.toolsets)))
+        kv(
+            &app.theme,
+            "toolsets",
+            join_names(&toolset_names(grant.toolsets))
+        )
     );
     let _ = writeln!(
         out,
@@ -1582,7 +1628,11 @@ fn profiles_show(app: &App, role: &str) -> Result<i32, CliError> {
     let _ = writeln!(
         out,
         "{}",
-        kv(&app.theme, "workspaces", join_names(&workspace_names(grant.workspaces)))
+        kv(
+            &app.theme,
+            "workspaces",
+            join_names(&workspace_names(grant.workspaces))
+        )
     );
     let _ = writeln!(
         out,
@@ -1602,7 +1652,11 @@ fn profiles_show(app: &App, role: &str) -> Result<i32, CliError> {
             yes_no(&app.theme, grant.allow_handle_receipts)
         )
     );
-    let _ = writeln!(out, "{}", kv(&app.theme, "edg", yes_no(&app.theme, grant.allow_edg)));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "edg", yes_no(&app.theme, grant.allow_edg))
+    );
     let _ = writeln!(
         out,
         "{}",
@@ -1613,7 +1667,11 @@ fn profiles_show(app: &App, role: &str) -> Result<i32, CliError> {
         )
     );
     let _ = writeln!(out, "{}", kv(&app.theme, "max fuel", grant.max_fuel));
-    let _ = writeln!(out, "{}", kv(&app.theme, "policy epoch", grant.policy_epoch));
+    let _ = writeln!(
+        out,
+        "{}",
+        kv(&app.theme, "policy epoch", grant.policy_epoch)
+    );
 
     let mut value = profile_json(profile);
     if let Some(object) = value.as_object_mut() {
@@ -1740,10 +1798,7 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
         .iter()
         .filter(|tool| !matches!(tool.as_str(), "dispatch" | "skills"))
         .filter(|tool| {
-            builtin_harness
-                || role_may_write
-                || role_can_run_shell
-                || tool.as_str() != "file"
+            builtin_harness || role_may_write || role_can_run_shell || tool.as_str() != "file"
         })
         .cloned()
         .collect();
@@ -1768,7 +1823,14 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     // wire-overlay shape-only path or the native CLI path.
     if harness.name == "morpheus" {
         return run_builtin(
-            app, engine, &profile, &ctx, grant, harness.tier, &ribbon, spec,
+            app,
+            engine,
+            &profile,
+            &ctx,
+            grant,
+            harness.tier,
+            &ribbon,
+            spec,
         );
     }
 
@@ -1791,7 +1853,14 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
             )
         } else {
             run_dry_wire(
-                app, engine, &profile, &ctx, grant, harness.tier, &ribbon, spec,
+                app,
+                engine,
+                &profile,
+                &ctx,
+                grant,
+                harness.tier,
+                &ribbon,
+                spec,
             )
         }
     } else {
@@ -1845,7 +1914,10 @@ fn run_dry_wire(
         &[
             theme::CardRow::new("role", &spec.role),
             theme::CardRow::new("harness", &ctx.harness),
-            theme::CardRow::new("model", format!("{} ({})", ctx.model, theme::model_tier_label(ctx.tier))),
+            theme::CardRow::new(
+                "model",
+                format!("{} ({})", ctx.model, theme::model_tier_label(ctx.tier)),
+            ),
             theme::CardRow::new("policy", policy_text(&shaped.policy)),
             theme::CardRow::new(
                 "fuel",
@@ -1857,11 +1929,7 @@ fn run_dry_wire(
                 Tone::Dim,
             ),
             theme::CardRow::toned("request", request_text, Tone::Dim),
-            theme::CardRow::toned(
-                "ledger",
-                ledger_point_text(point.as_ref()),
-                Tone::Dim,
-            ),
+            theme::CardRow::toned("ledger", ledger_point_text(point.as_ref()), Tone::Dim),
         ],
     );
     let body_text = serde_json::to_string_pretty(&shaped.body)?;
@@ -1936,7 +2004,10 @@ fn run_dry_native(
         &[
             theme::CardRow::new("role", &spec.role),
             theme::CardRow::new("harness", &ctx.harness),
-            theme::CardRow::new("model", format!("{} ({})", ctx.model, theme::model_tier_label(ctx.tier))),
+            theme::CardRow::new(
+                "model",
+                format!("{} ({})", ctx.model, theme::model_tier_label(ctx.tier)),
+            ),
             theme::CardRow::new("policy", policy_text(&ctx.policy)),
             theme::CardRow::new(
                 "fuel",
@@ -1950,7 +2021,10 @@ fn run_dry_native(
     let human = if spec.interactive {
         format!("{card}\n\n{} {command_line}", app.theme.dim("$"))
     } else {
-        format!("{ribbon}\n\n{card}\n\n{} {command_line}", app.theme.dim("$"))
+        format!(
+            "{ribbon}\n\n{card}\n\n{} {command_line}",
+            app.theme.dim("$")
+        )
     };
     let value = json!({
         "status": "preview",
@@ -2076,11 +2150,7 @@ fn run_builtin(
     }
 
     let provider = provider_for(&config)?;
-    let start_seq = engine
-        .ledger()
-        .last_row()?
-        .map(|row| row.seq)
-        .unwrap_or(0);
+    let start_seq = engine.ledger().last_row()?.map(|row| row.seq).unwrap_or(0);
     let mut sink = BuiltinCliSink {
         app,
         enabled: !app.json,
@@ -2324,17 +2394,10 @@ fn render_builtin_preview(
         &[
             theme::CardRow::new("role", &spec.role),
             theme::CardRow::new("harness", "morpheus (built-in)"),
-            theme::CardRow::new(
-                "provider",
-                format!("{} · {}", config.name, config.base_url),
-            ),
+            theme::CardRow::new("provider", format!("{} · {}", config.name, config.base_url)),
             theme::CardRow::new(
                 "model",
-                format!(
-                    "{} ({})",
-                    ctx.model,
-                    theme::model_tier_label(ctx.tier)
-                ),
+                format!("{} ({})", ctx.model, theme::model_tier_label(ctx.tier)),
             ),
             theme::CardRow::new("policy", policy_text(&ctx.policy)),
             theme::CardRow::new(
@@ -2346,11 +2409,7 @@ fn render_builtin_preview(
                 format!("{tools_text} ({} tools)", preview.tools_count),
                 Tone::Chrome,
             ),
-            theme::CardRow::toned(
-                "tools bytes",
-                format!("{}", preview.tools_bytes),
-                Tone::Dim,
-            ),
+            theme::CardRow::toned("tools bytes", format!("{}", preview.tools_bytes), Tone::Dim),
             theme::CardRow::toned(
                 "prefix",
                 format!(
@@ -2361,11 +2420,7 @@ fn render_builtin_preview(
             ),
             theme::CardRow::toned("grant", grant_text(&grant), Tone::Dim),
             theme::CardRow::toned("request", request_sha.clone(), Tone::Dim),
-            theme::CardRow::toned(
-                "ledger",
-                ledger_point_text(point.as_ref()),
-                Tone::Dim,
-            ),
+            theme::CardRow::toned("ledger", ledger_point_text(point.as_ref()), Tone::Dim),
         ],
     );
 
@@ -2429,11 +2484,7 @@ fn render_builtin_result(
             seq: point.as_ref().map(|(seq, _)| *seq),
         },
     );
-    let fuel_bar = theme::render_fuel_bar(
-        &app.theme,
-        result.remaining_fuel,
-        result.fuel_initial,
-    );
+    let fuel_bar = theme::render_fuel_bar(&app.theme, result.remaining_fuel, result.fuel_initial);
     let mut handles: Vec<String> = Vec::new();
     for row in &result.ledger_rows {
         for reference in &row.elided {
@@ -2445,10 +2496,7 @@ fn render_builtin_result(
     let mut rows = vec![
         theme::CardRow::new("role", &spec.role),
         theme::CardRow::new("harness", "morpheus (built-in)"),
-        theme::CardRow::new(
-            "provider",
-            format!("{} · {}", config.name, config.base_url),
-        ),
+        theme::CardRow::new("provider", format!("{} · {}", config.name, config.base_url)),
         theme::CardRow::new("model", &ctx.model),
         theme::CardRow::new("turns", result.turns.to_string()),
         theme::CardRow::new(
@@ -2497,11 +2545,7 @@ fn render_builtin_result(
         let mut out = String::new();
         let _ = writeln!(out, "{ribbon}");
         let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "{}",
-            app.theme.section("output · morpheus (built-in)")
-        );
+        let _ = writeln!(out, "{}", app.theme.section("output · morpheus (built-in)"));
         let _ = writeln!(out, "{}", result.final_text.trim_end());
         if !handles.is_empty() {
             let _ = writeln!(out);
@@ -2561,7 +2605,11 @@ fn grant_text(grant: &Grant) -> String {
         join_names(&prompt_section_names(grant.prompt_sections)),
         join_names(&workspace_names(grant.workspaces)),
         if grant.allow_freehand { "yes" } else { "no" },
-        if grant.allow_handle_receipts { "yes" } else { "no" },
+        if grant.allow_handle_receipts {
+            "yes"
+        } else {
+            "no"
+        },
         grant.max_fuel,
     )
 }
@@ -2719,7 +2767,8 @@ fn run_live(
             let _ = writeln!(
                 human,
                 "{}",
-                app.theme.red("the harness exited non-zero; the ledger still recorded the sighting")
+                app.theme
+                    .red("the harness exited non-zero; the ledger still recorded the sighting")
             );
         }
     }
@@ -2802,17 +2851,16 @@ fn display_handoff(app: &App, packet: &HandoffPacket) -> Result<i32, CliError> {
     };
     let card = theme::render_card(
         &app.theme,
-        &format!("HANDOFF · {} → {}", packet.source_harness, packet.target_harness),
+        &format!(
+            "HANDOFF · {} → {}",
+            packet.source_harness, packet.target_harness
+        ),
         Tone::Chrome,
         &[
             theme::CardRow::new("intent", &packet.verbatim_user_intent_and_rules),
             theme::CardRow::toned("mark", &packet.latest_mark_state, Tone::Pending),
             theme::CardRow::new("handles", handle_text),
-            theme::CardRow::toned(
-                "sha256",
-                &packet.packet_sha256,
-                Tone::Dim,
-            ),
+            theme::CardRow::toned("sha256", &packet.packet_sha256, Tone::Dim),
         ],
     );
     let packet_text = packet.to_json()?;
@@ -2844,8 +2892,13 @@ fn cmd_verify(app: &App, action: VerifyCmd) -> Result<i32, CliError> {
             task,
             claim,
         } => {
-            let report =
-                engine.verify_and_record_edelweiss(&request_id, &task, &claim, &crate_dir, &lock)?;
+            let report = engine.verify_and_record_edelweiss(
+                &request_id,
+                &task,
+                &claim,
+                &crate_dir,
+                &lock,
+            )?;
             render_verification(app, &engine, &report, &task, &claim)
         }
         VerifyCmd::Cmd {
@@ -2874,8 +2927,13 @@ fn cmd_verify(app: &App, action: VerifyCmd) -> Result<i32, CliError> {
             artifact,
             expected,
         } => {
-            let report =
-                engine.verify_and_record_file_hash(&request_id, &task, &claim, &artifact, &expected)?;
+            let report = engine.verify_and_record_file_hash(
+                &request_id,
+                &task,
+                &claim,
+                &artifact,
+                &expected,
+            )?;
             render_verification(app, &engine, &report, &task, &claim)
         }
     }
@@ -3104,21 +3162,17 @@ fn ledger_stats(app: &App) -> Result<i32, CliError> {
         )
     );
     let _ = writeln!(out, "{}", kv(&app.theme, "marks", marks));
-    let _ = writeln!(
-        out,
-        "{}",
-        kv(&app.theme, "verification failed", failures)
-    );
-    let _ = writeln!(
-        out,
-        "{}",
-        kv(&app.theme, "refusals", refusals_total)
-    );
+    let _ = writeln!(out, "{}", kv(&app.theme, "verification failed", failures));
+    let _ = writeln!(out, "{}", kv(&app.theme, "refusals", refusals_total));
 
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", app.theme.section("refusals by reason"));
     if refusals.is_empty() {
-        let _ = writeln!(out, "{}", app.theme.dim("none — every request was admissible"));
+        let _ = writeln!(
+            out,
+            "{}",
+            app.theme.dim("none — every request was admissible")
+        );
     } else {
         for (reason, count) in &refusals {
             let _ = writeln!(
@@ -3177,7 +3231,8 @@ fn cards_list(app: &App) -> Result<i32, CliError> {
         let _ = writeln!(
             out,
             "{}",
-            app.theme.dim("no cards yet — a passing `morpheus verify` promotes one automatically")
+            app.theme
+                .dim("no cards yet — a passing `morpheus verify` promotes one automatically")
         );
     } else {
         let rows: Vec<Vec<Cell>> = cards
@@ -3250,7 +3305,8 @@ fn cards_search(app: &App, query: &str) -> Result<i32, CliError> {
         let _ = writeln!(
             out,
             "{}",
-            app.theme.dim("no matches — run `morpheus cards rebuild` if the index is stale")
+            app.theme
+                .dim("no matches — run `morpheus cards rebuild` if the index is stale")
         );
     } else {
         let rows: Vec<Vec<Cell>> = hits
@@ -3306,12 +3362,18 @@ fn cards_rebuild(app: &App) -> Result<i32, CliError> {
     let _ = writeln!(
         out,
         "{}",
-        app.theme.green(format!("indexed {count} card(s) into the disposable FTS5 index"))
+        app.theme.green(format!(
+            "indexed {count} card(s) into the disposable FTS5 index"
+        ))
     );
     let _ = writeln!(
         out,
         "{}",
-        kv(&app.theme, "index", display_path(engine.memory().index_path()))
+        kv(
+            &app.theme,
+            "index",
+            display_path(engine.memory().index_path())
+        )
     );
     let value = json!({
         "status": "ok",
@@ -3385,7 +3447,8 @@ fn cmd_learn(app: &App, args: LearnArgs) -> Result<i32, CliError> {
         let _ = writeln!(
             out,
             "{}",
-            app.theme.dim("the next turn carries this note in its prompt")
+            app.theme
+                .dim("the next turn carries this note in its prompt")
         );
     }
     let value = json!({
@@ -3505,13 +3568,22 @@ fn cards_promote(app: &App, args: PromoteArgs) -> Result<i32, CliError> {
             let _ = writeln!(out, "{}", kv(&app.theme, "scope", &card.scope));
             let _ = writeln!(out, "{}", kv(&app.theme, "summary", &card.summary));
             let _ = writeln!(out, "{}", kv(&app.theme, "mark ref", &card.mark_ref));
-            let _ = writeln!(out, "{}", kv(&app.theme, "handle", app.theme.dim(&card.handle)));
-            let _ = writeln!(out, "{}", kv(&app.theme, "sha256", app.theme.dim(&card.sha256)));
+            let _ = writeln!(
+                out,
+                "{}",
+                kv(&app.theme, "handle", app.theme.dim(&card.handle))
+            );
+            let _ = writeln!(
+                out,
+                "{}",
+                kv(&app.theme, "sha256", app.theme.dim(&card.sha256))
+            );
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
                 "{}",
-                app.theme.dim("run `morpheus cards rebuild` to refresh the search index")
+                app.theme
+                    .dim("run `morpheus cards rebuild` to refresh the search index")
             );
             let value = json!({
                 "status": "promoted",
@@ -3533,7 +3605,8 @@ fn cards_promote(app: &App, args: PromoteArgs) -> Result<i32, CliError> {
             let _ = writeln!(
                 out,
                 "{}",
-                app.theme.dim("only a passing deterministic Mark can promote a card")
+                app.theme
+                    .dim("only a passing deterministic Mark can promote a card")
             );
             let value = json!({
                 "status": "rejected",
@@ -3589,7 +3662,8 @@ fn handles_list(app: &App) -> Result<i32, CliError> {
         let _ = writeln!(
             out,
             "{}",
-            app.theme.dim("no receipt blobs yet — elided receipts appear here")
+            app.theme
+                .dim("no receipt blobs yet — elided receipts appear here")
         );
     } else {
         let rows: Vec<Vec<Cell>> = entries
@@ -3759,8 +3833,7 @@ fn last_ledger_row(engine: &MorpheusEngine) -> Result<Option<LedgerRow>, CliErro
 }
 
 fn last_row_point(engine: &MorpheusEngine) -> Result<Option<(u64, String)>, CliError> {
-    Ok(last_ledger_row(engine)?
-        .map(|row| (row.seq, row.row_sha256.clone())))
+    Ok(last_ledger_row(engine)?.map(|row| (row.seq, row.row_sha256.clone())))
 }
 
 fn ledger_point_text(point: Option<&(u64, String)>) -> String {
@@ -3818,7 +3891,10 @@ fn kv(theme: &theme::Theme, label: &str, value: impl Display) -> String {
 }
 
 fn pad(text: &str, width: usize) -> String {
-    format!("{text}{}", " ".repeat(width.saturating_sub(text.chars().count())))
+    format!(
+        "{text}{}",
+        " ".repeat(width.saturating_sub(text.chars().count()))
+    )
 }
 
 fn join_names(names: &[String]) -> String {
@@ -3863,10 +3939,7 @@ fn row_summary(row: &LedgerRow) -> String {
             format!("{model} · {tokens} prefix tokens")
         }
         RowKind::ResponseObserved => format!("turn {}", row.turn_count.unwrap_or(0)),
-        RowKind::DeliveryRefused => row
-            .reason
-            .clone()
-            .unwrap_or_else(|| "refused".into()),
+        RowKind::DeliveryRefused => row.reason.clone().unwrap_or_else(|| "refused".into()),
         RowKind::MarkRecorded => format!(
             "{} · {}",
             row.mark_state.clone().unwrap_or_else(|| "Marked".into()),
@@ -4052,8 +4125,7 @@ pub(crate) fn handoff_packet(
     recent_messages: Vec<HandoffMessage>,
 ) -> Result<HandoffPacket, CliError> {
     let state = engine.latest_mark_state()?;
-    let mut packet =
-        engine.handoff_with_recent(intent, handles, state, from, to, recent_messages);
+    let mut packet = engine.handoff_with_recent(intent, handles, state, from, to, recent_messages);
     engine.seal_handoff_reference(&mut packet)?;
     packet.verify()?;
     Ok(packet)

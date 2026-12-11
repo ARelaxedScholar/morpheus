@@ -245,6 +245,8 @@ morpheus
 | Start a fresh conversation tab (resets context & warm ACP) | `/new` (or `/new <name>`) |
 | Fork, browse, or rewind conversation branches | `/fork [name]`, `/tree [phrase]` (full history incl. resumed turns & tool calls; type or pass a phrase to fuzzy-find a jump point) |
 | Compact context & reset warm session | `/compact [focus]` |
+| Steer the running turn (delivered before its next step, no interrupt) | `/steer <msg>` (built-in harness; external CLIs queue it for the next turn) |
+| Interrupt the active turn and send now | `/force [msg]`, `Ctrl+S`, `Alt+Enter` |
 | Copy last reply (OSC 52 / `pbcopy` / `wl-copy` / `xclip`) / export / rename | `/copy`, `/export [path]`, `/name <name>` |
 | Colorized git diff / reversible checkpoint undo / isolated worktrees | `/diff`, `/undo [list]`, `/worktree [new|switch|remove]` |
 | Interactive settings editor / harness auth login | `/settings`, `/login [harness]` |

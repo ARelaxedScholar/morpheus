@@ -34,8 +34,8 @@ pub mod secrets;
 pub mod sessions;
 pub mod skills;
 pub mod team;
-pub mod trust;
 pub mod tools;
+pub mod trust;
 
 pub use acp::{
     run_acp_logout, run_acp_prompt, AcpCancelHandle, AcpEvent, AcpPermissionAnswer,
@@ -56,34 +56,26 @@ pub use codex::{CodexCancelHandle, CodexSession};
 pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
 pub use git_safety::{
-    checkpoint_label, create_checkpoint, create_worktree, git_branch_label, git_diff, git_repo_root,
-    list_checkpoints, list_worktrees, remove_worktree, resolve_worktree, restore_checkpoint,
-    DiffMode, DiffReport, GitCheckpoint, RestoreOutcome, WorktreeInfo,
+    checkpoint_label, create_checkpoint, create_worktree, git_branch_label, git_diff,
+    git_repo_root, list_checkpoints, list_worktrees, remove_worktree, resolve_worktree,
+    restore_checkpoint, DiffMode, DiffReport, GitCheckpoint, RestoreOutcome, WorktreeInfo,
 };
 pub use handoff::{HandoffMessage, HandoffPacket};
-pub use skills::{Skill, SkillRegistry};
-pub use team::{
-    load as load_team, promote_to_workspace as promote_team_to_workspace, save as save_team,
-    save_target as team_save_target, save_user as save_user_team, save_workspace as
-    save_workspace_team, user_team_path, workspace_team_path, TeamConfig, TeamLoad, TeamMember,
-    TeamSlot, TEAM_FILE_NAME,
-};
-pub use trust::{is_workspace_trusted, trust_workspace, trusted_workspaces, untrust_workspace};
 pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
 pub use instructions::{
     discover_project_instructions, render_project_instructions_block, ProjectInstruction,
     MAX_INSTRUCTION_FILE_BYTES, MAX_TOTAL_INSTRUCTIONS_BYTES,
 };
+pub use learn::{card_text, distill, marked_row, pick_distiller, DistilledCard};
 pub use ledger::{
     ChainReport, ElidedRef, LedgerRow, MarkRow, PolicySnapshot, RowKind, ShapeAccounting,
     SightLedger,
 };
-pub use learn::{card_text, distill, marked_row, pick_distiller, DistilledCard};
 pub use mark::{verify_command, verify_edelweiss, verify_file_hash, Mark, VerificationReport};
 pub use mcp::{
     clear_mcp_caches, clear_mcp_disk_cache, McpCallResult, McpConfigFile, McpManager, McpRegistry,
-    McpServer, McpToolInfo, McpTransport, DEFAULT_MCP_CALL_TIMEOUT_MS, DEFAULT_MCP_STARTUP_TIMEOUT_MS,
-    MAX_MCP_TIMEOUT_MS, MCP_PROTOCOL_VERSION,
+    McpServer, McpToolInfo, McpTransport, DEFAULT_MCP_CALL_TIMEOUT_MS,
+    DEFAULT_MCP_STARTUP_TIMEOUT_MS, MAX_MCP_TIMEOUT_MS, MCP_PROTOCOL_VERSION,
 };
 pub use memory::{now_unix_s, Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
 pub use models::{
@@ -99,7 +91,6 @@ pub use profiles::{
     default_profiles, find_profile, load_profile, load_profiles, prompt_section_granted,
     prompt_section_names, write_default_profiles, PolicyConfig, RoleProfile,
 };
-pub use tools::{DispatchConfig, DispatchTarget};
 pub use providers::{
     decode_base64, detect_image_media_type, encode_base64, image_extension_for_mime,
     origin_from_url, prewarm_provider_origin, shared_http_agent, ContentBlock, ImagePart, Message,
@@ -114,6 +105,15 @@ pub use sessions::{
     resume_foreign_session, ConversationPreview, ConversationReplay, PreviewMessage, PreviewRole,
     ReplayToolCall, ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
+pub use skills::{Skill, SkillRegistry};
+pub use team::{
+    load as load_team, promote_to_workspace as promote_team_to_workspace, save as save_team,
+    save_target as team_save_target, save_user as save_user_team,
+    save_workspace as save_workspace_team, user_team_path, workspace_team_path, TeamConfig,
+    TeamLoad, TeamMember, TeamSlot, TEAM_FILE_NAME,
+};
+pub use tools::{DispatchConfig, DispatchTarget};
+pub use trust::{is_workspace_trusted, trust_workspace, trusted_workspaces, untrust_workspace};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

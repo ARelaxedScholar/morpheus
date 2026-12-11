@@ -268,7 +268,8 @@ pub enum SecretsCmd {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum McpTransportArg {    Stdio,
+pub enum McpTransportArg {
+    Stdio,
     Http,
     Sse,
 }

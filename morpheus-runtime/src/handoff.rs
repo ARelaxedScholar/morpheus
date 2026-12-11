@@ -115,10 +115,7 @@ impl HandoffPacket {
     }
 
     /// Replace the verbatim turns and reseal the packet.
-    pub fn set_recent_messages(
-        &mut self,
-        messages: impl IntoIterator<Item = HandoffMessage>,
-    ) {
+    pub fn set_recent_messages(&mut self, messages: impl IntoIterator<Item = HandoffMessage>) {
         let mut recent: Vec<HandoffMessage> = messages
             .into_iter()
             .filter(|message| !message.text.trim().is_empty())
@@ -185,7 +182,9 @@ impl HandoffPacket {
         out.push_str("]\n");
 
         if self.recent_messages.is_empty() {
-            out.push_str("The trailing turns were unavailable; continue from the compacted handoff below.\n");
+            out.push_str(
+                "The trailing turns were unavailable; continue from the compacted handoff below.\n",
+            );
         } else {
             out.push_str(&format!(
                 "You are taking over mid-task. The last {} messages are reproduced verbatim, oldest first:\n",
@@ -318,7 +317,6 @@ mod tests {
         restored.verify().unwrap();
     }
 
-
     #[test]
     fn recent_messages_are_capped_rendered_and_covered_by_the_seal() {
         let packet = HandoffPacket::new(
@@ -333,11 +331,17 @@ mod tests {
             HandoffMessage::new(role, format!("message {i}"))
         }));
 
-        assert_eq!(packet.recent_messages.len(), 5, "only the trailing five survive");
+        assert_eq!(
+            packet.recent_messages.len(),
+            5,
+            "only the trailing five survive"
+        );
         assert_eq!(packet.recent_messages[0].text, "message 3");
         assert_eq!(packet.recent_messages[0].role, "user");
         assert_eq!(packet.recent_messages[1].role, "assistant");
-        packet.verify().expect("recent messages are covered by the seal");
+        packet
+            .verify()
+            .expect("recent messages are covered by the seal");
 
         let block = packet.render_prompt_block(Some("/tmp/session.jsonl"));
         assert!(block.contains("source /tmp/session.jsonl"));
@@ -350,15 +354,14 @@ mod tests {
         // A persisted reference is advertised by its real receipt handle.
         let mut packet = packet;
         packet.set_packet_receipt("sha256:feed");
-        packet.verify().expect("receipt handle is covered by the seal");
+        packet
+            .verify()
+            .expect("receipt handle is covered by the seal");
         let block = packet.render_prompt_block(None);
         assert!(block.contains("packet reference: sha256:feed (retrieve with read_handle)"));
         assert!(!block.contains("the reference document was not persisted"));
 
-        let long = HandoffMessage::new(
-            "user",
-            "x".repeat(HANDOFF_MAX_MESSAGE_CHARS + 256),
-        );
+        let long = HandoffMessage::new("user", "x".repeat(HANDOFF_MAX_MESSAGE_CHARS + 256));
         assert!(long.text.chars().count() <= HANDOFF_MAX_MESSAGE_CHARS);
         assert!(long.text.contains('…'));
     }

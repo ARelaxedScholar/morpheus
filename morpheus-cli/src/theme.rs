@@ -334,7 +334,11 @@ pub fn render_ribbon(theme: &Theme, ribbon: &Ribbon<'_>) -> String {
     };
 
     [
-        format!("{} {}", theme.bold(theme.teal("[MORPHEUS]")), theme.bold(ribbon.role)),
+        format!(
+            "{} {}",
+            theme.bold(theme.teal("[MORPHEUS]")),
+            theme.bold(ribbon.role)
+        ),
         format!(
             "{} ({})",
             theme.cyan(ribbon.harness),
@@ -659,11 +663,7 @@ pub fn render_refusal_card(
     ];
     if let Some((seq, hash)) = ledger {
         rows.push(CardRow::toned("ledger", format!("seq {seq}"), Tone::Dim));
-        rows.push(CardRow::toned(
-            "row_sha256",
-            hash.to_string(),
-            Tone::Dim,
-        ));
+        rows.push(CardRow::toned("row_sha256", hash.to_string(), Tone::Dim));
     }
     render_card(theme, &format!("REFUSED · {code}"), Tone::Refused, &rows)
 }
@@ -760,7 +760,10 @@ pub fn render_table(theme: &Theme, headers: &[&str], rows: &[Vec<Cell>]) -> Stri
 }
 
 fn pad_plain(text: &str, width: usize) -> String {
-    format!("{text}{}", " ".repeat(width.saturating_sub(text.chars().count())))
+    format!(
+        "{text}{}",
+        " ".repeat(width.saturating_sub(text.chars().count()))
+    )
 }
 
 fn truncate_plain(text: &str, width: usize) -> String {
@@ -855,16 +858,10 @@ pub(crate) fn refusal_hint(reason: RefusalReason) -> &'static str {
         RefusalReason::ToolsetNotGranted | RefusalReason::PromptSectionNotGranted => {
             "drop the axis, or extend it in the role's profile."
         }
-        RefusalReason::UnboundReceipt => {
-            "bind a handle first, or use --receipts full."
-        }
+        RefusalReason::UnboundReceipt => "bind a handle first, or use --receipts full.",
         RefusalReason::StalePolicy => "reopen the pane, then retry.",
-        RefusalReason::UnknownHarness => {
-            "run `morpheus status` to see every known harness."
-        }
-        RefusalReason::BudgetExhausted => {
-            "raise max_fuel on the role profile or start a new tab."
-        }
+        RefusalReason::UnknownHarness => "run `morpheus status` to see every known harness.",
+        RefusalReason::BudgetExhausted => "raise max_fuel on the role profile or start a new tab.",
         RefusalReason::UnsupportedAdapterAxis => {
             "drop the axis (e.g. /freehand off), or use the built-in morpheus harness."
         }
@@ -1222,7 +1219,7 @@ fn extract_object(object: &Map<String, Value>) -> Vec<Piece> {
                     .collect()
             } else {
                 pieces
-            }
+            };
         }
         // pi JSON mode: tool execution lifecycle. Show the call once, at start.
         "tool_execution_start" => {
@@ -1250,13 +1247,28 @@ fn extract_object(object: &Map<String, Value>) -> Vec<Piece> {
             return Vec::new();
         }
         // Lifecycle and status-only records from pi and opencode.
-        "session" | "agent_start" | "agent_end" | "agent_settled" | "turn_start"
-        | "turn_end" | "message_start" | "step_start" | "step_finish"
-        | "tool_execution_update" | "tool_execution_end" | "queue_update"
-        | "session_info_changed" | "thinking_level_changed" | "entry_appended"
-        | "compaction_start" | "compaction_end" | "auto_retry_start"
-        | "auto_retry_end" | "summarization_retry_scheduled"
-        | "summarization_retry_attempt_start" | "summarization_retry_finished" => {
+        "session"
+        | "agent_start"
+        | "agent_end"
+        | "agent_settled"
+        | "turn_start"
+        | "turn_end"
+        | "message_start"
+        | "step_start"
+        | "step_finish"
+        | "tool_execution_update"
+        | "tool_execution_end"
+        | "queue_update"
+        | "session_info_changed"
+        | "thinking_level_changed"
+        | "entry_appended"
+        | "compaction_start"
+        | "compaction_end"
+        | "auto_retry_start"
+        | "auto_retry_end"
+        | "summarization_retry_scheduled"
+        | "summarization_retry_attempt_start"
+        | "summarization_retry_finished" => {
             return Vec::new();
         }
         _ => {}
@@ -1291,7 +1303,9 @@ fn extract_content(content: &Value) -> Vec<Piece> {
                 .and_then(Value::as_str)
                 .map(|text| vec![Piece::Text(text.to_string())])
                 .unwrap_or_default(),
-            Some("tool_use") => tool_piece(object).map(|piece| vec![piece]).unwrap_or_default(),
+            Some("tool_use") => tool_piece(object)
+                .map(|piece| vec![piece])
+                .unwrap_or_default(),
             Some("tool_result") => Vec::new(),
             _ => object
                 .get("text")
@@ -1318,9 +1332,9 @@ fn extract_stream_event(event: &Value) -> Vec<Piece> {
             .get("content_block")
             .map(extract_content)
             .unwrap_or_default(),
-        Some("message_delta" | "message_start" | "message_stop" | "content_block_stop" | "ping") => {
-            Vec::new()
-        }
+        Some(
+            "message_delta" | "message_start" | "message_stop" | "content_block_stop" | "ping",
+        ) => Vec::new(),
         _ => extract_generic(object),
     }
 }
@@ -1363,9 +1377,9 @@ fn extract_item(item: &Value) -> Vec<Piece> {
             .and_then(Value::as_str)
             .map(|command| vec![Piece::Tool(format!("exec {command}"))])
             .unwrap_or_default(),
-        Some("mcp_tool_call") | Some("tool_call") => {
-            tool_piece(object).map(|piece| vec![piece]).unwrap_or_default()
-        }
+        Some("mcp_tool_call") | Some("tool_call") => tool_piece(object)
+            .map(|piece| vec![piece])
+            .unwrap_or_default(),
         Some("reasoning") => Vec::new(),
         _ => extract_generic(object),
     }
@@ -1711,7 +1725,10 @@ mod tests {
                 seq: Some(2),
             },
         );
-        assert_eq!(footer, "ok · 2.2s · 7,319 in (96% cached) · 3 out · fuel 49 · seq 2");
+        assert_eq!(
+            footer,
+            "ok · 2.2s · 7,319 in (96% cached) · 3 out · fuel 49 · seq 2"
+        );
         assert!(!footer.contains('\x1b'));
         assert!(!footer.contains("Some("));
     }
