@@ -236,7 +236,7 @@ pub fn discover_models_with(
         .map(|spec| spec.name)
         .unwrap_or(harness);
     let mut models = match canonical {
-        "reasonix" => discover_reasonix(workspace_dir, home),
+        "reasonix" => discover_reasonix(workspace_dir, home, live),
         "pi" => discover_pi(home),
         "opencode" => discover_opencode(home, live),
         "claude" => discover_claude(home),
@@ -388,7 +388,28 @@ fn read_config(path: &Path) -> Option<String> {
 // reasonix
 // ---------------------------------------------------------------------------
 
-fn discover_reasonix(workspace_dir: Option<&Path>, home: Option<&Path>) -> Vec<DiscoveredModel> {
+fn discover_reasonix(
+    workspace_dir: Option<&Path>,
+    home: Option<&Path>,
+    live: bool,
+) -> Vec<DiscoveredModel> {
+    // Reasonix resolves config `models` entries against its own catalog: names
+    // it does not know are dropped, and ACP `session/new` rejects anything else
+    // (`unknown model "deepseek-flash/deepseek-v4-flash"`). Only the harness's
+    // own resolved catalog is safe to offer, so ask it when live discovery is on.
+    if live {
+        if let Some(output) = run_live_models(
+            "reasonix",
+            "reasonix",
+            &["doctor", "--json"],
+            Duration::from_secs(20),
+        ) {
+            let models = parse_reasonix_doctor(&output, "reasonix doctor");
+            if !models.is_empty() {
+                return models;
+            }
+        }
+    }
     let mut candidates = Vec::new();
     if let Some(ws) = workspace_dir {
         let path = ws.join("reasonix.toml");
@@ -466,6 +487,51 @@ fn parse_reasonix_config(text: &str, source: &str) -> Vec<DiscoveredModel> {
         }
     }
     models
+}
+
+/// `reasonix doctor --json` reports the models Reasonix actually resolved for
+/// each provider (`providers[].models`, de-aliased and de-duplicated) plus the
+/// effective `config.default_model`, which is `provider/model`.
+fn parse_reasonix_doctor(text: &str, source: &str) -> Vec<DiscoveredModel> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let default_model = value
+        .get("config")
+        .and_then(|config| config.get("default_model"))
+        .and_then(Value::as_str);
+    let Some(providers) = value.get("providers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for provider in providers {
+        let Some(name) = provider.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let entries = provider
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for entry in entries {
+            let prefix = format!("{name}/");
+            let id = if entry.starts_with(&prefix) {
+                entry.to_string()
+            } else {
+                format!("{prefix}{entry}")
+            };
+            let is_default = default_model == Some(id.as_str()) || default_model == Some(entry);
+            models.push(make(id, Some(name.to_string()), is_default, source));
+        }
+    }
+    dedupe_models(models)
 }
 
 fn reasonix_fallback() -> Vec<DiscoveredModel> {
@@ -1831,6 +1897,42 @@ mod tests {
     fn tier_inference_matches_exact_tokens_not_substrings() {
         assert_eq!(infer_model_tier("gemini-4-neon"), ModelTier::Frontier);
         assert_eq!(infer_model_tier("o4-mini"), ModelTier::Lower);
+    }
+
+    #[test]
+    fn reasonix_doctor_models_are_the_resolved_catalog() {
+        // Real `reasonix doctor --json` shape: the config asked for
+        // `deepseek-v4-flash`, Reasonix resolved it to `deepseek-flash`.
+        let text = r#"{
+            "config": {"default_model": "deepseek-flash/deepseek-flash"},
+            "providers": [
+                {"name": "deepseek-flash", "models": ["deepseek-flash"]},
+                {"name": "deepseek-pro", "models": ["deepseek-v4-pro", ""]}
+            ]
+        }"#;
+        let models = parse_reasonix_doctor(text, "reasonix doctor");
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["deepseek-flash/deepseek-flash", "deepseek-pro/deepseek-v4-pro"]
+        );
+        assert_eq!(models[0].provider.as_deref(), Some("deepseek-flash"));
+        assert!(models[0].is_default);
+        assert!(!models[1].is_default);
+    }
+
+    #[test]
+    fn reasonix_doctor_garbage_yields_nothing() {
+        assert!(parse_reasonix_doctor("not json", "reasonix doctor").is_empty());
+        assert!(parse_reasonix_doctor("{\"providers\":[]}", "reasonix doctor").is_empty());
+    }
+
+    #[test]
+    fn reasonix_doctor_accepts_provider_qualified_entries() {
+        let text = r#"{"providers":[{"name":"deepseek-flash","models":["deepseek-flash/deepseek-flash"]}]}"#;
+        let models = parse_reasonix_doctor(text, "reasonix doctor");
+        assert_eq!(models.len(), 1, "no double prefix: {:?}", models[0].id);
+        assert_eq!(models[0].id, "deepseek-flash/deepseek-flash");
     }
 
     #[test]
