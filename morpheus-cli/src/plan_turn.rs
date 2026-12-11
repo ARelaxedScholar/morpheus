@@ -798,6 +798,14 @@ mod tests {
                 "external preamble must carry the full protocol prompt: {external}"
             );
             assert!(
+                external.contains("read-only file tools (read, grep, glob, ls)"),
+                "the plan preamble must promise the read-only fs surface: {external}"
+            );
+            assert!(
+                !external.contains("No tools are available"),
+                "the planner is a reader; never claim it has no tools: {external}"
+            );
+            assert!(
                 !external.contains("switch with `/harness morpheus`"),
                 "the switch-harness note must disappear: {external}"
             );

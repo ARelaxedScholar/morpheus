@@ -284,6 +284,53 @@ pub fn extract_plan(text: &str) -> PlanParse {
     }
 }
 
+/// Remove every `morpheus-plan` fenced block from text, leaving prose and
+/// other fenced blocks untouched.
+///
+/// The plan itself is rendered as a dedicated card by the front end; echoing
+/// the raw JSON in the transcript would bury the goal and the steps.
+pub fn strip_plan_blocks(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let Some((fence, run)) = opening_fence(lines[index]) else {
+            kept.push(lines[index]);
+            index += 1;
+            continue;
+        };
+        let info = lines[index]
+            .trim_start()
+            .chars()
+            .skip(run)
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let mut cursor = index + 1;
+        let mut closed = false;
+        while cursor < lines.len() {
+            if closing_fence(lines[cursor], fence, run) {
+                closed = true;
+                break;
+            }
+            cursor += 1;
+        }
+        let end = if closed { cursor + 1 } else { lines.len() };
+        if !info.eq_ignore_ascii_case("morpheus-plan") {
+            kept.extend_from_slice(&lines[index..end]);
+        }
+        index = end;
+    }
+    let mut out = kept.join("\n");
+    while out.starts_with('\n') {
+        out.remove(0);
+    }
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
 /// Keep serde's line/column message short and stable enough to surface.
 fn short_json_error(error: &serde_json::Error) -> String {
     let message = error.to_string();
@@ -1432,11 +1479,16 @@ fn bound_reviewer_findings(findings: &[ReviewerFinding]) -> (Vec<ReviewerFinding
     (bounded, truncated)
 }
 
-/// Self-contained instruction block telling a harness-less orchestrator how to
+/// Self-contained instruction block telling an external orchestrator how to
 /// emit a plan instead of calling a `dispatch` tool it does not have.
+///
+/// The planner is a reader: it may inspect the workspace with its harness's
+/// read-only filesystem tools, and it must never write, edit, or run shell.
+/// Those axes stay denied by the allowlist handed to the harness, not by a
+/// prompt claim that no tools exist.
 pub const PLAN_PROTOCOL_PROMPT: &str = "\
 [MORPHEUS PLAN PROTOCOL]
-No tools are available to you. Do not attempt tool calls. To delegate work, emit exactly ONE fenced block:
+Inspect the workspace with read-only file tools (read, grep, glob, ls) in your harness's names; do not write, edit, or run shell. To delegate work, emit exactly ONE fenced block:
 
 ```morpheus-plan
 {\"goal\":\"what the plan achieves\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"self-contained implementation task\",\"depends_on\":[]},{\"id\":\"s2\",\"role\":\"reviewer\",\"task\":\"audit the implementation and tests\",\"depends_on\":[\"s1\"]}],\"max_rounds\":1}
@@ -2494,6 +2546,36 @@ mod tests {
             PlanParse::Malformed(message) => assert!(message.contains("invalid plan JSON")),
             other => panic!("expected Malformed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn strip_removes_only_the_plan_block_and_keeps_prose() {
+        let text = "Plan follows.\n\n```morpheus-plan\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"t\"}]}\n```\nThanks.";
+        let stripped = strip_plan_blocks(text);
+        assert_eq!(stripped, "Plan follows.\n\nThanks.");
+        assert!(matches!(extract_plan(&stripped), PlanParse::Absent));
+    }
+
+    #[test]
+    fn strip_leaves_other_fences_untouched() {
+        let text = "before\n```sh\necho hi\n```\n```MORPHEUS-PLAN\n{\"goal\":\"g\",\"steps\":[]}\n```\nafter";
+        let stripped = strip_plan_blocks(text);
+        assert_eq!(stripped, "before\n```sh\necho hi\n```\nafter");
+    }
+
+    #[test]
+    fn strip_handles_tilde_fences_and_unclosed_blocks() {
+        let text = "intro\n~~~morpheus-plan\n{\"goal\":\"g\",\"steps\":[]}\n~~~\noutro";
+        assert_eq!(strip_plan_blocks(text), "intro\noutro");
+        // An unclosed plan fence runs to EOF, as `extract_plan` does.
+        let unclosed = "intro\n```morpheus-plan\n{\"goal\":\"g\"}";
+        assert_eq!(strip_plan_blocks(unclosed), "intro");
+    }
+
+    #[test]
+    fn strip_of_a_plan_only_reply_is_empty() {
+        let text = "```morpheus-plan\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"t\"}]}\n```";
+        assert!(strip_plan_blocks(text).is_empty());
     }
 
     #[test]
@@ -3586,6 +3668,32 @@ mod tests {
     fn protocol_prompt_is_self_contained_and_bounded() {
         assert!(PLAN_PROTOCOL_PROMPT.contains("morpheus-plan"));
         assert!(PLAN_PROTOCOL_PROMPT.len() < 1536);
+    }
+
+    /// The planner is a reader: the protocol must promise the read-only fs
+    /// tools it is actually granted, and must never claim it has no tools.
+    #[test]
+    fn protocol_prompt_states_the_read_only_tool_contract() {
+        assert!(
+            !PLAN_PROTOCOL_PROMPT.contains("No tools are available"),
+            "{PLAN_PROTOCOL_PROMPT}"
+        );
+        assert!(
+            PLAN_PROTOCOL_PROMPT.contains("read-only file tools (read, grep, glob, ls)"),
+            "{PLAN_PROTOCOL_PROMPT}"
+        );
+        assert!(
+            PLAN_PROTOCOL_PROMPT.contains("do not write, edit, or run shell"),
+            "{PLAN_PROTOCOL_PROMPT}"
+        );
+        // The delegation contract itself is unchanged.
+        for rule in ["max_rounds", "max_parallel", "depends_on", "read_only"] {
+            assert!(PLAN_PROTOCOL_PROMPT.contains(rule), "{rule}");
+        }
+        assert!(matches!(
+            extract_plan(PLAN_PROTOCOL_PROMPT),
+            PlanParse::Found(_)
+        ));
     }
 
     #[test]

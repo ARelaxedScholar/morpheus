@@ -834,14 +834,80 @@ fn reasonix_dry_run_uses_print_json_not_the_redacted_event_stream() {
             "-p",
             "--output-format",
             "json",
+            "--permission-mode",
+            "read-only",
             "say hello",
             "--model",
             "deepseek-v4.1-pro",
             "--allowed-tools",
-            "search,memory,marks,web"
+            "read_file,ls,glob,grep"
         ]
     );
     assert!(!args.contains(&"--events-jsonl"));
+}
+
+/// The orchestrator is a reader. On every harness that documents a tool
+/// allowlist, the planner must receive exactly its read-only filesystem tools
+/// (`read`, `grep`, `glob`, `ls` in that harness's vocabulary) and nothing
+/// write- or shell-capable.
+#[test]
+fn planner_allowlist_is_read_only_and_never_write_or_shell() {
+    let dir = temp_dir("planner-read-only-tools");
+    assert!(run(&dir, &["init"]).status.success());
+
+    for (harness, flag, expected) in [
+        ("reasonix", "--allowed-tools", "read_file,ls,glob,grep"),
+        ("pi", "--tools", "read,grep,find,ls"),
+    ] {
+        let output = run_json(
+            &dir,
+            &[
+                "run",
+                "--role",
+                "orchestrator",
+                "--harness",
+                harness,
+                "--dry-run",
+                "say hello",
+            ],
+        );
+        assert!(output.status.success(), "{harness}: {}", stdout(&output));
+        let value = json_of(&output);
+        assert_eq!(value["status"], "preview", "{harness}: {value}");
+        let args: Vec<&str> = value["command"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        let index = args
+            .iter()
+            .position(|arg| *arg == flag)
+            .unwrap_or_else(|| panic!("{harness} did not pass {flag}: {args:?}"));
+        let allowlist = args[index + 1];
+        assert_eq!(allowlist, expected, "{harness}");
+        for tool in allowlist.split(',') {
+            let tool = tool.trim();
+            let lower = tool.to_ascii_lowercase();
+            for denied in ["write", "edit", "bash", "shell", "exec", "terminal"] {
+                assert!(
+                    !lower.contains(denied),
+                    "{harness} planner allowlist leaked {denied}: {allowlist}"
+                );
+            }
+            assert_ne!(
+                lower, "file",
+                "{harness} planner got the read+write file toolset"
+            );
+            assert!(
+                matches!(
+                    lower.as_str(),
+                    "read" | "read_file" | "grep" | "glob" | "ls" | "find"
+                ),
+                "{harness} planner got a non-reader tool: {tool}"
+            );
+        }
+    }
 }
 
 /// A stand-in `reasonix` that prints the same final JSON document the real

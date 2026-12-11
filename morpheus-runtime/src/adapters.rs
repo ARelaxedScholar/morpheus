@@ -117,6 +117,40 @@ pub fn acp_permission_args(harness: &str, posture: PermissionPosture) -> &'stati
     }
 }
 
+/// Native read-only filesystem tools for a harness that documents a tool
+/// allowlist, in the harness's own vocabulary.
+///
+/// A native `file` grant is read *and* write, so a shell-less read-only role
+/// (the orchestrator/planner) cannot be narrowed by naming a `file` toolset:
+/// it must be given the harness's read tools by name. Harnesses with no
+/// documented allowlist return an empty list; Morpheus never emulates a flag
+/// the CLI does not have.
+pub fn read_only_native_tools(harness: &str) -> &'static [&'static str] {
+    match harness {
+        // Claude Code permission-rule names.
+        "claude" => &["Read", "Grep", "Glob", "LS"],
+        // reasonix's built-in tool names (`read_file/write_file/edit_file/
+        // move_file/bash/ls/glob/grep`). Claude-style aliases are accepted but
+        // the native names are the documented allowlist vocabulary.
+        "reasonix" => &["read_file", "ls", "glob", "grep"],
+        // pi's documented tool names (`--tools`).
+        "pi" => &["read", "grep", "find", "ls"],
+        _ => &[],
+    }
+}
+
+/// True when a grant can neither write the repo nor run shell.
+///
+/// This is the planner/reader posture: read tools are allowed, write and
+/// shell are not. [`CallContext::read_only_planner`] carries the same
+/// classification into the native builder, which selects the harness's own
+/// read-only mode (`opencode --agent plan`, `codex --sandbox read-only`)
+/// instead of trusting the operator's global permission posture.
+pub fn grant_is_read_only_role(grant: Grant) -> bool {
+    !crate::tools::workspace_granted(grant.workspaces, "repo_write")
+        && !crate::tools::toolset_granted(grant.toolsets, "terminal")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliPrompt {
     Positional,
@@ -934,6 +968,10 @@ pub struct CallContext {
     pub thinking_effort: Option<String>,
     /// Tool-authority posture translated into the harness's documented flags.
     pub permission: PermissionPosture,
+    /// True for a read-only planner role (the orchestrator): the native
+    /// builder selects the harness's own read-only mode instead of handing
+    /// it the operator's global permission posture.
+    pub read_only_planner: bool,
 }
 
 impl CallContext {
@@ -962,6 +1000,7 @@ impl CallContext {
             prompt_strip_tokens: 0,
             thinking_effort: None,
             permission: PermissionPosture::Ask,
+            read_only_planner: false,
         }
     }
 
@@ -1184,6 +1223,7 @@ impl<'a> WireOverlay<'a> {
             prompt_strip_tokens: shaped.sight.prompt_strip_tokens,
             thinking_effort: None,
             permission: PermissionPosture::default(),
+            read_only_planner: false,
         };
         if let Err(reason) = evaluate(&ctx, shaped.grant, shaped.spec, shaped.current_epoch)? {
             let detail = format!(
@@ -1435,6 +1475,7 @@ impl<'a> NativeCli<'a> {
             thinking_effort,
             None,
             PermissionPosture::Ask,
+            false,
         )
     }
 
@@ -1460,6 +1501,7 @@ impl<'a> NativeCli<'a> {
         thinking_effort: Option<&str>,
         session_id: Option<&str>,
         permission: PermissionPosture,
+        read_only_role: bool,
     ) -> Result<Command> {
         // A harness may expose an official CLI even when its primary adapter
         // tier is `wire_overlay` (e.g. `reasonix -p --output-format json`). Using
@@ -1483,6 +1525,14 @@ impl<'a> NativeCli<'a> {
             .iter()
             .map(|arg| (*arg).to_string())
             .collect();
+        // A planner is a reader. On a harness that ships a native read-only
+        // agent, use it instead of inventing a tool allowlist the CLI does not
+        // have: opencode's `plan` agent denies edits while keeping the read
+        // tools, so the orchestrator can inspect the workspace without gaining
+        // write authority.
+        if read_only_role && spec.name == "opencode" && !prefix.iter().any(|arg| arg == "--agent") {
+            prefix.extend(["--agent".to_string(), "plan".to_string()]);
+        }
         let mut session_args: Vec<String> = Vec::new();
         match session_id {
             None => {}
@@ -1525,11 +1575,45 @@ impl<'a> NativeCli<'a> {
         args.extend(prefix);
         // Permission flags sit before the prompt positional so CLIs that parse
         // the prompt as trailing free text still see their own options.
-        let permission_args: Vec<String> = if cli.prompt_mode == CliPrompt::Acp {
+        let mut permission_args: Vec<String> = if cli.prompt_mode == CliPrompt::Acp {
             acp_permission_args_for(spec.name, permission)
         } else {
             cli_permission_args_for(spec.name, permission)
         };
+        // codex enforces read-only at the sandbox level. A read-only role must
+        // not inherit the operator's `allow` posture (`--dangerously-bypass-
+        // approvals-and-sandbox`), so replace the permission flags outright.
+        if read_only_role && spec.name == "codex" {
+            permission_args.clear();
+            permission_args.extend(
+                ["--sandbox", "read-only", "--ask-for-approval", "never"].map(str::to_string),
+            );
+        }
+        // claude has a native `plan` permission mode. Use it for a planner
+        // instead of inheriting `--dangerously-skip-permissions`; the
+        // `--allowedTools` list is the documented pre-approval, not a
+        // restriction, so the mode is what enforces read-only.
+        if read_only_role && spec.name == "claude" {
+            permission_args.clear();
+            permission_args.extend(["--permission-mode", "plan"].map(str::to_string));
+        }
+        // reasonix's default posture is not read-only; force it for a planner
+        // so a global `--permission allow` cannot widen the role. The tool
+        // allowlist is the other half of the boundary.
+        if read_only_role && spec.name == "reasonix" {
+            match permission_args
+                .iter()
+                .position(|arg| arg == "--permission-mode")
+            {
+                Some(index) if permission_args.get(index + 1).is_some() => {
+                    permission_args[index + 1] = "read-only".to_string();
+                }
+                Some(_) => permission_args.push("read-only".to_string()),
+                None => {
+                    permission_args.extend(["--permission-mode", "read-only"].map(str::to_string));
+                }
+            }
+        }
 
         // `codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]` wants the session
         // id and prompt as trailing positionals, after options.
@@ -1627,6 +1711,7 @@ impl<'a> NativeCli<'a> {
             ctx.thinking_effort.as_deref(),
             None,
             ctx.permission,
+            ctx.read_only_planner,
         )?;
         let shape = ShapeAccounting {
             prefix_bytes: prompt.len() as u64,
@@ -1800,6 +1885,7 @@ impl<'a> NativeCli<'a> {
             ctx.thinking_effort.as_deref(),
             session_id,
             ctx.permission,
+            ctx.read_only_planner,
         )?;
         let stdin_piped = spec
             .cli
@@ -2137,6 +2223,42 @@ program = "wire"
         assert!(!spec.capabilities.supports_toolset_restriction);
         assert!(!spec.capabilities.supports_freehand);
         assert!(!spec.capabilities.supports_edg);
+    }
+
+    #[test]
+    fn read_only_native_tools_are_fs_readers_and_need_a_documented_flag() {
+        // Every harness with a read-only list must document a tool allowlist;
+        // otherwise the names would be refused when the command is built.
+        for harness in ["claude", "reasonix", "pi"] {
+            let tools = read_only_native_tools(harness);
+            assert!(!tools.is_empty(), "{harness} lost its read-only tools");
+            let spec = harness_spec(harness).expect(harness);
+            assert!(
+                spec.cli.and_then(|cli| cli.allowed_tools_flag).is_some(),
+                "{harness} has no tool allowlist flag"
+            );
+            for tool in tools {
+                let lower = tool.to_ascii_lowercase();
+                assert!(
+                    matches!(
+                        lower.as_str(),
+                        "read" | "read_file" | "grep" | "glob" | "ls" | "find"
+                    ),
+                    "{harness}: {tool} is not a read-only fs tool"
+                );
+                assert!(
+                    !lower.contains("write") && !lower.contains("edit") && !lower.contains("bash"),
+                    "{harness}: {tool} is a writer"
+                );
+            }
+        }
+        // No documented allowlist means no names, never emulation.
+        for harness in ["codex", "opencode", "agy", "hashmal-py", "morpheus"] {
+            assert!(
+                read_only_native_tools(harness).is_empty(),
+                "{harness} must not invent a read-only allowlist"
+            );
+        }
     }
 
     #[test]
@@ -2522,6 +2644,7 @@ program = "wire"
             Some("high"),
             Some("sess_123"),
             PermissionPosture::Ask,
+            false,
         )
         .unwrap();
         let args = args_of(&resumed);
@@ -2555,6 +2678,7 @@ program = "wire"
             Some("high"),
             Some("sess_abc"),
             PermissionPosture::Ask,
+            false,
         )
         .unwrap();
         let args = args_of(&command);
@@ -2583,6 +2707,7 @@ program = "wire"
             Some("high"),
             None,
             PermissionPosture::Ask,
+            false,
         )
         .unwrap();
         let args = args_of(&explicit);
@@ -2602,6 +2727,7 @@ program = "wire"
             None,
             Some("sess_pi"),
             PermissionPosture::Ask,
+            false,
         )
         .unwrap();
         let args = args_of(&command);
@@ -2617,6 +2743,171 @@ program = "wire"
             ]
         );
         assert!(!args.iter().any(|arg| arg == "--no-session"));
+    }
+
+    #[test]
+    fn read_only_role_uses_the_harness_native_read_only_mode() {
+        let cwd = PathBuf::from("/tmp");
+
+        // opencode documents a read-only `plan` agent and no tool allowlist.
+        let planner = NativeCli::build_command_with_options(
+            harness_spec("opencode").unwrap(),
+            "plan the work",
+            &[],
+            &cwd,
+            Some("provider/model"),
+            None,
+            None,
+            PermissionPosture::Ask,
+            true,
+        )
+        .unwrap();
+        let args = args_of(&planner);
+        assert!(
+            args.windows(2).any(|pair| pair == ["--agent", "plan"]),
+            "opencode planner must use its native read-only agent: {args:?}"
+        );
+
+        // A writer role keeps opencode's default surface.
+        let writer = NativeCli::build_command_with_options(
+            harness_spec("opencode").unwrap(),
+            "do the work",
+            &[],
+            &cwd,
+            None,
+            None,
+            None,
+            PermissionPosture::Ask,
+            false,
+        )
+        .unwrap();
+        assert!(!args_of(&writer).iter().any(|arg| arg == "--agent"));
+
+        // codex enforces read-only at the sandbox level, independent of the
+        // operator's global permission posture.
+        let codex = NativeCli::build_command_with_options(
+            harness_spec("codex").unwrap(),
+            "plan the work",
+            &[],
+            &cwd,
+            None,
+            None,
+            None,
+            PermissionPosture::Ask,
+            true,
+        )
+        .unwrap();
+        let args = args_of(&codex);
+        let sandbox = args.iter().position(|arg| arg == "--sandbox").unwrap();
+        assert_eq!(args[sandbox + 1], "read-only", "{args:?}");
+        let approval = args
+            .iter()
+            .position(|arg| arg == "--ask-for-approval")
+            .unwrap();
+        assert_eq!(args[approval + 1], "never", "{args:?}");
+
+        // A planner does not inherit an `allow` posture in codex either.
+        let codex_allow = NativeCli::build_command_with_options(
+            harness_spec("codex").unwrap(),
+            "plan the work",
+            &[],
+            &cwd,
+            None,
+            None,
+            None,
+            PermissionPosture::Allow,
+            true,
+        )
+        .unwrap();
+        let args = args_of(&codex_allow);
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox"),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--sandbox", "read-only"]),
+            "{args:?}"
+        );
+
+        // claude's `--allowedTools` pre-approves rather than restricts, so a
+        // planner must select the native plan permission mode.
+        let claude = NativeCli::build_command_with_options(
+            harness_spec("claude").unwrap(),
+            "plan the work",
+            &[],
+            &cwd,
+            None,
+            None,
+            None,
+            PermissionPosture::Allow,
+            true,
+        )
+        .unwrap();
+        let args = args_of(&claude);
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions"),
+            "{args:?}"
+        );
+        let mode = args
+            .iter()
+            .position(|arg| arg == "--permission-mode")
+            .unwrap();
+        assert_eq!(args[mode + 1], "plan", "{args:?}");
+
+        // reasonix has a read-only permission mode; a planner keeps it even
+        // when the operator's global posture is `allow`.
+        let reasonix = NativeCli::build_command_with_options(
+            harness_spec("reasonix").unwrap(),
+            "plan the work",
+            &[],
+            &cwd,
+            None,
+            None,
+            None,
+            PermissionPosture::Allow,
+            true,
+        )
+        .unwrap();
+        let args = args_of(&reasonix);
+        let mode = args
+            .iter()
+            .position(|arg| arg == "--permission-mode")
+            .unwrap();
+        assert_eq!(args[mode + 1], "read-only", "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg == "bypassPermissions"),
+            "{args:?}"
+        );
+
+        // A writer keeps the operator's requested posture.
+        let reasonix_writer = NativeCli::build_command_with_options(
+            harness_spec("reasonix").unwrap(),
+            "do the work",
+            &[],
+            &cwd,
+            None,
+            None,
+            None,
+            PermissionPosture::Allow,
+            false,
+        )
+        .unwrap();
+        let args = args_of(&reasonix_writer);
+        let mode = args
+            .iter()
+            .position(|arg| arg == "--permission-mode")
+            .unwrap();
+        assert_eq!(args[mode + 1], "bypassPermissions", "{args:?}");
+
+        // The grant, not the caller's label, decides the posture.
+        let full = full_grant(1);
+        assert!(!grant_is_read_only_role(full));
+        assert!(grant_is_read_only_role(crate::tools::read_only_grant(full)));
     }
 
     #[test]
@@ -2942,6 +3233,7 @@ allow = ["--auto"]
             Some("high"),
             Some("sess-42"),
             PermissionPosture::Allow,
+            false,
         )
         .unwrap();
         let args: Vec<String> = cmd

@@ -46,7 +46,7 @@ pub use acp::{
 pub use adapters::{
     acp_command_for, acp_permission_args, acp_permission_args_for, adapter_for, all_harness_specs,
     cli_permission_args, cli_permission_args_for, custom_harness_manifest,
-    discover_custom_harnesses, harness_names, harness_spec, is_acp_harness,
+    discover_custom_harnesses, harness_names, harness_spec, is_acp_harness, read_only_native_tools,
     register_custom_harness_manifest, reload_custom_harnesses, save_user_harness_manifest,
     user_harnesses_dir, CallContext, CliPrompt, HarnessManifest, HarnessPermissionsManifest,
     HarnessSpec, NativeCli, NativeCliPreview, NativeCliResult, NativeCliSpec, ObservedResponse,
@@ -90,10 +90,11 @@ pub use models::{
     infer_model_tier, resolve_model_tier, DiscoveredModel,
 };
 pub use plan::{
-    execute_plan, extract_plan, render_results_block, validate_plan, verdict_repair_suffix,
-    PlanOutcome, PlanParse, PlanRunner, PlanStep, StepOutcome, TeamPlan, DEFAULT_PLAN_MAX_PARALLEL,
-    MAX_PLAN_GOAL_BYTES, MAX_PLAN_PARALLEL, MAX_PLAN_RESULT_BYTES, MAX_PLAN_STEPS,
-    MAX_PLAN_TASK_BYTES, MAX_VERDICT_REPAIRS, PLAN_PROTOCOL_PROMPT, READ_ONLY_REPAIR_STOP,
+    execute_plan, extract_plan, render_results_block, strip_plan_blocks, validate_plan,
+    verdict_repair_suffix, PlanOutcome, PlanParse, PlanRunner, PlanStep, StepOutcome, TeamPlan,
+    DEFAULT_PLAN_MAX_PARALLEL, MAX_PLAN_GOAL_BYTES, MAX_PLAN_PARALLEL, MAX_PLAN_RESULT_BYTES,
+    MAX_PLAN_STEPS, MAX_PLAN_TASK_BYTES, MAX_VERDICT_REPAIRS, PLAN_PROTOCOL_PROMPT,
+    READ_ONLY_REPAIR_STOP,
 };
 pub use plugins::{
     active_plugin_tools, discover_plugins, discover_plugins_for_profile, invoke_plugin_json,

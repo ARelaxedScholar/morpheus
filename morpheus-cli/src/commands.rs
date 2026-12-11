@@ -26,10 +26,11 @@ use morpheus_runtime::profiles::{
 };
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::{
-    adapter_for, all_harness_specs, discover_models_for_harness_in, now_unix_ms, sha256_hex,
-    CardDraft, DispatchConfig, DispatchTarget, HandoffMessage, HandoffPacket, LedgerRow,
-    McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine,
-    PermissionPosture, PolicySnapshot, RoleProfile, RowKind, RuntimeError, VerificationReport,
+    adapter_for, all_harness_specs, discover_models_for_harness_in, now_unix_ms,
+    read_only_native_tools, sha256_hex, CardDraft, DispatchConfig, DispatchTarget, HandoffMessage,
+    HandoffPacket, LedgerRow, McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport,
+    MorpheusEngine, PermissionPosture, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
+    VerificationReport,
 };
 use serde_json::{json, Value};
 use std::fmt::Display;
@@ -1988,10 +1989,13 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     // `dispatch` is a Morpheus-internal tool (it runs a child `morpheus run`);
     // never leak it into an external harness's `--allowed-tools` list. Native
     // `file` tools are read-plus-write, so a shell-less read-only role (the
-    // orchestrator) must not receive one just because Morpheus's own built-in
-    // `read` tool is granted; it keeps read access through `read_handle` and
-    // delegated results instead. Reviewer/verifier roles keep `file` because
-    // they already hold `terminal` for test reproduction.
+    // orchestrator/planner) is narrowed to the harness's own read-only
+    // filesystem tools instead of the `file` toolset: `read`, `grep`, `glob`,
+    // and `ls`, never write/edit/shell. A harness with no documented allowlist
+    // gets no tool flag; its adapter may still select a native read-only mode
+    // (opencode's `plan` agent, codex's `read-only` sandbox). Reviewer/verifier
+    // roles keep `file` because they already hold `terminal` for test
+    // reproduction.
     let role_may_write = profile
         .workspaces
         .iter()
@@ -2000,15 +2004,23 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
         .effective_toolset_names()
         .iter()
         .any(|tool| tool == "terminal");
-    let allowed_tools: Vec<String> = profile
-        .effective_toolset_names()
-        .iter()
-        .filter(|tool| !matches!(tool.as_str(), "dispatch" | "skills"))
-        .filter(|tool| {
-            builtin_harness || role_may_write || role_can_run_shell || tool.as_str() != "file"
-        })
-        .cloned()
-        .collect();
+    let read_only_role = ctx.read_only_planner && !builtin_harness;
+    let allowed_tools: Vec<String> = if read_only_role {
+        read_only_native_tools(&ctx.harness)
+            .iter()
+            .map(|tool| (*tool).to_string())
+            .collect()
+    } else {
+        profile
+            .effective_toolset_names()
+            .iter()
+            .filter(|tool| !matches!(tool.as_str(), "dispatch" | "skills"))
+            .filter(|tool| {
+                builtin_harness || role_may_write || role_can_run_shell || tool.as_str() != "file"
+            })
+            .cloned()
+            .collect()
+    };
     let mark = engine.latest_mark_state()?;
     let harness_label = theme::harness_display(&ctx.harness);
     let ribbon = theme::render_ribbon(

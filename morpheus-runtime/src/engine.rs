@@ -353,6 +353,19 @@ impl MorpheusEngine {
         );
         ctx.policy_epoch = self.policy_epoch;
         ctx.remaining_fuel = profile.max_fuel;
+        // The planner is a reader. Only the orchestrator role, and only when
+        // its profile can neither write the repo nor run shell, gets the
+        // harness's native read-only mode; every other role keeps the normal
+        // permission posture.
+        let may_write = profile
+            .workspaces
+            .iter()
+            .any(|workspace| workspace == "repo_write");
+        let can_run_shell = profile
+            .effective_toolset_names()
+            .iter()
+            .any(|tool| tool == "terminal");
+        ctx.read_only_planner = role == "orchestrator" && !may_write && !can_run_shell;
         Ok(ctx)
     }
 
