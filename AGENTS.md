@@ -18,3 +18,14 @@ and a good feel are consequences of refusing slow paths.
   event-sourced stack.**
 - **Ties go to the leaner design:** fewer processes, fewer allocations, fewer
   round trips, fewer tokens.
+
+## Pareto-optimal harness
+
+> **For every capability a wrapped harness exposes, Morpheus must expose it at
+> no worse cost (tokens, latency, processes, context loss). Any gap is a bug,
+> not an exception.**
+
+Morpheus is a superset of the harnesses it wraps: the union of adapters, one
+process instead of many, handoff instead of context loss, grants/ledger/verified
+Marks instead of trust. If a sub-harness can do something Morpheus cannot, that
+is roadmap, not a disclaimer.

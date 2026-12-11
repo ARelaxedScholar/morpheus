@@ -12,6 +12,8 @@
 
 **The terminal-first control plane for every coding harness.**
 
+**The Pareto-optimal agent harness.** It absorbs every harness it wraps, so it is never worse than the best of them — and it adds the control plane they lack. This is the invariant we build against, not a claim that every gap is closed today.
+
 One fast native Rust binary (~11 MB stripped, ~5 MB tarball, ~3.6 ms CLI startup, zero Electron, local-first) that runs anywhere you have a shell (local terminal, `tmux`, Neovim `:terminal`, SSH, NixOS):
 
 1. **A unified terminal pane that absorbs your existing setup**: models, sessions, auth, skills, MCP servers, and project rules across Claude Code, Codex, OpenCode, Pi, Reasonix, and Antigravity (`agy`).
