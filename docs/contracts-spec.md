@@ -90,6 +90,25 @@ the ledger and the TUI within seconds of its last event, whatever the child
 process does afterwards. Regression test:
 `morpheus-runtime/tests/native_delivery.rs::a_terminal_event_ends_the_turn_even_when_the_child_lingers`.
 
+Steering. `/steer` redirects a turn already in flight. The built-in loop owns a
+step boundary: a mailbox is drained after the current tool batch is committed
+and before the next model call, so the steer lands without interrupting. An
+external harness owns its whole turn and ACP has no steering message, so the
+adapter interrupts at the current step (`session/cancel`), keeps the partial
+output as an assistant entry, and sends the steer on the same warm session with
+a `[MORPHEUS STEER]` marker. A harness that ignores cancel is terminated by the
+existing fallback; the steer still goes out, on a cold session if necessary.
+
+ACP text. Only `session/update` notifications whose `sessionUpdate` is
+`agent_message_chunk` are assistant output; every other documented kind
+(thoughts, tool calls, plans, usage, session info) is routed elsewhere or
+dropped. An agent that resends the message as a cumulative snapshot rather than
+a delta contributes only the new suffix, and a replay of the whole message
+contributes nothing. Invariant: the reply streams once, in order, and a
+snapshot-style update never restarts it from the top. Regression tests:
+`morpheus-runtime/src/acp.rs::non_message_session_updates_never_become_assistant_text`,
+`::snapshot_chunks_do_not_restream_the_reply`.
+
 Mid-thread agent hotswap. Morpheus owns the canonical thread, external
 handle-addressed memory, and deterministic Mark verifiers outside all child
 CLIs. Swapping agents mid-thread (`agy` -> `claude` -> `pi`) passes a compact,
@@ -97,7 +116,17 @@ role-typed handoff packet instead of a flattened transcript dump:
 
 ```
 handoff := (verbatim_user_intent_and_rules, memory_and_artifact_handles, latest_mark_state)
+           + trailing turns within a bounded wire budget
 ```
+
+The newest turns travel verbatim up to a fixed character budget; everything
+older folds into the packet's reference document, which the receiving agent can
+retrieve with `read_handle`. No turn is dropped from the receipt, and the wire
+block stays bounded. A handoff is queued whenever the receiving substrate
+cannot continue the thread: a harness change, an ACP/codex model respawn, or a
+role switch that lands on a different harness. A same-harness model switch on a
+CLI harness keeps its native session (`--resume` + `--model`) and costs no
+context.
 
 Passing handles and verified state rather than re-serialized prose preserves
 prefix caches across swaps and honors Compaction Laundering (`2610.29869`).

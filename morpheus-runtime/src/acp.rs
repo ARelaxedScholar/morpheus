@@ -778,12 +778,20 @@ impl AcpSession {
                             }
                             continue;
                         }
-                        _ => {}
+                        Some("agent_message_chunk") => {}
+                        // Every other documented kind (plan, usage_update,
+                        // session_info_update, user_message_chunk, …) is not
+                        // assistant output. Some agents mirror the whole
+                        // message into those updates; appending it would
+                        // re-stream the reply from the top.
+                        Some(_) => continue,
+                        // Legacy agents omit the kind and carry the text in
+                        // `update.content` or `params.delta.text`.
+                        None => {}
                     }
                 }
                 if let Some(chunk) = extract_update_text(params) {
-                    text.push_str(&chunk);
-                    on_event(AcpEvent::Text(chunk));
+                    append_acp_text(&mut text, chunk, &mut on_event);
                 }
             }
         }
@@ -1202,6 +1210,38 @@ fn extract_update_text(params: &Value) -> Option<String> {
         return Some(text.to_string());
     }
     None
+}
+
+/// Append one streamed assistant chunk, tolerating agents that resend the
+/// message as a cumulative snapshot instead of a delta.
+///
+/// A snapshot that repeats what was already collected contributes nothing; a
+/// snapshot that extends it contributes only the new suffix. Without this, a
+/// snapshot-style update makes the whole reply stream again from the top.
+fn append_acp_text<F>(text: &mut String, chunk: String, on_event: &mut F)
+where
+    F: FnMut(AcpEvent),
+{
+    if chunk.is_empty() {
+        return;
+    }
+    if !text.is_empty() {
+        if chunk == *text {
+            return;
+        }
+        // A chunk that starts with everything collected so far is a cumulative
+        // snapshot. Emitting only the suffix assembles the same final text as
+        // appending the whole chunk, without re-streaming the reply from the
+        // top in the UI.
+        if chunk.len() > text.len() && chunk.starts_with(text.as_str()) {
+            let suffix = chunk[text.len()..].to_string();
+            text.push_str(&suffix);
+            on_event(AcpEvent::Text(suffix));
+            return;
+        }
+    }
+    text.push_str(&chunk);
+    on_event(AcpEvent::Text(chunk));
 }
 
 /// The text of an `agent_thought_chunk` update: `content.text` or `text`.
@@ -2411,6 +2451,114 @@ for raw in sys.stdin:
             .unwrap();
         assert_eq!(text, "still here");
         assert_eq!(chunks, vec!["still here".to_string()]);
+
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_chunks_do_not_restream_the_reply() {
+        let mut text = String::new();
+        let mut emitted: Vec<String> = Vec::new();
+        let mut emit = |event: AcpEvent| {
+            if let AcpEvent::Text(chunk) = event {
+                emitted.push(chunk);
+            }
+        };
+
+        // Plain deltas pass through unchanged.
+        append_acp_text(&mut text, "Hel".into(), &mut emit);
+        append_acp_text(&mut text, "lo".into(), &mut emit);
+        assert_eq!(text, "Hello");
+
+        // A cumulative snapshot contributes only its new suffix…
+        append_acp_text(&mut text, "Hello, world".into(), &mut emit);
+        assert_eq!(text, "Hello, world");
+        // …and an exact replay of the whole message contributes nothing.
+        append_acp_text(&mut text, "Hello, world".into(), &mut emit);
+        append_acp_text(&mut text, "Hello, world".into(), &mut emit);
+        assert_eq!(text, "Hello, world");
+        assert_eq!(
+            emitted,
+            vec!["Hel".to_string(), "lo".into(), ", world".into()],
+            "a snapshot must not re-emit text that already streamed"
+        );
+    }
+
+    #[test]
+    fn non_message_session_updates_never_become_assistant_text() {
+        let dir = crate::test_support::temp_dir("acp-snapshot");
+        let script = dir.join("mock_snapshot_acp.py");
+        let source = r#"#!/usr/bin/env python3
+import json
+import sys
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def update(payload, mirror=None):
+    params = {"sessionId": "sess_snapshot", "update": payload}
+    if mirror is not None:
+        # Some agents mirror the whole message into params, not the update.
+        params["text"] = mirror
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": params})
+
+
+def chunk(text):
+    update({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text}})
+
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        message = json.loads(raw)
+    except ValueError:
+        continue
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": request_id,
+              "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": request_id,
+              "result": {"sessionId": "sess_snapshot"}})
+    elif method == "session/prompt":
+        chunk("Hello, world!")
+        # The same message mirrored through non-message update kinds.
+        update({"sessionUpdate": "agent_message",
+                "content": [{"type": "text", "text": "Hello, world!"}]})
+        update({"sessionUpdate": "plan", "text": "Hello, world!"},
+               mirror="Hello, world!")
+        update({"sessionUpdate": "session_info_update"}, mirror="Hello, world!")
+        # A cumulative snapshot from an agent that sends full text, not deltas.
+        chunk("Hello, world!!")
+        chunk("Hello, world!!")
+        emit({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script, source).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let mut session =
+            AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], &dir).unwrap();
+        let mut chunks: Vec<String> = Vec::new();
+        let text = session
+            .prompt_streaming("say it", |chunk| chunks.push(chunk.to_string()))
+            .unwrap();
+
+        assert_eq!(text, "Hello, world!!");
+        assert_eq!(
+            chunks,
+            vec!["Hello, world!".to_string(), "!".to_string(),],
+            "mirrored and snapshot updates must not re-emit the reply"
+        );
 
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);

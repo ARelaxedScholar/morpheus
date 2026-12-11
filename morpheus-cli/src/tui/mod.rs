@@ -82,6 +82,9 @@ use std::time::{Duration, Instant};
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LIVE_TOOL_WINDOW: usize = 4;
 const FOLD_TOOL_THRESHOLD: usize = 2;
+/// How much of a turn's reasoning stream is kept for the saved entry. The live
+/// view shows a much smaller rolling tail; this is what survives the turn.
+const TURN_THOUGHT_MAX_BYTES: usize = 32 * 1024;
 
 /// Upper bounds for the in-memory transcript. Older turns are archived out of
 /// RAM once the user is following the bottom of the conversation; the saved
@@ -96,7 +99,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/new", "[name]  start a fresh session / tab (clears context & warm ACP)"),
     ("/resume", "[query]  resume a Morpheus tab or foreign session (agy/pi/claude/codex/reasonix)"),
     ("/view", "[full|agent]  toggle Full Conversation vs Agent Context view (Ctrl+T)"),
-    ("/steer", "[msg]  deliver to the running turn before its next step (no interrupt)"),
+    ("/steer", "[msg]  redirect the running turn (built-in: next step; external: interrupts the current step)"),
     ("/force", "[msg]  interrupt the active turn and send now (Ctrl+S / Alt+Enter)"),
     ("/fork", "[name]  branch current conversation into a new tab"),
     ("/tree", "browse full history & branches; type to fuzzy-find a jump point, Enter to rewind or switch"),
@@ -157,6 +160,9 @@ enum EntryKind {
         text: String,
         tools: Vec<ToolPill>,
         footer: String,
+        /// The model's reasoning stream for this turn, kept so it stays
+        /// readable after the turn ends. Rendered collapsed by default.
+        thought: Option<String>,
     },
     Refusal {
         reason: String,
@@ -185,6 +191,7 @@ enum EntryKind {
         text: String,
         tools: Vec<ToolPill>,
         footer: String,
+        thought: Option<String>,
     },
     /// Seam divider between replayed `.jsonl` history above and live Morpheus
     /// turns below. In `AgentContext` view, expands into the exact wire payload
@@ -2580,6 +2587,10 @@ struct TuiState {
     cached_thought_key: (u64, usize),
     cached_thought_tail: Vec<String>,
     live_thought_chars: usize,
+    /// Accumulated reasoning for the current turn, kept for the transcript
+    /// entry after the live tail is reset. Bounded so a runaway reasoner
+    /// cannot grow the process without limit.
+    turn_thought: String,
     live_stream_chars: usize,
     live_steps: usize,
     live_last_event_at: Option<Instant>,
@@ -2909,6 +2920,7 @@ impl TuiState {
             cached_thought_key: (0, 0),
             cached_thought_tail: Vec::new(),
             live_thought_chars: 0,
+            turn_thought: String::new(),
             live_stream_chars: 0,
             live_steps: 0,
             live_last_event_at: None,
@@ -3012,7 +3024,19 @@ impl TuiState {
 
     fn apply_role_binding(&mut self, binding: &RoleBinding) {
         if let Ok(spec) = adapter_for(&binding.harness) {
-            let changed = self.harness != spec.name || self.model != binding.model;
+            let harness_changed = self.harness != spec.name;
+            let model_changed = self.model != binding.model;
+            // A role switch that lands on a different harness — or on an ACP
+            // model respawn — would silently start a blank agent. Carry the
+            // thread across exactly as an explicit `/swap` does.
+            if harness_changed || (model_changed && harness_restarts_on_model_change(&self.harness))
+            {
+                let from = self.harness.clone();
+                if let Ok(engine) = self.open_engine() {
+                    self.queue_switch_handoff(&engine, &from, spec.name);
+                }
+            }
+            let changed = harness_changed || model_changed;
             self.harness = spec.name.to_string();
             self.adapter_tier = spec.tier;
             self.model = binding.model.clone();
@@ -3025,7 +3049,11 @@ impl TuiState {
                 self.provider = binding.provider.clone();
             }
             if changed {
-                self.reset_cli_session();
+                // Only a harness change invalidates the native session; a
+                // model-only change resumes it with the new model.
+                if harness_changed {
+                    self.reset_cli_session();
+                }
                 self.refresh_harness_commands();
                 self.prewarm_acp();
             }
@@ -3505,6 +3533,14 @@ impl TuiState {
         }
     }
 
+    /// Take the turn's accumulated reasoning for persistence, trimmed. The
+    /// buffer is emptied so the next turn starts clean.
+    fn take_turn_thought(&mut self) -> Option<String> {
+        let thought = std::mem::take(&mut self.turn_thought);
+        let trimmed = thought.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
     fn reset_live_stream(&mut self) {
         self.live_text.clear();
         self.live_text_version = self.live_text_version.wrapping_add(1);
@@ -3535,18 +3571,24 @@ impl TuiState {
             .unwrap_or(0.0);
         let partial_text = std::mem::take(&mut self.live_text);
         let mut partial_tools = std::mem::take(&mut self.live_tools);
+        let partial_thought = self.take_turn_thought();
         for t in &mut partial_tools {
             if t.running {
                 t.running = false;
                 t.duration_ms = t.started_at.map(|s| s.elapsed().as_millis() as u64);
             }
         }
-        if preserve_partial && (!partial_text.trim().is_empty() || !partial_tools.is_empty()) {
+        if preserve_partial
+            && (!partial_text.trim().is_empty()
+                || !partial_tools.is_empty()
+                || partial_thought.is_some())
+        {
             self.push_entry(EntryKind::Assistant {
                 harness: self.harness.clone(),
                 text: partial_text,
                 tools: partial_tools,
                 footer: format!("{reason} · {elapsed:.1}s"),
+                thought: partial_thought,
             });
         }
 
@@ -3685,24 +3727,35 @@ impl TuiState {
             self.dispatch_prompt_with_images(display, text, images);
             return;
         }
-        if !harness_supports_freehand_in_tui(&self.harness) || !images.is_empty() {
-            self.queued_prompts.push_back(QueuedPrompt {
-                display,
-                text,
-                images,
-            });
-            self.role_toast = Some(
-                "queued · this harness owns the whole turn, so it cannot be steered mid-turn"
-                    .into(),
+        if harness_supports_freehand_in_tui(&self.harness) && images.is_empty() {
+            // The built-in loop owns a step boundary it can be steered at
+            // without interrupting: the mailbox lands before its next model
+            // call.
+            self.steers().push(text);
+            self.record_visual_transcript(
+                PreviewRole::User,
+                None,
+                display.clone(),
+                Vec::new(),
+                None,
+                None,
             );
+            self.push_entry(EntryKind::User { text: display });
+            self.role_toast = Some("steered · the agent sees it before its next step".into());
             self.toast_seen = None;
             return;
         }
-        self.steers().push(text);
-        self.record_visual_transcript(PreviewRole::User, None, display.clone(), Vec::new(), None);
-        self.push_entry(EntryKind::User { text: display });
-        self.role_toast = Some("steered · the agent sees it before its next step".into());
+        // An external harness owns the whole turn, and ACP has no steering
+        // message. The closest real steer is to interrupt at the current step
+        // and continue on the same warm session with the instruction attached.
+        let steer = format!(
+            "[MORPHEUS STEER] Continue the interrupted turn, incorporating this instruction:\n{text}"
+        );
+        self.cancel_active_turn(true, "steered");
+        self.failover_used_for_turn = false;
+        self.role_toast = Some("steered · interrupted the current step".into());
         self.toast_seen = None;
+        self.dispatch_prompt_with_images(display, steer, images);
     }
 
     fn push_system(&mut self, title: impl Into<String>, body: impl Into<String>, tone: SystemTone) {
@@ -4057,9 +4110,9 @@ impl TuiState {
                 self.expand_tools = !self.expand_tools;
                 self.rebuild_rendered_entries();
                 self.role_toast = Some(if self.expand_tools {
-                    "tools: expanded".into()
+                    "details: expanded".into()
                 } else {
-                    "tools: compact".into()
+                    "details: compact".into()
                 });
                 true
             }
@@ -5469,6 +5522,18 @@ impl TuiState {
                             }
                             self.live_thought.drain(..start);
                         }
+                        // Keep a larger tail of the same stream for the saved
+                        // entry. It is bounded so a runaway reasoner cannot grow
+                        // the process without limit.
+                        self.turn_thought.push_str(&chunk);
+                        if self.turn_thought.len() > TURN_THOUGHT_MAX_BYTES {
+                            let mut start =
+                                self.turn_thought.len() - TURN_THOUGHT_MAX_BYTES * 3 / 4;
+                            while !self.turn_thought.is_char_boundary(start) {
+                                start += 1;
+                            }
+                            self.turn_thought.drain(..start);
+                        }
                         self.live_status = Some("thinking".into());
                         changed = true;
                     }
@@ -5555,6 +5620,9 @@ impl TuiState {
             self.busy_since = None;
             self.live_status = None;
             self.approval_modal = None;
+            // Take the reasoning before the live buffers are cleared: the
+            // finished turn must keep it, collapsed, in its entry.
+            let turn_thought = self.take_turn_thought();
             self.reset_live_stream();
             let mut streamed_tools = std::mem::take(&mut self.live_tools);
             for tool in &mut streamed_tools {
@@ -5601,6 +5669,7 @@ impl TuiState {
                         text,
                         tools: final_tools,
                         footer,
+                        thought: turn_thought.clone(),
                     });
                     self.pending_handoff = None;
                     self.skill_for_turn = None;
@@ -5612,6 +5681,7 @@ impl TuiState {
                             check_text.clone(),
                             transcript_tools,
                             Some(transcript_footer),
+                            turn_thought,
                         );
                         failovered = self.maybe_emit_failure_hint(
                             &check_harness,
@@ -8559,12 +8629,18 @@ impl TuiState {
         let handles = recent_handles(engine);
         match commands::handoff_packet(engine, from, to, &intent, handles, messages) {
             Ok(packet) => {
+                let folded = packet.earlier_messages.len();
                 let note = format!(
-                    "\npacket  sha256:{} · {} handles · mark {} · {} verbatim msgs",
+                    "\npacket  sha256:{} · {} handles · mark {} · {} verbatim msgs{}",
                     theme::short_hash(&packet.packet_sha256),
                     packet.memory_and_artifact_handles.len(),
                     packet.latest_mark_state,
                     packet.recent_messages.len(),
+                    if folded > 0 {
+                        format!(" · {folded} older by handle")
+                    } else {
+                        String::new()
+                    },
                 );
                 self.resumed_context = Some(packet.render_prompt_block(None));
                 note
@@ -8588,7 +8664,12 @@ impl TuiState {
         }
         let from_harness = self.harness.clone();
         let harness_changed = from_harness != choice.harness;
-        let handoff_note = if harness_changed {
+        // A model switch only costs the conversation when the harness binds
+        // its substrate to the model (ACP spawns, codex app-server). CLI
+        // harnesses resume their own session under a new `--model`.
+        let context_restarts = harness_changed
+            || (self.model != choice.model_id && harness_restarts_on_model_change(&from_harness));
+        let handoff_note = if context_restarts {
             match self.open_engine() {
                 Ok(engine) => self.queue_switch_handoff(&engine, &from_harness, &choice.harness),
                 Err(_) => String::new(),
@@ -8634,7 +8715,11 @@ impl TuiState {
         // model's endpoint onto a cloud model that happens to share a provider.
         self.base_url = choice.base_url.clone();
         self.api_key_env = choice.api_key_env.clone();
-        self.reset_cli_session();
+        // Keep the native session across a same-harness model change; the CLI
+        // resumes it with the new model. Only a harness change invalidates it.
+        if harness_changed {
+            self.reset_cli_session();
+        }
         self.refresh_harness_commands();
         self.record_current_role_binding();
         self.save_prefs();
@@ -8646,8 +8731,10 @@ impl TuiState {
             } else {
                 "hotswap sealed"
             }
-        } else {
+        } else if handoff_note.is_empty() {
             "model switched"
+        } else {
+            "model switched · handoff sealed"
         };
         self.push_system(
             title,
@@ -8663,6 +8750,7 @@ impl TuiState {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_visual_transcript(
         &self,
         role: PreviewRole,
@@ -8670,8 +8758,9 @@ impl TuiState {
         text: String,
         tools: Vec<ReplayToolCall>,
         footer: Option<String>,
+        thought: Option<String>,
     ) {
-        if text.trim().is_empty() && tools.is_empty() {
+        if text.trim().is_empty() && tools.is_empty() && thought.is_none() {
             return;
         }
         let state_dir = self.state_dir.clone();
@@ -8687,6 +8776,7 @@ impl TuiState {
                 &text,
                 &tools,
                 footer.as_deref(),
+                thought.as_deref(),
             );
         });
     }
@@ -8781,6 +8871,7 @@ impl TuiState {
                         text: msg.text,
                         tools,
                         footer,
+                        thought: msg.thought,
                     });
                 }
             }
@@ -9032,7 +9123,14 @@ impl TuiState {
             self.drafts.remove(&draft_key(&self.dir, &self.tab));
             self.save_prefs();
         }
-        self.record_visual_transcript(PreviewRole::User, None, display.clone(), Vec::new(), None);
+        self.record_visual_transcript(
+            PreviewRole::User,
+            None,
+            display.clone(),
+            Vec::new(),
+            None,
+            None,
+        );
         self.push_entry(EntryKind::User { text: display });
         let skill = self.pending_skill.take();
         self.skill_for_turn = skill.clone();
@@ -9106,6 +9204,7 @@ impl TuiState {
         self.busy_since = Some(Instant::now());
         self.live_tools.clear();
         self.reset_live_stream();
+        self.turn_thought.clear();
         self.live_status = Some(format!(
             "dispatching to {}",
             theme::harness_display(&self.harness)
@@ -11912,15 +12011,18 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                 cursor_on_last_complete = true;
             }
         }
-        if !state.live_thought.is_empty()
-            && (state.live_text.is_empty() || state.live_phase_thought)
-        {
+        if !state.live_thought.is_empty() {
             let thought_w = max_w.saturating_sub(4).max(16);
             let cache_key = (state.live_thought_version, thought_w);
             if state.cached_thought_key != cache_key {
                 state.cached_thought_tail = wrap_thought_tail(&state.live_thought, thought_w, 4);
                 state.cached_thought_key = cache_key;
             }
+            // The header is stable whether or not text is streaming, so the
+            // pane no longer oscillates between the answer and the reasoning.
+            // The rolling tail is shown while there is no answer yet, or when
+            // details are expanded.
+            let show_body = state.expand_tools || state.live_text.is_empty();
             if !state.cached_thought_tail.is_empty() {
                 let mut hdr = vec![
                     Span::styled("▎ ", Style::default().fg(p.accent_alt)),
@@ -11943,22 +12045,30 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                         Style::default().fg(p.muted),
                     ));
                 }
+                if !show_body {
+                    hdr.push(Span::styled(
+                        " · Ctrl+O to expand",
+                        Style::default().fg(p.muted),
+                    ));
+                }
                 live_post_lines.push(Line::from(hdr));
-                let last_idx = state.cached_thought_tail.len() - 1;
-                for (idx, line_text) in state.cached_thought_tail.iter().enumerate() {
-                    let mut spans = vec![
-                        Span::styled("  ", Style::default().fg(p.muted)),
-                        Span::styled(
-                            line_text.clone(),
-                            Style::default()
-                                .fg(if idx == last_idx { p.text_dim } else { p.muted })
-                                .add_modifier(Modifier::ITALIC),
-                        ),
-                    ];
-                    if idx == last_idx && cursor_on && state.live_phase_thought {
-                        spans.push(Span::styled("▍", Style::default().fg(p.accent)));
+                if show_body {
+                    let last_idx = state.cached_thought_tail.len() - 1;
+                    for (idx, line_text) in state.cached_thought_tail.iter().enumerate() {
+                        let mut spans = vec![
+                            Span::styled("  ", Style::default().fg(p.muted)),
+                            Span::styled(
+                                line_text.clone(),
+                                Style::default()
+                                    .fg(if idx == last_idx { p.text_dim } else { p.muted })
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ];
+                        if idx == last_idx && cursor_on && state.live_phase_thought {
+                            spans.push(Span::styled("▍", Style::default().fg(p.accent)));
+                        }
+                        live_post_lines.push(Line::from(spans));
                     }
-                    live_post_lines.push(Line::from(spans));
                 }
             }
         }
@@ -12329,6 +12439,7 @@ fn render_entry(
             text,
             tools,
             footer,
+            thought,
         } => {
             lines.push(Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(p.accent_alt)),
@@ -12339,6 +12450,7 @@ fn render_entry(
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
+            render_thought_block(lines, thought.as_deref(), p, expand_tools);
             if !tools.is_empty() {
                 if !expand_tools && tools.len() > FOLD_TOOL_THRESHOLD {
                     let all_refs: Vec<&ToolPill> = tools.iter().collect();
@@ -12481,6 +12593,7 @@ fn render_entry(
             text,
             tools,
             footer,
+            thought,
         } => {
             if history_view == HistoryViewMode::AgentContext {
                 return;
@@ -12494,6 +12607,7 @@ fn render_entry(
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
+            render_thought_block(lines, thought.as_deref(), p, expand_tools);
             if !tools.is_empty() {
                 if !expand_tools && tools.len() > FOLD_TOOL_THRESHOLD {
                     let all_refs: Vec<&ToolPill> = tools.iter().collect();
@@ -13122,6 +13236,55 @@ fn render_markdown(lines: &mut Vec<Line<'static>>, text: &str, p: &TuiPalette) {
     let mut in_code = false;
     for raw in text.lines() {
         render_markdown_line(lines, &mut in_code, raw, p);
+    }
+}
+
+/// A finished turn's reasoning, collapsed to one line by default. `Ctrl+O`
+/// (the existing details toggle) expands it in place; the full tail is already
+/// kept in the entry, so no disk read is needed.
+fn render_thought_block(
+    lines: &mut Vec<Line<'static>>,
+    thought: Option<&str>,
+    p: &TuiPalette,
+    expanded: bool,
+) {
+    let Some(thought) = thought.map(str::trim).filter(|t| !t.is_empty()) else {
+        return;
+    };
+    let chars = thought.chars().count();
+    lines.push(Line::from(vec![
+        Span::styled("  ▸ ", Style::default().fg(p.muted)),
+        Span::styled(
+            "thinking",
+            Style::default()
+                .fg(p.text_dim)
+                .add_modifier(Modifier::ITALIC | Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {}", format_compact_chars(chars)),
+            Style::default().fg(p.muted),
+        ),
+        Span::styled(
+            if expanded {
+                " · Ctrl+O collapses"
+            } else {
+                " · Ctrl+O expands"
+            },
+            Style::default().fg(p.muted),
+        ),
+    ]));
+    if expanded {
+        for raw in thought.lines() {
+            lines.push(Line::from(vec![
+                Span::styled("    ", Style::default()),
+                Span::styled(
+                    raw.to_string(),
+                    Style::default()
+                        .fg(p.text_dim)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+        }
     }
 }
 
@@ -14244,6 +14407,17 @@ fn native_session_harness(source: &SessionSource) -> Option<&'static str> {
     }
 }
 
+/// True when changing the model on `harness` forces a new substrate process,
+/// dropping the live conversation with it.
+///
+/// ACP sessions bind the model at spawn (reasonix even takes it as a process
+/// argument), and the codex app-server keys its warm session on the model.
+/// CLI harnesses resume their own session under a new `--model`, so a model
+/// switch there costs no context and must not queue a handoff.
+fn harness_restarts_on_model_change(harness: &str) -> bool {
+    is_acp_harness(harness) || harness == "codex"
+}
+
 /// Rough in-memory size of one entry's owned text, used for transcript bounds.
 fn entry_size(entry: &EntryKind) -> usize {
     match entry {
@@ -14253,10 +14427,12 @@ fn entry_size(entry: &EntryKind) -> usize {
             text,
             tools,
             footer,
+            thought,
         } => {
             harness.len()
                 + text.len()
                 + footer.len()
+                + thought.as_deref().map_or(0, str::len)
                 + tools
                     .iter()
                     .map(|tool| tool.tool.len() + tool.summary.len())
@@ -14275,10 +14451,12 @@ fn entry_size(entry: &EntryKind) -> usize {
             text,
             tools,
             footer,
+            thought,
         } => {
             harness.len()
                 + text.len()
                 + footer.len()
+                + thought.as_deref().map_or(0, str::len)
                 + tools
                     .iter()
                     .map(|tool| tool.tool.len() + tool.summary.len())
@@ -14308,7 +14486,7 @@ fn entry_size(entry: &EntryKind) -> usize {
 /// carried onto the wire, because the receiving agent needs to see what was
 /// actually asked.
 fn handoff_messages_from_entries(entries: &[EntryKind]) -> Vec<HandoffMessage> {
-    let mut messages: Vec<HandoffMessage> = entries
+    let messages: Vec<HandoffMessage> = entries
         .iter()
         .filter_map(|entry| match entry {
             EntryKind::User { text } => Some(HandoffMessage::new("user", text)),
@@ -14323,10 +14501,8 @@ fn handoff_messages_from_entries(entries: &[EntryKind]) -> Vec<HandoffMessage> {
         })
         .filter(|message| !message.text.trim().is_empty())
         .collect();
-    let limit = morpheus_runtime::handoff::HANDOFF_RECENT_MESSAGES;
-    if messages.len() > limit {
-        messages.drain(..messages.len() - limit);
-    }
+    // The packet decides how much travels on the wire; do not trim here, or
+    // the older turns never reach its reference document.
     messages
 }
 

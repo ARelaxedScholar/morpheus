@@ -4125,7 +4125,8 @@ pub(crate) fn handoff_packet(
     recent_messages: Vec<HandoffMessage>,
 ) -> Result<HandoffPacket, CliError> {
     let state = engine.latest_mark_state()?;
-    let mut packet = engine.handoff_with_recent(intent, handles, state, from, to, recent_messages);
+    let mut packet =
+        engine.handoff_with_conversation(intent, handles, state, from, to, recent_messages);
     engine.seal_handoff_reference(&mut packet)?;
     packet.verify()?;
     Ok(packet)

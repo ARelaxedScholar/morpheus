@@ -12,7 +12,7 @@
 
 use crate::engine::MorpheusEngine;
 use crate::error::Result;
-use crate::handoff::{HandoffMessage, HandoffPacket, HANDOFF_RECENT_MESSAGES};
+use crate::handoff::{HandoffMessage, HandoffPacket};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -123,6 +123,10 @@ pub struct PreviewMessage {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer: Option<String>,
+    /// The model's reasoning stream for this turn, when the harness exposed it.
+    /// Persisted so the TUI can show it again (collapsed) after the turn ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought: Option<String>,
 }
 
 /// Bounded tail preview of a resumed conversation for visual orientation only.
@@ -163,7 +167,7 @@ pub fn append_morpheus_transcript_turn(
     label: Option<&str>,
     text: &str,
 ) -> Result<()> {
-    append_morpheus_transcript_turn_rich(state_dir, host, tab, role, label, text, &[], None)
+    append_morpheus_transcript_turn_rich(state_dir, host, tab, role, label, text, &[], None, None)
 }
 
 /// Append one user or assistant message along with its tool calls and footer
@@ -178,9 +182,10 @@ pub fn append_morpheus_transcript_turn_rich(
     text: &str,
     tools: &[ReplayToolCall],
     footer: Option<&str>,
+    thought: Option<&str>,
 ) -> Result<()> {
     let trimmed = text.trim();
-    if trimmed.is_empty() && tools.is_empty() {
+    if trimmed.is_empty() && tools.is_empty() && thought.is_none_or(|t| t.trim().is_empty()) {
         return Ok(());
     }
     let path = morpheus_transcript_path(state_dir, host, tab);
@@ -196,6 +201,10 @@ pub fn append_morpheus_transcript_turn_rich(
         footer: footer
             .map(str::trim)
             .filter(|f| !f.is_empty())
+            .map(str::to_string),
+        thought: thought
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
             .map(str::to_string),
     };
     // Serialize first, then append under an exclusive lock with one write.
@@ -1265,6 +1274,7 @@ impl ReplayAccumulator {
             tools: Vec::new(),
             model: None,
             footer: None,
+            thought: None,
         });
         self.metas.push(TurnMeta::default());
     }
@@ -1311,6 +1321,7 @@ impl ReplayAccumulator {
                 tools: Vec::new(),
                 model: resolved_model.clone(),
                 footer: None,
+                thought: None,
             });
             self.metas.push(TurnMeta::default());
             self.turns.len() - 1
@@ -2282,22 +2293,20 @@ pub fn resume_foreign_session(
         session.source_label.clone(),
         target_harness,
     )
-    .with_recent_messages(recent_verbatim_messages(
-        &session.path,
-        session.source.clone(),
-    ));
+    .with_conversation(verbatim_messages(&session.path, session.source.clone()));
     let mut packet = packet;
     engine.seal_handoff_reference(&mut packet)?;
     Ok(packet)
 }
 
-/// The trailing user/assistant turns exactly as the source transcript stores
-/// them (best effort; empty when the transcript cannot be replayed).
-fn recent_verbatim_messages(path: &Path, source: SessionSource) -> Vec<HandoffMessage> {
+/// The user/assistant turns exactly as the source transcript stores them (best
+/// effort; empty when the transcript cannot be replayed). The packet decides
+/// how much travels on the wire and folds the rest into its reference document.
+fn verbatim_messages(path: &Path, source: SessionSource) -> Vec<HandoffMessage> {
     let Ok(replay) = extract_conversation_replay(path, source) else {
         return Vec::new();
     };
-    let mut messages: Vec<HandoffMessage> = replay
+    replay
         .messages
         .into_iter()
         .filter_map(|message| {
@@ -2310,11 +2319,7 @@ fn recent_verbatim_messages(path: &Path, source: SessionSource) -> Vec<HandoffMe
                 PreviewRole::Assistant => Some(HandoffMessage::new("assistant", text)),
             }
         })
-        .collect();
-    if messages.len() > HANDOFF_RECENT_MESSAGES {
-        messages.drain(..messages.len() - HANDOFF_RECENT_MESSAGES);
-    }
-    messages
+        .collect()
 }
 
 #[cfg(test)]
@@ -2925,6 +2930,7 @@ mod tests {
             "Ship full replay",
             &[],
             None,
+            None,
         )
         .unwrap();
         append_morpheus_transcript_turn_rich(
@@ -2941,6 +2947,7 @@ mod tests {
                 duration_ms: Some(42),
             }],
             Some("claude-opus-5-5 · 1 tool · 1.2s"),
+            Some("checked the edge case"),
         )
         .unwrap();
         let m = extract_conversation_replay(&ledger_path, SessionSource::MorpheusTab).unwrap();
@@ -2950,6 +2957,11 @@ mod tests {
         assert_eq!(
             m.messages[1].footer.as_deref(),
             Some("claude-opus-5-5 · 1 tool · 1.2s")
+        );
+        assert_eq!(
+            m.messages[1].thought.as_deref(),
+            Some("checked the edge case"),
+            "the reasoning stream survives the transcript round trip"
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -2978,6 +2990,7 @@ mod tests {
                         Some("test"),
                         &text,
                         &[],
+                        None,
                         None,
                     )
                     .unwrap();

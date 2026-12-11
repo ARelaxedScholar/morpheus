@@ -853,17 +853,18 @@ impl MorpheusEngine {
         )
     }
 
-    /// Seal a handoff packet that also carries the trailing conversation
-    /// messages verbatim, so the target agent can continue without replaying
-    /// the whole transcript.
-    pub fn handoff_with_recent(
+    /// Seal a handoff packet that also carries the conversation, so the target
+    /// agent can continue without replaying the whole transcript. The newest
+    /// turns travel on the wire within a bounded budget; older turns stay in
+    /// the reference document behind the packet receipt.
+    pub fn handoff_with_conversation(
         &self,
         verbatim_user_intent_and_rules: impl Into<String>,
         memory_and_artifact_handles: Vec<String>,
         latest_mark_state: MarkState,
         source_harness: impl Into<String>,
         target_harness: impl Into<String>,
-        recent_messages: Vec<HandoffMessage>,
+        messages: Vec<HandoffMessage>,
     ) -> HandoffPacket {
         HandoffPacket::new(
             verbatim_user_intent_and_rules,
@@ -872,7 +873,7 @@ impl MorpheusEngine {
             source_harness,
             target_harness,
         )
-        .with_recent_messages(recent_messages)
+        .with_conversation(messages)
     }
 
     /// Persist the packet's reference document as a receipt and record the

@@ -9,10 +9,15 @@ use crate::hash::sha256_hex;
 use morpheus_core::MarkState;
 use serde::{Deserialize, Serialize};
 
-/// How many trailing conversation messages travel verbatim with a handoff.
-pub const HANDOFF_RECENT_MESSAGES: usize = 5;
+/// Character budget for the verbatim turns that travel on the wire with a
+/// handoff. Turns older than the budget are not dropped: they fold into the
+/// reference document behind `packet_receipt`, which `read_handle` can reach.
+pub const HANDOFF_WIRE_MAX_CHARS: usize = 24_000;
+/// Hard cap on the number of wire turns, so a long tail of tiny messages does
+/// not bloat every receiving prompt.
+pub const HANDOFF_WIRE_MAX_MESSAGES: usize = 40;
 /// Per-message character cap. Long messages keep their head and tail.
-pub const HANDOFF_MAX_MESSAGE_CHARS: usize = 4_000;
+pub const HANDOFF_MAX_MESSAGE_CHARS: usize = 8_000;
 
 /// One verbatim conversation turn carried across a resume or harness switch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +66,11 @@ pub struct HandoffPacket {
     /// continue immediately instead of reconstructing intent from a summary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_messages: Vec<HandoffMessage>,
+    /// Turns older than the wire budget, verbatim, kept only in the reference
+    /// document. They are never sent as prompt text, but they survive behind
+    /// `packet_receipt` so nothing from the conversation is silently lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_messages: Vec<HandoffMessage>,
     /// Receipt handle for the persisted reference document, when the engine
     /// stored it. This is a real `read_handle` target, unlike the packet hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,6 +103,7 @@ impl HandoffPacket {
             memory_and_artifact_handles,
             latest_mark_state: mark_state_str(latest_mark_state).into(),
             recent_messages: Vec::new(),
+            earlier_messages: Vec::new(),
             packet_receipt: None,
             source_harness: source_harness.into(),
             target_harness: target_harness.into(),
@@ -103,27 +114,37 @@ impl HandoffPacket {
         packet
     }
 
-    /// Attach the trailing conversation turns (oldest first). Only the last
-    /// [`HANDOFF_RECENT_MESSAGES`] non-empty turns are kept and the packet is
-    /// resealed so its hash covers them.
-    pub fn with_recent_messages(
-        mut self,
-        messages: impl IntoIterator<Item = HandoffMessage>,
-    ) -> Self {
-        self.set_recent_messages(messages);
+    /// Attach the conversation (oldest first) and reseal the packet. The
+    /// newest turns that fit [`HANDOFF_WIRE_MAX_CHARS`] travel on the wire;
+    /// everything older folds into the reference document.
+    pub fn with_conversation(mut self, messages: impl IntoIterator<Item = HandoffMessage>) -> Self {
+        self.set_conversation(messages);
         self
     }
 
-    /// Replace the verbatim turns and reseal the packet.
-    pub fn set_recent_messages(&mut self, messages: impl IntoIterator<Item = HandoffMessage>) {
-        let mut recent: Vec<HandoffMessage> = messages
+    /// Split the conversation into the wire window and the reference-only
+    /// tail, then reseal so the hash covers both.
+    pub fn set_conversation(&mut self, messages: impl IntoIterator<Item = HandoffMessage>) {
+        let all: Vec<HandoffMessage> = messages
             .into_iter()
             .filter(|message| !message.text.trim().is_empty())
             .collect();
-        if recent.len() > HANDOFF_RECENT_MESSAGES {
-            recent.drain(..recent.len() - HANDOFF_RECENT_MESSAGES);
+        let mut start = all.len();
+        let mut chars = 0usize;
+        while start > 0 && all.len() - start < HANDOFF_WIRE_MAX_MESSAGES {
+            let next = all[start - 1].text.chars().count();
+            if start < all.len() && chars.saturating_add(next) > HANDOFF_WIRE_MAX_CHARS {
+                break;
+            }
+            chars = chars.saturating_add(next);
+            start -= 1;
         }
-        self.recent_messages = recent;
+        // Always carry the newest turn, even if it alone exceeds the budget.
+        if start == all.len() && !all.is_empty() {
+            start = all.len() - 1;
+        }
+        self.earlier_messages = all[..start].to_vec();
+        self.recent_messages = all[start..].to_vec();
         self.seal();
     }
 
@@ -142,8 +163,20 @@ impl HandoffPacket {
             "[MORPHEUS HANDOFF REFERENCE · {} -> {} · mark {}]\n",
             self.source_harness, self.target_harness, self.latest_mark_state
         );
+        if !self.earlier_messages.is_empty() {
+            out.push_str(
+                "Earlier conversation turns (verbatim, folded to keep the wire block bounded):\n",
+            );
+            for message in &self.earlier_messages {
+                out.push_str(&format!(
+                    "\n{}:\n{}\n",
+                    message.role.to_ascii_uppercase(),
+                    message.text.trim_end()
+                ));
+            }
+        }
         if !self.recent_messages.is_empty() {
-            out.push_str("Verbatim trailing messages (oldest first):\n");
+            out.push_str("Trailing conversation turns carried on the wire (oldest first):\n");
             for message in &self.recent_messages {
                 out.push_str(&format!(
                     "\n{}:\n{}\n",
@@ -199,7 +232,14 @@ impl HandoffPacket {
             }
         }
 
-        out.push_str("\nThe full compacted handoff remains available by reference if you need anything older:\n");
+        if self.earlier_messages.is_empty() {
+            out.push_str("\nThe full compacted handoff remains available by reference if you need anything older:\n");
+        } else {
+            out.push_str(&format!(
+                "\n{} earlier turns and the full compacted handoff remain available by reference if you need anything older:\n",
+                self.earlier_messages.len()
+            ));
+        }
         match self.packet_receipt.as_deref() {
             Some(handle) => {
                 out.push_str(&format!(
@@ -231,6 +271,7 @@ impl HandoffPacket {
                 !self
                     .recent_messages
                     .iter()
+                    .chain(self.earlier_messages.iter())
                     .any(|message| message.text.contains(*paragraph))
             })
             .collect();
@@ -318,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_messages_are_capped_rendered_and_covered_by_the_seal() {
+    fn conversation_is_rendered_and_covered_by_the_seal() {
         let packet = HandoffPacket::new(
             "Implement the phase and never edit morpheus-core.",
             vec!["sha256:ab".into()],
@@ -326,27 +367,28 @@ mod tests {
             "pi",
             "claude",
         )
-        .with_recent_messages((1..=7).map(|i| {
+        .with_conversation((1..=7).map(|i| {
             let role = if i % 2 == 0 { "assistant" } else { "user" };
             HandoffMessage::new(role, format!("message {i}"))
         }));
 
         assert_eq!(
             packet.recent_messages.len(),
-            5,
-            "only the trailing five survive"
+            7,
+            "small turns all fit the wire budget"
         );
-        assert_eq!(packet.recent_messages[0].text, "message 3");
+        assert!(packet.earlier_messages.is_empty());
+        assert_eq!(packet.recent_messages[0].text, "message 1");
         assert_eq!(packet.recent_messages[0].role, "user");
         assert_eq!(packet.recent_messages[1].role, "assistant");
         packet
             .verify()
-            .expect("recent messages are covered by the seal");
+            .expect("conversation turns are covered by the seal");
 
         let block = packet.render_prompt_block(Some("/tmp/session.jsonl"));
         assert!(block.contains("source /tmp/session.jsonl"));
-        assert!(block.contains("The last 5 messages are reproduced verbatim"));
-        assert!(block.contains("ASSISTANT:\nmessage 4"));
+        assert!(block.contains("The last 7 messages are reproduced verbatim"));
+        assert!(block.contains("ASSISTANT:\nmessage 2"));
         assert!(block.contains(&format!("packet sha256:{}", packet.packet_sha256)));
         assert!(block.contains("read_handle"));
         assert!(block.contains("Earlier verbatim user intent and rules"));
@@ -364,6 +406,55 @@ mod tests {
         let long = HandoffMessage::new("user", "x".repeat(HANDOFF_MAX_MESSAGE_CHARS + 256));
         assert!(long.text.chars().count() <= HANDOFF_MAX_MESSAGE_CHARS);
         assert!(long.text.contains('…'));
+    }
+
+    #[test]
+    fn older_turns_fold_into_the_reference_without_bloating_the_wire() {
+        let packet =
+            HandoffPacket::new("intent", Vec::new(), MarkState::Pending, "pi", "claude")
+                .with_conversation((0..5).map(|i| {
+                    HandoffMessage::new("user", format!("turn {i} {}", "x".repeat(7_000)))
+                }));
+
+        let wire_chars: usize = packet
+            .recent_messages
+            .iter()
+            .map(|message| message.text.chars().count())
+            .sum();
+        assert!(
+            wire_chars <= HANDOFF_WIRE_MAX_CHARS,
+            "the wire block must stay inside the budget"
+        );
+        assert_eq!(
+            packet.recent_messages.len() + packet.earlier_messages.len(),
+            5,
+            "no turn is dropped"
+        );
+        assert!(
+            !packet.earlier_messages.is_empty(),
+            "older turns must be folded into the reference"
+        );
+        assert_eq!(
+            packet.recent_messages.last().unwrap().text,
+            format!("turn 4 {}", "x".repeat(7_000))
+        );
+
+        let block = packet.render_prompt_block(None);
+        assert!(!block.contains("turn 0"), "older turns stay off the wire");
+        assert!(block.contains("earlier turns and the full compacted handoff"));
+
+        let document = packet.render_reference_document();
+        assert!(
+            document.contains("turn 0"),
+            "older turns survive in the receipt"
+        );
+        assert!(document.contains("Earlier conversation turns"));
+        packet.verify().unwrap();
+
+        // The seal covers folded turns too.
+        let mut tampered = packet.clone();
+        tampered.earlier_messages[0].text.push('!');
+        assert!(tampered.verify().is_err());
     }
     #[test]
     fn tampering_is_detected() {

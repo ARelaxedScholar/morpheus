@@ -154,6 +154,7 @@ fn tree_rows_include_replayed_history_tools_and_branch_previews() {
             text: "first answer".into(),
             tools: vec![bash.clone()],
             footer: "replayed".into(),
+            thought: None,
         },
         EntryKind::System {
             title: "note".into(),
@@ -168,6 +169,7 @@ fn tree_rows_include_replayed_history_tools_and_branch_previews() {
             text: "second answer".into(),
             tools: vec![],
             footer: "ok".into(),
+            thought: None,
         },
         EntryKind::Refusal {
             reason: "lower tier".into(),
@@ -279,6 +281,7 @@ fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
             text: "older answer".into(),
             tools: vec![],
             footer: "replayed".into(),
+            thought: None,
         },
         EntryKind::User { text: long_turn },
         EntryKind::Assistant {
@@ -286,6 +289,7 @@ fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
             text: "ran the checks".into(),
             tools: vec![bash],
             footer: "ok".into(),
+            thought: None,
         },
     ];
     let branches = vec![SavedBranch {
@@ -470,6 +474,7 @@ fn naked_context_dump_preserves_every_turn_verbatim() {
             text: "first answer".into(),
             tools: Vec::new(),
             footer: "ok".into(),
+            thought: None,
         },
         EntryKind::User {
             text: "second question".into(),
@@ -686,12 +691,77 @@ fn bounded_live_tool_window_and_post_turn_folding_work() {
         text: "Done.".into(),
         tools: tools.clone(),
         footer: "ok".into(),
+        thought: None,
     };
     let mut folded = Vec::new();
     render_entry(&mut folded, &entry, &p, false, HistoryViewMode::Full);
     let mut expanded = Vec::new();
     render_entry(&mut expanded, &entry, &p, true, HistoryViewMode::Full);
     assert!(folded.len() < expanded.len());
+}
+
+#[test]
+fn thinking_is_collapsed_by_default_and_expands_with_details() {
+    let p = TuiPalette::morpheus();
+    let entry = EntryKind::Assistant {
+        harness: "reasonix".into(),
+        text: "Done.".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: Some("checked the parser\nfound the edge case".into()),
+    };
+
+    let render_text = |expanded: bool| {
+        let mut lines = Vec::new();
+        render_entry(&mut lines, &entry, &p, expanded, HistoryViewMode::Full);
+        let text: String = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (lines.len(), text)
+    };
+
+    let (folded_rows, folded) = render_text(false);
+    assert!(folded.contains("thinking"), "header must always be visible");
+    assert!(
+        !folded.contains("found the edge case"),
+        "collapsed thinking must not take page space"
+    );
+
+    let (expanded_rows, expanded) = render_text(true);
+    assert!(expanded.contains("found the edge case"));
+    assert!(expanded_rows > folded_rows);
+}
+
+#[test]
+fn a_finished_turn_keeps_its_reasoning_after_the_live_buffers_reset() {
+    let dir = std::env::temp_dir().join(format!("morpheus-thought-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state =
+        TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+
+    state.turn_thought.push_str("step one: read the parser");
+    state.turn_thought.push_str("\nstep two: fix the edge case");
+    let thought = state.take_turn_thought();
+    assert!(thought.as_deref().unwrap().contains("fix the edge case"));
+    assert!(
+        state.turn_thought.is_empty(),
+        "taking the reasoning must clear the buffer"
+    );
+    assert!(state.take_turn_thought().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -789,6 +859,7 @@ fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
             text: "Prior **answer**".into(),
             tools,
             footer: "claude-opus-5-5 · 3 tools".into(),
+            thought: None,
         },
         EntryKind::ContextBoundary {
             session_label: "claude/abc123".into(),
@@ -980,6 +1051,7 @@ fn transcript_bottom_message_and_footer_are_never_hidden_behind_composer() {
             ).into(),
             tools: Vec::new(),
             footer: "ok · warm acp · 2.1s".into(),
+            thought: None,
         },
         EntryKind::User {
             text: "MY_BRAND_NEW_SENT_MESSAGE".into(),
@@ -1926,19 +1998,44 @@ fn steer_lands_in_the_running_turn_instead_of_the_queue() {
         "steering mid-turn must not wait for the turn to end"
     );
 
-    // An external harness owns the whole turn, so there is no boundary to be
-    // steered at: the message is queued for the next turn and nothing is faked.
+    // An external harness owns the whole turn and ACP has no steering
+    // message, so a steer interrupts the current step and continues on the
+    // same warm session with the instruction attached. Nothing is queued.
     state.harness = "codex".into();
+    state.dry_run = true;
+    state.live_text = "partial answer".into();
     state.handle_slash("steer after the turn");
     assert!(state.take_steers().is_empty());
-    assert_eq!(state.queued_prompts.len(), 1);
+    assert!(
+        state.queued_prompts.is_empty(),
+        "an external steer must interrupt, not wait for the turn to end"
+    );
+    assert_eq!(
+        state.role_toast.as_deref(),
+        Some("steered · interrupted the current step")
+    );
+    assert!(
+        state.entries.iter().any(|entry| matches!(
+            entry,
+            EntryKind::Assistant { text, footer, .. }
+                if text == "partial answer" && footer.starts_with("steered")
+        )),
+        "the interrupted turn keeps its partial output"
+    );
+    assert!(
+        state
+            .last_prompt
+            .as_deref()
+            .is_some_and(|prompt| prompt.starts_with("[MORPHEUS STEER]")),
+        "the steer prompt must be marked so the agent knows it is a redirect"
+    );
 
     // Whatever the loop never reached is re-queued on the way out, never lost.
     state.harness = "morpheus".into();
     state.handle_slash("steer one more thing");
     assert_eq!(state.steers().len(), 1);
     state.requeue_steers();
-    assert_eq!(state.queued_prompts.len(), 2);
+    assert_eq!(state.queued_prompts.len(), 1);
     assert_eq!(state.queued_prompts[0].text, "one more thing");
     assert!(state.take_steers().is_empty());
 
@@ -2027,6 +2124,7 @@ fn switch_handoff_queues_recent_turns_and_survives_a_retry() {
         text: "I found the tokenizer edge case.".into(),
         tools: Vec::new(),
         footer: String::new(),
+        thought: None,
     });
     // Simulate restored history: no last_prompt, but entries exist.
     state.last_prompt = None;
@@ -2385,7 +2483,7 @@ fn session_index_refresh_discovers_newly_created_morpheus_tab() {
 }
 
 #[test]
-fn handoff_messages_keep_last_five_turns_including_replayed_history() {
+fn handoff_messages_include_replayed_history_and_let_the_packet_budget_them() {
     let mut entries: Vec<EntryKind> = (0..7)
         .map(|i| {
             if i % 2 == 0 {
@@ -2398,6 +2496,7 @@ fn handoff_messages_keep_last_five_turns_including_replayed_history() {
                     text: format!("assistant {i}"),
                     tools: Vec::new(),
                     footer: String::new(),
+                    thought: None,
                 }
             }
         })
@@ -2417,6 +2516,9 @@ fn handoff_messages_keep_last_five_turns_including_replayed_history() {
     assert_eq!(
         texts,
         vec![
+            "user 0",
+            "assistant 1",
+            "user 2",
             "assistant 3",
             "user 4",
             "assistant 5",
@@ -2424,10 +2526,10 @@ fn handoff_messages_keep_last_five_turns_including_replayed_history() {
             "replayed question",
         ]
     );
-    assert_eq!(messages.len(), 5, "system entries are skipped");
+    assert_eq!(messages.len(), 8, "system entries are skipped");
     assert_eq!(messages.last().unwrap().role, "user");
-    assert_eq!(messages[0].role, "assistant (agy)");
-    assert_eq!(messages[1].role, "user");
+    assert_eq!(messages[1].role, "assistant (agy)");
+    assert_eq!(messages[2].role, "user");
 }
 
 #[test]
@@ -2528,4 +2630,19 @@ fn session_titles_keep_both_ends_when_elided() {
     );
     assert_eq!(elide_middle("short", 40), "short");
     assert_eq!(elide_middle("whatever", 0), "");
+}
+
+#[test]
+fn model_switch_keeps_a_cli_session_but_restarts_model_bound_substrates() {
+    // ACP binds the model at spawn; codex's app-server keys its warm session
+    // on it. Those need a handoff when the model changes.
+    assert!(harness_restarts_on_model_change("reasonix"));
+    assert!(harness_restarts_on_model_change("agy"));
+    assert!(harness_restarts_on_model_change("codex"));
+    // CLI harnesses resume their own session under a new --model.
+    assert!(!harness_restarts_on_model_change("claude"));
+    assert!(!harness_restarts_on_model_change("pi"));
+    assert!(!harness_restarts_on_model_change("opencode"));
+    // The built-in loop has no substrate to restart.
+    assert!(!harness_restarts_on_model_change("morpheus"));
 }
