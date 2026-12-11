@@ -14,11 +14,7 @@ fn sat_sub_exec(a: u64, b: u64) -> (r: u64)
     ensures
         r == crate::spec::sat_sub(a, b),
 {
-    if a >= b {
-        a - b
-    } else {
-        0u64
-    }
+    a.saturating_sub(b)
 }
 
 /// Tokens elided by a sighting: only an explicit elision request elides.
