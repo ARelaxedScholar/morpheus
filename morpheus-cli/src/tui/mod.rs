@@ -19,9 +19,11 @@ use self::selection::*;
 
 use crate::commands::{self, CliError};
 use crate::plan_turn::{
-    classify_orchestrator_reply, is_builtin_harness, orchestrator_preamble, plan_blocked_message,
-    plan_outcome_tone, plan_reply_gate, synthesis_prompt, OrchestratorAction, PlanMode,
-    PlanReplyGate, PlanTone, SubprocessPlanRunner,
+    classify_orchestrator_reply, final_answer_is_usable, is_builtin_harness, operator_reason,
+    orchestrator_preamble, plan_blocked_message, plan_direct_answer_prompt, plan_outcome_tone,
+    plan_repair_decision, plan_repair_prompt, plan_reply_gate, synthesis_prompt,
+    OrchestratorAction, PlanMode, PlanRepairDecision, PlanReplyGate, PlanTone,
+    SubprocessPlanRunner, MAX_PLAN_REPAIRS, PLAN_DEGRADED_FAILED_NOTE, PLAN_DEGRADED_NOTE,
 };
 use crate::theme::{self, RunStats};
 use crate::tui_theme::{available_themes, TuiPalette};
@@ -2530,6 +2532,15 @@ struct MetaRefreshResult {
     inspector: Option<InspectorSnapshot>,
 }
 
+/// The prompt currently in flight, so quota failover re-dispatches the same
+/// turn. Internal turns must retry their repair/final-answer instructions, not
+/// the user's original request.
+#[derive(Debug, Clone)]
+struct PlanInflight {
+    prompt: String,
+    internal: bool,
+}
+
 struct TuiState {
     dir: PathBuf,
     state_dir: PathBuf,
@@ -2707,6 +2718,15 @@ struct TuiState {
     /// A cancel was requested for the running plan; its completion must not
     /// start a synthesis turn.
     plan_cancel_requested: bool,
+    /// The operator request that started the current plan protocol turn. A
+    /// repair prompt repeats it verbatim so the model can fix its own reply.
+    plan_original_prompt: String,
+    /// Automatic plan-repair turns already dispatched for this request.
+    plan_repair_attempts: u8,
+    /// The in-flight prompt and whether it is an internal (repair/final-answer)
+    /// turn. Quota failover uses this instead of `last_prompt` for internal
+    /// turns.
+    plan_inflight: Option<PlanInflight>,
     /// Plan protocol state for an external-harness orchestrator turn.
     plan_mode: PlanMode,
     tick: usize,
@@ -3033,6 +3053,9 @@ impl TuiState {
             worker_rx: None,
             plan_thread: None,
             plan_cancel_requested: false,
+            plan_original_prompt: String::new(),
+            plan_repair_attempts: 0,
+            plan_inflight: None,
             plan_mode: PlanMode::Off,
             tick: 0,
             should_quit: false,
@@ -4425,11 +4448,30 @@ impl TuiState {
         self.harness_commands = merged;
     }
 
+    /// The prompt a quota failover should retry. An internal repair/final-turn
+    /// keeps its own instructions; an ordinary turn uses the user request.
+    fn failover_dispatch(&self) -> Option<(String, bool, Vec<AttachedImage>)> {
+        if let Some(inflight) = self.plan_inflight.as_ref() {
+            return Some((
+                inflight.prompt.clone(),
+                inflight.internal,
+                if inflight.internal {
+                    Vec::new()
+                } else {
+                    self.last_prompt_images.clone()
+                },
+            ));
+        }
+        self.last_prompt
+            .clone()
+            .map(|prompt| (prompt, false, self.last_prompt_images.clone()))
+    }
+
     fn try_quota_failover(&mut self, failed_harness: &str) -> bool {
         if !self.auto_failover || self.failover_used_for_turn {
             return false;
         }
-        let Some(prompt) = self.last_prompt.clone() else {
+        let Some((prompt, internal, images)) = self.failover_dispatch() else {
             return false;
         };
         let candidates: Vec<&'static str> = all_harness_specs()
@@ -4481,8 +4523,11 @@ impl TuiState {
             ),
             SystemTone::Warning,
         );
-        let images = self.last_prompt_images.clone();
-        self.dispatch_prompt_with_images(prompt.clone(), prompt, images);
+        if internal {
+            self.dispatch_internal_prompt(prompt);
+        } else {
+            self.dispatch_prompt_with_images(prompt.clone(), prompt, images);
+        }
         true
     }
 
@@ -5910,48 +5955,75 @@ impl TuiState {
                             footer_failed,
                         );
                     }
-                    match plan_reply_gate(
-                        &self.role,
-                        &check_harness,
-                        self.plan_mode,
-                        failovered,
-                        footer_failed,
-                    ) {
-                        PlanReplyGate::Classify => match classify_orchestrator_reply(
+                    let was_final_answer = self.plan_mode == PlanMode::FinalAnswer;
+                    if was_final_answer
+                        && !failovered
+                        && (footer_failed || check_text.trim().is_empty())
+                    {
+                        // The final-answer turn itself failed: report that
+                        // plainly instead of accepting a broken reply.
+                        self.plan_mode = PlanMode::Off;
+                        self.push_system(
+                            "delegation skipped",
+                            PLAN_DEGRADED_FAILED_NOTE,
+                            SystemTone::Warning,
+                        );
+                    } else {
+                        match plan_reply_gate(
                             &self.role,
                             &check_harness,
                             self.plan_mode,
-                            &check_text,
+                            failovered,
+                            footer_failed,
                         ) {
-                            OrchestratorAction::Execute(plan) => {
-                                self.start_plan_execution(plan);
-                            }
-                            OrchestratorAction::Blocked(reason) => {
-                                self.plan_mode = PlanMode::Off;
-                                self.push_system(
-                                    "orchestrator plan blocked",
-                                    plan_blocked_message(&reason),
-                                    SystemTone::Error,
-                                );
-                            }
-                            // A direct answer is a valid outcome, not a failure.
-                            OrchestratorAction::DirectAnswer => {
-                                self.plan_mode = PlanMode::Off;
-                                self.role_toast =
-                                    Some("answered directly; no plan executed".into());
-                                self.toast_seen = None;
-                            }
-                            // The synthesis turn never accepts a second plan.
-                            OrchestratorAction::SynthesizeOnly => {
-                                self.plan_mode = PlanMode::Off;
-                            }
-                            OrchestratorAction::None => {}
-                        },
-                        // A failover already re-dispatched this turn; the retry
-                        // still owes the plan protocol an answer.
-                        PlanReplyGate::KeepPlanMode => {}
-                        PlanReplyGate::ClearPlanMode => self.plan_mode = PlanMode::Off,
-                        PlanReplyGate::Ignore => {}
+                            PlanReplyGate::Classify => match classify_orchestrator_reply(
+                                &self.role,
+                                &check_harness,
+                                self.plan_mode,
+                                &check_text,
+                            ) {
+                                OrchestratorAction::Execute(plan) => {
+                                    self.start_plan_execution(plan);
+                                }
+                                OrchestratorAction::Repair { error } => {
+                                    self.request_plan_repair_or_degrade(&error);
+                                }
+                                // A direct answer is a valid outcome, not a failure.
+                                OrchestratorAction::DirectAnswer => {
+                                    let usable =
+                                        !was_final_answer || final_answer_is_usable(&check_text);
+                                    if was_final_answer {
+                                        self.push_system(
+                                            "delegation skipped",
+                                            if usable {
+                                                PLAN_DEGRADED_NOTE
+                                            } else {
+                                                PLAN_DEGRADED_FAILED_NOTE
+                                            },
+                                            SystemTone::Warning,
+                                        );
+                                    }
+                                    self.plan_mode = PlanMode::Off;
+                                    if usable {
+                                        self.role_toast =
+                                            Some("answered directly; no plan executed".into());
+                                    } else {
+                                        self.role_toast = None;
+                                    }
+                                    self.toast_seen = None;
+                                }
+                                // The synthesis turn never accepts a second plan.
+                                OrchestratorAction::SynthesizeOnly => {
+                                    self.plan_mode = PlanMode::Off;
+                                }
+                                OrchestratorAction::None => {}
+                            },
+                            // A failover already re-dispatched this turn; the retry
+                            // still owes the plan protocol an answer.
+                            PlanReplyGate::KeepPlanMode => {}
+                            PlanReplyGate::ClearPlanMode => self.plan_mode = PlanMode::Off,
+                            PlanReplyGate::Ignore => {}
+                        }
                     }
                 }
                 WorkerResult::DryRun { title, body } => {
@@ -5964,6 +6036,7 @@ impl TuiState {
                     detail,
                     ledger,
                 } => {
+                    let was_final_answer = self.plan_mode == PlanMode::FinalAnswer;
                     self.plan_mode = PlanMode::Off;
                     self.restore_pending_handoff();
                     self.push_entry(EntryKind::Refusal {
@@ -5972,13 +6045,28 @@ impl TuiState {
                         ledger,
                         hint: theme::refusal_hint(reason).to_string(),
                     });
+                    if was_final_answer {
+                        self.push_system(
+                            "delegation skipped",
+                            PLAN_DEGRADED_FAILED_NOTE,
+                            SystemTone::Warning,
+                        );
+                    }
                 }
                 WorkerResult::Error(err) => {
+                    let was_final_answer = self.plan_mode == PlanMode::FinalAnswer;
                     self.plan_mode = PlanMode::Off;
                     self.restore_pending_handoff();
                     let check_err = err.clone();
                     let active_harness = self.harness.clone();
                     self.push_system("error", err, SystemTone::Error);
+                    if was_final_answer {
+                        self.push_system(
+                            "delegation skipped",
+                            PLAN_DEGRADED_FAILED_NOTE,
+                            SystemTone::Warning,
+                        );
+                    }
                     failovered = self.maybe_emit_failure_hint(&active_harness, &check_err, true);
                 }
             }
@@ -9383,6 +9471,51 @@ impl TuiState {
     ///
     /// Returns `false` only when validation failed (no thread started); the
     /// caller then leaves the turn un-busy so queued prompts may proceed.
+    /// Repair a malformed/invalid plan automatically, or degrade without
+    /// asking the operator to resend. Configuration errors are never repaired.
+    /// Returns `true` when a repair turn started.
+    fn request_plan_repair_or_degrade(&mut self, error: &str) -> bool {
+        match plan_repair_decision(self.plan_repair_attempts, error) {
+            PlanRepairDecision::Config { command } => {
+                self.plan_mode = PlanMode::Off;
+                self.push_system(
+                    "orchestrator plan blocked",
+                    format!(
+                        "{}\n\nConfigure it first:\n{command}",
+                        operator_reason(error)
+                    ),
+                    SystemTone::Error,
+                );
+                false
+            }
+            PlanRepairDecision::Repair { attempt } => {
+                self.plan_repair_attempts = attempt;
+                self.plan_mode = PlanMode::Repairing;
+                self.push_system(
+                    "plan repair",
+                    format!("automatic repair attempt {attempt}/{MAX_PLAN_REPAIRS}: {error}"),
+                    SystemTone::Warning,
+                );
+                let prompt = plan_repair_prompt(&self.plan_original_prompt, error, attempt);
+                self.dispatch_internal_prompt(prompt);
+                true
+            }
+            PlanRepairDecision::Degraded => {
+                // Ask for one prose answer instead of showing the malformed
+                // plan JSON as if it were the answer.
+                self.plan_mode = PlanMode::FinalAnswer;
+                self.push_system(
+                    "plan skipped",
+                    "asking the model for one direct answer",
+                    SystemTone::Warning,
+                );
+                let prompt = plan_direct_answer_prompt(&self.plan_original_prompt);
+                self.dispatch_internal_prompt(prompt);
+                true
+            }
+        }
+    }
+
     fn start_plan_execution(&mut self, plan: TeamPlan) -> bool {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let config = dispatch_config_for_team(
@@ -9394,13 +9527,7 @@ impl TuiState {
             home.as_deref(),
         );
         if let Err(reason) = validate_plan(&plan, |role| config.target(role).is_some()) {
-            self.plan_mode = PlanMode::Off;
-            self.push_system(
-                "orchestrator plan blocked",
-                plan_blocked_message(&reason),
-                SystemTone::Error,
-            );
-            return false;
+            return self.request_plan_repair_or_degrade(&reason);
         }
         let steps = plan.steps.len();
         let (tx, rx) = mpsc::channel();
@@ -9484,47 +9611,78 @@ impl TuiState {
         prompt: String,
         images: Vec<AttachedImage>,
     ) {
-        self.last_prompt = Some(prompt.clone());
-        self.last_prompt_images = images.clone();
-        // Sending consumes the draft for this tab; persist that immediately so
-        // a crash cannot resurrect a prompt the user already submitted.
-        if self.input.trim().is_empty() && self.attached_images.is_empty() {
-            self.drafts.remove(&draft_key(&self.dir, &self.tab));
-            self.save_prefs();
-        }
-        self.record_visual_transcript(
-            PreviewRole::User,
-            None,
-            display.clone(),
-            Vec::new(),
-            None,
-            None,
-        );
-        self.push_entry(EntryKind::User { text: display });
-        let skill = self.pending_skill.take();
-        self.skill_for_turn = skill.clone();
-        let handoff = self.resumed_context.take();
-        if let Some(ctx) = handoff.as_ref() {
-            self.pending_handoff = Some(ctx.clone());
+        self.dispatch_prompt_with_images_inner(display, prompt, images, false);
+    }
+
+    /// Dispatch an automatic internal turn (repair/final answer). It must not
+    /// look like a user prompt: no User entry, no visual transcript row, and it
+    /// leaves `last_prompt` alone. The assistant reply still streams normally.
+    fn dispatch_internal_prompt(&mut self, prompt: String) {
+        self.dispatch_prompt_with_images_inner(String::new(), prompt, Vec::new(), true);
+    }
+
+    fn dispatch_prompt_with_images_inner(
+        &mut self,
+        display: String,
+        prompt: String,
+        images: Vec<AttachedImage>,
+        internal: bool,
+    ) {
+        // Quota failover must retry exactly this turn; internal turns keep
+        // their instructions instead of falling back to the user's prompt.
+        self.plan_inflight = Some(PlanInflight {
+            prompt: prompt.clone(),
+            internal,
+        });
+        if !internal {
+            self.last_prompt = Some(prompt.clone());
+            self.last_prompt_images = images.clone();
+            // Sending consumes the draft for this tab; persist that immediately
+            // so a crash cannot resurrect a prompt the user already submitted.
+            if self.input.trim().is_empty() && self.attached_images.is_empty() {
+                self.drafts.remove(&draft_key(&self.dir, &self.tab));
+                self.save_prefs();
+            }
+            self.record_visual_transcript(
+                PreviewRole::User,
+                None,
+                display.clone(),
+                Vec::new(),
+                None,
+                None,
+            );
+            self.push_entry(EntryKind::User { text: display });
         }
         let mut effective_prompt = String::new();
-        if let Some((_, block)) = skill.as_ref() {
-            effective_prompt.push_str(block);
-        }
-        if let Some(ctx) = handoff.as_ref() {
-            effective_prompt.push_str(ctx);
-        }
-        if effective_prompt.is_empty() {
-            if self
-                .resumed_meta
-                .as_ref()
-                .is_some_and(|m| m.is_native && !m.delivered)
-            {
-                self.mark_resumed_handoff_delivered();
-            }
+        if internal {
+            // Internal turns carry their own instructions and must not consume
+            // a queued skill or handoff meant for the next operator prompt.
             effective_prompt.push_str(&prompt);
         } else {
-            effective_prompt.push_str(&prompt);
+            let skill = self.pending_skill.take();
+            self.skill_for_turn = skill.clone();
+            let handoff = self.resumed_context.take();
+            if let Some(ctx) = handoff.as_ref() {
+                self.pending_handoff = Some(ctx.clone());
+            }
+            if let Some((_, block)) = skill.as_ref() {
+                effective_prompt.push_str(block);
+            }
+            if let Some(ctx) = handoff.as_ref() {
+                effective_prompt.push_str(ctx);
+            }
+            if effective_prompt.is_empty() {
+                if self
+                    .resumed_meta
+                    .as_ref()
+                    .is_some_and(|m| m.is_native && !m.delivered)
+                {
+                    self.mark_resumed_handoff_delivered();
+                }
+                effective_prompt.push_str(&prompt);
+            } else {
+                effective_prompt.push_str(&prompt);
+            }
         }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let dispatch_config = if self.role == "orchestrator" {
@@ -9539,20 +9697,26 @@ impl TuiState {
         } else {
             DispatchConfig::default()
         };
-        // An external orchestrator has no `dispatch` tool, so every fresh turn
-        // asks for a plan instead. The built-in harness and every other role
-        // stay out of the plan protocol entirely.
-        if self.role == "orchestrator" && !is_builtin_harness(&self.harness) {
-            if self.plan_mode == PlanMode::Off {
-                self.plan_mode = PlanMode::AwaitingPlan;
+        if !internal {
+            // An external orchestrator has no `dispatch` tool, so every fresh
+            // turn asks for a plan instead. The built-in harness and every
+            // other role stay out of the plan protocol entirely.
+            if self.role == "orchestrator" && !is_builtin_harness(&self.harness) {
+                if self.plan_mode == PlanMode::Off {
+                    // A brand-new operator request starts the repair budget
+                    // over. Repair, final-answer, and synthesis turns keep it.
+                    self.plan_original_prompt = effective_prompt.clone();
+                    self.plan_repair_attempts = 0;
+                    self.plan_mode = PlanMode::AwaitingPlan;
+                }
+            } else {
+                self.plan_mode = PlanMode::Off;
             }
-        } else {
-            self.plan_mode = PlanMode::Off;
-        }
-        if let Some(preamble) =
-            orchestrator_preamble(&self.role, &self.harness, self.plan_mode, &dispatch_config)
-        {
-            effective_prompt = format!("{preamble}\n{effective_prompt}");
+            if let Some(preamble) =
+                orchestrator_preamble(&self.role, &self.harness, self.plan_mode, &dispatch_config)
+            {
+                effective_prompt = format!("{preamble}\n{effective_prompt}");
+            }
         }
 
         let (tx, rx) = mpsc::channel();

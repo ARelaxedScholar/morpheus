@@ -782,15 +782,83 @@ fn fake_plan_bins(result: &str, sentinel: &Path) -> PathBuf {
     })
     .to_string();
     let reasonix = dir.join("reasonix");
+    let calls = dir.join("reasonix-calls");
+    std::fs::write(
+        &reasonix,
+        format!(
+            "#!/bin/sh\n\
+             n=$(cat '{calls}' 2>/dev/null || echo 0)\n\
+             n=$((n+1))\n\
+             echo \"$n\" > '{calls}'\n\
+             case \"$*\" in\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*|*\"[MORPHEUS REVIEWER]\"*) : > '{sentinel}' ;;\n\
+             esac\n\
+             cat <<'JSON'\n{envelope}\nJSON\n",
+            sentinel = sentinel.display(),
+            calls = calls.display()
+        ),
+    )
+    .unwrap();
+    let claude = dir.join("claude");
+    std::fs::write(
+        &claude,
+        format!(
+            "#!/bin/sh\n: > '{}'\nprintf '%s' '{{\"verdict\":\"PASS\",\"findings\":[]}}'\n",
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    for script in [&reasonix, &claude] {
+        let mut permissions = std::fs::metadata(script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(script, permissions).unwrap();
+    }
+    dir
+}
+
+/// Like [`fake_plan_bins`], but the final direct-answer prompt (the one that
+/// starts with "Do not emit a plan block") returns prose instead of the broken
+/// plan. This models a harness that repairs badly but answers when asked.
+fn fake_plan_bins_with_direct_answer(
+    bad_result: &str,
+    direct_answer: &str,
+    sentinel: &Path,
+) -> PathBuf {
+    let dir = temp_dir("fake-plan-bins-direct");
+    let envelope = |result: &str| {
+        serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 1,
+            "num_turns": 1,
+            "result": result,
+            "usage": {
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "cache_read_input_tokens": 0
+            }
+        })
+        .to_string()
+    };
+    let bad_json = envelope(bad_result);
+    let direct_json = envelope(direct_answer);
+    let reasonix = dir.join("reasonix");
     std::fs::write(
         &reasonix,
         format!(
             "#!/bin/sh\n\
              case \"$*\" in\n\
-               *\"[MORPHEUS IMPLEMENTER]\"*|*\"[MORPHEUS REVIEWER]\"*) : > '{sentinel}' ;;\n\
-             esac\n\
-             cat <<'JSON'\n{envelope}\nJSON\n",
-            sentinel = sentinel.display()
+               *\"Do not emit a plan block\"*)\n\
+                 cat <<'JSON'\n{direct_json}\nJSON\n\
+                 ;;\n\
+               *)\n\
+                 cat <<'JSON'\n{bad_json}\nJSON\n\
+                 ;;\n\
+             esac\n",
+            direct_json = direct_json,
+            bad_json = bad_json
         ),
     )
     .unwrap();
@@ -863,20 +931,39 @@ fn external_orchestrator_without_a_plan_answers_directly() {
 }
 
 #[test]
-fn external_orchestrator_malformed_plan_exits_one_without_dispatching() {
+fn external_orchestrator_malformed_plan_degrades_after_repairs() {
     let dir = temp_dir("orchestrator-malformed");
     assert!(run(&dir, &["init"]).status.success());
     let sentinel = dir.join("dispatched.sentinel");
-    let bin = fake_plan_bins("```morpheus-plan\nnot json\n```", &sentinel);
+    let bin = fake_plan_bins_with_direct_answer(
+        "```morpheus-plan\nnot json\n```",
+        "Here is the direct answer after the repairs.",
+        &sentinel,
+    );
 
     let output = orchestrator_run_json(&dir, &bin);
-    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(
+        output.status.success(),
+        "a degraded answer keeps the final turn's status\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
     assert_eq!(value["mode"], "plan_protocol");
-    assert_eq!(value["status"], "blocked");
-    assert_eq!(value["ok"], false);
-    assert!(value["error"].as_str().unwrap().contains("not valid JSON"));
-    assert!(value["plan"].is_null());
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["plan"]["status"], "skipped");
+    assert_eq!(value["plan"]["repairs"], 2);
+    assert_eq!(value["delegation"], false);
+    let output_text = value["output"].as_str().unwrap();
+    assert!(
+        output_text.contains("Here is the direct answer"),
+        "the direct answer must be shown: {output_text}"
+    );
+    assert!(
+        !output_text.contains("not json"),
+        "malformed plan JSON must never be the answer: {output_text}"
+    );
     assert!(
         !sentinel.exists(),
         "a malformed plan must never dispatch implementer/reviewer"
@@ -884,25 +971,102 @@ fn external_orchestrator_malformed_plan_exits_one_without_dispatching() {
 }
 
 #[test]
-fn external_orchestrator_invalid_plan_exits_one_without_dispatching() {
-    let dir = temp_dir("orchestrator-invalid");
+fn external_orchestrator_final_answer_failure_is_not_shown_as_output() {
+    let dir = temp_dir("orchestrator-final-failure");
     assert!(run(&dir, &["init"]).status.success());
     let sentinel = dir.join("dispatched.sentinel");
-    let bin = fake_plan_bins(
-        "```morpheus-plan\n{\"goal\":\"   \",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"t\"}]}\n```",
-        &sentinel,
-    );
+    let bin = fake_plan_bins_with_direct_answer("```morpheus-plan\nnot json\n```", "", &sentinel);
 
     let output = orchestrator_run_json(&dir, &bin);
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
     let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
     assert_eq!(value["mode"], "plan_protocol");
-    assert_eq!(value["status"], "invalid");
+    assert_eq!(value["status"], "failed");
     assert_eq!(value["ok"], false);
-    assert!(value["error"].as_str().unwrap().contains("goal"));
+    assert_eq!(value["plan"]["status"], "skipped");
+    assert_eq!(value["delegation"], false);
+    assert_eq!(value["output"], "");
+    assert!(value["error"]
+        .as_str()
+        .unwrap()
+        .contains("did not produce a usable answer"));
+    assert!(!value["output"].as_str().unwrap().contains("not json"));
+    assert!(
+        !sentinel.exists(),
+        "a failed final answer must not dispatch implementer/reviewer"
+    );
+}
+
+#[test]
+fn external_orchestrator_invalid_plan_degrades_after_repairs() {
+    let dir = temp_dir("orchestrator-invalid");
+    assert!(run(&dir, &["init"]).status.success());
+    let sentinel = dir.join("dispatched.sentinel");
+    let bin = fake_plan_bins_with_direct_answer(
+        "```morpheus-plan\n{\"goal\":\"   \",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"t\"}]}\n```",
+        "Here is the direct answer for the invalid-plan case.",
+        &sentinel,
+    );
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert!(
+        output.status.success(),
+        "a degraded answer keeps the final turn's status\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
+    assert_eq!(value["mode"], "plan_protocol");
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["plan"]["status"], "skipped");
+    assert_eq!(value["plan"]["repairs"], 2);
+    assert_eq!(value["delegation"], false);
+    assert!(value["output"]
+        .as_str()
+        .unwrap()
+        .contains("Here is the direct answer"));
+    assert!(!value["output"].as_str().unwrap().contains("\"goal\""));
     assert!(
         !sentinel.exists(),
         "an invalid plan must never dispatch implementer/reviewer"
+    );
+}
+
+#[test]
+fn external_orchestrator_missing_team_target_exits_one_without_dispatch() {
+    let dir = temp_dir("orchestrator-config-missing");
+    assert!(run(&dir, &["init"]).status.success());
+    // Remove the worker profiles: the plan validator reports a stable
+    // configuration tag, which must not enter the repair loop.
+    std::fs::remove_file(dir.join("profiles").join("implementer.toml")).unwrap();
+    std::fs::remove_file(dir.join("profiles").join("reviewer.toml")).unwrap();
+    let sentinel = dir.join("dispatched.sentinel");
+    let plan = "```morpheus-plan\n{\"goal\":\"ship it\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"}]}\n```";
+    let bin = fake_plan_bins(plan, &sentinel);
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let calls = std::fs::read_to_string(bin.join("reasonix-calls")).unwrap();
+    assert_eq!(calls.trim(), "1", "config errors must not repair-loop");
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
+    assert_eq!(value["mode"], "plan_protocol");
+    assert_eq!(value["status"], "blocked");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["delegation"], false);
+    assert!(value["plan"].is_null());
+    let error = value["error"].as_str().unwrap();
+    assert!(
+        !error.contains("[config:"),
+        "machine tag must not reach the operator: {error}"
+    );
+    assert!(error.contains("no implementer target"), "{error}");
+    assert!(value["config_command"]
+        .as_str()
+        .unwrap()
+        .contains("/team implementer"));
+    assert!(
+        !sentinel.exists(),
+        "a configuration error must not dispatch implementer/reviewer"
     );
 }
 
@@ -967,6 +1131,114 @@ fn fake_full_plan_bins(plan_result: &str, sentinel: &Path) -> PathBuf {
         std::fs::set_permissions(script, permissions).unwrap();
     }
     dir
+}
+
+/// A fake `reasonix` whose reviewer returns prose twice and a valid verdict
+/// third, so `execute_plan` must repair the format without re-running the
+/// implementer.
+fn fake_full_plan_bins_with_reviewer_repairs(plan_result: &str, sentinel: &Path) -> PathBuf {
+    let dir = temp_dir("fake-full-plan-repairs");
+    let envelope = |result: &str| {
+        serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 1,
+            "num_turns": 1,
+            "result": result,
+            "usage": {
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "cache_read_input_tokens": 0
+            }
+        })
+        .to_string()
+    };
+    let plan_json = envelope(plan_result);
+    let impl_json = envelope("implemented the task");
+    let prose_json = envelope("The reviewer prose is not JSON.");
+    let rev_json = envelope("{\"verdict\":\"PASS\",\"findings\":[]}");
+    let synth_json = envelope("Synthesis: PASS. The reviewer found no issues.");
+    let counter = dir.join("reviewer-count");
+    let script = format!(
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+           *\"[MORPHEUS REVIEWER]\"*)\n\
+             : > '{sentinel}'\n\
+             n=$(cat '{counter}' 2>/dev/null || echo 0)\n\
+             n=$((n+1))\n\
+             echo \"$n\" > '{counter}'\n\
+             if [ \"$n\" -lt 3 ]; then\n\
+               cat <<'JSON'\n{prose_json}\nJSON\n\
+             else\n\
+               cat <<'JSON'\n{rev_json}\nJSON\n\
+             fi\n\
+             ;;\n\
+           *\"[MORPHEUS IMPLEMENTER]\"*)\n\
+             : > '{sentinel}'\n\
+             cat <<'JSON'\n{impl_json}\nJSON\n\
+             ;;\n\
+           *\"MORPHEUS PLAN RESULT\"*)\n\
+             cat <<'JSON'\n{synth_json}\nJSON\n\
+             ;;\n\
+           *)\n\
+             cat <<'JSON'\n{plan_json}\nJSON\n\
+             ;;\n\
+         esac\n",
+        sentinel = sentinel.display(),
+        counter = counter.display()
+    );
+    let script_path = dir.join("reasonix");
+    std::fs::write(&script_path, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&script_path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script_path, permissions).unwrap();
+    dir
+}
+
+#[test]
+fn external_orchestrator_repairs_a_reviewer_verdict() {
+    let dir = temp_dir("orchestrator-verdict-repair");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    let reviewer_profile = dir.join("profiles").join("reviewer.toml");
+    let profile = std::fs::read_to_string(&reviewer_profile)
+        .unwrap()
+        .replace("barricade = true", "barricade = false");
+    assert!(!profile.contains("barricade = true"));
+    std::fs::write(&reviewer_profile, profile).unwrap();
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n\
+         reviewer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n",
+    )
+    .unwrap();
+    let sentinel = dir.join("dispatched.sentinel");
+    let plan = "```morpheus-plan\n{\"goal\":\"ship it\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"},{\"id\":\"s2\",\"role\":\"reviewer\",\"task\":\"check it\",\"depends_on\":[\"s1\"]}],\"max_rounds\":1}\n```";
+    let bin = fake_full_plan_bins_with_reviewer_repairs(plan, &sentinel);
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
+    assert_eq!(value["plan"]["status"], "pass");
+    assert_eq!(value["plan"]["verdict_repairs"], 2);
+    let steps = value["plan"]["steps"].as_array().unwrap();
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|step| step["role"] == "reviewer")
+            .count(),
+        3,
+        "initial reviewer plus two format repairs: {steps:?}"
+    );
+    assert_eq!(value["synthesis_exit"], 0);
 }
 
 #[test]

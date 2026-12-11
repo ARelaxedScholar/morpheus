@@ -8,8 +8,8 @@ use crate::cli::{
 };
 use crate::pane;
 use crate::plan_turn::{
-    is_builtin_harness, orchestrator_preamble, plan_blocked_message, run_plan_round,
-    team_overrides, NativeTurn, OrchestrationResult, PlanMode, SubprocessPlanRunner,
+    is_builtin_harness, operator_reason, orchestrator_preamble, run_plan_round, team_overrides,
+    NativeTurn, OrchestrationResult, PlanMode, SubprocessPlanRunner,
 };
 use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
 use crate::App;
@@ -2932,7 +2932,7 @@ fn run_plan_live(
         turn.text = theme::normalize_harness_output(&ctx.harness, &turn.stdout);
         Ok(turn)
     };
-    let result = match run_plan_round(&prompt, &config, &mut turn, &mut runner) {
+    let result = match run_plan_round(&prompt, &spec.prompt, &config, &mut turn, &mut runner) {
         Ok(result) => result,
         Err(CliError::Runtime(error)) => return refuse_run(app, engine, ctx, error),
         Err(error) => return Err(error),
@@ -2955,39 +2955,33 @@ fn run_plan_live(
                 started,
             )
         }
-        OrchestrationResult::Blocked { first, reason } => {
-            emit_plan_blocked(
-                app,
-                engine,
-                ctx,
-                adapter_tier,
-                ribbon,
-                spec,
-                &first,
-                "blocked",
-                &reason,
-            )?;
-            Ok(exit)
-        }
-        OrchestrationResult::Invalid { first, reason, .. } => {
-            emit_plan_blocked(
-                app,
-                engine,
-                ctx,
-                adapter_tier,
-                ribbon,
-                spec,
-                &first,
-                "invalid",
-                &reason,
-            )?;
+        OrchestrationResult::Skipped {
+            last,
+            repairs,
+            reason,
+            answered,
+        } => emit_plan_skipped(
+            app,
+            engine,
+            ctx,
+            adapter_tier,
+            ribbon,
+            spec,
+            &last,
+            repairs,
+            &reason,
+            answered,
+            exit,
+        ),
+        OrchestrationResult::ConfigMissing { last, reason } => {
+            emit_plan_config_missing(app, engine, ctx, adapter_tier, ribbon, spec, &last, &reason)?;
             Ok(exit)
         }
         OrchestrationResult::Executed {
             first,
             outcome,
             synthesis,
-            ..
+            repairs,
         } => emit_plan_executed(
             app,
             engine,
@@ -2998,6 +2992,7 @@ fn run_plan_live(
             &first,
             &outcome,
             &synthesis,
+            repairs,
             exit,
         ),
     }
@@ -3021,22 +3016,24 @@ fn plan_turn_metrics(turn: &NativeTurn) -> Value {
     })
 }
 
-/// Emit a malformed or roster-invalid plan: the native text, the exact reason,
-/// and the expected block shape. Nothing was dispatched.
+/// Emit a plan that could not start because a `/team` slot is missing. This is
+/// configuration, not a model-format problem: show the command and stop.
 #[allow(clippy::too_many_arguments)]
-fn emit_plan_blocked(
+fn emit_plan_config_missing(
     app: &App,
     engine: &MorpheusEngine,
     ctx: &morpheus_runtime::CallContext,
     adapter_tier: AdapterTier,
     ribbon: &str,
     spec: &RunSpec,
-    first: &NativeTurn,
-    status: &str,
+    last: &NativeTurn,
     reason: &str,
 ) -> Result<(), CliError> {
-    let output = plan_turn_output(ctx, first);
+    let output = plan_turn_output(ctx, last);
     let point = last_row_point(engine)?;
+    let command = crate::plan_turn::plan_missing_target_command(reason)
+        .unwrap_or_else(|| "/team implementer <harness>/<model>".to_string());
+    let display_reason = operator_reason(reason);
     let mut human = String::new();
     if spec.interactive {
         let _ = writeln!(human, "{output}");
@@ -3056,29 +3053,127 @@ fn emit_plan_blocked(
     }
     let _ = writeln!(human);
     let _ = writeln!(human, "{}", app.theme.section("orchestrator plan blocked"));
-    let _ = writeln!(human, "{}", plan_blocked_message(reason));
+    let _ = writeln!(human, "{display_reason}");
+    let _ = writeln!(human);
+    let _ = writeln!(human, "Configure it first:");
+    let _ = writeln!(human, "{command}");
     let value = json!({
-        "status": status,
+        "status": "blocked",
         "ok": false,
         "mode": "plan_protocol",
         "role": spec.role,
-        "request_id": first.request_id,
+        "request_id": last.request_id,
         "harness": ctx.harness,
         "adapter_tier": theme::adapter_tier_label(adapter_tier),
         "model": ctx.model,
         "tier": theme::model_tier_label(ctx.tier),
         "exit_code": 1,
         "output": output,
-        "stderr": first.stderr,
+        "stderr": last.stderr,
         "barricade": Value::Null,
-        "metrics": plan_turn_metrics(first),
+        "metrics": plan_turn_metrics(last),
         "ledger": ledger_point_json(point.as_ref()),
         "plan": Value::Null,
+        "delegation": false,
         "synthesis": Value::Null,
-        "error": reason,
+        "synthesis_exit": Value::Null,
+        "error": display_reason,
+        "config_command": command,
     });
     app.emit(human.trim_end(), value);
     Ok(())
+}
+
+/// Emit the repair budget being exhausted: keep the model's last answer, note
+/// that delegation was skipped, and do not force the operator/script to retry.
+#[allow(clippy::too_many_arguments)]
+fn emit_plan_skipped(
+    app: &App,
+    engine: &MorpheusEngine,
+    ctx: &morpheus_runtime::CallContext,
+    adapter_tier: AdapterTier,
+    ribbon: &str,
+    spec: &RunSpec,
+    last: &NativeTurn,
+    repairs: u8,
+    reason: &str,
+    answered: bool,
+    exit: i32,
+) -> Result<i32, CliError> {
+    let output = if answered {
+        plan_turn_output(ctx, last)
+    } else {
+        String::new()
+    };
+    let point = last_row_point(engine)?;
+    let mut human = String::new();
+    if spec.interactive {
+        if answered {
+            let _ = writeln!(human, "{output}");
+        }
+    } else {
+        let _ = writeln!(human, "{ribbon}");
+        if answered {
+            let _ = writeln!(human);
+            let _ = writeln!(
+                human,
+                "{}",
+                app.theme.section(&format!(
+                    "output · {} ({})",
+                    ctx.harness,
+                    theme::adapter_tier_label(adapter_tier)
+                ))
+            );
+            let _ = writeln!(human, "{output}");
+        }
+    }
+    let _ = writeln!(human);
+    let note = if answered {
+        crate::plan_turn::PLAN_DEGRADED_NOTE
+    } else {
+        crate::plan_turn::PLAN_DEGRADED_FAILED_NOTE
+    };
+    let _ = writeln!(human, "{}", app.theme.dim(note));
+    if !answered && !last.stderr.trim().is_empty() {
+        let _ = writeln!(human, "{}", app.theme.dim(last.stderr.trim()));
+    }
+    let status = if answered && exit == 0 {
+        "ok"
+    } else {
+        "failed"
+    };
+    let value = json!({
+        "status": status,
+        "ok": status == "ok",
+        "mode": "plan_protocol",
+        "role": spec.role,
+        "request_id": last.request_id,
+        "harness": ctx.harness,
+        "adapter_tier": theme::adapter_tier_label(adapter_tier),
+        "model": ctx.model,
+        "tier": theme::model_tier_label(ctx.tier),
+        "exit_code": exit,
+        "output": output,
+        "error": if answered { Value::Null } else { Value::String(note.to_string()) },
+        "stderr": last.stderr,
+        "barricade": Value::Null,
+        "metrics": plan_turn_metrics(last),
+        "ledger": ledger_point_json(point.as_ref()),
+        "plan": {
+            "status": "skipped",
+            "steps": [],
+            "verdict": Value::Null,
+            "stopped": reason,
+            "rounds": 0,
+            "repairs": repairs,
+            "verdict_repairs": 0,
+        },
+        "delegation": false,
+        "synthesis": Value::Null,
+        "synthesis_exit": Value::Null,
+    });
+    app.emit(human.trim_end(), value);
+    Ok(exit)
 }
 
 /// Emit a plan that actually ran: first turn, the deterministic plan summary,
@@ -3094,6 +3189,7 @@ fn emit_plan_executed(
     first: &NativeTurn,
     outcome: &morpheus_runtime::plan::PlanOutcome,
     synthesis: &NativeTurn,
+    repairs: u8,
     exit: i32,
 ) -> Result<i32, CliError> {
     let point = last_row_point(engine)?;
@@ -3124,10 +3220,12 @@ fn emit_plan_executed(
     }
     let _ = writeln!(
         human,
-        "status={} steps={} rounds={}",
+        "status={} steps={} rounds={} repairs={} verdict_repairs={}",
         status,
         outcome.steps.len(),
-        outcome.rounds
+        outcome.rounds,
+        repairs,
+        outcome.repairs
     );
     if let Some(verdict) = outcome.verdict.as_ref() {
         let _ = writeln!(
@@ -3179,6 +3277,7 @@ fn emit_plan_executed(
         outcome,
         &synthesis_output,
         synthesis.status_code,
+        repairs,
         exit,
         ledger_point_json(point.as_ref()),
     );
@@ -3200,6 +3299,7 @@ fn plan_executed_value(
     outcome: &morpheus_runtime::plan::PlanOutcome,
     synthesis_output: &str,
     synthesis_exit: Option<i32>,
+    repairs: u8,
     exit: i32,
     ledger: Value,
 ) -> Value {
@@ -3245,7 +3345,10 @@ fn plan_executed_value(
             "verdict": outcome.verdict.as_ref().map(|verdict| verdict.verdict.clone()),
             "stopped": outcome.stopped,
             "rounds": outcome.rounds,
+            "repairs": repairs,
+            "verdict_repairs": outcome.repairs,
         },
+        "delegation": true,
         "synthesis": synthesis_output,
         "synthesis_exit": synthesis_exit,
     })
@@ -4623,6 +4726,7 @@ mod tests {
                 is_error: false,
             }],
             rounds: 1,
+            repairs: 2,
             verdict: Some(morpheus_runtime::ReviewerVerdict {
                 verdict: "PASS".into(),
                 findings: Vec::new(),
@@ -4641,6 +4745,7 @@ mod tests {
             "synthesis text",
             Some(1),
             1,
+            1,
             Value::Null,
         );
         assert_eq!(value["plan"]["status"], "pass");
@@ -4649,6 +4754,9 @@ mod tests {
         assert_eq!(value["plan"]["verdict"], "PASS");
         assert_eq!(value["plan"]["stopped"], Value::Null);
         assert_eq!(value["plan"]["rounds"], 1);
+        assert_eq!(value["plan"]["repairs"], 1);
+        assert_eq!(value["plan"]["verdict_repairs"], 2);
+        assert_eq!(value["delegation"], true);
         assert_eq!(value["synthesis"], "synthesis text");
         assert_eq!(value["synthesis_exit"], 1);
         // A pass plan with a failed synthesis is not a successful command:

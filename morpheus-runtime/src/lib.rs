@@ -84,9 +84,10 @@ pub use models::{
     infer_model_tier, resolve_model_tier, DiscoveredModel,
 };
 pub use plan::{
-    execute_plan, extract_plan, render_results_block, validate_plan, PlanOutcome, PlanParse,
-    PlanRunner, PlanStep, StepOutcome, TeamPlan, MAX_PLAN_GOAL_BYTES, MAX_PLAN_RESULT_BYTES,
-    MAX_PLAN_STEPS, MAX_PLAN_TASK_BYTES, PLAN_PROTOCOL_PROMPT,
+    execute_plan, extract_plan, render_results_block, validate_plan, verdict_repair_suffix,
+    PlanOutcome, PlanParse, PlanRunner, PlanStep, StepOutcome, TeamPlan, MAX_PLAN_GOAL_BYTES,
+    MAX_PLAN_RESULT_BYTES, MAX_PLAN_STEPS, MAX_PLAN_TASK_BYTES, MAX_VERDICT_REPAIRS,
+    PLAN_PROTOCOL_PROMPT,
 };
 pub use plugins::{
     active_plugin_tools, discover_plugins, discover_plugins_for_profile, invoke_plugin_json,

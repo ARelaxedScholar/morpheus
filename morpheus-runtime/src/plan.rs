@@ -48,6 +48,8 @@ const MAX_PLAN_ID_BYTES: usize = 128;
 const DEFAULT_PLAN_MAX_ROUNDS: u8 = 1;
 /// Hard cap on the number of extra repair cycles.
 const HARD_MAX_PLAN_ROUNDS: u8 = 3;
+/// Reviewer verdict-format repair attempts before the plan is blocked.
+pub const MAX_VERDICT_REPAIRS: u8 = 2;
 
 /// One ordered step in a team plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +103,8 @@ pub struct PlanOutcome {
     pub goal: String,
     pub steps: Vec<StepOutcome>,
     pub rounds: u8,
+    /// Reviewer verdict-format repairs issued (implementer was not re-run).
+    pub repairs: u8,
     pub verdict: Option<ReviewerVerdict>,
     pub stopped: Option<String>,
 }
@@ -275,8 +279,8 @@ pub fn validate_plan(
         }
         if !target_exists(&step.role) {
             return Err(format!(
-                "no {} target configured; set the /team {} slot before running a plan",
-                step.role, step.role
+                "[config:missing-target:{}] no {} target configured; set the /team {} slot before running a plan",
+                step.role, step.role, step.role
             ));
         }
         if step.task.trim().is_empty() {
@@ -557,6 +561,23 @@ fn reviewer_task_with_evidence(base_task: &str, evidence: Option<&str>) -> Strin
     format!("{base}{IMPLEMENTER_EVIDENCE_HEADER}{evidence}")
 }
 
+/// The exact suffix appended to a reviewer task for a verdict-format repair.
+/// Keeping the wording here means every caller (and test) sees one string.
+pub fn verdict_repair_suffix(attempt: u8) -> String {
+    format!(
+        "Return EXACTLY ONE JSON object: {{\"verdict\":\"PASS\"|\"NEEDS_FIX\",\"findings\":[...]}}. No prose, no examples. Automatic repair attempt {attempt}/{MAX_VERDICT_REPAIRS}."
+    )
+}
+
+/// Append the verdict-repair suffix without exceeding the task cap. The base
+/// task is truncated first, so the instructions always survive.
+fn reviewer_task_with_repair(base: &str, attempt: u8) -> String {
+    let suffix = format!("\n\n{}", verdict_repair_suffix(attempt));
+    let base_budget = MAX_PLAN_TASK_BYTES.saturating_sub(suffix.len());
+    let base = truncate_text(base, base_budget, TASK_TRUNCATION_MARKER);
+    format!("{base}{suffix}")
+}
+
 /// Execute a plan in strict vector order. Dependencies are validated as
 /// earlier-only, so no scheduler is needed.
 ///
@@ -574,6 +595,7 @@ pub fn execute_plan<R: PlanRunner>(
         goal: plan.goal.clone(),
         steps: Vec::new(),
         rounds: 0,
+        repairs: 0,
         verdict: None,
         stopped: None,
     };
@@ -612,16 +634,64 @@ pub fn execute_plan<R: PlanRunner>(
             continue;
         }
 
+        // The task that produced `result`; a verdict-format repair appends the
+        // suffix to this same reviewer task (never the implementer).
+        let mut review_base = initial_task.clone();
+        // Local to this reviewer encounter: a later reviewer step gets its own
+        // two repair attempts even if this one used both. `outcome.repairs`
+        // stays the aggregate reported to the operator.
+        let mut verdict_repairs = 0u8;
+
         loop {
             let verdict = match parse_reviewer_verdict(&result.output) {
                 Ok(Some(verdict)) => verdict,
-                Ok(None) => {
-                    outcome.stopped = Some("reviewer verdict unparseable".to_string());
-                    break 'plan;
-                }
-                Err(reason) => {
-                    outcome.stopped = Some(reason);
-                    break 'plan;
+                other => {
+                    let reason = match other {
+                        Ok(None) => "reviewer verdict unparseable".to_string(),
+                        Err(reason) => reason,
+                        Ok(Some(_)) => {
+                            // Defensive: a successful parse cannot land here,
+                            // but stop gracefully instead of panicking.
+                            outcome.stopped = Some("reviewer verdict parse error".to_string());
+                            break 'plan;
+                        }
+                    };
+                    if verdict_repairs >= MAX_VERDICT_REPAIRS {
+                        outcome.stopped = Some(reason);
+                        break 'plan;
+                    }
+                    let attempt = verdict_repairs.saturating_add(1);
+                    let repair_task = reviewer_task_with_repair(&review_base, attempt);
+                    if runner.is_cancelled() {
+                        outcome.stopped = Some("cancelled".to_string());
+                        break 'plan;
+                    }
+                    result = match runner.dispatch("reviewer", &repair_task, timeout_ms) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            outcome.stopped =
+                                Some(format!("dispatch {:?} failed: {error}", step.id));
+                            break 'plan;
+                        }
+                    };
+                    verdict_repairs = attempt;
+                    outcome.repairs = outcome.repairs.saturating_add(1);
+                    outcome.steps.push(StepOutcome {
+                        id: step.id.clone(),
+                        role: "reviewer".to_string(),
+                        status: result.status.clone(),
+                        output: result.output.clone(),
+                        is_error: result.is_error,
+                    });
+                    if result.is_error {
+                        outcome.stopped = Some(if result.status == "cancelled" {
+                            "cancelled".to_string()
+                        } else {
+                            format!("step {:?} failed with status {:?}", step.id, result.status)
+                        });
+                        break 'plan;
+                    }
+                    continue;
                 }
             };
             outcome.verdict = Some(verdict.clone());
@@ -692,6 +762,7 @@ pub fn execute_plan<R: PlanRunner>(
             outcome.rounds = outcome.rounds.saturating_add(1);
 
             let review_task = reviewer_task_with_evidence(&step.task, Some(&implementer_output));
+            review_base = review_task.clone();
             if runner.is_cancelled() {
                 outcome.stopped = Some("cancelled".to_string());
                 break 'plan;
@@ -776,10 +847,11 @@ pub fn plan_status(outcome: &PlanOutcome) -> &'static str {
 pub fn render_results_block(plan: &TeamPlan, outcome: &PlanOutcome) -> String {
     let goal = truncate_text(&plan.goal, MAX_RENDER_GOAL_BYTES, "[truncated]");
     let header = format!(
-        "[MORPHEUS PLAN RESULT goal={} status={} rounds={}]\n",
+        "[MORPHEUS PLAN RESULT goal={} status={} rounds={} repairs={}]\n",
         goal,
         plan_status(outcome),
-        outcome.rounds
+        outcome.rounds,
+        outcome.repairs
     );
     let tail = render_tail(outcome);
     let step_headers: Vec<String> = outcome
@@ -1210,6 +1282,10 @@ mod tests {
     fn validate_rejects_missing_target() {
         let plan = simple_plan();
         let error = validate_plan(&plan, |_| false).unwrap_err();
+        assert!(
+            error.starts_with("[config:missing-target:implementer]"),
+            "{error}"
+        );
         assert!(error.contains("no implementer target"), "{error}");
     }
 
@@ -1556,21 +1632,6 @@ mod tests {
     }
 
     #[test]
-    fn execute_unparseable_reviewer_verdict_stops_without_loop() {
-        let plan = simple_plan();
-        let mut runner = FakeRunner::new(vec![ok("impl"), ok("looks fine to me")]);
-        let outcome = execute_plan(&plan, &mut runner, 1_000);
-        assert_eq!(runner.calls.len(), 2);
-        assert_eq!(outcome.rounds, 0);
-        assert_eq!(
-            outcome.stopped.as_deref(),
-            Some("reviewer verdict unparseable")
-        );
-        let rendered = render_results_block(&plan, &outcome);
-        assert!(rendered.contains("status=blocked"), "{rendered}");
-    }
-
-    #[test]
     fn execute_accepts_a_json_fenced_verdict() {
         let plan = simple_plan();
         let output = format!("```json\n{}\n```", verdict_pass());
@@ -1753,25 +1814,6 @@ mod tests {
     }
 
     #[test]
-    fn execute_ambiguous_reviewer_verdict_stops_blocked() {
-        let plan = simple_plan();
-        let output = format!(
-            "```json\n{}\n```\n```json\n{}\n```",
-            verdict_pass(),
-            verdict_needs_fix()
-        );
-        let mut runner = FakeRunner::new(vec![ok("impl"), ok(&output)]);
-        let outcome = execute_plan(&plan, &mut runner, 1_000);
-        assert_eq!(runner.calls.len(), 2);
-        assert_eq!(
-            outcome.stopped.as_deref(),
-            Some("ambiguous reviewer verdict")
-        );
-        let rendered = render_results_block(&plan, &outcome);
-        assert!(rendered.contains("status=blocked"), "{rendered}");
-    }
-
-    #[test]
     fn truncate_text_never_exceeds_the_budget() {
         let rendered = truncate_text("abcdef", 4, "[very long marker]");
         assert!(rendered.len() <= 4);
@@ -1815,6 +1857,7 @@ mod tests {
             goal: "g".to_string(),
             steps: vec![no_error_step],
             rounds: 0,
+            repairs: 0,
             verdict: None,
             stopped: Some("dispatch \"s1\" failed: child exited".to_string()),
         };
@@ -1824,6 +1867,7 @@ mod tests {
             goal: "g".to_string(),
             steps: Vec::new(),
             rounds: 0,
+            repairs: 0,
             verdict: None,
             stopped: Some("reviewer verdict unparseable".to_string()),
         };
@@ -1834,6 +1878,7 @@ mod tests {
             goal: "g".to_string(),
             steps: Vec::new(),
             rounds: 0,
+            repairs: 0,
             verdict: None,
             stopped: None,
         };
@@ -1862,6 +1907,154 @@ mod tests {
     }
 
     #[test]
+    fn reviewer_verdict_format_is_repaired_without_rerunning_the_implementer() {
+        let plan = simple_plan();
+        let mut runner = FakeRunner::new(vec![
+            ok("impl"),
+            ok("Looks fine to me."),
+            ok("Still prose, no JSON."),
+            ok(&verdict_pass()),
+        ]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(outcome.repairs, 2);
+        assert_eq!(
+            outcome
+                .verdict
+                .as_ref()
+                .map(|verdict| verdict.verdict.as_str()),
+            Some("PASS")
+        );
+        assert_eq!(
+            runner
+                .calls
+                .iter()
+                .filter(|(role, _)| role == "implementer")
+                .count(),
+            1,
+            "a verdict-format repair must not re-run the implementer"
+        );
+        assert_eq!(
+            runner
+                .calls
+                .iter()
+                .filter(|(role, _)| role == "reviewer")
+                .count(),
+            3,
+            "initial reviewer plus two repairs"
+        );
+        let rendered = render_results_block(&plan, &outcome);
+        assert!(rendered.contains("repairs=2"), "{rendered}");
+    }
+
+    #[test]
+    fn reviewer_verdict_repair_gives_up_after_the_cap() {
+        let plan = simple_plan();
+        let mut runner = FakeRunner::new(vec![ok("impl"), ok("prose"), ok("prose"), ok("prose")]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(outcome.repairs, MAX_VERDICT_REPAIRS);
+        assert_eq!(
+            outcome.stopped.as_deref(),
+            Some("reviewer verdict unparseable")
+        );
+        assert_eq!(
+            runner
+                .calls
+                .iter()
+                .filter(|(role, _)| role == "reviewer")
+                .count(),
+            3
+        );
+        // The raw reviewer output is preserved on the last step.
+        assert_eq!(
+            outcome.steps.last().map(|step| step.output.as_str()),
+            Some("prose")
+        );
+    }
+
+    #[test]
+    fn each_reviewer_gets_its_own_verdict_repair_budget() {
+        let plan = plan(
+            vec![
+                step("s1", "implementer", "first", &[]),
+                step("s2", "reviewer", "review first", &["s1"]),
+                step("s3", "implementer", "second", &["s2"]),
+                step("s4", "reviewer", "review second", &["s3"]),
+            ],
+            1,
+        );
+        let mut runner = FakeRunner::new(vec![
+            ok("impl one"),
+            ok("prose one"),
+            ok("prose one"),
+            ok(&verdict_pass()),
+            ok("impl two"),
+            ok("prose two"),
+            ok("prose two"),
+            ok(&verdict_pass()),
+        ]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(outcome.repairs, 4, "two repairs for each reviewer");
+        assert_eq!(
+            outcome
+                .verdict
+                .as_ref()
+                .map(|verdict| verdict.verdict.as_str()),
+            Some("PASS")
+        );
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+        assert_eq!(
+            runner
+                .calls
+                .iter()
+                .filter(|(role, _)| role == "reviewer")
+                .count(),
+            6
+        );
+        assert_eq!(
+            runner
+                .calls
+                .iter()
+                .filter(|(role, _)| role == "implementer")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn ambiguous_reviewer_verdict_is_repaired_then_blocked() {
+        let plan = simple_plan();
+        let ambiguous = format!("Verdicts:\n{}\n{}", verdict_pass(), verdict_needs_fix());
+        let mut runner = FakeRunner::new(vec![
+            ok("impl"),
+            ok(&ambiguous),
+            ok(&ambiguous),
+            ok(&ambiguous),
+        ]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(outcome.repairs, MAX_VERDICT_REPAIRS);
+        assert_eq!(
+            outcome.stopped.as_deref(),
+            Some("ambiguous reviewer verdict")
+        );
+        assert_eq!(
+            runner
+                .calls
+                .iter()
+                .filter(|(role, _)| role == "reviewer")
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn verdict_repair_suffix_names_the_attempt_and_forbids_prose() {
+        let suffix = verdict_repair_suffix(2);
+        assert!(suffix.contains("EXACTLY ONE JSON object"));
+        assert!(suffix.contains("No prose, no examples"));
+        assert!(suffix.contains("attempt 2/2"));
+    }
+
+    #[test]
     fn render_budgets_each_step_output() {
         let plan = simple_plan();
         let outcome = PlanOutcome {
@@ -1876,6 +2069,7 @@ mod tests {
                 })
                 .collect(),
             rounds: 0,
+            repairs: 0,
             verdict: None,
             stopped: None,
         };
@@ -1900,6 +2094,7 @@ mod tests {
                 })
                 .collect(),
             rounds: 1,
+            repairs: 0,
             verdict: parse_verdict_json(&verdict_needs_fix()),
             stopped: None,
         };
@@ -1924,6 +2119,7 @@ mod tests {
                 is_error: false,
             }],
             rounds: 0,
+            repairs: 0,
             verdict: parse_verdict_json(&verdict_needs_fix()),
             stopped: None,
         };
@@ -1948,6 +2144,7 @@ mod tests {
                 is_error: false,
             }],
             rounds: 0,
+            repairs: 0,
             verdict: parse_verdict_json(&verdict_pass()),
             stopped: None,
         };
@@ -1968,6 +2165,7 @@ mod tests {
             goal: plan.goal.clone(),
             steps: Vec::new(),
             rounds: 0,
+            repairs: 0,
             verdict: parse_verdict_json(&verdict_needs_fix()),
             stopped: Some("x".repeat(MAX_PLAN_RESULT_BYTES)),
         };
@@ -1995,6 +2193,7 @@ mod tests {
             goal: plan.goal.clone(),
             steps: Vec::new(),
             rounds: 0,
+            repairs: 0,
             verdict: Some(ReviewerVerdict {
                 verdict: "NEEDS_FIX".to_string(),
                 findings,
@@ -2029,6 +2228,7 @@ mod tests {
                 is_error: false,
             }],
             rounds: 0,
+            repairs: 0,
             verdict: None,
             stopped: Some("reviewer verdict unparseable".to_string()),
         };
@@ -2046,6 +2246,7 @@ mod tests {
             goal: plan.goal.clone(),
             steps: Vec::new(),
             rounds: 1,
+            repairs: 0,
             verdict: parse_verdict_json(&verdict_needs_fix()),
             stopped: None,
         };
@@ -2071,6 +2272,7 @@ mod tests {
                 is_error: false,
             }],
             rounds: 0,
+            repairs: 0,
             verdict: None,
             stopped: None,
         };

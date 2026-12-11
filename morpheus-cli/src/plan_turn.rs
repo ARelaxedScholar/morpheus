@@ -37,6 +37,12 @@ pub enum PlanMode {
     Off,
     /// The orchestrator was asked to emit a plan; its reply is classified.
     AwaitingPlan,
+    /// An automatic repair turn was dispatched; it classifies like a plan turn
+    /// but carries no second preamble (the repair prompt has the instructions).
+    Repairing,
+    /// The repair budget is exhausted; ask for one direct prose answer. The
+    /// reply is a normal assistant answer, never parsed as a plan.
+    FinalAnswer,
     /// The plan ran; the reply is a synthesis of the result block.
     Synthesizing,
 }
@@ -46,12 +52,123 @@ pub enum PlanMode {
 pub enum OrchestratorAction {
     None,
     Execute(TeamPlan),
-    /// The turn is over: a malformed or unusable plan is a visible error.
-    Blocked(String),
+    /// The reply was a plan block that could not be executed. The front end
+    /// retries the model automatically, bounded by [`MAX_PLAN_REPAIRS`].
+    Repair {
+        error: String,
+    },
     /// No plan was emitted. That is a valid, non-error answer (or a request
     /// for clarification), so the operator gets a quiet note, not a red schema.
     DirectAnswer,
     SynthesizeOnly,
+}
+
+/// How many automatic plan-repair turns are allowed before degrading to the
+/// model's last answer.
+pub const MAX_PLAN_REPAIRS: u8 = 2;
+
+/// Shown only after a real direct answer arrives following the repair budget.
+pub const PLAN_DEGRADED_NOTE: &str = "delegation skipped; answered directly.";
+
+/// Shown when the final direct-answer turn itself produced nothing usable.
+pub const PLAN_DEGRADED_FAILED_NOTE: &str =
+    "delegated plan skipped; the model did not produce a usable answer";
+
+/// The maximum size of a repair prompt. Matches the core plan task cap.
+pub const MAX_PLAN_REPAIR_PROMPT_BYTES: usize = 96 * 1024;
+
+/// Truncate on a UTF-8 boundary without ever exceeding `max_bytes`.
+fn truncate_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Build the bounded prompt for one automatic plan repair. It carries the
+/// original request, the exact error, and the schema, so the model can fix its
+/// own reply without the operator resending anything.
+pub fn plan_repair_prompt(original_prompt: &str, error: &str, attempt: u8) -> String {
+    let error = truncate_bytes(error, 4 * 1024);
+    let header = format!(
+        "Your previous reply could not be executed. Return EXACTLY ONE ```morpheus-plan block matching the schema. No prose. This is automatic repair attempt {attempt}/{MAX_PLAN_REPAIRS}; do not ask the user to resend.\n\nError: {error}\n\nSchema:\n{PLAN_SCHEMA_EXAMPLE}\n\nOriginal request:\n"
+    );
+    let header = truncate_bytes(&header, MAX_PLAN_REPAIR_PROMPT_BYTES);
+    let remaining = MAX_PLAN_REPAIR_PROMPT_BYTES.saturating_sub(header.len());
+    let original = truncate_bytes(original_prompt, remaining);
+    let mut prompt = String::with_capacity(header.len() + original.len());
+    prompt.push_str(header);
+    prompt.push_str(original);
+    prompt
+}
+
+/// A final answer is usable only when it is non-empty prose. A plan block is
+/// never accepted as the direct answer, even on the final-answer turn.
+pub fn final_answer_is_usable(text: &str) -> bool {
+    !text.trim().is_empty() && matches!(extract_plan(text), PlanParse::Absent)
+}
+
+/// Strip the internal `[config:…]` machine tag before showing a reason to the
+/// operator. Matching still uses the tagged string.
+pub fn operator_reason(error: &str) -> &str {
+    if let Some(rest) = error.strip_prefix("[config:missing-target:implementer] ") {
+        rest
+    } else if let Some(rest) = error.strip_prefix("[config:missing-target:reviewer] ") {
+        rest
+    } else {
+        error
+    }
+}
+
+/// Ask for the one prose answer used after the repair budget is exhausted. It
+/// must never produce another plan block.
+pub fn plan_direct_answer_prompt(original_prompt: &str) -> String {
+    let header = "Do not emit a plan block. Answer the user's request directly in prose, or ask one concrete clarifying question. Keep it brief.\n\nOriginal request:\n";
+    let remaining = MAX_PLAN_REPAIR_PROMPT_BYTES.saturating_sub(header.len());
+    let original = truncate_bytes(original_prompt, remaining);
+    format!("{header}{original}")
+}
+
+/// The exact `/team` command a configuration error needs. Detects the stable
+/// validator tag, not prose. Returns `None` for model-repairable errors.
+pub fn plan_missing_target_command(error: &str) -> Option<String> {
+    if error.contains("[config:missing-target:implementer]") {
+        Some("/team implementer <harness>/<model>".to_string())
+    } else if error.contains("[config:missing-target:reviewer]") {
+        Some("/team reviewer <harness>/<model>".to_string())
+    } else {
+        None
+    }
+}
+
+/// The bounded decision for a plan that failed to parse or validate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanRepairDecision {
+    /// Configuration is missing: show the command and stop; never repair-loop.
+    Config { command: String },
+    /// Dispatch another plan turn with this 1-based attempt number.
+    Repair { attempt: u8 },
+    /// Budget exhausted: keep the last answer and show one note.
+    Degraded,
+}
+
+/// Decide whether an unusable plan gets another automatic attempt. Pure so the
+/// attempt ladder is tested without a live model or TUI state.
+pub fn plan_repair_decision(attempts: u8, error: &str) -> PlanRepairDecision {
+    if let Some(command) = plan_missing_target_command(error) {
+        return PlanRepairDecision::Config { command };
+    }
+    if attempts < MAX_PLAN_REPAIRS {
+        PlanRepairDecision::Repair {
+            attempt: attempts + 1,
+        }
+    } else {
+        PlanRepairDecision::Degraded
+    }
 }
 
 /// How a finished assistant reply interacts with the plan protocol.
@@ -131,6 +248,10 @@ pub fn orchestrator_preamble(
         // The shared `synthesis_prompt` already carries the instruction; a
         // second preamble would only drift.
         PlanMode::Synthesizing => None,
+        // The repair prompt itself carries the schema and the error.
+        PlanMode::Repairing => None,
+        // The direct-answer prompt itself carries the instruction.
+        PlanMode::FinalAnswer => None,
         PlanMode::Off | PlanMode::AwaitingPlan => {
             let mut lines = vec![PLAN_PROTOCOL_PROMPT.trim_end().to_string(), String::new()];
             lines.push("[MORPHEUS TEAM ROSTER]".to_string());
@@ -161,10 +282,13 @@ pub fn classify_orchestrator_reply(
     match mode {
         PlanMode::Off => OrchestratorAction::None,
         PlanMode::Synthesizing => OrchestratorAction::SynthesizeOnly,
-        PlanMode::AwaitingPlan => match extract_plan(text) {
+        // The final answer is a normal assistant reply: never parse it as a
+        // plan and never count it as a repair.
+        PlanMode::FinalAnswer => OrchestratorAction::DirectAnswer,
+        PlanMode::AwaitingPlan | PlanMode::Repairing => match extract_plan(text) {
             PlanParse::Found(plan) => OrchestratorAction::Execute(plan),
             PlanParse::Absent => OrchestratorAction::DirectAnswer,
-            PlanParse::Malformed(reason) => OrchestratorAction::Blocked(reason),
+            PlanParse::Malformed(reason) => OrchestratorAction::Repair { error: reason },
         },
     }
 }
@@ -319,17 +443,24 @@ impl From<NativeCliResult> for NativeTurn {
 pub enum OrchestrationResult {
     /// Turn 1 exited non-zero: no plan is classified and no failover exists.
     Failed(NativeTurn),
-    /// Turn 1 emitted no plan: the reply is the answer.
+    /// A turn emitted no plan: the reply is the answer.
     DirectAnswer(NativeTurn),
-    /// A plan block was present but unusable.
-    Blocked { first: NativeTurn, reason: String },
-    /// A syntactically valid plan failed validation against the roster.
-    Invalid { first: NativeTurn, reason: String },
+    /// The repair budget was exhausted and one final direct-answer turn was
+    /// attempted. `answered` is false when that turn failed or was empty.
+    Skipped {
+        last: NativeTurn,
+        repairs: u8,
+        reason: String,
+        answered: bool,
+    },
+    /// A configuration slot is missing; stop with the exact `/team` command.
+    ConfigMissing { last: NativeTurn, reason: String },
     /// The plan ran and a synthesis turn was requested.
     Executed {
         first: NativeTurn,
         outcome: Box<PlanOutcome>,
         synthesis: NativeTurn,
+        repairs: u8,
     },
 }
 
@@ -337,7 +468,7 @@ impl OrchestrationResult {
     /// Process exit code, following [`plan_exit_code`] for plans.
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::Failed(_) => 1,
+            Self::Failed(_) | Self::ConfigMissing { .. } => 1,
             Self::DirectAnswer(turn) => {
                 if turn.status_code == Some(0) {
                     0
@@ -345,7 +476,13 @@ impl OrchestrationResult {
                     1
                 }
             }
-            Self::Blocked { .. } | Self::Invalid { .. } => 1,
+            Self::Skipped { last, answered, .. } => {
+                if *answered && last.status_code == Some(0) {
+                    0
+                } else {
+                    1
+                }
+            }
             Self::Executed {
                 outcome, synthesis, ..
             } => {
@@ -424,6 +561,27 @@ impl PlanRunner for SubprocessPlanRunner {
     }
 }
 
+/// Issue the one final direct-answer turn and classify it. Factored so both
+/// the malformed and invalid-plan exhaustion paths behave identically.
+fn final_answer_result<F>(
+    original_prompt: &str,
+    repairs: u8,
+    reason: String,
+    run_native: &mut F,
+) -> Result<OrchestrationResult, CliError>
+where
+    F: FnMut(&str) -> Result<NativeTurn, CliError>,
+{
+    let final_turn = run_native(&plan_direct_answer_prompt(original_prompt))?;
+    let answered = final_turn.status_code == Some(0) && final_answer_is_usable(&final_turn.text);
+    Ok(OrchestrationResult::Skipped {
+        last: final_turn,
+        repairs,
+        reason,
+        answered,
+    })
+}
+
 /// One full headless plan turn: ask for a plan, parse it, execute it, then ask
 /// the same native CLI to synthesize the result.
 ///
@@ -436,6 +594,7 @@ impl PlanRunner for SubprocessPlanRunner {
 /// harness error.
 pub fn run_plan_round<F>(
     prompt: &str,
+    original_prompt: &str,
     config: &DispatchConfig,
     mut run_native: F,
     runner: &mut SubprocessPlanRunner,
@@ -443,21 +602,55 @@ pub fn run_plan_round<F>(
 where
     F: FnMut(&str) -> Result<NativeTurn, CliError>,
 {
-    let first = run_native(prompt)?;
-    if first.status_code != Some(0) {
-        return Ok(OrchestrationResult::Failed(first));
-    }
+    let mut repairs = 0u8;
+    let mut current_prompt = prompt.to_string();
 
-    let plan = match extract_plan(&first.text) {
-        PlanParse::Found(plan) => plan,
-        PlanParse::Absent => return Ok(OrchestrationResult::DirectAnswer(first)),
-        PlanParse::Malformed(reason) => return Ok(OrchestrationResult::Blocked { first, reason }),
+    let plan = loop {
+        let turn = run_native(&current_prompt)?;
+        if turn.status_code != Some(0) {
+            return Ok(OrchestrationResult::Failed(turn));
+        }
+
+        match extract_plan(&turn.text) {
+            PlanParse::Found(plan) => {
+                match validate_plan(&plan, |role| config.target(role).is_some()) {
+                    Ok(()) => break (turn, plan),
+                    Err(reason) => match plan_repair_decision(repairs, &reason) {
+                        PlanRepairDecision::Config { .. } => {
+                            return Ok(OrchestrationResult::ConfigMissing { last: turn, reason })
+                        }
+                        PlanRepairDecision::Repair { attempt } => {
+                            repairs = attempt;
+                            current_prompt = plan_repair_prompt(original_prompt, &reason, attempt);
+                        }
+                        PlanRepairDecision::Degraded => {
+                            return final_answer_result(
+                                original_prompt,
+                                repairs,
+                                reason,
+                                &mut run_native,
+                            );
+                        }
+                    },
+                }
+            }
+            PlanParse::Absent => return Ok(OrchestrationResult::DirectAnswer(turn)),
+            PlanParse::Malformed(reason) => match plan_repair_decision(repairs, &reason) {
+                PlanRepairDecision::Config { .. } => {
+                    return Ok(OrchestrationResult::ConfigMissing { last: turn, reason })
+                }
+                PlanRepairDecision::Repair { attempt } => {
+                    repairs = attempt;
+                    current_prompt = plan_repair_prompt(original_prompt, &reason, attempt);
+                }
+                PlanRepairDecision::Degraded => {
+                    return final_answer_result(original_prompt, repairs, reason, &mut run_native);
+                }
+            },
+        }
     };
 
-    if let Err(reason) = validate_plan(&plan, |role| config.target(role).is_some()) {
-        return Ok(OrchestrationResult::Invalid { first, reason });
-    }
-
+    let (first, plan) = plan;
     let timeout_ms = config.timeout_ms.clamp(1, MAX_DISPATCH_TIMEOUT_MS);
     let outcome = execute_plan(&plan, runner, timeout_ms);
     // A plan cancelled while executing must not ask the harness to synthesize
@@ -467,6 +660,7 @@ where
             first,
             outcome: Box::new(outcome),
             synthesis: NativeTurn::cancelled(),
+            repairs,
         });
     }
     let block = render_results_block(&plan, &outcome);
@@ -476,6 +670,7 @@ where
         first,
         outcome: Box::new(outcome),
         synthesis,
+        repairs,
     })
 }
 
@@ -593,6 +788,13 @@ mod tests {
             orchestrator_preamble("orchestrator", "codex", PlanMode::Synthesizing, &config)
                 .is_none()
         );
+        assert!(
+            orchestrator_preamble("orchestrator", "codex", PlanMode::Repairing, &config).is_none()
+        );
+        assert!(
+            orchestrator_preamble("orchestrator", "codex", PlanMode::FinalAnswer, &config)
+                .is_none()
+        );
         let synthesized = synthesis_prompt("[MORPHEUS PLAN RESULT status=pass]");
         assert!(synthesized.contains("[MORPHEUS PLAN RESULT status=pass]"));
         assert!(synthesized.contains("Synthesize for the operator"));
@@ -680,11 +882,33 @@ mod tests {
             PlanMode::AwaitingPlan,
             "```morpheus-plan\nnot json\n```",
         ) {
-            OrchestratorAction::Blocked(reason) => {
-                assert!(reason.contains("not valid JSON"), "{reason}")
+            OrchestratorAction::Repair { error } => {
+                assert!(error.contains("not valid JSON"), "{error}")
             }
-            other => panic!("expected Blocked for malformed JSON, got {other:?}"),
+            other => panic!("expected Repair for malformed JSON, got {other:?}"),
         }
+
+        // A Repairing reply classifies exactly like a plan turn.
+        match classify_orchestrator_reply("orchestrator", "codex", PlanMode::Repairing, PLAN_FENCE)
+        {
+            OrchestratorAction::Execute(plan) => assert_eq!(plan.goal, "g"),
+            other => panic!("expected Execute while repairing, got {other:?}"),
+        }
+        assert_eq!(
+            classify_orchestrator_reply(
+                "orchestrator",
+                "codex",
+                PlanMode::Repairing,
+                "I answered directly after the repair."
+            ),
+            OrchestratorAction::DirectAnswer
+        );
+        // The final-answer turn is never parsed as a plan, even if the model
+        // wrongly emits a block.
+        assert_eq!(
+            classify_orchestrator_reply("orchestrator", "codex", PlanMode::FinalAnswer, PLAN_FENCE),
+            OrchestratorAction::DirectAnswer
+        );
     }
 
     #[test]
@@ -757,6 +981,7 @@ mod tests {
                 goal: "g".into(),
                 steps,
                 rounds: 0,
+                repairs: 0,
                 verdict: verdict.map(|verdict| ReviewerVerdict {
                     verdict: verdict.into(),
                     findings: Vec::new(),
@@ -824,6 +1049,7 @@ mod tests {
                 is_error: false,
             }],
             rounds: 0,
+            repairs: 0,
             verdict: Some(ReviewerVerdict {
                 verdict: "PASS".into(),
                 findings: Vec::new(),
@@ -835,6 +1061,7 @@ mod tests {
             first: turn(Some(0), ""),
             outcome: Box::new(outcome),
             synthesis: turn(Some(1), "synthesis crashed"),
+            repairs: 0,
         };
         assert_eq!(result.exit_code(), 1, "a failed synthesis is not a pass");
     }
@@ -1034,16 +1261,27 @@ mod tests {
             total_steps: 0,
         };
 
-        let result = run_plan_round("please ship", &config, &mut run_native, &mut runner).unwrap();
+        let result = run_plan_round(
+            "please ship",
+            "please ship",
+            &config,
+            &mut run_native,
+            &mut runner,
+        )
+        .unwrap();
         assert_eq!(prompts.len(), 2, "one plan turn plus one synthesis turn");
         assert_eq!(runner.dispatched, 2, "two plan steps must dispatch");
         match result {
             OrchestrationResult::Executed {
-                outcome, synthesis, ..
+                outcome,
+                synthesis,
+                repairs,
+                ..
             } => {
                 assert_eq!(outcome.steps.len(), 2);
                 assert_eq!(plan_status(&outcome), "pass");
                 assert_eq!(synthesis.stdout, "SYNTHESISED");
+                assert_eq!(repairs, 0);
             }
             other => panic!("expected Executed, got {other:?}"),
         }
@@ -1070,41 +1308,226 @@ mod tests {
             calls += 1;
             Ok(turn(Some(0), "I can answer that directly."))
         };
-        let result = run_plan_round("hi", &config, &mut direct, &mut runner).unwrap();
+        let result = run_plan_round("hi", "hi", &config, &mut direct, &mut runner).unwrap();
         assert!(matches!(result, OrchestrationResult::DirectAnswer(_)));
         assert_eq!(calls, 1);
         assert_eq!(result.exit_code(), 0);
         assert_eq!(runner.dispatched, 0);
 
-        // Malformed: visible block, one native call, no dispatch.
+        // Always malformed: 1 plan turn + 2 repairs + 1 final-answer turn.
+        // The final turn is still a plan block, so it is not a usable answer.
+        let mut malformed_calls = 0;
         let mut malformed = |_: &str| -> Result<NativeTurn, CliError> {
+            malformed_calls += 1;
             Ok(turn(Some(0), "```morpheus-plan\nnot json\n```"))
         };
-        let result = run_plan_round("hi", &config, &mut malformed, &mut runner).unwrap();
-        assert!(matches!(result, OrchestrationResult::Blocked { .. }));
-        assert_eq!(result.exit_code(), 1);
+        let result = run_plan_round("hi", "hi", &config, &mut malformed, &mut runner).unwrap();
+        match result {
+            OrchestrationResult::Skipped {
+                repairs, answered, ..
+            } => {
+                assert_eq!(repairs, MAX_PLAN_REPAIRS);
+                assert!(!answered, "a plan block is not a direct answer");
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+        assert_eq!(
+            malformed_calls, 4,
+            "initial reply, two repairs, one final-answer turn"
+        );
+        assert_eq!(result.exit_code(), 1, "no usable final answer is non-zero");
         assert_eq!(runner.dispatched, 0);
 
-        // Syntactically valid but invalid against the roster: no dispatch.
+        // Syntactically valid but the roster is missing a target: configuration
+        // is not model-repairable, so stop after one call.
         let rosterless = DispatchConfig {
             implementer: None,
             reviewer: None,
             ..config.clone()
         };
         let plan_output = "```morpheus-plan\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"}]}\n```";
-        let mut invalid =
-            |_: &str| -> Result<NativeTurn, CliError> { Ok(turn(Some(0), plan_output)) };
-        let result = run_plan_round("hi", &rosterless, &mut invalid, &mut runner).unwrap();
-        assert!(matches!(result, OrchestrationResult::Invalid { .. }));
+        let mut invalid_calls = 0;
+        let mut invalid = |_: &str| -> Result<NativeTurn, CliError> {
+            invalid_calls += 1;
+            Ok(turn(Some(0), plan_output))
+        };
+        let result = run_plan_round("hi", "hi", &rosterless, &mut invalid, &mut runner).unwrap();
+        assert!(matches!(result, OrchestrationResult::ConfigMissing { .. }));
+        assert_eq!(invalid_calls, 1, "config errors must not repair-loop");
         assert_eq!(result.exit_code(), 1);
         assert_eq!(runner.dispatched, 0);
 
         // Non-zero first turn: a failure, never classified as a plan.
         let mut failed =
             |_: &str| -> Result<NativeTurn, CliError> { Ok(turn(Some(1), plan_output)) };
-        let result = run_plan_round("hi", &config, &mut failed, &mut runner).unwrap();
+        let result = run_plan_round("hi", "hi", &config, &mut failed, &mut runner).unwrap();
         assert!(matches!(result, OrchestrationResult::Failed(_)));
         assert_eq!(result.exit_code(), 1);
         assert_eq!(runner.dispatched, 0);
+    }
+
+    #[test]
+    fn run_plan_round_uses_a_final_direct_answer_on_exhaustion() {
+        let config = plan_test_config(None);
+        let mut runner = SubprocessPlanRunner {
+            workspace: PathBuf::from("."),
+            config: config.clone(),
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: 0,
+            total_steps: 0,
+        };
+        let mut prompts: Vec<String> = Vec::new();
+        let mut run_native = |prompt: &str| -> Result<NativeTurn, CliError> {
+            prompts.push(prompt.to_string());
+            if prompts.len() <= 3 {
+                Ok(turn(Some(0), "```morpheus-plan\nnot json\n```"))
+            } else {
+                assert!(prompt.contains("Do not emit a plan block"));
+                assert!(prompt.contains("Original request:"));
+                Ok(turn(Some(0), "Here is the direct answer."))
+            }
+        };
+        let result =
+            run_plan_round("do it", "do it", &config, &mut run_native, &mut runner).unwrap();
+        assert_eq!(prompts.len(), 4);
+        assert_eq!(result.exit_code(), 0);
+        match result {
+            OrchestrationResult::Skipped {
+                last,
+                repairs,
+                answered,
+                ..
+            } => {
+                assert_eq!(repairs, MAX_PLAN_REPAIRS);
+                assert!(answered);
+                assert_eq!(last.text, "Here is the direct answer.");
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+        assert_eq!(runner.dispatched, 0);
+    }
+
+    #[test]
+    fn run_plan_round_repairs_a_malformed_plan_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("repair-valid-round");
+        let script = dir.join("fake-step.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"--role reviewer\"*) printf '%s' '{\"status\":\"ok\",\"output\":\"{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}\"}' ;;\n\
+               *) printf '%s' '{\"status\":\"ok\",\"output\":\"implemented\"}' ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let config = plan_test_config(Some(script));
+        let plan_output = "```morpheus-plan\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"},{\"id\":\"s2\",\"role\":\"reviewer\",\"task\":\"check it\",\"depends_on\":[\"s1\"]}],\"max_rounds\":1}\n```";
+        let mut prompts: Vec<String> = Vec::new();
+        let mut run_native = |prompt: &str| -> Result<NativeTurn, CliError> {
+            prompts.push(prompt.to_string());
+            match prompts.len() {
+                1 => Ok(turn(Some(0), "```morpheus-plan\nnot json\n```")),
+                2 => {
+                    assert!(prompt.contains("automatic repair attempt 1/2"));
+                    assert!(prompt.contains("Original request:"));
+                    assert!(prompt.contains("please ship"));
+                    Ok(turn(Some(0), plan_output))
+                }
+                _ => Ok(turn(Some(0), "SYNTHESISED")),
+            }
+        };
+        let mut runner = SubprocessPlanRunner {
+            workspace: dir.clone(),
+            config: config.clone(),
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: 0,
+            total_steps: 0,
+        };
+
+        let result = run_plan_round(
+            "please ship",
+            "please ship",
+            &config,
+            &mut run_native,
+            &mut runner,
+        )
+        .unwrap();
+        assert_eq!(prompts.len(), 3, "repair turn plus synthesis turn");
+        match result {
+            OrchestrationResult::Executed { repairs, .. } => assert_eq!(repairs, 1),
+            other => panic!("expected Executed, got {other:?}"),
+        }
+        assert_eq!(runner.dispatched, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_prompts_are_bounded_and_carry_the_schema_and_attempt() {
+        let original = "x".repeat(MAX_PLAN_REPAIR_PROMPT_BYTES * 2);
+        let prompt = plan_repair_prompt(&original, "plan step id must not be empty", 1);
+        assert!(prompt.len() <= MAX_PLAN_REPAIR_PROMPT_BYTES);
+        assert!(prompt.is_char_boundary(prompt.len()));
+        assert!(prompt.contains("```morpheus-plan"));
+        assert!(prompt.contains("plan step id must not be empty"));
+        assert!(prompt.contains("automatic repair attempt 1/2"));
+        assert!(prompt.contains("do not ask the user to resend"));
+        assert!(prompt.ends_with('x'));
+
+        let direct = plan_direct_answer_prompt(&original);
+        assert!(direct.starts_with("Do not emit a plan block."));
+        assert!(direct.contains("Answer the user's request directly in prose"));
+        assert!(direct.contains("Original request:"));
+        assert!(direct.len() <= MAX_PLAN_REPAIR_PROMPT_BYTES);
+    }
+
+    #[test]
+    fn plan_repair_ladder_is_bounded_and_config_is_not_repaired() {
+        assert_eq!(
+            plan_repair_decision(0, "plan step id must not be empty"),
+            PlanRepairDecision::Repair { attempt: 1 }
+        );
+        assert_eq!(
+            plan_repair_decision(1, "plan step id must not be empty"),
+            PlanRepairDecision::Repair { attempt: 2 }
+        );
+        assert_eq!(
+            plan_repair_decision(MAX_PLAN_REPAIRS, "plan step id must not be empty"),
+            PlanRepairDecision::Degraded
+        );
+        match plan_repair_decision(
+            0,
+            "[config:missing-target:implementer] no implementer target configured; set the /team implementer slot",
+        ) {
+            PlanRepairDecision::Config { command } => {
+                assert!(command.contains("/team implementer"), "{command}");
+            }
+            other => panic!("expected Config, got {other:?}"),
+        }
+        match plan_repair_decision(
+            0,
+            "[config:missing-target:reviewer] no reviewer target configured; set the /team reviewer slot",
+        ) {
+            PlanRepairDecision::Config { command } => {
+                assert!(command.contains("/team reviewer"), "{command}");
+            }
+            other => panic!("expected Config, got {other:?}"),
+        }
+        // The old prose is no longer the trigger.
+        assert_eq!(
+            plan_repair_decision(0, "no implementer target configured"),
+            PlanRepairDecision::Repair { attempt: 1 }
+        );
+        let suffix = morpheus_runtime::plan::verdict_repair_suffix(2);
+        assert!(suffix.contains("EXACTLY ONE JSON object"));
+        assert!(suffix.contains("attempt 2/2"));
     }
 }

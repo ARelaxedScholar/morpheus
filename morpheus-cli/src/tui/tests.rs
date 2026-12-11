@@ -2647,19 +2647,16 @@ fn model_switch_keeps_a_cli_session_but_restarts_model_bound_substrates() {
     assert!(!harness_restarts_on_model_change("morpheus"));
 }
 
-#[test]
-fn start_plan_execution_rejects_an_invalid_plan_without_starting_a_worker() {
-    let dir = std::env::temp_dir().join(format!("morpheus-plan-gate-{}", new_req_id()));
-    std::fs::create_dir_all(&dir).unwrap();
+fn plan_test_state(dir: &std::path::Path) -> (App, MorpheusEngine, TuiState) {
     let app = App {
-        dir: dir.clone(),
+        dir: dir.to_path_buf(),
         tab: "main".into(),
         json: false,
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
         permission: None,
     };
-    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let engine = MorpheusEngine::open(dir, "testhost", "main").unwrap();
     let mut state = TuiState::new(
         &app,
         &engine,
@@ -2673,24 +2670,297 @@ fn start_plan_execution_rejects_an_invalid_plan_without_starting_a_worker() {
     // validation gate itself is harness-independent.
     state.harness = "codex".into();
     state.plan_mode = PlanMode::AwaitingPlan;
+    (app, engine, state)
+}
+
+#[test]
+fn invalid_plan_after_repair_cap_asks_for_a_direct_answer() {
+    let dir = std::env::temp_dir().join(format!("morpheus-plan-gate-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.plan_original_prompt = "do the thing".into();
+    state.plan_repair_attempts = MAX_PLAN_REPAIRS;
+    let user_entries_before = state
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry, EntryKind::User { .. }))
+        .count();
 
     let invalid = TeamPlan {
         goal: "   ".into(),
         steps: Vec::new(),
         max_rounds: 1,
     };
-    assert!(!state.start_plan_execution(invalid));
+    assert!(state.start_plan_execution(invalid));
+    assert_eq!(state.plan_mode, PlanMode::FinalAnswer);
+    assert!(
+        state.worker_rx.is_some(),
+        "the final answer turn must start"
+    );
+    assert_eq!(state.plan_repair_attempts, MAX_PLAN_REPAIRS);
+    let user_entries_after = state
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry, EntryKind::User { .. }))
+        .count();
+    assert_eq!(
+        user_entries_before, user_entries_after,
+        "internal final-answer turns must not look like user prompts"
+    );
+    match state.entries.last() {
+        Some(EntryKind::System { title, body, tone }) => {
+            assert_eq!(title, "plan skipped");
+            assert!(body.contains("direct answer"), "{body}");
+            assert!(matches!(tone, SystemTone::Warning));
+        }
+        other => panic!("expected the final-answer note, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn drive_assistant_reply(state: &mut TuiState, text: &str) {
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        harness: "codex".into(),
+        text: text.into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: None,
+    })))
+    .unwrap();
+    state.poll_worker();
+}
+
+#[test]
+fn final_answer_prose_shows_the_degraded_note() {
+    let dir = std::env::temp_dir().join(format!("morpheus-final-prose-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.plan_mode = PlanMode::FinalAnswer;
+    state.plan_original_prompt = "do the thing".into();
+
+    drive_assistant_reply(&mut state, "Here is the direct answer.");
     assert_eq!(state.plan_mode, PlanMode::Off);
-    assert!(state.worker_rx.is_none(), "no plan thread may start");
-    assert!(state.busy_since.is_none(), "the turn must not stay busy");
+    assert_eq!(
+        state.role_toast.as_deref(),
+        Some("answered directly; no plan executed")
+    );
+    match state.entries.last() {
+        Some(EntryKind::System { title, body, tone }) => {
+            assert_eq!(title, "delegation skipped");
+            assert_eq!(body, PLAN_DEGRADED_NOTE);
+            assert!(matches!(tone, SystemTone::Warning));
+        }
+        other => panic!("expected the degraded note, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn final_answer_plan_block_shows_the_failure_note() {
+    let dir = std::env::temp_dir().join(format!("morpheus-final-block-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.plan_mode = PlanMode::FinalAnswer;
+    state.plan_original_prompt = "do the thing".into();
+
+    drive_assistant_reply(
+        &mut state,
+        "```morpheus-plan\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"t\"}]}\n```",
+    );
+    assert_eq!(state.plan_mode, PlanMode::Off);
+    assert!(
+        state.role_toast.is_none(),
+        "a plan block must not claim 'answered directly'"
+    );
+    match state.entries.last() {
+        Some(EntryKind::System { title, body, .. }) => {
+            assert_eq!(title, "delegation skipped");
+            assert_eq!(body, PLAN_DEGRADED_FAILED_NOTE);
+        }
+        other => panic!("expected the failure note, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn final_answer_empty_shows_the_failure_note() {
+    let dir = std::env::temp_dir().join(format!("morpheus-final-empty-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.plan_mode = PlanMode::FinalAnswer;
+    state.plan_original_prompt = "do the thing".into();
+
+    drive_assistant_reply(&mut state, "   ");
+    assert_eq!(state.plan_mode, PlanMode::Off);
+    assert!(state.role_toast.is_none());
+    match state.entries.last() {
+        Some(EntryKind::System { title, body, .. }) => {
+            assert_eq!(title, "delegation skipped");
+            assert_eq!(body, PLAN_DEGRADED_FAILED_NOTE);
+        }
+        other => panic!("expected the failure note, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn internal_failover_keeps_instructions_and_no_user_bubble() {
+    let dir = std::env::temp_dir().join(format!("morpheus-failover-internal-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.last_prompt = Some("the user's request".into());
+    state.plan_inflight = Some(PlanInflight {
+        prompt: "automatic repair attempt 1/2: fix the plan".into(),
+        internal: true,
+    });
+    let user_entries_before = state
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry, EntryKind::User { .. }))
+        .count();
+
+    let (prompt, internal, images) = state.failover_dispatch().expect("failover prompt");
+    assert!(internal);
+    assert!(images.is_empty());
+    assert!(prompt.contains("automatic repair attempt 1/2"));
+    assert_eq!(
+        state.last_prompt.as_deref(),
+        Some("the user's request"),
+        "failover must not overwrite the user prompt"
+    );
+
+    // The failover path re-dispatches through the internal entry point.
+    state.dispatch_internal_prompt(prompt);
+    assert_eq!(
+        state.last_prompt.as_deref(),
+        Some("the user's request"),
+        "internal failover must keep last_prompt for Up-arrow"
+    );
+    let user_entries_after = state
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry, EntryKind::User { .. }))
+        .count();
+    assert_eq!(
+        user_entries_before, user_entries_after,
+        "internal failover must not create a User bubble"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repair_turn_is_internal_and_keeps_the_original_prompt() {
+    let dir = std::env::temp_dir().join(format!("morpheus-plan-repair-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.plan_original_prompt = "the original request".into();
+    state.plan_repair_attempts = 0;
+    state.last_prompt = Some("the original request".into());
+    let user_entries_before = state
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry, EntryKind::User { .. }))
+        .count();
+
+    assert!(state.request_plan_repair_or_degrade("plan step id must not be empty"));
+    assert_eq!(state.plan_mode, PlanMode::Repairing);
+    assert_eq!(state.plan_repair_attempts, 1);
+    assert!(state.worker_rx.is_some(), "repair turn must dispatch");
+    assert_eq!(
+        state.last_prompt.as_deref(),
+        Some("the original request"),
+        "internal repair must not overwrite last_prompt"
+    );
+    let user_entries_after = state
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry, EntryKind::User { .. }))
+        .count();
+    assert_eq!(
+        user_entries_before, user_entries_after,
+        "repairs must not appear as user prompts"
+    );
+    match state.entries.last() {
+        Some(EntryKind::System { title, body, .. }) => {
+            assert_eq!(title, "plan repair");
+            assert!(body.contains("automatic repair attempt 1/2"), "{body}");
+        }
+        other => panic!("expected a repair note, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_prompt_captures_and_resets_the_plan_repair_budget() {
+    let dir = std::env::temp_dir().join(format!("morpheus-plan-original-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.plan_mode = PlanMode::Off;
+
+    state.dispatch_prompt_with_images("hello".into(), "hello".into(), Vec::new());
+    assert_eq!(state.plan_original_prompt, "hello");
+    assert_eq!(state.plan_repair_attempts, 0);
+    assert_eq!(state.plan_mode, PlanMode::AwaitingPlan);
+
+    // A completed plan/repair turn keeps the original and the count.
+    state.plan_mode = PlanMode::Repairing;
+    state.plan_repair_attempts = 2;
+    // The next real operator prompt resets both.
+    state.plan_mode = PlanMode::Off;
+    state.dispatch_prompt_with_images("next".into(), "next".into(), Vec::new());
+    assert_eq!(state.plan_original_prompt, "next");
+    assert_eq!(state.plan_repair_attempts, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_team_target_is_not_model_repaired() {
+    let dir = std::env::temp_dir().join(format!("morpheus-plan-config-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    // Remove every target: the validator reports a configuration error, which
+    // must never enter the automatic repair loop.
+    state.cached_profiles.clear();
+    state.orchestrator_team = OrchestratorTeam::default();
+    state.plan_original_prompt = "do the thing".into();
+    state.plan_repair_attempts = 0;
+
+    let plan = TeamPlan {
+        goal: "g".into(),
+        steps: vec![morpheus_runtime::plan::PlanStep {
+            id: "s1".into(),
+            role: "implementer".into(),
+            task: "do it".into(),
+            depends_on: Vec::new(),
+        }],
+        max_rounds: 1,
+    };
+    assert!(!state.start_plan_execution(plan));
+    assert_eq!(state.plan_mode, PlanMode::Off);
+    assert_eq!(state.plan_repair_attempts, 0, "config is not repaired");
+    assert!(state.worker_rx.is_none());
     match state.entries.last() {
         Some(EntryKind::System { title, body, tone }) => {
             assert_eq!(title, "orchestrator plan blocked");
-            assert!(body.contains("goal must not be empty"), "{body}");
-            assert!(body.contains("```morpheus-plan"), "{body}");
+            assert!(body.contains("no implementer target"), "{body}");
+            assert!(!body.contains("[config:"), "tag leaked: {body}");
+            assert!(body.contains("/team implementer"), "{body}");
             assert!(matches!(tone, SystemTone::Error));
         }
-        other => panic!("expected a visible system error, got {other:?}"),
+        other => panic!("expected a config error, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);

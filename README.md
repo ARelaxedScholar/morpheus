@@ -309,14 +309,30 @@ morpheus --json run --role orchestrator --harness reasonix "ship the fix"
 ```
 
 `--json` keeps the ordinary turn fields and adds
-`"plan": {"status", "steps", "verdict", "stopped", "rounds"}`, a
-`"synthesis"` string, and `"synthesis_exit"`. Exit status is `0` for a direct
-answer or a clean `pass`, and `1` for `needs_fix`, `failed`, `blocked`, a
-malformed plan, an invalid plan, or a non-zero harness turn. A failed synthesis
-turn also exits `1` even when the plan itself passed (the top-level `status`
-becomes `failed` while `plan.status` stays `pass`). No in-process dispatcher is used here; each executed
-step is a subprocess, which keeps child failures attributable and lets a plan
-finish after the supervisor's own turn has exited.
+`"plan": {"status", "steps", "verdict", "stopped", "rounds", "repairs",
+"verdict_repairs"}`, a `"synthesis"` string, and `"synthesis_exit"`. A
+top-level `"delegation"` boolean appears only on plan-protocol results.
+`plan.repairs` counts automatic plan repairs; `plan.verdict_repairs` counts
+reviewer verdict-format repairs inside `execute_plan`.
+
+Exit semantics:
+
+- A direct answer, or a clean `pass`, exits `0`.
+- `needs_fix`, `failed`, `blocked`, or a non-zero plan/harness turn exits `1`.
+- A malformed or roster-invalid plan is auto-repaired up to 2 times. If repair
+  fails, one final direct-answer turn is requested: its status decides the exit
+  (0 for a usable **prose** answer; a plan-block reply exits `1`). The plan
+  result is `plan.status="skipped"` with `delegation=false`, so no resend is
+  required.
+- A missing `/team` target is configuration, not repair: the command is shown
+  and the run exits `1` without dispatching.
+- A failed synthesis turn exits `1` even when the plan itself passed (the
+  top-level `status` becomes `failed` while `plan.status` stays `pass`).
+
+Reviewer verdict format errors are repaired without re-running the implementer.
+No in-process dispatcher is used here; each executed step is a subprocess,
+which keeps child failures attributable and lets a plan finish after the
+supervisor's own turn has exited.
 
 ---
 
