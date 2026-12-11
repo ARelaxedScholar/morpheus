@@ -525,13 +525,13 @@ fn absorbed_harness_commands_exclude_morpheus_overlap_and_tag_harness() {
         ("grill-me".into(), "Interactive Q&A".into()),
         ("compact".into(), "Overlaps with Morpheus".into()),
     ];
-    let matches = matching_slash_commands("/gr", "agy", &harness_cmds);
+    let matches = matching_slash_commands("/gr", "agy", &harness_cmds, &[]);
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].cmd, "/grill-me");
     assert_eq!(matches[0].harness.as_deref(), Some("agy"));
 
     // Morpheus's own /compact wins; absorbed /compact is filtered out.
-    let compact = matching_slash_commands("/compact", "agy", &harness_cmds);
+    let compact = matching_slash_commands("/compact", "agy", &harness_cmds, &[]);
     assert_eq!(compact.len(), 1);
     assert_eq!(compact[0].harness, None);
 }
@@ -543,10 +543,168 @@ fn morpheus_mcp_command_shadows_every_harness_mcp() {
             "/mcp",
             harness,
             &[("mcp".into(), "native MCP command".into())],
+            &[],
         );
         assert_eq!(matches.len(), 1, "harness {harness}: {matches:?}");
         assert_eq!(matches[0].cmd, "/mcp");
         assert_eq!(matches[0].harness, None);
+    }
+}
+
+#[test]
+fn custom_commands_join_the_palette_with_a_morpheus_tag() {
+    let custom = vec![test_custom_command(
+        "review:deep",
+        "Review deeply.",
+        "Deep review",
+    )];
+    let matches = matching_slash_commands("/review", "codex", &[], &custom);
+    assert_eq!(matches.len(), 1, "{matches:?}");
+    assert_eq!(matches[0].cmd, "/review:deep");
+    assert_eq!(matches[0].desc, "Deep review");
+    assert_eq!(matches[0].harness.as_deref(), Some("morpheus"));
+
+    // A project command shadows a same-named harness command.
+    let shadow = vec![test_custom_command("review", "Mine.", "Project review")];
+    let matches = matching_slash_commands(
+        "/review",
+        "codex",
+        &[("review".into(), "Harness review".into())],
+        &shadow,
+    );
+    assert_eq!(matches.len(), 1, "{matches:?}");
+    assert_eq!(matches[0].desc, "Project review");
+    assert_eq!(matches[0].harness.as_deref(), Some("morpheus"));
+}
+
+#[test]
+fn custom_commands_colliding_with_builtins_are_hidden() {
+    let custom = vec![test_custom_command("compact", "Mine.", "Project compact")];
+    let matches = matching_slash_commands("/compact", "codex", &[], &custom);
+    assert_eq!(matches.len(), 1, "{matches:?}");
+    assert_eq!(matches[0].cmd, "/compact");
+    assert_eq!(matches[0].harness, None, "the built-in must win");
+}
+
+#[test]
+fn custom_commands_colliding_with_builtin_aliases_are_hidden() {
+    for alias in [
+        "exit",
+        "q",
+        "config",
+        "keys",
+        "mem",
+        "wt",
+        "attach",
+        "rename",
+        "account",
+        "inspector",
+        "send",
+        "dry",
+        "models",
+        "harness",
+    ] {
+        assert!(
+            crate::commands::is_builtin_slash_name(alias),
+            "{alias} must be a built-in alias"
+        );
+        let custom = vec![test_custom_command(alias, "Mine.", "Project alias")];
+        let matches = matching_slash_commands(&format!("/{alias}"), "codex", &[], &custom);
+        assert!(
+            !matches
+                .iter()
+                .any(|m| m.cmd == format!("/{alias}") && m.harness.as_deref() == Some("morpheus")),
+            "{alias}: {matches:?}"
+        );
+    }
+    assert!(crate::commands::is_builtin_slash_name("/exit"));
+    assert!(crate::commands::is_builtin_slash_name("/?"));
+    assert!(!crate::commands::is_builtin_slash_name("project-review"));
+}
+
+#[test]
+fn custom_command_dispatch_expands_and_sends_as_a_prompt() {
+    let dir = std::env::temp_dir().join(format!("morpheus-custom-dispatch-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.custom_commands = vec![test_custom_command(
+        "review",
+        "Review $1 carefully with $ARGUMENTS",
+        "Review a path",
+    )];
+
+    state.handle_slash("review src/main.rs");
+
+    assert_eq!(
+        state.last_prompt.as_deref(),
+        Some("Review src/main.rs carefully with src/main.rs")
+    );
+    match state.entries.last() {
+        Some(EntryKind::User { text }) => assert_eq!(text, "/review src/main.rs"),
+        other => panic!("expected the user-visible /review display, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tui_slash_bodied_custom_command_expands_once() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-single-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.custom_commands = vec![
+        test_custom_command("outer", "/review $1", "Outer"),
+        test_custom_command("review", "REVIEWED: $1", "Review"),
+    ];
+
+    state.handle_slash("outer src/lib.rs");
+
+    assert_eq!(
+        state.last_prompt.as_deref(),
+        Some("/review src/lib.rs"),
+        "the TUI expands once and leaves the inner slash text alone"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_command_expansion_error_is_visible_and_sends_nothing() {
+    let dir = std::env::temp_dir().join(format!("morpheus-custom-error-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.custom_commands = vec![test_custom_command("bad", "@missing.txt", "Broken")];
+
+    state.handle_slash("bad");
+
+    assert!(state.last_prompt.is_none(), "nothing must be dispatched");
+    assert!(
+        !state.is_busy(),
+        "no worker may start on an expansion error"
+    );
+    match state.entries.last() {
+        Some(EntryKind::System { title, body, tone }) => {
+            assert_eq!(title, "command");
+            assert!(body.contains("cannot read"), "{body}");
+            assert!(matches!(tone, SystemTone::Error));
+        }
+        other => panic!("expected a visible error entry, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn test_custom_command(
+    name: &str,
+    body: &str,
+    description: &str,
+) -> morpheus_runtime::CustomCommand {
+    morpheus_runtime::CustomCommand {
+        name: name.into(),
+        description: description.into(),
+        argument_hint: None,
+        body: body.into(),
+        source: std::path::PathBuf::from("test.md"),
+        workspace_scoped: true,
     }
 }
 

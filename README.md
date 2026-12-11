@@ -78,6 +78,55 @@ The built-in loop can read a URL directly: `webfetch` fetches an absolute `http(
 
 ---
 
+## Project commands
+
+Morpheus also reads OpenCode-style Markdown commands: `/<name> args` expands a
+prompt template and sends it as an ordinary turn to whichever harness is active
+(the built-in loop or an external CLI). Expansion is in-process; a command is a
+prompt template, never a shell script.
+
+Commands live in:
+
+- `<workspace>/.morpheus/commands/**/*.md` — only after `morpheus trust`
+  (a cloned repository is untrusted input).
+- `~/.config/morpheus/commands/**/*.md` — always.
+
+Nested paths become colon names: `.morpheus/commands/review/deep.md` is
+`/review:deep`. A workspace command overrides a user command with the same
+name, and commands that collide with any built-in slash name or alias (`exit`,
+`config`, `mem`, `dry`, …) are hidden.
+
+```markdown
+<!-- .morpheus/commands/review.md -->
+---
+description: Review a change with a focused checklist
+argument-hint: <path> [focus]
+---
+Review the change at $1. Focus: $ARGUMENTS
+
+Read @README.md for project context.
+```
+
+- `$ARGUMENTS` is the raw text after the command name.
+- `$1` … `$9` are shell-like positional tokens (single quotes, double quotes,
+  and backslash escapes are respected; a missing position is empty).
+- `@path` includes a file from **inside** the workspace as
+  `[FILE <rel>]\n<contents>\n[/FILE]`. Absolute paths, `..`, and symlinks that
+  escape the workspace are hard errors; so is a missing file.
+- Expansion is single-pass: placeholders inside an included file are not
+  expanded again, and `@` text arriving through `$ARGUMENTS` is not re-scanned.
+- Includes are capped at 64 KiB per file and 256 KiB total; a command file over
+  128 KiB is skipped; the final expanded prompt is capped at 256 KiB, with the
+  `[truncated]` marker counted inside that cap.
+- `!shell` blocks are **not** executed in v1 — no subprocess is spawned.
+
+Headless `morpheus run` treats a `/name` with no matching command as a normal
+prompt and sends it unchanged. In the TUI and pane, unknown slash words print
+`unknown command` instead (built-ins always win). `morpheus run "/review
+src/lib.rs" --dry-run` previews the expanded prompt without dispatching.
+
+---
+
 ## Cross-harness MCP
 
 Morpheus's own extension surface is not built on MCP, but `/mcp` is a

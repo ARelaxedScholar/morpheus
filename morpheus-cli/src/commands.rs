@@ -48,6 +48,90 @@ const HARNESS_ORDER: &[&str] = &[
     "reasonix", "morpheus", "claude", "codex", "agy", "pi", "opencode",
 ];
 
+/// Every name handled by the built-in slash dispatcher, including aliases.
+///
+/// The palette filters project commands with this full set rather than the
+/// shorter display table, so a command named `exit`, `q`, `config`, `mem`, and
+/// so on can never shadow a built-in alias.
+pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "quit",
+        "exit",
+        "q",
+        "new",
+        "fork",
+        "tree",
+        "settings",
+        "config",
+        "keybindings",
+        "keys",
+        "mouse",
+        "permission",
+        "profile",
+        "mem",
+        "team",
+        "skills",
+        "mcp",
+        "rules",
+        "diff",
+        "undo",
+        "rewind",
+        "worktree",
+        "wt",
+        "copy",
+        "image",
+        "attach",
+        "export",
+        "name",
+        "rename",
+        "compact",
+        "reload",
+        "auth",
+        "login",
+        "logout",
+        "switch-account",
+        "switch_account",
+        "account",
+        "clear",
+        "inspect",
+        "inspector",
+        "view",
+        "context-view",
+        "steer",
+        "force",
+        "send",
+        "dry-run",
+        "dry",
+        "theme",
+        "resume",
+        "model",
+        "models",
+        "role",
+        "swap",
+        "harness",
+        "thinking",
+        "think",
+        "effort",
+        "freehand",
+        "naked",
+        "tier",
+        "provider",
+        "base-url",
+        "base_url",
+        "status",
+        "profiles",
+        "ledger",
+        "cards",
+        "learn",
+        "unlearn",
+        "marks",
+        "verify",
+        "help",
+        "?",
+    ];
+    NAMES.contains(&name.trim_start_matches('/'))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
     #[error(transparent)]
@@ -1707,6 +1791,10 @@ pub struct RunSpec {
     pub max_output_tokens: Option<u64>,
     pub dry_run: bool,
     pub prompt: String,
+    /// A trusted handoff block prepended after project-command expansion. The
+    /// pane sets this instead of concatenating it into `prompt`, so a leading
+    /// `/name` is still recognised and expanded exactly once.
+    pub prompt_prefix: Option<String>,
     /// Pane turns render quiet: assistant text plus one muted footer, with no
     /// repeated ribbon or `── output ──` banner.
     pub interactive: bool,
@@ -1728,6 +1816,7 @@ impl RunSpec {
             max_output_tokens: args.max_output_tokens,
             dry_run: args.dry_run,
             prompt: args.prompt.join(" "),
+            prompt_prefix: None,
             interactive: false,
         }
     }
@@ -1738,8 +1827,102 @@ fn cmd_run(app: &App, args: RunArgs) -> Result<i32, CliError> {
     execute_run(app, &engine, &RunSpec::from_args(args))
 }
 
+/// Expand a leading `/name args` through the project command catalog.
+///
+/// A prompt whose first token is not a discovered command is left untouched:
+/// `/unknown` stays an ordinary prompt, matching how external harnesses treat
+/// unrecognised slash text. Expansion errors are surfaced rather than silently
+/// downgraded to the raw template.
+fn expand_prompt_from_commands(
+    app: &App,
+    cmds: &[morpheus_runtime::CustomCommand],
+    prompt: &str,
+) -> Result<Option<String>, CliError> {
+    let Some(rest) = prompt.strip_prefix('/') else {
+        return Ok(None);
+    };
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let (name, args) = match rest.split_once(char::is_whitespace) {
+        Some((name, args)) => (name, args.trim_start()),
+        None => (rest, ""),
+    };
+    let Some(command) = morpheus_runtime::custom_commands::find(cmds, name) else {
+        return Ok(None);
+    };
+    morpheus_runtime::custom_commands::expand(command, args, &app.dir)
+        .map(Some)
+        .map_err(|error| CliError::Message(format!("/{name}: {error}")))
+}
+
+/// Expand a leading project command first, then prepend any handoff prefix.
+///
+/// Ordering matters: `resumed_context` used to be prepended before
+/// `execute_run`, which hid a leading `/name` from the expander. Expansion must
+/// see the raw prompt, and the prefix must not be scanned for placeholders.
+pub(crate) fn prepare_run_prompt(
+    app: &App,
+    prompt: &str,
+    prompt_prefix: Option<&str>,
+) -> Result<String, CliError> {
+    // Do not touch the filesystem for an ordinary prompt.
+    if !prompt.starts_with('/') {
+        return Ok(with_prompt_prefix(prompt.to_string(), prompt_prefix));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cmds = morpheus_runtime::custom_commands::discover(
+        &app.dir,
+        home.as_deref(),
+        morpheus_runtime::is_workspace_trusted(&app.dir),
+    );
+    prepare_prompt_from_commands(app, &cmds, prompt, prompt_prefix)
+}
+
+/// Pure ordering core shared with tests: expand first, prepend second.
+pub(crate) fn prepare_prompt_from_commands(
+    app: &App,
+    cmds: &[morpheus_runtime::CustomCommand],
+    prompt: &str,
+    prompt_prefix: Option<&str>,
+) -> Result<String, CliError> {
+    let expanded = match expand_prompt_from_commands(app, cmds, prompt)? {
+        Some(expanded) => expanded,
+        None => prompt.to_string(),
+    };
+    Ok(with_prompt_prefix(expanded, prompt_prefix))
+}
+
+fn with_prompt_prefix(prompt: String, prompt_prefix: Option<&str>) -> String {
+    match prompt_prefix {
+        Some(prefix) => format!("{prefix}{prompt}"),
+        None => prompt,
+    }
+}
+
 /// Narrow the role grant, evaluate the sight gate, then preview or dispatch.
 pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result<i32, CliError> {
+    let prompt = prepare_run_prompt(app, &spec.prompt, spec.prompt_prefix.as_deref())?;
+    let expanded_spec = (prompt != spec.prompt).then(|| RunSpec {
+        role: spec.role.clone(),
+        harness: spec.harness.clone(),
+        provider: spec.provider.clone(),
+        base_url: spec.base_url.clone(),
+        model: spec.model.clone(),
+        tier: spec.tier,
+        freehand: spec.freehand,
+        receipts: spec.receipts,
+        edg: spec.edg,
+        budget_meter: spec.budget_meter,
+        max_output_tokens: spec.max_output_tokens,
+        dry_run: spec.dry_run,
+        prompt,
+        prompt_prefix: None,
+        interactive: spec.interactive,
+    });
+    let spec = expanded_spec.as_ref().unwrap_or(spec);
+
     let profile = engine.profile(&spec.role)?.clone();
     let mut ctx = engine.context_for_role(new_request_id(), &spec.role)?;
 
@@ -4712,6 +4895,68 @@ mod tests {
                 elided_tokens: 0,
             },
         }
+    }
+
+    #[test]
+    fn headless_run_previews_a_temp_workspace_command() {
+        let dir = std::env::temp_dir().join(format!(
+            "morpheus-commands-run-{}-{}",
+            std::process::id(),
+            morpheus_runtime::now_unix_ms()
+        ));
+        std::fs::create_dir_all(dir.join(".morpheus/commands")).unwrap();
+        std::fs::write(
+            dir.join(".morpheus/commands/review.md"),
+            "---\ndescription: Review a change\n---\nReview $1 with $ARGUMENTS\n",
+        )
+        .unwrap();
+        let app = App {
+            dir: dir.clone(),
+            tab: "main".into(),
+            json: false,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        };
+        let cmds = morpheus_runtime::custom_commands::discover(&dir, None, true);
+        let expanded = expand_prompt_from_commands(&app, &cmds, "/review src/main.rs")
+            .unwrap()
+            .unwrap();
+        assert_eq!(expanded, "Review src/main.rs with src/main.rs\n");
+        // A slash prompt that names no project command stays an ordinary prompt.
+        assert!(expand_prompt_from_commands(&app, &cmds, "/unknown keep me")
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_command_expansion_is_single_pass() {
+        let dir = std::env::temp_dir().join(format!(
+            "morpheus-commands-single-{}-{}",
+            std::process::id(),
+            morpheus_runtime::now_unix_ms()
+        ));
+        std::fs::create_dir_all(dir.join(".morpheus/commands")).unwrap();
+        std::fs::write(dir.join(".morpheus/commands/outer.md"), "/review $1\n").unwrap();
+        std::fs::write(dir.join(".morpheus/commands/review.md"), "REVIEWED: $1\n").unwrap();
+        let app = App {
+            dir: dir.clone(),
+            tab: "main".into(),
+            json: false,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        };
+        let cmds = morpheus_runtime::custom_commands::discover(&dir, None, true);
+        let expanded = expand_prompt_from_commands(&app, &cmds, "/outer src/lib.rs")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            expanded, "/review src/lib.rs\n",
+            "a body that starts with a slash command must not be expanded again"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

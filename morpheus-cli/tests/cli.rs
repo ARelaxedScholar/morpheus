@@ -568,6 +568,35 @@ fn dry_run_previews_shaped_request_and_logs_a_sighting() {
 }
 
 #[test]
+fn project_command_expands_once_in_a_headless_dry_run() {
+    let dir = temp_dir("project-command");
+    let commands = dir.join(".morpheus/commands");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(commands.join("review.md"), "REVIEWED: $1\n").unwrap();
+    std::fs::write(commands.join("outer.md"), "/review $1\n").unwrap();
+
+    let output = base(&dir)
+        .env("MORPHEUS_TRUST_WORKSPACE", "1")
+        .args([
+            "--json",
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "hashmal-py",
+            "--dry-run",
+            "/outer src/lib.rs",
+        ])
+        .output()
+        .expect("spawn morpheus");
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    // If execute_run stopped calling the expander this would stay `/outer …`;
+    // if it expanded twice it would become `REVIEWED: …`.
+    assert_eq!(value["body"]["prompt"], "/review src/lib.rs\n");
+}
+
+#[test]
 fn lower_tier_freehand_refuses_and_logs_a_refusal_row() {
     let dir = temp_dir("below-tier");
     let output = run_json(
@@ -1989,6 +2018,48 @@ fn pane_runs_a_scripted_session_under_the_same_chrome() {
     let rows = ledger_rows(&dir);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["kind"], "RequestShaped");
+}
+
+#[test]
+fn pane_expands_a_project_command_after_a_handoff() {
+    let dir = temp_dir("pane-command-handoff");
+    assert!(run(&dir, &["init"]).status.success());
+    let commands = dir.join(".morpheus/commands");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(commands.join("review.md"), "Review the change at $1\n").unwrap();
+
+    let mut child = base(&dir)
+        .env("MORPHEUS_TRUST_WORKSPACE", "1")
+        .arg("pane")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn morpheus pane");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"/role implementer\n/swap hashmal-py\n/dry-run\n/review src/lib.rs\n/quit\n")
+        .unwrap();
+    let output = child.wait_with_output().expect("wait morpheus pane");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("[MORPHEUS HANDOFF"), "{text}");
+    assert!(
+        text.contains("Review the change at src/lib.rs"),
+        "expanded body must follow the handoff: {text}"
+    );
+    assert!(
+        !text.contains("/review src/lib.rs"),
+        "the literal command must not reach the shaped body: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

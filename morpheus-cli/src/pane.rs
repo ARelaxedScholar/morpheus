@@ -8,6 +8,7 @@ use crate::App;
 use morpheus_runtime::{adapter_for, HandoffMessage, MorpheusEngine, RowKind};
 use serde_json::json;
 use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 
 struct PaneState {
     role: String,
@@ -22,6 +23,8 @@ struct PaneState {
     last_exit: i32,
     /// Handoff block queued for the next prompt after `/swap`.
     resumed_context: Option<String>,
+    /// Project commands discovered once when the pane starts.
+    custom_commands: Vec<morpheus_runtime::CustomCommand>,
 }
 
 /// Start the interactive pane. Interactive TTYs launch the full-screen
@@ -53,6 +56,13 @@ pub fn run(
     let harness = harness.unwrap_or_else(|| profile.harness.clone());
     adapter_for(&harness)?;
 
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let custom_commands = morpheus_runtime::custom_commands::discover(
+        &app.dir,
+        home.as_deref(),
+        morpheus_runtime::is_workspace_trusted(&app.dir),
+    );
+
     let mut state = PaneState {
         role,
         harness,
@@ -62,6 +72,7 @@ pub fn run(
         last_prompt: None,
         last_exit: 0,
         resumed_context: None,
+        custom_commands,
     };
 
     if !app.json {
@@ -409,15 +420,26 @@ fn handle_slash(
             )?;
         }
         other => {
-            say(
-                app,
-                &format!(
-                    "{} unknown command /{} — try /help",
-                    app.theme.amber("·"),
-                    other
-                ),
-                json!({"pane": "unknown", "command": other}),
-            )?;
+            if let Some(_command) = state
+                .custom_commands
+                .iter()
+                .find(|command| command.name == other)
+            {
+                // One expander only: pass the raw `/name args` line and let
+                // `execute_run` expand it. Expanding here would run the
+                // template twice when its body itself begins with a slash.
+                dispatch_text(app, engine, state, &format!("/{command}"))?;
+            } else {
+                say(
+                    app,
+                    &format!(
+                        "{} unknown command /{} — try /help",
+                        app.theme.amber("·"),
+                        other
+                    ),
+                    json!({"pane": "unknown", "command": other}),
+                )?;
+            }
         }
     }
     Ok(false)
@@ -430,10 +452,6 @@ fn dispatch_text(
     prompt: &str,
 ) -> Result<(), CliError> {
     state.last_prompt = Some(prompt.to_string());
-    let prompt = match state.resumed_context.take() {
-        Some(context) => format!("{context}{prompt}"),
-        None => prompt.to_string(),
-    };
     let spec = RunSpec {
         role: state.role.clone(),
         harness: Some(state.harness.clone()),
@@ -447,7 +465,9 @@ fn dispatch_text(
         budget_meter: None,
         max_output_tokens: None,
         dry_run: state.dry_run,
-        prompt,
+        prompt: prompt.to_string(),
+        // Do not prepend here: expansion must see the raw prompt first.
+        prompt_prefix: state.resumed_context.take(),
         interactive: true,
     };
     state.last_exit = commands::execute_run(app, engine, &spec)?;
@@ -625,5 +645,85 @@ fn report_error(app: &App, error: &CliError) {
         app.emit("", json!({"pane": "error", "error": error.to_string()}));
     } else {
         eprintln!("{} {}", app.theme.red("error:"), error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn custom_command(name: &str, body: &str) -> morpheus_runtime::CustomCommand {
+        morpheus_runtime::CustomCommand {
+            name: name.into(),
+            description: name.into(),
+            argument_hint: None,
+            body: body.into(),
+            source: std::path::PathBuf::from(format!("{name}.md")),
+            workspace_scoped: true,
+        }
+    }
+
+    #[test]
+    fn pane_applies_the_handoff_after_expanding_a_project_command() {
+        const HANDOFF: &str = "[MORPHEUS HANDOFF · reasonix -> hashmal-py]\n";
+        let dir = std::env::temp_dir().join(format!(
+            "morpheus-pane-single-expand-{}-{}",
+            std::process::id(),
+            morpheus_runtime::now_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App {
+            dir: dir.clone(),
+            tab: "main".into(),
+            json: false,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        };
+        let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+        let mut state = PaneState {
+            role: "implementer".into(),
+            harness: "hashmal-py".into(),
+            provider: None,
+            base_url: None,
+            dry_run: true,
+            last_prompt: None,
+            last_exit: 0,
+            resumed_context: Some(HANDOFF.to_string()),
+            // `outer` begins with `/review`, which is exactly the shape that
+            // used to expand twice (pane then execute_run).
+            custom_commands: vec![
+                custom_command("outer", "/review $1"),
+                custom_command("review", "REVIEWED: $1"),
+            ],
+        };
+
+        handle_slash(&app, &engine, &mut state, "outer src/lib.rs").unwrap();
+
+        assert_eq!(
+            state.last_prompt.as_deref(),
+            Some("/outer src/lib.rs"),
+            "the pane must hand execute_run the raw line, not an expanded one"
+        );
+
+        // `run_dry_wire` builds body.prompt from exactly this value.
+        let body_prompt = commands::prepare_prompt_from_commands(
+            &app,
+            &state.custom_commands,
+            "/outer src/lib.rs",
+            Some(HANDOFF),
+        )
+        .unwrap();
+        assert!(body_prompt.starts_with(HANDOFF), "{body_prompt}");
+        assert!(
+            body_prompt.contains("/review src/lib.rs"),
+            "expanded body must follow the handoff: {body_prompt}"
+        );
+        assert!(!body_prompt.contains("/outer src/lib.rs"), "{body_prompt}");
+        assert!(
+            !body_prompt.contains("REVIEWED"),
+            "expansion must run exactly once: {body_prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

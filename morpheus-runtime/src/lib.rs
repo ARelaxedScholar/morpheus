@@ -14,6 +14,7 @@ pub mod adapters;
 pub mod barricade;
 pub mod builtin_loop;
 pub mod codex;
+pub mod custom_commands;
 pub mod engine;
 pub mod error;
 pub mod git_safety;
@@ -54,6 +55,11 @@ pub use adapters::{
 };
 pub use barricade::{BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
 pub use codex::{CodexCancelHandle, CodexSession};
+pub use custom_commands::{
+    discover as discover_custom_commands, expand as expand_custom_command,
+    find as find_custom_command, CustomCommand, MAX_COMMAND_FILE_BYTES, MAX_EXPANDED_PROMPT_BYTES,
+    MAX_INCLUDE_FILE_BYTES, MAX_TOTAL_INCLUDE_BYTES,
+};
 pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
 pub use git_safety::{

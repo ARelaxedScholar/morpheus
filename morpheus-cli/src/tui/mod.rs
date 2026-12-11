@@ -2578,6 +2578,10 @@ struct TuiState {
     permission: PermissionPosture,
     failover_used_for_turn: bool,
     harness_commands: Vec<(String, String)>,
+    /// OpenCode-style project commands (`/name`) discovered from the user
+    /// config and, when trusted, the workspace. Refreshed on startup and
+    /// `/reload`; never scanned per keystroke.
+    custom_commands: Vec<morpheus_runtime::CustomCommand>,
     thinking_level: Option<String>,
     dry_run: bool,
     show_inspector: bool,
@@ -2864,6 +2868,7 @@ impl TuiState {
             })
             .unwrap_or_default();
         let harness_commands = discover_harness_commands(&app.dir, spec.name);
+        let custom_commands = discover_custom_commands(&app.dir);
         let thinking_level = prefs.thinking.clone();
         let host = crate::sanitize_segment(&crate::host_name(), "local");
         let dir_profiles = prefs.dir_profiles.clone();
@@ -2951,6 +2956,7 @@ impl TuiState {
             permission,
             failover_used_for_turn: false,
             harness_commands,
+            custom_commands,
             thinking_level,
             dry_run: false,
             show_inspector: false,
@@ -4429,6 +4435,7 @@ impl TuiState {
 
     fn refresh_harness_commands(&mut self) {
         self.harness_commands = discover_harness_commands(&self.dir, &self.harness);
+        self.custom_commands = discover_custom_commands(&self.dir);
     }
 
     fn merge_acp_commands(&mut self, harness: &str, commands: Vec<(String, String)>) {
@@ -4863,7 +4870,12 @@ impl TuiState {
     }
 
     fn slash_matches(&self) -> Vec<SlashMatch> {
-        matching_slash_commands(&self.input, &self.harness, &self.harness_commands)
+        matching_slash_commands(
+            &self.input,
+            &self.harness,
+            &self.harness_commands,
+            &self.custom_commands,
+        )
     }
 
     fn selected_slash_command(&self) -> Option<String> {
@@ -8829,7 +8841,42 @@ impl TuiState {
                 );
             }
             other => {
-                if self.harness_commands.iter().any(|(name, _)| name == other) {
+                let custom = self
+                    .custom_commands
+                    .iter()
+                    .find(|command| command.name == other)
+                    .cloned();
+                if let Some(custom) = custom {
+                    let args = raw
+                        .trim_start()
+                        .strip_prefix(other)
+                        .unwrap_or("")
+                        .trim_start();
+                    let display = if args.is_empty() {
+                        format!("/{other}")
+                    } else {
+                        format!("/{other} {args}")
+                    };
+                    match morpheus_runtime::custom_commands::expand(&custom, args, &self.dir) {
+                        Ok(text) => {
+                            if self.is_busy() {
+                                self.queued_prompts.push_back(QueuedPrompt {
+                                    display,
+                                    text,
+                                    images: Vec::new(),
+                                });
+                                self.role_toast = None;
+                                self.toast_seen = None;
+                            } else {
+                                self.failover_used_for_turn = false;
+                                self.dispatch_prompt_with_images(display, text, Vec::new());
+                            }
+                        }
+                        Err(error) => {
+                            self.push_system("command", error.to_string(), SystemTone::Error)
+                        }
+                    }
+                } else if self.harness_commands.iter().any(|(name, _)| name == other) {
                     let passthrough = format!("/{raw}");
                     if self.is_busy() {
                         self.queued_prompts.push_back(QueuedPrompt {
@@ -11594,8 +11641,12 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     frame.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
 
     let show_orchestrator_strip = state.role == "orchestrator";
-    let slash_matches =
-        matching_slash_commands(&state.input, &state.harness, &state.harness_commands);
+    let slash_matches = matching_slash_commands(
+        &state.input,
+        &state.harness,
+        &state.harness_commands,
+        &state.custom_commands,
+    );
     let slash_height = if !slash_matches.is_empty() {
         (slash_matches.len().min(10) as u16) + 1
     } else if !state.queued_prompts.is_empty()
@@ -14541,7 +14592,7 @@ fn list_memory_profiles() -> Vec<String> {
 }
 
 fn is_morpheus_command(slash_cmd: &str) -> bool {
-    SLASH_COMMANDS.iter().any(|(c, _)| *c == slash_cmd)
+    crate::commands::is_builtin_slash_name(slash_cmd)
 }
 
 /// Next highlighted palette row, wrapping at both ends. `None` when there is
@@ -14576,6 +14627,7 @@ fn matching_slash_commands(
     input: &str,
     harness: &str,
     harness_commands: &[(String, String)],
+    custom_commands: &[morpheus_runtime::CustomCommand],
 ) -> Vec<SlashMatch> {
     if !input.starts_with('/') || input.contains(' ') {
         return Vec::new();
@@ -14589,9 +14641,23 @@ fn matching_slash_commands(
             harness: None,
         })
         .collect();
+    for command in custom_commands {
+        let cmd = format!("/{}", command.name);
+        if is_morpheus_command(&cmd) || !cmd.starts_with(input) {
+            continue;
+        }
+        out.push(SlashMatch {
+            cmd,
+            desc: command.description.clone(),
+            harness: Some("morpheus".to_string()),
+        });
+    }
     for (name, desc) in harness_commands {
         let cmd = format!("/{name}");
-        if is_morpheus_command(&cmd) || !cmd.starts_with(input) {
+        if is_morpheus_command(&cmd)
+            || !cmd.starts_with(input)
+            || out.iter().any(|existing| existing.cmd == cmd)
+        {
             continue;
         }
         out.push(SlashMatch {
@@ -14601,6 +14667,15 @@ fn matching_slash_commands(
         });
     }
     out
+}
+
+fn discover_custom_commands(dir: &std::path::Path) -> Vec<morpheus_runtime::CustomCommand> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    morpheus_runtime::custom_commands::discover(
+        dir,
+        home.as_deref(),
+        morpheus_runtime::is_workspace_trusted(dir),
+    )
 }
 
 fn discover_harness_commands(dir: &std::path::Path, harness: &str) -> Vec<(String, String)> {
