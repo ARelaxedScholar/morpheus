@@ -60,9 +60,8 @@ pub fn parse_structured(raw: &str) -> Option<Value> {
     if trimmed.is_empty() {
         return None;
     }
-    parse_bare_json(trimmed).or_else(|| {
-        fenced_json_body(trimmed).and_then(|body| parse_bare_json(body.trim()))
-    })
+    parse_bare_json(trimmed)
+        .or_else(|| fenced_json_body(trimmed).and_then(|body| parse_bare_json(body.trim())))
 }
 
 fn parse_bare_json(trimmed: &str) -> Option<Value> {

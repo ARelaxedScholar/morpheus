@@ -50,23 +50,55 @@ turn. That cost must be attributed to discovery, not hidden in a generic
 "cold start" number. The benchmark now refuses to inherit ambient configs so a
 regression in our own code is visible.
 
-## Not yet measured (known gaps)
+## Interactive, dispatch, search and footprint (release)
 
-These require a PTY-driven or live-provider harness and are not claimed here:
+Measured 2026-12-12 with `tests/perf_release.rs` against
+`target/release/morpheus`, through a real PTY and a real local provider:
 
-- First interactive TUI frame (cold/warm).
-- Enter-to-provider-dispatch latency inside the TUI.
-- Provider-first-token-to-screen latency on a real network.
-- Harness switching and sub-agent creation.
-- Session search and conversation loading at 100 / 1,000 / 10,000 sessions.
-- Rendering a conversation with thousands of tool calls.
-- Token overhead introduced by Morpheus versus the native harness for the same
-  task.
-- Idle CPU and idle RSS of the TUI (the current RSS number is a one-shot
-  process).
+```sh
+cargo build --release
+MORPHEUS_PERF_BIN="$PWD/target/release/morpheus" \
+  cargo test -p morpheus-cli --test perf_release -- \
+  --ignored --nocapture --test-threads=1
+```
 
-The Phase Two monitor and Phase Three session work must add these before those
-phases can claim performance parity.
+| Metric | Value | Reference budget | State |
+|---|---:|---:|---|
+| First interactive frame | 21 ms | ≤ 1,500 ms | pass |
+| First keystroke echo | 20 ms | ≤ 250 ms | pass |
+| Enter → provider dispatch | 0 ms (local) | ≤ 1,000 ms | pass |
+| Provider first token → screen | 366 ms (300 ms injected provider delay) | n/a | pass |
+| Morpheus first-token overhead | 66 ms | ≤ 250 ms | pass |
+| Child process dispatch (fake harness, median of 5) | 8 ms | ≤ 500 ms | pass |
+| `/resume` open over 2,301 sessions | 20 ms | ≤ 500 ms | pass |
+| Content search over 2,301 sessions | 20 ms | ≤ 500 ms | pass |
+| Resume a 3,000-turn conversation | 41 ms | ≤ 3,000 ms | pass |
+| Idle TUI RSS | 10.8 MiB | ≤ 150 MiB | pass |
+| Peak child RSS (one-shot) | 16.9 MiB | ≤ 150 MiB | pass |
+| Idle child processes | 0 | 0 | pass |
+| Prompt prefix (free role, "hello world") | 1,767 tokens | — | reference |
+| Tool schema bytes / count | 4,932 B / 9 tools | — | reference |
+
+Seeding the 2,300-session fixture takes 77 ms; discovery itself is bounded
+head/tail reads (the runtime unit test reports 2,301 sessions in ~60 ms).
+
+**Measurement note.** The PTY harness answers crossterm's primary-device-
+attributes probe. Without that reply crossterm waits its full 2,000 ms timeout
+before the first frame, so a naive PTY measurement reports a fake 2 s startup
+regression. The harness now behaves like a terminal; the number above is the
+render time, not the probe timeout.
+
+## Still unmeasured
+
+- Live provider latency (network) and live harness token accounting. The mock
+  subtracts its injected delay, so this is Morpheus overhead only.
+- Idle CPU under long soak (hours).
+- Rendering a conversation with thousands of *tool calls* (3,000 plain turns
+  are covered).
+- Ten thousand sessions (2,300 are covered; the cost per session is bounded
+  and linear by construction, but not yet measured at 10k).
+- Token overhead for every role/harness combination; the table records the
+  free/built-in role only.
 
 ## Hot-path rules
 
@@ -74,3 +106,5 @@ phases can claim performance parity.
 - No optimization lands without a before/after number from this harness.
 - Keep provider latency out of Morpheus-overhead claims; the mock's fixed
   delay is the separator.
+- `MORPHEUS_PERF_BUDGETS=1` turns both performance tests into CI assertions;
+  a budget failure is a regression, not a trade-off.

@@ -107,13 +107,38 @@ what a user sees, the workaround, and what would make it done.
   read-only`, `opencode --agent plan`) and a fixture proves writes fail. Owner:
   Phase Four (typed capabilities).
 
-## KI-10 — Performance coverage is incomplete
+## KI-10 — Performance coverage is incomplete at the high end
 
-- **Symptom:** the release baseline covers cold/warm one-shot turns, status,
-  deterministic learning and RSS. It does not cover first TUI frame,
-  Enter-to-dispatch, session search at 1k/10k, long-conversation rendering,
-  harness switching, sub-agent creation, or token overhead.
-- **Workaround:** treat `docs/PERFORMANCE.md` as the current measured surface,
-  not a complete budget.
-- **Done when:** the missing rows have reproducible PTY/live harnesses. Owner:
-  Phase Two/Three.
+- **Symptom:** the release baseline now covers first TUI frame, echo,
+  Enter-to-provider dispatch, first-token-to-screen, child dispatch, `/resume`
+  and content search over 2,301 sessions, a 3,000-turn replay, prompt/tool
+  prefix size, idle/peak RSS and idle child processes. It still does not cover
+  10,000 sessions, long soak/idle CPU, or live-network latency.
+- **Workaround:** treat `docs/PERFORMANCE.md` as the measured surface; the
+  missing rows are named there.
+- **Done when:** 10k-session and multi-hour measurements exist. Owner: Phase
+  Three/Phase Eight.
+
+## KI-11 — Every acceptance claim is fixture-verified, not live-verified
+
+- **Symptom:** the deterministic suite drives the real binary, real PTY, real
+  HTTP client and real child processes, but every harness and provider is a
+  controllable fake. That is sufficient to prove Morpheus' side of the
+  contract, not a vendor build's wire behavior.
+- **Boundary:** `docs/acceptance.json` records `live: false` for every
+  capability; `VERIFIED_LIVE` requires a real vendor CLI/provider run and must
+  not be inferred from these tests.
+- **Done when:** a live run is recorded per harness/provider, with its version
+  and date, without weakening the deterministic suite.
+
+## KI-12 — `doctor --deep` reachability is a TCP connect, not an auth check
+
+- **Symptom:** `provider.reach` opens a TCP connection (3 s timeout) to each
+  configured origin. A reachable endpoint with an expired key still reports
+  `ok`; the key check is a separate, credential-name-only check that never
+  makes a model call.
+- **Workaround:** a real turn is still the only proof that a provider accepts
+  the credential.
+- **Done when:** a bounded, opt-in authenticated probe exists that costs no
+  model tokens (for example a models list call) and is clearly labeled as
+  network I/O.

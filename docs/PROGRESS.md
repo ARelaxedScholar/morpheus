@@ -339,3 +339,187 @@ already-applied `morpheus.patch`; neither binary artifact is committed.
 - No test, permission, verification or validation was weakened. The one
   attempted stricter read-only guard was reverted because it contradicted the
   documented external-reviewer behavior; the gap is recorded (KI-9).
+
+# Engineering assurance phase — 2026-12-12
+
+The audit and infrastructure are described in `docs/ASSURANCE.md`; the
+machine-readable map is `docs/acceptance.json`, enforced by
+`morpheus-cli/tests/registry.rs`.
+
+### ASSURE-001 — Test infrastructure audit and PTY foundation
+- priority: P0
+- status: IMPLEMENTED
+- objective: Make "works in code but fails in use" detectable through the
+  production interfaces.
+- audit: `docs/ASSURANCE.md` §1. The 72 compiled-binary CLI tests never opened
+  the TUI; the 79 TUI tests were pure state functions; the runtime provider was
+  scripted in-process; the perf harness measured only one-shot runs.
+- implementation:
+  - `morpheus-cli/tests/support/{pty,screen}.rs` — real POSIX PTY, real
+    window size, VT screen reconstruction, and a terminal-attributes reply so
+    crossterm does not stall the first frame for 2 s.
+  - `tests/support/provider.rs` — programmable OpenAI-compatible SSE server
+    over TCP with request capture.
+  - `tests/support/harness.rs` + `tests/fixtures/claude/*.jsonl` — executable
+    fake harnesses driven by real stream-json records.
+- evidence: `startup.rs`, `sub_agent_monitor.rs`, `tui_plan.rs`,
+  `conversation.rs`, `cancel_cleanup.rs`, `session_discovery.rs`, `doctor.rs`,
+  `registry.rs`, `perf_release.rs`.
+- remaining: the PTY is a VT model, not every physical terminal; live vendor
+  behavior still requires `verified_live` runs.
+
+### MON-001 — Live sub-agent monitor acceptance
+- priority: P0
+- status: VERIFIED_FIXTURE
+- objective: A worker that stays alive while streaming text and tool events
+  must be visible in the monitor before it exits; a steer typed through the real
+  TUI must reach and change that worker before completion.
+- reproduction: `tests/sub_agent_monitor.rs` launches the compiled pane, the
+  built-in orchestrator dispatches a real in-process worker, the worker streams
+  two text fragments and then runs `bash` for 3 s. The test opens Alt+A,
+  asserts both fragments and the running tool are rendered while at most two
+  model calls have happened and the final answer is absent, then types `i` +
+  `STEER-FROM-OPERATOR` + Enter, and waits for `STEER-OBSERVED`.
+- automated evidence:
+  `sub_agent_monitor::live_worker_events_reach_the_monitor_before_exit_and_steering_is_acted_on`.
+  The provider's recorded second worker request contains the steer; the first
+  one does not.
+- end-to-end evidence: the rendered monitor shows `STEER-OBSERVED` and the
+  worker's tool pill completes; the transcript then shows the orchestrator's
+  final answer.
+- mutation check: disabling `DispatchEvent::Text` forwarding in `MonitorSink`
+  makes the test fail while a final-output assertion would still pass.
+
+### TRN-001 — A truncated streamed plan hid the authoritative final plan
+- priority: P0
+- status: VERIFIED_FIXTURE
+- original behavior: a harness that streams a partial plan fence and then sends
+  the complete plan in its terminal `result` must execute the complete plan.
+- reproduction: `claude/plan_partial_stream.jsonl` — an assistant progress
+  message, a `content_block_delta` containing half a `morpheus-plan` fence, and
+  a complete `result`. Before the fix the run spent both repairs and ended
+  `skipped` with `plan block is not valid JSON`; the implementer never ran.
+- root cause: `theme::normalize_harness_output` suppressed a terminal `Final`
+  whenever any earlier block contained `morpheus-plan`, even when that block was
+  an unclosed prefix.
+- implementation: `theme::{has_unclosed_plan_fence, has_complete_plan_fence,
+  replace_truncated_plan_stream}` replace an unclosed streamed plan block with
+  the complete terminal result; a truncated-only reply stays incomplete and is
+  still never executed.
+- tests: `theme::tests::a_truncated_streamed_plan_is_replaced_by_the_authoritative_final_plan`,
+  `::a_truncated_stream_without_a_final_plan_stays_incomplete`,
+  `orchestration_transport::a_partial_stream_followed_by_the_complete_final_answer_executes`,
+  `::a_truncated_only_reply_is_never_executed`.
+- before/after: with `theme.rs` reverted the transport test fails; with the fix
+  it passes and the plan executes exactly once.
+- performance: no added allocation on the normal path; two line scans over the
+  final block only when a plan fence is present.
+- remaining: native structured plans are still not requested from any adapter
+  (KI-3).
+
+### CAN-001 — Cancellation did not reach a running tool; the monitor kept spinning
+- priority: P0
+- status: VERIFIED_FIXTURE
+- original behavior: Ctrl+C must stop the running tool, reap its child, report
+  the cancellation, and resolve the agent tab.
+- reproduction: `cancel_cleanup::ctrl_c_stops_the_running_tool_and_leaves_no_orphans`
+  starts a worker whose tool is a 30 s `python3 sleep` carrying a marker. Before
+  the fix Ctrl+C closed the turn, but the marked process survived, the monitor
+  said `1 running`, and a delegated external subprocess was equally
+  uncancellable.
+- root cause: `ToolExecutor` had no cancellation flag; `bash` waited for its own
+  deadline and the external dispatch path used the non-cancellable
+  `run_dispatch_subprocess`. The TUI also dropped the worker event channel
+  before a late `Finished` could resolve the tab.
+- implementation:
+  - `ToolExecutor::with_cancel`; `bash` polls it and kills/reaps its child;
+    external dispatch uses `run_dispatch_subprocess_cancellable`.
+  - `builtin_loop` attaches the turn's flag to the executor.
+  - `AgentsPane::mark_cancelled` resolves Starting/Running tabs and stops tool
+    pills when `cancel_active_turn` drops the channel.
+- tests: `tools::tests::cancelling_a_turn_kills_a_running_bash_child_promptly`,
+  `::cancelling_a_turn_kills_a_delegated_subprocess_promptly`,
+  `cancel_cleanup::ctrl_c_stops_the_running_tool_and_leaves_no_orphans`.
+- performance: one relaxed atomic load per bash poll (≤ 10 ms cadence); no
+  extra process or thread.
+- remaining: in-process `edelweiss_verify` is synchronous and cannot be
+  interrupted mid-call.
+
+### SESS-001 — Session discovery at scale
+- priority: P1
+- status: VERIFIED_FIXTURE
+- objective: thousands of primary conversations and hundreds of children remain
+  discoverable; children never fill the default listing; search reaches content.
+- fixture: 2,001 primaries + 300 children (runtime) and 2,000 + 300 through the
+  TUI `/resume` picker, with deterministic mtimes.
+- evidence:
+  `sessions::tests::thousands_of_primaries_and_hundreds_of_children_stay_separated_and_searchable`
+  (2,301 sessions in ~60 ms) and
+  `session_discovery::thousands_of_conversations_keep_children_out_of_the_default_listing`
+  (picker opens in 20 ms, child search 20 ms in release).
+- remaining: 10k sessions not yet measured.
+
+### DOCTOR-001 — `morpheus doctor`
+- priority: P1
+- status: VERIFIED_FIXTURE
+- implementation: `morpheus-cli/src/doctor.rs`, `Command::Doctor { deep }`.
+  Cheap defaults (workspace, trust, profiles, ledger tail, session store, team,
+  keybindings, MCP config, harness PATH presence, provider key availability,
+  core lockfile) complete in ~10 ms. `--deep` adds bounded `--version` probes,
+  provider TCP reachability, full chain verification and full discovery; no
+  model call is ever made.
+- evidence: `doctor::cheap_checks_are_fast_structured_and_never_probe_harnesses`,
+  `::deep_checks_probe_versions_and_the_full_chain`.
+- limitation: deep provider reachability opens a TCP connection (no request).
+
+### PERF-001 — Release benchmarks incl. the interactive path
+- priority: P1
+- status: VERIFIED_FIXTURE
+- implementation: `tests/perf_release.rs` measures first frame, echo, dispatch,
+  first-token-to-screen, child dispatch, session search, large-conversation
+  replay, token/tool prefix, idle/peak RSS and idle child processes, with
+  `MORPHEUS_PERF_BUDGETS=1` assertions. Results in `docs/PERFORMANCE.md`.
+- finding: the first PTY measurement showed a fake 2 s startup; crossterm's
+  keyboard/device-attributes probe was timing out because no terminal answered.
+  The harness now answers it; the real release first frame is 21 ms.
+- remaining: live-provider latency, long soak, 10k sessions.
+
+### CI-001 / REG-001 — Formatting, registry, performance in CI
+- status: IMPLEMENTED
+- `cargo fmt --check` job; registry test in the test job; a release performance
+  job running both perf suites with budgets; the Verus/Edelweiss gate is
+  unchanged.
+- `docs/acceptance.json` + `tests/registry.rs` make every capability claim
+  resolve to a real test and fail on an unrecorded acceptance-test file.
+
+## Assurance acceptance run — 2026-12-12
+
+`cargo test --workspace`: **708 passed, 0 failed, 3 ignored** (debug build;
+the ignored tests are the two release performance reports and the live Codex
+app-server round trip). `cargo fmt --check` and
+`cargo clippy -p morpheus-runtime -p morpheus-cli --all-targets --no-deps -- -D warnings`
+are clean. New targets:
+
+| Target | Tests |
+|---|---:|
+| `tests/startup.rs` | 1 |
+| `tests/conversation.rs` | 1 |
+| `tests/sub_agent_monitor.rs` | 1 |
+| `tests/tui_plan.rs` | 1 |
+| `tests/cancel_cleanup.rs` | 1 |
+| `tests/session_discovery.rs` | 1 |
+| `tests/orchestration_transport.rs` | 6 |
+| `tests/harness_switch.rs` | 1 |
+| `tests/reviewer_barricade.rs` | 2 |
+| `tests/recovery.rs` | 1 |
+| `tests/doctor.rs` | 2 |
+| `tests/registry.rs` | 1 |
+| `tests/perf_release.rs` | 1 (ignored) |
+
+Release (`perf_release`): 21 ms first frame, 20 ms echo, 66 ms first-token
+overhead, 8 ms child dispatch, 20 ms picker/search over 2,301 sessions, 41 ms
+3,000-turn replay, 10.8 MiB idle RSS, 0 idle child processes.
+
+Still unverified: live vendor providers/CLIs, multi-hour workers, real network
+outages, native read-only enforcement for external reviewers (KI-9), and the
+native sub-agent events of KI-6.

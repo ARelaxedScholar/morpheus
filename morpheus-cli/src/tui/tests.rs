@@ -3341,7 +3341,9 @@ fn agent_monitor_tracks_live_events_and_marks_unrun_steps_skipped() {
     );
     assert!(pane.agents[0].state.is_running());
     assert_eq!(pane.agents[0].runs, 1);
-    assert!(pane.agents[0].activity().contains("worker startup unconfirmed"));
+    assert!(pane.agents[0]
+        .activity()
+        .contains("worker startup unconfirmed"));
     pane.apply(DispatchEvent::Connected { id: "s1".into() });
     assert!(
         matches!(pane.agents[0].state, AgentRunState::Running { .. }),

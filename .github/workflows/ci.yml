@@ -10,6 +10,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  format:
+    name: Formatting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --check
+
   test-and-lint:
     name: Cargo Test & Clippy
     runs-on: ubuntu-latest
@@ -23,8 +34,30 @@ jobs:
         run: cargo check -p morpheus-core
       - name: Run workspace unit & integration tests
         run: cargo test --workspace -- --skip edelweiss_verifies_morpheus_core_in_process --skip edelweiss_verify_is_exposed_in_both_freehand_modes_and_runs_cleanly --skip edelweiss_verifier_marks_the_frozen_core
+      - name: Run the acceptance registry check
+        run: cargo test -p morpheus-cli --test registry
       - name: Run clippy on runtime and CLI
         run: cargo clippy -p morpheus-runtime -p morpheus-cli --all-targets --no-deps -- -D warnings
+
+  performance:
+    name: Release Performance Regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the release binary
+        run: cargo build --release --locked -p morpheus-cli
+      - name: One-shot and learning budgets
+        env:
+          MORPHEUS_PERF_BIN: ${{ github.workspace }}/target/release/morpheus
+          MORPHEUS_PERF_BUDGETS: "1"
+        run: cargo test -p morpheus-cli --test perf -- --ignored --test-threads=1
+      - name: Interactive, dispatch, session and footprint budgets
+        env:
+          MORPHEUS_PERF_BIN: ${{ github.workspace }}/target/release/morpheus
+          MORPHEUS_PERF_BUDGETS: "1"
+        run: cargo test -p morpheus-cli --test perf_release -- --ignored --test-threads=1
 
   verus-verify:
     name: Verus & Edelweiss Proof Gate

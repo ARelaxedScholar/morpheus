@@ -66,3 +66,26 @@ stated.
 - **What remains unverified?** Live Claude/Codex/Pi/OpenCode/ACP runs; a
   PTY-driven TUI session; multi-hour workers; real provider outages; native
   toolset-name mapping.
+
+## Phase Two / assurance evidence (2026-12-12)
+
+The executable, machine-readable map of every tested capability is
+`docs/acceptance.json`, enforced by `tests/registry.rs`. New PTY-driven
+acceptance adds evidence that the Phase One table could not provide:
+
+| Scenario | New evidence through the real terminal |
+|---|---|
+| Startup / responsiveness | `startup::the_pane_reaches_an_interactive_frame...` |
+| Conversation persistence + content search | `conversation::a_conversation_survives_exit...` |
+| Session scale / child separation | `session_discovery::...` (2,000 primaries + 300 children) |
+| Plan card → accept → subprocesses | `tui_plan::...` |
+| Live monitor + steering | `sub_agent_monitor::...` |
+| Cancellation / cleanup | `cancel_cleanup::...` |
+| Interrupted recovery | `recovery::...` (SIGKILL then `plan resume`) |
+| Harness/model switching | `harness_switch::...` |
+| Reviewer barricade | `reviewer_barricade::...` |
+| Transport faults | `orchestration_transport::...` (valid, duplicate, partial, truncated, malformed+repair, delayed) |
+| Diagnostics | `doctor::...` |
+
+Audit, layer design, mutation evidence and honesty boundaries:
+`docs/ASSURANCE.md`. Release numbers: `docs/PERFORMANCE.md`.

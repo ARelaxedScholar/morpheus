@@ -179,10 +179,7 @@ impl ResolvedAxes {
 ///
 /// Dropping an axis here never widens a *grant*: off/full/zero are the
 /// conservative coordinates, and the grant check is unchanged.
-pub fn resolve_unenforced_axes(
-    adapter: AdapterCapabilities,
-    policy: PolicyAxes,
-) -> ResolvedAxes {
+pub fn resolve_unenforced_axes(adapter: AdapterCapabilities, policy: PolicyAxes) -> ResolvedAxes {
     let mut effective = policy;
     let mut relaxed = Vec::with_capacity(6);
     if effective.freehand == FreehandMode::On && !adapter.supports_freehand {
@@ -2246,8 +2243,7 @@ mod tests {
         assert_eq!(codex.policy.budget_meter, BudgetMeterMode::Off);
 
         // Claude can enforce both masks but none of the boolean features.
-        let claude =
-            resolve_unenforced_axes(harness_spec("claude").unwrap().capabilities, policy);
+        let claude = resolve_unenforced_axes(harness_spec("claude").unwrap().capabilities, policy);
         assert_eq!(
             claude.relaxed,
             vec![

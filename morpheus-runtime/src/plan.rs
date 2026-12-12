@@ -327,17 +327,15 @@ pub fn extract_plan(text: &str) -> PlanParse {
             // outside the fence means the model wrote prose too, which stays on
             // the repair path so an example can never be executed by accident.
             if let [block] = blocks.as_slice() {
-                let is_json_fence = block.info.is_empty()
-                    || block.info.eq_ignore_ascii_case("json");
+                let is_json_fence =
+                    block.info.is_empty() || block.info.eq_ignore_ascii_case("json");
                 if is_json_fence && whole_reply_is_one_fence(raw) {
                     return parse_plan_body(&block.body);
                 }
             }
-            if blocks.is_empty() {
-                if raw.starts_with('{') {
-                    if let Ok(plan) = serde_json::from_str::<TeamPlan>(raw) {
-                        return PlanParse::Found(plan);
-                    }
+            if blocks.is_empty() && raw.starts_with('{') {
+                if let Ok(plan) = serde_json::from_str::<TeamPlan>(raw) {
+                    return PlanParse::Found(plan);
                 }
             }
             // Never execute unmarked examples. A plan-shaped object anywhere
@@ -354,9 +352,9 @@ pub fn extract_plan(text: &str) -> PlanParse {
             }
             match candidates {
                 0 => PlanParse::Absent,
-                1 => PlanParse::Malformed(
-                    "missing morpheus-plan fence around plan JSON".to_string(),
-                ),
+                1 => {
+                    PlanParse::Malformed("missing morpheus-plan fence around plan JSON".to_string())
+                }
                 _ => PlanParse::Malformed("multiple plan-shaped blocks".to_string()),
             }
         }
@@ -397,7 +395,7 @@ fn whole_reply_is_one_fence(text: &str) -> bool {
     if !info.is_empty() && !info.eq_ignore_ascii_case("json") {
         return false;
     }
-    let Some(last) = text.lines().filter(|line| !line.trim().is_empty()).last() else {
+    let Some(last) = text.lines().rev().find(|line| !line.trim().is_empty()) else {
         return false;
     };
     closing_fence(last, fence, run)
@@ -431,7 +429,11 @@ fn contains_plan_shaped_object(text: &str) -> bool {
                     return true;
                 }
                 let consumed = stream.byte_offset();
-                offset = if consumed > 0 { start + consumed } else { start + 1 };
+                offset = if consumed > 0 {
+                    start + consumed
+                } else {
+                    start + 1
+                };
             }
             _ => offset = start + 1,
         }

@@ -3688,7 +3688,10 @@ fn reviewer_fenced_json_verdict_is_validated_but_prose_is_still_refused() {
     let value = json_of(&fenced);
     assert_eq!(value["status"], "ok");
     assert_eq!(value["barricade"]["accepted"], true);
-    assert_eq!(value["output"], "{\n  \"findings\": [],\n  \"verdict\": \"PASS\"\n}");
+    assert_eq!(
+        value["output"],
+        "{\n  \"findings\": [],\n  \"verdict\": \"PASS\"\n}"
+    );
 
     let prose = review("prose");
     assert!(!prose.status.success(), "{}", stdout(&prose));
@@ -3865,11 +3868,9 @@ fn delegated_codex_and_claude_steps_resolve_unenforceable_profile_axes() {
     write_fake_harness(
         &bin,
         "claude",
-        &format!(
-            "#!/bin/sh\n\
-             printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"```json\\n{{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}}\\n```\"}}]}}}}'\n\
-             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"```json\\n{{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}}\\n```\"}}'\n"
-        ),
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"```json\\n{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}\\n```\"}]}}'\n\
+         printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"```json\\n{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}\\n```\"}'\n",
     );
 
     let output = orchestrator_run_json(&dir, &bin);
@@ -3884,7 +3885,10 @@ fn delegated_codex_and_claude_steps_resolve_unenforceable_profile_axes() {
     assert_eq!(value["plan"]["verdict"], "PASS");
     let steps = value["plan"]["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 2, "{value}");
-    assert!(steps.iter().all(|step| step["is_error"] == false), "{value}");
+    assert!(
+        steps.iter().all(|step| step["is_error"] == false),
+        "{value}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3938,13 +3942,7 @@ fn claude_orchestrator_resolves_default_axes_but_explicit_handle_receipts_refuse
     );
 
     let run_claude = |extra: &[&str]| {
-        let mut args = vec![
-            "run",
-            "--role",
-            "orchestrator",
-            "--harness",
-            "claude",
-        ];
+        let mut args = vec!["run", "--role", "orchestrator", "--harness", "claude"];
         args.extend_from_slice(extra);
         args.push("ship it");
         base(&dir)
@@ -4192,9 +4190,3 @@ fn plan_resume_skips_a_completed_step_and_finishes_the_failed_one() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-
-
-
-
-
