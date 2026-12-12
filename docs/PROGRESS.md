@@ -494,7 +494,7 @@ machine-readable map is `docs/acceptance.json`, enforced by
 
 ## Assurance acceptance run — 2026-12-12
 
-`cargo test --workspace`: **708 passed, 0 failed, 3 ignored** (debug build;
+`cargo test --workspace`: **709 passed, 0 failed, 3 ignored** (debug build;
 the ignored tests are the two release performance reports and the live Codex
 app-server round trip). `cargo fmt --check` and
 `cargo clippy -p morpheus-runtime -p morpheus-cli --all-targets --no-deps -- -D warnings`
@@ -520,6 +520,10 @@ are clean. New targets:
 Release (`perf_release`): 21 ms first frame, 20 ms echo, 66 ms first-token
 overhead, 8 ms child dispatch, 20 ms picker/search over 2,301 sessions, 41 ms
 3,000-turn replay, 10.8 MiB idle RSS, 0 idle child processes.
+
+The TUI switch scenario is covered twice: the CLI adapter switch in
+`harness_switch::...` and the terminal path in
+`tui_switch::the_model_picker_changes_the_model_and_tab_cycles_the_harness`.
 
 Still unverified: live vendor providers/CLIs, multi-hour workers, real network
 outages, native read-only enforcement for external reviewers (KI-9), and the
