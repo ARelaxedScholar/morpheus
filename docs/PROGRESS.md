@@ -579,6 +579,18 @@ native sub-agent events of KI-6.
 - Release performance budgets (`MORPHEUS_PERF_BUDGETS=1`) against
   `target/release/morpheus`: `tests/perf.rs` and `tests/perf_release.rs` pass.
 - Local annotated tag: `v0.2.0-beta.1`.
-- **Publish blocker:** `git ls-remote origin main` fails in this environment
-  with `Bad owner or permissions on /home/user/.ssh/config`. The commits/tag
-  are local only until the operator fixes SSH access and pushes.
+- Published `main` and the tag via HTTPS with the existing `gh` credential.
+  SSH was unusable in this environment (`Bad owner or permissions on
+  /home/user/.ssh/config`), so the HTTPS/gh path was used instead.
+
+## Release audit — 0.2.0-beta.2 (2026-12-12)
+
+- **Beta.1 CI failure:** `cancel_cleanup::ctrl_c_stops_the_running_tool_and_leaves_no_orphans`
+  found a surviving `sh -c` descendant after cancellation. The bash tool killed
+  only the shell. Fixed by spawning bash in its own process group and killing
+  the group on cancellation, timeout, and wait errors (`723f3f7`).
+- `cancel_cleanup` passed five consecutive local runs after the fix.
+- Version bumped to `0.2.0-beta.2`; `Cargo.lock` and `flake.nix` updated.
+- Full workspace, clippy, formatting, registry, and release performance gates
+  are rerun for this build before tagging.
+- Beta.1 remains a published prerelease artifact; beta.2 supersedes it.

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0-beta.2 — 2026-12-12
+
+### Fixed
+
+- **Bash cancellation now kills the whole process group.** A `sh -c` tool can
+  fork a descendant before blocking; killing only the shell left the descendant
+  alive. The bash tool now starts in its own process group and cancellation,
+  timeout, and wait errors kill the group before reaping the direct child.
+  This closes the intermittent orphan failure in
+  `cancel_cleanup::ctrl_c_stops_the_running_tool_and_leaves_no_orphans`.
+
+### Verification
+
+- `cancel_cleanup` passed five consecutive local runs after the fix.
+- Full release gates are rerun for this build; see `docs/PROGRESS.md`.
+
 ## 0.2.0-beta.1 — 2026-12-12
 
 First beta prepared for experienced terminal users and early adopters. The
