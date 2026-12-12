@@ -341,9 +341,9 @@ fn dispatch_tool() -> ToolDefinition {
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "minimum": 1,
+                    "minimum": 0,
                     "maximum": MAX_DISPATCH_TIMEOUT_MS,
-                    "description": "Optional wall-clock timeout; defaults to 300000 ms."
+                    "description": "Omit for the configured default (normally unbounded). Set a positive cap only when requested. Zero means no deadline."
                 }
             },
             "required": ["role", "task"],
@@ -551,8 +551,10 @@ pub struct DispatchTarget {
 /// A plan step uses its stable step id; the built-in `dispatch` tool uses the
 /// role name. The front end can therefore show one tab per sub-agent without
 /// coupling to the runner that produced it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DispatchEvent {
+    /// The child reached its run loop. This does not imply model progress.
+    Connected { id: String },
     Started {
         id: String,
         role: String,
@@ -567,7 +569,7 @@ pub enum DispatchEvent {
         summary: String,
         is_error: Option<bool>,
     },
-    /// A streamed assistant delta. Only in-process children can emit these.
+    /// A streamed assistant delta. Emitted by built-in children.
     Text { id: String, text: String },
     Finished {
         id: String,
@@ -584,9 +586,8 @@ pub type DispatchMonitor = Arc<dyn Fn(DispatchEvent) + Send + Sync>;
 
 /// Shared steering mailboxes, keyed by sub-agent id.
 ///
-/// An in-process child drains its mailbox at each tool boundary. A plan child
-/// is a one-shot subprocess, so its mailbox is drained just before its next
-/// dispatch (for example a reviewer repair round).
+/// An in-process child drains its mailbox at each tool boundary. Monitored built-in subprocesses also read live steers.
+/// External harnesses consume pending messages only on redispatch.
 pub type AgentSteerMap = Arc<Mutex<HashMap<String, Arc<Mutex<Vec<String>>>>>>;
 
 /// Bounded delegation policy for the built-in loop.
@@ -2293,6 +2294,79 @@ pub fn run_dispatch_subprocess_cancellable(
     timeout_ms: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<InProcessDispatchResult> {
+    run_monitored_dispatch(
+        workspace,
+        config,
+        role,
+        target,
+        delegated_task,
+        timeout_ms,
+        cancel,
+        role,
+    )
+}
+
+/// Live events share stderr so stdout remains one final JSON document.
+/// Keep diagnostics bounded even if a child never writes a newline.
+fn drain_events(mut input: impl Read, monitor: DispatchMonitor, id: String) -> Vec<u8> {
+    const CAP: usize = MAX_TOOL_OUTPUT_BYTES + 1024;
+    let mut diagnostics = Vec::new();
+    let mut line = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = input.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        for part in chunk[..n].split_inclusive(|b| *b == b'\n') {
+            line.extend_from_slice(&part[..part.len().min(CAP - line.len())]);
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            let event = line
+                .strip_prefix(b"MORPHEUS_EVENT ")
+                .and_then(|json| serde_json::from_slice::<DispatchEvent>(json).ok());
+            match event {
+                Some(DispatchEvent::Connected { .. }) => {
+                    monitor(DispatchEvent::Connected { id: id.clone() })
+                }
+                Some(DispatchEvent::Text { text, .. }) => monitor(DispatchEvent::Text {
+                    id: id.clone(),
+                    text,
+                }),
+                Some(DispatchEvent::Tool {
+                    tool,
+                    summary,
+                    is_error,
+                    ..
+                }) => monitor(DispatchEvent::Tool {
+                    id: id.clone(),
+                    tool,
+                    summary,
+                    is_error,
+                }),
+                _ => {
+                    diagnostics.extend_from_slice(&line[..line.len().min(CAP - diagnostics.len())])
+                }
+            }
+            line.clear();
+        }
+    }
+    diagnostics.extend_from_slice(&line[..line.len().min(CAP - diagnostics.len())]);
+    diagnostics
+}
+
+/// Use the plan step id, which can differ from the role for concurrent reviewers.
+#[allow(clippy::too_many_arguments)]
+pub fn run_monitored_dispatch(
+    workspace: &Path,
+    config: &DispatchConfig,
+    role: &str,
+    target: &DispatchTarget,
+    delegated_task: &str,
+    timeout_ms: u64,
+    cancel: Option<&AtomicBool>,
+    id: &str,
+) -> Result<InProcessDispatchResult> {
     let exe = match config.binary.as_ref() {
         Some(path) => path.clone(),
         None => std::env::current_exe()
@@ -2307,10 +2381,16 @@ pub fn run_dispatch_subprocess_cancellable(
             is_error: true,
         });
     }
-    let mut child = Command::new(&exe)
+    let live =
+        config.monitor.is_some() && matches!(target.harness.as_str(), "morpheus" | "builtin");
+    let mut command = Command::new(&exe);
+    if config.monitor.is_some() {
+        command.env("MORPHEUS_LIVE_CHILD", "1");
+    }
+    let mut child = command
         .args(&args)
         .current_dir(workspace)
-        .stdin(Stdio::null())
+        .stdin(if live { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("MORPHEUS_DISPATCH_DEPTH", "1")
@@ -2325,7 +2405,25 @@ pub fn run_dispatch_subprocess_cancellable(
         .take()
         .ok_or_else(|| RuntimeError::Tool("dispatch stderr unavailable".into()))?;
     let stdout_reader = std::thread::spawn(move || drain(stdout));
-    let stderr_reader = std::thread::spawn(move || drain(stderr));
+    let monitor = config.monitor.clone();
+    let step = id.to_owned();
+    let stderr_reader = std::thread::spawn(move || match monitor {
+        Some(sink) => drain_events(stderr, sink, step),
+        None => drain(stderr),
+    });
+    // Isolate pipe backpressure from cancellation and deadline polling.
+    let steer_tx = child.stdin.take().map(|mut pipe| {
+        use std::io::Write;
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
+        std::thread::spawn(move || {
+            for messages in rx {
+                if writeln!(pipe, "{}", json!(messages)).is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    });
 
     // `timeout_ms == 0` means "run until it finishes" (the plan default):
     // the operator can still cancel, but there is no forced break on a clock.
@@ -2350,6 +2448,12 @@ pub fn run_dispatch_subprocess_cancellable(
                     timed_out = true;
                     let _ = child.kill();
                     break child.wait().ok();
+                }
+                if let Some(tx) = &steer_tx {
+                    let pending = config.take_steers(id);
+                    if !pending.is_empty() {
+                        let _ = tx.send(pending);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(poll_ms));
                 poll_ms = (poll_ms * 2).min(poll_cap);
@@ -3604,6 +3708,48 @@ mod tests {
             started.elapsed() >= Duration::from_millis(150),
             "the child must be allowed to finish, not killed at a deadline"
         );
+    }
+
+    #[test]
+    fn monitored_step_streams_and_accepts_a_steer_before_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::temp_dir("live-dispatch");
+        let script = dir.join("child.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+test "$MORPHEUS_LIVE_CHILD" = 1 || exit 1
+echo 'MORPHEUS_EVENT {"Text":{"id":"ignored","text":"ready"}}' >&2
+read -r steer || exit 2
+test "$steer" = '["focus tests"]' || exit 3
+echo '{"status":"ok","output":"steered"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mailbox = Arc::new(Mutex::new(Vec::new()));
+        let steers = Arc::new(Mutex::new(HashMap::from([("r2".into(), mailbox.clone())])));
+        let config = DispatchConfig {
+            binary: Some(script),
+            steers: Some(steers),
+            monitor: Some(Arc::new(move |event| {
+                if let DispatchEvent::Text { id, text } = event {
+                    if id == "r2" && text == "ready" {
+                        mailbox.lock().unwrap().push("focus tests".into());
+                    }
+                }
+            })),
+            ..DispatchConfig::default()
+        };
+        let target = DispatchTarget {
+            harness: "morpheus".into(),
+            model: "test".into(),
+            provider: None,
+        };
+        let result =
+            run_monitored_dispatch(&dir, &config, "reviewer", &target, "test", 3000, None, "r2")
+                .unwrap();
+        assert_eq!(result.output, "steered");
     }
 
     #[test]

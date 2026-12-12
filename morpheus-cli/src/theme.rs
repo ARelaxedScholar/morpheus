@@ -882,6 +882,50 @@ enum Piece {
     Final(String),
 }
 
+/// Decode a native CLI transport before applying the role's artifact policy.
+/// Only assistant channels can supply an artifact. Never mine tool output,
+/// arbitrary prose, or an error result for embedded verdicts.
+pub fn native_artifact(raw: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut terminal = None;
+    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+        let value: Value = serde_json::from_str(line).ok()?;
+        let kind = value.get("type")?.as_str()?;
+        if value["is_error"] == true || kind == "error" || kind == "turn.failed" {
+            return None;
+        }
+        match kind {
+            "result" if value["result"].is_string() => {
+                if terminal.is_some() {
+                    return None;
+                }
+                terminal = Some(value["result"].as_str()?.to_owned());
+            }
+            "item.completed" if value["item"]["type"] == "agent_message" => {
+                text.push_str(value["item"]["text"].as_str()?);
+            }
+            "message" if value["role"] == "assistant" => text.push_str(value["content"].as_str()?),
+            "text" if value["part"]["type"] == "text" => {
+                text.push_str(value["part"]["text"].as_str()?)
+            }
+            "message_end" if value["message"]["role"] == "assistant" => {
+                if let Some(message) = message_final_text(&value["message"]) {
+                    text.push_str(&message);
+                }
+            }
+            "assistant" => {
+                for piece in extract_pieces(&value) {
+                    if let Piece::Text(part) = piece {
+                        text.push_str(&part);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    terminal.or_else(|| (!text.is_empty()).then_some(text))
+}
+
 /// Normalize streaming/JSONL/text output from any harness into one coherent
 /// Morpheus presentation: final assistant prose, with tool activity compressed
 /// to `· tool …` lines.
@@ -890,6 +934,9 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
         return String::new();
     }
 
+    // A plain Markdown response can contain JSON records that are data,
+    // not transport envelopes. Preserve every line inside a plan fence.
+    let mut plan_fence: Option<(char, usize)> = None;
     let mut saw_json = false;
     let mut blocks: Vec<String> = Vec::new();
     let mut stream = String::new();
@@ -900,6 +947,20 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
         if trimmed.is_empty() {
             continue;
         }
+        if let Some((ch, width)) = plan_fence {
+            if trimmed.len() >= width && trimmed.chars().all(|c| c == ch) {
+                plan_fence = None;
+            }
+            push_block(&mut blocks, line.to_owned());
+            continue;
+        }
+        if let Some(ch @ ('`' | '~')) = trimmed.chars().next() {
+            let info = trimmed.trim_start_matches(ch);
+            let width = trimmed.len() - info.len();
+            if width >= 3 && info.trim().eq_ignore_ascii_case("morpheus-plan") {
+                plan_fence = Some((ch, width));
+            }
+        }
         let parsed = if trimmed.starts_with('{') || trimmed.starts_with('[') {
             serde_json::from_str::<Value>(trimmed).ok()
         } else {
@@ -907,6 +968,15 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
         };
         match parsed {
             Some(value) => {
+                if (value.get("goal").is_some() && value.get("steps").is_some())
+                    || value
+                        .get("verdict")
+                        .is_some_and(|v| v == "PASS" || v == "NEEDS_FIX")
+                {
+                    let _ = flush_stream(&mut stream, &mut blocks);
+                    push_block(&mut blocks, trimmed.to_owned());
+                    continue;
+                }
                 saw_json = true;
                 for piece in extract_pieces(&value) {
                     match piece {
@@ -934,7 +1004,10 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
                             }
                             // A streaming harness often repeats the final answer
                             // in a `result` event; never print it twice.
-                            if !blocks.iter().any(|block| !block.starts_with("· ")) {
+                            if !blocks.iter().any(|block| !block.starts_with("· "))
+                                || (text.contains("morpheus-plan")
+                                    && !blocks.iter().any(|b| b.contains("morpheus-plan")))
+                            {
                                 push_block(&mut blocks, text);
                             }
                         }
@@ -1643,6 +1716,54 @@ mod tests {
         );
         assert!(rendered.contains("NAME"));
         assert!(rendered.contains("a     1"));
+    }
+
+    #[test]
+    fn native_artifact_excludes_tools_and_errors() {
+        let verdict = r#"{"verdict":"PASS","findings":[]}"#;
+        let tool = serde_json::json!({"type":"tool_result","text":verdict});
+        let result = serde_json::json!({"type":"result","result":verdict});
+        assert_eq!(
+            native_artifact(&format!("{tool}\n{result}")).as_deref(),
+            Some(verdict)
+        );
+        for raw in [
+            tool.to_string(),
+            format!("prose\n{result}"),
+            format!("{result}\n{result}"),
+            serde_json::json!({"type":"result","is_error":true,"result":verdict}).to_string(),
+        ] {
+            assert!(native_artifact(&raw).is_none());
+        }
+    }
+
+    #[test]
+    fn reviewer_json_is_data_not_an_event() {
+        let raw = r#"{"verdict":"PASS","findings":[]}"#;
+        assert_eq!(normalize_harness_output("pi", raw), raw);
+    }
+
+    #[test]
+    fn plan_json_survives_plain_and_enveloped_output() {
+        let plan = "```morpheus-plan\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s\",\"role\":\"implementer\",\"task\":\"t\"}]}\n```";
+        let progress =
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Inspecting"}]}}"#;
+        let final_event = serde_json::json!({"type":"result","result":plan});
+        for raw in [
+            plan.to_owned(),
+            format!("{progress}\n{plan}"),
+            format!("{progress}\n{final_event}"),
+            format!("{plan}\n{final_event}"),
+        ] {
+            let normalized = normalize_harness_output("claude", &raw);
+            assert!(
+                matches!(
+                    morpheus_runtime::plan::extract_plan(&normalized),
+                    morpheus_runtime::plan::PlanParse::Found(_)
+                ),
+                "{normalized}"
+            );
+        }
     }
 
     #[test]

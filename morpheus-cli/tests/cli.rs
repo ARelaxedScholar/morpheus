@@ -1456,15 +1456,8 @@ fn external_orchestrator_runs_a_valid_plan_and_synthesizes() {
     // (claude). The reviewer child therefore reaches the fake reasonix, not a
     // real claude install.
     assert!(run(&dir, &["trust"]).status.success());
-    // Keep the reviewer profile on `claude` (the team roster must override it
-    // to `reasonix`), but disable the barricade: the fake reviewer emits the
-    // verdict JSON as its result, and barricade inspects raw CLI stdout.
-    let reviewer_profile = dir.join("profiles").join("reviewer.toml");
-    let profile = std::fs::read_to_string(&reviewer_profile)
-        .unwrap()
-        .replace("barricade = true", "barricade = false");
-    assert!(!profile.contains("barricade = true"));
-    std::fs::write(&reviewer_profile, profile).unwrap();
+    // The default reviewer must validate the verdict inside the native
+    // transport envelope with its artifact policy still enabled.
     std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
     std::fs::write(
         dir.join(".morpheus").join("team.toml"),

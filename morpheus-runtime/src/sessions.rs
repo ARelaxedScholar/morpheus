@@ -227,6 +227,8 @@ pub fn append_morpheus_transcript_turn_rich(
 /// One session the user can resume, from Morpheus or a foreign harness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumableSession {
+    #[serde(default)]
+    pub is_child: bool,
     pub id: String,
     pub source: SessionSource,
     pub source_label: String,
@@ -241,7 +243,25 @@ pub struct ResumableSession {
     pub turns: usize,
 }
 
+fn transcript_for_log(path: &Path) -> Option<PathBuf> {
+    Some(
+        path.parent()?
+            .parent()?
+            .join("transcripts")
+            .join(path.file_name()?),
+    )
+}
+
 impl ResumableSession {
+    pub fn search_path(&self) -> PathBuf {
+        if self.source == SessionSource::MorpheusTab {
+            if let Some(path) = transcript_for_log(&self.path) {
+                return path;
+            }
+        }
+        self.path.clone()
+    }
+
     /// Stable label such as `morpheus/main` or `claude/abc123`.
     pub fn full_label(&self) -> String {
         format!("{}/{}", self.source.prefix(), self.source_label)
@@ -372,12 +392,18 @@ impl SessionCandidate {
     fn into_resumable(self) -> Option<ResumableSession> {
         let scan = scan_session_head(&self.path, &self.source)?;
         let (title, turns, excerpt) = match self.source {
-            SessionSource::MorpheusTab => (
-                scan.morpheus_preview
-                    .unwrap_or_else(|| "no ledger rows yet".to_string()),
-                scan.rows,
-                String::new(),
-            ),
+            SessionSource::MorpheusTab => {
+                let excerpt = transcript_for_log(&self.path)
+                    .and_then(|path| scan_session_tail(&path, &self.source))
+                    .unwrap_or_default();
+                let title = if excerpt.is_empty() {
+                    scan.morpheus_preview
+                        .unwrap_or_else(|| "no ledger rows yet".to_string())
+                } else {
+                    truncate_chars(&excerpt, MAX_TITLE_CHARS)
+                };
+                (title, scan.rows, excerpt)
+            }
             _ => {
                 let excerpt = scan_session_tail(&self.path, &self.source).unwrap_or_default();
                 let title = if scan.first_user.is_none() && scan.last_user.is_none() {
@@ -391,7 +417,21 @@ impl SessionCandidate {
                 (title, scan.user_turns, excerpt)
             }
         };
+        // Older dispatches used <tab>-<role> with no explicit lineage.
+        let is_child = scan.child
+            || match self.source {
+                SessionSource::MorpheusTab => {
+                    self.label.ends_with("-implementer") || self.label.ends_with("-reviewer")
+                }
+                SessionSource::Claude => self
+                    .path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == "subagents"),
+                _ => false,
+            };
         Some(ResumableSession {
+            is_child,
             id: self.label.clone(),
             source: self.source,
             source_label: self.label,
@@ -473,7 +513,11 @@ fn collect_morpheus_candidates(
             continue;
         }
         candidates.push(SessionCandidate {
-            updated_unix_ms,
+            updated_unix_ms: updated_unix_ms.max(
+                transcript_for_log(&path)
+                    .and_then(|p| file_if_regular_mtime_ms(&p))
+                    .unwrap_or_default(),
+            ),
             path,
             source: SessionSource::MorpheusTab,
             label: tab,
@@ -685,6 +729,7 @@ fn file_mtime_ms(path: &Path) -> u64 {
 
 #[derive(Default)]
 struct HeadScan {
+    child: bool,
     rows: usize,
     user_turns: usize,
     first_user: Option<String>,
@@ -710,6 +755,19 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
             break;
         }
         let raw_line = record.trim_ascii();
+        // Codex embeds instructions in session_meta. It often exceeds the
+        // ordinary preview record limit even for a brand new session.
+        if scan.rows == 0
+            && *source == SessionSource::Codex
+            && raw_line.len() as u64 > HEAD_MAX_RECORD_BYTES
+        {
+            if let Ok(value) = serde_json::from_slice::<Value>(raw_line) {
+                scan.child |= value["type"] == "session_meta"
+                    && value
+                        .pointer("/payload/source/subagent")
+                        .is_some_and(|v| !v.is_null());
+            }
+        }
         if raw_line.is_empty() {
             continue;
         }
@@ -729,6 +787,18 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
             continue;
         };
         scan.rows += 1;
+        if scan.rows == 1 {
+            scan.child |= match source {
+                SessionSource::Codex => {
+                    value["type"] == "session_meta"
+                        && value
+                            .pointer("/payload/source/subagent")
+                            .is_some_and(|v| !v.is_null())
+                }
+                SessionSource::Claude => value["isSidechain"] == true,
+                _ => false,
+            };
+        }
         match source {
             SessionSource::MorpheusTab => {
                 let preview = preview_morpheus_row(&value);
@@ -746,6 +816,9 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
                 }
                 scan.user_turns += 1;
                 if scan.first_user.is_none() {
+                    scan.child |= text
+                        .contains("[MORPHEUS IMPLEMENTER]\nYou are the Morpheus implementer.")
+                        || text.contains("[MORPHEUS REVIEWER]\nYou are the Morpheus reviewer.");
                     scan.first_user = Some(text.to_string());
                 }
                 scan.last_user = Some(text.to_string());
@@ -794,9 +867,6 @@ pub fn session_contains(path: &Path, needle: &str, max_bytes: u64) -> bool {
 /// The head gives a session its title; the tail is what makes `/resume`
 /// findable by what was said. Neither needs a full-file read.
 fn scan_session_tail(path: &Path, source: &SessionSource) -> Option<String> {
-    if *source == SessionSource::MorpheusTab {
-        return None;
-    }
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let start = len.saturating_sub(TAIL_PREVIEW_BYTES);
@@ -842,7 +912,9 @@ fn scan_session_tail(path: &Path, source: &SessionSource) -> Option<String> {
 /// Pull verbatim user text out of each harness's JSONL dialect.
 fn user_text(value: &Value, source: &SessionSource) -> Option<String> {
     match source {
-        SessionSource::MorpheusTab => None,
+        SessionSource::MorpheusTab => (value["role"] == "user")
+            .then(|| value["text"].as_str().map(str::to_owned))
+            .flatten(),
         SessionSource::Pi => {
             if value.get("type").and_then(Value::as_str) != Some("message") {
                 return None;
@@ -1063,13 +1135,7 @@ pub fn extract_conversation_replay(
     source: SessionSource,
 ) -> Result<ConversationReplay> {
     if source == SessionSource::MorpheusTab {
-        let transcript_path = path
-            .parent()
-            .and_then(|logs_dir| logs_dir.parent())
-            .and_then(|state_dir| {
-                path.file_name()
-                    .map(|name| state_dir.join("transcripts").join(name))
-            });
+        let transcript_path = transcript_for_log(path);
         let Some(transcript_path) = transcript_path.filter(|p| p.is_file()) else {
             return Ok(ConversationReplay {
                 messages: Vec::new(),
@@ -2326,6 +2392,37 @@ fn verbatim_messages(path: &Path, source: SessionSource) -> Vec<HandoffMessage> 
 mod tests {
     use super::*;
     use crate::engine::MorpheusEngine;
+
+    #[test]
+    fn indexes_visual_transcripts_and_classifies_children() {
+        let root = crate::test_support::temp_dir("child-sessions");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        for tab in ["main", "main-reviewer"] {
+            std::fs::write(root.join(format!("logs/host-{tab}.jsonl")), "{}\n").unwrap();
+        }
+        append_morpheus_transcript_turn(
+            &root,
+            "host",
+            "main",
+            PreviewRole::User,
+            None,
+            "design scheduler",
+        )
+        .unwrap();
+        let codex = root.join(".codex/sessions");
+        std::fs::create_dir_all(&codex).unwrap();
+        let meta = serde_json::json!({"type":"session_meta", "payload":{"instructions":"x".repeat(10000), "source":{"subagent":{"thread_spawn":{}}}}});
+        std::fs::write(codex.join("worker.jsonl"), meta.to_string()).unwrap();
+        let rows = discover_resumable_sessions_in(&root, "host", &root);
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(row.is_child, row.id != "main");
+            if row.id == "main" {
+                assert!(row.title.contains("scheduler"));
+                assert!(session_contains(&row.search_path(), "scheduler", 4096));
+            }
+        }
+    }
 
     #[test]
     fn discovers_morpheus_tabs_in_temp_workspace() {

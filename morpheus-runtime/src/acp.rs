@@ -218,6 +218,31 @@ pub fn run_acp_prompt_with_hook(
     permission: PermissionPosture,
     on_turn_accepted: Option<&dyn Fn()>,
 ) -> Result<AcpRunResult> {
+    run_acp_prompt_streaming(
+        program,
+        args,
+        cwd,
+        prompt,
+        request_id,
+        metrics,
+        permission,
+        on_turn_accepted,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_acp_prompt_streaming(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    prompt: &str,
+    request_id: &str,
+    metrics: ShapedMetrics,
+    permission: PermissionPosture,
+    on_turn_accepted: Option<&dyn Fn()>,
+    mut emit: impl FnMut(&str),
+) -> Result<AcpRunResult> {
     let mut guard = ChildGuard::spawn(program, args, cwd)?;
     let child = guard
         .child_mut()
@@ -283,7 +308,30 @@ pub fn run_acp_prompt_with_hook(
     if let Some(hook) = on_turn_accepted {
         hook();
     }
-    let prompt_response = wire.expect_response(SESSION_PROMPT_ID, "session/prompt")?;
+    // Forward updates while the one-shot child is alive. Keep the final
+    // assistant text separate from the transport events used by the monitor.
+    let mut active = HashMap::new();
+    let prompt_response = wire.expect_response_streaming(SESSION_PROMPT_ID, "session/prompt", |params| {
+        if let Some(update) = params.get("update") {
+            let kind = update["sessionUpdate"].as_str();
+            if matches!(kind, Some("tool_call" | "tool_call_update")) {
+                let id = tool_call_id(update, params);
+                let name = tool_field(update, params, "name").or_else(|| tool_field(update, params, "kind")).unwrap_or_else(|| "tool".into());
+                if kind == Some("tool_call") {
+                    if let Some(key) = &id { active.insert(key.clone(), name.clone()); }
+                    emit(&json!({"type":"tool_execution_start","name":name,"title":tool_field(update, params, "title")}).to_string());
+                }
+                if let Some(ok) = tool_terminal_status(update) {
+                    let name = id.and_then(|key| active.remove(&key)).unwrap_or(name);
+                    emit(&json!({"type":"tool_execution_end","name":name,"is_error":!ok}).to_string());
+                }
+                return;
+            }
+        }
+        if let Some(text) = extract_update_text(params) {
+            emit(&json!({"type":"delta","text":text}).to_string());
+        }
+    })?;
 
     // Most ACP agents stream every token as `session/update`; a few return the
     // final text only in the response. Prefer what was streamed, then fall
@@ -291,6 +339,7 @@ pub fn run_acp_prompt_with_hook(
     if wire.text.is_empty() {
         if let Some(result) = prompt_response.get("result") {
             if let Some(text) = extract_final_text(result) {
+                emit(&json!({"type":"delta","text":text}).to_string());
                 wire.text = text;
             }
         }
@@ -1391,6 +1440,15 @@ impl Wire {
     /// Read until the response whose `id` matches, answering any server-to-
     /// client request (permission prompts in particular) on the way.
     fn expect_response(&mut self, id: u64, method: &str) -> Result<Value> {
+        self.expect_response_streaming(id, method, |_| {})
+    }
+
+    fn expect_response_streaming(
+        &mut self,
+        id: u64,
+        method: &str,
+        mut notify: impl FnMut(&Value),
+    ) -> Result<Value> {
         loop {
             let event = self.next_event()?.ok_or_else(|| {
                 RuntimeError::Adapter(format!(
@@ -1418,6 +1476,11 @@ impl Wire {
             if event.get("id").is_some() {
                 self.answer_server_request(&event, method_name)?;
             } else {
+                if method_name == "session/update" {
+                    if let Some(params) = event.get("params") {
+                        notify(params);
+                    }
+                }
                 self.collect_notification(method_name, &event);
             }
         }
@@ -2051,7 +2114,8 @@ for raw in sys.stdin:
     fn acp_client_streams_and_answers_permission_requests() {
         let dir = crate::test_support::temp_dir("acp-mock");
         let script = write_mock_acp(&dir);
-        let result = run_acp_prompt(
+        let mut chunks = Vec::new();
+        let result = run_acp_prompt_streaming(
             script.to_str().unwrap(),
             &[],
             &dir,
@@ -2059,9 +2123,13 @@ for raw in sys.stdin:
             "req_acp_mock",
             metrics(),
             PermissionPosture::Ask,
+            None,
+            |line| chunks.push(serde_json::from_str::<Value>(line).unwrap()),
         )
         .unwrap();
 
+        let streamed: String = chunks.iter().filter_map(|v| v["text"].as_str()).collect();
+        assert_eq!(streamed, "Hello, world!");
         assert_eq!(result.request_id, "req_acp_mock");
         assert_eq!(result.session_id, "sess_mock");
         assert_eq!(result.text, "Hello, world!");

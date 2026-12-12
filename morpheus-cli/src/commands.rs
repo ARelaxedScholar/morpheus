@@ -2457,6 +2457,12 @@ fn plan_dispatch_config_for(
     }
 }
 
+fn emit_child_event(event: morpheus_runtime::tools::DispatchEvent) {
+    if let Ok(line) = serde_json::to_string(&event) {
+        let _ = writeln!(std::io::stderr().lock(), "MORPHEUS_EVENT {line}");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_builtin(
     app: &App,
@@ -2527,7 +2533,28 @@ fn run_builtin(
 
     let provider = provider_for(&config)?;
     let start_seq = engine.ledger().last_row()?.map(|row| row.seq).unwrap_or(0);
+    let monitor = if app.json && std::env::var("MORPHEUS_LIVE_CHILD").as_deref() == Ok("1") {
+        use std::io::BufRead;
+        let mailbox = Arc::new(std::sync::Mutex::new(Vec::new()));
+        request = request.with_steer(Arc::clone(&mailbox));
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                if let Ok(messages) = serde_json::from_str::<Vec<String>>(&line) {
+                    if let Ok(mut pending) = mailbox.lock() {
+                        pending.extend(messages);
+                    }
+                }
+            }
+        });
+        Some(morpheus_runtime::builtin_loop::MonitorSink::new(
+            Arc::new(emit_child_event),
+            String::new(),
+        ))
+    } else {
+        None
+    };
     let mut sink = BuiltinCliSink {
+        monitor,
         app,
         enabled: !app.json,
         turns: 0,
@@ -2641,6 +2668,7 @@ fn render_builtin_error(
 /// machine-readable document, while still accumulating partial telemetry so
 /// errors never lose turn or token accounting.
 struct BuiltinCliSink<'a> {
+    monitor: Option<morpheus_runtime::builtin_loop::MonitorSink>,
     app: &'a App,
     enabled: bool,
     turns: u64,
@@ -2651,6 +2679,9 @@ struct BuiltinCliSink<'a> {
 
 impl EventSink for BuiltinCliSink<'_> {
     fn emit(&mut self, event: &BuiltinEvent) {
+        if let Some(sink) = &mut self.monitor {
+            sink.emit(event);
+        }
         match event {
             BuiltinEvent::AssistantText {
                 turn,
@@ -3073,13 +3104,24 @@ fn run_live(
     }
 
     let started = Instant::now();
-    let result = match engine.run_native_cli(
+    let monitored = app.json && std::env::var("MORPHEUS_LIVE_CHILD").as_deref() == Ok("1");
+    if monitored {
+        emit_child_event(morpheus_runtime::tools::DispatchEvent::Connected { id: String::new() });
+    }
+    let mut normalizer = theme::StreamNormalizer::new();
+    let result = match engine.run_native_cli_streaming(
         ctx,
         grant,
         &ctx.harness,
         &spec.prompt,
         allowed_tools,
         engine.workspace(),
+        None,
+        |line| {
+            if monitored {
+                crate::tui::monitor_cli_line(&mut normalizer, line, emit_child_event);
+            }
+        },
     ) {
         Ok(result) => result,
         Err(error) => return refuse_run(app, engine, ctx, error),
@@ -3131,7 +3173,8 @@ fn emit_native_turn(
     let stats = theme::parse_run_stats(&result.stdout);
 
     let (mut output, barricade) = if profile.barricade {
-        match engine.check_artifact(&spec.role, &result.stdout) {
+        let artifact = theme::native_artifact(&result.stdout);
+        match engine.check_artifact(&spec.role, artifact.as_deref().unwrap_or(&result.stdout)) {
             Ok(value) => (
                 serde_json::to_string_pretty(&value)?,
                 Some(json!({"enforced": true, "accepted": true})),

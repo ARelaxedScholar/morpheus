@@ -134,14 +134,23 @@ impl EventSink for NoopSink {
 /// Forwards a delegated in-process child's live events to the operator's
 /// sub-agent monitor. Tool arguments are already model output; the summary is
 /// clamped so a huge call cannot blow the monitor's memory.
-struct MonitorSink {
+pub struct MonitorSink {
     monitor: DispatchMonitor,
     id: String,
+}
+
+impl MonitorSink {
+    pub fn new(monitor: DispatchMonitor, id: String) -> Self {
+        Self { monitor, id }
+    }
 }
 
 impl EventSink for MonitorSink {
     fn emit(&mut self, event: &BuiltinEvent) {
         match event {
+            BuiltinEvent::TurnStarted { .. } => (self.monitor)(DispatchEvent::Connected {
+                id: self.id.clone(),
+            }),
             BuiltinEvent::ToolCall {
                 tool, arguments, ..
             } => (self.monitor)(DispatchEvent::Tool {

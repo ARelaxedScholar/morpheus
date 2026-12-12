@@ -481,6 +481,8 @@ struct AgentTool {
 
 #[derive(Debug, Clone)]
 struct AgentView {
+    connected: bool,
+    last_output: Option<Instant>,
     id: String,
     role: String,
     harness: String,
@@ -494,6 +496,23 @@ struct AgentView {
 }
 
 impl AgentView {
+    fn activity(&self) -> String {
+        match self.state {
+            AgentRunState::Running { started } => match self.last_output {
+                Some(when) => format!("last text or tool event {}s ago", when.elapsed().as_secs()),
+                None if self.connected => format!(
+                    "worker connected · no text or tools yet · {}s elapsed",
+                    started.elapsed().as_secs()
+                ),
+                None => format!(
+                    "waiting for worker signal · {}s elapsed",
+                    started.elapsed().as_secs()
+                ),
+            },
+            _ => self.state.label(),
+        }
+    }
+
     fn new(id: impl Into<String>, role: impl Into<String>, task: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -502,6 +521,8 @@ impl AgentView {
             model: String::new(),
             task: task.into(),
             state: AgentRunState::Pending,
+            connected: false,
+            last_output: None,
             output: String::new(),
             tools: Vec::new(),
             steers: Vec::new(),
@@ -626,6 +647,11 @@ impl AgentsPane {
 
     fn apply(&mut self, event: DispatchEvent) {
         match event {
+            DispatchEvent::Connected { id } => {
+                if let Some(agent) = self.agents.iter_mut().find(|a| a.id == id) {
+                    agent.connected = true;
+                }
+            }
             DispatchEvent::Started {
                 id,
                 role,
@@ -642,6 +668,8 @@ impl AgentsPane {
                 agent.task = task;
                 agent.runs = agent.runs.saturating_add(1);
                 agent.output.clear();
+                agent.connected = false;
+                agent.last_output = None;
                 agent.tools.clear();
                 agent.state = AgentRunState::Running {
                     started: Instant::now(),
@@ -668,6 +696,7 @@ impl AgentsPane {
                 ) {
                     return;
                 }
+                agent.last_output = Some(Instant::now());
                 match is_error {
                     None => agent.tools.push(AgentTool {
                         tool,
@@ -686,6 +715,10 @@ impl AgentsPane {
                         {
                             pill.running = false;
                             pill.is_error = is_error;
+                            if !summary.is_empty() && pill.summary != summary {
+                                pill.summary.push_str(" → ");
+                                pill.summary.push_str(&summary);
+                            }
                             pill.duration_ms = pill
                                 .started_at
                                 .map(|started| started.elapsed().as_millis() as u64);
@@ -714,6 +747,7 @@ impl AgentsPane {
                 ) {
                     return;
                 }
+                agent.last_output = Some(Instant::now());
                 agent.output.push_str(&text);
                 clamp_agent_output(&mut agent.output);
             }
@@ -1880,7 +1914,9 @@ impl SessionIndex {
     }
 
     fn spawn_scan(&mut self, workspace_dir: &std::path::Path, host: &str, seed_from_disk: bool) {
-        let cache_path = workspace_dir.join(".morpheus").join("sessions_cache.json");
+        let cache_path = workspace_dir
+            .join(".morpheus")
+            .join("sessions_cache_v2.json");
         let (tx, rx) = mpsc::channel();
         let dir = workspace_dir.to_path_buf();
         let host = host.to_string();
@@ -2097,8 +2133,10 @@ impl ResumePicker {
     fn ensure_deep_search(&mut self, all: &[ResumableSession]) {
         let query = self.query.trim().to_lowercase();
         if query.chars().count() < MIN_DEEP_QUERY_CHARS {
-            if self.deep_rx.is_some() {
+            if !self.deep_query.is_empty() {
                 self.stop_deep_search();
+                self.deep_hits.clear();
+                self.deep_version = self.deep_version.wrapping_add(1);
             }
             return;
         }
@@ -2108,33 +2146,31 @@ impl ResumePicker {
         // Extending a finished query can only narrow the result set, so rescan
         // just the previous hits. Typing past the third character then costs
         // nothing instead of re-reading the whole store per keystroke.
-        let narrowed: Option<Vec<PathBuf>> = (self.deep_complete
+        let narrow = self.deep_complete
             && !self.deep_query.is_empty()
-            && query.starts_with(self.deep_query.as_str()))
-        .then(|| self.deep_hits.iter().cloned().collect());
+            && query.starts_with(&self.deep_query);
+        let paths: Vec<_> = all
+            .iter()
+            .filter(|s| !narrow || self.deep_hits.contains(&s.path))
+            .map(|s| (s.path.clone(), s.search_path()))
+            .collect();
         self.stop_deep_search();
         self.deep_query = query.clone();
         self.deep_hits.clear();
         self.deep_complete = false;
         self.deep_version = self.deep_version.wrapping_add(1);
-        let paths: Vec<PathBuf> = match narrowed {
-            Some(narrowed) => narrowed,
-            None => all
-                .iter()
-                .filter(|session| session.source != SessionSource::MorpheusTab)
-                .map(|session| session.path.clone())
-                .collect(),
-        };
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         self.deep_stop = Some(Arc::clone(&stop));
         self.deep_rx = Some(rx);
         std::thread::spawn(move || {
-            for path in paths {
+            for (path, search_path) in paths {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                if session_contains(&path, &query, DEEP_SCAN_MAX_BYTES) && tx.send(path).is_err() {
+                if session_contains(&search_path, &query, DEEP_SCAN_MAX_BYTES)
+                    && tx.send(path).is_err()
+                {
                     return;
                 }
             }
@@ -2203,6 +2239,7 @@ impl ResumePicker {
                 self.cached_indices = all
                     .iter()
                     .enumerate()
+                    .filter(|(_, s)| !s.is_child)
                     .filter(|(_, s)| src_filter.is_none_or(|f| &s.source == f))
                     .map(|(i, _)| i)
                     .collect();
@@ -2214,7 +2251,7 @@ impl ResumePicker {
                     .filter_map(|(i, s)| self.match_score(q, s).map(|score| (score, i)))
                     .collect();
                 // Stable sort keeps newest-first order inside each score band.
-                scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+                scored.sort_by_key(|a| (all[a.1].is_child, std::cmp::Reverse(a.0)));
                 self.cached_indices = scored.into_iter().map(|(_, i)| i).collect();
             }
             self.cached_key = Some((
@@ -2349,6 +2386,7 @@ impl ResumePicker {
         let q = self.query.trim();
         let mut scored: Vec<(i32, &'a ResumableSession)> = all
             .iter()
+            .filter(|s| !s.is_child || !q.is_empty())
             .filter(|s| src_filter.is_none_or(|f| &s.source == f))
             .filter_map(|s| {
                 if q.is_empty() {
@@ -2359,7 +2397,7 @@ impl ResumePicker {
             })
             .collect();
         if !q.is_empty() {
-            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+            scored.sort_by_key(|a| (a.1.is_child, std::cmp::Reverse(a.0)));
         }
         scored.into_iter().map(|(_, s)| s).collect()
     }
@@ -10141,6 +10179,7 @@ impl TuiState {
             .join("logs")
             .join(format!("{}-{}.jsonl", self.host, self.tab));
         let session = ResumableSession {
+            is_child: false,
             id: self.tab.clone(),
             source: SessionSource::MorpheusTab,
             source_label: self.tab.clone(),
@@ -10966,7 +11005,7 @@ impl TuiState {
         // Stay AwaitingPlan while executing: the next assistant reply we accept
         // is the synthesis turn, which flips to Synthesizing on PlanDone.
         self.plan_mode = PlanMode::AwaitingPlan;
-        self.live_status = Some(format!("executing plan (0/{steps})…"));
+        self.live_status = Some(format!("plan 0/{steps} · Alt+A monitor"));
         // A plan runs as a real worker: Ctrl+C / force-send must reach it.
         self.next_turn_id = self.next_turn_id.wrapping_add(1);
         let turn = TurnToken::new(self.next_turn_id);
@@ -10990,7 +11029,7 @@ impl TuiState {
                 let progress_tx = tx.clone();
                 let progress = move |dispatched: usize, total: usize| {
                     let _ = progress_tx.send(WorkerMsg::Status(format!(
-                        "executing plan {}/{}…",
+                        "plan {}/{} · Alt+A monitor",
                         dispatched.min(total),
                         total
                     )));
@@ -12319,12 +12358,23 @@ pub fn run(
         if let Some(picker) = state.resume_picker.as_mut() {
             // Raw-text search runs on its own thread; keep polling it here so a
             // late hit reaches the screen even when the picker is idle.
-            picker.ensure_deep_search(&state.session_index.sessions);
+            if !state.session_index.scanning {
+                picker.ensure_deep_search(&state.session_index.sessions);
+            }
             if picker.poll_deep_search() {
                 dirty = true;
             }
         }
+        let was_scanning = state.session_index.scanning;
         let index_changed = state.session_index.poll(picker_open);
+        if was_scanning && !state.session_index.scanning {
+            if let Some(picker) = state.resume_picker.as_mut() {
+                picker.stop_deep_search();
+                picker.deep_hits.clear();
+                picker.deep_version = picker.deep_version.wrapping_add(1);
+                dirty = true;
+            }
+        }
         if !state.session_index.scanning && state.session_index.pending_refresh {
             state.session_index.refresh(&state.state_dir, &state.host);
         }
@@ -17369,6 +17419,37 @@ fn extract_cli_live_events(line: &str) -> Vec<WorkerMsg> {
     extract_cli_live_events_val(&val)
 }
 
+pub(crate) fn monitor_cli_line(
+    normalizer: &mut theme::StreamNormalizer,
+    line: &str,
+    mut emit: impl FnMut(DispatchEvent),
+) {
+    let text = if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+        for event in extract_cli_live_events_val(&value) {
+            let (tool, summary, is_error) = match event {
+                WorkerMsg::ToolStart { tool, summary } => (tool, summary, None),
+                WorkerMsg::ToolEnd { tool, is_error } => (tool, String::new(), Some(is_error)),
+                _ => continue,
+            };
+            emit(DispatchEvent::Tool {
+                id: String::new(),
+                tool,
+                summary,
+                is_error,
+            });
+        }
+        normalizer.push_value(&value)
+    } else {
+        normalizer.push_plain_line(line)
+    };
+    if let Some(text) = text {
+        emit(DispatchEvent::Text {
+            id: String::new(),
+            text,
+        });
+    }
+}
+
 fn extract_cli_live_events_val(val: &serde_json::Value) -> Vec<WorkerMsg> {
     let mut out = Vec::new();
     let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -20842,7 +20923,11 @@ fn draw_resume_picker(
                 SessionSource::Reasonix => p.code_fg,
                 SessionSource::Qwen => p.code_fg,
             };
-            let label = item.full_label();
+            let label = if item.is_child {
+                format!("child · {}", item.full_label())
+            } else {
+                item.full_label()
+            };
             let short_label = if label.chars().count() > 28 {
                 let mut s: String = label.chars().take(27).collect();
                 s.push('…');
@@ -22142,7 +22227,7 @@ fn draw_agents_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &Tui
 
     // Output: logical-line scrolling with follow mode.
     let output_rows = chunks[4].height.saturating_sub(1) as usize;
-    let mut lines: Vec<String> = vec!["output".to_string()];
+    let mut lines = vec![format!("output · {}", agent.activity())];
     let body: Vec<&str> = agent.output.lines().collect();
     let start = if pane.follow {
         body.len().saturating_sub(output_rows)
@@ -22150,7 +22235,17 @@ fn draw_agents_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &Tui
         pane.scroll.min(body.len())
     };
     if body.is_empty() {
-        lines.push("(waiting for output…)".to_string());
+        lines.push(
+            match agent.state {
+                AgentRunState::Pending => "Waiting for dispatch.",
+                AgentRunState::Running { .. } if agent.connected => {
+                    "No assistant text yet. The harness may be buffering output."
+                }
+                AgentRunState::Running { .. } => "Dispatch requested. Worker startup unconfirmed.",
+                _ => "No assistant text recorded.",
+            }
+            .into(),
+        );
     } else {
         lines.extend(
             body.iter()
@@ -22198,7 +22293,13 @@ fn draw_agents_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &Tui
     } else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "i steer this child · steers land at the next boundary or dispatch",
+                if agent.harness.is_empty() {
+                    "i steer · queued for dispatch"
+                } else if is_builtin_harness(&agent.harness) {
+                    "i steer · next tool boundary"
+                } else {
+                    "i queue for next dispatch only · cannot interrupt this external run"
+                },
                 Style::default().fg(p.muted).bg(p.surface),
             ))),
             chunks[5],

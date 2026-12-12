@@ -309,22 +309,48 @@ fn fenced_blocks(text: &str) -> Vec<FencedBlock> {
 
 /// Find and parse exactly one `morpheus-plan` fenced block.
 ///
-/// Prose outside the fence is ignored. Zero blocks is [`PlanParse::Absent`],
+/// Prose outside the fence is ignored. Unmarked plan JSON requests repair,
 /// more than one is malformed, and a body that is not one strict JSON
 /// `TeamPlan` is malformed.
 pub fn extract_plan(text: &str) -> PlanParse {
-    let blocks: Vec<FencedBlock> = fenced_blocks(text)
-        .into_iter()
-        .filter(|block| block.info.eq_ignore_ascii_case("morpheus-plan"))
-        .collect();
-    match blocks.len() {
-        0 => PlanParse::Absent,
-        1 => match barricade::parse_structured(&blocks[0].body) {
-            Some(value) => match serde_json::from_value::<TeamPlan>(value) {
-                Ok(plan) => PlanParse::Found(plan),
-                Err(error) => PlanParse::Malformed(short_json_error(&error)),
-            },
-            None => PlanParse::Malformed("plan block is not valid JSON".to_string()),
+    let blocks = fenced_blocks(text);
+    let mut plans = blocks
+        .iter()
+        .filter(|block| block.info.eq_ignore_ascii_case("morpheus-plan"));
+    match (plans.next(), plans.next()) {
+        (None, _) => {
+            // Never execute unmarked examples. A standalone plan-shaped answer
+            // should enter the bounded repair path instead of ending the turn.
+            let raw = text.trim();
+            let candidate = match blocks.as_slice() {
+                [block]
+                    if (block.info.is_empty() || block.info.eq_ignore_ascii_case("json"))
+                        && opening_fence(raw).is_some() =>
+                {
+                    block.body.trim()
+                }
+                [] => raw,
+                _ => return PlanParse::Absent,
+            };
+            if candidate.starts_with('{')
+                && candidate.contains("\"goal\"")
+                && candidate.contains("\"steps\"")
+                && barricade::parse_structured(candidate)
+                    .is_some_and(|v| v.get("goal").is_some() && v.get("steps").is_some())
+            {
+                PlanParse::Malformed("missing morpheus-plan fence around plan JSON".into())
+            } else {
+                PlanParse::Absent
+            }
+        }
+        (Some(block), None) => match serde_json::from_str::<TeamPlan>(&block.body) {
+            Ok(plan) => PlanParse::Found(plan),
+            Err(error) if error.is_syntax() || error.is_eof() => PlanParse::Malformed(format!(
+                "plan block is not valid JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            )),
+            Err(error) => PlanParse::Malformed(short_json_error(&error)),
         },
         _ => PlanParse::Malformed("multiple morpheus-plan blocks".to_string()),
     }
@@ -2612,6 +2638,15 @@ mod tests {
     #[test]
     fn extract_returns_absent_without_a_block() {
         assert_eq!(parse("no plan here"), PlanParse::Absent);
+    }
+
+    #[test]
+    fn unmarked_plans_request_repair_without_execution() {
+        let raw = r#"{"goal":"g","steps":[]}"#;
+        for candidate in [raw.to_owned(), format!("```json\n{raw}\n```")] {
+            assert!(matches!(parse(&candidate), PlanParse::Malformed(_)));
+        }
+        assert_eq!(parse(r#"{"steps":[]}"#), PlanParse::Absent);
     }
 
     #[test]

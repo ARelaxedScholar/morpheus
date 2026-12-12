@@ -7,7 +7,7 @@
 //! front ends cannot drift.
 //!
 //! Execution deliberately uses one child `morpheus run` per step via
-//! [`morpheus_runtime::tools::run_dispatch_subprocess_cancellable`], so a
+//! [`morpheus_runtime::tools::run_monitored_dispatch`], so a
 //! cancel flag can kill the running child and stop the plan before the next
 //! dispatch. The built-in `dispatch` tool keeps its in-process fast path; plan
 //! execution does not borrow it.
@@ -20,9 +20,7 @@ use morpheus_runtime::plan::{
     PLAN_PROTOCOL_PROMPT,
 };
 use morpheus_runtime::team as team_config;
-use morpheus_runtime::tools::{
-    delegation_task, run_dispatch_subprocess_cancellable, DispatchEvent,
-};
+use morpheus_runtime::tools::{delegation_task, run_monitored_dispatch, DispatchEvent};
 use morpheus_runtime::{
     DispatchConfig, DispatchTarget, InProcessDispatchResult, NativeCliResult, PlanJournal, PlanRun,
     RuntimeError,
@@ -715,7 +713,7 @@ impl SubprocessPlanRunner {
             });
             let started = Instant::now();
             let started_at_unix_ms = morpheus_runtime::now_unix_ms();
-            let result = run_dispatch_subprocess_cancellable(
+            let result = run_monitored_dispatch(
                 &self.workspace,
                 &self.config,
                 role,
@@ -723,6 +721,7 @@ impl SubprocessPlanRunner {
                 &delegation_task(role, &task_for_attempt),
                 attempt_timeout_ms,
                 Some(self.cancel.as_ref()),
+                id,
             );
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if let Some(journal) = self.journal.as_ref() {

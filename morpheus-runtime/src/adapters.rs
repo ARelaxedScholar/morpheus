@@ -1924,7 +1924,7 @@ impl<'a> NativeCli<'a> {
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
-            let acp = crate::acp::run_acp_prompt_with_hook(
+            let acp = crate::acp::run_acp_prompt_streaming(
                 &program,
                 &args,
                 cwd,
@@ -1933,10 +1933,8 @@ impl<'a> NativeCli<'a> {
                 metrics,
                 ctx.permission,
                 on_started,
+                &mut on_stdout_line,
             )?;
-            for line in acp.text.lines() {
-                on_stdout_line(line);
-            }
             self.ledger.append(LedgerRow::response_observed(
                 ctx.request_id.clone(),
                 ctx.harness.clone(),

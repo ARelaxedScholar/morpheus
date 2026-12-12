@@ -783,7 +783,8 @@ pub fn shared_http_agent() -> ureq::Agent {
         .get_or_init(|| {
             ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(20))
-                .timeout(Duration::from_secs(180))
+                .timeout_read(Duration::from_secs(180))
+                .timeout_write(Duration::from_secs(180))
                 .max_idle_connections(32)
                 .max_idle_connections_per_host(8)
                 .build()

@@ -2725,6 +2725,7 @@ fn resume_picker_finds_a_session_by_what_was_said_inside_it() {
     .unwrap();
 
     let row = |path: &Path, label: &str| ResumableSession {
+        is_child: false,
         id: label.to_string(),
         source: SessionSource::Claude,
         source_label: label.to_string(),
@@ -2734,7 +2735,11 @@ fn resume_picker_finds_a_session_by_what_was_said_inside_it() {
         updated_unix_ms: 0,
         turns: 1,
     };
-    let sessions = vec![row(&matching, "a"), row(&other, "b")];
+    let mut sessions = vec![row(&matching, "a"), row(&other, "b")];
+    sessions[0].is_child = true;
+    let mut empty = ResumePicker::open(String::new());
+    assert_eq!(empty.filtered_indices_cached(&sessions, 0), &[1]);
+    assert_eq!(empty.filtered(&sessions), vec![&sessions[1]]);
 
     let mut picker = ResumePicker::open("kswapd".to_string());
     assert!(
@@ -3331,6 +3336,9 @@ fn agent_monitor_tracks_live_events_and_marks_unrun_steps_skipped() {
     });
     assert!(pane.agents[0].state.is_running());
     assert_eq!(pane.agents[0].runs, 1);
+    assert!(pane.agents[0].activity().contains("waiting for worker"));
+    pane.apply(DispatchEvent::Connected { id: "s1".into() });
+    assert!(pane.agents[0].activity().contains("worker connected"));
 
     pane.apply(DispatchEvent::Tool {
         id: "s1".into(),
@@ -3344,6 +3352,9 @@ fn agent_monitor_tracks_live_events_and_marks_unrun_steps_skipped() {
         summary: "src/lib.rs".into(),
         is_error: Some(false),
     });
+    assert!(pane.agents[0]
+        .activity()
+        .contains("last text or tool event"));
     assert_eq!(pane.agents[0].tools.len(), 1);
     assert!(!pane.agents[0].tools[0].running);
 

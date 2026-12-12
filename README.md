@@ -347,6 +347,17 @@ the directory's `/profile` pin, then `default`. Role definitions and plugins
 still come from `<workspace>/profiles/*.toml` and
 `<workspace>/.morpheus/plugins/`.
 
+### Finding conversations
+
+Open `/resume` to browse main conversations. Type a query to include matching
+child sessions below the main results. Child rows carry a `child` label.
+Morpheus recognizes its implementer and reviewer tab suffixes, delegation
+prompts, Claude sidechains and Codex subagent metadata. A manually named
+tab ending in `-implementer` or `-reviewer` also matches this convention.
+For queries of at least three characters, background search reads up to
+64 MiB per conversation, including Morpheus visual transcripts. Use `Tab`
+to filter by harness.
+
 ### Orchestrator plans
 
 Only the built-in `morpheus` harness has a real `dispatch` tool. An external
@@ -383,15 +394,21 @@ the previous plan stays pending. Nothing is dispatched until you decide:
 | `r` | Refuse; nothing is dispatched |
 | `Esc` | Close the pane (the plan stays pending); `r` refuses |
 
-Plan execution also feeds the sub-agent monitor. `Alt+A` opens it while a plan
-or a built-in orchestrator `dispatch` is running. Each child gets a tab with its
-role, task, live tool calls, streamed text where the harness exposes it, final
-output, and timing. `Tab`, `1–9`, or `h`/`l` switch tabs; `i` steers the
-selected child. An in-process child reads a steer at its next tool boundary; a
-one-shot plan subprocess picks queued steers up on its next dispatch (for
-example a reviewer repair round).
+Open **`Alt+A`** or **`/agents`** during execution to inspect the team.
+Use `Tab`, `1–9`, or `h`/`l` to switch children, `f` to follow output,
+and `Esc` to return to the conversation. Each tab shows the task, available
+tool activity and assistant output, status, and timing. A harness that buffers
+its output can stay quiet until it finishes.
 
-Plan steps have **no hard deadline by default**; a model may work for hours.
+Press `i`, type a correction, then press `Enter`. Built-in workers can read
+it at the next tool boundary, including during plan execution. External
+workers receive queued instructions only if the step runs again, for example
+during a repair round. A queued message may go unread if the worker finishes.
+
+Plan steps have **no hard deadline by default**. The built-in HTTP client
+allows 20 seconds to connect and 180 seconds per blocking read or write.
+A stream can continue beyond three minutes as long as it keeps delivering data.
+External providers and harnesses may impose their own limits.
 Optional `"timeout_ms"` is an explicit safety cap only (`0`/omitted =
 unbounded, max 86400000 ms), editable as `max (s)` (a safety cap, not a schedule) in the review pane. If
 an operator sets a cap and it fires, the step is retried once with a doubled
