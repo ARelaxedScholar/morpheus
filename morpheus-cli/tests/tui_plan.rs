@@ -21,7 +21,7 @@ fn install_fake_harnesses(ws: &TestWorkspace) -> std::path::PathBuf {
 case "$*" in
   *"[MORPHEUS REVIEWER]"*)
     n=$(cat '{rev}' 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > '{rev}'
-    printf '%s' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"num_turns":1,"result":"{{\\"verdict\\":\\"PASS\\",\\"findings\\":[]}}"}}'
+    printf '%s' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"num_turns":1,"result":"{{\"verdict\":\"PASS\",\"findings\":[]}}"}}'
     ;;
   *"[MORPHEUS IMPLEMENTER]"*)
     n=$(cat '{imp}' 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > '{imp}'
@@ -42,7 +42,7 @@ esac
     let plan = fixture_script("claude/plan_valid.jsonl", 0);
     let synthesis = fixture_script("claude/synthesis_ok.jsonl", 0);
     let claude = format!(
-        "#!/bin/sh\ncase \"$*\" in\n  *\"MORPHEUS PLAN RESULT\"*)\n{synthesis}\n    ;;\n  *)\n{plan}\n    ;;\nesac\n",
+        "#!/bin/sh\ncase \"$*\" in\n  *\"verdict=PASS\"*)\n{synthesis}\n    ;;\n  *)\n{plan}\n    ;;\nesac\n",
         synthesis = synthesis.trim_start_matches("#!/bin/sh\n"),
         plan = plan.trim_start_matches("#!/bin/sh\n")
     );
@@ -84,7 +84,7 @@ fn a_proposed_plan_is_reviewed_accepted_and_run_as_real_child_processes() {
             ("HOSTNAME", "testhost".to_string()),
         ],
     );
-    tui.wait_for_text("Enter orchestrate", START);
+    tui.wait_for_text("orchestrate a task", START);
 
     let typed_at = std::time::Instant::now();
     tui.write_text("delegate the fixture work").expect("type");
@@ -160,4 +160,65 @@ fn count_calls(path: &Path) -> usize {
     std::fs::read_to_string(path)
         .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
         .unwrap_or(0)
+}
+
+#[test]
+fn authorize_once_runs_two_incremental_actions_and_retains_monitor_tabs() {
+    let ws = TestWorkspace::new("incremental-tui");
+    ws.init();
+    ws.write_user_team("reasonix", Some("reasonix"));
+    let calls = install_fake_harnesses(&ws);
+    write_executable(
+        &ws.bin,
+        "claude",
+        r#"#!/bin/sh
+case "$*" in
+ *"verdict=PASS"*) reply='INCREMENTAL-COMPLETE' ;;
+ *"implemented the fixture"*) reply='{\"action\":\"delegate\",\"role\":\"reviewer\",\"task\":\"audit fixture\"}' ;;
+ *) reply='{\"action\":\"delegate\",\"role\":\"implementer\",\"task\":\"fix fixture\"}' ;;
+esac
+printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":12,"num_turns":1,"result":"%s"}\n' "$reply"
+"#,
+    );
+    let provider = FakeProvider::start(|_body, _index| {
+        vec![Chunk::text("unused"), Chunk::Finish("stop"), Chunk::Done]
+    });
+
+    let mut tui = ws.spawn_pane_with_env(
+        &[
+            "--role",
+            "orchestrator",
+            "--harness",
+            "claude",
+            "--provider",
+            "ollama",
+            "--base-url",
+            &provider.base_url(),
+        ],
+        44,
+        140,
+        &[
+            ("PATH", ws.path_env()),
+            ("OLLAMA_HOST", provider.base_url()),
+            ("HOSTNAME", "testhost".to_string()),
+        ],
+    );
+    tui.wait_for_text("orchestrate a task", START);
+
+    tui.write_text("fix and verify fixture").unwrap();
+    tui.enter().unwrap();
+    let wait = Duration::from_secs(8);
+    tui.wait_for_text("allow up to 4", wait);
+    assert!(!calls.exists());
+    tui.write_text("u").unwrap();
+    tui.wait_for_text("INCREMENTAL-COMPLETE", wait);
+    assert_eq!(std::fs::read_to_string(calls).unwrap().trim(), "1");
+    assert_eq!(
+        std::fs::read_to_string(ws.bin.join("rev.calls"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    tui.alt('a').unwrap();
+    tui.wait_for_text("2 total", wait);
 }

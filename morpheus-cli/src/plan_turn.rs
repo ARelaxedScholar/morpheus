@@ -1,7 +1,7 @@
 //! Shared plan-turn logic for the TUI and the headless CLI.
 //!
 //! An external-harness orchestrator has no `dispatch` tool, so it is asked to
-//! emit one `morpheus-plan` block. Everything in this module is pure or
+//! return one delegation or an explicit plan. Everything in this module is pure or
 //! transport-injected: the TUI and `morpheus run --role orchestrator` classify,
 //! validate, execute and summarise plans through the same code, so the two
 //! front ends cannot drift.
@@ -12,12 +12,12 @@
 //! dispatch. The built-in `dispatch` tool keeps its in-process fast path; plan
 //! execution does not borrow it.
 
+pub mod decision;
 use crate::commands::CliError;
 use morpheus_core::ShapedMetrics;
 use morpheus_runtime::plan::{
     execute_plan, extract_plan, plan_status, render_results_block, validate_plan, PlanOutcome,
     PlanParse, PlanRunner, TeamPlan, DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_STEP_TIMEOUT_MS,
-    PLAN_PROTOCOL_PROMPT,
 };
 use morpheus_runtime::team as team_config;
 use morpheus_runtime::tools::{delegation_task, run_monitored_dispatch, DispatchEvent};
@@ -110,7 +110,7 @@ pub fn plan_repair_prompt(original_prompt: &str, error: &str, attempt: u8) -> St
 /// A final answer is usable only when it is non-empty prose. A plan block is
 /// never accepted as the direct answer, even on the final-answer turn.
 pub fn final_answer_is_usable(text: &str) -> bool {
-    !text.trim().is_empty() && matches!(extract_plan(text), PlanParse::Absent)
+    !text.trim().is_empty() && matches!(decision::parse(text), PlanParse::Absent)
 }
 
 /// Strip the internal `[config:…]` machine tag before showing a reason to the
@@ -254,11 +254,14 @@ pub fn orchestrator_preamble(
         // The direct-answer prompt itself carries the instruction.
         PlanMode::FinalAnswer => None,
         PlanMode::Off | PlanMode::AwaitingPlan => {
-            let mut lines = vec![PLAN_PROTOCOL_PROMPT.trim_end().to_string(), String::new()];
+            let mut lines = vec![
+                "[MORPHEUS PLAN PROTOCOL]".to_string(),
+                decision::INSTRUCTIONS.to_string(),
+            ];
             lines.push("[MORPHEUS TEAM ROSTER]".to_string());
             push_plan_roster(&mut lines, config);
             lines.push(
-                "Emit AT MOST one ```morpheus-plan block, and only if you are delegating; otherwise answer normally with no block."
+                "Only for explicitly requested upfront plans, use one ```morpheus-plan block instead: {\"goal\":\"goal\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"task\"}]}"
                     .to_string(),
             );
             lines.push("---".to_string());
@@ -286,7 +289,7 @@ pub fn classify_orchestrator_reply(
         // The final answer is a normal assistant reply: never parse it as a
         // plan and never count it as a repair.
         PlanMode::FinalAnswer => OrchestratorAction::DirectAnswer,
-        PlanMode::AwaitingPlan | PlanMode::Repairing => match extract_plan(text) {
+        PlanMode::AwaitingPlan | PlanMode::Repairing => match decision::parse(text) {
             PlanParse::Found(plan) => OrchestratorAction::Execute(plan),
             PlanParse::Absent => OrchestratorAction::DirectAnswer,
             PlanParse::Malformed(reason) => OrchestratorAction::Repair { error: reason },
@@ -360,7 +363,7 @@ pub fn plan_exit_code(status: &str) -> i32 {
 /// Keeping it here prevents the two front ends from drifting apart.
 pub fn synthesis_prompt(block: &str) -> String {
     format!(
-        "{block}\n\nSynthesize for the operator: state pass/needs_fix/failed plainly, include the reviewer evidence, and do not emit another plan."
+        "{block}\n\nSynthesize for the operator: state pass/unverified/needs_fix/blocked/failed plainly, include the reviewer evidence, and do not emit another plan."
     )
 }
 
@@ -823,87 +826,104 @@ pub fn run_plan_round<F>(
 where
     F: FnMut(&str) -> Result<NativeTurn, CliError>,
 {
+    let mut decisions = decision::Decisions::default();
     let mut repairs = 0u8;
     let mut current_prompt = prompt.to_string();
-
-    let plan = loop {
+    let (first, mut plan) = loop {
         let turn = run_native(&current_prompt)?;
         if turn.status_code != Some(0) {
             return Ok(OrchestrationResult::Failed(turn));
         }
-
-        match extract_plan(&turn.text) {
+        decisions.active = decision::is_action(&turn.text);
+        let reason = match decision::parse(&turn.text) {
             PlanParse::Found(plan) => {
                 match validate_plan(&plan, |role| config.target(role).is_some()) {
                     Ok(()) => break (turn, plan),
-                    Err(reason) => match plan_repair_decision(repairs, &reason) {
-                        PlanRepairDecision::Config { .. } => {
-                            return Ok(OrchestrationResult::ConfigMissing { last: turn, reason })
-                        }
-                        PlanRepairDecision::Repair { attempt } => {
-                            repairs = attempt;
-                            current_prompt = plan_repair_prompt(original_prompt, &reason, attempt);
-                        }
-                        PlanRepairDecision::Degraded => {
-                            return final_answer_result(
-                                original_prompt,
-                                repairs,
-                                reason,
-                                &mut run_native,
-                            );
-                        }
-                    },
+                    Err(reason) => reason,
                 }
             }
             PlanParse::Absent => return Ok(OrchestrationResult::DirectAnswer(turn)),
-            PlanParse::Malformed(reason) => match plan_repair_decision(repairs, &reason) {
-                PlanRepairDecision::Config { .. } => {
-                    return Ok(OrchestrationResult::ConfigMissing { last: turn, reason })
-                }
-                PlanRepairDecision::Repair { attempt } => {
-                    repairs = attempt;
-                    current_prompt = plan_repair_prompt(original_prompt, &reason, attempt);
-                }
-                PlanRepairDecision::Degraded => {
-                    return final_answer_result(original_prompt, repairs, reason, &mut run_native);
-                }
-            },
+            PlanParse::Malformed(reason) => reason,
+        };
+        match plan_repair_decision(repairs, &reason) {
+            PlanRepairDecision::Config { .. } => {
+                return Ok(OrchestrationResult::ConfigMissing { last: turn, reason })
+            }
+            PlanRepairDecision::Repair { attempt } => {
+                repairs = attempt;
+                current_prompt = decisions.repair(original_prompt, &reason, attempt);
+            }
+            PlanRepairDecision::Degraded => {
+                return final_answer_result(original_prompt, repairs, reason, &mut run_native)
+            }
         }
     };
-
-    let (first, plan) = plan;
-    // Plan steps are unbounded unless the plan (or an operator) set an
-    // explicit per-step cap. `DispatchConfig.timeout_ms` is an interactive
-    // tool budget and must not become a forced break for long agent work.
-    let timeout_ms = DEFAULT_PLAN_STEP_TIMEOUT_MS;
-    // Durable journal first: a process crash or terminal close leaves a
-    // resumable run instead of losing the plan. A caller that already attached
-    // a journal (resume) keeps it.
-    if runner.journal.is_none() {
-        runner.begin_run(&plan, original_prompt)?;
-    }
-    let outcome = execute_plan(&plan, runner, timeout_ms);
-    let cancelled = runner.is_cancelled();
-    let _ = runner.finish_run(&outcome, cancelled);
-    // A plan cancelled while executing must not ask the harness to synthesize
-    // a result that was never completed.
-    if cancelled {
+    let mut history = Vec::new();
+    'dispatch: loop {
+        decisions.started(&mut plan);
+        if runner.journal.is_none() {
+            runner.begin_run(&plan, original_prompt)?;
+        }
+        let mut outcome = execute_plan(&plan, runner, DEFAULT_PLAN_STEP_TIMEOUT_MS);
+        let cancelled = runner.is_cancelled() || outcome.stopped.as_deref() == Some("cancelled");
+        runner.finish_run(&outcome, cancelled)?;
+        let mut synthesis = if cancelled {
+            NativeTurn::cancelled()
+        } else {
+            let block = render_results_block(&plan, &outcome);
+            run_native(&decisions.next(original_prompt, &outcome, &block))?
+        };
+        while decisions.active
+            && !cancelled
+            && synthesis.status_code == Some(0)
+            && !runner.is_cancelled()
+        {
+            let reason = match decision::parse(&synthesis.text) {
+                PlanParse::Found(next) if decision::is_action(&synthesis.text) => {
+                    if let Err(reason) = validate_plan(&next, |role| config.target(role).is_some())
+                    {
+                        reason
+                    } else if let Err(reason) = decisions.check(&next) {
+                        outcome.stopped = Some(reason);
+                        break;
+                    } else {
+                        history.append(&mut outcome.steps);
+                        runner.journal = None;
+                        plan = next;
+                        continue 'dispatch;
+                    }
+                }
+                PlanParse::Absent if !synthesis.text.trim().is_empty() => break,
+                _ => "expected a single action or final answer".into(),
+            };
+            if let PlanRepairDecision::Repair { attempt } = plan_repair_decision(repairs, &reason) {
+                repairs = attempt;
+                synthesis = run_native(&decisions.repair(original_prompt, &reason, attempt))?;
+            } else {
+                outcome.stopped = Some(reason);
+                break;
+            }
+        }
+        if runner.is_cancelled() {
+            synthesis = NativeTurn::cancelled();
+        } else if decision::is_action(&synthesis.text) || synthesis.text.trim().is_empty() {
+            synthesis.status_code = Some(1);
+            synthesis
+                .stderr
+                .push_str("expected a final answer; no further action dispatched");
+        }
+        if !history.is_empty() {
+            outcome.goal = original_prompt.to_owned();
+            history.append(&mut outcome.steps);
+            outcome.steps = history;
+        }
         return Ok(OrchestrationResult::Executed {
             first,
             outcome: Box::new(outcome),
-            synthesis: NativeTurn::cancelled(),
+            synthesis,
             repairs,
         });
     }
-    let block = render_results_block(&plan, &outcome);
-    let prompt = synthesis_prompt(&block);
-    let synthesis = run_native(&prompt)?;
-    Ok(OrchestrationResult::Executed {
-        first,
-        outcome: Box::new(outcome),
-        synthesis,
-        repairs,
-    })
 }
 
 #[cfg(test)]
@@ -998,7 +1018,7 @@ mod tests {
             let external = orchestrator_preamble("orchestrator", "codex", mode, &config)
                 .expect("external orchestrator gets the plan protocol");
             assert!(
-                external.contains(PLAN_PROTOCOL_PROMPT.trim_end()),
+                external.contains(decision::INSTRUCTIONS),
                 "external preamble must carry the full protocol prompt: {external}"
             );
             assert!(
@@ -1018,7 +1038,7 @@ mod tests {
             // Must agree with PLAN_PROTOCOL_PROMPT rule 1: a plan is optional.
             assert!(
                 external.contains(
-                    "Emit AT MOST one ```morpheus-plan block, and only if you are delegating; otherwise answer normally with no block."
+                    "Only for explicitly requested upfront plans, use one ```morpheus-plan block instead: {\"goal\":\"goal\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"task\"}]}"
                 ),
                 "{external}"
             );

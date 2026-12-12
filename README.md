@@ -403,13 +403,28 @@ For queries of at least three characters, background search reads up to
 64 MiB per conversation, including Morpheus visual transcripts. Use `Tab`
 to filter by harness.
 
-### Orchestrator plans
+### Incremental orchestration and explicit plans
 
-Only the built-in `morpheus` harness has a real `dispatch` tool. An external
-orchestrator harness is asked for at most one `morpheus-plan` fenced block (and
-may answer directly when no delegation is needed); Morpheus then validates the
-plan, runs each step as a bounded child `morpheus run` process, and sends the
-deterministic result back to the same harness for a short synthesis. The
+The built-in supervisor uses native dispatch. External supervisors can request
+one worker at a time with a single reply. Morpheus validates the role, runs
+the worker and returns bounded evidence before the next decision. No MCP
+or additional shell access is required.
+
+```json
+{"action":"delegate","role":"implementer","task":"Fix the failing parser test and run it again"}
+```
+
+The supervisor can request a reviewer, respond to NEEDS_FIX with a targeted
+correction and request another audit. Each request allows four actions and
+up to two format repairs. Duplicate writes, cancellation, worker errors and
+missing targets stop dispatch. An implementation without subsequent review
+is unverified. The CLI executes validated actions immediately. In the TUI
+press **a** for one action or **u** to authorize follow-ups including writes
+for this request with the same team and permissions. Alt+A keeps the worker
+tabs together. Each action has its own journal. Resume restores that action only.
+
+For an editable graph ask for a `morpheus-plan` block. This preserves the
+existing plan executor and final synthesis. The
 external planner is a reader: it may inspect the workspace through its
 harness's own read-only surface — a filesystem tool allowlist (`read`, `grep`,
 `glob`, `ls`) where the CLI documents one, or its native read-only mode

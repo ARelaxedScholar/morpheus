@@ -608,6 +608,10 @@ pub fn validate_plan(
         return Err("plan dependency cycle".to_string());
     }
 
+    // A standalone audit cannot repair or dispatch a writer.
+    if plan.steps.len() == 1 && is_read_only(&plan.steps[0]) {
+        return Ok(());
+    }
     if !plan.steps.iter().any(|step| step.role == "implementer") {
         return Err("plan must contain at least one implementer step".to_string());
     }
@@ -1547,8 +1551,11 @@ pub fn plan_status(outcome: &PlanOutcome) -> &'static str {
     // Execution without a reviewer is not a reviewed pass. A deterministic
     // verifier is a separate Mark; only a reviewer verdict (or a reviewer step
     // that ran) supports "pass".
-    let reviewed =
-        outcome.verdict.is_some() || outcome.steps.iter().any(|step| step.role == "reviewer");
+    let reviewed = outcome.verdict.is_some()
+        || outcome
+            .steps
+            .last()
+            .is_some_and(|step| step.role == "reviewer");
     if !reviewed {
         return "unverified";
     }

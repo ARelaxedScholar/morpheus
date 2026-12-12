@@ -3958,3 +3958,28 @@ fn flush_persist_queue_applies_earlier_writes() {
     assert_eq!(text, "{}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn incremental_action_needs_approval_and_does_not_echo_raw_json() {
+    let dir = std::env::temp_dir().join(format!("morpheus-action-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    drive_assistant_reply(
+        &mut state,
+        r#"{"action":"delegate","role":"implementer","task":"change it"}"#,
+    );
+    assert!(state.decisions.active);
+    assert!(state.worker_rx.is_none());
+    assert_eq!(
+        state.pending_plan.as_ref().unwrap().plan.steps[0].task,
+        "change it"
+    );
+    assert!(!state
+        .entries
+        .iter()
+        .any(|e| matches!(e,EntryKind::Assistant{text,..} if text.contains("delegate"))));
+    state.refuse_pending_plan();
+    assert!(state.pending_plan.is_none());
+    assert!(state.worker_rx.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}

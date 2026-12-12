@@ -19,11 +19,11 @@ use self::selection::*;
 
 use crate::commands::{self, CliError};
 use crate::plan_turn::{
-    classify_orchestrator_reply, final_answer_is_usable, is_builtin_harness, operator_reason,
-    orchestrator_preamble, plan_blocked_message, plan_direct_answer_prompt, plan_outcome_tone,
-    plan_repair_decision, plan_repair_prompt, plan_reply_gate, synthesis_prompt,
-    OrchestratorAction, PlanMode, PlanRepairDecision, PlanReplyGate, PlanTone,
-    SubprocessPlanRunner, MAX_PLAN_REPAIRS, PLAN_DEGRADED_FAILED_NOTE, PLAN_DEGRADED_NOTE,
+    classify_orchestrator_reply, decision, final_answer_is_usable, is_builtin_harness,
+    operator_reason, orchestrator_preamble, plan_blocked_message, plan_direct_answer_prompt,
+    plan_outcome_tone, plan_repair_decision, plan_reply_gate, OrchestratorAction, PlanMode,
+    PlanRepairDecision, PlanReplyGate, PlanTone, SubprocessPlanRunner, MAX_PLAN_REPAIRS,
+    PLAN_DEGRADED_FAILED_NOTE, PLAN_DEGRADED_NOTE,
 };
 use crate::theme::{self, RunStats};
 use crate::tui_theme::{available_themes, TuiPalette};
@@ -60,9 +60,8 @@ use morpheus_runtime::models::{
     default_model_for_harness, default_model_with, discover_models_with,
 };
 use morpheus_runtime::plan::{
-    execute_plan, extract_plan, render_results_block, strip_plan_blocks, validate_plan,
-    PlanOutcome, PlanParse, PlanStep, TeamPlan, DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_STEPS,
-    MAX_PLAN_STEP_TIMEOUT_MS,
+    execute_plan, render_results_block, strip_plan_blocks, validate_plan, PlanOutcome, PlanParse,
+    PlanStep, TeamPlan, DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_STEPS, MAX_PLAN_STEP_TIMEOUT_MS,
 };
 use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
@@ -1403,7 +1402,7 @@ enum ReportTaskMsg {
 struct PlanCompletion {
     plan: TeamPlan,
     outcome: PlanOutcome,
-    synthesis_prompt: String,
+    result_block: String,
 }
 
 enum WorkerMsg {
@@ -4010,6 +4009,7 @@ struct TuiState {
     /// The operator request that started the current plan protocol turn. A
     /// repair prompt repeats it verbatim so the model can fix its own reply.
     plan_original_prompt: String,
+    decisions: decision::Decisions,
     /// Automatic plan-repair turns already dispatched for this request.
     plan_repair_attempts: u8,
     /// The in-flight prompt and whether it is an internal (repair/final-answer)
@@ -4356,6 +4356,7 @@ impl TuiState {
             worker_rx: None,
             plan_thread: None,
             plan_cancel_requested: false,
+            decisions: Default::default(),
             plan_original_prompt: String::new(),
             plan_repair_attempts: 0,
             plan_inflight: None,
@@ -7394,7 +7395,7 @@ impl TuiState {
             let PlanCompletion {
                 plan,
                 outcome,
-                synthesis_prompt,
+                result_block,
             } = *completion;
             self.agents_pane.finish_plan(&outcome, cancelled);
             self.agent_steers
@@ -7431,7 +7432,15 @@ impl TuiState {
                     );
                 }
             } else {
-                self.plan_mode = PlanMode::Synthesizing;
+                let incremental = self.decisions.active;
+                let prompt =
+                    self.decisions
+                        .next(&self.plan_original_prompt, &outcome, &result_block);
+                self.plan_mode = if self.decisions.active {
+                    PlanMode::AwaitingPlan
+                } else {
+                    PlanMode::Synthesizing
+                };
                 let mut summary = plan_completion_summary(&plan, &outcome);
                 if let Some(run_id) = self.plan_run_id.as_deref() {
                     summary.push_str(&format!("\nrun {run_id} · durable journal written"));
@@ -7440,15 +7449,16 @@ impl TuiState {
                 if self.show_inspector {
                     self.refresh_meta();
                 }
-                // Second turn: the same orchestrator reads the deterministic
-                // result block and writes the operator-facing answer. It never
-                // plans again.
                 self.requeue_steers();
-                self.dispatch_prompt_with_images(
-                    "/plan results".to_string(),
-                    synthesis_prompt,
-                    Vec::new(),
-                );
+                if incremental {
+                    self.dispatch_internal_prompt(prompt);
+                } else {
+                    self.dispatch_prompt_with_images(
+                        "/plan results".to_string(),
+                        prompt,
+                        Vec::new(),
+                    );
+                }
             }
             changed = true;
         }
@@ -7564,7 +7574,7 @@ impl TuiState {
                         && !is_builtin_harness(&check_harness)
                         && matches!(self.plan_mode, PlanMode::AwaitingPlan | PlanMode::Repairing)
                     {
-                        match extract_plan(&check_text) {
+                        match decision::parse(&check_text) {
                             PlanParse::Found(plan) => Some(plan_transcript_summary(&plan)),
                             _ => None,
                         }
@@ -7572,7 +7582,11 @@ impl TuiState {
                         None
                     };
                     let display_text = if plan_summary.is_some() {
-                        strip_plan_blocks(&check_text)
+                        if decision::is_action(&check_text) {
+                            String::new()
+                        } else {
+                            strip_plan_blocks(&check_text)
+                        }
                     } else {
                         check_text.clone()
                     };
@@ -7646,12 +7660,32 @@ impl TuiState {
                                 &check_text,
                             ) {
                                 OrchestratorAction::Execute(plan) => {
-                                    self.propose_plan(plan);
+                                    if self.decisions.active && !decision::is_action(&check_text) {
+                                        self.plan_mode = PlanMode::Off;
+                                        self.push_system(
+                                            "delegation stopped",
+                                            "expected one action, received a graph",
+                                            SystemTone::Warning,
+                                        );
+                                    } else {
+                                        self.decisions.active = decision::is_action(&check_text);
+                                        self.propose_plan(plan);
+                                    }
                                 }
                                 OrchestratorAction::Repair { error } => {
+                                    self.decisions.active |= decision::is_action(&check_text);
                                     self.request_plan_repair_or_degrade(&error);
                                 }
                                 // A direct answer is a valid outcome, not a failure.
+                                OrchestratorAction::DirectAnswer
+                                    if self.decisions.active
+                                        && !was_final_answer
+                                        && check_text.trim().is_empty() =>
+                                {
+                                    self.request_plan_repair_or_degrade(
+                                        "empty supervisor decision",
+                                    );
+                                }
                                 OrchestratorAction::DirectAnswer => {
                                     let usable =
                                         !was_final_answer || final_answer_is_usable(&check_text);
@@ -7667,7 +7701,10 @@ impl TuiState {
                                         );
                                     }
                                     self.plan_mode = PlanMode::Off;
-                                    if usable {
+                                    if self.decisions.active {
+                                        self.decisions = Default::default();
+                                        self.role_toast = None;
+                                    } else if usable {
                                         self.role_toast =
                                             Some("answered directly; no plan executed".into());
                                     } else {
@@ -7677,6 +7714,10 @@ impl TuiState {
                                 }
                                 // The synthesis turn never accepts a second plan.
                                 OrchestratorAction::SynthesizeOnly => {
+                                    if decision::is_action(&check_text) {
+                                        self.push_system("delegation stopped","worker blocked or action limit reached · additional action ignored", SystemTone::Warning);
+                                    }
+                                    self.decisions = Default::default();
                                     self.plan_mode = PlanMode::Off;
                                 }
                                 OrchestratorAction::None => {}
@@ -7747,7 +7788,7 @@ impl TuiState {
             self.requeue_steers();
             // The resume picker refreshes on open; don't rescan every harness
             // home after every single turn.
-            if !failovered && self.worker_rx.is_none() {
+            if !failovered && self.worker_rx.is_none() && self.pending_plan.is_none() {
                 if let Some(next_prompt) = self.queued_prompts.pop_front() {
                     self.role_toast = None;
                     self.toast_seen = None;
@@ -11335,7 +11376,9 @@ impl TuiState {
                     format!("automatic repair attempt {attempt}/{MAX_PLAN_REPAIRS}: {error}"),
                     SystemTone::Warning,
                 );
-                let prompt = plan_repair_prompt(&self.plan_original_prompt, error, attempt);
+                let prompt = self
+                    .decisions
+                    .repair(&self.plan_original_prompt, error, attempt);
                 self.dispatch_internal_prompt(prompt);
                 true
             }
@@ -11370,7 +11413,7 @@ impl TuiState {
 
     /// Validate a plan and show it as a card waiting for the operator.
     ///
-    /// Nothing is dispatched here. A plan that fails validation goes through
+    /// Pre-authorized actions may run immediately. Invalid plans go through
     /// the same automatic repair ladder as before, so a malformed plan never
     /// reaches the operator as a dead end.
     fn propose_plan(&mut self, plan: TeamPlan) -> bool {
@@ -11379,6 +11422,19 @@ impl TuiState {
             return self.request_plan_repair_or_degrade(&reason);
         }
         self.plan_mode = PlanMode::Off;
+        if let Err(reason) = self.decisions.check(&plan) {
+            self.push_system("delegation stopped", reason, SystemTone::Warning);
+            return false;
+        }
+        if self.decisions.approved(&config, &self.dir) && self.queued_prompts.is_empty() {
+            self.push_system(
+                "automatic delegation",
+                format!("{} · {}", plan.steps[0].role, plan.goal),
+                SystemTone::Accent,
+            );
+            return self.start_plan_execution(plan);
+        }
+        self.decisions.revoke();
         self.push_entry(EntryKind::Plan {
             plan: plan.clone(),
             state: PlanCardState::Proposed,
@@ -11404,6 +11460,13 @@ impl TuiState {
         }
     }
 
+    fn authorize_decisions(&mut self) {
+        if self.pending_plan.is_some() && self.decisions.active {
+            let config = self.plan_dispatch_config();
+            self.decisions.approve(&config, &self.dir);
+            self.accept_pending_plan();
+        }
+    }
     fn accept_pending_plan(&mut self) {
         let Some(pending) = self.pending_plan.take() else {
             return;
@@ -11426,6 +11489,7 @@ impl TuiState {
             return;
         };
         self.plan_pane = None;
+        self.decisions = Default::default();
         self.set_plan_entry_state(pending.entry_index, PlanCardState::Refused);
         self.plan_mode = PlanMode::Off;
         self.role_toast = None;
@@ -11740,7 +11804,7 @@ impl TuiState {
         }
     }
 
-    fn start_plan_execution(&mut self, plan: TeamPlan) -> bool {
+    fn start_plan_execution(&mut self, mut plan: TeamPlan) -> bool {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let config = dispatch_config_for_team(
             &self.orchestrator_team,
@@ -11753,6 +11817,11 @@ impl TuiState {
         if let Err(reason) = validate_plan(&plan, |role| config.target(role).is_some()) {
             return self.request_plan_repair_or_degrade(&reason);
         }
+        if let Err(reason) = self.decisions.check(&plan) {
+            self.push_system("delegation stopped", reason, SystemTone::Warning);
+            return false;
+        }
+        self.decisions.started(&mut plan);
         let journal = self.create_plan_journal(&plan, &config);
         self.start_plan_execution_with(plan, config, journal, None)
     }
@@ -11805,6 +11874,16 @@ impl TuiState {
             .or_else(|| resumed.as_ref().map(|run| run.id.clone()));
         if let Some(run) = resumed.as_ref() {
             self.agents_pane.load_run(run);
+        } else if self.decisions.active {
+            let step = &plan.steps[0];
+            let pane = &mut self.agents_pane;
+            pane.steering = None;
+            pane.selected = pane.agents.len();
+            pane.agents.push(AgentView::new(
+                step.id.clone(),
+                step.role.clone(),
+                step.task.clone(),
+            ));
         } else {
             self.agents_pane.load_plan(&plan);
         }
@@ -11871,7 +11950,7 @@ impl TuiState {
                 PlanCompletion {
                     plan,
                     outcome,
-                    synthesis_prompt: synthesis_prompt(&block),
+                    result_block: block,
                 }
             }));
             // Retire only this plan's registration; a newer turn may have
@@ -11968,6 +12047,7 @@ impl TuiState {
                 .map(|step| step.attempts.len())
                 .sum::<usize>()
         ));
+        self.decisions = Default::default();
         self.start_plan_execution_with(run.plan.clone(), config, Some(journal), Some(run))
     }
 
@@ -12113,6 +12193,7 @@ impl TuiState {
                 if self.plan_mode == PlanMode::Off {
                     // A brand-new operator request starts the repair budget
                     // over. Repair, final-answer, and synthesis turns keep it.
+                    self.decisions = Default::default();
                     self.plan_original_prompt = effective_prompt.clone();
                     self.plan_repair_attempts = 0;
                     self.plan_mode = PlanMode::AwaitingPlan;
@@ -14165,6 +14246,7 @@ fn handle_plan_review_key(state: &mut TuiState, key: KeyEvent) {
         return;
     }
     match key.code {
+        KeyCode::Char('u') => state.authorize_decisions(),
         KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Enter => state.accept_pending_plan(),
         KeyCode::Char('e') | KeyCode::Char('E') => state.edit_pending_plan(),
         KeyCode::Char('p') | KeyCode::Char('P') => state.open_plan_pane(),
@@ -14372,6 +14454,7 @@ fn handle_plan_pane_key(state: &mut TuiState, key: KeyEvent) {
         KeyCode::Home => state.plan_pane_move(-(MAX_PLAN_STEPS as isize)),
         KeyCode::End => state.plan_pane_move(MAX_PLAN_STEPS as isize),
         KeyCode::Enter | KeyCode::Char(' ') => state.plan_pane_begin_edit(),
+        KeyCode::Char('u') => state.authorize_decisions(),
         KeyCode::Char('a') | KeyCode::Char('A') => state.accept_pending_plan(),
         KeyCode::Char('r') | KeyCode::Char('R') => state.refuse_pending_plan(),
         KeyCode::Char('e') | KeyCode::Char('E') => state.edit_pending_plan(),
@@ -18362,7 +18445,9 @@ fn format_footer(
 
 fn role_description(role: &str) -> &'static str {
     match role {
-        "orchestrator" => "read-only planner; dispatches implementer/reviewer via the built-in harness (Ctrl+G or /team to edit)",
+        "orchestrator" => {
+            "read-only supervisor · delegates to implementer/reviewer (Ctrl+G or /team to edit)"
+        }
         "implementer" => "scoped write, edit, and shell/test execution",
         "reviewer" => "adversarial audit & test repro (no repo writes; barricaded JSON verdict)",
         "verifier" => "deterministic non-LLM checks only; sole Mark issuer",
@@ -23430,7 +23515,7 @@ fn draw_plan_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPa
     }
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "[a] accept  [r] refuse  [e] $EDITOR  [n] add step  [d] delete  [g] goal  Tab field  ↑/↓ step  Esc close",
+            if state.decisions.active { "[a] once  [u] allow up to 4 actions incl. writes  [r] refuse  [e] edit  Esc close" }else{"[a] accept  [r] refuse  [e] $EDITOR  [n] add step  [d] delete  [g] goal  Tab field  ↑/↓ step  Esc close"},
             Style::default().fg(p.muted).bg(p.surface),
         ))),
         chunks[3],

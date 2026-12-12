@@ -4684,3 +4684,82 @@ fn plan_resume_skips_a_completed_step_and_finishes_the_failed_one() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn incremental_supervisor_repairs_and_rechecks_without_a_second_user_turn() {
+    let dir = temp_dir("incremental");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"codex\", model = \"gpt-5.4\" }\n\
+         reviewer = { harness = \"claude\", model = \"claude-opus\" }\n",
+    )
+    .unwrap();
+
+    let bin = temp_dir("incremental-bin");
+    let action = |role: &str, task: &str| {
+        harness_envelope(
+            &serde_json::json!({"action":"delegate","role":role,"task":task}).to_string(),
+        )
+    };
+    write_fake_harness(
+        &bin,
+        "reasonix",
+        &format!(
+            r#"#!/bin/sh
+case "$*" in
+  *"MORPHEUS PLAN PROTOCOL"*) echo '{}' ;;
+  *"action limit reached"*) echo '{}' ;;
+  *"corrected-output"*) echo '{}' ;;
+  *"NEEDS_FIX"*'read-only reviewer requested repair'*) echo '{}' ;;
+  *"initial-output"*) echo '{}' ;;
+  *) exit 13 ;;
+esac
+"#,
+            action("implementer", "make change"),
+            harness_envelope("Verified."),
+            action("reviewer", "verify correction"),
+            action("implementer", "fix regression"),
+            action("reviewer", "check change")
+        ),
+    );
+    write_fake_harness(
+        &bin,
+        "codex",
+        r#"#!/bin/sh
+case "$*" in
+ *"fix regression"*) echo 'corrected-output' ;;
+ *) echo 'initial-output' ;;
+esac
+"#,
+    );
+    write_fake_harness(
+        &bin,
+        "claude",
+        &format!(
+            r#"#!/bin/sh
+case "$*" in
+ *"verify correction"*) echo '{}' ;;
+ *) echo '{}' ;;
+esac
+"#,
+            harness_envelope(r#"{"verdict":"PASS","findings":[]}"#),
+            harness_envelope(
+                r#"{"verdict":"NEEDS_FIX","findings":[{"file":"a","line":1,"severity":"high","invariant":"broken","repro":"run test"}]}"#
+            )
+        ),
+    );
+    let output = orchestrator_run_json(&dir, &bin);
+    assert!(
+        output.status.success(),
+        "{} {:?}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let v = json_of(&output);
+    assert_eq!(v["plan"]["steps"].as_array().unwrap().len(), 4, "{v}");
+    assert_eq!(v["plan"]["status"], "pass", "{v}");
+    assert_eq!(v["synthesis"], "Verified.", "{v}");
+}
