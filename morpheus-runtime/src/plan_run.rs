@@ -316,7 +316,9 @@ impl PlanRun {
         self.outcome = Some(outcome.clone());
         self.status = if cancelled {
             PlanRunStatus::Cancelled
-        } else if plan_status(outcome) == "pass" {
+        } else if matches!(plan_status(outcome), "pass" | "unverified") {
+            // Every step executed. `unverified` is an honest outcome label
+            // (no reviewer ran), not an interrupted run to resume.
             PlanRunStatus::Completed
         } else {
             PlanRunStatus::Failed

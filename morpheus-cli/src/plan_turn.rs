@@ -340,14 +340,16 @@ pub enum PlanTone {
 pub fn plan_outcome_tone(outcome: &PlanOutcome) -> PlanTone {
     match plan_status(outcome) {
         "failed" => PlanTone::Error,
-        "blocked" | "needs_fix" => PlanTone::Warning,
+        "blocked" | "needs_fix" | "unverified" => PlanTone::Warning,
         _ => PlanTone::Success,
     }
 }
 
-/// Exit code for a finished plan status. Only a clean `pass` succeeds.
+/// Exit code for a finished plan status. Executing every step is success even
+/// when no reviewer ran (`unverified`); the distinct status tells a script that
+/// the work was not reviewed, while a failed/blocked plan still exits 1.
 pub fn plan_exit_code(status: &str) -> i32 {
-    if status == "pass" {
+    if matches!(status, "pass" | "unverified") {
         0
     } else {
         1
@@ -1271,8 +1273,9 @@ mod tests {
     }
 
     #[test]
-    fn plan_exit_code_only_passes_a_clean_plan() {
+    fn plan_exit_code_passes_executed_plans_and_fails_the_rest() {
         assert_eq!(plan_exit_code("pass"), 0);
+        assert_eq!(plan_exit_code("unverified"), 0);
         for status in ["needs_fix", "failed", "blocked"] {
             assert_eq!(plan_exit_code(status), 1, "{status}");
         }

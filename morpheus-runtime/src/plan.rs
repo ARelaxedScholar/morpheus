@@ -1544,6 +1544,14 @@ pub fn plan_status(outcome: &PlanOutcome) -> &'static str {
     if outcome.steps.is_empty() {
         return "failed";
     }
+    // Execution without a reviewer is not a reviewed pass. A deterministic
+    // verifier is a separate Mark; only a reviewer verdict (or a reviewer step
+    // that ran) supports "pass".
+    let reviewed =
+        outcome.verdict.is_some() || outcome.steps.iter().any(|step| step.role == "reviewer");
+    if !reviewed {
+        return "unverified";
+    }
     "pass"
 }
 
@@ -3651,6 +3659,12 @@ mod tests {
             findings: Vec::new(),
         });
         assert_eq!(plan_status(&passed), "pass");
+
+        // Execution without a reviewer is not a reviewed pass.
+        let mut unreviewed = outcome.clone();
+        unreviewed.stopped = None;
+        unreviewed.verdict = None;
+        assert_eq!(plan_status(&unreviewed), "unverified");
     }
 
     #[test]
