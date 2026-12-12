@@ -183,7 +183,8 @@
       "live": false,
       "tests": [
         "tests/doctor.rs::cheap_checks_are_fast_structured_and_never_probe_harnesses",
-        "tests/doctor.rs::deep_checks_probe_versions_and_the_full_chain"
+        "tests/doctor.rs::deep_checks_probe_versions_and_the_full_chain",
+        "tests/doctor.rs::team_check_shows_the_model_a_delegated_child_will_use"
       ],
       "limitations": "Deep provider checks open a TCP connection; they never make a model call."
     },

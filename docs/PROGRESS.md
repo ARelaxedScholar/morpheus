@@ -903,7 +903,7 @@ reliability, performance and polish work on existing functionality.
 - `cargo fmt --all -- --check`: clean.
 - `cargo clippy -p morpheus-runtime -p morpheus-cli --all-targets --no-deps -- -D warnings`:
   clean.
-- CI-style workspace suite (Verus-only tests skipped): **767 passed, 0 failed,
+- CI-style workspace suite (Verus-only tests skipped): **768 passed, 0 failed,
   3 ignored** (two release perf reports and the live Codex app-server round
   trip).
 - `tests/registry.rs`: 3 passed, including the new CAP-02/CAP-06 test rows.
