@@ -4045,6 +4045,155 @@ fn json_fenced_plan_executes_without_a_repair_turn() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_long_running_silent_worker_is_not_broken_by_an_arbitrary_deadline() {
+    let dir = temp_dir("long-running-worker");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n\
+         reviewer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n",
+    )
+    .unwrap();
+
+    let bin = temp_dir("long-running-bin");
+    write_fake_harness(
+        &bin,
+        "reasonix",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"MORPHEUS PLAN PROTOCOL\"*) cat <<'JSON'\n{plan}\nJSON\n;;\n\
+               *\"MORPHEUS PLAN RESULT\"*) cat <<'JSON'\n{synth}\nJSON\n;;\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*) sleep 1.25; cat <<'JSON'\n{impl}\nJSON\n;;\n\
+               *\"[MORPHEUS REVIEWER]\"*) cat <<'JSON'\n{rev}\nJSON\n;;\n\
+               *) printf '%s' '{{\"status\":\"failed\",\"output\":\"unexpected\"}}'; exit 1 ;;\n\
+             esac\n",
+            plan = harness_envelope(TWO_STEP_PLAN),
+            synth = harness_envelope("Synthesis: the slow worker finished."),
+            impl = harness_envelope("slow implementer finished"),
+            rev = harness_envelope("{\"verdict\":\"PASS\",\"findings\":[]}")
+        ),
+    );
+
+    let started = std::time::Instant::now();
+    let output = orchestrator_run_json(&dir, &bin);
+    let elapsed = started.elapsed();
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["plan"]["status"], "pass", "{value}");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1100),
+        "the silent worker must be allowed to finish; elapsed {elapsed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_resume_skips_a_completed_step_and_finishes_the_failed_one() {
+    let dir = temp_dir("plan-resume");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n\
+         reviewer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n",
+    )
+    .unwrap();
+
+    let bin = temp_dir("plan-resume-bin");
+    let impl_calls = bin.join("impl-calls");
+    let rev_calls = bin.join("rev-calls");
+    write_fake_harness(
+        &bin,
+        "reasonix",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"MORPHEUS PLAN PROTOCOL\"*) cat <<'JSON'\n{plan}\nJSON\n;;\n\
+               *\"MORPHEUS PLAN RESULT\"*) cat <<'JSON'\n{synth}\nJSON\n;;\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*)\n\
+                 n=$(cat '{impl}' 2>/dev/null || echo 0); echo $((n+1)) > '{impl}'\n\
+                 cat <<'JSON'\n{impl_env}\nJSON\n\
+                 ;;\n\
+               *\"[MORPHEUS REVIEWER]\"*)\n\
+                 n=$(cat '{rev}' 2>/dev/null || echo 0); echo $((n+1)) > '{rev}'\n\
+                 if [ \"$n\" -lt 1 ]; then echo 'reviewer crashed'; exit 2; fi\n\
+                 cat <<'JSON'\n{rev_env}\nJSON\n\
+                 ;;\n\
+               *) printf '%s' '{{\"status\":\"failed\",\"output\":\"unexpected\"}}'; exit 1 ;;\n\
+             esac\n",
+            plan = harness_envelope(TWO_STEP_PLAN),
+            synth = harness_envelope("Synthesis after the first run."),
+            impl = impl_calls.display(),
+            rev = rev_calls.display(),
+            impl_env = harness_envelope("implemented once"),
+            rev_env = harness_envelope("{\"verdict\":\"PASS\",\"findings\":[]}")
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let first = base(&dir)
+        .env("PATH", &path)
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "reasonix",
+            "ship it",
+        ])
+        .output()
+        .expect("spawn morpheus");
+    assert!(!first.status.success(), "{}", stdout(&first));
+    let value = json_of(&first);
+    assert_eq!(value["plan"]["status"], "failed", "{value}");
+    assert_eq!(std::fs::read_to_string(&impl_calls).unwrap().trim(), "1");
+    assert_eq!(std::fs::read_to_string(&rev_calls).unwrap().trim(), "1");
+
+    let resumed = base(&dir)
+        .env("PATH", &path)
+        .arg("--json")
+        .args(["plan", "resume"])
+        .output()
+        .expect("spawn morpheus plan resume");
+    assert!(
+        resumed.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&resumed),
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let value = json_of(&resumed);
+    assert_eq!(value["status"], "pass", "{value}");
+    assert_eq!(
+        std::fs::read_to_string(&impl_calls).unwrap().trim(),
+        "1",
+        "a completed implementer must not run again on resume: {value}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&rev_calls).unwrap().trim(),
+        "2",
+        "the failed reviewer must be retried exactly once: {value}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
 
 
 

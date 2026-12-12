@@ -249,22 +249,23 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
 - tests: `tools::tests::a_briefly_busy_executable_is_retried_instead_of_failing_the_dispatch`.
 - verification: VERIFIED_FIXTURE.
 
-### ORCH-012 — A read-only plan step on an external target ran writable
+### ORCH-012 — A read-only plan step on an external target is not enforced
 - priority: P0
-- status: VERIFIED_FIXTURE
-- objective: A `read_only: true` reviewer step is either enforced or refused,
-  never silently given write authority.
+- status: BLOCKED
+- objective: A `read_only: true` reviewer step should be physically unable to
+  write, or the operator should be told it cannot be enforced.
 - reproduction: `SubprocessPlanRunner.supports_read_only()` is false for an
-  external harness; `execute_sequential_step` skipped `set_read_only` and
-  dispatched the step with the normal reviewer profile.
-- root_cause: the plan flag was treated as a hint for external targets.
-- implementation: `execute_sequential_step` stops before dispatch with an
-  actionable reason. A built-in reviewer still runs under the enforced
-  `--read-only` child; a normal (non-read-only) external reviewer is unchanged.
-- tests: `plan::tests::a_read_only_step_is_refused_instead_of_dispatched_on_an_unenforceable_target`.
-- verification: VERIFIED_FIXTURE.
-- remaining_limitations: native read-only enforcement on external harnesses is
-  still a Phase Four capability (KI-9).
+  external harness, so `execute_sequential_step` runs the step serialized
+  without `--read-only`. The plan flag is therefore a scheduling/repair hint,
+  not an enforced boundary.
+- attempted_implementation: a hard refusal was added, but it contradicted the
+  documented external-reviewer design (AGENTS.md: an external reviewer
+  serializes) and broke seven plan-scheduling tests. Reverted.
+- remaining_limitations: native read-only enforcement for external reviewers
+  needs each adapter's own read-only mode (`claude --permission-mode plan`,
+  `codex --sandbox read-only`, `opencode --agent plan`) and a child flag that
+  selects it. That is Phase Four (typed capabilities), tracked as KI-9.
+- verification: documented behavior; no code change retained.
 
 ## Deliverables
 

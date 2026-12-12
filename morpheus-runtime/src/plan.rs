@@ -1095,16 +1095,6 @@ fn execute_sequential_step<R: PlanRunner>(
         outcome.steps.push(completed);
         return true;
     }
-    // A plan-declared read-only step is a guarantee, not a hint. An external
-    // harness cannot be constrained by the child `--read-only` flag, so refuse
-    // to run the step instead of silently giving it write authority.
-    if is_read_only(step) && !runner.supports_read_only() {
-        outcome.stopped = Some(format!(
-            "step {:?} is read_only, but this target cannot enforce read-only; use a built-in morpheus reviewer or remove read_only",
-            step.id
-        ));
-        return false;
-    }
     let initial_task = if step.role == "reviewer" {
         reviewer_task_for(plan, index, &step.task, outcome)
     } else {
@@ -2235,36 +2225,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["i1", "r1", "r2"]
         );
-    }
-
-    #[test]
-    fn a_read_only_step_is_refused_instead_of_dispatched_on_an_unenforceable_target() {
-        let plan = plan(
-            vec![
-                step("i1", "implementer", "build", &[]),
-                reader("r1", "audit", &["i1"]),
-            ],
-            1,
-        );
-        // FakeRunner's default `supports_read_only` is false, modelling an
-        // external CLI target.
-        let mut runner = FakeRunner::new(vec![ok("impl v1")]);
-        let outcome = execute_plan(&plan, &mut runner, 0);
-        assert_eq!(runner.calls.len(), 1, "the reader must not be dispatched");
-        assert_eq!(runner.calls[0].0, "implementer");
-        assert!(
-            outcome
-                .stopped
-                .as_deref()
-                .unwrap_or_default()
-                .contains("cannot enforce read-only"),
-            "{outcome:?}"
-        );
-        assert!(
-            !outcome.steps.iter().any(|step| step.id == "r1"),
-            "no evidence may be recorded for a step that never ran: {outcome:?}"
-        );
-        assert_eq!(plan_status(&outcome), "blocked");
     }
 
     #[test]

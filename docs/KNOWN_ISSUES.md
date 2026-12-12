@@ -90,16 +90,22 @@ what a user sees, the workaround, and what would make it done.
 - **Done when:** a stall watchdog distinguishes a quiet agent from a dead
   transport, and reconnect/resume is verified. Owner: Phase One/Two.
 
-## KI-9 — Read-only plan steps on external targets are refused
+## KI-9 — Read-only plan steps on external targets are not enforced
 
-- **Symptom:** a plan step with `"read_only": true` on an external harness now
-  stops with "this target cannot enforce read-only" instead of running
-  writable. This is deliberate: the guarantee is not silently dropped.
-- **Workaround:** use the built-in `morpheus` reviewer for a read-only step, or
-  remove `read_only` and rely on the reviewer profile's `repo_read` grant and
-  the harness's own permission posture.
-- **Done when:** an adapter can enforce read-only natively for that harness.
-  Owner: Phase Four.
+- **Symptom:** `"read_only": true` on a reviewer step makes an external
+  reviewer serialize (never run in a parallel wave) and disables repair, but it
+  does **not** physically prevent the harness from writing. The step still runs
+  under the normal reviewer profile; the harness's own permission posture is
+  the only write boundary. This is the documented AGENTS.md compromise ("an
+  external reviewer target cannot be constrained and therefore serializes"),
+  but the flag reads stronger than it is.
+- **Workaround:** use the built-in `morpheus` reviewer when a pure reader is a
+  guarantee; otherwise rely on the reviewer profile's `repo_read` grant and the
+  harness's own sandbox/permission mode.
+- **Done when:** each external adapter selects its native read-only mode for a
+  read-only step (`claude --permission-mode plan`, `codex --sandbox
+  read-only`, `opencode --agent plan`) and a fixture proves writes fail. Owner:
+  Phase Four (typed capabilities).
 
 ## KI-10 — Performance coverage is incomplete
 

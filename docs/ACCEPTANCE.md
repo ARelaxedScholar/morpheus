@@ -10,15 +10,15 @@ stated.
 | 1 | Simple implementation | plan → execute → review → synthesize | `cli::external_orchestrator_runs_a_valid_plan_and_synthesizes`; `cli::a_single_complete_unmarked_plan_is_normalized...`; `cli::json_fenced_plan_executes_without_a_repair_turn` | Fixture |
 | 2 | Malformed plan | recover with actionable diagnostics | `cli::external_orchestrator_malformed_plan_degrades_after_repairs`; `plan::tests::extract_rejects_bad_json`; `plan::tests::a_single_complete_unmarked_plan...` (prose/embedded repair) | Fixture |
 | 3 | Missing target | explain exactly how to configure it | `cli::external_orchestrator_missing_team_target_exits_one_without_dispatch`; `emit_plan_config_missing` prints `/team …` | Fixture |
-| 4 | Long-running worker | stay active without arbitrary termination | `tools::tests::a_zero_timeout_waits_for_a_long_child...`; `builtin_loop::tests::zero_dispatch_timeout...`; plan steps default `timeout_ms=0` | Fixture (short delay); hours not tested |
-| 5 | Silent worker | accurate waiting information | `tui::tests::agent_monitor_keeps_a_silent_worker_starting...`; `AgentRunState::Starting` is not "running" | Fixture (state machine) |
+| 4 | Long-running worker | stay active without arbitrary termination | `cli::a_long_running_silent_worker_is_not_broken_by_an_arbitrary_deadline` (1.25 s silent child, compiled binary); `tools::tests::a_zero_timeout_waits_for_a_long_child...`; `builtin_loop::tests::zero_dispatch_timeout...`; plan steps default `timeout_ms=0` | Fixture (seconds); hours not tested |
+| 5 | Silent worker | accurate waiting information | `cli::a_long_running_silent_worker...` (the child emits nothing until it finishes and is not killed); `tui::tests::agent_monitor_keeps_a_silent_worker_starting...`; `AgentRunState::Starting` is not "running" | Fixture (state machine + process) |
 | 6 | Crashed worker | detect failure and offer recovery | `cli::pane_eof_returns_the_last_failed_turn_status`; `codex::tests::server_death_mid_turn...`; `tools::tests::a_nonzero_exit_cannot_be_reported_as_ok...`; `cli::failing_plan_step_shows...` | Fixture |
 | 7 | Invalid reviewer response | recover or explicitly block | `cli::external_orchestrator_repairs_a_reviewer_verdict`; `barricade::tests::one_surrounding_json_fence...`; `::prose_or_extra_content...`; `cli::reviewer_fenced_json_verdict...` | Fixture |
 | 8 | Reviewer requests correction | repair and review again | plan repair-loop tests (`needs_fix`, `read_only_reviewer_needs_fix...`); `SubprocessPlanRunner` repair round | Fixture |
 | 9 | User cancellation | stop execution and descendants | `tools::tests::cancellable_dispatch_kills_a_sleeping_child_promptly`; `::a_pre_cancelled_dispatch_never_spawns`; `tui::tests::cancelling_a_plan_stays_busy...` | Fixture |
 | 10 | Provider failure | preserve completed work | durable `PlanJournal`; `plan resume` reuses completed steps; synthesis-failure exit test | Partial (no live provider outage) |
 | 11 | Parallel reviewers | concurrent where authorized | `plan::tests` parallel read-only wave; `SubprocessPlanRunner::supports_read_only` only for built-in | Fixture |
-| 12 | Restart | resume without duplicating completed work | `plan_run` journal tests; `morpheus plan resume`; `cli` resume paths | Fixture |
+| 12 | Restart | resume without duplicating completed work | `cli::plan_resume_skips_a_completed_step_and_finishes_the_failed_one` (compiled binary: implementer runs once, failed reviewer retried once); `plan_run` journal tests | Fixture |
 | 13 | Harness switch | preserve task identity and context | `handoff` tests; `tui::tests::switch_handoff_queues_recent_turns...`; `resume_foreign_session` tests | Fixture |
 | 14 | No delegation needed | answer directly | `cli::external_orchestrator_without_a_plan_answers_directly` | Fixture |
 | 15 | Claude/Codex orchestration | run with default profiles | `cli::delegated_codex_and_claude_steps_resolve_unenforceable_profile_axes`; `cli::claude_orchestrator_resolves_default_axes...` | Fixture |
@@ -60,9 +60,9 @@ stated.
 - **Latency/tokens?** Release one-shot baseline: 26 ms first content / 26 ms
   turn / 9 MiB RSS with an isolated mock provider; no additional model turn for
   a `json`-fenced plan. Explicit axis relaxation is recorded, not silent.
-- **Guarantee weakened?** Explicit CLI axes still refuse; a plan-declared
-  `read_only` step on an external target now refuses instead of running
-  writable; the barricade still refuses prose.
+- **Guarantee weakened?** Explicit CLI axes still refuse; the barricade still
+  refuses prose; a plan-declared `read_only` external reviewer is serialized
+  but not physically enforced (KI-9, pre-existing documented compromise).
 - **What remains unverified?** Live Claude/Codex/Pi/OpenCode/ACP runs; a
   PTY-driven TUI session; multi-hour workers; real provider outages; native
   toolset-name mapping.
