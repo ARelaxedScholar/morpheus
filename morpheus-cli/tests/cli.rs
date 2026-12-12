@@ -927,6 +927,32 @@ fn fake_reasonix() -> PathBuf {
     dir
 }
 
+/// A fake `claude -p --output-format stream-json` reviewer. `FENCED` emits the
+/// verdict inside a ```json fence; `PROSE` emits an ordinary prose review.
+fn fake_claude_reviewer() -> PathBuf {
+    let dir = temp_dir("fake-claude-reviewer");
+    let script = dir.join("claude");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n\
+         case \"$FAKE_CLAUDE_MODE\" in\n\
+           prose)\n\
+             printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Looks good to me.\"}'\n\
+             ;;\n\
+           *)\n\
+             printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"```json\\n{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}\\n```\"}]}}'\n\
+             printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"```json\\n{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}\\n```\"}'\n\
+             ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    dir
+}
+
 /// Build a bin directory where `reasonix` is the orchestrator/reasonix stand-in
 /// and `claude` is a reviewer sentinel. Any delegated dispatch writes
 /// `sentinel`, so a "no dispatch" test can prove the child never ran.
@@ -3622,4 +3648,55 @@ fn builtin_orchestrator_in_process_dispatch_has_no_default_deadline() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reviewer_fenced_json_verdict_is_validated_but_prose_is_still_refused() {
+    let dir = temp_dir("reviewer-fenced-verdict");
+    let init = run(&dir, &["init"]);
+    assert!(init.status.success(), "{}", stdout(&init));
+    let bin = fake_claude_reviewer();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let review = |mode: &str| {
+        base(&dir)
+            .env("PATH", &path)
+            .env("FAKE_CLAUDE_MODE", mode)
+            .arg("--json")
+            .args([
+                "run",
+                "--role",
+                "reviewer",
+                "--harness",
+                "claude",
+                "review the change",
+            ])
+            .output()
+            .expect("spawn morpheus")
+    };
+
+    let fenced = review("fenced");
+    assert!(
+        fenced.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&fenced),
+        String::from_utf8_lossy(&fenced.stderr)
+    );
+    let value = json_of(&fenced);
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["barricade"]["accepted"], true);
+    assert_eq!(value["output"], "{\n  \"findings\": [],\n  \"verdict\": \"PASS\"\n}");
+
+    let prose = review("prose");
+    assert!(!prose.status.success(), "{}", stdout(&prose));
+    let value = json_of(&prose);
+    assert_eq!(value["status"], "refused");
+    assert_eq!(value["reason"], "malformed_barricade_artifact");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

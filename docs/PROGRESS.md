@@ -77,17 +77,24 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
 
 ### ORCH-003 — Fenced reviewer verdict refused by the barricade
 - priority: P0
-- status: INVESTIGATING
+- status: VERIFIED_FIXTURE
 - objective: A reviewer artifact that is exactly one fenced JSON object is
   validated as structured JSON; prose around JSON is still refused.
 - reproduction: `morpheus run --role reviewer --harness claude` with a fake
-  Claude that returns ```json {…verdict…} ``` exits 1 with
+  Claude that returns ```json {…verdict…} ``` exited 1 with
   `malformed_barricade_artifact: artifact contains raw prose outside JSON`.
-- root_cause: `barricade::parse_structured` requires the whole artifact to be
-  bare JSON; markdown fencing is treated as prose.
-- implementation: pending.
-- tests: pending.
-- verification: pending.
+- root_cause: `barricade::parse_structured` required the whole artifact to be
+  bare JSON; markdown fencing was treated as prose.
+- implementation: `barricade::parse_structured` unwraps exactly one surrounding
+  fence with an empty/`json` info string before JSON parsing. A fence that does
+  not span the whole artifact, a non-JSON info string, an unclosed fence, or
+  prose outside it still refuses.
+- tests: `barricade::tests::one_surrounding_json_fence_is_transport_decoration`;
+  `::prose_or_extra_content_outside_the_fence_is_still_refused`;
+  `cli::reviewer_fenced_json_verdict_is_validated_but_prose_is_still_refused`.
+- verification: VERIFIED_FIXTURE (compiled binary + fake Claude stream).
+- remaining_limitations: bare JSON is still the preferred answer; a fenced
+  *plan* keeps its separate normalization (ORCH-007).
 
 ### ORCH-004 — Duplicate/preview agent messages corrupt plans and status
 - priority: P0

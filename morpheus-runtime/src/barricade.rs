@@ -50,16 +50,66 @@ impl BarricadeOutcome {
 }
 
 /// Parse the whole input as one JSON value. Anything left over is prose.
+///
+/// One surrounding markdown fence is normalized away first. Models routinely
+/// fence a structured artifact with ```json even when asked for bare JSON;
+/// the fence is transport decoration, not prose. The fence must wrap the
+/// *entire* artifact, so real prose around it is still refused.
 pub fn parse_structured(raw: &str) -> Option<Value> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
+    parse_bare_json(trimmed).or_else(|| {
+        fenced_json_body(trimmed).and_then(|body| parse_bare_json(body.trim()))
+    })
+}
+
+fn parse_bare_json(trimmed: &str) -> Option<Value> {
     let mut deserializer = serde_json::Deserializer::from_str(trimmed);
     match Value::deserialize(&mut deserializer) {
         Ok(value) if deserializer.end().is_ok() => Some(value),
         _ => None,
     }
+}
+
+/// The body of exactly one fenced block that spans the whole input, with an
+/// empty or `json` info string.
+fn fenced_json_body(text: &str) -> Option<&str> {
+    let first_line_end = text.find('\n')?;
+    let opening = text[..first_line_end].trim_start();
+    let fence = opening.chars().next()?;
+    if fence != '`' && fence != '~' {
+        return None;
+    }
+    let run = opening.chars().take_while(|ch| *ch == fence).count();
+    if run < 3 {
+        return None;
+    }
+    let info = opening[run..].trim();
+    if !info.is_empty() && !info.eq_ignore_ascii_case("json") {
+        return None;
+    }
+    // Locate the closing fence and require it to be the final non-empty line.
+    let body_and_close = &text[first_line_end + 1..];
+    let mut offset = 0usize;
+    let mut close: Option<(usize, usize)> = None;
+    for line in body_and_close.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && trimmed.chars().all(|ch| ch == fence)
+            && trimmed.chars().count() >= run
+        {
+            close = Some((offset, offset + line.len()));
+            break;
+        }
+        offset += line.len();
+    }
+    let (close_start, close_end) = close?;
+    if !body_and_close[close_end..].trim().is_empty() {
+        return None;
+    }
+    Some(&body_and_close[..close_start])
 }
 
 /// True when the artifact contains anything that is not pure JSON.
@@ -201,6 +251,41 @@ mod tests {
             err.refusal_reason(),
             Some(RefusalReason::MalformedBarricadeArtifact)
         );
+    }
+
+    #[test]
+    fn one_surrounding_json_fence_is_transport_decoration() {
+        for raw in [
+            format!("```json\n{GOOD_VERDICT}\n```"),
+            format!("~~~JSON\n{GOOD_VERDICT}\n~~~"),
+            format!("```\n{GOOD_VERDICT}\n```"),
+        ] {
+            let outcome = evaluate_artifact(&raw, Some("reviewer_verdict"), true)
+                .unwrap_or_else(|error| panic!("{raw:?}: {error}"));
+            assert_eq!(outcome.decision, BarricadeDecision::StructuredOnly);
+            assert!(outcome.schema_valid);
+            assert!(!outcome.has_raw_prose);
+        }
+    }
+
+    #[test]
+    fn prose_or_extra_content_outside_the_fence_is_still_refused() {
+        for raw in [
+            format!("Here is my verdict:\n```json\n{GOOD_VERDICT}\n```"),
+            format!("```json\n{GOOD_VERDICT}\n```\nThanks!"),
+            format!("```rust\n{GOOD_VERDICT}\n```"),
+            format!("```json\n{GOOD_VERDICT}\n```\n```json\n{GOOD_VERDICT}\n```"),
+            format!("```json\n{GOOD_VERDICT}"),
+        ] {
+            let err = match evaluate_artifact(&raw, Some("reviewer_verdict"), true) {
+                Err(error) => error,
+                Ok(_) => panic!("accepted prose: {raw:?}"),
+            };
+            assert_eq!(
+                err.refusal_reason(),
+                Some(RefusalReason::MalformedBarricadeArtifact)
+            );
+        }
     }
 
     #[test]
