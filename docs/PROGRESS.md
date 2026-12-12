@@ -1,0 +1,182 @@
+# Morpheus — execution record
+
+Living record for Phase Zero / Phase One. One work item per defect or
+deliverable. States: TODO, INVESTIGATING, IMPLEMENTED, VERIFIED_FIXTURE,
+VERIFIED_LIVE, BLOCKED, REGRESSED.
+
+## Ground truth — 2026-12-12
+
+- HEAD `c903787` (main), clean working tree except untracked `MASTER_PLAN.md`.
+- `git stash@{0}` holds a WIP from `01536cf`: adapter-mask relaxation for
+  delegated children plus Codex app-server assistant-message aggregation.
+  Preserved (not dropped). The Codex aggregation design is folded into
+  ORCH-004; the mask-relaxation design is folded into ORCH-008.
+- No `morpheus.patch` in the tree; the stashed `Morpheus-fixes.zip` contains
+  only a copy of the already-applied `morpheus.patch` (event/steer transport).
+- Baseline `cargo test --workspace`: one flaky failure,
+  `subprocess_plan_runner_executes_two_steps_and_renders_pass` (`ETXTBSY` when
+  a just-written fake harness is exec'd under parallel load). Reproduces only
+  under parallel test execution; tracked as ORCH-011.
+- Release build succeeds.
+
+## Orchestration inventory (files)
+
+| Area | File |
+|---|---|
+| Plan DAG, parser, executor, render | `morpheus-runtime/src/plan.rs` |
+| Durable run journal | `morpheus-runtime/src/plan_run.rs` |
+| Plan turn protocol (CLI + TUI) | `morpheus-cli/src/plan_turn.rs` |
+| Plan/run CLI wiring | `morpheus-cli/src/commands.rs` |
+| TUI plan pane, agents monitor, worker | `morpheus-cli/src/tui/mod.rs` |
+| Native CLI transport + sight gate | `morpheus-runtime/src/adapters.rs` |
+| Built-in loop, in-process dispatch | `morpheus-runtime/src/builtin_loop.rs` |
+| Dispatch subprocess + events | `morpheus-runtime/src/tools.rs` |
+| Codex app-server | `morpheus-runtime/src/codex.rs` |
+| Harness output normalization | `morpheus-cli/src/theme.rs` |
+| Verdict barricade | `morpheus-runtime/src/barricade.rs` |
+| Reviewer/implementer profiles | `morpheus-runtime/src/profiles.rs` |
+
+## Work items
+
+### ORCH-001 — Plan missing from Codex app-server replies
+- priority: P0
+- status: INVESTIGATING
+- objective: A Codex plan turn returns the final `morpheus-plan` message, not
+  progress narration merged with it.
+- reproduction: TUI Codex app-server path concatenates every
+  `item/agentMessage/delta` into one string. A bare progress message plus a
+  final plan message becomes `Checking the tree```morpheus-plan …`, which the
+  strict parser rejects. Unit reproduction drives
+  `CodexSession::prompt_streaming_answering` with a mock app-server.
+- root_cause: flat `String` accumulation with no message identity/phase.
+- implementation: pending.
+- tests: pending.
+- verification: pending.
+
+### ORCH-002 — Default dispatch deadline fires immediately
+- priority: P0
+- status: VERIFIED_FIXTURE
+- objective: `timeout_ms == 0` (the documented default, "no deadline") must
+  wait for the worker instead of timing out at once.
+- reproduction: `run_in_process_dispatch` computed
+  `deadline = now + 0 ms`, then `now >= deadline` was immediately true. Every
+  built-in orchestrator `dispatch` to a built-in child returned `timed_out`.
+- root_cause: zero treated as a wall-clock deadline rather than "unbounded".
+- implementation: `builtin_loop::dispatch_deadline` returns `None` for 0 and
+  clamps positive values; the poll loop waits in 50 ms slices without a
+  deadline.
+- tests: `builtin_loop::tests::zero_dispatch_timeout_is_unbounded_not_an_instant_deadline`;
+  `cli::builtin_orchestrator_in_process_dispatch_has_no_default_deadline`
+  (compiled binary + local SSE provider; asserts the child request happened and
+  the orchestrator continued). The integration test was proven to fail with the
+  old deadline logic and pass with the fix.
+- verification: VERIFIED_FIXTURE (deterministic local provider; a live provider
+  run is still required for VERIFIED_LIVE).
+- remaining_limitations: an explicit positive timeout still cancels the child
+  and reports `timed_out`; that is intended as a safety cap.
+
+### ORCH-003 — Fenced reviewer verdict refused by the barricade
+- priority: P0
+- status: INVESTIGATING
+- objective: A reviewer artifact that is exactly one fenced JSON object is
+  validated as structured JSON; prose around JSON is still refused.
+- reproduction: `morpheus run --role reviewer --harness claude` with a fake
+  Claude that returns ```json {…verdict…} ``` exits 1 with
+  `malformed_barricade_artifact: artifact contains raw prose outside JSON`.
+- root_cause: `barricade::parse_structured` requires the whole artifact to be
+  bare JSON; markdown fencing is treated as prose.
+- implementation: pending.
+- tests: pending.
+- verification: pending.
+
+### ORCH-004 — Duplicate/preview agent messages corrupt plans and status
+- priority: P0
+- status: INVESTIGATING
+- objective: A transport that emits `item.updated` (partial) and
+  `item.completed` (full) for the same assistant message must not produce two
+  concatenated text blocks.
+- reproduction: fake harness emits a partial fence in `item.updated` then the
+  full fence in `item.completed`; the normalized reply contains two fences, the
+  first unclosed, and plan extraction fails with
+  `plan block is not valid JSON at line 2, column 1`.
+- root_cause: `extract_item` maps both event kinds to `Piece::Text`; the
+  normalizers append both.
+- implementation: pending.
+- tests: pending.
+- verification: pending.
+
+### ORCH-005 — Failing step evidence hidden from the operator
+- priority: P0
+- status: INVESTIGATING
+- objective: A failed plan step displays the bounded child output and the exact
+  stopped reason in the CLI and JSON; a non-zero child exit can never be shown
+  as `status: ok`.
+- reproduction: a refused reviewer step prints only
+  `- s2 reviewer refused (error)`; the journal contains the refusal detail but
+  `--json` drops it. `run_monitored_dispatch` trusts a child's JSON
+  `status:"ok"` even when the process exits non-zero.
+- root_cause: presentation/status mapping drops `StepOutcome::output` and
+  over-trusts child JSON on non-zero exit.
+- implementation: pending.
+- tests: pending.
+- verification: pending.
+
+### ORCH-006 — Worker displayed as running before any evidence
+- priority: P0
+- status: INVESTIGATING
+- objective: A dispatched worker is `starting` until it connects or produces a
+  text/tool event; only then is it `running`.
+- reproduction: `AgentsPane.apply(Started)` sets `AgentRunState::Running`
+  before spawn confirmation; the status column says "running" even though the
+  activity line says "worker startup unconfirmed".
+- root_cause: request-to-dispatch is conflated with execution.
+- implementation: pending.
+- tests: pending.
+- verification: pending.
+
+### ORCH-007 — Single json-fenced plan needs model repair
+- priority: P1
+- status: INVESTIGATING
+- objective: One complete, valid plan object in a `json` (or bare) fence is
+  executed deterministically; prose examples, multiple plans, and raw quoted
+  JSON still require repair.
+- reproduction: planner replies with ```json {goal,steps}```; the turn spends
+  two repair rounds and then degrades to a direct answer.
+- root_cause: only `morpheus-plan` fences are accepted.
+- implementation: pending.
+- tests: pending.
+- verification: pending.
+
+### ORCH-008 — Native CLI targets refuse the role profile's axes
+- priority: P0
+- status: INVESTIGATING
+- objective: A delegated child whose adapter cannot enforce a mask axis does
+  not fail the whole plan; the relaxation is explicit and recorded. Explicit
+  operator axis requests still refuse.
+- reproduction: `/team` implementer `codex` and reviewer `reasonix`: step s1
+  exits `refused` (`unsupported_adapter_axis`). Orchestrator on `claude` is
+  refused because the default profile requests handle receipts and a visible
+  budget meter.
+- root_cause: child argv carries only role/harness/model; the child applies the
+  default role profile's policy axes regardless of adapter capability.
+- implementation: pending.
+- tests: pending.
+- verification: pending.
+
+### ORCH-011 — ETXTBSY flake in plan runner test
+- priority: P2
+- status: INVESTIGATING
+- objective: Fake harness scripts are spawned reliably under parallel tests.
+- reproduction: `cargo test --workspace` intermittently fails the plan runner
+  test with `spawn dispatch implementer: Text file busy (os error 26)`.
+- root_cause: pending (write-then-exec race; bounded retry or atomic install).
+- implementation: pending.
+- tests: pending.
+- verification: pending.
+
+## Deliverables
+
+- [ ] `docs/CAPABILITIES.md`
+- [ ] `docs/PERFORMANCE.md`
+- [ ] `docs/KNOWN_ISSUES.md`
+- [ ] `docs/ACCEPTANCE.md`

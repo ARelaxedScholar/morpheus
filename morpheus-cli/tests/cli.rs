@@ -3426,3 +3426,200 @@ for line in sys.stdin:
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A local OpenAI-compatible SSE endpoint for the built-in loop. It answers
+/// the orchestrator's first turn with a `dispatch` tool call, the in-process
+/// child with prose, and the orchestrator's follow-up with a final answer.
+fn spawn_dispatch_script_server() -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+            if let Some(end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn sse(events: &[Value]) -> String {
+        let mut body = String::new();
+        for event in events {
+            body.push_str(&format!("data: {event}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let child_requests = Arc::new(AtomicUsize::new(0));
+    let server_stop = Arc::clone(&stop);
+    let server_child_requests = Arc::clone(&child_requests);
+    let handle = std::thread::spawn(move || {
+        'accept: while !server_stop.load(Ordering::Relaxed) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break 'accept,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let request = read_request(&mut stream);
+            let response = if request.contains("[MORPHEUS IMPLEMENTER]") {
+                server_child_requests.fetch_add(1, Ordering::SeqCst);
+                sse(&[
+                    serde_json::json!({
+                        "choices": [{"delta": {"content": "child finished"}, "finish_reason": "stop"}]
+                    }),
+                    serde_json::json!({
+                        "choices": [],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 2}
+                    }),
+                ])
+            } else if request.contains("\"role\": \"tool\"")
+                || request.contains("\"role\":\"tool\"")
+            {
+                let verdict = if server_child_requests.load(Ordering::SeqCst) > 0 {
+                    "orchestrator done after child"
+                } else {
+                    "orchestrator done without child"
+                };
+                sse(&[
+                    serde_json::json!({
+                        "choices": [{"delta": {"content": verdict}, "finish_reason": "stop"}]
+                    }),
+                    serde_json::json!({
+                        "choices": [],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 2}
+                    }),
+                ])
+            } else {
+                sse(&[
+                    serde_json::json!({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_dispatch",
+                                    "function": {
+                                        "name": "dispatch",
+                                        "arguments": "{\"role\":\"implementer\",\"task\":\"do it\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    }),
+                    serde_json::json!({
+                        "choices": [],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    }),
+                ])
+            };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}/v1"), stop, child_requests, handle)
+}
+
+#[test]
+fn builtin_orchestrator_in_process_dispatch_has_no_default_deadline() {
+    let dir = temp_dir("builtin-dispatch-zero-timeout");
+    let init = run(&dir, &["init"]);
+    assert!(init.status.success(), "{}", stdout(&init));
+
+    // Route the implementer slot to the built-in harness so the orchestrator's
+    // `dispatch` uses the in-process fast path.
+    let profile_path = dir.join("profiles").join("implementer.toml");
+    let profile = std::fs::read_to_string(&profile_path).unwrap();
+    let profile = profile
+        .replace("harness = \"reasonix\"", "harness = \"morpheus\"")
+        .replace("provider = \"deepseek\"", "provider = \"ollama\"");
+    std::fs::write(&profile_path, profile).unwrap();
+
+    let (base_url, stop, child_requests, server) = spawn_dispatch_script_server();
+    let child_base = base_url.trim_end_matches("/v1").to_string();
+    let output = base(&dir)
+        .env("MORPHEUS_TRUST_WORKSPACE", "1")
+        .env("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("OLLAMA_HOST", &child_base)
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "ollama",
+            "--base-url",
+            &base_url,
+            "--model",
+            "test-model",
+            "delegate the work",
+        ])
+        .output()
+        .expect("spawn morpheus");
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    let text = value["output"].as_str().unwrap_or_default();
+    assert!(
+        child_requests.load(Ordering::SeqCst) == 1,
+        "the in-process child must actually run once: {value}"
+    );
+    assert!(
+        text.contains("orchestrator done after child"),
+        "the orchestrator must continue after the child result: {value}"
+    );
+    assert!(
+        !text.contains("timed_out"),
+        "timeout_ms=0 must not create an instant dispatch deadline: {value}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

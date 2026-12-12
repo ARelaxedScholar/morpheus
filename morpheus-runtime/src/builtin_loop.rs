@@ -43,6 +43,19 @@ fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+/// Wall-clock deadline for one delegated dispatch. `0` means unbounded, which
+/// is the dispatch default; a positive value is clamped to the global cap so a
+/// hand-edited value can never overflow `Instant`.
+fn dispatch_deadline(timeout_ms: u64) -> Option<Instant> {
+    (timeout_ms > 0).then(|| {
+        Instant::now()
+            .checked_add(Duration::from_millis(
+                timeout_ms.min(crate::tools::MAX_DISPATCH_TIMEOUT_MS),
+            ))
+            .unwrap_or_else(Instant::now)
+    })
+}
+
 /// Default cap on provider output tokens per turn.
 ///
 /// Reasoning models (DeepSeek, Claude extended thinking, etc.) count internal
@@ -1518,7 +1531,9 @@ fn run_in_process_dispatch(
         })
         .map_err(|e| RuntimeError::Tool(format!("spawn in-process {role_name}: {e}")))?;
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    // `0` means "run until it finishes" (the dispatch default). Treating it as
+    // a zero-length wall clock made every in-process delegation fail at once.
+    let deadline = dispatch_deadline(timeout_ms);
     const POLL_SLICE: Duration = Duration::from_millis(50);
     loop {
         if is_cancelled(parent_cancel.as_ref()) {
@@ -1526,7 +1541,7 @@ fn run_in_process_dispatch(
             return Err(RuntimeError::Cancelled);
         }
         let now = Instant::now();
-        if now >= deadline {
+        if deadline.is_some_and(|deadline| now >= deadline) {
             child_cancel.store(true, Ordering::SeqCst);
             return Ok(InProcessDispatchResult {
                 status: "timed_out".into(),
@@ -1534,7 +1549,9 @@ fn run_in_process_dispatch(
                 is_error: true,
             });
         }
-        let wait = (deadline - now).min(POLL_SLICE);
+        let wait = deadline
+            .map(|deadline| (deadline - now).min(POLL_SLICE))
+            .unwrap_or(POLL_SLICE);
         match rx.recv_timeout(wait) {
             Ok(Ok(run)) => {
                 return Ok(InProcessDispatchResult {
@@ -1681,6 +1698,18 @@ mod tests {
     use super::*;
     use crate::hash::sha256_hex;
     use crate::providers::{ContentBlock, ImagePart};
+
+    #[test]
+    fn zero_dispatch_timeout_is_unbounded_not_an_instant_deadline() {
+        assert!(
+            dispatch_deadline(0).is_none(),
+            "0 is the documented dispatch default and must mean no deadline"
+        );
+        assert!(dispatch_deadline(1).is_some());
+        assert!(dispatch_deadline(crate::tools::MAX_DISPATCH_TIMEOUT_MS).is_some());
+        // An absurd hand-edited value is clamped, never allowed to overflow.
+        assert!(dispatch_deadline(u64::MAX).is_some());
+    }
 
     #[test]
     fn orchestrator_prompt_states_read_only_workflow_and_dispatch_roles() {
