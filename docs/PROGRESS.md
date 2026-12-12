@@ -40,18 +40,30 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
 
 ### ORCH-001 — Plan missing from Codex app-server replies
 - priority: P0
-- status: INVESTIGATING
+- status: VERIFIED_FIXTURE
 - objective: A Codex plan turn returns the final `morpheus-plan` message, not
   progress narration merged with it.
-- reproduction: TUI Codex app-server path concatenates every
+- reproduction: the TUI Codex app-server path concatenated every
   `item/agentMessage/delta` into one string. A bare progress message plus a
-  final plan message becomes `Checking the tree```morpheus-plan …`, which the
-  strict parser rejects. Unit reproduction drives
+  final plan message became `Checking the tree```morpheus-plan …`, which the
+  strict parser rejected. Unit reproduction drives
   `CodexSession::prompt_streaming_answering` with a mock app-server.
 - root_cause: flat `String` accumulation with no message identity/phase.
-- implementation: pending.
-- tests: pending.
-- verification: pending.
+- implementation: `AssistantMessages` keeps one entry per Codex item id and
+  phase, treats `item/completed` text as authoritative over streamed deltas,
+  recovers a completion-only or `turn/completed`-only final answer, and returns
+  only the terminal `final_answer` (falling back to the last non-empty message
+  for providers that omit `phase`). Live deltas still stream unchanged.
+- tests: `codex::tests::progress_without_newline_then_a_plan_message_still_classifies`,
+  `::duplicate_plan_in_commentary_and_final_answer_is_proposed_once`,
+  `::completed_text_replaces_streamed_deltas_instead_of_duplicating`,
+  `::completion_only_final_answer_after_streamed_progress`,
+  `::turn_completion_recovers_a_never_streamed_final_answer`,
+  `::assistant_messages_keep_the_final_answer_distinct_from_commentary`,
+  `::legacy_phase_absent_falls_back_to_the_last_message`,
+  `::ordinary_streamed_reply_is_returned_once`.
+- verification: VERIFIED_FIXTURE (mock app-server; a live `codex app-server`
+  round trip remains `#[ignore]` and is still required for VERIFIED_LIVE).
 
 ### ORCH-002 — Default dispatch deadline fires immediately
 - priority: P0

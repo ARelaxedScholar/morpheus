@@ -33,6 +33,225 @@ struct CodexTurnState {
     turn_id: Option<String>,
 }
 
+/// Protocol phase for an assistant message.
+///
+/// Codex tags mid-turn narration as `commentary` and the terminal answer as
+/// `final_answer`. Providers that predate the field omit it; treat that as
+/// unknown and fall back to the last message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MessagePhase {
+    Commentary,
+    PartialAnswer,
+    FinalAnswer,
+    #[default]
+    Unknown,
+}
+
+impl MessagePhase {
+    fn from_item(item: &Value) -> Self {
+        match item.get("phase").and_then(Value::as_str) {
+            Some("commentary") => Self::Commentary,
+            Some("partial_answer") => Self::PartialAnswer,
+            Some("final_answer") => Self::FinalAnswer,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct AssistantMessage {
+    id: Option<String>,
+    phase: MessagePhase,
+    streamed: String,
+    completed: Option<String>,
+}
+
+impl AssistantMessage {
+    /// The complete text for this message. A completion event is
+    /// authoritative; accumulated deltas are only the fallback while it has
+    /// not arrived. Exactly one is returned, so text is never duplicated.
+    fn text(&self) -> &str {
+        match &self.completed {
+            Some(text) if !text.trim().is_empty() => text,
+            _ => &self.streamed,
+        }
+    }
+
+    fn observe_phase(&mut self, phase: MessagePhase) {
+        // Never let a later coarse update (for example a no-id progress item
+        // replayed at turn completion) downgrade a message already declared as
+        // the terminal answer.
+        let rank = |phase: MessagePhase| match phase {
+            MessagePhase::Unknown => 0,
+            MessagePhase::Commentary => 1,
+            MessagePhase::PartialAnswer => 2,
+            MessagePhase::FinalAnswer => 3,
+        };
+        if rank(phase) > rank(self.phase) {
+            self.phase = phase;
+        }
+    }
+}
+
+/// Assistant messages for one turn, kept distinct by item id.
+///
+/// A turn can contain several assistant messages: progress narration followed
+/// by a terminal answer. Concatenating them without a boundary lets the last
+/// message bleed into the previous one (for example a `morpheus-plan` fence
+/// that no longer starts a line), and appending a completion text to already
+/// streamed deltas duplicates it. This keeps messages separate, selects the
+/// terminal answer, and lets a completion-only final message replace the
+/// missing deltas instead of being dropped.
+#[derive(Debug, Default)]
+struct AssistantMessages {
+    messages: Vec<AssistantMessage>,
+    current: Option<usize>,
+}
+
+impl AssistantMessages {
+    fn index_of(&self, id: &str) -> Option<usize> {
+        self.messages
+            .iter()
+            .position(|message| message.id.as_deref() == Some(id))
+    }
+
+    fn push_new(&mut self, id: Option<&str>, phase: MessagePhase) -> usize {
+        let mut message = AssistantMessage {
+            id: id.map(str::to_string),
+            ..AssistantMessage::default()
+        };
+        message.observe_phase(phase);
+        self.messages.push(message);
+        self.messages.len() - 1
+    }
+
+    fn start(&mut self, id: Option<&str>, phase: MessagePhase) {
+        let index = match id.and_then(|id| self.index_of(id)) {
+            Some(index) => {
+                self.messages[index].observe_phase(phase);
+                index
+            }
+            None => self.push_new(id, phase),
+        };
+        self.current = Some(index);
+    }
+
+    fn delta(&mut self, id: Option<&str>, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let index = match id {
+            Some(id) => match self.index_of(id) {
+                Some(index) => index,
+                None => self.push_new(Some(id), MessagePhase::Unknown),
+            },
+            None => match self.current {
+                // A completion closed the current message; the next
+                // anonymous delta starts a distinct one.
+                Some(index) if self.messages[index].completed.is_none() => index,
+                _ => self.push_new(None, MessagePhase::Unknown),
+            },
+        };
+        self.messages[index].streamed.push_str(delta);
+        self.current = Some(index);
+    }
+
+    fn complete(&mut self, id: Option<&str>, phase: MessagePhase, text: &str) {
+        let index = match id {
+            Some(id) => match self.index_of(id) {
+                Some(index) => index,
+                None => self.push_new(Some(id), phase),
+            },
+            None => match self.current {
+                Some(index)
+                    if self.messages[index].text().is_empty()
+                        || self.messages[index].text() == text =>
+                {
+                    index
+                }
+                _ => self.push_new(None, phase),
+            },
+        };
+        let message = &mut self.messages[index];
+        message.observe_phase(phase);
+        if !text.is_empty() {
+            message.completed = Some(text.to_string());
+        }
+        self.current = Some(index);
+    }
+
+    /// Adopt agent messages from `turn/completed`. Items with a known id map
+    /// onto the messages we already streamed; a never-streamed final answer is
+    /// appended so a completion-only reply is recovered.
+    fn absorb_turn(&mut self, turn: &Value) {
+        // `notLoaded` carries no items and `summary` may truncate text; only
+        // trust a full item list.
+        if matches!(
+            turn.get("itemsView").and_then(Value::as_str),
+            Some("notLoaded") | Some("summary")
+        ) {
+            return;
+        }
+        let Some(items) = turn.get("items").and_then(Value::as_array) else {
+            return;
+        };
+        let mut position = 0usize;
+        for item in items {
+            if item.get("type").and_then(Value::as_str) != Some("agentMessage") {
+                continue;
+            }
+            let item_position = position;
+            position += 1;
+            let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.is_empty() {
+                continue;
+            }
+            let id = item.get("id").and_then(Value::as_str);
+            let phase = MessagePhase::from_item(item);
+            let index = match id.and_then(|id| self.index_of(id)) {
+                Some(index) => index,
+                None if id.is_none() => {
+                    match self
+                        .messages
+                        .iter()
+                        .position(|message| message.text() == text)
+                    {
+                        Some(index) => index,
+                        None if item_position < self.messages.len() => item_position,
+                        None => self.push_new(None, phase),
+                    }
+                }
+                None => self.push_new(id, phase),
+            };
+            let message = &mut self.messages[index];
+            message.observe_phase(phase);
+            message.completed = Some(text.to_string());
+        }
+    }
+
+    fn final_text(&self) -> Option<String> {
+        // The protocol marks the terminal answer with `phase: "final_answer"`.
+        // Prefer the last such message so commentary cannot bleed into it.
+        for message in self.messages.iter().rev() {
+            if message.phase == MessagePhase::FinalAnswer {
+                let text = message.text();
+                if !text.trim().is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+        }
+        // Legacy providers omit `phase`: the last non-empty message is the
+        // reply. Messages stay whole instead of being concatenated.
+        for message in self.messages.iter().rev() {
+            let text = message.text();
+            if !text.trim().is_empty() {
+                return Some(text.to_string());
+            }
+        }
+        None
+    }
+}
+
 /// A cheap, non-blocking handle the UI can use to interrupt a running turn
 /// without waiting on the session mutex the worker holds.
 #[derive(Clone)]
@@ -207,6 +426,11 @@ impl CodexSession {
     }
 
     /// Run one turn, streaming text/tool events and answering approval requests.
+    ///
+    /// Returns the terminal assistant message for the turn. Mid-turn
+    /// commentary still streams live through `on_event`, but it is not merged
+    /// into the returned reply, so its text cannot swallow or duplicate the
+    /// final answer.
     #[allow(clippy::too_many_arguments)]
     pub fn prompt_streaming_answering(
         &mut self,
@@ -231,8 +455,7 @@ impl CodexSession {
         if let Ok(mut state) = self.state.lock() {
             state.turn_id = None;
         }
-        let mut text = String::new();
-        let mut final_text: Option<String> = None;
+        let mut reply = AssistantMessages::default();
         loop {
             let message = self.read_message()?;
             if message.get("id").is_some() && message.get("method").is_none() {
@@ -298,7 +521,7 @@ impl CodexSession {
                 "item/agentMessage/delta" => {
                     if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                         if !delta.is_empty() {
-                            text.push_str(delta);
+                            reply.delta(message_item_id(&params), delta);
                             on_event(AcpEvent::Text(delta.to_string()));
                         }
                     }
@@ -312,6 +535,12 @@ impl CodexSession {
                 }
                 "item/started" => {
                     if let Some(item) = params.get("item") {
+                        if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
+                            reply.start(
+                                item.get("id").and_then(Value::as_str),
+                                MessagePhase::from_item(item),
+                            );
+                        }
                         if let Some((name, title)) = tool_item(item) {
                             on_event(AcpEvent::ToolStart { name, title });
                         }
@@ -324,11 +553,11 @@ impl CodexSession {
                             on_event(AcpEvent::ToolEnd { name, ok });
                         }
                         if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
-                            if let Some(raw) = item.get("text").and_then(Value::as_str) {
-                                if !raw.is_empty() {
-                                    final_text = Some(raw.to_string());
-                                }
-                            }
+                            reply.complete(
+                                item.get("id").and_then(Value::as_str),
+                                MessagePhase::from_item(item),
+                                item.get("text").and_then(Value::as_str).unwrap_or(""),
+                            );
                         }
                     }
                 }
@@ -352,16 +581,7 @@ impl CodexSession {
                                 "codex turn failed: {error}"
                             )));
                         }
-                        if text.is_empty() {
-                            if let Some(raw) = final_agent_message(turn) {
-                                text = raw;
-                            }
-                        }
-                        if text.is_empty() {
-                            if let Some(raw) = final_text.take() {
-                                text = raw;
-                            }
-                        }
+                        reply.absorb_turn(turn);
                     }
                     break;
                 }
@@ -375,7 +595,7 @@ impl CodexSession {
                 _ => {}
             }
         }
-        Ok(text)
+        Ok(reply.final_text().unwrap_or_default())
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -503,16 +723,11 @@ fn tool_item(item: &Value) -> Option<(String, String)> {
     Some((name, title))
 }
 
-fn final_agent_message(turn: &Value) -> Option<String> {
-    turn.get("items")?
-        .as_array()?
-        .iter()
-        .rev()
-        .find(|item| item.get("type").and_then(Value::as_str) == Some("agentMessage"))
-        .and_then(|item| item.get("text"))
+fn message_item_id(params: &Value) -> Option<&str> {
+    params
+        .get("itemId")
+        .or_else(|| params.get("item_id"))
         .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .map(str::to_string)
 }
 
 fn permission_options() -> Vec<AcpPermissionOption> {
@@ -583,8 +798,12 @@ fn file_decision(answer: &AcpPermissionAnswer) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::{extract_plan, PlanParse};
     use std::path::PathBuf;
     use std::time::Duration;
+
+    /// A minimal, valid `TeamPlan` fence used by the assembly regressions.
+    const PLAN_BLOCK: &str = "```morpheus-plan\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"t\"}]}\n```";
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -679,6 +898,280 @@ for line in sys.stdin:
         assert_eq!(usage.output_tokens, 1000);
         assert_eq!(usage.window_tokens, Some(128000));
         assert_eq!(usage.used_tokens(), 12000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn assistant_messages_keep_the_final_answer_distinct_from_commentary() {
+        let mut messages = AssistantMessages::default();
+        messages.start(Some("m1"), MessagePhase::Commentary);
+        messages.delta(Some("m1"), "Checking the tree");
+        messages.complete(Some("m1"), MessagePhase::Commentary, "Checking the tree");
+        messages.start(Some("m2"), MessagePhase::FinalAnswer);
+        messages.delta(Some("m2"), PLAN_BLOCK);
+        messages.complete(Some("m2"), MessagePhase::FinalAnswer, PLAN_BLOCK);
+
+        let reply = messages.final_text().expect("final answer");
+        assert_eq!(reply, PLAN_BLOCK);
+        assert!(!reply.contains("Checking"), "commentary must not bleed in");
+        assert!(matches!(extract_plan(&reply), PlanParse::Found(_)));
+    }
+
+    #[test]
+    fn duplicate_plan_in_commentary_and_final_answer_is_proposed_once() {
+        let mut messages = AssistantMessages::default();
+        messages.start(Some("m1"), MessagePhase::Commentary);
+        messages.delta(Some("m1"), PLAN_BLOCK);
+        messages.complete(Some("m1"), MessagePhase::Commentary, PLAN_BLOCK);
+        messages.start(Some("m2"), MessagePhase::FinalAnswer);
+        messages.delta(Some("m2"), PLAN_BLOCK);
+        messages.complete(Some("m2"), MessagePhase::FinalAnswer, PLAN_BLOCK);
+
+        let reply = messages.final_text().expect("reply");
+        assert_eq!(reply, PLAN_BLOCK);
+        assert_eq!(
+            reply.matches("morpheus-plan").count(),
+            1,
+            "one plan proposal, not two"
+        );
+        assert!(matches!(extract_plan(&reply), PlanParse::Found(_)));
+    }
+
+    #[test]
+    fn completed_text_replaces_streamed_deltas_instead_of_duplicating() {
+        let mut messages = AssistantMessages::default();
+        messages.delta(Some("m1"), "hel");
+        messages.delta(Some("m1"), "lo");
+        messages.complete(Some("m1"), MessagePhase::Unknown, "hello");
+
+        assert_eq!(messages.final_text().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn legacy_phase_absent_falls_back_to_the_last_message() {
+        let mut messages = AssistantMessages::default();
+        messages.delta(Some("m1"), "progress");
+        messages.complete(Some("m1"), MessagePhase::Unknown, "progress");
+        messages.delta(Some("m2"), PLAN_BLOCK);
+        messages.complete(Some("m2"), MessagePhase::Unknown, PLAN_BLOCK);
+
+        let reply = messages.final_text().expect("reply");
+        assert_eq!(reply, PLAN_BLOCK);
+        assert!(!reply.contains("progress"), "messages stay separate");
+    }
+
+    /// Regression: a progress message that ends without a newline must not
+    /// swallow the *next* assistant message's `morpheus-plan` fence. The old
+    /// flat concatenation produced `Checking the tree```morpheus-plan …`, which
+    /// the strict parser reads as no plan at all.
+    #[test]
+    fn progress_without_newline_then_a_plan_message_still_classifies() {
+        let dir = temp_dir("plan-boundary");
+        let mut session = spawn_mock(
+            &dir,
+            "plan_boundary",
+            r#"import json,sys
+thread="th";turn="tu"
+plan='''```morpheus-plan
+{"goal":"g","steps":[{"id":"s1","role":"implementer","task":"t"}]}
+```'''
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start": send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+        send({"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"agentMessage","id":"m1","phase":"commentary","text":""}}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"Checking the tree"}})
+        send({"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","phase":"commentary","text":"Checking the tree"}}})
+        send({"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"agentMessage","id":"m2","phase":"final_answer","text":""}}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"m2","delta":plan}})
+        send({"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m2","phase":"final_answer","text":plan}}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":turn,"items":[{"type":"agentMessage","id":"m1","phase":"commentary","text":"Checking the tree"},{"type":"agentMessage","id":"m2","phase":"final_answer","text":plan}]}}})
+"#,
+        );
+        let mut streamed = String::new();
+        let reply = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "m",
+                None,
+                PermissionPosture::Allow,
+                "go",
+                |event| {
+                    if let AcpEvent::Text(delta) = event {
+                        streamed.push_str(&delta);
+                    }
+                },
+                |_| AcpPermissionAnswer::Cancelled,
+            )
+            .unwrap();
+
+        // Live progress still streams both messages, unchanged.
+        assert_eq!(
+            streamed,
+            format!("Checking the tree{PLAN_BLOCK}"),
+            "deltas keep streaming live"
+        );
+        assert_eq!(
+            reply, PLAN_BLOCK,
+            "the final assistant message is the reply"
+        );
+        assert_eq!(
+            reply.matches("morpheus-plan").count(),
+            1,
+            "no duplicate plan proposal"
+        );
+        match extract_plan(&reply) {
+            PlanParse::Found(plan) => assert_eq!(plan.goal, "g"),
+            other => panic!("progress text must not swallow the plan fence: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A final answer that is only reported in `item/completed` (no deltas)
+    /// must still be recovered, and it must not be merged with progress.
+    #[test]
+    fn completion_only_final_answer_after_streamed_progress() {
+        let dir = temp_dir("completion-only");
+        let mut session = spawn_mock(
+            &dir,
+            "completion_only",
+            r#"import json,sys
+thread="th";turn="tu"
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start": send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+        send({"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"agentMessage","id":"m1","phase":"commentary","text":""}}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"Reading the repo"}})
+        send({"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","phase":"commentary","text":"Reading the repo"}}})
+        send({"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"agentMessage","id":"m2","phase":"final_answer","text":""}}})
+        send({"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m2","phase":"final_answer","text":"Final answer."}}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":turn,"items":[{"type":"agentMessage","id":"m1","phase":"commentary","text":"Reading the repo"},{"type":"agentMessage","id":"m2","phase":"final_answer","text":"Final answer."}]}}})
+"#,
+        );
+        let mut streamed = String::new();
+        let reply = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "m",
+                None,
+                PermissionPosture::Allow,
+                "go",
+                |event| {
+                    if let AcpEvent::Text(delta) = event {
+                        streamed.push_str(&delta);
+                    }
+                },
+                |_| AcpPermissionAnswer::Cancelled,
+            )
+            .unwrap();
+
+        assert_eq!(streamed, "Reading the repo", "only progress streamed live");
+        assert_eq!(
+            reply, "Final answer.",
+            "the completion-only final text is recovered"
+        );
+        assert!(!reply.contains("Reading"), "progress is a distinct message");
+        assert_eq!(reply.matches("Final answer.").count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A final answer that only appears in `turn/completed` (never streamed,
+    /// never item-completed) is appended as its own message.
+    #[test]
+    fn turn_completion_recovers_a_never_streamed_final_answer() {
+        let dir = temp_dir("turn-completion");
+        let mut session = spawn_mock(
+            &dir,
+            "turn_completion",
+            r#"import json,sys
+thread="th";turn="tu"
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start": send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+        send({"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"agentMessage","id":"m1","phase":"commentary","text":""}}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"Reading the repo"}})
+        send({"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","phase":"commentary","text":"Reading the repo"}}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":turn,"itemsView":"full","items":[{"type":"agentMessage","id":"m1","phase":"commentary","text":"Reading the repo"},{"type":"agentMessage","id":"m2","phase":"final_answer","text":"Done."}]}}})
+"#,
+        );
+        let mut streamed = String::new();
+        let reply = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "m",
+                None,
+                PermissionPosture::Allow,
+                "go",
+                |event| {
+                    if let AcpEvent::Text(delta) = event {
+                        streamed.push_str(&delta);
+                    }
+                },
+                |_| AcpPermissionAnswer::Cancelled,
+            )
+            .unwrap();
+
+        assert_eq!(streamed, "Reading the repo");
+        assert_eq!(reply, "Done.");
+        assert!(!reply.contains("Reading"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The ordinary path: one streamed assistant message, completed text
+    /// identical to the deltas, must come back exactly once.
+    #[test]
+    fn ordinary_streamed_reply_is_returned_once() {
+        let dir = temp_dir("ordinary");
+        let mut session = spawn_mock(
+            &dir,
+            "ordinary",
+            r#"import json,sys
+thread="th";turn="tu"
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start": send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+        send({"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"agentMessage","id":"m1","text":""}}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"hel"}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"lo"}})
+        send({"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","text":"hello"}}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":turn,"items":[{"type":"agentMessage","id":"m1","text":"hello"}]}}})
+"#,
+        );
+        let mut streamed = String::new();
+        let reply = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "m",
+                None,
+                PermissionPosture::Allow,
+                "go",
+                |event| {
+                    if let AcpEvent::Text(delta) = event {
+                        streamed.push_str(&delta);
+                    }
+                },
+                |_| AcpPermissionAnswer::Cancelled,
+            )
+            .unwrap();
+
+        assert_eq!(streamed, "hello");
+        assert_eq!(reply, "hello");
+        assert_eq!(reply.matches("hello").count(), 1, "no duplicated text");
         let _ = std::fs::remove_dir_all(dir);
     }
 
