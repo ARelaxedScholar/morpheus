@@ -594,3 +594,10 @@ native sub-agent events of KI-6.
 - Full workspace, clippy, formatting, registry, and release performance gates
   are rerun for this build before tagging.
 - Beta.1 remains a published prerelease artifact; beta.2 supersedes it.
+- `v0.2.0-beta.2` CI run `48998023884`: Formatting, Cargo Test & Clippy,
+  Release Performance Regression, and Verus & Edelweiss all green.
+- Release run `48998026770`: all four targets built and attached
+  (`x86_64`/`aarch64` Linux, `x86_64`/`aarch64` macOS).
+- Installer verification: `MORPHEUS_INSTALL_DIR=<temp> sh site/install.sh`
+  downloaded the published archive and the installed binary reported
+  `morpheus 0.2.0-beta.2`.
