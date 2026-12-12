@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Interrupted execution recovery.
 //!
 //! A plan run is killed with SIGKILL while its reviewer is still working (the

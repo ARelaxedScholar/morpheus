@@ -4536,7 +4536,7 @@ echo '{"status":"ok","output":"steered"}'
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn marker_pids(marker: &str) -> Vec<u32> {
         let mut found = Vec::new();
         let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -4559,7 +4559,7 @@ echo '{"status":"ok","output":"steered"}'
         found
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn cancelling_a_turn_kills_a_running_bash_child_promptly() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -4614,7 +4614,7 @@ echo '{"status":"ok","output":"steered"}'
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn cancelling_a_turn_kills_a_delegated_subprocess_promptly() {
         use std::os::unix::fs::PermissionsExt;

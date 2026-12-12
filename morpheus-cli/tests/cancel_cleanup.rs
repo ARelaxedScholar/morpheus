@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Cancellation acceptance: a running tool is stopped, its child process is
 //! reaped, the turn reports cancellation, and Morpheus itself stays alive.
 

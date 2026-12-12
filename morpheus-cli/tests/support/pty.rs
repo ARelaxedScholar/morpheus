@@ -322,7 +322,7 @@ impl Drop for PtySession {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn pty_slave_name(fd: libc::c_int) -> io::Result<String> {
     let mut buf = [0i8; 128];
     let rc = unsafe { libc::ptsname_r(fd, buf.as_mut_ptr(), buf.len()) };
@@ -335,4 +335,18 @@ fn pty_slave_name(fd: libc::c_int) -> io::Result<String> {
         .map(|c| *c as u8)
         .collect();
     String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pty name"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn pty_slave_name(fd: libc::c_int) -> io::Result<String> {
+    // macOS/BSD have `ptsname` but not `ptsname_r`. It is called once during
+    // spawn, before any other PTY work on this process.
+    let ptr = unsafe { libc::ptsname(fd) };
+    if ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(ptr) };
+    name.to_str()
+        .map(str::to_string)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pty name"))
 }
