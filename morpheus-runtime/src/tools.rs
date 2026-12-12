@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1471,13 +1471,16 @@ impl<'a> ToolExecutor<'a> {
             .unwrap_or(DEFAULT_BASH_TIMEOUT_MS)
             .clamp(1, MAX_BASH_TIMEOUT_MS);
 
-        let mut child = Command::new("sh")
+        let mut command_builder = Command::new("sh");
+        command_builder
             .arg("-c")
             .arg(command)
             .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        spawn_in_own_process_group(&mut command_builder);
+        let mut child = command_builder
             .spawn()
             .map_err(|e| RuntimeError::Tool(format!("spawn bash: {e}")))?;
         let stdout = child
@@ -1507,23 +1510,20 @@ impl<'a> ToolExecutor<'a> {
                         .as_ref()
                         .is_some_and(|flag| flag.load(Ordering::Relaxed))
                     {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        let _ = kill_process_tree(&mut child);
                         let _ = stdout_reader.join();
                         let _ = stderr_reader.join();
                         return Err(RuntimeError::Cancelled);
                     }
                     if Instant::now() >= deadline {
                         timed_out = true;
-                        let _ = child.kill();
-                        break child.wait().ok();
+                        break kill_process_tree(&mut child);
                     }
                     std::thread::sleep(Duration::from_millis(poll_ms));
                     poll_ms = (poll_ms * 2).min(10);
                 }
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = kill_process_tree(&mut child);
                     let _ = stdout_reader.join();
                     let _ = stderr_reader.join();
                     return Err(RuntimeError::Tool(format!("wait for bash: {error}")));
@@ -2715,6 +2715,30 @@ fn dispatch_args(
 /// Drain a child stream while capping buffered bytes slightly above
 /// `MAX_TOOL_OUTPUT_BYTES` so a runaway command (e.g. `yes`) can never OOM
 /// Morpheus while still draining the pipe so the child never stalls.
+/// Put the shell in its own process group so cancellation reaches descendants
+/// that the shell forked before it blocked. Without this, `sh -c python ...`
+/// may leave the Python child alive when only the shell is killed.
+#[cfg(unix)]
+fn spawn_in_own_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn spawn_in_own_process_group(_command: &mut Command) {}
+
+/// Kill the whole child process group, then reap the direct child.
+fn kill_process_tree(child: &mut Child) -> Option<std::process::ExitStatus> {
+    #[cfg(unix)]
+    {
+        // The bash tool spawned the child as a new group leader; a negative
+        // pid addresses every process in that group.
+        let _ = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    child.wait().ok()
+}
+
 fn drain(mut handle: impl Read) -> Vec<u8> {
     const CAP: usize = MAX_TOOL_OUTPUT_BYTES + 1024;
     let mut bytes = Vec::new();
