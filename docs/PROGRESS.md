@@ -736,6 +736,7 @@ native sub-agent events of KI-6.
 - Release performance budgets (`MORPHEUS_PERF_BUDGETS=1`) against a fresh
   `cargo build --release --locked -p morpheus-cli`: `tests/perf.rs` and
   `tests/perf_release.rs` pass.
-- Pending before publishing: tag `v0.2.0-beta.3`, CI run, release artifacts
-  and installer verification. Live vendor-harness verification is still open
-  (KI-11), so this remains a beta.
+- Local annotated tag: `v0.2.0-beta.3`.
+- Pending before publishing: push, CI run, release artifacts and installer
+  verification. Live vendor-harness verification is still open (KI-11), so
+  this remains a beta.
