@@ -14,7 +14,7 @@
 
 **The Pareto-optimal agent harness.** It absorbs every harness it wraps, so it is never worse than the best of them — and it adds the control plane they lack. This is the invariant we build against, not a claim that every gap is closed today.
 
-One fast native Rust binary (~11 MB stripped, ~5 MB tarball, ~3.6 ms CLI startup, zero Electron, local-first) that runs anywhere you have a shell (local terminal, `tmux`, Neovim `:terminal`, SSH, NixOS):
+One fast native Rust binary (~14 MB stripped, ~6 MB tarball, ~3 ms CLI startup, zero Electron, local-first) that runs anywhere you have a shell (local terminal, `tmux`, Neovim `:terminal`, SSH, NixOS):
 
 1. **A unified terminal pane that absorbs your existing setup**: models, sessions, auth, skills, MCP servers, and project rules across Claude Code, Codex, OpenCode, Pi, Reasonix, and Antigravity (`agy`).
 2. **A standalone built-in coding agent** with a lean 4-tool loop (`read`, `write`, `edit`, `bash`), BYOK providers, and an optional `/freehand` bash-only mode with zero external installs required.
@@ -35,7 +35,7 @@ Switch models and harnesses mid-conversation with `Ctrl+P`, resume conversations
 
 GUI control planes are great when you want a desktop or mobile inbox. Morpheus is built for engineers who live in the terminal and want none of the Electron overhead:
 
-- **Instant and tiny:** single Rust binary (~11 MB stripped, ~5 MB tarball), lazy transcript rendering, bounded memory, zero Node/Chromium daemon. Runs over SSH and inside `tmux` with OSC 52 clipboard passthrough, `Ctrl+Z`/`fg`, and inline `!<cmd>` streaming shell.
+- **Instant and tiny:** single Rust binary (~14 MB stripped, ~6 MB tarball), lazy transcript rendering, bounded memory, zero Node/Chromium daemon. Runs over SSH and inside `tmux` with OSC 52 clipboard passthrough, `Ctrl+Z`/`fg`, and inline `!<cmd>` streaming shell.
 - **Absorbs everything you already configured:** open Morpheus in a repo and it immediately picks up your local harness model catalogs, foreign conversation sessions (`/resume`), PTY login/logout (`/auth`), Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and workspace instruction files (`/rules`).
 - **Git safety without leaving the terminal:** automatic per-turn lightweight Git checkpoints (stored under `refs/morpheus/checkpoints/*` without touching `HEAD`, `.git/index`, or `git stash`), reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
 - **No downside with `/naked`:** if Morpheus's default context shaping or policy layer ever gets in the way, run `/naked on` to attach straight to native harness sessions and pass full verbatim history on hotswaps.
@@ -132,8 +132,9 @@ Read @README.md for project context.
 
 Headless `morpheus run` treats a `/name` with no matching command as a normal
 prompt and sends it unchanged. In the TUI and pane, unknown slash words print
-`unknown command` instead (built-ins always win). `morpheus run "/review
-src/lib.rs" --dry-run` previews the expanded prompt without dispatching.
+`unknown command` instead (built-ins always win). `morpheus run --role
+implementer "/review src/lib.rs" --dry-run` previews the expanded prompt without
+dispatching.
 
 ---
 
@@ -376,9 +377,9 @@ morpheus doctor                                      # Cheap health checks (--de
 morpheus capabilities --json                         # Typed per-harness capability matrix (--harness NAME to filter)
 morpheus sessions search "auth" --json               # Search resumable conversations (--include-children for sub-agents)
 morpheus sessions inspect <id> --json                # Session metadata and recent messages
-morpheus run --harness morpheus --dry-run "check"    # Preview gated request without calling an API
+morpheus run --role implementer --harness morpheus --dry-run "check"   # Preview a gated request without calling an API
 morpheus swap --from agy --to claude --intent "..."  # Seal a SHA-256 handoff packet between harnesses
-morpheus verify cmd --task t1 --claim "tests" -- cargo test
+morpheus verify cmd --task t1 --claim "tests" --artifact target/release/morpheus -- cargo test
 morpheus ledger verify                               # Verify the SHA-256 hash chain
 morpheus mcp list --json                             # MCP servers discovered from every harness
 morpheus mcp tools context7 --json                   # Live tools from one server
@@ -488,7 +489,10 @@ reviewer verdict-format repairs inside `execute_plan`.
 
 Exit semantics:
 
-- A direct answer, or a clean `pass`, exits `0`.
+- A direct answer, a clean `pass`, or an executed plan with no reviewer step
+  (`plan.status="unverified"`) exits `0`. `unverified` means every step ran but
+  nothing reviewed the work; scripts that require review must check the status
+  (or use `edelweiss_verify`/`morpheus verify` for a deterministic Mark).
 - `needs_fix`, `failed`, `blocked`, or a non-zero plan/harness turn exits `1`.
 - A malformed or roster-invalid plan is auto-repaired up to 2 times. If repair
   fails, one final direct-answer turn is requested: its status decides the exit

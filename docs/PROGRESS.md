@@ -776,3 +776,140 @@ native sub-agent events of KI-6.
   search 20 ms / 9.4 MiB without the huge body; 220 ms / 10.5 MiB when scanning
   128 MiB. Filesystem: 10,008 `statx`, 31 `openat`, 2,237 `read`, 11
   `getdents64`. Recorded in `docs/PERFORMANCE.md`.
+
+## Stabilization — feature freeze (2026-12-12)
+
+Feature development is suspended; this section records only correctness,
+reliability, performance and polish work on existing functionality.
+
+### STAB-001 — A harness could be handed a model it does not offer (P0)
+- priority: P0
+- status: VERIFIED_FIXTURE (plus a real harness's catalog/validation path;
+  a live model turn still needs a provider key)
+- objective: every automatically selected model is one the target harness
+  actually offers, on first launch, after a harness switch, and in a headless
+  run.
+- reproduction: with the installed Reasonix 2.61.0, `morpheus run --role free
+  --harness reasonix` emitted `--model deepseek-v4.1-pro` and the harness
+  returned `unknown model "deepseek-v4.1-pro"`; the TUI started on
+  `deepseek-flash/deepseek-v4-flash` and the same error arrived on the first
+  prompt. Its live `reasonix doctor --json` catalog resolves
+  `deepseek-flash/deepseek-flash` instead.
+- root cause: startup and CLI model selection used a config-only catalog
+  (`live = false`). Reasonix silently drops config model entries it does not
+  resolve and validates the rest in `session/new`, so the config-derived id is
+  not authoritative. The TUI's live catalog existed only for the model picker
+  and was published only after every harness's command returned.
+- implementation:
+  - `morpheus-cli/src/tui/mod.rs`: `ModelCatalog::start(workspace, priority)`
+    publishes config-only rows, then resolves the active harness's live rows
+    first, then the full catalog. `compatible_model_choice` +
+    `TuiState::reconcile_model_catalog` adopt the live default when an
+    automatically selected model is absent; an explicit `/model`, picker
+    choice, or saved preference is never overridden. `model_auto` tracks the
+    distinction and is persisted as `model_auto` in `prefs.json`, so a stale
+    auto-selection from an older build is corrected on the next launch while a
+    deliberate operator pick is not.
+  - `morpheus-cli/src/commands.rs`: an explicit `--harness` resolves that
+    harness's default; a Reasonix profile id is corrected when the live catalog
+    does not list it. An explicit `--model` always wins.
+  - `morpheus-runtime/src/models.rs`: non-blocking default selection reads a
+    recent resolved Reasonix catalog from the disk cache before falling back to
+    the config; `reasonix doctor`'s `key_present: false` now marks those models
+    unavailable with the missing key named.
+  - `morpheus-cli/src/tui/mod.rs`: a rejected model produces an actionable
+    `press Ctrl+P` hint (`HarnessFailure::Model`).
+- tests:
+  - `cli::explicit_harness_uses_that_harnesses_model_catalog`
+  - `cli::reasonix_corrects_a_model_its_live_catalog_does_not_offer`
+  - `tui::tests::live_catalog_reconciliation_keeps_listed_models_and_adopts_the_default`
+  - `tui::tests::priority_catalog_replaces_only_that_harness`
+  - `tui::tests::failure_classifier_detects_auth_and_quota_cleanly`
+  - `models::tests::reasonix_doctor_models_are_the_resolved_catalog`
+- verification: compiled-binary dry-run argv assertions, a PTY startup that
+  reconciles the model within 4 s and persists it to `prefs.json`, and the
+  installed Reasonix accepting the selected id (it then reports the missing
+  provider key in this isolated HOME, which is the expected next boundary).
+- remaining: a live provider turn is still required for VERIFIED_LIVE; the
+  catalog declarations remain adapter/harness reports, not a vendor build
+  guarantee (KI-11).
+
+### STAB-002 — KI-7: an unreviewed plan claimed `pass`
+- priority: P1
+- status: VERIFIED_FIXTURE
+- objective: execution without a reviewer is visibly distinct from a reviewed
+  pass.
+- implementation: `plan_status` returns `unverified` when no reviewer verdict
+  or reviewer step exists; `plan_exit_code` treats `unverified` as executed
+  (exit 0) but `PlanRun::finish` records the run as completed; the tone is
+  warning, never success. KI-7 is marked resolved.
+- tests: `plan::tests::plan_status_treats_a_stopped_dispatch_as_failed`;
+  `plan_turn::tests::plan_exit_code_passes_executed_plans_and_fails_the_rest`;
+  `cli::a_plan_without_a_reviewer_reports_unverified_not_pass`.
+- verification: compiled binary plan protocol (implementer-only plan →
+  `plan.status="unverified"`, exit 0, synthesis runs).
+
+### STAB-003 — A malformed profile did not name its file
+- priority: P2
+- status: VERIFIED_FIXTURE
+- implementation: `profiles::load_profile` maps read and parse failures to
+  `InvalidProfile` with the path; no silent fallback.
+- test: `profiles::tests::a_malformed_profile_error_names_the_file`.
+- verification: `morpheus status` in a workspace with `profiles/broken.toml`
+  now prints `invalid profile: parse profile ./profiles/broken.toml: …`.
+
+### STAB-004 — CLI/documentation drift (verify artifact, EDG spelling)
+- priority: P3
+- status: VERIFIED_FIXTURE
+- implementation: README's `morpheus verify cmd` example now includes the
+  required `--artifact` (the Mark binds the artifact hash); CLI help explains
+  it. `--edg` accepts both `gdr-ccs` and the spec/profile spelling `gdr_ccs`;
+  README's `morpheus run` examples include the required `--role`.
+- test: `cli::edg_axis_accepts_the_spec_and_cli_spellings`.
+- verification: compiled binary dry-run for both spellings selects the same
+  axis; `verify cmd --help` names the artifact requirement.
+
+### STAB-005 — A fast quit could lose the last turn (P1)
+- priority: P1
+- status: VERIFIED_FIXTURE
+- objective: a turn that is visible on screen is searchable/resumable after
+  the process exits, even if `/quit` (or Ctrl+C) arrives while the turn is
+  finishing.
+- reproduction: `tests/conversation.rs` intermittently failed under parallel
+  load: the resume picker could not find the assistant answer by content even
+  though it had been rendered. The transcript append ran on a detached thread
+  and `/quit` exited without waiting; the preferences/history queue had the
+  same exposure.
+- implementation:
+  - `morpheus-cli/src/tui/mod.rs`: transcript appends register their
+    `JoinHandle`; `flush_transcript_writes()` joins them on `/quit` and on every
+    exit path (including Ctrl+C) and before `/resume` scans. If the registry is
+    poisoned, the write happens synchronously instead of being dropped.
+  - `flush_persist_queue()` sends an ordered `PersistTask::Flush` and waits for
+    the existing prefs/history writer (bounded to 2 s) on exit.
+  - `checkpoint_inflight_turn()` persists the live partial assistant text and
+    tool pills before exit, so quitting during a stream keeps what the operator
+    already saw (labelled interrupted).
+- tests: `tui::tests::flush_transcript_writes_waits_for_a_pending_append`,
+  `tui::tests::flush_persist_queue_applies_earlier_writes`, and ten consecutive
+  runs of `tests/conversation.rs::a_conversation_survives_exit_and_is_found_by_its_content`.
+- verification: the previously flaky PTY scenario is green across repeated
+  runs; the partial checkpoint is labelled, not shown as a complete answer.
+
+### Stabilization acceptance run — 2026-12-12
+- `cargo fmt --all -- --check`: clean.
+- `cargo clippy -p morpheus-runtime -p morpheus-cli --all-targets --no-deps -- -D warnings`:
+  clean.
+- CI-style workspace suite (Verus-only tests skipped): **767 passed, 0 failed,
+  3 ignored** (two release perf reports and the live Codex app-server round
+  trip).
+- `tests/registry.rs`: 3 passed, including the new CAP-02/CAP-06 test rows.
+- Release `tests/perf.rs`: first content 27 ms, one-shot turn 27 ms, status
+  2 ms, 9,680 KiB RSS.
+- Release `tests/perf_release.rs`: first frame 21 ms, echo 20 ms, first-token
+  overhead 88 ms, child dispatch 9 ms, `/resume` 20 ms, 3,000-turn replay
+  62 ms, idle RSS 11.0 MiB, 0 idle children. Model resolution: cold external
+  run 45 ms, warm 4 ms (see `docs/PERFORMANCE.md`).
+- Live vendor/provider runs remain unavailable in this environment (KI-11);
+  every claim above is fixture-verified or driven through the compiled binary
+  against the installed harness's own catalog/validation, not a live model turn.

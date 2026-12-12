@@ -25,16 +25,33 @@ OpenAI-compatible SSE provider with a fixed 20 ms delay, so the measured
 |---|---:|---:|---:|---|
 | `status` cold start (first run) | — | — | ≤ 1,000 ms | not reported separately; warmed first |
 | `status` warm start | 1 ms | 1 ms | ≤ 1,000 ms | pass |
-| First content, cold workspace (mock provider) | 26 ms | — | ≤ 3,000 ms | pass |
-| First content, warm (mock provider) | 26 ms | 36 ms | ≤ 1,000 ms | pass |
-| Whole one-shot turn (mock provider) | 26 ms | 38 ms | ≤ 2,000 ms | pass |
+| First content, cold workspace (mock provider) | 36 ms | — | ≤ 3,000 ms | pass |
+| First content, warm (mock provider) | 27 ms | 27 ms | ≤ 1,000 ms | pass |
+| Whole one-shot turn (mock provider) | 27 ms | 28 ms | ≤ 2,000 ms | pass |
 | Deterministic `learn` (no model) | 1 ms | 2 ms | ≤ 500 ms | pass |
 | `learn` with one mock model call | 22 ms | 22 ms | — | reference |
-| Peak RSS (one-shot process) | 9,228 KiB | — | ≤ 150,000 KiB | pass |
+| Peak RSS (one-shot process) | 9,680 KiB | — | ≤ 150,000 KiB | pass |
 
 Environment: `target/release/morpheus`, isolated `HOME`/XDG, local mock
 provider, `--model perf-model`, no MCP servers configured. The 20 ms provider
 delay is included in first-content and turn-total.
+
+### Model resolution (reasonix, release, isolated HOME)
+
+A one-shot run against an external harness resolves that harness's own model
+catalog. With the installed Reasonix 2.61.0, `run --role free --dry-run`
+measured:
+
+| Path | Wall clock |
+|---|---:|
+| Cold (runs `reasonix doctor --json`) | 45 ms |
+| Warm (in-process/disk catalog cache) | 4 ms |
+| `MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY=1`, no cache | 7 ms |
+
+So the correctness fix costs one bounded harness-catalog call on a cold
+external-harness run (38 ms here) and nothing on the warm path. The TUI does the
+same call on a background thread after the first frame; the first interactive
+frame remains 21 ms in the PTY budget below.
 
 ## Measurement note: ambient configuration dominates cold start
 
@@ -67,14 +84,14 @@ MORPHEUS_PERF_BIN="$PWD/target/release/morpheus" \
 | First interactive frame | 21 ms | ≤ 1,500 ms | pass |
 | First keystroke echo | 20 ms | ≤ 250 ms | pass |
 | Enter → provider dispatch | 0 ms (local) | ≤ 1,000 ms | pass |
-| Provider first token → screen | 366 ms (300 ms injected provider delay) | n/a | pass |
-| Morpheus first-token overhead | 66 ms | ≤ 250 ms | pass |
-| Child process dispatch (fake harness, median of 5) | 8 ms | ≤ 500 ms | pass |
+| Provider first token → screen | 388 ms (300 ms injected provider delay) | n/a | pass |
+| Morpheus first-token overhead | 88 ms | ≤ 250 ms | pass |
+| Child process dispatch (fake harness, median of 5) | 9 ms | ≤ 500 ms | pass |
 | `/resume` open over 2,301 sessions | 20 ms | ≤ 500 ms | pass |
 | Content search over 2,301 sessions | 20 ms | ≤ 500 ms | pass |
-| Resume a 3,000-turn conversation | 41 ms | ≤ 3,000 ms | pass |
-| Idle TUI RSS | 10.8 MiB | ≤ 150 MiB | pass |
-| Peak child RSS (one-shot) | 16.9 MiB | ≤ 150 MiB | pass |
+| Resume a 3,000-turn conversation | 62 ms | ≤ 3,000 ms | pass |
+| Idle TUI RSS | 11.0 MiB | ≤ 150 MiB | pass |
+| Peak child RSS (one-shot) | 17.3 MiB | ≤ 150 MiB | pass |
 | Idle child processes | 0 | 0 | pass |
 | Prompt prefix (free role, "hello world") | 1,767 tokens | — | reference |
 | Tool schema bytes / count | 4,932 B / 9 tools | — | reference |

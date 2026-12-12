@@ -98,17 +98,26 @@ keeps its identifier and history and adds a **Resolved** record.
 - **Done when:** each adapter forwards native child events into the universal
   event interface. Owner: Phase Two.
 
-## KI-7 — Plan without a reviewer reports `pass`
+## KI-7 — Plan without a reviewer reports `pass` (RESOLVED — VERIFIED_FIXTURE)
 
-- **Symptom:** a plan containing only implementer steps has no PASS verdict but
-  `plan_status` returns `pass` because every dispatched step succeeded.
-- **Interpretation:** the plan ran; it was not reviewed. The status does not
-  claim a verified review (verdict is `null`), but a script that only reads
-  `status` can mistake execution for verification.
-- **Workaround:** require a reviewer step in plans that need verification; use
-  `edelweiss_verify`/`morpheus verify` for a deterministic Mark.
-- **Done when:** a distinct `unverified` status (or a required-reviewer policy)
-  is added. Owner: Phase One follow-up.
+- **Resolved:** stabilization phase (feature freeze), fixture-verified. A plan
+  whose steps all succeeded but that never ran a reviewer step now reports
+  `plan.status="unverified"` with `verdict: null`. A reviewer verdict (or a
+  reviewer step in the outcome) is required for `pass`. The durable journal
+  records the run as `completed` (there is nothing to resume), and the CLI still
+  exits `0` because execution succeeded; scripts that need proof of review must
+  read the distinct status (or use `edelweiss_verify`/`morpheus verify`).
+- **Symptom (historical):** a plan containing only implementer steps had no
+  PASS verdict but `plan_status` returned `pass` because every dispatched step
+  succeeded, so a script that only read `status` could mistake execution for
+  verification.
+- **Evidence:** `plan::tests::plan_status_treats_a_stopped_dispatch_as_failed`
+  (unreviewed outcome), `plan_turn::tests::plan_exit_code_passes_executed_plans_and_fails_the_rest`,
+  and `cli::a_plan_without_a_reviewer_reports_unverified_not_pass` (compiled
+  binary; implementer-only plan → `unverified`, exit 0, synthesis still runs).
+- **Remaining limitation:** `unverified` does not mean unverified work; it means
+  no reviewer step reviewed it. A deterministic verifier Mark remains a
+  separate, stronger signal.
 
 ## KI-8 — Long-running provider turns still depend on transport health
 

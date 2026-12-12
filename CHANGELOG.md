@@ -4,6 +4,39 @@
 
 ### Fixed
 
+- **A harness-selected model is now one that harness actually offers.** The
+  TUI's startup default and `morpheus run`'s model selection could come from a
+  config-only catalog. Reasonix drops config entries it does not resolve and
+  validates the rest in `session/new`, so a first prompt could fail with
+  `unknown model "deepseek-flash/deepseek-v4-flash"`. The TUI now resolves the
+  active harness's live catalog first (without blocking the first frame) and
+  reconciles an automatically selected model against it; the CLI resolves a
+  model for an explicit `--harness`, and corrects a Reasonix id its live
+  catalog does not list. A rejected-model failure now shows an actionable
+  “press Ctrl+P” hint instead of only the vendor message.
+- **A fast quit no longer loses the last turn.** Visual-transcript appends ran
+  on detached threads and `/quit`/Ctrl+C could exit first, so a rendered
+  assistant answer was sometimes not yet on disk (the resume content search
+  flaked under load). Appends now register their handles; exit joins them,
+  flushed prefs/prompt-history writes are ordered, and a turn still streaming
+  at exit persists its visible partial text marked `interrupted`.
+- **Reasonix availability follows `reasonix doctor`.** `provider.key_present:
+  false` now marks every model on that provider unavailable with the missing
+  key named, instead of showing `ok` for a model the harness cannot
+  authenticate.
+- **A plan without a reviewer reports `unverified`, not `pass` (KI-7).** The
+  status requires a reviewer verdict or a reviewer step; the durable journal
+  still records the run as completed, and the CLI still exits `0` because the
+  work executed. Scripts that need proof of review should read the distinct
+  status.
+- **A malformed profile error names the file.** `invalid profile: parse profile
+  ./profiles/x.toml: …` instead of a bare TOML line/column, so the broken file
+  is obvious in a multi-profile workspace.
+- **`--edg gdr_ccs` is accepted.** The spec/profile spelling and the CLI's
+  `gdr-ccs` now select the same axis (the CLI's own value name was `gdr_ccs`).
+- **`morpheus verify cmd` documentation matches the CLI.** The README example
+  now includes the required `--artifact`, and `--help` explains that the Mark
+  binds that file's SHA-256.
 - **Session retrieval no longer stops at 200 collected sessions.** The CLI used
   a recency-ordered collection cap before child/harness/content filtering, so
   an older primary conversation behind 200+ newer sidechains disappeared from
@@ -30,6 +63,18 @@
 
 ### Verification
 
+- `tests/cli.rs::explicit_harness_uses_that_harnesses_model_catalog` and
+  `::reasonix_corrects_a_model_its_live_catalog_does_not_offer` drive the
+  compiled binary; the TUI catalog/reconciliation units are
+  `tui::tests::live_catalog_reconciliation_keeps_listed_models_and_adopts_the_default`
+  and `tui::tests::priority_catalog_replaces_only_that_harness`.
+- `plan::tests::plan_status_treats_a_stopped_dispatch_as_failed` covers the
+  unreviewed outcome and `tests/cli.rs::a_plan_without_a_reviewer_reports_unverified_not_pass`
+  drives the compiled plan protocol end to end.
+- `profiles::tests::a_malformed_profile_error_names_the_file`,
+  `models::tests::reasonix_doctor_models_are_the_resolved_catalog`, and
+  `tests/cli.rs::edg_axis_accepts_the_spec_and_cli_spellings` cover the smaller
+  corrections.
 - `fault_matrix::ten_thousand_newer_sidechains_never_hide_the_oldest_primary_session`
   drives the compiled binary over 10,001 sessions and resolves the oldest
   primary by id and content.

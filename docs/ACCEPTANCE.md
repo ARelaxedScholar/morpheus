@@ -92,3 +92,20 @@ acceptance adds evidence that the Phase One table could not provide:
 
 Audit, layer design, mutation evidence and honesty boundaries:
 `docs/ASSURANCE.md`. Release numbers: `docs/PERFORMANCE.md`.
+
+## Stabilization — feature freeze (2026-12-12)
+
+Existing functionality audited through the compiled binary, real PTY and the
+installed harness catalogs. Live provider turns remain unavailable in this
+environment, so these are fixture/compiled-binary evidence unless stated.
+
+| Defect | Reproduction | Fix | Evidence | State |
+|---|---|---|---|---|
+| STAB-001 harness rejected an auto-selected model | `run --role free --harness reasonix` sent `deepseek-v4.1-pro`; TUI started on `deepseek-flash/deepseek-v4-flash`; Reasonix: `unknown model` | live priority catalog + TUI reconciliation; CLI harness/model resolution; cached resolved catalog; model-failure hint | `cli::explicit_harness_uses_that_harnesses_model_catalog`, `cli::reasonix_corrects_a_model_its_live_catalog_does_not_offer`, `tui::tests::live_catalog_reconciliation_keeps_listed_models_and_adopts_the_default`, PTY startup | Fixture + installed-harness catalog |
+| STAB-002 unreviewed plan claimed `pass` (KI-7) | implementer-only plan had `status=pass`, `verdict=null` | distinct `unverified` status; journal completed; exit 0 | `cli::a_plan_without_a_reviewer_reports_unverified_not_pass` | Fixture |
+| STAB-003 malformed profile had no path | `invalid profile: … line 1, column 6` | error names the profile file | `profiles::tests::a_malformed_profile_error_names_the_file` | Fixture |
+| STAB-004 doc/CLI drift | `verify cmd` README example missed `--artifact`; `gdr_ccs` rejected | README + help; accepting both spellings | `cli::edg_axis_accepts_the_spec_and_cli_spellings` | Fixture |
+| STAB-005 fast quit lost the last turn | PTY resume-content search flaked under load | join transcript appends on exit/`/resume`; ordered prefs flush; partial checkpoint | `conversation::…` (10 consecutive runs), `tui::tests::flush_transcript_writes_waits_for_a_pending_append`, `flush_persist_queue_applies_earlier_writes` | Fixture |
+
+The fixture suite is green; a live vendor/provider run is still required for
+`VERIFIED_LIVE` (KI-11).
