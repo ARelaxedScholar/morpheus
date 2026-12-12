@@ -237,18 +237,39 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
 
 ### ORCH-011 — ETXTBSY flake in plan runner test
 - priority: P2
-- status: INVESTIGATING
+- status: VERIFIED_FIXTURE
 - objective: Fake harness scripts are spawned reliably under parallel tests.
-- reproduction: `cargo test --workspace` intermittently fails the plan runner
+- reproduction: `cargo test --workspace` intermittently failed the plan runner
   test with `spawn dispatch implementer: Text file busy (os error 26)`.
-- root_cause: pending (write-then-exec race; bounded retry or atomic install).
-- implementation: pending.
-- tests: pending.
-- verification: pending.
+- root_cause: `execve` while the script is still open for writing (a test or an
+  installer replacing a harness binary).
+- implementation: `tools::spawn_dispatch_child` retries a
+  `ExecutableFileBusy`/`ETXTBSY` spawn three times with a short backoff, then
+  returns the real error.
+- tests: `tools::tests::a_briefly_busy_executable_is_retried_instead_of_failing_the_dispatch`.
+- verification: VERIFIED_FIXTURE.
+
+### ORCH-012 — A read-only plan step on an external target ran writable
+- priority: P0
+- status: VERIFIED_FIXTURE
+- objective: A `read_only: true` reviewer step is either enforced or refused,
+  never silently given write authority.
+- reproduction: `SubprocessPlanRunner.supports_read_only()` is false for an
+  external harness; `execute_sequential_step` skipped `set_read_only` and
+  dispatched the step with the normal reviewer profile.
+- root_cause: the plan flag was treated as a hint for external targets.
+- implementation: `execute_sequential_step` stops before dispatch with an
+  actionable reason. A built-in reviewer still runs under the enforced
+  `--read-only` child; a normal (non-read-only) external reviewer is unchanged.
+- tests: `plan::tests::a_read_only_step_is_refused_instead_of_dispatched_on_an_unenforceable_target`.
+- verification: VERIFIED_FIXTURE.
+- remaining_limitations: native read-only enforcement on external harnesses is
+  still a Phase Four capability (KI-9).
 
 ## Deliverables
 
-- [ ] `docs/CAPABILITIES.md`
-- [ ] `docs/PERFORMANCE.md`
-- [ ] `docs/KNOWN_ISSUES.md`
-- [ ] `docs/ACCEPTANCE.md`
+- [x] `docs/CAPABILITIES.md`
+- [x] `docs/PERFORMANCE.md`
+- [x] `docs/KNOWN_ISSUES.md`
+- [x] `docs/ACCEPTANCE.md`
+- [x] `docs/PROGRESS.md`
