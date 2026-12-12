@@ -274,3 +274,68 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
 - [x] `docs/KNOWN_ISSUES.md`
 - [x] `docs/ACCEPTANCE.md`
 - [x] `docs/PROGRESS.md`
+
+## Acceptance run — 2026-12-12
+
+Environment: Linux amd64, debug test binaries for black-box tests, release
+binary for performance.
+
+### Automated
+
+`cargo test --workspace` — **658 passed, 0 failed, 2 ignored**:
+
+| Target | Passed |
+|---|---:|
+| `morpheus-cli` unit/TUI (`--bin morpheus`) | 147 |
+| `morpheus-cli` black-box (`tests/cli.rs`) | 72 |
+| `morpheus-runtime` unit (`--lib`) | 410 |
+| `morpheus-runtime` integration (`tests/runtime.rs`, `native_delivery.rs`) | 16 |
+| ignored | live Codex app-server round trip, release perf report |
+
+Release performance (`docs/PERFORMANCE.md`): 26 ms first content, 26 ms
+one-shot turn, 9,228 KiB peak RSS with an isolated mock provider; ambient
+config measured separately (10,050 ms / 144,468 KiB) and recorded as a
+configuration effect, not a code claim.
+
+### Compiled-binary workflows driven by deterministic fake harnesses
+
+| Workflow | Result |
+|---|---|
+| reasonix orchestrator → codex implementer → claude fenced reviewer | pass, two steps, `verdict=PASS` |
+| claude orchestrator with default profile | pass; `relaxed_axes=[receipts,budget_meter]` |
+| claude orchestrator with explicit `--receipts handle` | refused `unsupported_adapter_axis` |
+| json-fenced plan | pass, `repairs=0`, exactly one planner call |
+| partial `item.updated` + `item.completed` plan | pass, one fence |
+| fenced reviewer verdict | accepted; prose still refused |
+| implementer prints `BOOM` and exits 2 | status `failed`, output shown in human + JSON |
+| silent implementer sleeps 1.25 s | pass; no arbitrary deadline |
+| plan resume after reviewer crash | implementer runs once, reviewer retried once, pass |
+| missing `/team` target | blocked with the exact `/team …` command |
+| no plan needed | direct answer, no dispatch |
+| cancelled/pre-cancelled dispatch | child killed / never spawned |
+| parallel read-only reviewers | concurrent only with the built-in `--read-only` runner |
+
+### Still unverified
+
+Live Claude/Codex/Pi/OpenCode/ACP runs; a PTY-driven TUI session; multi-hour
+workers; a real provider outage; native toolset-name mapping (KI-1); native
+read-only enforcement for external reviewers (KI-9).
+
+### Stash reconciliation
+
+`stash@{0}` remains preserved. Its Codex app-server aggregation hunk was
+applied (ORCH-001) and its audit/tests run. Its mask-relaxation design was
+extended into ORCH-008 (all unenforceable axes, planner and child, explicitly
+recorded). The stashed `Morpheus-fixes.zip` contains only a copy of the
+already-applied `morpheus.patch`; neither binary artifact is committed.
+
+## Definition of done for this assignment
+
+- Phase Zero inventory, capability matrix, performance baseline, known issues,
+  acceptance and progress records exist and are committed.
+- Phase One P0 orchestration defects are reproduced through production paths,
+  fixed, covered by regression tests, and re-run through the compiled binary
+  where practical.
+- No test, permission, verification or validation was weakened. The one
+  attempted stricter read-only guard was reverted because it contradicted the
+  documented external-reviewer behavior; the gap is recorded (KI-9).
