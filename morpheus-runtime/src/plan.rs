@@ -15,6 +15,7 @@
 //! a CommonMark parser.
 
 use crate::barricade::{self, ReviewerFinding, ReviewerVerdict};
+use crate::diagnostics::error_class;
 use crate::error::{Result, RuntimeError};
 use crate::tools::InProcessDispatchResult;
 use serde::{Deserialize, Serialize};
@@ -1106,6 +1107,17 @@ fn execute_sequential_step<R: PlanRunner>(
     // A sequential read-only reviewer still runs under an enforced read-only
     // child when the runner supports it. Use a clone so the flag can never
     // leak to a later implementer on the shared runner.
+    crate::diagnostics::record(
+        crate::diagnostics::DiagnosticEventKind::WorkerStart,
+        Some("plan"),
+        format!(
+            "step {:?} role={} timeout_ms={} read_only={}",
+            step.id,
+            step.role,
+            step_timeout,
+            is_read_only(step)
+        ),
+    );
     let result = if is_read_only(step) && runner.supports_read_only() {
         let mut reader = runner.clone();
         reader.set_read_only(true);
@@ -1116,10 +1128,23 @@ fn execute_sequential_step<R: PlanRunner>(
     let result = match result {
         Ok(result) => result,
         Err(error) => {
+            crate::diagnostics::record_error(
+                error_class(&error),
+                Some("plan"),
+                format!("step {:?} dispatch failed: {error}", step.id),
+            );
             outcome.stopped = Some(format!("dispatch {:?} failed: {error}", step.id));
             return false;
         }
     };
+    crate::diagnostics::record(
+        crate::diagnostics::DiagnosticEventKind::WorkerFinish,
+        Some("plan"),
+        format!(
+            "step {:?} role={} status={} error={}",
+            step.id, step.role, result.status, result.is_error
+        ),
+    );
     outcome.steps.push(step_outcome(step, &result));
     if result.is_error {
         outcome.stopped = Some(if result.status == "cancelled" {
@@ -1391,6 +1416,14 @@ fn execute_parallel_wave<R: PlanRunner>(
                 }
                 let task = reviewer_task_for(plan, index, &step.task, outcome);
                 let step_timeout = step_timeout_ms(step, timeout_ms);
+                crate::diagnostics::record(
+                    crate::diagnostics::DiagnosticEventKind::WorkerStart,
+                    Some("plan"),
+                    format!(
+                        "reader {:?} role={} timeout_ms={}",
+                        step.id, step.role, step_timeout
+                    ),
+                );
                 let mut child = runner.clone();
                 child.set_read_only(true);
                 handles.push((
@@ -1413,6 +1446,14 @@ fn execute_parallel_wave<R: PlanRunner>(
             let step = &plan.steps[index];
             match result {
                 Ok(result) => {
+                    crate::diagnostics::record(
+                        crate::diagnostics::DiagnosticEventKind::WorkerFinish,
+                        Some("plan"),
+                        format!(
+                            "reader {:?} role={} status={} error={}",
+                            step.id, step.role, result.status, result.is_error
+                        ),
+                    );
                     let completed = step_outcome(step, &result);
                     outcome.steps.push(completed.clone());
                     if result.is_error {

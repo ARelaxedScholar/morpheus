@@ -6,6 +6,7 @@
 
 #![allow(dead_code)]
 
+pub mod github;
 pub mod harness;
 pub mod provider;
 pub mod pty;

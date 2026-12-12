@@ -15,12 +15,14 @@ pub mod barricade;
 pub mod builtin_loop;
 pub mod codex;
 pub mod custom_commands;
+pub mod diagnostics;
 pub mod engine;
 pub mod error;
 pub mod git_safety;
 pub mod handoff;
 pub mod hash;
 pub mod instructions;
+pub mod issues;
 pub mod keybindings;
 pub mod learn;
 pub mod ledger;
@@ -61,6 +63,13 @@ pub use custom_commands::{
     find as find_custom_command, CustomCommand, MAX_COMMAND_FILE_BYTES, MAX_EXPANDED_PROMPT_BYTES,
     MAX_INCLUDE_FILE_BYTES, MAX_TOTAL_INCLUDE_BYTES,
 };
+pub use diagnostics::{
+    build_report, build_report_with_snapshot, error_class, payload_digest, record, record_error,
+    record_runtime_error, sanitize_text, BufferSnapshot, DiagnosticBuffer, DiagnosticContext,
+    DiagnosticEnvironment, DiagnosticEventKind, DiagnosticReport, IssueDraft, IssueKind,
+    RecordedEvent, DIAGNOSTIC_SCHEMA_VERSION, MAX_DIAGNOSTIC_EVENTS, MAX_EVENT_DETAIL_CHARS,
+    MAX_ISSUE_BODY_BYTES,
+};
 pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
 pub use git_safety::{
@@ -73,6 +82,12 @@ pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
 pub use instructions::{
     discover_project_instructions, render_project_instructions_block, ProjectInstruction,
     MAX_INSTRUCTION_FILE_BYTES, MAX_TOTAL_INSTRUCTIONS_BYTES,
+};
+pub use issues::{
+    auth_status, comment_report, find_duplicate_reports, parse_diagnostic_fingerprint,
+    resolve_token, submit_report, valid_repo, AuthStatus, AuthToken, CreatedComment, CreatedIssue,
+    GitHubClient, IssueError, IssueTarget, RemoteIssue, RepoVisibility, DEFAULT_GITHUB_API,
+    DEFAULT_GITHUB_WEB, DEFAULT_ISSUE_REPO,
 };
 pub use learn::{card_text, distill, marked_row, pick_distiller, DistilledCard};
 pub use ledger::{

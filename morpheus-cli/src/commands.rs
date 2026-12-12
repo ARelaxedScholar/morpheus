@@ -84,6 +84,8 @@ pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
         "image",
         "attach",
         "export",
+        "bug",
+        "git_issue",
         "name",
         "rename",
         "compact",

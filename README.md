@@ -322,6 +322,38 @@ morpheus
 | Queue your next prompt while a reply is still streaming | Type and press `Enter` |
 | Suspend to shell / resume with `fg` | `Ctrl+Z` |
 | Hot-swap color theme | `/theme <name>` |
+| Report a defect with privacy-preserving diagnostics | `/bug <description>`, `/git_issue <description>` |
+
+### Diagnostic issue reports
+
+`/bug <description>` and `/git_issue <description>` collect a bounded,
+allowlisted snapshot of runtime state and open an editable review pane. The
+pane shows the exact title and body, the target repository, and its visibility
+(public repositories are called out explicitly). Nothing is sent until you
+press `Ctrl+S` and then `y`; any edit invalidates the prior confirmation.
+
+The report includes the Morpheus version, platform, role, harness, model,
+execution phase, worker lifecycle, error classifications, timings, and the
+observable event-delivery summary. It deliberately excludes conversation
+content, source code, raw tool arguments, credentials, environment variables,
+and personal filesystem paths. Sanitization is deterministic and local
+(regex-free prefix/key/value and path redaction), with no model call or network
+request.
+
+* `w` exports the reviewed Markdown offline (no authentication needed).
+* `d` lists existing reports whose local fingerprint matches. Duplicate
+  detection only reads issue metadata/bodies from GitHub; it transmits no
+  diagnostic content. `l` links an existing issue in the body, and `c` comments
+  the exact reviewed body after a second explicit confirmation.
+* The default destination is `ARelaxedScholar/morpheus`. Authentication reuses
+  `GH_TOKEN` / `GITHUB_TOKEN`, then `gh auth token`. Submissions are plain
+  GitHub REST calls; there is no daemon, automatic telemetry, background
+  polling, or extra model call.
+* Overrides for forks and testing: `MORPHEUS_ISSUE_REPO`,
+  `MORPHEUS_ISSUE_VISIBILITY` (`public`/`private`), `MORPHEUS_GITHUB_API`,
+  `MORPHEUS_GITHUB_WEB`, `MORPHEUS_ISSUE_EXPORT_DIR`, and
+  `MORPHEUS_DISABLE_GH_CLI=1`. Use a private test repository, never the
+  production one.
 
 ---
 

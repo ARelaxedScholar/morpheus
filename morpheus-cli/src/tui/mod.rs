@@ -47,6 +47,12 @@ use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
     SteerMailbox,
 };
+use morpheus_runtime::diagnostics::{
+    self as diagnostics, DiagnosticContext, DiagnosticEventKind, IssueKind, MAX_ISSUE_BODY_BYTES,
+};
+use morpheus_runtime::issues::{
+    self as issues, AuthStatus, CreatedComment, CreatedIssue, IssueError, IssueTarget, RemoteIssue,
+};
 use morpheus_runtime::keybindings::{
     self as keys, Context as KeyContext, KeyEvent as BindingKey, Keymap,
 };
@@ -120,6 +126,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/copy", "copy last assistant reply to clipboard"),
     ("/image", "[path|clear]  attach an image file (or press Ctrl+V to paste from clipboard)"),
     ("/export", "[path]  export conversation transcript to Markdown"),
+    ("/bug", "<description>  review & submit a privacy-preserving diagnostic issue"),
+    ("/git_issue", "<description>  same review pane; title uses the [issue] prefix"),
     ("/name", "<name>  rename the current session tab"),
     ("/settings", "interactive TUI settings editor"),
     ("/mouse", "[on|off]  toggle terminal mouse capture (on by default; off = native text select/copy)"),
@@ -1180,6 +1188,140 @@ struct PendingPlan {
     plan: TeamPlan,
     /// Index of the [`EntryKind::Plan`] card in `entries`.
     entry_index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportFocus {
+    Title,
+    Body,
+}
+
+impl ReportFocus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Body => "body",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Title => Self::Body,
+            Self::Body => Self::Title,
+        }
+    }
+}
+
+/// The issue review pane. It owns the exact title/body the operator approved;
+/// edits reset the confirmation digest so a changed payload can never ride on
+/// an earlier "yes".
+struct ReportPane {
+    kind: IssueKind,
+    title: String,
+    body: String,
+    fingerprint: String,
+    target: IssueTarget,
+    auth: AuthStatus,
+    focus: ReportFocus,
+    editor: Option<(ReportFocus, InlineEditor)>,
+    scroll: usize,
+    status: Option<(String, bool)>,
+    /// Digest captured when the operator asked to submit. `Some` means the
+    /// confirmation prompt is up; a mismatch at `y` invalidates it.
+    confirm_digest: Option<String>,
+    /// Issue number awaiting explicit comment confirmation.
+    comment_confirm: Option<u64>,
+    duplicates: Vec<RemoteIssue>,
+    duplicate_selection: usize,
+    duplicate_checked: bool,
+    task: Option<Receiver<ReportTaskMsg>>,
+}
+
+impl ReportPane {
+    fn digest(&self) -> String {
+        diagnostics::payload_digest(&self.title, &self.body)
+    }
+
+    fn set_status(&mut self, message: impl Into<String>, ok: bool) {
+        self.status = Some((message.into(), ok));
+    }
+
+    fn selected_duplicate(&self) -> Option<&RemoteIssue> {
+        if self.duplicates.is_empty() {
+            return None;
+        }
+        self.duplicates
+            .get(self.duplicate_selection.min(self.duplicates.len() - 1))
+    }
+
+    /// Write the reviewed payload to a Markdown file. This is the offline path:
+    /// it makes no network request and never needs authentication.
+    fn export(&self) -> std::io::Result<PathBuf> {
+        let dir = export_dir();
+        std::fs::create_dir_all(&dir)?;
+        let slug: String = self
+            .title
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-');
+        let slug = if slug.is_empty() { "diagnostic" } else { slug };
+        let slug: String = slug.chars().take(48).collect();
+        let suffix = self.fingerprint.get(..8).unwrap_or("draft");
+        let path = dir.join(format!("{slug}-{suffix}.md"));
+        let title = serde_json::to_string(&self.title).unwrap_or_else(|_| "\"\"".into());
+        let contents = format!(
+            "---\ntitle: {title}\nrepository: {}\nvisibility: {}\nfingerprint: {}\n---\n\n{}",
+            self.target.repo,
+            self.target.visibility.label(),
+            self.fingerprint,
+            self.body
+        );
+        std::fs::write(&path, contents)?;
+        Ok(path)
+    }
+}
+
+fn clamp_text_bytes(input: &str, max: usize) -> String {
+    if input.len() <= max {
+        return input.to_string();
+    }
+    let marker = "\n[truncated]";
+    let budget = max.saturating_sub(marker.len());
+    let mut end = budget.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{marker}", &input[..end])
+}
+
+fn export_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MORPHEUS_ISSUE_EXPORT_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(state).join("morpheus").join("issues");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("morpheus")
+            .join("issues");
+    }
+    std::env::temp_dir().join("morpheus-issues")
+}
+
+enum ReportTaskMsg {
+    Submitted(Result<CreatedIssue, IssueError>),
+    Duplicates(Result<Vec<RemoteIssue>, IssueError>),
+    Commented(u64, Result<CreatedComment, IssueError>),
 }
 
 /// A finished plan run handed back from the background execution thread.
@@ -3502,6 +3644,8 @@ struct TuiState {
     approval_modal: Option<ApprovalModal>,
     auth_modal: Option<AuthModal>,
     team_modal: Option<TeamModal>,
+    /// Diagnostic issue review pane (`/bug`, `/git_issue`).
+    report_pane: Option<ReportPane>,
     auth_hub: AuthHub,
     branches: Vec<SavedBranch>,
     pending_foreground: Option<PendingForegroundAction>,
@@ -3889,6 +4033,7 @@ impl TuiState {
             approval_modal: None,
             auth_modal: None,
             team_modal: None,
+            report_pane: None,
             auth_hub: AuthHub::new(),
             branches: Vec::new(),
             pending_foreground: None,
@@ -4605,6 +4750,11 @@ impl TuiState {
     /// warm session lock), kills any active shell child, preserves partial
     /// streamed text/tools, and clears the busy state immediately.
     fn cancel_active_turn(&mut self, preserve_partial: bool, reason: &str) {
+        diagnostics::record(
+            DiagnosticEventKind::WorkerFinish,
+            Some("tui"),
+            format!("worker cancelled · {reason}"),
+        );
         // Drop the card first: the worker's reply channel closes and its
         // resolver answers `cancelled` instead of blocking forever.
         self.approval_modal = None;
@@ -5152,6 +5302,7 @@ impl TuiState {
             || self.tree_modal.is_some()
             || self.settings_modal.is_some()
             || self.plan_pane.is_some()
+            || self.report_pane.is_some()
             || self.agents_pane.open
     }
 
@@ -6008,6 +6159,184 @@ impl TuiState {
         self.team_modal = Some(TeamModal::open_at(slot));
     }
 
+    /// Build a diagnostic report from the live process and open the exact
+    /// payload in an editable review pane. This makes no network request.
+    fn open_issue_report(&mut self, kind: IssueKind, description: &str) {
+        let description = description.trim();
+        if description.is_empty() {
+            self.push_system(
+                "usage",
+                match kind {
+                    IssueKind::Bug => "/bug <description>  open the diagnostic report review pane",
+                    IssueKind::GitIssue => {
+                        "/git_issue <description>  open the diagnostic report review pane"
+                    }
+                },
+                SystemTone::Warning,
+            );
+            return;
+        }
+        let busy = self.is_busy();
+        let context = DiagnosticContext {
+            role: Some(self.role.clone()),
+            harness: Some(self.harness.clone()),
+            model: Some(self.model.clone()),
+            provider: self.provider.clone(),
+            permission: Some(self.permission.label().to_string()),
+            phase: Some(if busy {
+                self.live_status.clone().unwrap_or_else(|| "running".into())
+            } else {
+                "idle".into()
+            }),
+            worker_state: Some(if busy {
+                "running".into()
+            } else {
+                "idle".into()
+            }),
+            worker_elapsed_ms: self
+                .busy_since
+                .map(|started| started.elapsed().as_millis() as u64),
+            uptime_ms: self.started_at.elapsed().as_millis() as u64,
+        };
+        let report = diagnostics::build_report(kind, description, context);
+        let target = IssueTarget::from_env();
+        let draft = report.issue_draft(&target.repo, target.visibility.label());
+        let auth = issues::auth_status();
+        let status = if target.visibility.is_public_warning() {
+            (
+                "This repository is public or unverified: anyone can read the report.".to_string(),
+                false,
+            )
+        } else {
+            (
+                "Review the exact title and body before submitting.".to_string(),
+                true,
+            )
+        };
+        diagnostics::record(
+            DiagnosticEventKind::Note,
+            Some("report"),
+            format!(
+                "{} report opened · fingerprint {}",
+                kind.as_str(),
+                &draft.fingerprint[..draft.fingerprint.len().min(8)]
+            ),
+        );
+        self.report_pane = Some(ReportPane {
+            kind,
+            title: draft.title,
+            body: draft.body,
+            fingerprint: draft.fingerprint,
+            target,
+            auth,
+            focus: ReportFocus::Title,
+            editor: None,
+            scroll: 0,
+            status: Some(status),
+            confirm_digest: None,
+            comment_confirm: None,
+            duplicates: Vec::new(),
+            duplicate_selection: 0,
+            duplicate_checked: false,
+            task: None,
+        });
+        self.role_toast = Some(format!(
+            "/{} review · nothing is sent until you confirm",
+            kind.as_str()
+        ));
+        self.toast_seen = None;
+    }
+
+    /// Drain one GitHub worker result. Runs on the UI thread and never blocks.
+    fn poll_report_task(&mut self) -> bool {
+        let mut message: Option<ReportTaskMsg> = None;
+        let mut disconnected = false;
+        if let Some(pane) = self.report_pane.as_ref() {
+            if let Some(rx) = pane.task.as_ref() {
+                match rx.try_recv() {
+                    Ok(value) => message = Some(value),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
+                }
+            }
+        }
+        if message.is_none() && !disconnected {
+            return false;
+        }
+        if let Some(pane) = self.report_pane.as_mut() {
+            pane.task = None;
+        }
+        match message {
+            Some(ReportTaskMsg::Submitted(Ok(issue))) => {
+                let title = self
+                    .report_pane
+                    .as_ref()
+                    .map(|pane| pane.title.clone())
+                    .unwrap_or_default();
+                self.report_pane = None;
+                self.push_system(
+                    "issue created",
+                    format!("#{} · {}\n{title}", issue.number, issue.url),
+                    SystemTone::Success,
+                );
+                self.role_toast = Some(format!("issue #{} · {}", issue.number, issue.url));
+                self.toast_seen = None;
+            }
+            Some(ReportTaskMsg::Submitted(Err(error))) => {
+                if let Some(pane) = self.report_pane.as_mut() {
+                    pane.set_status(format!("not submitted: {error}"), false);
+                }
+            }
+            Some(ReportTaskMsg::Duplicates(Ok(duplicates))) => {
+                if let Some(pane) = self.report_pane.as_mut() {
+                    let count = duplicates.len();
+                    pane.duplicates = duplicates;
+                    pane.duplicate_selection = 0;
+                    pane.duplicate_checked = true;
+                    pane.set_status(
+                        if count == 0 {
+                            "no existing report with this diagnostic fingerprint".to_string()
+                        } else {
+                            format!(
+                                "{count} existing report(s) share this fingerprint · [l] link · [c] comment"
+                            )
+                        },
+                        true,
+                    );
+                }
+            }
+            Some(ReportTaskMsg::Duplicates(Err(error))) => {
+                if let Some(pane) = self.report_pane.as_mut() {
+                    pane.set_status(format!("duplicate check failed: {error}"), false);
+                }
+            }
+            Some(ReportTaskMsg::Commented(number, Ok(comment))) => {
+                self.report_pane = None;
+                self.push_system(
+                    "issue comment created",
+                    format!("#{number} · {}", comment.url),
+                    SystemTone::Success,
+                );
+                self.role_toast = Some(format!("commented on #{number} · {}", comment.url));
+                self.toast_seen = None;
+            }
+            Some(ReportTaskMsg::Commented(number, Err(error))) => {
+                if let Some(pane) = self.report_pane.as_mut() {
+                    pane.comment_confirm = None;
+                    pane.set_status(format!("comment on #{number} failed: {error}"), false);
+                }
+            }
+            None => {
+                if disconnected {
+                    if let Some(pane) = self.report_pane.as_mut() {
+                        pane.set_status("GitHub worker stopped unexpectedly", false);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn apply_team_slot_choice(&mut self, slot: TeamSlot, choice: ModelChoice) {
         if !choice.available {
             self.push_system(
@@ -6634,8 +6963,9 @@ impl TuiState {
                         }
                     }
                     Ok(WorkerMsg::Status(status)) => {
-                        self.live_status = Some(status);
+                        self.live_status = Some(status.clone());
                         self.live_last_event_at = Some(Instant::now());
+                        diagnostics::record(DiagnosticEventKind::Phase, Some("tui"), status);
                         changed = true;
                     }
                     Ok(WorkerMsg::TextChunk(chunk)) => {
@@ -6695,6 +7025,11 @@ impl TuiState {
                         self.live_status = Some(format!("running {tool}"));
                         self.live_phase_thought = false;
                         self.live_last_event_at = Some(Instant::now());
+                        diagnostics::record(
+                            DiagnosticEventKind::ToolCall,
+                            Some("tui"),
+                            format!("tool {tool}"),
+                        );
                         self.live_tools.push(ToolPill {
                             tool,
                             summary,
@@ -6707,6 +7042,11 @@ impl TuiState {
                         changed = true;
                     }
                     Ok(WorkerMsg::ToolEnd { tool, is_error }) => {
+                        diagnostics::record(
+                            DiagnosticEventKind::ToolResult,
+                            Some("tui"),
+                            format!("tool {tool} error={is_error}"),
+                        );
                         let target_idx = self
                             .live_tools
                             .iter()
@@ -6742,6 +7082,11 @@ impl TuiState {
                         } else {
                             "waiting for your approval".into()
                         });
+                        diagnostics::record(
+                            DiagnosticEventKind::Phase,
+                            Some("tui"),
+                            "waiting for operator approval",
+                        );
                         self.live_last_event_at = Some(Instant::now());
                         self.approval_modal = Some(ApprovalModal {
                             request,
@@ -6792,6 +7137,16 @@ impl TuiState {
         if let Some(completion) = plan_done {
             let cancelled = self.plan_cancel_requested
                 || completion.outcome.stopped.as_deref() == Some("cancelled");
+            diagnostics::record(
+                DiagnosticEventKind::WorkerFinish,
+                Some("tui"),
+                format!(
+                    "plan finished cancelled={cancelled} stopped={:?} rounds={} steps={}",
+                    completion.outcome.stopped,
+                    completion.outcome.rounds,
+                    completion.outcome.steps.len()
+                ),
+            );
             self.finish_plan_thread();
             self.plan_cancel_requested = false;
             let PlanCompletion {
@@ -6857,6 +7212,7 @@ impl TuiState {
         }
 
         if let Some(reason) = plan_blocked {
+            diagnostics::record_error("plan_blocked", Some("tui"), reason.clone());
             if let Some(run_id) = self.plan_run_id.as_deref() {
                 if let Ok(journal) = PlanJournal::load(&self.state_dir, run_id) {
                     let _ = journal.update(|run| run.mark_interrupted());
@@ -6896,6 +7252,22 @@ impl TuiState {
         }
 
         if let Some(result) = done {
+            diagnostics::record(
+                DiagnosticEventKind::WorkerFinish,
+                Some("tui"),
+                match &result {
+                    WorkerResult::Assistant { footer, .. } => {
+                        format!("worker finished assistant · {footer}")
+                    }
+                    WorkerResult::DryRun { .. } => "worker finished dry-run".to_string(),
+                    WorkerResult::Refused { reason, .. } => {
+                        format!("worker finished refused · {reason:?}")
+                    }
+                    WorkerResult::Error(error) => {
+                        format!("worker finished error · {error}")
+                    }
+                },
+            );
             self.worker_rx = None;
             self.busy_since = None;
             self.live_status = None;
@@ -7085,6 +7457,11 @@ impl TuiState {
                     detail,
                     ledger,
                 } => {
+                    diagnostics::record_error(
+                        format!("refusal:{reason:?}"),
+                        Some("tui"),
+                        detail.clone(),
+                    );
                     let was_final_answer = self.plan_mode == PlanMode::FinalAnswer;
                     self.plan_mode = PlanMode::Off;
                     self.restore_pending_handoff();
@@ -7103,6 +7480,7 @@ impl TuiState {
                     }
                 }
                 WorkerResult::Error(err) => {
+                    diagnostics::record_error("worker", Some("tui"), err.clone());
                     let was_final_answer = self.plan_mode == PlanMode::FinalAnswer;
                     self.plan_mode = PlanMode::Off;
                     self.restore_pending_handoff();
@@ -7147,6 +7525,11 @@ impl TuiState {
                 }
             }
         } else if disconnected {
+            diagnostics::record_error(
+                "worker_disconnect",
+                Some("tui"),
+                "worker channel disconnected".to_string(),
+            );
             self.finish_plan_thread();
             self.plan_cancel_requested = false;
             self.worker_rx = None;
@@ -8853,6 +9236,19 @@ impl TuiState {
                     }
                 }
             }
+            "bug" | "git_issue" => {
+                let description = raw
+                    .split_once(char::is_whitespace)
+                    .map(|(_, description)| description)
+                    .unwrap_or("")
+                    .trim();
+                let kind = if cmd == "bug" {
+                    IssueKind::Bug
+                } else {
+                    IssueKind::GitIssue
+                };
+                self.open_issue_report(kind, description);
+            }
             "name" | "rename" => {
                 let raw_name = rest.join("-");
                 if raw_name.trim().is_empty() {
@@ -9971,6 +10367,11 @@ impl TuiState {
         self.live_tools.clear();
         self.reset_live_stream();
         self.live_status = Some(format!("$ {cmd}"));
+        diagnostics::record(
+            DiagnosticEventKind::WorkerStart,
+            Some("tui"),
+            "shell passthrough started".to_string(),
+        );
 
         let dir = self.dir.clone();
         let cmd_owned = cmd.to_string();
@@ -11071,6 +11472,14 @@ impl TuiState {
         // is the synthesis turn, which flips to Synthesizing on PlanDone.
         self.plan_mode = PlanMode::AwaitingPlan;
         self.live_status = Some(format!("plan 0/{steps} · Alt+A monitor"));
+        diagnostics::record(
+            DiagnosticEventKind::WorkerStart,
+            Some("tui"),
+            format!(
+                "plan started · {steps} steps · harness={} model={}",
+                self.harness, self.model
+            ),
+        );
         // A plan runs as a real worker: Ctrl+C / force-send must reach it.
         self.next_turn_id = self.next_turn_id.wrapping_add(1);
         let turn = TurnToken::new(self.next_turn_id);
@@ -11399,6 +11808,19 @@ impl TuiState {
             "dispatching to {}",
             theme::harness_display(&self.harness)
         ));
+        diagnostics::record(
+            DiagnosticEventKind::WorkerStart,
+            Some("tui"),
+            format!(
+                "turn {}{} role={} harness={} model={} provider={}",
+                self.next_turn_id,
+                if internal { " internal" } else { "" },
+                self.role,
+                self.harness,
+                self.model,
+                self.provider.as_deref().unwrap_or("-")
+            ),
+        );
 
         let dir = self.dir.clone();
         let state_dir = self.state_dir.clone();
@@ -12416,6 +12838,9 @@ pub fn run(
         if state.poll_mcp() {
             dirty = true;
         }
+        if state.poll_report_task() {
+            dirty = true;
+        }
         if state.poll_toast_expiry() {
             dirty = true;
         }
@@ -12556,6 +12981,7 @@ pub fn run(
                             || state.tree_modal.is_some()
                             || state.settings_modal.is_some()
                             || state.approval_modal.is_some()
+                            || state.report_pane.is_some()
                         {
                             // These modals own the keyboard and do not accept
                             // pasted text; never leak the payload into the
@@ -13078,6 +13504,305 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
 }
 
 /// Keys for the plan review card: accept, edit in `$EDITOR`, or refuse.
+fn handle_report_key(state: &mut TuiState, key: KeyEvent) {
+    let Some(mut pane) = state.report_pane.take() else {
+        return;
+    };
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    // A network request owns the pane until it completes. Do not accept edits
+    // that would make the submitted payload diverge from what is on screen.
+    if pane.task.is_some() {
+        if key.code == KeyCode::Esc {
+            pane.set_status(
+                "a GitHub request is in flight; wait for it to finish",
+                false,
+            );
+        }
+        state.report_pane = Some(pane);
+        return;
+    }
+
+    if pane.editor.is_some() {
+        handle_report_editor_key(&mut pane, key);
+        state.report_pane = Some(pane);
+        return;
+    }
+
+    if let Some(number) = pane.comment_confirm {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                if !pane.auth.available {
+                    pane.comment_confirm = None;
+                    pane.set_status(format!("cannot comment: {}", pane.auth.display()), false);
+                } else {
+                    spawn_report_comment(&mut pane, number);
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                pane.comment_confirm = None;
+                pane.set_status("comment cancelled; nothing sent", true);
+            }
+            _ => {}
+        }
+        state.report_pane = Some(pane);
+        return;
+    }
+
+    if let Some(approved) = pane.confirm_digest.clone() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                if pane.digest() != approved {
+                    pane.confirm_digest = None;
+                    pane.set_status(
+                        "payload changed since confirmation; review and confirm again",
+                        false,
+                    );
+                } else if !pane.auth.available {
+                    pane.confirm_digest = None;
+                    pane.set_status(format!("cannot submit: {}", pane.auth.display()), false);
+                } else {
+                    spawn_report_submit(&mut pane);
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                pane.confirm_digest = None;
+                pane.set_status("submission cancelled; nothing sent", true);
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') if !ctrl => {
+                // Editing from the confirmation prompt is always allowed, but
+                // it invalidates the pending approval.
+                let value = match pane.focus {
+                    ReportFocus::Title => pane.title.clone(),
+                    ReportFocus::Body => pane.body.clone(),
+                };
+                pane.confirm_digest = None;
+                pane.editor = Some((pane.focus, InlineEditor::new(&value)));
+                pane.set_status(
+                    "confirmation cleared · Enter saves the edit · confirm again",
+                    false,
+                );
+            }
+            _ => {}
+        }
+        state.report_pane = Some(pane);
+        return;
+    }
+
+    let mut keep_pane = true;
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') if !ctrl => {
+            keep_pane = false;
+        }
+        KeyCode::Tab | KeyCode::BackTab => {
+            pane.focus = pane.focus.next();
+        }
+        KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('E') if !ctrl => {
+            let value = match pane.focus {
+                ReportFocus::Title => pane.title.clone(),
+                ReportFocus::Body => pane.body.clone(),
+            };
+            pane.editor = Some((pane.focus, InlineEditor::new(&value)));
+            pane.set_status(
+                format!(
+                    "editing {} · Enter save · Alt+Enter newline · Esc cancel",
+                    pane.focus.label()
+                ),
+                true,
+            );
+        }
+        KeyCode::Up => pane.scroll = pane.scroll.saturating_sub(1),
+        KeyCode::Down => pane.scroll = pane.scroll.saturating_add(1),
+        KeyCode::PageUp => pane.scroll = pane.scroll.saturating_sub(10),
+        KeyCode::PageDown => pane.scroll = pane.scroll.saturating_add(10),
+        KeyCode::Home => pane.scroll = 0,
+        KeyCode::End => pane.scroll = pane.body.lines().count().saturating_sub(1),
+        KeyCode::Char('[') => {
+            pane.duplicate_selection = pane.duplicate_selection.saturating_sub(1);
+        }
+        KeyCode::Char(']') => {
+            if pane.duplicate_selection + 1 < pane.duplicates.len() {
+                pane.duplicate_selection += 1;
+            }
+        }
+        KeyCode::Char('w') | KeyCode::Char('W') if !ctrl => match pane.export() {
+            Ok(path) => pane.set_status(format!("exported Markdown to {}", path.display()), true),
+            Err(error) => pane.set_status(format!("export failed: {error}"), false),
+        },
+        KeyCode::Char('d') | KeyCode::Char('D') if !ctrl => {
+            spawn_duplicate_check(&mut pane);
+        }
+        KeyCode::Char('l') | KeyCode::Char('L') if !ctrl => {
+            if let Some(duplicate) = pane.selected_duplicate().cloned() {
+                let reference = format!("Related: #{}", duplicate.number);
+                if !pane.body.contains(&reference) {
+                    pane.body.push_str(&format!("\n\n{reference}\n"));
+                    pane.confirm_digest = None;
+                    pane.set_status(
+                        format!("linked existing issue #{} in the body", duplicate.number),
+                        true,
+                    );
+                } else {
+                    pane.set_status(
+                        format!("issue #{} is already linked", duplicate.number),
+                        true,
+                    );
+                }
+            } else {
+                pane.set_status("no duplicate selected; press [d] to check", false);
+            }
+        }
+        KeyCode::Char('c') | KeyCode::Char('C') if !ctrl => {
+            if let Some(duplicate) = pane.selected_duplicate().cloned() {
+                pane.comment_confirm = Some(duplicate.number);
+                pane.set_status(
+                    format!(
+                        "comment on #{} posts the exact body above · y confirm · n cancel",
+                        duplicate.number
+                    ),
+                    false,
+                );
+            } else {
+                pane.set_status("no duplicate selected; press [d] to check", false);
+            }
+        }
+        KeyCode::Char('s') | KeyCode::Char('S') if ctrl => {
+            if pane.title.trim().is_empty() {
+                pane.set_status("title cannot be empty", false);
+            } else if !pane.auth.available {
+                pane.set_status(format!("cannot submit: {}", pane.auth.display()), false);
+            } else {
+                pane.confirm_digest = Some(pane.digest());
+                pane.set_status(
+                    format!(
+                        "submit to {} ({})? y confirms the exact payload · n returns",
+                        pane.target.repo,
+                        pane.target.visibility.label()
+                    ),
+                    false,
+                );
+            }
+        }
+        _ => {}
+    }
+    if keep_pane {
+        state.report_pane = Some(pane);
+    }
+}
+
+fn handle_report_editor_key(pane: &mut ReportPane, key: KeyEvent) {
+    let Some((focus, mut editor)) = pane.editor.take() else {
+        return;
+    };
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let mut keep = true;
+    let mut commit = false;
+    match key.code {
+        KeyCode::Esc => {
+            keep = false;
+            pane.set_status(format!("{} edit cancelled", focus.label()), true);
+        }
+        KeyCode::Enter if alt => editor.insert_char('\n'),
+        KeyCode::Enter => commit = true,
+        KeyCode::Char('j') | KeyCode::Char('J') if ctrl => editor.insert_char('\n'),
+        KeyCode::Backspace if alt => editor.delete_word_back(),
+        KeyCode::Backspace => editor.backspace(),
+        KeyCode::Delete => editor.delete_forward(),
+        KeyCode::Left => editor.move_left(),
+        KeyCode::Right => editor.move_right(),
+        KeyCode::Home => editor.move_home(),
+        KeyCode::End => editor.move_end(),
+        KeyCode::Char('u') | KeyCode::Char('U') if ctrl => editor.kill_to_start(),
+        KeyCode::Char('w') | KeyCode::Char('W') if ctrl => editor.delete_word_back(),
+        KeyCode::Char(ch) if !ctrl && !alt => editor.insert_char(ch),
+        _ => {}
+    }
+    if commit {
+        let cleaned = diagnostics::sanitize_text(&editor.text());
+        match focus {
+            ReportFocus::Title => {
+                // A title is one line; Enter saves, it never splits the title.
+                pane.title = cleaned
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(256)
+                    .collect();
+            }
+            ReportFocus::Body => {
+                pane.body = clamp_text_bytes(&cleaned, MAX_ISSUE_BODY_BYTES);
+            }
+        }
+        pane.confirm_digest = None;
+        pane.comment_confirm = None;
+        pane.set_status(
+            format!(
+                "{} saved · previous confirmation invalidated",
+                focus.label()
+            ),
+            true,
+        );
+        keep = false;
+    }
+    if keep {
+        pane.editor = Some((focus, editor));
+    }
+}
+
+fn spawn_report_submit(pane: &mut ReportPane) {
+    let (tx, rx) = mpsc::channel();
+    let target = pane.target.clone();
+    let title = pane.title.clone();
+    let body = pane.body.clone();
+    pane.confirm_digest = None;
+    pane.task = Some(rx);
+    pane.set_status(
+        format!(
+            "submitting to {} ({}) · exact reviewed payload",
+            target.repo,
+            target.visibility.label()
+        ),
+        true,
+    );
+    std::thread::spawn(move || {
+        let result = issues::submit_report(target, &title, &body);
+        let _ = tx.send(ReportTaskMsg::Submitted(result));
+    });
+}
+
+fn spawn_duplicate_check(pane: &mut ReportPane) {
+    let (tx, rx) = mpsc::channel();
+    let target = pane.target.clone();
+    let fingerprint = pane.fingerprint.clone();
+    pane.task = Some(rx);
+    pane.set_status(
+        "checking existing issues (read-only; no diagnostic content is sent)",
+        true,
+    );
+    std::thread::spawn(move || {
+        let result = issues::find_duplicate_reports(target, &fingerprint, 5);
+        let _ = tx.send(ReportTaskMsg::Duplicates(result));
+    });
+}
+
+fn spawn_report_comment(pane: &mut ReportPane, number: u64) {
+    let (tx, rx) = mpsc::channel();
+    let target = pane.target.clone();
+    let body = pane.body.clone();
+    pane.comment_confirm = None;
+    pane.task = Some(rx);
+    pane.set_status(
+        format!("commenting on #{number} · exact reviewed payload"),
+        true,
+    );
+    std::thread::spawn(move || {
+        let result = issues::comment_report(target, number, &body);
+        let _ = tx.send(ReportTaskMsg::Commented(number, result));
+    });
+}
+
 fn handle_plan_review_key(state: &mut TuiState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if ctrl {
@@ -13494,6 +14219,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
     }
     if state.auth_modal.is_some() {
         handle_auth_key(state, key);
+        return;
+    }
+    if state.report_pane.is_some() {
+        handle_report_key(state, key);
         return;
     }
     if state.plan_pane.is_some() {
@@ -13927,6 +14656,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         || state.tree_modal.is_some()
         || state.settings_modal.is_some()
         || state.plan_pane.is_some()
+        || state.report_pane.is_some()
         || state.agents_pane.open;
     draw_composer(
         frame,
@@ -13943,6 +14673,8 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         draw_approval_modal(frame, area, approval, &p);
     } else if state.auth_modal.is_some() {
         draw_auth_modal(frame, area, state, &p);
+    } else if state.report_pane.is_some() {
+        draw_report_pane(frame, area, state, &p);
     } else if state.plan_pane.is_some() {
         draw_plan_pane(frame, area, state, &p);
     } else if state.agents_pane.open {
@@ -16699,6 +17431,18 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         Cow::Borrowed(
             " Type to answer the login prompt · Ctrl+O URL · Ctrl+Y copy URL · Ctrl+K copy code · Ctrl+V paste · Esc cancel",
         )
+    } else if let Some(report) = state.report_pane.as_ref() {
+        if report.confirm_digest.is_some() {
+            Cow::Borrowed(" y confirms the exact payload · n/Esc returns without sending")
+        } else if report.comment_confirm.is_some() {
+            Cow::Borrowed(" y posts the exact body as a comment · n/Esc cancels")
+        } else if report.task.is_some() {
+            Cow::Borrowed(" waiting for GitHub · Esc only dismisses the notice")
+        } else {
+            Cow::Borrowed(
+                " [e] edit · Tab field · ↑/↓ scroll · [d] duplicates · [w] export · Ctrl+S submit · Esc cancel",
+            )
+        }
     } else if auth_key_open {
         Cow::Borrowed(" Type API key · Tab/←/→ provider · Ctrl+V paste · Enter save · Esc cancel")
     } else if state.auth_modal.is_some() {
@@ -21745,6 +22489,304 @@ fn render_inline_editor(
         .saturating_add(cursor_row.saturating_sub(scroll) as u16)
         .min(text_area.y + text_area.height.saturating_sub(1));
     frame.set_cursor_position((cx, cy));
+}
+
+fn draw_report_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
+    let modal_w = area.width.saturating_sub(6).clamp(72, 144).min(area.width);
+    let modal_h = area.height.saturating_sub(4).clamp(18, 42).min(area.height);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    state.hit_map.modal_rect = Some(rect);
+    let Some(pane) = state.report_pane.as_ref() else {
+        return;
+    };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), rect);
+    let inner = Rect {
+        x: rect.x.saturating_add(2),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(2),
+    };
+    if inner.width < 40 || inner.height < 10 {
+        return;
+    }
+
+    let duplicate_rows = pane.duplicates.len().min(3) as u16;
+    let confirm_rows =
+        u16::from(pane.confirm_digest.is_some() || pane.comment_confirm.is_some()) * 2;
+    let editor_rows = if pane.editor.is_some() { 5 } else { 0 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // header
+            Constraint::Length(1), // target + visibility
+            Constraint::Length(1), // auth
+            Constraint::Length(1), // title
+            Constraint::Min(4),    // body
+            Constraint::Length(duplicate_rows),
+            Constraint::Length(editor_rows),
+            Constraint::Length(confirm_rows),
+            Constraint::Length(1), // status
+            Constraint::Length(1), // footer
+        ])
+        .split(inner);
+
+    let header = Line::from(vec![
+        Span::styled(
+            "◆ report issue ",
+            Style::default()
+                .fg(p.accent)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "/{} · fingerprint sha256:{} ",
+                pane.kind.as_str(),
+                pane.fingerprint.get(..12).unwrap_or(&pane.fingerprint)
+            ),
+            Style::default().fg(p.muted).bg(p.surface),
+        ),
+        Span::styled(
+            "· nothing is sent until you confirm",
+            Style::default().fg(p.warning).bg(p.surface),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(header), chunks[0]);
+
+    let visibility = pane.target.visibility;
+    let vis_color = if visibility.is_public_warning() {
+        p.warning
+    } else {
+        p.success
+    };
+    let visibility_line = Line::from(vec![
+        Span::styled("target  ", Style::default().fg(p.muted).bg(p.surface)),
+        Span::styled(
+            pane.target.repo.clone(),
+            Style::default()
+                .fg(p.text)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  ", Style::default().fg(p.muted).bg(p.surface)),
+        Span::styled(
+            visibility.label().to_ascii_uppercase(),
+            Style::default()
+                .fg(vis_color)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if visibility == issues::RepoVisibility::Private {
+                "  private repository"
+            } else if visibility == issues::RepoVisibility::Unknown {
+                "  unverified; treat as public"
+            } else {
+                "  ⚠ anyone can read this report"
+            },
+            Style::default().fg(vis_color).bg(p.surface),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(visibility_line), chunks[1]);
+
+    let auth_text = if pane.auth.available {
+        format!("auth    {} · ready", pane.auth.display())
+    } else {
+        format!("auth    {} · export offline with [w]", pane.auth.display())
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_single_line(&auth_text, chunks[2].width as usize),
+            Style::default()
+                .fg(if pane.auth.available {
+                    p.text_dim
+                } else {
+                    p.warning
+                })
+                .bg(p.surface),
+        ))),
+        chunks[2],
+    );
+
+    let title_focused = pane.focus == ReportFocus::Title && pane.editor.is_none();
+    let title_line = Line::from(vec![
+        Span::styled("title   ", Style::default().fg(p.muted).bg(p.surface)),
+        Span::styled(
+            truncate_single_line(&pane.title, chunks[3].width.saturating_sub(10) as usize),
+            Style::default()
+                .fg(if title_focused { p.accent } else { p.text })
+                .bg(if title_focused {
+                    p.surface_alt
+                } else {
+                    p.surface
+                })
+                .add_modifier(if title_focused {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        Span::styled(
+            if title_focused { "  ‹editing›" } else { "" },
+            Style::default().fg(p.accent).bg(p.surface),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(title_line), chunks[3]);
+
+    // The body is shown exactly as it will be submitted. Remote/duplicate
+    // content never enters this area; it is the locally rendered report.
+    let body_lines: Vec<Line<'static>> = pane
+        .body
+        .lines()
+        .map(|line| {
+            Line::from(Span::styled(
+                line.to_string(),
+                Style::default().fg(p.text).bg(p.surface),
+            ))
+        })
+        .collect();
+    let body_focused = pane.focus == ReportFocus::Body && pane.editor.is_none();
+    let body_area = chunks[4];
+    let scroll = pane.scroll.min(u16::MAX as usize) as u16;
+    frame.render_widget(
+        Paragraph::new(body_lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0))
+            .style(if body_focused {
+                Style::default().bg(p.surface_alt)
+            } else {
+                Style::default().bg(p.surface)
+            }),
+        body_area,
+    );
+
+    let mut duplicate_lines: Vec<Line<'static>> = Vec::new();
+    for (index, duplicate) in pane.duplicates.iter().take(3).enumerate() {
+        let selected = index == pane.duplicate_selection.min(pane.duplicates.len() - 1);
+        // Remote issue content is untrusted data: collapse it to one sanitized
+        // line and never interpret Markdown or commands inside it.
+        let title = truncate_single_line(
+            &diagnostics::sanitize_text(&duplicate.title),
+            chunks[5].width.saturating_sub(24) as usize,
+        );
+        let state_label = diagnostics::sanitize_text(&duplicate.state);
+        duplicate_lines.push(Line::from(vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(p.accent).bg(p.surface),
+            ),
+            Span::styled(
+                format!("#{} [{}] ", duplicate.number, state_label),
+                Style::default().fg(p.muted).bg(p.surface),
+            ),
+            Span::styled(title, Style::default().fg(p.text_dim).bg(p.surface)),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(duplicate_lines), chunks[5]);
+
+    if let Some((focus, editor)) = pane.editor.as_ref() {
+        render_inline_editor(frame, chunks[6], editor, focus.label(), p);
+    }
+
+    if let Some(approved) = pane.confirm_digest.as_ref() {
+        let short = approved.get(..12).unwrap_or(approved);
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    "⚠ SUBMIT  ",
+                    Style::default()
+                        .fg(p.bg)
+                        .bg(p.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "{} ({}) · exact payload sha256:{short}",
+                        pane.target.repo,
+                        visibility.label()
+                    ),
+                    Style::default().fg(p.text).bg(p.surface_alt),
+                ),
+            ]),
+            Line::from(Span::styled(
+                "Press y to create this issue · n or Esc returns without sending",
+                Style::default()
+                    .fg(p.warning)
+                    .bg(p.surface_alt)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines), chunks[7]);
+    } else if let Some(number) = pane.comment_confirm {
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    "⚠ COMMENT ",
+                    Style::default()
+                        .fg(p.bg)
+                        .bg(p.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("issue #{number} · the exact body above will be posted"),
+                    Style::default().fg(p.text).bg(p.surface_alt),
+                ),
+            ]),
+            Line::from(Span::styled(
+                "Press y to comment · n or Esc cancels",
+                Style::default()
+                    .fg(p.warning)
+                    .bg(p.surface_alt)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines), chunks[7]);
+    }
+
+    if let Some((message, ok)) = pane.status.as_ref() {
+        let line = Line::from(vec![
+            Span::styled(
+                if *ok { "✓ " } else { "⚠ " },
+                Style::default()
+                    .fg(if *ok { p.success } else { p.warning })
+                    .bg(p.surface),
+            ),
+            Span::styled(
+                truncate_single_line(message, chunks[8].width.saturating_sub(3) as usize),
+                Style::default().fg(p.text).bg(p.surface),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), chunks[8]);
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "no diagnostic data leaves this machine until you confirm",
+                Style::default().fg(p.muted).bg(p.surface),
+            ))),
+            chunks[8],
+        );
+    }
+
+    let footer = if pane.task.is_some() {
+        " waiting for GitHub · Esc dismisses the notice (request continues)"
+    } else if pane.duplicates.is_empty() {
+        " [e/Enter] edit  Tab field  ↑/↓ scroll  [d] duplicates  [w] export  Ctrl+S submit  Esc cancel"
+    } else {
+        " [l] link existing  [c] comment  [ / ] select  [e] edit  [w] export  Ctrl+S submit  Esc cancel"
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            footer,
+            Style::default().fg(p.muted).bg(p.surface),
+        ))),
+        chunks[9],
+    );
 }
 
 fn draw_plan_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {

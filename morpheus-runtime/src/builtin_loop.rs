@@ -1097,6 +1097,11 @@ pub fn run_builtin_loop(
             turn,
             remaining_fuel: state.remaining_fuel,
         });
+        crate::diagnostics::record(
+            crate::diagnostics::DiagnosticEventKind::Phase,
+            Some("builtin"),
+            format!("turn {turn} started · fuel {}", state.remaining_fuel),
+        );
         // Older screenshots and oversized tool receipts collapse to SHA-256
         // handles only when handle receipts are enabled (so `read_handle` is
         // available to recover them); the newest logical turns stay inline.
@@ -1151,6 +1156,7 @@ pub fn run_builtin_loop(
                         detail: error.to_string(),
                     });
                 }
+                crate::diagnostics::record_runtime_error(Some("builtin"), &error);
                 return Err(error);
             }
         };
@@ -1210,6 +1216,16 @@ pub fn run_builtin_loop(
             input_tokens: response.input_tokens,
             output_tokens: response.output_tokens,
         });
+        crate::diagnostics::record(
+            crate::diagnostics::DiagnosticEventKind::Phase,
+            Some("builtin"),
+            format!(
+                "turn {turn} response input={} output={} tools={}",
+                response.input_tokens,
+                response.output_tokens,
+                response.tool_calls.len()
+            ),
+        );
 
         let truncated = is_truncated_stop_reason(response.stop_reason.as_deref());
         if response.tool_calls.is_empty() {
@@ -1234,6 +1250,13 @@ pub fn run_builtin_loop(
                     retry: consecutive_truncations,
                     max_retries: MAX_CONSECUTIVE_TRUNCATIONS,
                 });
+                crate::diagnostics::record_error(
+                    "truncated",
+                    Some("builtin"),
+                    format!(
+                        "turn {turn} stop_reason={stop_reason} retry {consecutive_truncations}/{MAX_CONSECUTIVE_TRUNCATIONS}"
+                    ),
+                );
                 // Always record a non-empty assistant turn before the user
                 // continuation nudge so Anthropic/OpenAI never see consecutive
                 // user turns when reasoning exhausted max_tokens with `content: ""`.
@@ -1305,6 +1328,11 @@ pub fn run_builtin_loop(
                 reason: RefusalReason::ToolsetNotGranted,
                 detail: detail.clone(),
             });
+            crate::diagnostics::record_error(
+                format!("refusal:{:?}", RefusalReason::ToolsetNotGranted),
+                Some("builtin"),
+                detail.clone(),
+            );
             return Err(RuntimeError::refusal(
                 RefusalReason::ToolsetNotGranted,
                 detail,
@@ -1340,6 +1368,11 @@ pub fn run_builtin_loop(
                     tool: call.name.clone(),
                     arguments: call.input.clone(),
                 });
+                crate::diagnostics::record(
+                    crate::diagnostics::DiagnosticEventKind::ToolCall,
+                    Some("builtin"),
+                    format!("turn {turn} tool {}", call.name),
+                );
             }
             let outcomes =
                 execute_tool_batch(&state.executor, batch, truncated, state.max_output_tokens);
@@ -1358,6 +1391,16 @@ pub fn run_builtin_loop(
                     elided: handle,
                     preview: preview_text(&outcome.content),
                 });
+                crate::diagnostics::record(
+                    crate::diagnostics::DiagnosticEventKind::ToolResult,
+                    Some("builtin"),
+                    format!(
+                        "turn {turn} tool {} bytes={} error={}",
+                        call.name,
+                        outcome.content.len(),
+                        outcome.is_error
+                    ),
+                );
                 tool_images.extend(outcome.images);
                 results.push((call.id.clone(), content, outcome.is_error));
             }
@@ -1638,6 +1681,7 @@ fn finalize(
                     reason,
                     detail: error.to_string(),
                 });
+                crate::diagnostics::record_runtime_error(Some("builtin"), &error);
             }
             Err(error)
         }

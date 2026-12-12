@@ -189,6 +189,35 @@
         "tests/perf_release.rs::release_metrics"
       ],
       "limitations": "Ignored by default; run explicitly against a release binary."
+    },
+    {
+      "id": "CAP-17",
+      "name": "Diagnostic issue reporting (`/bug`, `/git_issue`)",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/issue_report.rs::successful_creation_uses_the_exact_reviewed_payload",
+        "tests/issue_report.rs::cancellation_sends_nothing",
+        "tests/issue_report.rs::editing_before_submission_changes_the_payload_and_requires_reconfirmation",
+        "tests/issue_report.rs::editing_after_confirmation_invalidates_the_previous_approval",
+        "tests/issue_report.rs::secrets_and_personal_paths_are_redacted_locally",
+        "tests/issue_report.rs::public_repository_is_warned_about_before_confirmation",
+        "tests/issue_report.rs::missing_authentication_fails_gracefully_and_export_still_works",
+        "tests/issue_report.rs::submission_reuses_gh_cli_authentication",
+        "tests/issue_report.rs::permission_failure_is_reported_without_losing_the_pane",
+        "tests/issue_report.rs::network_failure_keeps_the_review_pane_and_reports_the_error",
+        "tests/issue_report.rs::duplicate_reports_offer_linking_and_commenting",
+        "tests/issue_report.rs::reporting_works_while_an_agent_is_running",
+        "tests/issue_report.rs::large_diagnostic_histories_stay_bounded"
+      ],
+      "runtime_tests": [
+        "morpheus-runtime/src/diagnostics.rs::buffer_is_bounded_and_counts_drops",
+        "morpheus-runtime/src/diagnostics.rs::sanitizer_redacts_credentials_paths_and_email",
+        "morpheus-runtime/src/diagnostics.rs::issue_body_is_bounded_and_machine_readable",
+        "morpheus-runtime/src/diagnostics.rs::fingerprint_is_stable_and_ignores_timing",
+        "morpheus-runtime/src/issues.rs::fingerprint_parser_accepts_marker_and_json"
+      ],
+      "limitations": "GitHub transport is a real HTTP client driven against a deterministic mock endpoint; no live GitHub submission or live vendor-harness run is recorded. Duplicate scanning reads one page (100 issues). Unavailable diagnostics are omitted, never fabricated."
     }
   ]
 }

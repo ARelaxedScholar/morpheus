@@ -528,3 +528,37 @@ The TUI switch scenario is covered twice: the CLI adapter switch in
 Still unverified: live vendor providers/CLIs, multi-hour workers, real network
 outages, native read-only enforcement for external reviewers (KI-9), and the
 native sub-agent events of KI-6.
+
+## 0.2 beta — Diagnostic issue reporting
+
+### REPORT-001 — `/bug` and `/git_issue` diagnostic reports
+- priority: P1
+- status: VERIFIED_FIXTURE
+- objective: let an operator produce a useful, privacy-preserving, reproducible
+  GitHub issue from the terminal without manually reconstructing runtime state.
+- implementation:
+  - `morpheus-runtime/src/diagnostics.rs`: bounded 256-event in-memory buffer,
+    allowlisted operational events, deterministic local redaction, versioned
+    `morpheus-diagnostic/v1` payload, exact-payload digest.
+  - `morpheus-runtime/src/issues.rs`: bounded-timeout GitHub REST client,
+    `GH_TOKEN`/`GITHUB_TOKEN` then `gh auth token`, local-fingerprint duplicate
+    detection (read-only), link/comment support, sanitized remote content.
+  - `morpheus-cli/src/tui/mod.rs`: built-in `/bug` and `/git_issue` commands,
+    editable review pane, target/visibility warning, explicit confirmation,
+    offline export, duplicate link/comment flow, background submission.
+- tests:
+  - `tests/issue_report.rs`: 15 PTY-driven cases against the compiled binary
+    and a real TCP GitHub mock, including exact payload correspondence,
+    cancellation, editing/reconfirmation, secret redaction, public warning,
+    missing auth, 403 and network failure, duplicate linking/commenting,
+    active-agent reporting, and bounded large histories.
+  - Runtime unit tests cover buffer bounds, detail clamps, deterministic
+    sanitization, stable fingerprints, and body caps.
+- verification: VERIFIED_FIXTURE. No live GitHub submission or live vendor
+  harness run is recorded; the real client is exercised against a deterministic
+  mock endpoint.
+- remaining:
+  - live GitHub submission against a private test repository;
+  - live vendor-harness run for each advertised harness/provider;
+  - duplicate scan is one page (100 issues);
+  - GitHub visibility is configured/assumed rather than queried before review.

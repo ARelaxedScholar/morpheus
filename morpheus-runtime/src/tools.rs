@@ -666,6 +666,49 @@ impl DispatchConfig {
     /// Emit one event when a monitor is attached. Never blocks the child on a
     /// missing observer.
     pub fn emit(&self, event: DispatchEvent) {
+        // Record only allowlisted lifecycle fields. `task`, `summary` and
+        // `output` can contain conversation/tool content and are never stored.
+        match &event {
+            DispatchEvent::Connected { id } => crate::diagnostics::record(
+                crate::diagnostics::DiagnosticEventKind::Dispatch,
+                Some("dispatch"),
+                format!("worker {id} connected"),
+            ),
+            DispatchEvent::Started {
+                id,
+                role,
+                harness,
+                model,
+                ..
+            } => crate::diagnostics::record(
+                crate::diagnostics::DiagnosticEventKind::WorkerStart,
+                Some("dispatch"),
+                format!("worker {id} starting role={role} harness={harness} model={model}"),
+            ),
+            DispatchEvent::Tool {
+                id, tool, is_error, ..
+            } => crate::diagnostics::record(
+                if is_error.is_none() {
+                    crate::diagnostics::DiagnosticEventKind::ToolCall
+                } else {
+                    crate::diagnostics::DiagnosticEventKind::ToolResult
+                },
+                Some("dispatch"),
+                format!("worker {id} tool {tool} error={is_error:?}"),
+            ),
+            DispatchEvent::Finished {
+                id,
+                status,
+                is_error,
+                duration_ms,
+                ..
+            } => crate::diagnostics::record(
+                crate::diagnostics::DiagnosticEventKind::WorkerFinish,
+                Some("dispatch"),
+                format!("worker {id} finished status={status} error={is_error} {duration_ms}ms"),
+            ),
+            DispatchEvent::Text { .. } => {}
+        }
         if let Some(monitor) = self.monitor.as_ref() {
             monitor(event);
         }
