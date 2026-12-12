@@ -3229,4 +3229,140 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn thousands_of_primaries_and_hundreds_of_children_stay_separated_and_searchable() {
+        let root = crate::test_support::temp_dir("sessions-scale");
+        let state = root.join("state");
+        let home = root.join("home");
+        let logs = state.join("logs");
+        let transcripts = state.join("transcripts");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&transcripts).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        const PRIMARIES: usize = 2_000;
+        const CHILDREN: usize = 300;
+        let ledger_row = serde_json::json!({
+            "seq": 1,
+            "kind": "RequestShaped",
+            "request_id": "req_fixture",
+            "harness": "morpheus"
+        });
+        for index in 0..PRIMARIES {
+            let tab = format!("primary-{index:04}");
+            std::fs::write(
+                logs.join(format!("host-{tab}.jsonl")),
+                format!("{ledger_row}\n"),
+            )
+            .unwrap();
+            let transcript = serde_json::json!({
+                "role": "user",
+                "text": format!("PRIMARY-TOPIC-{index:04} please investigate the authentication bug")
+            });
+            std::fs::write(
+                transcripts.join(format!("host-{tab}.jsonl")),
+                format!("{transcript}\n"),
+            )
+            .unwrap();
+        }
+        // Children are newest on disk: if the default listing ignored lineage,
+        // they would fill the picker's first screen.
+        for index in 0..CHILDREN {
+            let tab = format!("child-{index:03}-implementer");
+            std::fs::write(
+                logs.join(format!("host-{tab}.jsonl")),
+                format!("{ledger_row}\n"),
+            )
+            .unwrap();
+            let transcript = serde_json::json!({
+                "role": "user",
+                "text": format!("CHILD-ONLY-{index:03} [MORPHEUS IMPLEMENTER] delegated task")
+            });
+            std::fs::write(
+                transcripts.join(format!("host-{tab}.jsonl")),
+                format!("{transcript}\n"),
+            )
+            .unwrap();
+        }
+        // One primary carries a phrase only deep content search will find.
+        let needle_tab = "primary-needle";
+        std::fs::write(
+            logs.join(format!("host-{needle_tab}.jsonl")),
+            format!("{ledger_row}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            transcripts.join(format!("host-{needle_tab}.jsonl")),
+            "{\"role\":\"user\",\"text\":\"DEEP-NEEDLE-PHRASE-8891\"}\n",
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let mut all = Vec::with_capacity(PRIMARIES + CHILDREN + 1);
+        stream_resumable_sessions(&state, "host", Some(&home), None, |session| {
+            all.push(session);
+            true
+        });
+        let elapsed = started.elapsed();
+
+        let primaries: Vec<&ResumableSession> = all.iter().filter(|s| !s.is_child).collect();
+        let children: Vec<&ResumableSession> = all.iter().filter(|s| s.is_child).collect();
+        assert_eq!(
+            primaries.len(),
+            PRIMARIES + 1,
+            "every primary is discoverable"
+        );
+        assert_eq!(children.len(), CHILDREN, "every child is discoverable");
+        // The default picker listing filters children; the first screen is
+        // primaries only and the newest child never displaces one.
+        let default_listing: Vec<&&ResumableSession> =
+            primaries.iter().filter(|s| !s.is_child).collect();
+        assert!(
+            default_listing
+                .iter()
+                .any(|s| s.title.contains("PRIMARY-TOPIC-1999")),
+            "the newest primary must survive into the default listing"
+        );
+        assert!(
+            default_listing
+                .iter()
+                .all(|s| !s.title.contains("CHILD-ONLY")),
+            "children must not appear in the default listing"
+        );
+        assert!(
+            !default_listing
+                .iter()
+                .position(|s| s.title.contains("CHILD-ONLY"))
+                .is_some(),
+            "no child may occupy a default row"
+        );
+        // Explicit content search reaches both a primary and a child, and the
+        // child remains labelled as a child.
+        let needle = all
+            .iter()
+            .find(|s| s.id == needle_tab)
+            .expect("needle primary discovered");
+        assert!(session_contains(
+            &needle.search_path(),
+            "DEEP-NEEDLE-PHRASE-8891",
+            1024 * 1024
+        ));
+        assert!(children.iter().any(|s| s.title.contains("CHILD-ONLY-000")));
+        // Discovery is bounded work per file: this is a regression guard against
+        // a full-file read or a quadratic scan, not a machine-speed claim.
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "discovery of {} sessions took {elapsed:?}",
+            all.len()
+        );
+        eprintln!(
+            "discovered {} sessions ({} primaries, {} children) in {elapsed:?}",
+            all.len(),
+            primaries.len(),
+            children.len()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

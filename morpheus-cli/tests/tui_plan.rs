@@ -1,0 +1,163 @@
+//! Plan acceptance through the real terminal: a planner reply becomes a
+//! reviewable card, acceptance dispatches real child processes, the reviewer
+//! validates the artifact, and the synthesis lands in the transcript.
+
+mod support;
+
+use std::path::Path;
+use std::time::Duration;
+use support::harness::{fixture_script, write_executable};
+use support::provider::{Chunk, FakeProvider};
+use support::TestWorkspace;
+
+const START: Duration = Duration::from_secs(45);
+
+fn install_fake_harnesses(ws: &TestWorkspace) -> std::path::PathBuf {
+    let impl_calls = ws.bin.join("impl.calls");
+    let rev_calls = ws.bin.join("rev.calls");
+    let impl_ppid = ws.bin.join("impl.ppid");
+    let script = format!(
+        r#"#!/bin/sh
+case "$*" in
+  *"[MORPHEUS REVIEWER]"*)
+    n=$(cat '{rev}' 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > '{rev}'
+    printf '%s' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"num_turns":1,"result":"{{\\"verdict\\":\\"PASS\\",\\"findings\\":[]}}"}}'
+    ;;
+  *"[MORPHEUS IMPLEMENTER]"*)
+    n=$(cat '{imp}' 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > '{imp}'
+    echo "$PPID" > '{ppid}'
+    printf '%s' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"num_turns":1,"result":"implemented the fixture"}}'
+    ;;
+  *)
+    printf '%s' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"num_turns":1,"result":"unexpected role"}}'
+    ;;
+esac
+"#,
+        rev = rev_calls.display(),
+        imp = impl_calls.display(),
+        ppid = impl_ppid.display()
+    );
+    write_executable(&ws.bin, "reasonix", &script);
+
+    let plan = fixture_script("claude/plan_valid.jsonl", 0);
+    let synthesis = fixture_script("claude/synthesis_ok.jsonl", 0);
+    let claude = format!(
+        "#!/bin/sh\ncase \"$*\" in\n  *\"MORPHEUS PLAN RESULT\"*)\n{synthesis}\n    ;;\n  *)\n{plan}\n    ;;\nesac\n",
+        synthesis = synthesis.trim_start_matches("#!/bin/sh\n"),
+        plan = plan.trim_start_matches("#!/bin/sh\n")
+    );
+    write_executable(&ws.bin, "claude", &claude);
+    impl_calls
+}
+
+#[test]
+fn a_proposed_plan_is_reviewed_accepted_and_run_as_real_child_processes() {
+    let ws = TestWorkspace::new("tui-plan");
+    ws.init();
+    ws.write_user_team("reasonix", Some("reasonix"));
+    let impl_calls = install_fake_harnesses(&ws);
+    let rev_calls = ws.bin.join("rev.calls");
+    let impl_ppid = ws.bin.join("impl.ppid");
+
+    // The planner is external; the provider only has to exist so the TUI can
+    // prewarm without reaching the internet.
+    let provider = FakeProvider::start(|_body, _index| {
+        vec![Chunk::text("unused"), Chunk::Finish("stop"), Chunk::Done]
+    });
+
+    let mut tui = ws.spawn_pane_with_env(
+        &[
+            "--role",
+            "orchestrator",
+            "--harness",
+            "claude",
+            "--provider",
+            "ollama",
+            "--base-url",
+            &provider.base_url(),
+        ],
+        44,
+        140,
+        &[
+            ("PATH", ws.path_env()),
+            ("OLLAMA_HOST", provider.base_url()),
+            ("HOSTNAME", "testhost".to_string()),
+        ],
+    );
+    tui.wait_for_text("Enter orchestrate", START);
+
+    let typed_at = std::time::Instant::now();
+    tui.write_text("delegate the fixture work").expect("type");
+    tui.enter().expect("enter");
+
+    // The plan card is visible and nothing has been dispatched yet.
+    tui.wait_for_text("plan ready", Duration::from_secs(30));
+    assert_eq!(
+        count_calls(&impl_calls),
+        0,
+        "a proposed plan must not dispatch before acceptance\n{}",
+        tui.dump()
+    );
+    tui.wait_for_text("accept", Duration::from_secs(10));
+    assert!(
+        typed_at.elapsed() < Duration::from_secs(20),
+        "plan generation took too long"
+    );
+
+    tui.write_text("a").expect("accept plan");
+    tui.wait_for_text("Synthesis: PASS", START);
+    assert_eq!(count_calls(&impl_calls), 1, "{}", tui.dump());
+    assert_eq!(count_calls(&rev_calls), 1, "{}", tui.dump());
+
+    // The implementer ran in its own `morpheus run` process, not the TUI
+    // process itself: its parent is a different process id.
+    let parent = std::fs::read_to_string(&impl_ppid)
+        .expect("implementer recorded its parent")
+        .trim()
+        .parse::<u32>()
+        .expect("ppid is a number");
+    assert_ne!(
+        parent,
+        tui.pid(),
+        "the step did not cross a process boundary"
+    );
+
+    // The child's own tab is durable: one ledger file ending in -implementer.
+    let state = ws.home.join(".local/share/morpheus/profiles/default/logs");
+    let child_logs: Vec<String> = std::fs::read_dir(&state)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.ends_with("-implementer.jsonl"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !child_logs.is_empty(),
+        "the delegated child left no separate ledger tab\n{}",
+        tui.dump()
+    );
+    let child_rows = std::fs::read_to_string(state.join(&child_logs[0])).unwrap_or_default();
+    assert!(
+        child_rows.contains("RequestShaped"),
+        "child tab has no shaped request"
+    );
+    assert!(
+        child_rows.contains("reasonix"),
+        "child tab did not record the delegated harness"
+    );
+
+    tui.write_text("/quit").expect("type quit");
+    tui.enter().expect("enter");
+    let code = tui
+        .wait_for_exit(Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("TUI did not exit\n{}", tui.dump()));
+    assert_eq!(code, 0, "clean exit\n{}", tui.dump());
+}
+
+fn count_calls(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+        .unwrap_or(0)
+}
