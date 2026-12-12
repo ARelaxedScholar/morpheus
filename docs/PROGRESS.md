@@ -562,3 +562,23 @@ native sub-agent events of KI-6.
   - live vendor-harness run for each advertised harness/provider;
   - duplicate scan is one page (100 issues);
   - GitHub visibility is configured/assumed rather than queried before review.
+
+## Release audit — 0.2.0-beta.1 (2026-12-12)
+
+- Version: `morpheus-cli` and `morpheus-runtime` at `0.2.0-beta.1`;
+  `Cargo.lock` updated; `flake.nix` package version updated.
+- `cargo fmt --all -- --check`: clean.
+- `cargo clippy -p morpheus-runtime -p morpheus-cli --all-targets --no-deps -- -D warnings`: clean.
+- `cargo check --locked --workspace`: clean.
+- CI-style workspace suite (Verus-only tests skipped, matching
+  `.github/workflows/ci.yml`): **732 passed, 0 failed** on two consecutive
+  runs. The previously flaky conversation content-search case was given the
+  same 30 s budget as the rest of that PTY scenario; it did not recur.
+- `tests/registry.rs`: `CAP-17` resolves to the new issue-reporting tests;
+  every CLI acceptance test file is accounted for.
+- Release performance budgets (`MORPHEUS_PERF_BUDGETS=1`) against
+  `target/release/morpheus`: `tests/perf.rs` and `tests/perf_release.rs` pass.
+- Local annotated tag: `v0.2.0-beta.1`.
+- **Publish blocker:** `git ls-remote origin main` fails in this environment
+  with `Bad owner or permissions on /home/user/.ssh/config`. The commits/tag
+  are local only until the operator fixes SSH access and pushes.
