@@ -27,9 +27,10 @@
       "status": "verified_fixture",
       "live": false,
       "tests": [
-        "tests/harness_switch.rs::switching_harness_and_model_keeps_conversation_identity_and_the_chain"
+        "tests/harness_switch.rs::switching_harness_and_model_keeps_conversation_identity_and_the_chain",
+        "tests/tui_switch.rs::the_model_picker_changes_the_model_and_tab_cycles_the_harness"
       ],
-      "limitations": "Fixture CLIs; a live vendor switch remains unverified."
+      "limitations": "Fixture CLIs; the model picker changes the built-in model, and Tab changes the role harness. A live vendor switch remains unverified."
     },
     {
       "id": "CAP-03",

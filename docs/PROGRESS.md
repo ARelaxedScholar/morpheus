@@ -503,6 +503,7 @@ are clean. New targets:
 | Target | Tests |
 |---|---:|
 | `tests/startup.rs` | 1 |
+| `tests/tui_switch.rs` | 1 |
 | `tests/conversation.rs` | 1 |
 | `tests/sub_agent_monitor.rs` | 1 |
 | `tests/tui_plan.rs` | 1 |

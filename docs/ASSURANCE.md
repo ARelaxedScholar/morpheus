@@ -109,7 +109,7 @@ The authoritative map is `docs/acceptance.json`. Summary:
 | Requirement | Test |
 |---|---|
 | Startup and responsiveness | `startup::the_pane_reaches_an_interactive_frame...` |
-| Model and harness switching | `harness_switch::switching_harness_and_model...` |
+| Model and harness switching | `harness_switch::switching_harness_and_model...`, `tui_switch::the_model_picker...` |
 | Conversation persistence | `conversation::a_conversation_survives_exit...` |
 | Conversation content search | `conversation::...`, `session_discovery::...` |
 | Parent–child separation | `session_discovery::...` + `sessions::tests::thousands...` |
