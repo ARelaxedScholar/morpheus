@@ -1,0 +1,193 @@
+{
+  "version": 1,
+  "updated": "2026-12-12",
+  "states": [
+    "todo",
+    "investigating",
+    "implemented",
+    "verified_fixture",
+    "verified_live",
+    "blocked",
+    "regressed"
+  ],
+  "capabilities": [
+    {
+      "id": "CAP-01",
+      "name": "Startup and interaction responsiveness",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/startup.rs::the_pane_reaches_an_interactive_frame_quickly_and_echoes_input_without_blocking"
+      ],
+      "limitations": "Debug-build ceilings only; release numbers are recorded in docs/PERFORMANCE.md."
+    },
+    {
+      "id": "CAP-02",
+      "name": "Model and harness switching",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/harness_switch.rs::switching_harness_and_model_keeps_conversation_identity_and_the_chain"
+      ],
+      "limitations": "Fixture CLIs; a live vendor switch remains unverified."
+    },
+    {
+      "id": "CAP-03",
+      "name": "Conversation persistence",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/conversation.rs::a_conversation_survives_exit_and_is_found_by_its_content"
+      ],
+      "limitations": "Same profile store and tab; cross-profile resume is not claimed."
+    },
+    {
+      "id": "CAP-04",
+      "name": "Conversation content search",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/conversation.rs::a_conversation_survives_exit_and_is_found_by_its_content",
+        "tests/session_discovery.rs::thousands_of_conversations_keep_children_out_of_the_default_listing"
+      ],
+      "limitations": "Deep search is bounded per file; results are excerpts, not full-text index ranking."
+    },
+    {
+      "id": "CAP-05",
+      "name": "Parent-child session separation",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/session_discovery.rs::thousands_of_conversations_keep_children_out_of_the_default_listing"
+      ],
+      "runtime_tests": [
+        "morpheus-runtime/src/sessions.rs::thousands_of_primaries_and_hundreds_of_children_stay_separated_and_searchable"
+      ],
+      "limitations": "Legacy children are classified by tab-name heuristic; explicit lineage metadata is used when present."
+    },
+    {
+      "id": "CAP-06",
+      "name": "Orchestrator plan generation",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/tui_plan.rs::a_proposed_plan_is_reviewed_accepted_and_run_as_real_child_processes",
+        "tests/orchestration_transport.rs::a_valid_plan_executes_exactly_once_through_the_claude_stream_json_adapter"
+      ],
+      "limitations": "Plans travel as assistant text; no adapter requests a native schema yet (KI-3)."
+    },
+    {
+      "id": "CAP-07",
+      "name": "Plan validation and repair",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/orchestration_transport.rs::a_malformed_plan_is_repaired_through_a_real_second_transport_turn",
+        "tests/orchestration_transport.rs::a_truncated_only_reply_is_never_executed",
+        "tests/orchestration_transport.rs::a_partial_stream_followed_by_the_complete_final_answer_executes",
+        "tests/orchestration_transport.rs::a_duplicated_final_response_is_executed_once",
+        "tests/orchestration_transport.rs::a_delayed_stream_is_consumed_completely_before_the_plan_runs"
+      ],
+      "limitations": "Repairs are bounded; a planner that never produces a valid plan degrades to an explicit direct answer."
+    },
+    {
+      "id": "CAP-08",
+      "name": "Actual subprocess delegation",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/tui_plan.rs::a_proposed_plan_is_reviewed_accepted_and_run_as_real_child_processes",
+        "tests/reviewer_barricade.rs::a_valid_structured_verdict_passes_with_the_same_plan"
+      ],
+      "limitations": "The built-in target runs in-process by design; process-boundary evidence uses an external harness target."
+    },
+    {
+      "id": "CAP-09",
+      "name": "Live sub-agent event transmission",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/sub_agent_monitor.rs::live_worker_events_reach_the_monitor_before_exit_and_steering_is_acted_on"
+      ],
+      "limitations": "External harnesses stream only what their protocol exposes; no fabricated reasoning."
+    },
+    {
+      "id": "CAP-10",
+      "name": "Agent monitor rendering during execution",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/sub_agent_monitor.rs::live_worker_events_reach_the_monitor_before_exit_and_steering_is_acted_on",
+        "tests/cancel_cleanup.rs::ctrl_c_stops_the_running_tool_and_leaves_no_orphans"
+      ],
+      "limitations": "Rendering is asserted against a VT screen model inside a real PTY."
+    },
+    {
+      "id": "CAP-11",
+      "name": "Mid-execution steering",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/sub_agent_monitor.rs::live_worker_events_reach_the_monitor_before_exit_and_steering_is_acted_on"
+      ],
+      "limitations": "Native CLIs without mid-turn steering still emulate it per KI-4."
+    },
+    {
+      "id": "CAP-12",
+      "name": "Cancellation and process cleanup",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/cancel_cleanup.rs::ctrl_c_stops_the_running_tool_and_leaves_no_orphans"
+      ],
+      "runtime_tests": [
+        "morpheus-runtime/src/tools.rs::cancelling_a_turn_kills_a_running_bash_child_promptly",
+        "morpheus-runtime/src/tools.rs::cancelling_a_turn_kills_a_delegated_subprocess_promptly"
+      ],
+      "limitations": "In-process verification tools cannot be interrupted mid-call."
+    },
+    {
+      "id": "CAP-13",
+      "name": "Reviewer artifact validation",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/reviewer_barricade.rs::a_prose_reviewer_is_refused_and_the_implementer_work_is_kept",
+        "tests/reviewer_barricade.rs::a_valid_structured_verdict_passes_with_the_same_plan"
+      ],
+      "limitations": "The barricade validates the artifact; it cannot judge the quality of a well-formed verdict."
+    },
+    {
+      "id": "CAP-14",
+      "name": "Interrupted execution recovery",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/recovery.rs::a_sigkilled_plan_resumes_without_duplicating_the_completed_step"
+      ],
+      "limitations": "A SIGKILLed plan resumes from the last durable step boundary, not mid-tool."
+    },
+    {
+      "id": "CAP-15",
+      "name": "Diagnostics (`morpheus doctor`)",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/doctor.rs::cheap_checks_are_fast_structured_and_never_probe_harnesses",
+        "tests/doctor.rs::deep_checks_probe_versions_and_the_full_chain"
+      ],
+      "limitations": "Deep provider checks open a TCP connection; they never make a model call."
+    },
+    {
+      "id": "CAP-16",
+      "name": "Release performance baseline",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/perf.rs::lightspeed_report",
+        "tests/perf_release.rs::release_metrics"
+      ],
+      "limitations": "Ignored by default; run explicitly against a release binary."
+    }
+  ]
+}

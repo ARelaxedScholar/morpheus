@@ -1,0 +1,2 @@
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I will delegate this."}]}}
+{"type":"result","subtype":"success","is_error":false,"duration_ms":12,"num_turns":1,"result":"```morpheus-plan\n{\"goal\":\"accept the fixture plan\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"implement the fixture change\"},{\"id\":\"s2\",\"role\":\"reviewer\",\"task\":\"review the fixture change\",\"depends_on\":[\"s1\"],\"read_only\":true}],\"max_rounds\":1}\n```"}

@@ -1,0 +1,2 @@
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I will delegate this."}]}}
+{"type":"result","subtype":"success","is_error":false,"duration_ms":12,"num_turns":1,"result":"```morpheus-plan\n{\"goal\":\"x\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\""}
