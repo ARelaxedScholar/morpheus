@@ -770,6 +770,10 @@ pub struct ToolExecutor<'a> {
     skills: Option<Box<dyn Fn() -> SkillRegistry + Send + Sync + 'a>>,
     mcp: Option<McpManager>,
     filter: Box<dyn OutputFilter + 'a>,
+    /// Cooperative cancellation inherited from the turn that owns this
+    /// executor. A running `bash` tool polls it and kills its child; a
+    /// delegated subprocess observes it through the dispatch wait loop.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> ToolExecutor<'a> {
@@ -790,6 +794,7 @@ impl<'a> ToolExecutor<'a> {
             skills: None,
             mcp: None,
             filter: Box::new(PassThroughFilter),
+            cancel: None,
         }
     }
 
@@ -797,6 +802,14 @@ impl<'a> ToolExecutor<'a> {
     /// the active shaped tool surface.
     pub fn with_plugin_tools(mut self, plugins: Vec<PluginManifest>) -> Self {
         self.plugin_tools = plugins;
+        self
+    }
+
+    /// Inherit the owning turn's cancellation flag. Tools that can block
+    /// (`bash`, delegated subprocesses) poll it; the loop itself also aborts at
+    /// the next boundary.
+    pub fn with_cancel(mut self, cancel: Option<Arc<AtomicBool>>) -> Self {
+        self.cancel = cancel;
         self
     }
 
@@ -1442,6 +1455,21 @@ impl<'a> ToolExecutor<'a> {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {
+                    // A cancelled turn must not wait for a tool's own deadline:
+                    // kill the child now and let the loop abort at its next
+                    // boundary. The readers are reaped before returning so no
+                    // thread survives the turn.
+                    if self
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_reader.join();
+                        let _ = stderr_reader.join();
+                        return Err(RuntimeError::Cancelled);
+                    }
                     if Instant::now() >= deadline {
                         timed_out = true;
                         let _ = child.kill();
@@ -1646,13 +1674,14 @@ impl<'a> ToolExecutor<'a> {
             }
         }
 
-        let res = match run_dispatch_subprocess(
+        let res = match run_dispatch_subprocess_cancellable(
             &self.root,
             config,
             role,
             target,
             &delegated_task,
             timeout_ms,
+            self.cancel.as_deref(),
         ) {
             Ok(res) => res,
             Err(error) => {
@@ -3768,8 +3797,11 @@ mod tests {
 
         let dir = crate::test_support::temp_dir("dispatch-etxtbsy");
         let script = dir.join("busy.sh");
-        std::fs::write(&script, "#!/bin/sh\nprintf '%s' '{\"status\":\"ok\",\"output\":\"ran\"}'\n")
-            .unwrap();
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"status\":\"ok\",\"output\":\"ran\"}'\n",
+        )
+        .unwrap();
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
@@ -4501,6 +4533,158 @@ echo '{"status":"ok","output":"steered"}'
         assert!(dup.content.contains("occurs 3 times"), "{}", dup.content);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), after_ok);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn marker_pids(marker: &str) -> Vec<u32> {
+        let mut found = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return found;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            if String::from_utf8_lossy(&cmdline).contains(marker) {
+                found.push(pid);
+            }
+        }
+        found
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_turn_kills_a_running_bash_child_promptly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = crate::test_support::temp_dir("cancel-bash");
+        let marker = format!("morpheus-cancel-bash-{}", std::process::id());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let dir_thread = dir.clone();
+        let marker_thread = marker.clone();
+        let worker = std::thread::spawn(move || {
+            let memory = MemoryStore::open(&dir_thread).unwrap();
+            let tools = active_tools(
+                grant(toolset_mask(&["terminal".into()]).unwrap(), 10),
+                axes(FreehandMode::Off, 0, ReceiptsMode::Full),
+            );
+            let executor =
+                ToolExecutor::new(&dir_thread, &memory, tools).with_cancel(Some(cancel_thread));
+            executor.execute(&ToolCall::new(
+                "c1",
+                "bash",
+                json!({"command": format!("python3 -c 'import time; time.sleep(30)' {marker_thread}")}),
+            ))
+        });
+        let started = Instant::now();
+        while marker_pids(&marker).is_empty() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!marker_pids(&marker).is_empty(), "tool child never started");
+        let cancelled_at = Instant::now();
+        cancel.store(true, Ordering::SeqCst);
+        let outcome = worker.join().expect("tool thread");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(5),
+            "a cancelled bash tool waited for its own deadline: {:?}",
+            cancelled_at.elapsed()
+        );
+        assert!(
+            outcome.content.contains("cancel") || outcome.is_error,
+            "cancellation must surface as a tool error: {outcome:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker_pids(&marker).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            marker_pids(&marker).is_empty(),
+            "cancelled bash left an orphan: {:?}",
+            marker_pids(&marker)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_turn_kills_a_delegated_subprocess_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = crate::test_support::temp_dir("cancel-dispatch");
+        let marker = format!("morpheus-cancel-dispatch-{}", std::process::id());
+        let script = dir.join("slow.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nexec python3 -c 'import time; time.sleep(30)' {marker}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let memory = MemoryStore::open(&dir).unwrap();
+        let tools = active_tools(
+            grant(toolset_mask(&["dispatch".into()]).unwrap(), 10),
+            axes(FreehandMode::Off, 0, ReceiptsMode::Full),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let config = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "reasonix".into(),
+                model: "test".into(),
+                provider: None,
+            }),
+            binary: Some(script),
+            monitor: None,
+            steers: None,
+            ..DispatchConfig::default()
+        };
+        let executor = ToolExecutor::new(&dir, &memory, tools)
+            .with_cancel(Some(Arc::clone(&cancel)))
+            .with_dispatch(Some(config));
+
+        let marker_wait = Instant::now();
+        let cancel_thread = Arc::clone(&cancel);
+        let marker_thread = marker.clone();
+        let canceller = std::thread::spawn(move || {
+            while marker_pids(&marker_thread).is_empty()
+                && marker_wait.elapsed() < Duration::from_secs(10)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            cancel_thread.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let outcome = executor.execute(&ToolCall::new(
+            "d1",
+            "dispatch",
+            json!({"role": "implementer", "task": "run the slow child"}),
+        ));
+        let _ = canceller.join();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancelled dispatch waited for the child's 30s sleep: {:?}",
+            started.elapsed()
+        );
+        assert!(outcome.is_error, "cancelled dispatch: {outcome:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker_pids(&marker).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            marker_pids(&marker).is_empty(),
+            "cancelled dispatch left an orphan: {:?}",
+            marker_pids(&marker)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -845,10 +845,12 @@ impl<'a> LoopState<'a> {
             .map(|d| d.tab.clone())
             .unwrap_or_else(|| engine.tab().to_string());
         let dispatch_cancel = request.cancel.clone();
+        let tool_cancel = request.cancel.clone();
         let dispatch_monitor = request.dispatch.as_ref().and_then(|d| d.monitor.clone());
         let dispatch_steers = request.dispatch.as_ref().and_then(|d| d.steers.clone());
         let mut executor = ToolExecutor::new(engine.workspace(), engine.memory(), active.clone())
             .with_plugin_tools(plugins.clone())
+            .with_cancel(tool_cancel)
             .with_dispatch(request.dispatch.clone())
             .with_in_process_dispatch(move |role_name, target, delegated_task, timeout_ms| {
                 run_in_process_dispatch(

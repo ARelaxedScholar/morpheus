@@ -665,6 +665,33 @@ impl AgentsPane {
         self.agents.len() - 1
     }
 
+    /// Resolve every tab that still claims to be running. Used when a turn is
+    /// cancelled and its event channel is dropped: the operator must never see
+    /// a spinner for an agent that will never report again.
+    fn mark_cancelled(&mut self, reason: &str) {
+        for agent in &mut self.agents {
+            match &agent.state {
+                AgentRunState::Starting { started } | AgentRunState::Running { started } => {
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    agent.state = AgentRunState::Done {
+                        status: reason.to_string(),
+                        is_error: true,
+                        duration_ms,
+                    };
+                }
+                _ => {}
+            }
+            for pill in &mut agent.tools {
+                if pill.running {
+                    pill.running = false;
+                    pill.duration_ms = pill
+                        .started_at
+                        .map(|started| started.elapsed().as_millis() as u64);
+                }
+            }
+        }
+    }
+
     fn push_steer(&mut self, id: &str, text: String) {
         if let Some(agent) = self.agents.iter_mut().find(|agent| agent.id == id) {
             agent.steers.push(text);
@@ -4675,6 +4702,10 @@ impl TuiState {
             self.live_status = Some("cancelling plan…".into());
             return;
         }
+        // The worker channel is about to be dropped, so a late `Finished`
+        // event will never arrive. Resolve any tab still claiming to run;
+        // otherwise the monitor shows a perpetual spinner after Ctrl+C.
+        self.agents_pane.mark_cancelled(reason);
         self.finish_plan_thread();
 
         self.worker_rx = None;
@@ -22274,9 +22305,7 @@ fn draw_agents_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &Tui
         lines.push(
             match agent.state {
                 AgentRunState::Pending => "Waiting for dispatch.",
-                AgentRunState::Starting { .. } => {
-                    "Dispatch requested. Worker startup unconfirmed."
-                }
+                AgentRunState::Starting { .. } => "Dispatch requested. Worker startup unconfirmed.",
                 AgentRunState::Running { .. } if agent.connected => {
                     "No assistant text yet. The harness may be buffering output."
                 }
