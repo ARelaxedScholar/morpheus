@@ -27,10 +27,11 @@ use morpheus_runtime::profiles::{
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::{
     adapter_for, all_harness_specs, discover_models_for_harness_in, now_unix_ms,
-    read_only_native_tools, sha256_hex, CardDraft, DispatchConfig, DispatchTarget, HandoffMessage,
-    HandoffPacket, LedgerRow, McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport,
-    MorpheusEngine, PermissionPosture, PlanJournal, PlanRunStatus, PlanRunner, PolicySnapshot,
-    RoleProfile, RowKind, RuntimeError, VerificationReport, DEFAULT_PLAN_STEP_TIMEOUT_MS,
+    read_only_native_tools, resolve_unenforced_axes, sha256_hex, CardDraft, DispatchConfig,
+    DispatchTarget, HandoffMessage, HandoffPacket, LedgerRow, McpConfigFile, McpManager,
+    McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture, PlanJournal,
+    PlanRunStatus, PlanRunner, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
+    VerificationReport, DEFAULT_PLAN_STEP_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
 use std::fmt::Display;
@@ -1794,6 +1795,9 @@ pub struct RunSpec {
     pub budget_meter: Option<BudgetMeterMode>,
     pub max_output_tokens: Option<u64>,
     pub read_only: bool,
+    /// Delegated-child posture: resolve the role profile's policy against the
+    /// target adapter and record any axis it cannot enforce.
+    pub relax_unenforced_axes: bool,
     pub dry_run: bool,
     pub prompt: String,
     /// A trusted handoff block prepended after project-command expansion. The
@@ -1820,6 +1824,7 @@ impl RunSpec {
             budget_meter: args.budget_meter.map(Into::into),
             max_output_tokens: args.max_output_tokens,
             read_only: args.read_only,
+            relax_unenforced_axes: args.relax_unenforced_axes,
             dry_run: args.dry_run,
             prompt: args.prompt.join(" "),
             prompt_prefix: None,
@@ -2058,6 +2063,7 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
         budget_meter: spec.budget_meter,
         max_output_tokens: spec.max_output_tokens,
         read_only: spec.read_only,
+        relax_unenforced_axes: spec.relax_unenforced_axes,
         dry_run: spec.dry_run,
         prompt,
         prompt_prefix: None,
@@ -2076,6 +2082,24 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
         // Aliases resolve to the canonical name, which is what the ledger sees.
         ctx.harness = resolved.name.to_string();
     }
+    let harness = adapter_for(&ctx.harness)?;
+    let builtin_harness = matches!(ctx.harness.as_str(), "morpheus" | "builtin");
+    // A delegated child, and the plan protocol's own planner turn, carry a
+    // Morpheus-generated policy. Resolve it against the adapter that will run
+    // it before an explicit operator override is applied: an axis the adapter
+    // cannot enforce must not make every plan step fail, but the relaxation is
+    // recorded on the shaped row and surfaced to the operator. A direct
+    // operator run of any other role still refuses (explicit overrides below
+    // are gated exactly as before).
+    let plan_planner =
+        spec.role == "orchestrator" && !builtin_harness && harness.cli.is_some();
+    if (spec.relax_unenforced_axes || plan_planner) && !builtin_harness {
+        let resolved = resolve_unenforced_axes(harness.capabilities, ctx.policy);
+        ctx.policy = resolved.policy;
+        if resolved.is_relaxed() {
+            ctx.relaxed_axes = resolved.relaxed;
+        }
+    }
     if let Some(provider) = &spec.provider {
         ctx.provider = provider.clone();
     }
@@ -2085,17 +2109,24 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     if let Some(tier) = spec.tier {
         ctx.tier = tier;
     }
+    // Explicit operator flags win over the profile defaults resolved above. If
+    // one names an axis the adapter cannot enforce, the verified sight gate
+    // refuses it.
     if let Some(freehand) = spec.freehand {
         ctx.policy.freehand = freehand;
+        ctx.relaxed_axes.retain(|axis| axis != "freehand");
     }
     if let Some(receipts) = spec.receipts {
         ctx.policy.receipts = receipts;
+        ctx.relaxed_axes.retain(|axis| axis != "receipts");
     }
     if let Some(edg) = spec.edg {
         ctx.policy.edg = edg;
+        ctx.relaxed_axes.retain(|axis| axis != "edg");
     }
     if let Some(budget_meter) = spec.budget_meter {
         ctx.policy.budget_meter = budget_meter;
+        ctx.relaxed_axes.retain(|axis| axis != "budget_meter");
     }
     if spec.read_only {
         // The grant below is the enforced boundary; this keeps the shaped
@@ -2116,8 +2147,6 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
         ctx.tier,
         workspace_mask(&profile.workspaces)?,
     );
-    let harness = adapter_for(&ctx.harness)?;
-    let builtin_harness = matches!(ctx.harness.as_str(), "morpheus" | "builtin");
     if spec.read_only && !builtin_harness {
         return Err(CliError::Message(
             "--read-only is only enforceable with the built-in morpheus harness; external harnesses serialize instead"
@@ -2143,7 +2172,16 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
         .iter()
         .any(|tool| tool == "terminal");
     let read_only_role = ctx.read_only_planner && !builtin_harness;
-    let allowed_tools: Vec<String> = if read_only_role {
+    // A harness with no documented allowlist flag can only be given an empty
+    // tool list. Naming tools would ask Morpheus to emulate a flag the CLI
+    // does not have (and codex/opencode would fail the command build).
+    let has_native_tool_flag = harness
+        .cli
+        .and_then(|cli| cli.allowed_tools_flag)
+        .is_some();
+    let allowed_tools: Vec<String> = if !builtin_harness && !has_native_tool_flag {
+        Vec::new()
+    } else if read_only_role {
         read_only_native_tools(&ctx.harness)
             .iter()
             .map(|tool| (*tool).to_string())
@@ -2175,6 +2213,18 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
             tab: engine.tab(),
         },
     );
+    let ribbon = if ctx.relaxed_axes.is_empty() {
+        ribbon
+    } else {
+        format!(
+            "{ribbon}\n{} {}",
+            app.theme.amber("adapter limitation ·"),
+            app.theme.dim(format!(
+                "unenforced axes: {} (recorded in the ledger)",
+                ctx.relaxed_axes.join(", ")
+            ))
+        )
+    };
 
     // The built-in loop owns its own transport, so it never goes through the
     // wire-overlay shape-only path or the native CLI path.
@@ -2313,6 +2363,7 @@ fn run_dry_wire(
         "model": ctx.model,
         "tier": theme::model_tier_label(ctx.tier),
         "policy": policy_json(&shaped.policy),
+        "relaxed_axes": ctx.relaxed_axes,
         "grant": grant_json(&shaped.grant),
         "fuel": {"before": ctx.remaining_fuel, "after": shaped.metrics.next_fuel},
         "metrics": {
@@ -2394,6 +2445,7 @@ fn run_dry_native(
         "model": ctx.model,
         "tier": theme::model_tier_label(ctx.tier),
         "policy": policy_json(&ctx.policy),
+        "relaxed_axes": ctx.relaxed_axes,
         "grant": grant_json(&grant),
         "fuel": {"before": ctx.remaining_fuel, "after": preview.metrics.next_fuel},
         "command": {"program": preview.program, "args": preview.args},
@@ -3263,6 +3315,7 @@ fn emit_native_turn(
         "adapter_tier": theme::adapter_tier_label(adapter_tier),
         "model": ctx.model,
         "tier": theme::model_tier_label(ctx.tier),
+        "relaxed_axes": ctx.relaxed_axes,
         "exit_code": result.status_code,
         "output": output,
         "stderr": result.stderr,
@@ -3688,6 +3741,7 @@ fn emit_plan_executed(
         synthesis.status_code,
         repairs,
         exit,
+        &ctx.relaxed_axes,
         ledger_point_json(point.as_ref()),
     );
     app.emit(human.trim_end(), value);
@@ -3724,6 +3778,7 @@ fn plan_executed_value(
     synthesis_exit: Option<i32>,
     repairs: u8,
     exit: i32,
+    relaxed_axes: &[String],
     ledger: Value,
 ) -> Value {
     let status = plan_status(outcome);
@@ -3777,6 +3832,7 @@ fn plan_executed_value(
             "repairs": repairs,
             "verdict_repairs": outcome.repairs,
         },
+        "relaxed_axes": relaxed_axes,
         "delegation": true,
         "synthesis": synthesis_output,
         "synthesis_exit": synthesis_exit,
@@ -5237,6 +5293,7 @@ mod tests {
             Some(1),
             1,
             1,
+            &[],
             Value::Null,
         );
         assert_eq!(value["plan"]["status"], "pass");

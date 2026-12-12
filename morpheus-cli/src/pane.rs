@@ -465,6 +465,7 @@ fn dispatch_text(
         budget_meter: None,
         max_output_tokens: None,
         read_only: false,
+        relax_unenforced_axes: false,
         dry_run: state.dry_run,
         prompt: prompt.to_string(),
         // Do not prepend here: expansion must see the raw prompt first.

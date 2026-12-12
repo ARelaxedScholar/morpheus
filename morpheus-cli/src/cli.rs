@@ -466,6 +466,13 @@ pub struct RunArgs {
     #[arg(long)]
     pub read_only: bool,
 
+    /// Internal delegated-child posture: resolve the role profile's policy
+    /// against the target adapter, dropping axes the adapter has no official
+    /// enforcement mechanism for and recording the relaxation. Never set this
+    /// on a direct operator run.
+    #[arg(long, hide = true)]
+    pub relax_unenforced_axes: bool,
+
     /// Gate and preview without spawning a harness.
     #[arg(long)]
     pub dry_run: bool,

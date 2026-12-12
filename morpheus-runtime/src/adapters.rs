@@ -16,8 +16,9 @@ use crate::ledger::{ElidedRef, LedgerRow, PolicySnapshot, RouteRef, ShapeAccount
 use crate::memory::MemoryStore;
 use crate::profiles::{PROMPT_SECTIONS, TOOLSETS};
 use morpheus_core::{
-    AdapterCapabilities, AdapterTier, DefaultSightPolicy, Grant, ModelTier, PolicyAxes,
-    ReceiptsMode, RefusalReason, ShapedMetrics, SightPolicy, SightRequest,
+    AdapterCapabilities, AdapterTier, BudgetMeterMode, DefaultSightPolicy, EdgMode, FreehandMode,
+    Grant, ModelTier, PolicyAxes, ReceiptsMode, RefusalReason, ShapedMetrics, SightPolicy,
+    SightRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -149,6 +150,69 @@ pub fn read_only_native_tools(harness: &str) -> &'static [&'static str] {
 pub fn grant_is_read_only_role(grant: Grant) -> bool {
     !crate::tools::workspace_granted(grant.workspaces, "repo_write")
         && !crate::tools::toolset_granted(grant.toolsets, "terminal")
+}
+
+/// A policy resolved against the adapter that will actually run it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAxes {
+    pub policy: PolicyAxes,
+    /// Axis names, in catalogue order, that were dropped because the adapter
+    /// has no official mechanism to enforce them.
+    pub relaxed: Vec<String>,
+}
+
+impl ResolvedAxes {
+    pub fn is_relaxed(&self) -> bool {
+        !self.relaxed.is_empty()
+    }
+}
+
+/// Resolve a Morpheus-generated policy (a role profile default or a delegated
+/// child posture) against the target adapter's declared capabilities.
+///
+/// This is deliberately *not* a general escape hatch for an operator's explicit
+/// axis request: `execute_run` applies explicit CLI overrides after this
+/// function, so `--receipts handle` on an adapter without handle support still
+/// reaches the verified sight gate and is refused. Every dropped axis is
+/// returned by name so the caller can record it on the shaped ledger row, the
+/// plan journal, the dispatch event and the operator output.
+///
+/// Dropping an axis here never widens a *grant*: off/full/zero are the
+/// conservative coordinates, and the grant check is unchanged.
+pub fn resolve_unenforced_axes(
+    adapter: AdapterCapabilities,
+    policy: PolicyAxes,
+) -> ResolvedAxes {
+    let mut effective = policy;
+    let mut relaxed = Vec::with_capacity(6);
+    if effective.freehand == FreehandMode::On && !adapter.supports_freehand {
+        effective.freehand = FreehandMode::Off;
+        relaxed.push("freehand".to_string());
+    }
+    if effective.toolsets != 0 && !adapter.supports_toolset_restriction {
+        effective.toolsets = 0;
+        relaxed.push("toolsets".to_string());
+    }
+    if effective.prompt_sections != 0 && !adapter.supports_prompt_section_restriction {
+        effective.prompt_sections = 0;
+        relaxed.push("prompt_sections".to_string());
+    }
+    if effective.receipts == ReceiptsMode::Handle && !adapter.supports_handle_receipts {
+        effective.receipts = ReceiptsMode::Full;
+        relaxed.push("receipts".to_string());
+    }
+    if effective.edg == EdgMode::GdrCcs && !adapter.supports_edg {
+        effective.edg = EdgMode::Off;
+        relaxed.push("edg".to_string());
+    }
+    if effective.budget_meter == BudgetMeterMode::Visible && !adapter.supports_budget_meter {
+        effective.budget_meter = BudgetMeterMode::Off;
+        relaxed.push("budget_meter".to_string());
+    }
+    ResolvedAxes {
+        policy: effective,
+        relaxed,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -972,6 +1036,10 @@ pub struct CallContext {
     /// builder selects the harness's own read-only mode instead of handing
     /// it the operator's global permission posture.
     pub read_only_planner: bool,
+    /// Axes this request dropped because the bound adapter has no official
+    /// enforcement mechanism for them. Empty for a fully enforced request.
+    /// Recorded on the shaped ledger row and surfaced to the operator.
+    pub relaxed_axes: Vec<String>,
 }
 
 impl CallContext {
@@ -1001,6 +1069,7 @@ impl CallContext {
             thinking_effort: None,
             permission: PermissionPosture::Ask,
             read_only_planner: false,
+            relaxed_axes: Vec::new(),
         }
     }
 
@@ -1179,7 +1248,8 @@ impl<'a> WireOverlay<'a> {
             ctx.route(),
             PolicySnapshot::from_axes(&ctx.policy),
             shape,
-        );
+        )
+        .with_relaxed_axes(ctx.relaxed_axes.clone());
         row.elided = elided.clone();
         self.ledger.append(row)?;
 
@@ -1224,6 +1294,7 @@ impl<'a> WireOverlay<'a> {
             thinking_effort: None,
             permission: PermissionPosture::default(),
             read_only_planner: false,
+            relaxed_axes: Vec::new(),
         };
         if let Err(reason) = evaluate(&ctx, shaped.grant, shaped.spec, shaped.current_epoch)? {
             let detail = format!(
@@ -1720,13 +1791,16 @@ impl<'a> NativeCli<'a> {
             tools_bytes: allowed_tools.iter().map(|t| t.len() as u64).sum(),
             request_sha256: sha256_hex(prompt.as_bytes()),
         };
-        self.ledger.append(LedgerRow::request_shaped(
-            ctx.request_id.clone(),
-            ctx.harness.clone(),
-            ctx.route(),
-            PolicySnapshot::from_axes(&ctx.policy),
-            shape,
-        ))?;
+        self.ledger.append(
+            LedgerRow::request_shaped(
+                ctx.request_id.clone(),
+                ctx.harness.clone(),
+                ctx.route(),
+                PolicySnapshot::from_axes(&ctx.policy),
+                shape,
+            )
+            .with_relaxed_axes(ctx.relaxed_axes.clone()),
+        )?;
 
         Ok(NativeCliPreview {
             request_id: ctx.request_id.clone(),
@@ -1907,13 +1981,16 @@ impl<'a> NativeCli<'a> {
             tools_bytes: allowed_tools.iter().map(|t| t.len() as u64).sum(),
             request_sha256: sha256_hex(prompt.as_bytes()),
         };
-        self.ledger.append(LedgerRow::request_shaped(
-            ctx.request_id.clone(),
-            ctx.harness.clone(),
-            ctx.route(),
-            PolicySnapshot::from_axes(&ctx.policy),
-            shape,
-        ))?;
+        self.ledger.append(
+            LedgerRow::request_shaped(
+                ctx.request_id.clone(),
+                ctx.harness.clone(),
+                ctx.route(),
+                PolicySnapshot::from_axes(&ctx.policy),
+                shape,
+            )
+            .with_relaxed_axes(ctx.relaxed_axes.clone()),
+        )?;
 
         // ACP is a JSON-RPC conversation, not a line stream of assistant text.
         // Run the normal ACP turn, then replay its text line by line so callers
@@ -2133,6 +2210,61 @@ mod tests {
         ctx.remaining_fuel = fuel;
         ctx.input_prefix_tokens = 1000;
         ctx
+    }
+
+    #[test]
+    fn unenforced_axes_resolve_to_conservative_values() {
+        let policy = PolicyAxes {
+            freehand: FreehandMode::On,
+            toolsets: 0b1011,
+            prompt_sections: 0b1001,
+            receipts: ReceiptsMode::Handle,
+            edg: EdgMode::GdrCcs,
+            budget_meter: BudgetMeterMode::Visible,
+        };
+
+        // Codex declares none of the restrictive capabilities. Every requested
+        // coordinate falls back to its conservative value, and every drop is
+        // named for the ledger.
+        let codex = resolve_unenforced_axes(harness_spec("codex").unwrap().capabilities, policy);
+        assert_eq!(
+            codex.relaxed,
+            vec![
+                "freehand".to_string(),
+                "toolsets".to_string(),
+                "prompt_sections".to_string(),
+                "receipts".to_string(),
+                "edg".to_string(),
+                "budget_meter".to_string()
+            ]
+        );
+        assert_eq!(codex.policy.freehand, FreehandMode::Off);
+        assert_eq!(codex.policy.toolsets, 0);
+        assert_eq!(codex.policy.prompt_sections, 0);
+        assert_eq!(codex.policy.receipts, ReceiptsMode::Full);
+        assert_eq!(codex.policy.edg, EdgMode::Off);
+        assert_eq!(codex.policy.budget_meter, BudgetMeterMode::Off);
+
+        // Claude can enforce both masks but none of the boolean features.
+        let claude =
+            resolve_unenforced_axes(harness_spec("claude").unwrap().capabilities, policy);
+        assert_eq!(
+            claude.relaxed,
+            vec![
+                "freehand".to_string(),
+                "receipts".to_string(),
+                "edg".to_string(),
+                "budget_meter".to_string()
+            ]
+        );
+        assert_eq!(claude.policy.toolsets, policy.toolsets);
+        assert_eq!(claude.policy.prompt_sections, policy.prompt_sections);
+
+        // A full wire-overlay adapter enforces everything.
+        let reasonix =
+            resolve_unenforced_axes(harness_spec("reasonix").unwrap().capabilities, policy);
+        assert!(reasonix.relaxed.is_empty());
+        assert_eq!(reasonix.policy, policy);
     }
 
     #[test]

@@ -468,7 +468,8 @@ impl MorpheusEngine {
                     ctx.route(),
                     PolicySnapshot::from_axes(&ctx.policy),
                     shape,
-                );
+                )
+                .with_relaxed_axes(ctx.relaxed_axes.clone());
                 row.elided = elided;
                 self.append_and_notify(row)?;
                 Ok(metrics)

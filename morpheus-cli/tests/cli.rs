@@ -3804,5 +3804,179 @@ fn failing_plan_step_shows_the_child_error_in_human_and_json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Build one fake harness script with executable permissions.
+fn write_fake_harness(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    path
+}
+
+fn harness_envelope(result: &str) -> String {
+    serde_json::json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": result
+    })
+    .to_string()
+}
+
+const TWO_STEP_PLAN: &str = "```morpheus-plan\n{\"goal\":\"ship it\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"},{\"id\":\"s2\",\"role\":\"reviewer\",\"task\":\"check it\",\"depends_on\":[\"s1\"]}]}\n```";
+
+#[test]
+fn delegated_codex_and_claude_steps_resolve_unenforceable_profile_axes() {
+    let dir = temp_dir("native-child-axes");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"codex\", model = \"gpt-5.4\" }\n\
+         reviewer = { harness = \"claude\", model = \"claude-opus\" }\n",
+    )
+    .unwrap();
+
+    let bin = temp_dir("native-child-axes-bin");
+    write_fake_harness(
+        &bin,
+        "reasonix",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"MORPHEUS PLAN PROTOCOL\"*) cat <<'JSON'\n{plan}\nJSON\n;;\n\
+               *\"MORPHEUS PLAN RESULT\"*) cat <<'JSON'\n{synth}\nJSON\n;;\n\
+               *) printf '%s' '{{\"status\":\"failed\",\"output\":\"unexpected reasonix call\"}}'; exit 1 ;;\n\
+             esac\n",
+            plan = harness_envelope(TWO_STEP_PLAN),
+            synth = harness_envelope("Synthesis: both steps ran.")
+        ),
+    );
+    // The delegated child resolves the implementer profile against Codex and
+    // records the dropped axes; the harness itself must run and succeed.
+    write_fake_harness(
+        &bin,
+        "codex",
+        "#!/bin/sh\nprintf '%s' '{\"status\":\"ok\",\"output\":\"implemented by codex\"}'\n",
+    );
+    write_fake_harness(
+        &bin,
+        "claude",
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"```json\\n{{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}}\\n```\"}}]}}}}'\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"```json\\n{{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}}\\n```\"}}'\n"
+        ),
+    );
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["plan"]["status"], "pass", "{value}");
+    assert_eq!(value["plan"]["verdict"], "PASS");
+    let steps = value["plan"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2, "{value}");
+    assert!(steps.iter().all(|step| step["is_error"] == false), "{value}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_orchestrator_resolves_default_axes_but_explicit_handle_receipts_refuses() {
+    let dir = temp_dir("claude-orchestrator-axes");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n\
+         reviewer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n",
+    )
+    .unwrap();
+
+    let bin = temp_dir("claude-orchestrator-axes-bin");
+    write_fake_harness(
+        &bin,
+        "claude",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"MORPHEUS PLAN PROTOCOL\"*) cat <<'JSON'\n{plan}\nJSON\n;;\n\
+               *\"MORPHEUS PLAN RESULT\"*) cat <<'JSON'\n{synth}\nJSON\n;;\n\
+               *) printf '%s' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"unexpected\"}}' ;;\n\
+             esac\n",
+            plan = harness_envelope(TWO_STEP_PLAN),
+            synth = harness_envelope("Synthesis: done.")
+        ),
+    );
+    write_fake_harness(
+        &bin,
+        "reasonix",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*) cat <<'JSON'\n{impl}\nJSON\n;;\n\
+               *\"[MORPHEUS REVIEWER]\"*) cat <<'JSON'\n{rev}\nJSON\n;;\n\
+               *) printf '%s' '{{\"status\":\"failed\",\"output\":\"unexpected reasonix call\"}}'; exit 1 ;;\n\
+             esac\n",
+            impl = harness_envelope("implemented"),
+            rev = harness_envelope("{\"verdict\":\"PASS\",\"findings\":[]}")
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let run_claude = |extra: &[&str]| {
+        let mut args = vec![
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "claude",
+        ];
+        args.extend_from_slice(extra);
+        args.push("ship it");
+        base(&dir)
+            .env("PATH", &path)
+            .arg("--json")
+            .args(&args)
+            .output()
+            .expect("spawn morpheus")
+    };
+
+    let relaxed = run_claude(&[]);
+    assert!(
+        relaxed.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&relaxed),
+        String::from_utf8_lossy(&relaxed.stderr)
+    );
+    let value = json_of(&relaxed);
+    assert_eq!(value["plan"]["status"], "pass", "{value}");
+    let axes = value["relaxed_axes"].as_array().unwrap();
+    assert!(axes.iter().any(|axis| axis == "receipts"), "{value}");
+    assert!(axes.iter().any(|axis| axis == "budget_meter"), "{value}");
+
+    let explicit = run_claude(&["--receipts", "handle"]);
+    assert!(!explicit.status.success(), "{}", stdout(&explicit));
+    let value = json_of(&explicit);
+    assert_eq!(value["status"], "refused");
+    assert_eq!(value["reason"], "unsupported_adapter_axis");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
 
 

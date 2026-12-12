@@ -160,6 +160,11 @@ pub struct LedgerRow {
     pub elided: Vec<ElidedRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refusals: Vec<String>,
+    /// Mask axes a delegated child dropped because its target adapter has no
+    /// official enforcement mechanism for them. Empty for a fully enforced
+    /// run, so existing ledger hashes are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relaxed_axes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +197,7 @@ impl LedgerRow {
             shape: None,
             elided: Vec::new(),
             refusals: Vec::new(),
+            relaxed_axes: Vec::new(),
             reason: None,
             detail: None,
             turn_count: None,
@@ -217,6 +223,14 @@ impl LedgerRow {
         row.policy = Some(policy);
         row.shape = Some(shape);
         row
+    }
+
+    /// Record the adapter axes this request could not enforce. The relaxation
+    /// is part of the shaped row, so it is part of the hash chain and can never
+    /// be a silent widening.
+    pub fn with_relaxed_axes(mut self, relaxed_axes: Vec<String>) -> Self {
+        self.relaxed_axes = relaxed_axes;
+        self
     }
 
     pub fn response_observed(

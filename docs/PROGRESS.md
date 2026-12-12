@@ -190,19 +190,41 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
 
 ### ORCH-008 — Native CLI targets refuse the role profile's axes
 - priority: P0
-- status: INVESTIGATING
-- objective: A delegated child whose adapter cannot enforce a mask axis does
-  not fail the whole plan; the relaxation is explicit and recorded. Explicit
+- status: VERIFIED_FIXTURE
+- objective: A delegated child whose adapter cannot enforce an axis does not
+  fail the whole plan; the relaxation is explicit and recorded. Explicit
   operator axis requests still refuse.
-- reproduction: `/team` implementer `codex` and reviewer `reasonix`: step s1
-  exits `refused` (`unsupported_adapter_axis`). Orchestrator on `claude` is
-  refused because the default profile requests handle receipts and a visible
-  budget meter.
-- root_cause: child argv carries only role/harness/model; the child applies the
-  default role profile's policy axes regardless of adapter capability.
-- implementation: pending.
-- tests: pending.
-- verification: pending.
+- reproduction: `/team` implementer `codex` and reviewer `claude`: step s1 was
+  refused (`unsupported_adapter_axis`) because the implementer profile requests
+  handle receipts, EDG and a visible budget meter (plus masks Codex cannot
+  enforce). An orchestrator on `claude`/`codex` was refused for the same reason
+  before any plan could be parsed.
+- root_cause: the child argv carried only role/harness/model; the child applied
+  the default role profile's policy axes regardless of adapter capability.
+- implementation:
+  - `adapters::resolve_unenforced_axes` maps an unenforceable axis to its
+    conservative coordinate (off/full/zero) and returns the axis names.
+  - `execute_run` resolves a **delegated child** (`--relax-unenforced-axes`,
+    added by `dispatch_args` for external targets) and the **plan planner turn**
+    before applying explicit CLI overrides. Explicit `--freehand/--receipts/
+    --edg/--budget-meter` still reach the verified sight gate and refuse.
+  - `CallContext::relaxed_axes` and `LedgerRow::relaxed_axes` record the drop
+    on the shaped row (hash-chained); the child JSON, the human ribbon and the
+    dispatch result (`[adapter limitation] unenforced axes: …`) name them.
+  - A harness with no documented tool-flag gets an empty tool list instead of
+    a Morpheus toolset name it cannot interpret.
+  - A direct non-planner operator run keeps the old refusal behavior.
+- tests: `adapters::tests::unenforced_axes_resolve_to_conservative_values`;
+  `tools::tests::a_childs_relaxed_axes_are_attached_to_the_dispatch_result`;
+  `cli::delegated_codex_and_claude_steps_resolve_unenforceable_profile_axes`
+  (plan passes with Codex implementer + Claude reviewer, fenced verdict);
+  `cli::claude_orchestrator_resolves_default_axes_but_explicit_handle_receipts_refuses`
+  (relaxed_axes includes receipts/budget_meter; explicit handle still refuses).
+- verification: VERIFIED_FIXTURE (compiled binary + fake harnesses). A live
+  Codex/Claude run is still required for VERIFIED_LIVE.
+- remaining_limitations: the relaxation is a real widening of what the harness
+  may expose; it is recorded but not operator-confirmed per run. Harness-native
+  tool names for write roles remain a separate capability gap.
 
 ### ORCH-011 — ETXTBSY flake in plan runner test
 - priority: P2

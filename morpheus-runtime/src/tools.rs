@@ -2507,6 +2507,23 @@ pub fn run_monitored_dispatch(
         } else {
             output.push_str(&value.to_string());
         }
+        // A child that resolved an unenforceable adapter axis says so in its
+        // envelope. Keep that fact attached to the step result so the plan
+        // journal, the result block and the operator all see the limitation.
+        let relaxed: Vec<&str> = value
+            .get("relaxed_axes")
+            .and_then(Value::as_array)
+            .map(|axes| axes.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if !relaxed.is_empty() {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&format!(
+                "[adapter limitation] unenforced axes: {}",
+                relaxed.join(", ")
+            ));
+        }
     } else {
         output.push_str(&stdout_text);
     }
@@ -2588,6 +2605,13 @@ fn dispatch_args(
     }
     if config.read_only {
         args.push("--read-only".to_string());
+    }
+    // A delegated child resolves the role profile against the adapter that
+    // will actually run it, recording any axis it cannot enforce. The flag is
+    // added here and never for a direct operator `morpheus run`, so an explicit
+    // axis refusal cannot be bypassed by accident.
+    if !matches!(target.harness.as_str(), "morpheus" | "builtin") {
+        args.push("--relax-unenforced-axes".to_string());
     }
     args.push("--".to_string());
     args.push(task.to_string());
@@ -3760,6 +3784,62 @@ mod tests {
         assert!(result.is_error);
         assert!(result.output.contains("claimed success"));
         assert!(result.output.contains("[exit 2]"), "{}", result.output);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_childs_relaxed_axes_are_attached_to_the_dispatch_result() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("dispatch-relaxed-axes");
+        let script = dir.join("relaxed.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"status\":\"ok\",\"output\":\"done\",\"relaxed_axes\":[\"toolsets\",\"receipts\"]}'\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let config = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "codex".into(),
+                model: "gpt".into(),
+                provider: None,
+            }),
+            reviewer: None,
+            tab: "main".into(),
+            permission: Some(PermissionPosture::Ask),
+            timeout_ms: 5_000,
+            read_only: false,
+            binary: Some(script),
+            monitor: None,
+            steers: None,
+        };
+        let target = config.implementer.as_ref().unwrap();
+        let result = run_dispatch_subprocess_cancellable(
+            &dir,
+            &config,
+            "implementer",
+            target,
+            "do it",
+            5_000,
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.status, "ok");
+        assert!(!result.is_error);
+        assert!(result.output.contains("done"));
+        assert!(
+            result
+                .output
+                .contains("[adapter limitation] unenforced axes: toolsets, receipts"),
+            "{}",
+            result.output
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
