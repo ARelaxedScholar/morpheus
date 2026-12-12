@@ -115,6 +115,12 @@ pub enum Command {
     /// Narrow a grant, gate the sighting, then preview or dispatch.
     Run(RunArgs),
 
+    /// Inspect and resume durable orchestrator plan runs.
+    Plan {
+        #[command(subcommand)]
+        action: Option<PlanCmd>,
+    },
+
     /// Build and seal a mid-thread HandoffPacket.
     Swap(SwapArgs),
 
@@ -467,6 +473,23 @@ pub struct RunArgs {
     /// The prompt to shape or dispatch.
     #[arg(value_name = "PROMPT", required = true, num_args = 1..)]
     pub prompt: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PlanCmd {
+    /// List durable plan runs under this profile.
+    List,
+    /// Show one plan run and its per-step attempts.
+    Show {
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Resume the newest resumable run, or the one named by ID.
+    Resume {
+        /// Plan run id. Omit to resume the newest resumable run for this workspace.
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+    },
 }
 
 #[derive(Debug, clap::Args)]

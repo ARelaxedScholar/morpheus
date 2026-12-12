@@ -16,18 +16,21 @@ use crate::commands::CliError;
 use morpheus_core::ShapedMetrics;
 use morpheus_runtime::plan::{
     execute_plan, extract_plan, plan_status, render_results_block, validate_plan, PlanOutcome,
-    PlanParse, PlanRunner, TeamPlan, PLAN_PROTOCOL_PROMPT,
+    PlanParse, PlanRunner, TeamPlan, DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_STEP_TIMEOUT_MS,
+    PLAN_PROTOCOL_PROMPT,
 };
 use morpheus_runtime::team as team_config;
 use morpheus_runtime::tools::{
-    delegation_task, run_dispatch_subprocess_cancellable, MAX_DISPATCH_TIMEOUT_MS,
+    delegation_task, run_dispatch_subprocess_cancellable, DispatchEvent,
 };
 use morpheus_runtime::{
-    DispatchConfig, DispatchTarget, InProcessDispatchResult, NativeCliResult, RuntimeError,
+    DispatchConfig, DispatchTarget, InProcessDispatchResult, NativeCliResult, PlanJournal, PlanRun,
+    RuntimeError,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Where the external-harness orchestrator is in the plan protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -523,11 +526,118 @@ pub struct SubprocessPlanRunner {
     /// Shared across cloned readers so `r/N` is cumulative, not per-clone.
     pub dispatched: Arc<AtomicUsize>,
     pub total_steps: usize,
+    /// Profile store used to create durable runs. `None` in unit tests and
+    /// one-shot callers that opt out of persistence.
+    pub state_dir: Option<PathBuf>,
+    /// Attached durable run. A resumed runner already has this set.
+    pub journal: Option<PlanJournal>,
 }
 
 impl PlanRunner for SubprocessPlanRunner {
     fn dispatch(
         &mut self,
+        role: &str,
+        task: &str,
+        timeout_ms: u64,
+    ) -> morpheus_runtime::Result<InProcessDispatchResult> {
+        self.dispatch_with_id(role, role, task, timeout_ms)
+    }
+
+    fn dispatch_step(
+        &mut self,
+        step: &morpheus_runtime::plan::PlanStep,
+        task: &str,
+        timeout_ms: u64,
+    ) -> morpheus_runtime::Result<InProcessDispatchResult> {
+        self.dispatch_with_id(&step.id, &step.role, task, timeout_ms)
+    }
+
+    fn completed_step_outcome(
+        &self,
+        step: &morpheus_runtime::plan::PlanStep,
+    ) -> Option<morpheus_runtime::plan::StepOutcome> {
+        self.journal
+            .as_ref()
+            .and_then(|journal| journal.completed_outcome(&step.id))
+    }
+
+    fn record_step_completed(
+        &mut self,
+        step: &morpheus_runtime::plan::PlanStep,
+        outcome: &morpheus_runtime::plan::StepOutcome,
+    ) {
+        if let Some(journal) = self.journal.as_ref() {
+            let _ = journal.update(|run| run.record_completed(step, outcome));
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn supports_read_only(&self) -> bool {
+        // Only a built-in child can enforce `--read-only` by narrowing its own
+        // grant. An external harness would merely be told not to write.
+        self.config
+            .target("reviewer")
+            .is_some_and(|target| matches!(target.harness.as_str(), "morpheus" | "builtin"))
+    }
+
+    fn set_read_only(&mut self, read_only: bool) {
+        self.config.read_only = read_only;
+    }
+}
+
+impl SubprocessPlanRunner {
+    /// Start a durable run from `state_dir`, when configured. Returns the run id
+    /// so the TUI can show it and resume later.
+    pub fn begin_run(
+        &mut self,
+        plan: &TeamPlan,
+        original_prompt: &str,
+    ) -> morpheus_runtime::Result<Option<String>> {
+        let Some(state_dir) = self.state_dir.as_ref() else {
+            return Ok(None);
+        };
+        let run = PlanRun::new(
+            &self.workspace,
+            &self.config.tab,
+            plan,
+            original_prompt,
+            &self.config,
+        );
+        let id = run.id.clone();
+        self.journal = Some(PlanJournal::create(state_dir, run)?);
+        Ok(Some(id))
+    }
+
+    /// Attach an existing durable run. Used by `morpheus plan resume` and TUI
+    /// reattach; completed steps are skipped by `execute_plan`.
+    pub fn attach_journal(&mut self, journal: PlanJournal) -> morpheus_runtime::Result<()> {
+        journal.update(|run| run.status = morpheus_runtime::PlanRunStatus::Running)?;
+        self.journal = Some(journal);
+        Ok(())
+    }
+
+    /// Persist the final plan status. Called by the thread/caller that owns the
+    /// runner, not by `execute_plan` itself.
+    pub fn finish_run(
+        &self,
+        outcome: &PlanOutcome,
+        cancelled: bool,
+    ) -> morpheus_runtime::Result<()> {
+        let Some(journal) = self.journal.as_ref() else {
+            return Ok(());
+        };
+        journal.update(|run| run.finish(outcome, cancelled))
+    }
+
+    /// Dispatch one child under a stable sub-agent id. Plan steps use their
+    /// step id; a direct caller uses the role name. Operator steers queued for
+    /// this id are folded into the task before it is framed.
+    fn dispatch_with_id(
+        &mut self,
+        id: &str,
         role: &str,
         task: &str,
         timeout_ms: u64,
@@ -553,7 +663,11 @@ impl PlanRunner for SubprocessPlanRunner {
         }
         // Keep `Instant + Duration` in `run_dispatch_subprocess` panic-free even
         // if a hand-edited roster contains a zero or absurd timeout.
-        let timeout_ms = timeout_ms.clamp(1, MAX_DISPATCH_TIMEOUT_MS);
+        let mut attempt_timeout_ms = if timeout_ms == 0 {
+            0
+        } else {
+            timeout_ms.min(MAX_PLAN_STEP_TIMEOUT_MS)
+        };
         let dispatched = self
             .dispatched
             .fetch_add(1, Ordering::SeqCst)
@@ -563,31 +677,107 @@ impl PlanRunner for SubprocessPlanRunner {
                 progress(dispatched, self.total_steps);
             }
         }
-        run_dispatch_subprocess_cancellable(
-            &self.workspace,
-            &self.config,
-            role,
-            target,
-            &delegation_task(role, task),
-            timeout_ms,
-            Some(self.cancel.as_ref()),
-        )
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
-    }
-
-    fn supports_read_only(&self) -> bool {
-        // Only a built-in child can enforce `--read-only` by narrowing its own
-        // grant. An external harness would merely be told not to write.
-        self.config
-            .target("reviewer")
-            .is_some_and(|target| matches!(target.harness.as_str(), "morpheus" | "builtin"))
-    }
-
-    fn set_read_only(&mut self, read_only: bool) {
-        self.config.read_only = read_only;
+        let mut attempt = 0u32;
+        let mut previous_timeout_ms = 0u64;
+        loop {
+            let steers = self.config.take_steers(id);
+            let task_with_steers = if steers.is_empty() {
+                task.to_string()
+            } else {
+                format!(
+                    "{task}\n\n[OPERATOR STEER]\n{}",
+                    steers
+                        .iter()
+                        .map(|steer| format!("- {steer}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
+            };
+            // A timed-out implementer leaves real files behind. The retry is a
+            // resume, not a fresh start: it gets a doubled budget and the
+            // partial tree as its context.
+            let task_for_attempt = if attempt == 0 {
+                task_with_steers
+            } else {
+                format!(
+                    "[PREVIOUS ATTEMPT TIMED OUT AFTER {previous_timeout_ms} ms]\nThe working tree may contain partial work from that attempt. Inspect it, continue from where it stopped, and finish the same task. Do not restart from scratch unless the partial work is unusable.\n\n{task_with_steers}"
+                )
+            };
+            if let Some(journal) = self.journal.as_ref() {
+                let _ = journal.update(|run| run.record_started(id, role));
+            }
+            self.config.emit(DispatchEvent::Started {
+                id: id.to_string(),
+                role: role.to_string(),
+                harness: target.harness.clone(),
+                model: target.model.clone(),
+                task: task_for_attempt.clone(),
+            });
+            let started = Instant::now();
+            let started_at_unix_ms = morpheus_runtime::now_unix_ms();
+            let result = run_dispatch_subprocess_cancellable(
+                &self.workspace,
+                &self.config,
+                role,
+                target,
+                &delegation_task(role, &task_for_attempt),
+                attempt_timeout_ms,
+                Some(self.cancel.as_ref()),
+            );
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if let Some(journal) = self.journal.as_ref() {
+                let (status, output, is_error) = match &result {
+                    Ok(res) => (res.status.clone(), res.output.clone(), res.is_error),
+                    Err(error) => ("failed".to_string(), error.to_string(), true),
+                };
+                let _ = journal.update(|run| {
+                    run.record_finished(
+                        id,
+                        role,
+                        started_at_unix_ms,
+                        &status,
+                        &output,
+                        is_error,
+                        elapsed_ms,
+                    )
+                });
+            }
+            match &result {
+                Ok(res) => self.config.emit(DispatchEvent::Finished {
+                    id: id.to_string(),
+                    status: res.status.clone(),
+                    output: res.output.clone(),
+                    is_error: res.is_error,
+                    duration_ms: elapsed_ms,
+                }),
+                Err(error) => self.config.emit(DispatchEvent::Finished {
+                    id: id.to_string(),
+                    status: "failed".to_string(),
+                    output: error.to_string(),
+                    is_error: true,
+                    duration_ms: elapsed_ms,
+                }),
+            }
+            let timed_out = result.as_ref().is_ok_and(|res| res.status == "timed_out");
+            if timed_out && attempt == 0 && !self.is_cancelled() {
+                previous_timeout_ms = attempt_timeout_ms;
+                attempt_timeout_ms = attempt_timeout_ms
+                    .saturating_mul(2)
+                    .min(MAX_PLAN_STEP_TIMEOUT_MS);
+                attempt = 1;
+                continue;
+            }
+            if attempt > 0 {
+                if let Ok(mut res) = result {
+                    res.output = format!(
+                        "[retried after a {previous_timeout_ms} ms timeout]\n{}",
+                        res.output
+                    );
+                    return Ok(res);
+                }
+            }
+            return result;
+        }
     }
 }
 
@@ -681,11 +871,22 @@ where
     };
 
     let (first, plan) = plan;
-    let timeout_ms = config.timeout_ms.clamp(1, MAX_DISPATCH_TIMEOUT_MS);
+    // Plan steps are unbounded unless the plan (or an operator) set an
+    // explicit per-step cap. `DispatchConfig.timeout_ms` is an interactive
+    // tool budget and must not become a forced break for long agent work.
+    let timeout_ms = DEFAULT_PLAN_STEP_TIMEOUT_MS;
+    // Durable journal first: a process crash or terminal close leaves a
+    // resumable run instead of losing the plan. A caller that already attached
+    // a journal (resume) keeps it.
+    if runner.journal.is_none() {
+        runner.begin_run(&plan, original_prompt)?;
+    }
     let outcome = execute_plan(&plan, runner, timeout_ms);
+    let cancelled = runner.is_cancelled();
+    let _ = runner.finish_run(&outcome, cancelled);
     // A plan cancelled while executing must not ask the harness to synthesize
     // a result that was never completed.
-    if runner.is_cancelled() {
+    if cancelled {
         return Ok(OrchestrationResult::Executed {
             first,
             outcome: Box::new(outcome),
@@ -740,6 +941,8 @@ mod tests {
             timeout_ms: 5_000,
             read_only: false,
             binary,
+            monitor: None,
+            steers: None,
         }
     }
 
@@ -1166,6 +1369,7 @@ mod tests {
                     id: "s1".into(),
                     role: "implementer".into(),
                     task: "write it".into(),
+                    timeout_ms: None,
                     depends_on: Vec::new(),
                     read_only: false,
                     repair: true,
@@ -1175,6 +1379,7 @@ mod tests {
                     id: "s2".into(),
                     role: "reviewer".into(),
                     task: "review it".into(),
+                    timeout_ms: None,
                     depends_on: vec!["s1".into()],
                     read_only: false,
                     repair: true,
@@ -1191,6 +1396,8 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: plan.steps.len(),
+            state_dir: None,
+            journal: None,
         };
 
         let outcome = execute_plan(&plan, &mut runner, 5_000);
@@ -1243,6 +1450,8 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 1,
+            state_dir: None,
+            journal: None,
         };
         assert!(
             !runner.supports_read_only(),
@@ -1268,6 +1477,198 @@ mod tests {
             error.to_string().contains("built-in morpheus harness"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn subprocess_runner_emits_step_events_and_folds_operator_steers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("monitor-events");
+        let sentinel = dir.join("args.txt");
+        let script = dir.join("ok.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' '{{\"status\":\"ok\",\"output\":\"ok\"}}'\n",
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let mut config = plan_test_config(Some(script));
+        config.monitor = Some(Arc::new(move |event| sink.lock().unwrap().push(event)));
+
+        let steers: morpheus_runtime::AgentSteerMap =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let mailbox = Arc::new(Mutex::new(vec!["focus on the parser".to_string()]));
+        steers.lock().unwrap().insert("s1".to_string(), mailbox);
+        config.steers = Some(steers);
+
+        let mut runner = SubprocessPlanRunner {
+            workspace: dir.clone(),
+            config,
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: 1,
+            state_dir: None,
+            journal: None,
+        };
+        let step = morpheus_runtime::plan::PlanStep {
+            id: "s1".into(),
+            role: "implementer".into(),
+            task: "write it".into(),
+            timeout_ms: None,
+            depends_on: Vec::new(),
+            read_only: false,
+            repair: true,
+            repairs: None,
+        };
+        let result = runner.dispatch_step(&step, "write it", 5_000).unwrap();
+        assert_eq!(result.status, "ok");
+
+        let events = events.lock().unwrap();
+        assert!(matches!(
+            events.first(),
+            Some(DispatchEvent::Started { id, role, .. }) if id == "s1" && role == "implementer"
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(DispatchEvent::Finished { id, status, is_error: false, .. }) if id == "s1" && status == "ok"
+        ));
+        let args = std::fs::read_to_string(&sentinel).unwrap();
+        assert!(args.contains("[OPERATOR STEER]"), "{args}");
+        assert!(args.contains("focus on the parser"), "{args}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_completed_plan_run_is_journaled_with_completed_evidence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("durable-run");
+        let script = dir.join("ok.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"status\":\"ok\",\"output\":\"done\"}'\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let plan = TeamPlan {
+            goal: "journal it".into(),
+            steps: vec![morpheus_runtime::plan::PlanStep {
+                id: "s1".into(),
+                role: "implementer".into(),
+                task: "write it".into(),
+                timeout_ms: None,
+                depends_on: Vec::new(),
+                read_only: false,
+                repair: true,
+                repairs: None,
+            }],
+            max_rounds: 1,
+            max_parallel: 1,
+        };
+        let mut runner = SubprocessPlanRunner {
+            workspace: dir.clone(),
+            config: plan_test_config(Some(script)),
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: 1,
+            state_dir: Some(dir.clone()),
+            journal: None,
+        };
+        let run_id = runner.begin_run(&plan, "journal it").unwrap().unwrap();
+        let outcome = execute_plan(&plan, &mut runner, 0);
+        runner.finish_run(&outcome, false).unwrap();
+
+        let journal = morpheus_runtime::PlanJournal::load(&dir, &run_id).unwrap();
+        let run = journal.snapshot();
+        assert_eq!(run.status, morpheus_runtime::PlanRunStatus::Completed);
+        assert_eq!(run.completed_steps.len(), 1);
+        assert_eq!(run.completed_steps[0].id, "s1");
+        assert_eq!(run.steps[0].attempts.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_timed_out_step_is_retried_once_with_a_resume_note() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("timeout-retry");
+        let sentinel = dir.join("first-attempt");
+        let script = dir.join("slow-then-ok.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ ! -f '{}' ]; then\n  touch '{}'\n  exec sleep 30\nfi\nprintf '%s' '{{\"status\":\"ok\",\"output\":\"resumed\"}}'\n",
+                sentinel.display(),
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let mut config = plan_test_config(Some(script));
+        config.monitor = Some(Arc::new(move |event| sink.lock().unwrap().push(event)));
+
+        let mut runner = SubprocessPlanRunner {
+            workspace: dir.clone(),
+            config,
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: 1,
+            state_dir: None,
+            journal: None,
+        };
+        let step = morpheus_runtime::plan::PlanStep {
+            id: "s1".into(),
+            role: "implementer".into(),
+            task: "finish it".into(),
+            timeout_ms: None,
+            depends_on: Vec::new(),
+            read_only: false,
+            repair: true,
+            repairs: None,
+        };
+        let result = runner.dispatch_step(&step, "finish it", 100).unwrap();
+        assert_eq!(result.status, "ok", "{}", result.output);
+        assert!(result.output.contains("resumed"));
+        assert!(
+            result.output.contains("[retried after a 100 ms timeout]"),
+            "{}",
+            result.output
+        );
+        assert_eq!(
+            runner.dispatched.load(Ordering::SeqCst),
+            1,
+            "a retry is still one plan step"
+        );
+        let events = events.lock().unwrap();
+        let starts = events
+            .iter()
+            .filter(|event| matches!(event, DispatchEvent::Started { .. }))
+            .count();
+        assert_eq!(starts, 2, "the monitor should see both attempts");
+        assert!(matches!(
+            events.last(),
+            Some(DispatchEvent::Finished { status, is_error: false, .. }) if status == "ok"
+        ));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1297,6 +1698,8 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 3,
+            state_dir: None,
+            journal: None,
         };
         let mut first = runner.clone();
         let mut second = runner.clone();
@@ -1352,6 +1755,7 @@ esac
                     id: "i1".into(),
                     role: "implementer".into(),
                     task: "build".into(),
+                    timeout_ms: None,
                     depends_on: Vec::new(),
                     read_only: false,
                     repair: true,
@@ -1361,6 +1765,7 @@ esac
                     id: "r1".into(),
                     role: "reviewer".into(),
                     task: "audit".into(),
+                    timeout_ms: None,
                     depends_on: vec!["i1".into()],
                     read_only: true,
                     repair: false,
@@ -1377,6 +1782,8 @@ esac
             cancel: Arc::new(AtomicBool::new(false)),
             dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 2,
+            state_dir: None,
+            journal: None,
         };
         let outcome = execute_plan(&plan, &mut runner, 5_000);
         assert!(outcome.stopped.is_none(), "{outcome:?}");
@@ -1410,6 +1817,8 @@ esac
             cancel: Arc::new(AtomicBool::new(true)),
             dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 1,
+            state_dir: None,
+            journal: None,
         };
         let result = runner.dispatch("implementer", "do it", 5_000).unwrap();
         assert_eq!(result.status, "cancelled");
@@ -1459,6 +1868,8 @@ esac
             cancel: Arc::new(AtomicBool::new(false)),
             dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 0,
+            state_dir: None,
+            journal: None,
         };
 
         let result = run_plan_round(
@@ -1504,6 +1915,8 @@ esac
             cancel: Arc::new(AtomicBool::new(false)),
             dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 0,
+            state_dir: None,
+            journal: None,
         };
 
         // Absent: a direct answer, one native call, no dispatch.
@@ -1580,6 +1993,8 @@ esac
             cancel: Arc::new(AtomicBool::new(false)),
             dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 0,
+            state_dir: None,
+            journal: None,
         };
         let mut prompts: Vec<String> = Vec::new();
         let mut run_native = |prompt: &str| -> Result<NativeTurn, CliError> {
@@ -1654,6 +2069,8 @@ esac
             cancel: Arc::new(AtomicBool::new(false)),
             dispatched: Arc::new(AtomicUsize::new(0)),
             total_steps: 0,
+            state_dir: None,
+            journal: None,
         };
 
         let result = run_plan_round(

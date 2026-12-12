@@ -55,7 +55,8 @@ use morpheus_runtime::models::{
 };
 use morpheus_runtime::plan::{
     execute_plan, extract_plan, render_results_block, strip_plan_blocks, validate_plan,
-    PlanOutcome, PlanParse, TeamPlan,
+    PlanOutcome, PlanParse, PlanStep, TeamPlan, DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_STEPS,
+    MAX_PLAN_STEP_TIMEOUT_MS,
 };
 use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
@@ -65,16 +66,16 @@ use morpheus_runtime::sessions::{
     ReplayToolCall, ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
 use morpheus_runtime::team as team_config;
-use morpheus_runtime::tools::MAX_DISPATCH_TIMEOUT_MS;
 use morpheus_runtime::{
     acp_command_for, acp_permission_args_for, adapter_for, all_harness_specs,
     detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
     read_only_native_tools, reload_custom_harnesses, run_acp_logout, save_user_harness_manifest,
     AcpCancelHandle, AcpEvent, AcpPermissionAnswer, AcpPermissionRequest, AcpSession,
-    CodexCancelHandle, CodexSession, ContextUsage, DispatchConfig, DispatchTarget, HandoffMessage,
-    HarnessManifest, HarnessPermissionsManifest, ImagePart, McpConfigFile, McpManager, McpRegistry,
-    McpServer, McpTransport, MorpheusEngine, PermissionPosture, RowKind, RuntimeError,
-    ShapeAccounting, MAX_IMAGE_ATTACHMENT_BYTES,
+    AgentSteerMap, CodexCancelHandle, CodexSession, ContextUsage, DispatchConfig, DispatchEvent,
+    DispatchTarget, HandoffMessage, HarnessManifest, HarnessPermissionsManifest, ImagePart,
+    McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine,
+    PermissionPosture, PlanJournal, PlanRun, PlanRunStatus, RowKind, RuntimeError, ShapeAccounting,
+    MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -146,6 +147,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/keybindings", "[reload]  show or reload global keybindings"),
     ("/swap", "<harness>  switch harness (seals HandoffPacket mid-thread)"),
     ("/inspect", "toggle right-side Grant/Ledger/Models inspector"),
+    ("/agents", "open the live sub-agent monitor (Alt+A)"),
+    ("/plan", "[runs|list|resume [id]] review a pending plan, list durable runs, or resume one"),
     ("/dry-run", "toggle pre-flight gate & preview mode"),
     ("/provider", "<name>  BYOK provider for built-in loop"),
     ("/base-url", "<url>  provider base URL override"),
@@ -244,6 +247,784 @@ enum PlanCardState {
     Refused,
 }
 
+/// One editable field in the plan review pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanFocus {
+    Goal,
+    MaxRounds,
+    MaxParallel,
+    StepId,
+    StepRole,
+    StepTask,
+    StepTimeout,
+    StepDepends,
+    StepReadOnly,
+    StepRepair,
+    StepRepairs,
+}
+
+impl PlanFocus {
+    /// Focus order used by Tab/BackTab. Step fields repeat for each step; the
+    /// plan-level fields are visited once.
+    const ORDER: [Self; 11] = [
+        Self::Goal,
+        Self::MaxRounds,
+        Self::MaxParallel,
+        Self::StepId,
+        Self::StepRole,
+        Self::StepTask,
+        Self::StepTimeout,
+        Self::StepDepends,
+        Self::StepReadOnly,
+        Self::StepRepair,
+        Self::StepRepairs,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Goal => "goal",
+            Self::MaxRounds => "max rounds",
+            Self::MaxParallel => "max parallel",
+            Self::StepId => "step id",
+            Self::StepRole => "role",
+            Self::StepTask => "task",
+            Self::StepTimeout => "max (s)",
+            Self::StepDepends => "depends on",
+            Self::StepReadOnly => "read-only",
+            Self::StepRepair => "repair",
+            Self::StepRepairs => "repairs",
+        }
+    }
+
+    fn is_plan_level(self) -> bool {
+        matches!(self, Self::Goal | Self::MaxRounds | Self::MaxParallel)
+    }
+
+    fn is_toggle(self) -> bool {
+        matches!(self, Self::StepReadOnly | Self::StepRepair)
+    }
+}
+
+/// A small grapheme-safe-enough inline editor used by both the plan pane and
+/// the agent steer box. Text is stored as chars so cursor moves cannot split a
+/// UTF-8 code point.
+#[derive(Debug, Clone, Default)]
+struct InlineEditor {
+    chars: Vec<char>,
+    cursor: usize,
+}
+
+impl InlineEditor {
+    fn new(value: &str) -> Self {
+        let chars: Vec<char> = value.chars().collect();
+        Self {
+            cursor: chars.len(),
+            chars,
+        }
+    }
+
+    fn text(&self) -> String {
+        self.chars.iter().collect()
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        self.chars.insert(self.cursor, ch);
+        self.cursor += 1;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.chars.remove(self.cursor);
+        }
+    }
+
+    fn delete_forward(&mut self) {
+        if self.cursor < self.chars.len() {
+            self.chars.remove(self.cursor);
+        }
+    }
+
+    fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    fn move_right(&mut self) {
+        if self.cursor < self.chars.len() {
+            self.cursor += 1;
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.chars.len();
+    }
+
+    fn delete_word_back(&mut self) {
+        while self.cursor > 0 && self.chars[self.cursor - 1].is_whitespace() {
+            self.backspace();
+        }
+        while self.cursor > 0 && !self.chars[self.cursor - 1].is_whitespace() {
+            self.backspace();
+        }
+    }
+
+    fn kill_to_start(&mut self) {
+        self.chars.drain(..self.cursor);
+        self.cursor = 0;
+    }
+
+    /// Byte offset of the cursor in [`Self::text`], for cursor-to-visual maps.
+    fn cursor_byte(&self) -> usize {
+        self.chars
+            .iter()
+            .take(self.cursor)
+            .map(|c| c.len_utf8())
+            .sum()
+    }
+}
+
+/// The plan review pane: a focused, editable view of the pending plan. It is
+/// deliberately a pane, not a one-shot prompt, because operators usually want
+/// to fix one step after reading the whole shape.
+#[derive(Debug, Clone)]
+struct PlanPane {
+    selected: usize,
+    focus: PlanFocus,
+    editor: Option<(PlanFocus, InlineEditor)>,
+    status: Option<(String, bool)>,
+}
+
+impl PlanPane {
+    fn new() -> Self {
+        Self {
+            selected: 0,
+            focus: PlanFocus::StepId,
+            editor: None,
+            status: None,
+        }
+    }
+
+    fn set_status(&mut self, message: impl Into<String>, ok: bool) {
+        self.status = Some((message.into(), ok));
+    }
+}
+
+/// One sub-agent visible in the monitor.
+#[derive(Debug, Clone)]
+enum AgentRunState {
+    Pending,
+    Running {
+        started: Instant,
+    },
+    Done {
+        status: String,
+        is_error: bool,
+        duration_ms: u64,
+    },
+    Skipped {
+        reason: String,
+    },
+}
+
+impl AgentRunState {
+    fn glyph(&self) -> &'static str {
+        match self {
+            Self::Pending => "○",
+            Self::Running { .. } => "●",
+            Self::Done {
+                is_error: false, ..
+            } => "✓",
+            Self::Done { is_error: true, .. } => "✗",
+            Self::Skipped { .. } => "–",
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Pending => "pending".into(),
+            Self::Running { started, .. } => {
+                format!("running · {:.1}s", started.elapsed().as_secs_f64())
+            }
+            Self::Done {
+                status,
+                duration_ms,
+                ..
+            } => {
+                if *duration_ms >= 1_000 {
+                    format!("{status} · {:.1}s", *duration_ms as f64 / 1000.0)
+                } else {
+                    format!("{status} · {duration_ms}ms")
+                }
+            }
+            Self::Skipped { reason } => format!("skipped · {reason}"),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AgentTool {
+    tool: String,
+    summary: String,
+    is_error: bool,
+    running: bool,
+    started_at: Option<Instant>,
+    duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct AgentView {
+    id: String,
+    role: String,
+    harness: String,
+    model: String,
+    task: String,
+    state: AgentRunState,
+    output: String,
+    tools: Vec<AgentTool>,
+    steers: Vec<String>,
+    runs: u32,
+}
+
+impl AgentView {
+    fn new(id: impl Into<String>, role: impl Into<String>, task: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            role: role.into(),
+            harness: String::new(),
+            model: String::new(),
+            task: task.into(),
+            state: AgentRunState::Pending,
+            output: String::new(),
+            tools: Vec::new(),
+            steers: Vec::new(),
+            runs: 0,
+        }
+    }
+}
+
+/// Live sub-agent monitor. Plan steps are preloaded as tabs; built-in
+/// `dispatch` children appear on their first `Started` event.
+#[derive(Debug, Clone, Default)]
+struct AgentsPane {
+    open: bool,
+    agents: Vec<AgentView>,
+    selected: usize,
+    scroll: usize,
+    follow: bool,
+    steering: Option<InlineEditor>,
+}
+
+/// Keep one tab's streamed output bounded; finished output is capped too.
+const AGENT_OUTPUT_MAX_BYTES: usize = 256 * 1024;
+
+impl AgentsPane {
+    fn clear(&mut self) {
+        self.agents.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.steering = None;
+        self.follow = true;
+    }
+
+    /// Replace the tabs with one per plan step, preserving the pane's open
+    /// state. Called when a validated plan is accepted.
+    fn load_plan(&mut self, plan: &TeamPlan) {
+        let open = self.open;
+        self.clear();
+        self.open = open;
+        self.agents = plan
+            .steps
+            .iter()
+            .map(|step| AgentView::new(step.id.clone(), step.role.clone(), step.task.clone()))
+            .collect();
+    }
+
+    /// Seed the tabs from a durable run, marking steps the journal already
+    /// completed so a resumed run does not look like it re-ran them.
+    fn load_run(&mut self, run: &PlanRun) {
+        self.load_plan(&run.plan);
+        for completed in &run.completed_steps {
+            if let Some(agent) = self
+                .agents
+                .iter_mut()
+                .find(|agent| agent.id == completed.id)
+            {
+                agent.output = completed.output.clone();
+                agent.state = AgentRunState::Done {
+                    status: completed.status.clone(),
+                    is_error: completed.is_error,
+                    duration_ms: 0,
+                };
+                agent.runs = run
+                    .step(&completed.id)
+                    .map(|step| step.attempts.len() as u32)
+                    .unwrap_or(0);
+            }
+        }
+    }
+
+    fn current(&self) -> Option<&AgentView> {
+        self.agents.get(self.selected)
+    }
+
+    fn current_id(&self) -> Option<String> {
+        self.current().map(|agent| agent.id.clone())
+    }
+
+    fn select(&mut self, index: usize) {
+        if self.agents.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = index.min(self.agents.len() - 1);
+            self.scroll = 0;
+            self.follow = true;
+        }
+    }
+
+    fn select_next(&mut self, forward: bool) {
+        if self.agents.is_empty() {
+            return;
+        }
+        let len = self.agents.len();
+        self.selected = if forward {
+            (self.selected + 1) % len
+        } else {
+            (self.selected + len - 1) % len
+        };
+        self.scroll = 0;
+        self.follow = true;
+    }
+
+    fn ensure_agent(&mut self, id: &str, role: &str) -> usize {
+        if let Some(index) = self.agents.iter().position(|agent| agent.id == id) {
+            return index;
+        }
+        self.agents.push(AgentView::new(
+            id.to_string(),
+            role.to_string(),
+            String::new(),
+        ));
+        self.agents.len() - 1
+    }
+
+    fn push_steer(&mut self, id: &str, text: String) {
+        if let Some(agent) = self.agents.iter_mut().find(|agent| agent.id == id) {
+            agent.steers.push(text);
+            if agent.steers.len() > 12 {
+                agent.steers.remove(0);
+            }
+        }
+    }
+
+    fn apply(&mut self, event: DispatchEvent) {
+        match event {
+            DispatchEvent::Started {
+                id,
+                role,
+                harness,
+                model,
+                task,
+            } => {
+                let first_tab = self.agents.is_empty();
+                let index = self.ensure_agent(&id, &role);
+                let agent = &mut self.agents[index];
+                agent.role = role;
+                agent.harness = harness;
+                agent.model = model;
+                agent.task = task;
+                agent.runs = agent.runs.saturating_add(1);
+                agent.output.clear();
+                agent.tools.clear();
+                agent.state = AgentRunState::Running {
+                    started: Instant::now(),
+                };
+                if first_tab {
+                    self.selected = index;
+                }
+                if index == self.selected {
+                    self.scroll = 0;
+                    self.follow = true;
+                }
+            }
+            DispatchEvent::Tool {
+                id,
+                tool,
+                summary,
+                is_error,
+            } => {
+                let index = self.ensure_agent(&id, "");
+                let agent = &mut self.agents[index];
+                if matches!(
+                    agent.state,
+                    AgentRunState::Done { .. } | AgentRunState::Skipped { .. }
+                ) {
+                    return;
+                }
+                match is_error {
+                    None => agent.tools.push(AgentTool {
+                        tool,
+                        summary,
+                        is_error: false,
+                        running: true,
+                        started_at: Some(Instant::now()),
+                        duration_ms: None,
+                    }),
+                    Some(is_error) => {
+                        if let Some(pill) = agent
+                            .tools
+                            .iter_mut()
+                            .rev()
+                            .find(|pill| pill.tool == tool && pill.running)
+                        {
+                            pill.running = false;
+                            pill.is_error = is_error;
+                            pill.duration_ms = pill
+                                .started_at
+                                .map(|started| started.elapsed().as_millis() as u64);
+                        } else {
+                            agent.tools.push(AgentTool {
+                                tool,
+                                summary,
+                                is_error,
+                                running: false,
+                                started_at: None,
+                                duration_ms: None,
+                            });
+                        }
+                    }
+                }
+                if agent.tools.len() > 24 {
+                    agent.tools.remove(0);
+                }
+            }
+            DispatchEvent::Text { id, text } => {
+                let index = self.ensure_agent(&id, "");
+                let agent = &mut self.agents[index];
+                if matches!(
+                    agent.state,
+                    AgentRunState::Done { .. } | AgentRunState::Skipped { .. }
+                ) {
+                    return;
+                }
+                agent.output.push_str(&text);
+                clamp_agent_output(&mut agent.output);
+            }
+            DispatchEvent::Finished {
+                id,
+                status,
+                output,
+                is_error,
+                duration_ms,
+            } => {
+                let index = self.ensure_agent(&id, "");
+                let agent = &mut self.agents[index];
+                if !output.trim().is_empty() {
+                    agent.output = output;
+                    clamp_agent_output(&mut agent.output);
+                }
+                for pill in &mut agent.tools {
+                    if pill.running {
+                        pill.running = false;
+                        pill.duration_ms = pill
+                            .started_at
+                            .map(|started| started.elapsed().as_millis() as u64);
+                    }
+                }
+                agent.state = AgentRunState::Done {
+                    status,
+                    is_error,
+                    duration_ms,
+                };
+            }
+        }
+    }
+
+    /// A cancelled or blocked plan never emits a `Finished` for the child that
+    /// was killed or the steps that never started. Resolve those tabs honestly.
+    fn finish_plan(&mut self, outcome: &PlanOutcome, cancelled: bool) {
+        let reason = outcome
+            .stopped
+            .as_deref()
+            .unwrap_or(if cancelled { "cancelled" } else { "not run" })
+            .to_string();
+        for agent in &mut self.agents {
+            match &agent.state {
+                AgentRunState::Running { started } => {
+                    let duration = started.elapsed().as_millis() as u64;
+                    agent.state = AgentRunState::Done {
+                        status: if cancelled {
+                            "cancelled".to_string()
+                        } else {
+                            reason.clone()
+                        },
+                        is_error: true,
+                        duration_ms: duration,
+                    };
+                }
+                AgentRunState::Pending => {
+                    agent.state = AgentRunState::Skipped {
+                        reason: reason.clone(),
+                    };
+                }
+                _ => {}
+            }
+            for pill in &mut agent.tools {
+                if pill.running {
+                    pill.running = false;
+                }
+            }
+        }
+    }
+
+    fn finish_blocked(&mut self, reason: &str) {
+        for agent in &mut self.agents {
+            agent.state = AgentRunState::Skipped {
+                reason: reason.to_string(),
+            };
+            for pill in &mut agent.tools {
+                pill.running = false;
+            }
+        }
+    }
+}
+
+fn clamp_agent_output(output: &mut String) {
+    if output.len() <= AGENT_OUTPUT_MAX_BYTES {
+        return;
+    }
+    let mut start = output.len() - AGENT_OUTPUT_MAX_BYTES / 2;
+    while start < output.len() && !output.is_char_boundary(start) {
+        start += 1;
+    }
+    output.drain(..start);
+}
+
+fn next_plan_focus(current: PlanFocus, forward: bool) -> PlanFocus {
+    let index = PlanFocus::ORDER
+        .iter()
+        .position(|focus| *focus == current)
+        .unwrap_or(0);
+    let len = PlanFocus::ORDER.len();
+    if forward {
+        PlanFocus::ORDER[(index + 1) % len]
+    } else {
+        PlanFocus::ORDER[(index + len - 1) % len]
+    }
+}
+
+fn plan_focus_value(plan: &TeamPlan, step_index: usize, focus: PlanFocus) -> String {
+    let step = plan.steps.get(step_index);
+    match focus {
+        PlanFocus::Goal => plan.goal.clone(),
+        PlanFocus::MaxRounds => plan.max_rounds.to_string(),
+        PlanFocus::MaxParallel => plan.max_parallel.to_string(),
+        PlanFocus::StepId => step.map(|step| step.id.clone()).unwrap_or_default(),
+        PlanFocus::StepRole => step.map(|step| step.role.clone()).unwrap_or_default(),
+        PlanFocus::StepTask => step.map(|step| step.task.clone()).unwrap_or_default(),
+        PlanFocus::StepTimeout => step
+            .and_then(|step| step.timeout_ms)
+            .map(|ms| (ms / 1_000).to_string())
+            .unwrap_or_default(),
+        PlanFocus::StepDepends => step
+            .map(|step| step.depends_on.join(", "))
+            .unwrap_or_default(),
+        PlanFocus::StepReadOnly => step
+            .map(|step| step.read_only.to_string())
+            .unwrap_or_default(),
+        PlanFocus::StepRepair => step.map(|step| step.repair.to_string()).unwrap_or_default(),
+        PlanFocus::StepRepairs => step
+            .and_then(|step| step.repairs.clone())
+            .unwrap_or_default(),
+    }
+}
+
+fn parse_plan_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Ok(true),
+        "false" | "off" | "no" | "0" | "" => Ok(false),
+        other => Err(format!("expected true/false, got {other:?}")),
+    }
+}
+
+/// Apply one field edit to a plan. The caller validates the result; this
+/// function only guarantees the edited field itself is well-formed.
+fn apply_plan_field(
+    plan: &mut TeamPlan,
+    step_index: usize,
+    focus: PlanFocus,
+    raw: &str,
+) -> Result<(), String> {
+    match focus {
+        PlanFocus::Goal => {
+            if raw.trim().is_empty() {
+                return Err("plan goal must not be empty".into());
+            }
+            plan.goal = raw.to_string();
+        }
+        PlanFocus::MaxRounds => {
+            plan.max_rounds = raw
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| "max rounds must be an integer".to_string())?;
+        }
+        PlanFocus::MaxParallel => {
+            let value = raw
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "max parallel must be an integer".to_string())?;
+            plan.max_parallel = value.max(1);
+        }
+        PlanFocus::StepId => {
+            let new_id = raw.trim();
+            if new_id.is_empty() {
+                return Err("step id must not be empty".into());
+            }
+            let old_id = plan
+                .steps
+                .get(step_index)
+                .ok_or_else(|| "no plan step selected".to_string())?
+                .id
+                .clone();
+            plan.steps[step_index].id = new_id.to_string();
+            for other in &mut plan.steps {
+                for dependency in &mut other.depends_on {
+                    if dependency == &old_id {
+                        *dependency = new_id.to_string();
+                    }
+                }
+                if other.repairs.as_deref() == Some(old_id.as_str()) {
+                    other.repairs = Some(new_id.to_string());
+                }
+            }
+        }
+        _ => {
+            let step = plan
+                .steps
+                .get_mut(step_index)
+                .ok_or_else(|| "no plan step selected".to_string())?;
+            match focus {
+                PlanFocus::StepRole => {
+                    let role = raw.trim();
+                    if role != "implementer" && role != "reviewer" {
+                        return Err("role must be implementer or reviewer".into());
+                    }
+                    step.role = role.to_string();
+                    if role != "reviewer" {
+                        step.read_only = false;
+                        step.repairs = None;
+                    }
+                }
+                PlanFocus::StepTask => {
+                    if raw.trim().is_empty() {
+                        return Err("step task must not be empty".into());
+                    }
+                    step.task = raw.to_string();
+                }
+                PlanFocus::StepTimeout => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        step.timeout_ms = None;
+                    } else {
+                        let seconds = trimmed
+                            .parse::<u64>()
+                            .map_err(|_| "timeout must be whole seconds".to_string())?;
+                        let ms = seconds
+                            .checked_mul(1_000)
+                            .ok_or_else(|| "timeout is too large".to_string())?;
+                        if ms > MAX_PLAN_STEP_TIMEOUT_MS {
+                            return Err(format!(
+                                "timeout must be 0 (unbounded) or at most {} seconds",
+                                MAX_PLAN_STEP_TIMEOUT_MS / 1_000
+                            ));
+                        }
+                        step.timeout_ms = (ms > 0).then_some(ms);
+                    }
+                }
+                PlanFocus::StepDepends => {
+                    let mut seen: Vec<String> = Vec::new();
+                    for id in raw
+                        .split(|ch: char| ch == ',' || ch.is_whitespace())
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                    {
+                        if id == step.id {
+                            return Err("a step cannot depend on itself".into());
+                        }
+                        if !seen.iter().any(|existing| existing == id) {
+                            seen.push(id.to_string());
+                        }
+                    }
+                    step.depends_on = seen;
+                }
+                PlanFocus::StepReadOnly => {
+                    let read_only = parse_plan_bool(raw)?;
+                    if read_only && step.role != "reviewer" {
+                        return Err("only a reviewer can be read-only".into());
+                    }
+                    step.read_only = read_only;
+                    if read_only {
+                        step.repair = false;
+                    }
+                }
+                PlanFocus::StepRepair => {
+                    let repair = parse_plan_bool(raw)?;
+                    if repair && step.read_only {
+                        return Err("a read-only reviewer cannot repair".into());
+                    }
+                    step.repair = repair;
+                }
+                PlanFocus::StepRepairs => {
+                    let target = raw.trim();
+                    step.repairs = (!target.is_empty()).then(|| target.to_string());
+                }
+                PlanFocus::Goal
+                | PlanFocus::MaxRounds
+                | PlanFocus::MaxParallel
+                | PlanFocus::StepId => unreachable!("handled above"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn toggle_plan_field(
+    plan: &mut TeamPlan,
+    step_index: usize,
+    focus: PlanFocus,
+) -> Result<(), String> {
+    let step = plan
+        .steps
+        .get_mut(step_index)
+        .ok_or_else(|| "no plan step selected".to_string())?;
+    match focus {
+        PlanFocus::StepReadOnly => {
+            if step.role != "reviewer" {
+                return Err("only a reviewer can be read-only".into());
+            }
+            step.read_only = !step.read_only;
+            if step.read_only {
+                step.repair = false;
+            }
+        }
+        PlanFocus::StepRepair => {
+            if step.read_only {
+                return Err("a read-only reviewer cannot repair".into());
+            }
+            step.repair = !step.repair;
+        }
+        other => return Err(format!("{} is not a toggle", other.label())),
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistoryViewMode {
     /// Full native `.jsonl` conversation replay + context boundary + live turns.
@@ -340,6 +1121,8 @@ enum WorkerMsg {
     },
     /// A validated plan finished executing through real child dispatches.
     PlanDone(Box<PlanCompletion>),
+    /// One live sub-agent event (plan step or built-in `dispatch` child).
+    DispatchEvent(DispatchEvent),
     /// A plan could not be parsed, validated, or executed.
     PlanBlocked(String),
     Finished(Box<WorkerResult>),
@@ -2627,8 +3410,16 @@ struct TuiState {
     pending_team_edit: Option<PathBuf>,
     /// A validated plan waiting for the operator's decision.
     pending_plan: Option<PendingPlan>,
+    /// Durable plan run currently executing, when persistence is available.
+    plan_run_id: Option<String>,
+    /// The plan review pane (auto-opened for a proposed plan).
+    plan_pane: Option<PlanPane>,
     /// Plan review edit target: suspend, run $EDITOR, re-validate on return.
     pending_plan_edit: Option<PathBuf>,
+    /// Live sub-agent monitor, one tab per plan step or built-in dispatch.
+    agents_pane: AgentsPane,
+    /// Shared steering mailboxes keyed by sub-agent id.
+    agent_steers: AgentSteerMap,
     hit_map: UiHitMap,
     session_index: SessionIndex,
     task_rx: Option<Receiver<McpProbeMsg>>,
@@ -3004,7 +3795,11 @@ impl TuiState {
             pending_foreground: None,
             pending_team_edit: None,
             pending_plan: None,
+            plan_run_id: None,
+            plan_pane: None,
             pending_plan_edit: None,
+            agents_pane: AgentsPane::default(),
+            agent_steers: Arc::new(Mutex::new(HashMap::new())),
             hit_map: UiHitMap::default(),
             session_index,
             task_rx: None,
@@ -3126,6 +3921,9 @@ impl TuiState {
         state.restore_tab_history();
         if state.harness != "agy" {
             state.prewarm_acp();
+        }
+        if let Some(run) = PlanJournal::latest_resumable(&state.state_dir, &state.dir) {
+            state.role_toast = Some(format!("unfinished plan run {} · /plan resume", run.id));
         }
         Ok(state)
     }
@@ -4250,6 +5048,8 @@ impl TuiState {
             || self.resume_picker.is_some()
             || self.tree_modal.is_some()
             || self.settings_modal.is_some()
+            || self.plan_pane.is_some()
+            || self.agents_pane.open
     }
 
     fn binding_context(&self) -> KeyContext {
@@ -4298,6 +5098,14 @@ impl TuiState {
                 }
                 true
             }
+            "app.agents" => {
+                self.toggle_agents_pane();
+                true
+            }
+            "app.plan" => {
+                self.open_plan_pane();
+                true
+            }
             "app.suspend" => {
                 self.should_suspend = true;
                 true
@@ -4315,6 +5123,44 @@ impl TuiState {
                 false
             }
         }
+    }
+
+    fn toggle_agents_pane(&mut self) {
+        if self.agents_pane.agents.is_empty() {
+            self.role_toast =
+                Some("no sub-agents yet · run an orchestrator plan or dispatch".into());
+            return;
+        }
+        self.agents_pane.open = !self.agents_pane.open;
+        if self.agents_pane.open {
+            self.agents_pane.scroll = 0;
+        }
+    }
+
+    /// Queue an operator steer for the selected sub-agent. The shared mailbox
+    /// is read by an in-process child at its next tool boundary, or folded into
+    /// a plan step's next dispatch.
+    fn push_agent_steer(&mut self, text: String) -> Option<String> {
+        let Some(id) = self.agents_pane.current_id() else {
+            self.role_toast = Some("no sub-agent selected".into());
+            return None;
+        };
+        {
+            let mut map = self
+                .agent_steers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mailbox = map
+                .entry(id.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(Vec::new())));
+            let mut pending = mailbox.lock().unwrap_or_else(|poison| poison.into_inner());
+            pending.push(text.clone());
+        }
+        self.agents_pane.push_steer(&id, text);
+        self.role_toast = Some(format!(
+            "steer queued for {id} · delivered at its next boundary or dispatch"
+        ));
+        Some(id)
     }
 
     fn show_keybindings(&mut self) {
@@ -5801,6 +6647,10 @@ impl TuiState {
                         });
                         changed = true;
                     }
+                    Ok(WorkerMsg::DispatchEvent(event)) => {
+                        self.agents_pane.apply(event);
+                        changed = true;
+                    }
                     Ok(WorkerMsg::PlanDone(completion)) => {
                         self.worker_rx = None;
                         self.busy_since = None;
@@ -5846,6 +6696,11 @@ impl TuiState {
                 outcome,
                 synthesis_prompt,
             } = *completion;
+            self.agents_pane.finish_plan(&outcome, cancelled);
+            self.agent_steers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clear();
             self.worker_rx = None;
             self.busy_since = None;
             self.live_status = None;
@@ -5877,7 +6732,10 @@ impl TuiState {
                 }
             } else {
                 self.plan_mode = PlanMode::Synthesizing;
-                let summary = plan_completion_summary(&plan, &outcome);
+                let mut summary = plan_completion_summary(&plan, &outcome);
+                if let Some(run_id) = self.plan_run_id.as_deref() {
+                    summary.push_str(&format!("\nrun {run_id} · durable journal written"));
+                }
                 self.push_system("plan executed", summary, plan_outcome_tone(&outcome).into());
                 if self.show_inspector {
                     self.refresh_meta();
@@ -5896,11 +6754,21 @@ impl TuiState {
         }
 
         if let Some(reason) = plan_blocked {
+            if let Some(run_id) = self.plan_run_id.as_deref() {
+                if let Ok(journal) = PlanJournal::load(&self.state_dir, run_id) {
+                    let _ = journal.update(|run| run.mark_interrupted());
+                }
+            }
             self.finish_plan_thread();
             self.plan_cancel_requested = false;
             self.pending_handoff = None;
             self.skill_for_turn = None;
             self.plan_mode = PlanMode::Off;
+            self.agents_pane.finish_blocked(&reason);
+            self.agent_steers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clear();
             self.push_system(
                 "plan blocked",
                 plan_blocked_message(&reason),
@@ -8016,6 +8884,14 @@ impl TuiState {
                     self.refresh_meta();
                 }
             }
+            "agents" => self.toggle_agents_pane(),
+            "plan" => match rest.first().copied() {
+                Some("runs") | Some("list") => self.list_plan_runs(),
+                Some("resume") => {
+                    self.resume_plan_run(rest.get(1).copied());
+                }
+                _ => self.open_plan_pane(),
+            },
             "view" | "context-view" => {
                 let target = match rest.first().copied() {
                     Some("full") | Some("history") | Some("all") => Some(HistoryViewMode::Full),
@@ -8895,7 +9771,7 @@ impl TuiState {
                     "  Enter send · Ctrl+J / Shift+Enter newline · Tab role or complete",
                     "  ↑/↓ history (or move between lines) · ←/→ / Alt+←/→ caret/word",
                     "  Ctrl+A/E line start/end · Ctrl+K/U kill · Ctrl+W/Alt+⌫ word delete",
-                    "  Ctrl+P models · Ctrl+G team · Ctrl+I xray · Ctrl+O tools · Ctrl+T view",
+                    "  Ctrl+P models · Ctrl+G team · Ctrl+I xray · Alt+A agents · Ctrl+O tools · Ctrl+T view",
                     "  Ctrl+V paste image · Ctrl+S/Alt+Enter force-send · Ctrl+X drop queue",
                     "  Esc dismiss/cancel · Ctrl+C quit (while idle) · /mouse off for native copy",
                 ]
@@ -9659,7 +10535,8 @@ impl TuiState {
         });
         let entry_index = self.entries.len().saturating_sub(1);
         self.pending_plan = Some(PendingPlan { plan, entry_index });
-        self.role_toast = Some("plan ready · [a]ccept [e]dit [r]efuse".into());
+        self.plan_pane = Some(PlanPane::new());
+        self.role_toast = Some("plan ready · review, [a]ccept, or [e]dit in $EDITOR".into());
         self.toast_seen = None;
         self.auto_scroll = true;
         true
@@ -9681,6 +10558,7 @@ impl TuiState {
         let Some(pending) = self.pending_plan.take() else {
             return;
         };
+        self.plan_pane = None;
         self.role_toast = None;
         let started = self.start_plan_execution(pending.plan);
         self.set_plan_entry_state(
@@ -9697,6 +10575,7 @@ impl TuiState {
         let Some(pending) = self.pending_plan.take() else {
             return;
         };
+        self.plan_pane = None;
         self.set_plan_entry_state(pending.entry_index, PlanCardState::Refused);
         self.plan_mode = PlanMode::Off;
         self.role_toast = None;
@@ -9758,6 +10637,28 @@ impl TuiState {
     fn apply_edited_plan(&mut self, raw: &str) -> std::result::Result<(), String> {
         let plan: TeamPlan =
             serde_json::from_str(raw).map_err(|error| format!("invalid plan JSON: {error}"))?;
+        self.update_pending_plan(|current| {
+            *current = plan;
+            Ok(())
+        })?;
+        self.plan_pane = Some(PlanPane::new());
+        self.role_toast = Some("plan updated · [a]ccept [e]dit [r]efuse".into());
+        Ok(())
+    }
+
+    /// Validate and store a new version of the pending plan, refreshing the
+    /// transcript card. The previous plan is untouched on any error.
+    fn update_pending_plan<F>(&mut self, apply: F) -> std::result::Result<(), String>
+    where
+        F: FnOnce(&mut TeamPlan) -> std::result::Result<(), String>,
+    {
+        let mut plan = self
+            .pending_plan
+            .as_ref()
+            .ok_or_else(|| "no plan is waiting for review".to_string())?
+            .plan
+            .clone();
+        apply(&mut plan)?;
         let config = self.plan_dispatch_config();
         validate_plan(&plan, |role| config.target(role).is_some())?;
         let Some(pending) = self.pending_plan.as_mut() else {
@@ -9780,8 +10681,213 @@ impl TuiState {
             *slot = (0, 0);
         }
         self.transcript_bytes = self.entries.iter().map(entry_size).sum();
-        self.role_toast = Some("plan updated · [a]ccept [e]dit [r]efuse".into());
         Ok(())
+    }
+
+    fn open_plan_pane(&mut self) {
+        if self.pending_plan.is_some() {
+            self.plan_pane = Some(PlanPane::new());
+        } else {
+            self.role_toast = Some("no plan is waiting for review".into());
+        }
+    }
+
+    fn plan_pane_move(&mut self, delta: isize) {
+        let Some(pending) = self.pending_plan.as_ref() else {
+            return;
+        };
+        let steps = pending.plan.steps.len();
+        let Some(pane) = self.plan_pane.as_mut() else {
+            return;
+        };
+        if steps == 0 {
+            pane.selected = 0;
+            return;
+        }
+        let selected = pane.selected as isize + delta;
+        pane.selected = selected.clamp(0, steps as isize - 1) as usize;
+    }
+
+    fn plan_pane_cycle_focus(&mut self, forward: bool) {
+        let step_count = self
+            .pending_plan
+            .as_ref()
+            .map(|pending| pending.plan.steps.len())
+            .unwrap_or(0);
+        let Some(pane) = self.plan_pane.as_mut() else {
+            return;
+        };
+        let mut focus = next_plan_focus(pane.focus, forward);
+        // A step field with no selected step would edit nothing.
+        if !focus.is_plan_level() && step_count == 0 {
+            focus = if forward {
+                PlanFocus::Goal
+            } else {
+                PlanFocus::StepRepairs
+            };
+        }
+        pane.focus = focus;
+        pane.editor = None;
+    }
+
+    fn plan_pane_begin_edit(&mut self) {
+        let Some(pending) = self.pending_plan.as_ref() else {
+            return;
+        };
+        let Some(pane) = self.plan_pane.as_mut() else {
+            return;
+        };
+        let focus = pane.focus;
+        if focus.is_toggle() {
+            let index = pane.selected;
+            match self.update_pending_plan(|plan| toggle_plan_field(plan, index, focus)) {
+                Ok(()) => {
+                    if let Some(pane) = self.plan_pane.as_mut() {
+                        pane.set_status(format!("{} updated", focus.label()), true);
+                    }
+                }
+                Err(error) => {
+                    if let Some(pane) = self.plan_pane.as_mut() {
+                        pane.set_status(error, false);
+                    }
+                }
+            }
+            return;
+        }
+        let value = plan_focus_value(&pending.plan, pane.selected, focus);
+        pane.editor = Some((focus, InlineEditor::new(&value)));
+    }
+
+    fn plan_pane_commit_edit(&mut self) {
+        let Some((focus, editor)) = self.plan_pane.as_mut().and_then(|pane| pane.editor.take())
+        else {
+            return;
+        };
+        let value = editor.text();
+        let index = self
+            .plan_pane
+            .as_ref()
+            .map(|pane| pane.selected)
+            .unwrap_or(0);
+        match self.update_pending_plan(|plan| apply_plan_field(plan, index, focus, &value)) {
+            Ok(()) => {
+                if let Some(pane) = self.plan_pane.as_mut() {
+                    pane.set_status(format!("{} updated", focus.label()), true);
+                }
+            }
+            Err(error) => {
+                if let Some(pane) = self.plan_pane.as_mut() {
+                    pane.set_status(error, false);
+                    pane.editor = Some((focus, editor));
+                }
+            }
+        }
+    }
+
+    fn plan_pane_add_step(&mut self) {
+        let Some(x) = self.pending_plan.as_ref() else {
+            return;
+        };
+        if x.plan.steps.len() >= MAX_PLAN_STEPS {
+            if let Some(pane) = self.plan_pane.as_mut() {
+                pane.set_status(
+                    format!("a plan holds at most {MAX_PLAN_STEPS} steps"),
+                    false,
+                );
+            }
+            return;
+        }
+        let previous = x.plan.steps.last().map(|step| step.id.clone());
+        let mut number = x.plan.steps.len() + 1;
+        while x
+            .plan
+            .steps
+            .iter()
+            .any(|step| step.id == format!("step-{number}"))
+        {
+            number += 1;
+        }
+        let id = format!("step-{number}");
+        let step = PlanStep {
+            id,
+            role: "implementer".into(),
+            task: "TODO: describe this step".into(),
+            timeout_ms: None,
+            depends_on: previous.into_iter().collect(),
+            read_only: false,
+            repair: true,
+            repairs: None,
+        };
+        match self.update_pending_plan(|plan| {
+            plan.steps.push(step);
+            Ok(())
+        }) {
+            Ok(()) => {
+                let new_index = self
+                    .pending_plan
+                    .as_ref()
+                    .map(|pending| pending.plan.steps.len().saturating_sub(1))
+                    .unwrap_or(0);
+                if let Some(pane) = self.plan_pane.as_mut() {
+                    pane.selected = new_index;
+                    pane.focus = PlanFocus::StepTask;
+                    pane.editor = Some((PlanFocus::StepTask, InlineEditor::default()));
+                    pane.set_status("new step added · type its task", true);
+                }
+            }
+            Err(error) => {
+                if let Some(pane) = self.plan_pane.as_mut() {
+                    pane.set_status(error, false);
+                }
+            }
+        }
+    }
+
+    fn plan_pane_delete_step(&mut self) {
+        let Some(pending) = self.pending_plan.as_ref() else {
+            return;
+        };
+        if pending.plan.steps.len() <= 1 {
+            if let Some(pane) = self.plan_pane.as_mut() {
+                pane.set_status("a plan needs at least one step", false);
+            }
+            return;
+        }
+        let Some(pane) = self.plan_pane.as_mut() else {
+            return;
+        };
+        let index = pane.selected;
+        let removed = pending.plan.steps.get(index).map(|step| step.id.clone());
+        let Some(removed) = removed else {
+            return;
+        };
+        match self.update_pending_plan(|plan| {
+            plan.steps.remove(index);
+            for step in &mut plan.steps {
+                step.depends_on.retain(|dependency| dependency != &removed);
+                if step.repairs.as_deref() == Some(removed.as_str()) {
+                    step.repairs = None;
+                }
+            }
+            Ok(())
+        }) {
+            Ok(()) => {
+                let steps = self
+                    .pending_plan
+                    .as_ref()
+                    .map(|pending| pending.plan.steps.len())
+                    .unwrap_or(0);
+                if let Some(pane) = self.plan_pane.as_mut() {
+                    pane.selected = pane.selected.min(steps.saturating_sub(1));
+                    pane.set_status(format!("removed step {removed}"), true);
+                }
+            }
+            Err(error) => {
+                if let Some(pane) = self.plan_pane.as_mut() {
+                    pane.set_status(error, false);
+                }
+            }
+        }
     }
 
     fn start_plan_execution(&mut self, plan: TeamPlan) -> bool {
@@ -9797,8 +10903,64 @@ impl TuiState {
         if let Err(reason) = validate_plan(&plan, |role| config.target(role).is_some()) {
             return self.request_plan_repair_or_degrade(&reason);
         }
+        let journal = self.create_plan_journal(&plan, &config);
+        self.start_plan_execution_with(plan, config, journal, None)
+    }
+
+    /// Best-effort durable journal. A read-only profile store or a full disk
+    /// must not stop the plan; it only loses crash recovery for this run.
+    fn create_plan_journal(
+        &mut self,
+        plan: &TeamPlan,
+        config: &DispatchConfig,
+    ) -> Option<PlanJournal> {
+        let prompt = if self.plan_original_prompt.trim().is_empty() {
+            self.last_prompt.clone().unwrap_or_default()
+        } else {
+            self.plan_original_prompt.clone()
+        };
+        match PlanJournal::create(
+            &self.state_dir,
+            PlanRun::new(&self.dir, &self.tab, plan, &prompt, config),
+        ) {
+            Ok(journal) => Some(journal),
+            Err(error) => {
+                self.push_system(
+                    "plan run",
+                    format!("durable journal unavailable; this run cannot be resumed: {error}"),
+                    SystemTone::Warning,
+                );
+                None
+            }
+        }
+    }
+
+    fn start_plan_execution_with(
+        &mut self,
+        plan: TeamPlan,
+        mut config: DispatchConfig,
+        journal: Option<PlanJournal>,
+        resumed: Option<PlanRun>,
+    ) -> bool {
         let steps = plan.steps.len();
         let (tx, rx) = mpsc::channel();
+        let event_tx = tx.clone();
+        config.monitor = Some(Arc::new(move |event| {
+            let _ = event_tx.send(WorkerMsg::DispatchEvent(event));
+        }));
+        config.steers = Some(Arc::clone(&self.agent_steers));
+        self.plan_run_id = journal
+            .as_ref()
+            .map(PlanJournal::run_id)
+            .or_else(|| resumed.as_ref().map(|run| run.id.clone()));
+        if let Some(run) = resumed.as_ref() {
+            self.agents_pane.load_run(run);
+        } else {
+            self.agents_pane.load_plan(&plan);
+        }
+        if let Some(journal) = journal.as_ref() {
+            let _ = journal.update(|run| run.status = PlanRunStatus::Running);
+        }
         self.worker_rx = Some(rx);
         self.busy_since = Some(Instant::now());
         // Stay AwaitingPlan while executing: the next assistant reply we accept
@@ -9817,7 +10979,10 @@ impl TuiState {
         }
         let active_cancel = Arc::clone(&self.active_cancel);
         let workspace = self.dir.clone();
-        let timeout_ms = config.timeout_ms.clamp(1, MAX_DISPATCH_TIMEOUT_MS);
+        // No forced break: plan steps run until they finish unless the plan
+        // carries an explicit per-step safety cap.
+        let timeout_ms = DEFAULT_PLAN_STEP_TIMEOUT_MS;
+        let interrupt_journal = journal.clone();
         self.plan_cancel_requested = false;
         self.plan_thread = Some(std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -9837,8 +11002,13 @@ impl TuiState {
                     cancel: Arc::clone(&cancel),
                     dispatched: Arc::new(AtomicUsize::new(0)),
                     total_steps,
+                    state_dir: None,
+                    journal,
                 };
                 let outcome = execute_plan(&plan, &mut runner, timeout_ms);
+                let cancelled = cancel.load(Ordering::SeqCst)
+                    || outcome.stopped.as_deref() == Some("cancelled");
+                let _ = runner.finish_run(&outcome, cancelled);
                 let block = render_results_block(&plan, &outcome);
                 PlanCompletion {
                     plan,
@@ -9859,6 +11029,9 @@ impl TuiState {
                     let _ = tx.send(WorkerMsg::PlanDone(Box::new(completion)));
                 }
                 Err(payload) => {
+                    if let Some(journal) = interrupt_journal {
+                        let _ = journal.update(|run| run.mark_interrupted());
+                    }
                     let reason = payload
                         .downcast_ref::<&str>()
                         .map(|reason| (*reason).to_string())
@@ -9871,6 +11044,115 @@ impl TuiState {
             }
         }));
         true
+    }
+
+    /// Resume an interrupted durable run. With no id, the newest resumable run
+    /// for this workspace is chosen. Completed steps are skipped from the
+    /// journal; the TUI reattaches its agent tabs to the same run.
+    fn resume_plan_run(&mut self, id: Option<&str>) -> bool {
+        if self.is_busy() {
+            self.role_toast =
+                Some("a turn is already running · cancel it before resuming a plan".into());
+            return false;
+        }
+        let id = match id {
+            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+            _ => match PlanJournal::latest_resumable(&self.state_dir, &self.dir) {
+                Some(run) => run.id,
+                None => {
+                    self.role_toast = Some("no resumable plan run for this workspace".into());
+                    return false;
+                }
+            },
+        };
+        let journal = match PlanJournal::load(&self.state_dir, &id) {
+            Ok(journal) => journal,
+            Err(error) => {
+                self.push_system(
+                    "plan resume",
+                    format!("could not load run {id}: {error}"),
+                    SystemTone::Error,
+                );
+                return false;
+            }
+        };
+        let run = journal.snapshot();
+        if run.status == PlanRunStatus::Completed {
+            self.role_toast = Some(format!("plan run {id} is already complete"));
+            return false;
+        }
+        let workspace = morpheus_runtime::plan_run::normalize_workspace(&self.dir);
+        if run.workspace != workspace {
+            self.push_system(
+                "plan resume",
+                format!(
+                    "run {id} belongs to {} · open that workspace to resume it",
+                    run.workspace
+                ),
+                SystemTone::Warning,
+            );
+            return false;
+        }
+        let config = run.roster.to_dispatch();
+        if let Err(reason) = validate_plan(&run.plan, |role| config.target(role).is_some()) {
+            self.push_system(
+                "plan resume",
+                format!("run {id} no longer validates: {reason}"),
+                SystemTone::Error,
+            );
+            return false;
+        }
+        self.role_toast = Some(format!(
+            "resuming plan run {id} · {} step(s) already complete · {} attempts recorded",
+            run.completed_steps.len(),
+            run.steps
+                .iter()
+                .map(|step| step.attempts.len())
+                .sum::<usize>()
+        ));
+        self.start_plan_execution_with(run.plan.clone(), config, Some(journal), Some(run))
+    }
+
+    fn list_plan_runs(&mut self) {
+        let runs = match PlanJournal::list(&self.state_dir) {
+            Ok(runs) => runs,
+            Err(error) => {
+                self.push_system(
+                    "plan runs",
+                    format!("could not list runs: {error}"),
+                    SystemTone::Error,
+                );
+                return;
+            }
+        };
+        if runs.is_empty() {
+            self.push_system(
+                "plan runs",
+                "no durable plan runs yet · accepted plans create one automatically",
+                SystemTone::Accent,
+            );
+            return;
+        }
+        let mut body = String::new();
+        for run in runs.iter().take(20) {
+            body.push_str(&format!(
+                "{} · {} · {}/{} steps · {} attempt(s) · {}{}
+",
+                run.id,
+                run.status.label(),
+                run.completed,
+                run.steps,
+                run.attempts,
+                run.goal.lines().next().unwrap_or(""),
+                if run.workspace == morpheus_runtime::plan_run::normalize_workspace(&self.dir) {
+                    ""
+                } else {
+                    " (other workspace)"
+                }
+            ));
+        }
+        body.push_str("\n/plan resume [id] continues the newest resumable run for this workspace.");
+        self.push_system("plan runs", body, SystemTone::Accent);
     }
 
     fn dispatch_prompt_with_images(
@@ -9953,7 +11235,7 @@ impl TuiState {
             }
         }
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let dispatch_config = if self.role == "orchestrator" {
+        let mut dispatch_config = if self.role == "orchestrator" {
             dispatch_config_for_team(
                 &self.orchestrator_team,
                 &self.cached_profiles,
@@ -9988,6 +11270,20 @@ impl TuiState {
         }
 
         let (tx, rx) = mpsc::channel();
+        let event_tx = tx.clone();
+        dispatch_config.monitor = Some(Arc::new(move |event| {
+            let _ = event_tx.send(WorkerMsg::DispatchEvent(event));
+        }));
+        dispatch_config.steers = Some(Arc::clone(&self.agent_steers));
+        // A fresh operator turn starts a new delegation record; repair,
+        // synthesis, and internal turns keep the tabs the plan produced.
+        if !internal && self.plan_mode != PlanMode::Synthesizing {
+            self.agents_pane.clear();
+            self.agent_steers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clear();
+        }
         self.next_turn_id = self.next_turn_id.wrapping_add(1);
         let turn = TurnToken::new(self.next_turn_id);
         self.worker_rx = Some(rx);
@@ -11190,6 +12486,24 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
         MouseEventKind::Down(MouseButton::Left) => {
             let had_selection = state.text_selection.take().is_some();
             // Active floating modals receive clicks first; clicking outside closes them.
+            if state.plan_pane.is_some() {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.plan_pane = None;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if state.agents_pane.open {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.agents_pane.open = false;
+                        return true;
+                    }
+                }
+                return false;
+            }
             if state.auth_modal.is_some() {
                 let in_subflow = state
                     .auth_modal
@@ -11562,6 +12876,20 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
 
     let delta_up = matches!(mouse.kind, MouseEventKind::ScrollUp);
 
+    if state.plan_pane.is_some() {
+        state.plan_pane_move(if delta_up { -1 } else { 1 });
+        return true;
+    }
+    if state.agents_pane.open {
+        if delta_up {
+            state.agents_pane.scroll = state.agents_pane.scroll.saturating_sub(3);
+        } else {
+            state.agents_pane.scroll = state.agents_pane.scroll.saturating_add(3);
+        }
+        state.agents_pane.follow = false;
+        return true;
+    }
+
     if let Some(modal) = state.auth_modal.as_mut() {
         if delta_up {
             modal.selected = modal.selected.saturating_sub(1);
@@ -11648,7 +12976,392 @@ fn handle_plan_review_key(state: &mut TuiState, key: KeyEvent) {
     match key.code {
         KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Enter => state.accept_pending_plan(),
         KeyCode::Char('e') | KeyCode::Char('E') => state.edit_pending_plan(),
+        KeyCode::Char('p') | KeyCode::Char('P') => state.open_plan_pane(),
         KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Esc => state.refuse_pending_plan(),
+        _ => {}
+    }
+}
+
+fn handle_plan_editor_key(state: &mut TuiState, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if ctrl {
+        match key.code {
+            KeyCode::Char('c') => {
+                if let Some(pane) = state.plan_pane.as_mut() {
+                    pane.editor = None;
+                    pane.set_status("edit cancelled", true);
+                }
+                return;
+            }
+            KeyCode::Char('j') | KeyCode::Char('J') => {
+                if let Some(editor) = state
+                    .plan_pane
+                    .as_mut()
+                    .and_then(|pane| pane.editor.as_mut())
+                    .map(|(_, editor)| editor)
+                {
+                    editor.insert_char('\n');
+                }
+                return;
+            }
+            KeyCode::Char('a') => {
+                if let Some(editor) = state
+                    .plan_pane
+                    .as_mut()
+                    .and_then(|pane| pane.editor.as_mut())
+                    .map(|(_, editor)| editor)
+                {
+                    editor.move_home();
+                }
+                return;
+            }
+            KeyCode::Char('e') => {
+                if let Some(editor) = state
+                    .plan_pane
+                    .as_mut()
+                    .and_then(|pane| pane.editor.as_mut())
+                    .map(|(_, editor)| editor)
+                {
+                    editor.move_end();
+                }
+                return;
+            }
+            KeyCode::Char('u') => {
+                if let Some(editor) = state
+                    .plan_pane
+                    .as_mut()
+                    .and_then(|pane| pane.editor.as_mut())
+                    .map(|(_, editor)| editor)
+                {
+                    editor.kill_to_start();
+                }
+                return;
+            }
+            KeyCode::Char('w') => {
+                if let Some(editor) = state
+                    .plan_pane
+                    .as_mut()
+                    .and_then(|pane| pane.editor.as_mut())
+                    .map(|(_, editor)| editor)
+                {
+                    editor.delete_word_back();
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+    match key.code {
+        KeyCode::Esc => {
+            if let Some(pane) = state.plan_pane.as_mut() {
+                pane.editor = None;
+                pane.set_status("edit cancelled", true);
+            }
+        }
+        KeyCode::Enter if !alt => state.plan_pane_commit_edit(),
+        KeyCode::Enter if alt => {
+            if let Some(editor) = state
+                .plan_pane
+                .as_mut()
+                .and_then(|pane| pane.editor.as_mut())
+                .map(|(_, editor)| editor)
+            {
+                editor.insert_char('\n');
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(editor) = state
+                .plan_pane
+                .as_mut()
+                .and_then(|pane| pane.editor.as_mut())
+                .map(|(_, editor)| editor)
+            {
+                editor.backspace();
+            }
+        }
+        KeyCode::Delete => {
+            if let Some(editor) = state
+                .plan_pane
+                .as_mut()
+                .and_then(|pane| pane.editor.as_mut())
+                .map(|(_, editor)| editor)
+            {
+                editor.delete_forward();
+            }
+        }
+        KeyCode::Left => {
+            if let Some(editor) = state
+                .plan_pane
+                .as_mut()
+                .and_then(|pane| pane.editor.as_mut())
+                .map(|(_, editor)| editor)
+            {
+                editor.move_left();
+            }
+        }
+        KeyCode::Right => {
+            if let Some(editor) = state
+                .plan_pane
+                .as_mut()
+                .and_then(|pane| pane.editor.as_mut())
+                .map(|(_, editor)| editor)
+            {
+                editor.move_right();
+            }
+        }
+        KeyCode::Home => {
+            if let Some(editor) = state
+                .plan_pane
+                .as_mut()
+                .and_then(|pane| pane.editor.as_mut())
+                .map(|(_, editor)| editor)
+            {
+                editor.move_home();
+            }
+        }
+        KeyCode::End => {
+            if let Some(editor) = state
+                .plan_pane
+                .as_mut()
+                .and_then(|pane| pane.editor.as_mut())
+                .map(|(_, editor)| editor)
+            {
+                editor.move_end();
+            }
+        }
+        KeyCode::Char(ch) if !ctrl && !alt => {
+            if let Some(editor) = state
+                .plan_pane
+                .as_mut()
+                .and_then(|pane| pane.editor.as_mut())
+                .map(|(_, editor)| editor)
+            {
+                editor.insert_char(ch);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_plan_pane_key(state: &mut TuiState, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if state
+        .plan_pane
+        .as_ref()
+        .is_some_and(|pane| pane.editor.is_some())
+    {
+        handle_plan_editor_key(state, key);
+        return;
+    }
+    if ctrl {
+        match key.code {
+            KeyCode::Char('c') => {
+                state.plan_pane = None;
+                state.role_toast = Some("plan review closed · Esc again to refuse".into());
+            }
+            KeyCode::Char('j') | KeyCode::Char('J') => state.plan_pane_move(1),
+            KeyCode::Char('k') | KeyCode::Char('K') => state.plan_pane_move(-1),
+            KeyCode::Char('a') => state.accept_pending_plan(),
+            _ => {}
+        }
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            state.plan_pane = None;
+            state.role_toast = Some("plan review closed · [p] reopens".into());
+        }
+        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => state.plan_pane_cycle_focus(true),
+        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => state.plan_pane_cycle_focus(false),
+        KeyCode::Up | KeyCode::Char('k') => state.plan_pane_move(-1),
+        KeyCode::Down | KeyCode::Char('j') => state.plan_pane_move(1),
+        KeyCode::PageUp => state.plan_pane_move(-5),
+        KeyCode::PageDown => state.plan_pane_move(5),
+        KeyCode::Home => state.plan_pane_move(-(MAX_PLAN_STEPS as isize)),
+        KeyCode::End => state.plan_pane_move(MAX_PLAN_STEPS as isize),
+        KeyCode::Enter | KeyCode::Char(' ') => state.plan_pane_begin_edit(),
+        KeyCode::Char('a') | KeyCode::Char('A') => state.accept_pending_plan(),
+        KeyCode::Char('r') | KeyCode::Char('R') => state.refuse_pending_plan(),
+        KeyCode::Char('e') | KeyCode::Char('E') => state.edit_pending_plan(),
+        KeyCode::Char('g') | KeyCode::Char('G') => {
+            let goal = state
+                .pending_plan
+                .as_ref()
+                .map(|pending| pending.plan.goal.clone())
+                .unwrap_or_default();
+            if let Some(pane) = state.plan_pane.as_mut() {
+                pane.focus = PlanFocus::Goal;
+                pane.editor = Some((PlanFocus::Goal, InlineEditor::new(&goal)));
+            }
+        }
+        KeyCode::Char('n') | KeyCode::Char('N') => state.plan_pane_add_step(),
+        KeyCode::Char('d') | KeyCode::Char('D') => state.plan_pane_delete_step(),
+        _ => {}
+    }
+}
+
+fn handle_agent_steer_key(state: &mut TuiState, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if ctrl {
+        match key.code {
+            KeyCode::Char('c') => {
+                state.agents_pane.steering = None;
+            }
+            KeyCode::Char('u') => {
+                if let Some(editor) = state.agents_pane.steering.as_mut() {
+                    editor.kill_to_start();
+                }
+            }
+            KeyCode::Char('w') => {
+                if let Some(editor) = state.agents_pane.steering.as_mut() {
+                    editor.delete_word_back();
+                }
+            }
+            KeyCode::Char('j') => {
+                if let Some(editor) = state.agents_pane.steering.as_mut() {
+                    editor.insert_char('\n');
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            state.agents_pane.steering = None;
+        }
+        KeyCode::Enter if !alt => {
+            let text = state
+                .agents_pane
+                .steering
+                .take()
+                .map(|editor| editor.text())
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                return;
+            }
+            state.push_agent_steer(text);
+        }
+        KeyCode::Enter if alt => {
+            if let Some(editor) = state.agents_pane.steering.as_mut() {
+                editor.insert_char('\n');
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(editor) = state.agents_pane.steering.as_mut() {
+                editor.backspace();
+            }
+        }
+        KeyCode::Delete => {
+            if let Some(editor) = state.agents_pane.steering.as_mut() {
+                editor.delete_forward();
+            }
+        }
+        KeyCode::Left => {
+            if let Some(editor) = state.agents_pane.steering.as_mut() {
+                editor.move_left();
+            }
+        }
+        KeyCode::Right => {
+            if let Some(editor) = state.agents_pane.steering.as_mut() {
+                editor.move_right();
+            }
+        }
+        KeyCode::Home => {
+            if let Some(editor) = state.agents_pane.steering.as_mut() {
+                editor.move_home();
+            }
+        }
+        KeyCode::End => {
+            if let Some(editor) = state.agents_pane.steering.as_mut() {
+                editor.move_end();
+            }
+        }
+        KeyCode::Char(ch) if !ctrl && !alt => {
+            if let Some(editor) = state.agents_pane.steering.as_mut() {
+                editor.insert_char(ch);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_agents_key(state: &mut TuiState, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if state.agents_pane.steering.is_some() {
+        handle_agent_steer_key(state, key);
+        return;
+    }
+    if ctrl {
+        match key.code {
+            KeyCode::Char('c') => {
+                if state.is_busy() {
+                    state.queued_prompts.clear();
+                    state.cancel_active_turn(true, "cancelled");
+                    state.push_system("cancelled", "cancelled active request", SystemTone::Warning);
+                } else {
+                    state.agents_pane.open = false;
+                }
+            }
+            KeyCode::Char('u') => {
+                state.agents_pane.scroll = state.agents_pane.scroll.saturating_sub(10);
+                state.agents_pane.follow = false;
+            }
+            KeyCode::Char('d') => {
+                state.agents_pane.scroll = state.agents_pane.scroll.saturating_add(10);
+                state.agents_pane.follow = false;
+            }
+            _ => {}
+        }
+        return;
+    }
+    if alt && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A')) {
+        state.agents_pane.open = false;
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => state.agents_pane.open = false,
+        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => state.agents_pane.select_next(true),
+        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+            state.agents_pane.select_next(false)
+        }
+        KeyCode::Char(ch @ '1'..='9') => {
+            let index = ch as usize - '1' as usize;
+            state.agents_pane.select(index);
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.agents_pane.scroll = state.agents_pane.scroll.saturating_sub(3);
+            state.agents_pane.follow = false;
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            state.agents_pane.scroll = state.agents_pane.scroll.saturating_add(3);
+            state.agents_pane.follow = false;
+        }
+        KeyCode::PageUp => {
+            state.agents_pane.scroll = state.agents_pane.scroll.saturating_sub(20);
+            state.agents_pane.follow = false;
+        }
+        KeyCode::PageDown => {
+            state.agents_pane.scroll = state.agents_pane.scroll.saturating_add(20);
+            state.agents_pane.follow = false;
+        }
+        KeyCode::Home => {
+            state.agents_pane.scroll = 0;
+            state.agents_pane.follow = false;
+        }
+        KeyCode::End => {
+            state.agents_pane.follow = true;
+        }
+        KeyCode::Char('i') | KeyCode::Char('I') => {
+            state.agents_pane.steering = Some(InlineEditor::default());
+            state.agents_pane.follow = true;
+        }
+        KeyCode::Char('f') | KeyCode::Char('F') => {
+            state.agents_pane.follow = !state.agents_pane.follow;
+        }
         _ => {}
     }
 }
@@ -11666,6 +13379,14 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
     }
     if state.auth_modal.is_some() {
         handle_auth_key(state, key);
+        return;
+    }
+    if state.plan_pane.is_some() {
+        handle_plan_pane_key(state, key);
+        return;
+    }
+    if state.agents_pane.open {
+        handle_agents_key(state, key);
         return;
     }
     if state.model_picker.is_some() {
@@ -12089,7 +13810,9 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         || state.model_picker.is_some()
         || state.resume_picker.is_some()
         || state.tree_modal.is_some()
-        || state.settings_modal.is_some();
+        || state.settings_modal.is_some()
+        || state.plan_pane.is_some()
+        || state.agents_pane.open;
     draw_composer(
         frame,
         chunks[2],
@@ -12105,6 +13828,10 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         draw_approval_modal(frame, area, approval, &p);
     } else if state.auth_modal.is_some() {
         draw_auth_modal(frame, area, state, &p);
+    } else if state.plan_pane.is_some() {
+        draw_plan_pane(frame, area, state, &p);
+    } else if state.agents_pane.open {
+        draw_agents_pane(frame, area, state, &p);
     } else if let Some(picker) = &state.model_picker {
         let mut hit = UiHitMap::default();
         let (current_harness, current_model) = picker
@@ -13462,7 +15189,9 @@ fn render_entry(
                 }
             }
             let footer = match state {
-                PlanCardState::Proposed => "▎   [a] accept   [e] edit in $EDITOR   [r] refuse",
+                PlanCardState::Proposed => {
+                    "▎   [a] accept   [p] plan pane   [e] edit in $EDITOR   [r] refuse"
+                }
                 PlanCardState::Accepted => "▎   accepted · see the plan result below",
                 PlanCardState::Refused => "▎   refused · nothing was dispatched",
             };
@@ -14881,7 +16610,7 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         )
     } else if state.is_busy() {
         Cow::Borrowed(
-            " Ctrl+S / Alt+Enter force-send · Esc cancel · Ctrl+O tools · Ctrl+P models · Ctrl+I xray · PgUp/Dn scroll",
+            " Ctrl+S / Alt+Enter force-send · Esc cancel · Alt+A agents · Ctrl+O tools · Ctrl+P models · Ctrl+I xray · PgUp/Dn scroll",
         )
     } else if active_needs_account_hint {
         Cow::Owned(format!(
@@ -19774,6 +21503,715 @@ fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
         }
         _ => {}
     }
+}
+
+fn plan_focus_style(focused: bool, p: &TuiPalette) -> Style {
+    if focused {
+        Style::default()
+            .fg(p.text)
+            .bg(p.surface_alt)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.text_dim).bg(p.surface)
+    }
+}
+
+fn plan_field_line(label: &str, value: &str, focused: bool, p: &TuiPalette) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            if focused { "▸ " } else { "  " },
+            Style::default()
+                .fg(if focused { p.accent } else { p.muted })
+                .bg(if focused { p.surface_alt } else { p.surface }),
+        ),
+        Span::styled(
+            format!("{label:<13}"),
+            plan_focus_style(focused, p).fg(if focused { p.accent } else { p.muted }),
+        ),
+        Span::styled(value.to_string(), plan_focus_style(focused, p)),
+    ])
+}
+
+/// Render a multiline inline editor with a cursor that follows the text.
+fn render_inline_editor(
+    frame: &mut Frame,
+    area: Rect,
+    editor: &InlineEditor,
+    label: &str,
+    p: &TuiPalette,
+) {
+    if area.height == 0 || area.width < 4 {
+        return;
+    }
+    let header = Line::from(vec![
+        Span::styled("▏ ", Style::default().fg(p.accent).bg(p.surface)),
+        Span::styled(
+            format!("editing {label}"),
+            Style::default()
+                .fg(p.accent)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " · Enter save · Alt+Enter newline · Esc cancel",
+            Style::default().fg(p.muted).bg(p.surface),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(header), Rect { height: 1, ..area });
+
+    let text = editor.text();
+    let text_area = Rect {
+        y: area.y.saturating_add(1),
+        height: area.height.saturating_sub(1),
+        ..area
+    };
+    if text_area.height == 0 {
+        return;
+    }
+    let width = text_area.width.saturating_sub(2).max(1) as usize;
+    let visual = layout_input(&text, width);
+    let (cursor_row, cursor_col) = cursor_to_visual(&visual, &text, editor.cursor_byte());
+    let visible = text_area.height as usize;
+    let scroll = cursor_row.saturating_sub(visible.saturating_sub(1));
+    let lines: Vec<Line<'static>> = visual
+        .iter()
+        .skip(scroll)
+        .take(visible)
+        .map(|line| {
+            Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(p.accent).bg(p.surface)),
+                Span::styled(line.text.clone(), Style::default().fg(p.text).bg(p.surface)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), text_area);
+    let cx = text_area
+        .x
+        .saturating_add(2)
+        .saturating_add(cursor_col as u16)
+        .min(text_area.x + text_area.width.saturating_sub(1));
+    let cy = text_area
+        .y
+        .saturating_add(cursor_row.saturating_sub(scroll) as u16)
+        .min(text_area.y + text_area.height.saturating_sub(1));
+    frame.set_cursor_position((cx, cy));
+}
+
+fn draw_plan_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
+    let modal_w = area.width.saturating_sub(6).clamp(64, 112).min(area.width);
+    let modal_h = area.height.saturating_sub(4).clamp(16, 36).min(area.height);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    state.hit_map.modal_rect = Some(rect);
+    let Some(pending) = state.pending_plan.as_ref() else {
+        return;
+    };
+    let Some(pane) = state.plan_pane.as_ref() else {
+        return;
+    };
+    let plan = &pending.plan;
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), rect);
+
+    let inner = Rect {
+        x: rect.x.saturating_add(2),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(2),
+    };
+    if inner.width < 40 || inner.height < 10 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // header
+            Constraint::Min(6),    // body
+            Constraint::Length(1), // status
+            Constraint::Length(1), // footer
+        ])
+        .split(inner);
+
+    let header = Line::from(vec![
+        Span::styled(
+            "◆ plan review ",
+            Style::default()
+                .fg(p.accent)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "{} steps · rounds {} · parallel {} ",
+                plan.steps.len(),
+                plan.max_rounds,
+                plan.max_parallel
+            ),
+            Style::default().fg(p.muted).bg(p.surface),
+        ),
+        Span::styled(
+            "· nothing runs until you accept",
+            Style::default().fg(p.warning).bg(p.surface),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(header), chunks[0]);
+
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+        .split(chunks[1]);
+
+    // Left: the ordered step list.
+    let mut left_rows: Vec<Line<'static>> = Vec::new();
+    for (index, step) in plan.steps.iter().enumerate() {
+        let selected = index == pane.selected;
+        let row_bg = if selected { p.surface_alt } else { p.surface };
+        let flags = if step.read_only {
+            " · read-only"
+        } else if step.role == "reviewer" && step.repair {
+            " · repairs"
+        } else {
+            ""
+        };
+        left_rows.push(Line::from(vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(p.accent).bg(row_bg),
+            ),
+            Span::styled(
+                format!("{}. ", index + 1),
+                Style::default().fg(p.muted).bg(row_bg),
+            ),
+            Span::styled(
+                truncate_single_line(&step.id, columns[0].width.saturating_sub(18) as usize),
+                Style::default()
+                    .fg(if selected { p.text } else { p.text_dim })
+                    .bg(row_bg)
+                    .add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(
+                format!(" · {}{flags}", step.role),
+                Style::default().fg(p.accent_alt).bg(row_bg),
+            ),
+        ]));
+        let task = step.task.lines().next().unwrap_or("").trim();
+        if !task.is_empty() {
+            left_rows.push(Line::from(vec![
+                Span::styled("    ", Style::default().bg(row_bg)),
+                Span::styled(
+                    truncate_single_line(task, columns[0].width.saturating_sub(6) as usize),
+                    Style::default().fg(p.muted).bg(row_bg),
+                ),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(left_rows), columns[0]);
+
+    // Right: plan-level fields, then the selected step. An active editor gets
+    // its own band at the bottom so a long task still has room to breathe.
+    let step = plan.steps.get(pane.selected);
+    let mut right_rows: Vec<Line<'static>> = Vec::new();
+    right_rows.push(Line::from(Span::styled(
+        "plan",
+        Style::default()
+            .fg(p.accent)
+            .bg(p.surface)
+            .add_modifier(Modifier::BOLD),
+    )));
+    right_rows.push(plan_field_line(
+        "goal",
+        &truncate_single_line(&plan.goal, columns[1].width.saturating_sub(18) as usize),
+        pane.focus == PlanFocus::Goal,
+        p,
+    ));
+    right_rows.push(plan_field_line(
+        "max rounds",
+        &plan.max_rounds.to_string(),
+        pane.focus == PlanFocus::MaxRounds,
+        p,
+    ));
+    right_rows.push(plan_field_line(
+        "max parallel",
+        &plan.max_parallel.to_string(),
+        pane.focus == PlanFocus::MaxParallel,
+        p,
+    ));
+    right_rows.push(Line::from(""));
+    right_rows.push(Line::from(vec![
+        Span::styled(
+            format!("step {} ", pane.selected + 1),
+            Style::default()
+                .fg(p.accent_alt)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            step.map(|step| step.id.clone()).unwrap_or_default(),
+            Style::default().fg(p.text).bg(p.surface),
+        ),
+    ]));
+    if let Some(step) = step {
+        right_rows.push(plan_field_line(
+            "role",
+            &step.role,
+            pane.focus == PlanFocus::StepRole,
+            p,
+        ));
+        right_rows.push(plan_field_line(
+            "step id",
+            &step.id,
+            pane.focus == PlanFocus::StepId,
+            p,
+        ));
+        let task_lines: Vec<&str> = step.task.lines().take(5).collect();
+        let task_value = task_lines
+            .first()
+            .map(|line| truncate_single_line(line, columns[1].width.saturating_sub(20) as usize))
+            .unwrap_or_else(|| "(empty)".to_string());
+        right_rows.push(plan_field_line(
+            "task",
+            &task_value,
+            pane.focus == PlanFocus::StepTask,
+            p,
+        ));
+        for line in task_lines.iter().skip(1) {
+            right_rows.push(Line::from(vec![
+                Span::styled("               ", Style::default().bg(p.surface)),
+                Span::styled(
+                    truncate_single_line(line, columns[1].width.saturating_sub(18) as usize),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                ),
+            ]));
+        }
+        let timeout_label = match step.timeout_ms {
+            Some(ms) => format!("{}s", ms / 1_000),
+            None => "none (unbounded)".to_string(),
+        };
+        right_rows.push(plan_field_line(
+            "max (s)",
+            &timeout_label,
+            pane.focus == PlanFocus::StepTimeout,
+            p,
+        ));
+        right_rows.push(plan_field_line(
+            "depends on",
+            &if step.depends_on.is_empty() {
+                "(none)".to_string()
+            } else {
+                step.depends_on.join(", ")
+            },
+            pane.focus == PlanFocus::StepDepends,
+            p,
+        ));
+        right_rows.push(plan_field_line(
+            "read-only",
+            if step.read_only { "yes" } else { "no" },
+            pane.focus == PlanFocus::StepReadOnly,
+            p,
+        ));
+        right_rows.push(plan_field_line(
+            "repair",
+            if step.repair { "yes" } else { "no" },
+            pane.focus == PlanFocus::StepRepair,
+            p,
+        ));
+        right_rows.push(plan_field_line(
+            "repairs",
+            step.repairs.as_deref().unwrap_or("(none)"),
+            pane.focus == PlanFocus::StepRepairs,
+            p,
+        ));
+    }
+
+    let editor = pane.editor.as_ref();
+    if let Some((focus, editor)) = editor {
+        let width = columns[1].width.saturating_sub(4).max(1) as usize;
+        let rows = layout_input(&editor.text(), width).len().clamp(1, 6) as u16;
+        let bands = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(rows + 1)])
+            .split(columns[1]);
+        frame.render_widget(Paragraph::new(right_rows), bands[0]);
+        render_inline_editor(frame, bands[1], editor, focus.label(), p);
+    } else {
+        frame.render_widget(Paragraph::new(right_rows), columns[1]);
+    }
+
+    if let Some((message, ok)) = pane.status.as_ref() {
+        let line = Line::from(vec![
+            Span::styled(
+                if *ok { "✓ " } else { "⚠ " },
+                Style::default()
+                    .fg(if *ok { p.success } else { p.warning })
+                    .bg(p.surface),
+            ),
+            Span::styled(
+                truncate_single_line(message, chunks[2].width.saturating_sub(3) as usize),
+                Style::default().fg(p.text).bg(p.surface),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), chunks[2]);
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "edit any field in place · invalid edits are rejected and the previous plan stays",
+                Style::default().fg(p.muted).bg(p.surface),
+            ))),
+            chunks[2],
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "[a] accept  [r] refuse  [e] $EDITOR  [n] add step  [d] delete  [g] goal  Tab field  ↑/↓ step  Esc close",
+            Style::default().fg(p.muted).bg(p.surface),
+        ))),
+        chunks[3],
+    );
+}
+
+fn draw_agents_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
+    let modal_w = area.width.saturating_sub(4).clamp(64, 120).min(area.width);
+    let modal_h = area.height.saturating_sub(4).clamp(16, 40).min(area.height);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+    state.hit_map.modal_rect = Some(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), rect);
+
+    let inner = Rect {
+        x: rect.x.saturating_add(2),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(2),
+    };
+    if inner.width < 40 || inner.height < 10 {
+        return;
+    }
+
+    let pane = &state.agents_pane;
+    let running = pane
+        .agents
+        .iter()
+        .filter(|agent| agent.state.is_running())
+        .count();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // header
+            Constraint::Length(1), // tabs
+            Constraint::Length(4), // task + metadata
+            Constraint::Length(3), // tools
+            Constraint::Min(2),    // output
+            Constraint::Length(if pane.steering.is_some() { 2 } else { 1 }),
+            Constraint::Length(1), // footer
+        ])
+        .split(inner);
+
+    let header = Line::from(vec![
+        Span::styled(
+            "◆ sub-agents ",
+            Style::default()
+                .fg(p.accent)
+                .bg(p.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{} total · {running} running ", pane.agents.len()),
+            Style::default().fg(p.muted).bg(p.surface),
+        ),
+        Span::styled(
+            if pane.follow {
+                "· following output"
+            } else {
+                "· scroll paused"
+            },
+            Style::default()
+                .fg(if pane.follow { p.success } else { p.warning })
+                .bg(p.surface),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(header), chunks[0]);
+
+    // Tabs: keep the selected tab visible without ever wrapping.
+    if pane.agents.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "no sub-agents yet · run an orchestrator plan or dispatch a child",
+                Style::default().fg(p.muted).bg(p.surface),
+            ))),
+            chunks[1],
+        );
+    } else {
+        let labels: Vec<String> = pane
+            .agents
+            .iter()
+            .enumerate()
+            .map(|(index, agent)| {
+                format!(
+                    " {}{} {} ",
+                    index + 1,
+                    agent.state.glyph(),
+                    truncate_single_line(&agent.id, 14)
+                )
+            })
+            .collect();
+        let widths: Vec<usize> = labels
+            .iter()
+            .map(|label| str_display_width(label))
+            .collect();
+        let available = chunks[1].width as usize;
+        let mut start = pane.selected;
+        let mut width = widths.get(start).copied().unwrap_or(0);
+        while start > 0 && width + widths[start - 1] < available {
+            start -= 1;
+            width += widths[start] + 1;
+        }
+        let mut end = (start + 1).min(labels.len());
+        while end < labels.len() && width + widths[end] < available {
+            width += widths[end] + 1;
+            end += 1;
+        }
+        if end <= pane.selected && pane.selected < labels.len() {
+            end = pane.selected + 1;
+        }
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if start > 0 {
+            spans.push(Span::styled(
+                "‹",
+                Style::default().fg(p.muted).bg(p.surface),
+            ));
+        }
+        for (offset, index) in (start..end).enumerate() {
+            if offset > 0 {
+                spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+            }
+            let selected = index == pane.selected;
+            let agent = &pane.agents[index];
+            let color = match &agent.state {
+                AgentRunState::Running { .. } => p.accent,
+                AgentRunState::Done {
+                    is_error: false, ..
+                } => p.success,
+                AgentRunState::Done { is_error: true, .. } => p.error,
+                AgentRunState::Skipped { .. } => p.muted,
+                AgentRunState::Pending => p.text_dim,
+            };
+            spans.push(Span::styled(
+                labels[index].clone(),
+                if selected {
+                    Style::default()
+                        .fg(p.bg)
+                        .bg(color)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(color).bg(p.surface)
+                },
+            ));
+        }
+        if end < labels.len() {
+            spans.push(Span::styled(
+                "›",
+                Style::default().fg(p.muted).bg(p.surface),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), chunks[1]);
+    }
+
+    let Some(agent) = pane.agents.get(pane.selected) else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Esc closes · i has nothing to steer yet",
+                Style::default().fg(p.muted).bg(p.surface),
+            ))),
+            chunks[6],
+        );
+        return;
+    };
+
+    let meta = vec![
+        Line::from(vec![
+            Span::styled("role  ", Style::default().fg(p.muted).bg(p.surface)),
+            Span::styled(
+                agent.role.clone(),
+                Style::default()
+                    .fg(p.accent_alt)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " · {}{}{} · run {} · ",
+                    if agent.harness.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        agent.harness.clone()
+                    },
+                    if agent.model.is_empty() { "" } else { "/" },
+                    agent.model,
+                    agent.runs.max(1)
+                ),
+                Style::default().fg(p.muted).bg(p.surface),
+            ),
+            Span::styled(
+                agent.state.label(),
+                Style::default().fg(match &agent.state {
+                    AgentRunState::Running { .. } => p.accent,
+                    AgentRunState::Done {
+                        is_error: false, ..
+                    } => p.success,
+                    AgentRunState::Done { is_error: true, .. } => p.error,
+                    AgentRunState::Skipped { .. } => p.muted,
+                    AgentRunState::Pending => p.text_dim,
+                }),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("task  ", Style::default().fg(p.muted).bg(p.surface)),
+            Span::styled(
+                truncate_single_line(
+                    &agent.task.replace('\n', " ⏎ "),
+                    chunks[2].width.saturating_sub(8) as usize,
+                ),
+                Style::default().fg(p.text).bg(p.surface),
+            ),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(meta).wrap(Wrap { trim: false }), chunks[2]);
+
+    // Tool activity, newest last.
+    let mut tool_rows: Vec<Line<'static>> = Vec::new();
+    tool_rows.push(Line::from(Span::styled(
+        "tools",
+        Style::default()
+            .fg(p.accent)
+            .bg(p.surface)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let tools: Vec<&AgentTool> = agent.tools.iter().rev().take(3).collect();
+    if tools.is_empty() {
+        tool_rows.push(Line::from(Span::styled(
+            "(no tool events yet)",
+            Style::default().fg(p.muted).bg(p.surface),
+        )));
+    } else {
+        for tool in tools.into_iter().rev() {
+            let (glyph, color) = if tool.running {
+                (render_activity_wave(state.tick), p.accent)
+            } else if tool.is_error {
+                ("✗", p.error)
+            } else {
+                ("✓", p.success)
+            };
+            let duration = tool
+                .duration_ms
+                .map(|ms| format!(" · {ms}ms"))
+                .unwrap_or_default();
+            tool_rows.push(Line::from(vec![
+                Span::styled(
+                    format!("{glyph} "),
+                    Style::default().fg(color).bg(p.surface),
+                ),
+                Span::styled(
+                    format!("{:<12}", truncate_single_line(&tool.tool, 12)),
+                    Style::default().fg(p.text).bg(p.surface),
+                ),
+                Span::styled(
+                    truncate_single_line(
+                        &tool.summary,
+                        chunks[3].width.saturating_sub(20) as usize,
+                    ),
+                    Style::default().fg(p.muted).bg(p.surface),
+                ),
+                Span::styled(duration, Style::default().fg(p.muted).bg(p.surface)),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(tool_rows), chunks[3]);
+
+    // Output: logical-line scrolling with follow mode.
+    let output_rows = chunks[4].height.saturating_sub(1) as usize;
+    let mut lines: Vec<String> = vec!["output".to_string()];
+    let body: Vec<&str> = agent.output.lines().collect();
+    let start = if pane.follow {
+        body.len().saturating_sub(output_rows)
+    } else {
+        pane.scroll.min(body.len())
+    };
+    if body.is_empty() {
+        lines.push("(waiting for output…)".to_string());
+    } else {
+        lines.extend(
+            body.iter()
+                .skip(start)
+                .take(output_rows)
+                .map(|line| line.to_string()),
+        );
+    }
+    let output_lines: Vec<Line<'static>> = lines
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 {
+                Line::from(Span::styled(
+                    line,
+                    Style::default()
+                        .fg(p.accent)
+                        .bg(p.surface)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    truncate_single_line(&line, chunks[4].width as usize),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                ))
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(output_lines), chunks[4]);
+
+    if let Some(editor) = pane.steering.as_ref() {
+        render_inline_editor(frame, chunks[5], editor, "steer", p);
+    } else if !agent.steers.is_empty() {
+        let last = agent.steers.last().map(String::as_str).unwrap_or("");
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("↳ steer ", Style::default().fg(p.accent_alt).bg(p.surface)),
+                Span::styled(
+                    truncate_single_line(last, chunks[5].width.saturating_sub(10) as usize),
+                    Style::default().fg(p.muted).bg(p.surface),
+                ),
+            ])),
+            chunks[5],
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "i steer this child · steers land at the next boundary or dispatch",
+                Style::default().fg(p.muted).bg(p.surface),
+            ))),
+            chunks[5],
+        );
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Tab/1-9 switch  ↑/↓ scroll  f follow  i steer  Ctrl+C cancel  Esc close",
+            Style::default().fg(p.muted).bg(p.surface),
+        ))),
+        chunks[6],
+    );
 }
 
 fn draw_model_picker(

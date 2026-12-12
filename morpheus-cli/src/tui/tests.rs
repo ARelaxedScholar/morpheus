@@ -3103,6 +3103,7 @@ fn missing_team_target_is_not_model_repaired() {
             id: "s1".into(),
             role: "implementer".into(),
             task: "do it".into(),
+            timeout_ms: None,
             depends_on: Vec::new(),
             read_only: false,
             repair: true,
@@ -3201,4 +3202,187 @@ fn cancelling_a_plan_stays_busy_until_the_thread_is_gone() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn test_plan() -> TeamPlan {
+    TeamPlan {
+        goal: "ship it".into(),
+        steps: vec![
+            PlanStep {
+                id: "s1".into(),
+                role: "implementer".into(),
+                task: "write the code".into(),
+                timeout_ms: None,
+                depends_on: Vec::new(),
+                read_only: false,
+                repair: true,
+                repairs: None,
+            },
+            PlanStep {
+                id: "s2".into(),
+                role: "reviewer".into(),
+                task: "review the code".into(),
+                timeout_ms: None,
+                depends_on: vec!["s1".into()],
+                read_only: false,
+                repair: true,
+                repairs: Some("s1".into()),
+            },
+        ],
+        max_rounds: 1,
+        max_parallel: 4,
+    }
+}
+
+#[test]
+fn plan_pane_renames_steps_and_keeps_references_valid() {
+    let mut plan = test_plan();
+    apply_plan_field(&mut plan, 0, PlanFocus::StepId, "impl").unwrap();
+    assert_eq!(plan.steps[0].id, "impl");
+    assert_eq!(plan.steps[1].depends_on, vec!["impl".to_string()]);
+    assert_eq!(plan.steps[1].repairs.as_deref(), Some("impl"));
+
+    // A reviewer's read-only flag forces repair off, and a non-reviewer may
+    // never claim it.
+    apply_plan_field(&mut plan, 1, PlanFocus::StepReadOnly, "true").unwrap();
+    assert!(plan.steps[1].read_only);
+    assert!(!plan.steps[1].repair);
+    assert!(apply_plan_field(&mut plan, 0, PlanFocus::StepReadOnly, "true").is_err());
+
+    // Self-dependency and unknown roles are rejected before validation.
+    assert!(apply_plan_field(&mut plan, 0, PlanFocus::StepDepends, "impl").is_err());
+    assert!(apply_plan_field(&mut plan, 0, PlanFocus::StepRole, "supervisor").is_err());
+}
+
+#[test]
+fn plan_pane_edits_step_timeout_in_seconds() {
+    let mut plan = test_plan();
+    apply_plan_field(&mut plan, 0, PlanFocus::StepTimeout, "900").unwrap();
+    assert_eq!(plan.steps[0].timeout_ms, Some(900_000));
+    apply_plan_field(&mut plan, 0, PlanFocus::StepTimeout, "").unwrap();
+    assert_eq!(plan.steps[0].timeout_ms, None);
+    apply_plan_field(&mut plan, 0, PlanFocus::StepTimeout, "0").unwrap();
+    assert_eq!(plan.steps[0].timeout_ms, None, "0 means unbounded");
+    assert!(apply_plan_field(&mut plan, 0, PlanFocus::StepTimeout, "99999").is_err());
+    assert!(apply_plan_field(&mut plan, 0, PlanFocus::StepTimeout, "soon").is_err());
+}
+
+#[test]
+fn plan_pane_fields_edit_plan_limits_and_cycle() {
+    let mut plan = test_plan();
+    apply_plan_field(&mut plan, 0, PlanFocus::MaxRounds, "3").unwrap();
+    apply_plan_field(&mut plan, 0, PlanFocus::MaxParallel, "2").unwrap();
+    assert_eq!(plan.max_rounds, 3);
+    assert_eq!(plan.max_parallel, 2);
+    assert!(apply_plan_field(&mut plan, 0, PlanFocus::MaxRounds, "nope").is_err());
+
+    let mut focus = PlanFocus::Goal;
+    for _ in 0..PlanFocus::ORDER.len() {
+        focus = next_plan_focus(focus, true);
+    }
+    assert_eq!(focus, PlanFocus::Goal, "Tab must cycle back to the goal");
+}
+
+#[test]
+fn agent_monitor_reattaches_completed_steps_from_a_durable_run() {
+    let plan = test_plan();
+    let mut run = PlanRun::new(
+        std::path::Path::new("/tmp/workspace"),
+        "main",
+        &plan,
+        "resume it",
+        &DispatchConfig::default(),
+    );
+    run.completed_steps
+        .push(morpheus_runtime::plan::StepOutcome {
+            id: "s1".into(),
+            role: "implementer".into(),
+            status: "ok".into(),
+            output: "already done".into(),
+            is_error: false,
+        });
+    let mut pane = AgentsPane::default();
+    pane.load_run(&run);
+    assert!(matches!(
+        pane.agents[0].state,
+        AgentRunState::Done {
+            is_error: false,
+            ..
+        }
+    ));
+    assert_eq!(pane.agents[0].output, "already done");
+    assert!(matches!(pane.agents[1].state, AgentRunState::Pending));
+}
+
+#[test]
+fn agent_monitor_tracks_live_events_and_marks_unrun_steps_skipped() {
+    let plan = test_plan();
+    let mut pane = AgentsPane::default();
+    pane.load_plan(&plan);
+    assert_eq!(pane.agents.len(), 2);
+    assert_eq!(pane.agents[0].id, "s1");
+
+    pane.apply(DispatchEvent::Started {
+        id: "s1".into(),
+        role: "implementer".into(),
+        harness: "morpheus".into(),
+        model: "deepseek-chat".into(),
+        task: "write the code".into(),
+    });
+    assert!(pane.agents[0].state.is_running());
+    assert_eq!(pane.agents[0].runs, 1);
+
+    pane.apply(DispatchEvent::Tool {
+        id: "s1".into(),
+        tool: "read".into(),
+        summary: "src/lib.rs".into(),
+        is_error: None,
+    });
+    pane.apply(DispatchEvent::Tool {
+        id: "s1".into(),
+        tool: "read".into(),
+        summary: "src/lib.rs".into(),
+        is_error: Some(false),
+    });
+    assert_eq!(pane.agents[0].tools.len(), 1);
+    assert!(!pane.agents[0].tools[0].running);
+
+    pane.apply(DispatchEvent::Text {
+        id: "s1".into(),
+        text: "working".into(),
+    });
+    pane.apply(DispatchEvent::Finished {
+        id: "s1".into(),
+        status: "ok".into(),
+        output: "done".into(),
+        is_error: false,
+        duration_ms: 1200,
+    });
+    assert!(matches!(
+        pane.agents[0].state,
+        AgentRunState::Done {
+            is_error: false,
+            ..
+        }
+    ));
+    assert_eq!(pane.agents[0].output, "done");
+
+    let outcome = PlanOutcome {
+        goal: plan.goal.clone(),
+        steps: Vec::new(),
+        rounds: 0,
+        repairs: 0,
+        verdict: None,
+        stopped: Some("cancelled".into()),
+    };
+    pane.finish_plan(&outcome, true);
+    assert_eq!(
+        pane.agents[0].state.label(),
+        "ok · 1.2s",
+        "a finished child keeps its real result"
+    );
+    assert!(matches!(
+        pane.agents[1].state,
+        AgentRunState::Skipped { .. }
+    ));
 }

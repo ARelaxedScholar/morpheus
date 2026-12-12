@@ -30,22 +30,26 @@ use morpheus_core::{FreehandMode, Grant, MarkState, PolicyAxes, ReceiptsMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A `bash` call with no explicit timeout uses this value.
 pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000;
 /// Hard cap on an explicit `bash` timeout.
 pub const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
-/// A `dispatch` call with no explicit timeout uses this value.
-pub const DEFAULT_DISPATCH_TIMEOUT_MS: u64 = 300_000;
-/// Hard cap on an explicit `dispatch` timeout.
-pub const MAX_DISPATCH_TIMEOUT_MS: u64 = 600_000;
+/// A `dispatch` call with no explicit timeout runs until it finishes.
+/// Long-running agent work is not a forced-break problem; an operator can
+/// still cancel the turn, and an explicit `timeout_ms` remains available as a
+/// safety cap.
+pub const DEFAULT_DISPATCH_TIMEOUT_MS: u64 = 0;
+/// Hard cap on an explicit `dispatch` timeout (24 h).
+pub const MAX_DISPATCH_TIMEOUT_MS: u64 = 86_400_000;
 /// Cap on a single tool result kept in the conversation. Larger results are
 /// either elided to a handle by the loop or truncated here.
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
@@ -542,12 +546,55 @@ pub struct DispatchTarget {
     pub provider: Option<String>,
 }
 
+/// One observable event from a delegated sub-agent.
+///
+/// A plan step uses its stable step id; the built-in `dispatch` tool uses the
+/// role name. The front end can therefore show one tab per sub-agent without
+/// coupling to the runner that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchEvent {
+    Started {
+        id: String,
+        role: String,
+        harness: String,
+        model: String,
+        task: String,
+    },
+    /// A tool call began (`is_error == None`) or finished.
+    Tool {
+        id: String,
+        tool: String,
+        summary: String,
+        is_error: Option<bool>,
+    },
+    /// A streamed assistant delta. Only in-process children can emit these.
+    Text { id: String, text: String },
+    Finished {
+        id: String,
+        status: String,
+        output: String,
+        is_error: bool,
+        duration_ms: u64,
+    },
+}
+
+/// Sink for live sub-agent events. Implementations must not block: the built-in
+/// loop calls this from the child worker thread.
+pub type DispatchMonitor = Arc<dyn Fn(DispatchEvent) + Send + Sync>;
+
+/// Shared steering mailboxes, keyed by sub-agent id.
+///
+/// An in-process child drains its mailbox at each tool boundary. A plan child
+/// is a one-shot subprocess, so its mailbox is drained just before its next
+/// dispatch (for example a reviewer repair round).
+pub type AgentSteerMap = Arc<Mutex<HashMap<String, Arc<Mutex<Vec<String>>>>>>;
+
 /// Bounded delegation policy for the built-in loop.
 ///
 /// The orchestrator never receives a shell. It can only ask Morpheus to run
 /// one of the explicitly configured team roles as a child `morpheus run`
 /// process, under that role's own grant and workspace boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DispatchConfig {
     pub implementer: Option<DispatchTarget>,
     pub reviewer: Option<DispatchTarget>,
@@ -560,7 +607,43 @@ pub struct DispatchConfig {
     /// Override the child binary. `None` uses the running `morpheus` binary;
     /// tests and embedders can point at a wrapper.
     pub binary: Option<PathBuf>,
+    /// Optional live event sink for a sub-agent monitor. Excluded from policy
+    /// equality: two configs that dispatch identically are equal even when one
+    /// has an observer attached.
+    pub monitor: Option<DispatchMonitor>,
+    /// Optional operator steering mailboxes, keyed by sub-agent id.
+    pub steers: Option<AgentSteerMap>,
 }
+
+impl std::fmt::Debug for DispatchConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatchConfig")
+            .field("implementer", &self.implementer)
+            .field("reviewer", &self.reviewer)
+            .field("tab", &self.tab)
+            .field("permission", &self.permission)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("read_only", &self.read_only)
+            .field("binary", &self.binary)
+            .field("monitor", &self.monitor.is_some())
+            .field("steers", &self.steers.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for DispatchConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.implementer == other.implementer
+            && self.reviewer == other.reviewer
+            && self.tab == other.tab
+            && self.permission == other.permission
+            && self.timeout_ms == other.timeout_ms
+            && self.read_only == other.read_only
+            && self.binary == other.binary
+    }
+}
+
+impl Eq for DispatchConfig {}
 
 impl Default for DispatchConfig {
     fn default() -> Self {
@@ -572,7 +655,37 @@ impl Default for DispatchConfig {
             timeout_ms: DEFAULT_DISPATCH_TIMEOUT_MS,
             read_only: false,
             binary: None,
+            monitor: None,
+            steers: None,
         }
+    }
+}
+
+impl DispatchConfig {
+    /// Emit one event when a monitor is attached. Never blocks the child on a
+    /// missing observer.
+    pub fn emit(&self, event: DispatchEvent) {
+        if let Some(monitor) = self.monitor.as_ref() {
+            monitor(event);
+        }
+    }
+
+    /// Drain the steering mailbox for one sub-agent id. Empty when none was
+    /// attached or the operator has not steered it since the last dispatch.
+    pub fn take_steers(&self, id: &str) -> Vec<String> {
+        let Some(map) = self.steers.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(mut map) = map.lock() else {
+            return Vec::new();
+        };
+        let Some(mailbox) = map.get_mut(id) else {
+            return Vec::new();
+        };
+        let Ok(mut pending) = mailbox.lock() else {
+            return Vec::new();
+        };
+        std::mem::take(&mut *pending)
     }
 }
 
@@ -1464,18 +1577,61 @@ impl<'a> ToolExecutor<'a> {
                 "dispatch task is too large; keep it under 128 KiB".into(),
             ));
         }
-        let timeout_ms = optional_u64(input, "timeout_ms")?
-            .unwrap_or(config.timeout_ms)
-            .clamp(1, MAX_DISPATCH_TIMEOUT_MS);
+        let configured_timeout = optional_u64(input, "timeout_ms")?.unwrap_or(config.timeout_ms);
+        let timeout_ms = if configured_timeout == 0 {
+            0
+        } else {
+            configured_timeout.min(MAX_DISPATCH_TIMEOUT_MS)
+        };
 
-        let delegated_task = delegation_task(role, task);
+        let steers = config.take_steers(role);
+        let task_with_steers = if steers.is_empty() {
+            task.to_string()
+        } else {
+            format!(
+                "{task}\n\n[OPERATOR STEER]\n{}",
+                steers
+                    .iter()
+                    .map(|steer| format!("- {steer}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
+        let delegated_task = delegation_task(role, &task_with_steers);
+        let started = Instant::now();
+        config.emit(DispatchEvent::Started {
+            id: role.to_string(),
+            role: role.to_string(),
+            harness: target.harness.clone(),
+            model: target.model.clone(),
+            task: task_with_steers.clone(),
+        });
 
         // Lightspeed fast path: when delegating to the native `morpheus` harness
         // (and no explicit binary override is configured), run the child role
         // directly in-process to skip CLI boot and share warm HTTP + MCP pools.
         if target.harness.eq_ignore_ascii_case("morpheus") && config.binary.is_none() {
             if let Some(runner) = self.in_process_dispatch.as_deref() {
-                let res = runner(role, target, &delegated_task, timeout_ms)?;
+                let res = match runner(role, target, &delegated_task, timeout_ms) {
+                    Ok(res) => res,
+                    Err(error) => {
+                        config.emit(DispatchEvent::Finished {
+                            id: role.to_string(),
+                            status: "failed".to_string(),
+                            output: error.to_string(),
+                            is_error: true,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                        });
+                        return Err(error);
+                    }
+                };
+                config.emit(DispatchEvent::Finished {
+                    id: role.to_string(),
+                    status: res.status.clone(),
+                    output: truncate_output(res.output.clone()),
+                    is_error: res.is_error,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                });
                 let header = format!(
                     "[dispatch {role} harness={} model={} status={} mode=in-process]",
                     target.harness, target.model, res.status
@@ -1489,14 +1645,33 @@ impl<'a> ToolExecutor<'a> {
             }
         }
 
-        let res = run_dispatch_subprocess(
+        let res = match run_dispatch_subprocess(
             &self.root,
             config,
             role,
             target,
             &delegated_task,
             timeout_ms,
-        )?;
+        ) {
+            Ok(res) => res,
+            Err(error) => {
+                config.emit(DispatchEvent::Finished {
+                    id: role.to_string(),
+                    status: "failed".to_string(),
+                    output: error.to_string(),
+                    is_error: true,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                });
+                return Err(error);
+            }
+        };
+        config.emit(DispatchEvent::Finished {
+            id: role.to_string(),
+            status: res.status.clone(),
+            output: truncate_output(res.output.clone()),
+            is_error: res.is_error,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
         let header = format!(
             "[dispatch {role} · {} / {} · {}]\n",
             target.harness, target.model, res.status
@@ -2152,10 +2327,15 @@ pub fn run_dispatch_subprocess_cancellable(
     let stdout_reader = std::thread::spawn(move || drain(stdout));
     let stderr_reader = std::thread::spawn(move || drain(stderr));
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    // `timeout_ms == 0` means "run until it finishes" (the plan default):
+    // the operator can still cancel, but there is no forced break on a clock.
+    let deadline = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
     let mut timed_out = false;
     let mut cancelled = false;
-    let mut poll_ms = 1u64;
+    // An unbounded child is polled less aggressively: cancellation is still
+    // checked within 50 ms, without waking 100 times a second for hours.
+    let poll_cap = if timeout_ms == 0 { 50 } else { 10 };
+    let mut poll_ms = if timeout_ms == 0 { 5 } else { 1 };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -2166,13 +2346,13 @@ pub fn run_dispatch_subprocess_cancellable(
                     let _ = child.kill();
                     break child.wait().ok();
                 }
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     timed_out = true;
                     let _ = child.kill();
                     break child.wait().ok();
                 }
                 std::thread::sleep(Duration::from_millis(poll_ms));
-                poll_ms = (poll_ms * 2).min(10);
+                poll_ms = (poll_ms * 2).min(poll_cap);
             }
             Err(error) => {
                 let _ = child.kill();
@@ -2195,17 +2375,23 @@ pub fn run_dispatch_subprocess_cancellable(
     let mut output = String::new();
     let mut child_status = if cancelled {
         "cancelled".to_string()
+    } else if timed_out {
+        "timed_out".to_string()
     } else if exit_ok {
         "ok".to_string()
     } else {
         "failed".to_string()
     };
     if let Some(value) = parsed {
-        child_status = value
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or(&child_status)
-            .to_string();
+        // A killed child may still have flushed a stale success object.
+        // Cancellation and the deadline own the status in those cases.
+        if !cancelled && !timed_out {
+            child_status = value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or(&child_status)
+                .to_string();
+        }
         if let Some(error) = value.get("error").and_then(Value::as_str) {
             output.push_str(error);
         } else if let Some(text) = value.get("output").and_then(Value::as_str) {
@@ -2219,6 +2405,8 @@ pub fn run_dispatch_subprocess_cancellable(
     if cancelled {
         // Partial stdout must never masquerade as a successful child result.
         child_status = "cancelled".to_string();
+    } else if timed_out {
+        child_status = "timed_out".to_string();
     }
     if !stderr_text.trim().is_empty() {
         if !output.is_empty() && !output.ends_with('\n') {
@@ -3105,6 +3293,8 @@ mod tests {
             timeout_ms: 1_000,
             read_only: false,
             binary: None,
+            monitor: None,
+            steers: None,
         };
         let target = config.implementer.as_ref().unwrap();
         let args = dispatch_args(
@@ -3252,6 +3442,8 @@ mod tests {
             timeout_ms: 30_000,
             read_only: false,
             binary: Some(script),
+            monitor: None,
+            steers: None,
         };
         let target = config.implementer.as_ref().unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3312,6 +3504,8 @@ mod tests {
             timeout_ms: 5_000,
             read_only: false,
             binary: Some(script),
+            monitor: None,
+            steers: None,
         };
         let target = config.implementer.as_ref().unwrap();
         let cancel = AtomicBool::new(true);
@@ -3361,6 +3555,57 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn a_zero_timeout_waits_for_a_long_child_instead_of_breaking_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("dispatch-unbounded");
+        let script = dir.join("slow-ok.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nsleep 0.2\nprintf '%s' '{\"status\":\"ok\",\"output\":\"finished\"}'\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let config = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "reasonix".into(),
+                model: "deepseek-v4.1-pro".into(),
+                provider: None,
+            }),
+            reviewer: None,
+            tab: "main".into(),
+            permission: Some(PermissionPosture::Ask),
+            timeout_ms: 0,
+            read_only: false,
+            binary: Some(script),
+            monitor: None,
+            steers: None,
+        };
+        let target = config.implementer.as_ref().unwrap();
+        let started = Instant::now();
+        let result = run_dispatch_subprocess_cancellable(
+            &dir,
+            &config,
+            "implementer",
+            target,
+            "do it",
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(result.status, "ok");
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "the child must be allowed to finish, not killed at a deadline"
+        );
+    }
+
     #[test]
     fn dispatch_runs_the_configured_binary_and_parses_child_json() {
         use std::os::unix::fs::PermissionsExt;
@@ -3784,6 +4029,8 @@ mod tests {
             timeout_ms: 5_000,
             read_only: false,
             binary: None,
+            monitor: None,
+            steers: None,
         };
 
         let executor = ToolExecutor::new(&dir, &memory, tools)

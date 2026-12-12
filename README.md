@@ -315,6 +315,9 @@ morpheus
 | Cycle role (`orchestrator`, `implementer`, `reviewer`) | `Tab` (when input is empty) |
 | Toggle Freehand bash-only mode (built-in harness) | `/freehand` |
 | Toggle right-side policy, ledger, and model inspector | `Ctrl+I` |
+| Open the live sub-agent monitor (tabs + steering) | `Alt+A` (`/agents`, `app.agents`) |
+| Reopen the pending-plan editor pane | `Alt+P` (`/plan`, `app.plan`) |
+| List/resume durable plan runs | `/plan runs`, `/plan resume [id]`, `morpheus plan list/show/resume` |
 | Run a live streaming shell command right in the pane | `!<command>` (e.g. `!cargo test`) |
 | Queue your next prompt while a reply is still streaming | Type and press `Enter` |
 | Suspend to shell / resume with `fg` | `Ctrl+Z` |
@@ -365,15 +368,52 @@ morpheus run --role orchestrator --harness reasonix "ship the fix"
 morpheus --json run --role orchestrator --harness reasonix "ship the fix"
 ```
 
-In the TUI, a validated plan is shown as a card — goal, steps, roles,
-dependencies — instead of the raw `morpheus-plan` JSON. Nothing is dispatched
-until you decide:
+In the TUI, a validated plan opens a review pane and is also shown as a card in
+the transcript — goal, steps, roles, dependencies, limits. The pane is the
+working surface: `↑/↓` selects a step, `Tab` moves between plan/step fields,
+`Enter` edits the focused field in place, `n` adds a step, `d` deletes one, and
+`g` edits the goal. Every edit is re-validated; an invalid edit is rejected and
+the previous plan stays pending. Nothing is dispatched until you decide:
 
 | Key | Action |
 |---|---|
-| `a` / `Enter` | Accept and run the plan |
+| `a` / `Enter` (card) | Accept and run the plan |
 | `e` | Open the plan JSON in `$EDITOR`; the edit is re-validated on return |
-| `r` / `Esc` | Refuse; nothing is dispatched |
+| `p` / `Alt+P` | Reopen the review pane when it is closed |
+| `r` | Refuse; nothing is dispatched |
+| `Esc` | Close the pane (the plan stays pending); `r` refuses |
+
+Plan execution also feeds the sub-agent monitor. `Alt+A` opens it while a plan
+or a built-in orchestrator `dispatch` is running. Each child gets a tab with its
+role, task, live tool calls, streamed text where the harness exposes it, final
+output, and timing. `Tab`, `1–9`, or `h`/`l` switch tabs; `i` steers the
+selected child. An in-process child reads a steer at its next tool boundary; a
+one-shot plan subprocess picks queued steers up on its next dispatch (for
+example a reviewer repair round).
+
+Plan steps have **no hard deadline by default**; a model may work for hours.
+Optional `"timeout_ms"` is an explicit safety cap only (`0`/omitted =
+unbounded, max 86400000 ms), editable as `max (s)` (a safety cap, not a schedule) in the review pane. If
+an operator sets a cap and it fires, the step is retried once with a doubled
+budget and an explicit resume note; if the retry also hits the cap, the plan
+stops with `status=timed_out` instead of claiming success.
+
+Accepted plans also write a durable journal under
+`$XDG_DATA_HOME/morpheus/profiles/<profile>/plans/<id>.json`: plan, step status,
+attempts, completed outcomes, and the final result. If the TUI closes, the
+process dies, or a configured safety cap fires, the run is resumable rather
+than re-planned:
+
+```sh
+morpheus plan list
+morpheus plan show <id>
+morpheus plan resume <id>      # omit <id> for the newest resumable run
+```
+
+Inside the TUI, `/plan runs` lists them and `/plan resume [id]` reattaches the
+agent monitor and continues from the first step that is not safely complete.
+Completed steps are skipped; reviewer evidence from those steps is still fed to
+later reviewers.
 
 An edit that fails parsing or validation is rejected and the previous plan
 stays pending, so a schema mistake never loses the proposal.

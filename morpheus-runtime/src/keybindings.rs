@@ -28,6 +28,8 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "app.team",
     "app.tools",
     "app.inspector",
+    "app.agents",
+    "app.plan",
     "app.suspend",
     "app.keybindings",
 ];
@@ -137,6 +139,8 @@ impl Keymap {
             ("mod+g", "app.team"),
             ("mod+o", "app.tools"),
             ("mod+i", "app.inspector"),
+            ("alt+a", "app.agents"),
+            ("alt+p", "app.plan"),
             ("mod+z", "app.suspend"),
         ];
         let mut keymap = Keymap::default();
@@ -524,6 +528,14 @@ mod tests {
             keymap.resolve(&event("p", false, false, false, false), &context),
             None
         );
+        assert_eq!(
+            keymap.resolve(&event("a", false, true, false, false), &context),
+            Some("app.agents")
+        );
+        assert_eq!(
+            keymap.resolve(&event("p", false, true, false, false), &context),
+            Some("app.plan")
+        );
     }
 
     #[test]
@@ -586,6 +598,21 @@ mod tests {
         assert_eq!(keymap.bindings.len(), 1);
         assert_eq!(keymap.bindings[0].command, "app.tools");
         assert_eq!(keymap.warnings.len(), 2);
+    }
+
+    #[test]
+    fn monitor_and_plan_commands_are_known_and_bindable() {
+        let keymap = Keymap::parse(
+            r#"[
+                {"key":"alt+a","command":"app.agents"},
+                {"key":"alt+p","command":"app.plan"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(keymap.bindings.len(), 2);
+        assert!(keymap.warnings.is_empty(), "{:?}", keymap.warnings);
+        assert_eq!(keymap.bindings[0].command, "app.agents");
+        assert_eq!(keymap.bindings[1].command, "app.plan");
     }
 
     #[test]

@@ -3,13 +3,13 @@
 //! narrows inputs, calls the runtime, and renders the unified chrome.
 
 use crate::cli::{
-    CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd, McpAddArgs, McpCmd, ModelsCmd,
+    CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd, McpAddArgs, McpCmd, ModelsCmd, PlanCmd,
     ProfilesCmd, PromoteArgs, RunArgs, SecretsCmd, SwapArgs, UnlearnArgs, VerifyCmd,
 };
 use crate::pane;
 use crate::plan_turn::{
-    is_builtin_harness, operator_reason, orchestrator_preamble, run_plan_round, team_overrides,
-    NativeTurn, OrchestrationResult, PlanMode, SubprocessPlanRunner,
+    is_builtin_harness, operator_reason, orchestrator_preamble, plan_exit_code, run_plan_round,
+    team_overrides, NativeTurn, OrchestrationResult, PlanMode, SubprocessPlanRunner,
 };
 use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
 use crate::App;
@@ -20,7 +20,7 @@ use morpheus_core::{
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
 };
-use morpheus_runtime::plan::plan_status;
+use morpheus_runtime::plan::{execute_plan, plan_status, render_results_block, validate_plan};
 use morpheus_runtime::profiles::{
     default_profiles, prompt_section_names, toolset_names, workspace_mask, workspace_names,
 };
@@ -29,8 +29,8 @@ use morpheus_runtime::{
     adapter_for, all_harness_specs, discover_models_for_harness_in, now_unix_ms,
     read_only_native_tools, sha256_hex, CardDraft, DispatchConfig, DispatchTarget, HandoffMessage,
     HandoffPacket, LedgerRow, McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport,
-    MorpheusEngine, PermissionPosture, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
-    VerificationReport,
+    MorpheusEngine, PermissionPosture, PlanJournal, PlanRunStatus, PlanRunner, PolicySnapshot,
+    RoleProfile, RowKind, RuntimeError, VerificationReport, DEFAULT_PLAN_STEP_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
 use std::fmt::Display;
@@ -96,6 +96,8 @@ pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
         "clear",
         "inspect",
         "inspector",
+        "agents",
+        "plan",
         "view",
         "context-view",
         "steer",
@@ -175,6 +177,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Secrets { action }) => cmd_secrets(app, action),
         Some(Command::Trust { path, revoke, list }) => cmd_trust(app, path, revoke, list),
         Some(Command::Run(args)) => cmd_run(app, args),
+        Some(Command::Plan { action }) => cmd_plan(app, action),
         Some(Command::Swap(args)) => cmd_swap(app, args),
         Some(Command::Verify { action }) => cmd_verify(app, action),
         Some(Command::Learn(args)) => cmd_learn(app, args),
@@ -1830,6 +1833,141 @@ fn cmd_run(app: &App, args: RunArgs) -> Result<i32, CliError> {
     execute_run(app, &engine, &RunSpec::from_args(args))
 }
 
+fn cmd_plan(app: &App, action: Option<PlanCmd>) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    match action.unwrap_or(PlanCmd::List) {
+        PlanCmd::List => {
+            let runs = PlanJournal::list(engine.state_dir())?;
+            if app.json {
+                let value = json!({
+                    "status": "ok",
+                    "runs": runs,
+                });
+                app.emit("", value);
+            } else if runs.is_empty() {
+                println!("no durable plan runs");
+            } else {
+                for run in runs {
+                    println!(
+                        "{}  {:<11} {}/{} steps  {} attempt(s)  {}",
+                        run.id,
+                        run.status.label(),
+                        run.completed,
+                        run.steps,
+                        run.attempts,
+                        run.goal.lines().next().unwrap_or("")
+                    );
+                }
+            }
+            Ok(0)
+        }
+        PlanCmd::Show { id } => {
+            let journal = PlanJournal::load(engine.state_dir(), &id)?;
+            let run = journal.snapshot();
+            if app.json {
+                app.emit(
+                    "",
+                    json!({
+                        "status": "ok",
+                        "run": run,
+                    }),
+                );
+            } else {
+                println!("run       {}", run.id);
+                println!("status    {}", run.status.label());
+                println!("workspace {}", run.workspace);
+                println!("goal      {}", run.plan.goal);
+                for step in &run.steps {
+                    println!(
+                        "- {:<12} {:<12} {:<10} {} attempt(s)",
+                        step.id,
+                        step.role,
+                        step.status,
+                        step.attempts.len()
+                    );
+                    if let Some(last) = step.attempts.last() {
+                        println!(
+                            "    last: {} · {} ms{}",
+                            last.status,
+                            last.duration_ms,
+                            if last.is_error { " · error" } else { "" }
+                        );
+                    }
+                }
+                if let Some(outcome) = run.outcome.as_ref() {
+                    println!("\n{}", render_results_block(&run.plan, outcome));
+                }
+            }
+            Ok(0)
+        }
+        PlanCmd::Resume { id } => cmd_plan_resume(app, &engine, id.as_deref()),
+    }
+}
+
+fn cmd_plan_resume(app: &App, engine: &MorpheusEngine, id: Option<&str>) -> Result<i32, CliError> {
+    let id = match id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => id.to_string(),
+        None => {
+            PlanJournal::latest_resumable(engine.state_dir(), engine.workspace())
+                .ok_or_else(|| {
+                    CliError::Message("no resumable plan run for this workspace".into())
+                })?
+                .id
+        }
+    };
+    let journal = PlanJournal::load(engine.state_dir(), &id)?;
+    let run = journal.snapshot();
+    if run.status == PlanRunStatus::Completed {
+        if app.json {
+            app.emit(
+                "",
+                json!({"status": "ok", "run": id, "already_complete": true}),
+            );
+        } else {
+            println!("plan run {id} is already complete");
+        }
+        return Ok(0);
+    }
+    if run.workspace != morpheus_runtime::plan_run::normalize_workspace(engine.workspace()) {
+        return Err(CliError::Message(format!(
+            "run {id} belongs to {}; open that workspace to resume it",
+            run.workspace
+        )));
+    }
+    let config = run.roster.to_dispatch();
+    validate_plan(&run.plan, |role| config.target(role).is_some()).map_err(CliError::Message)?;
+    let mut runner = SubprocessPlanRunner {
+        workspace: engine.workspace().to_path_buf(),
+        config,
+        progress: None,
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        dispatched: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        total_steps: run.plan.steps.len(),
+        state_dir: Some(engine.state_dir().to_path_buf()),
+        journal: None,
+    };
+    runner.attach_journal(journal)?;
+    let outcome = execute_plan(&run.plan, &mut runner, DEFAULT_PLAN_STEP_TIMEOUT_MS);
+    let cancelled = runner.is_cancelled();
+    runner.finish_run(&outcome, cancelled)?;
+    let status = plan_status(&outcome);
+    if app.json {
+        app.emit(
+            "",
+            json!({
+                "status": status,
+                "run": id,
+                "outcome": outcome,
+                "result": render_results_block(&run.plan, &outcome),
+            }),
+        );
+    } else {
+        println!("run {} · status={status}", id);
+        println!("{}", render_results_block(&run.plan, &outcome));
+    }
+    Ok(plan_exit_code(status))
+}
+
 /// Expand a leading `/name args` through the project command catalog.
 ///
 /// A prompt whose first token is not a discovered command is left untouched:
@@ -3133,6 +3271,8 @@ fn run_plan_live(
         cancel: Arc::new(AtomicBool::new(false)),
         dispatched: Arc::new(AtomicUsize::new(0)),
         total_steps: 0,
+        state_dir: Some(engine.state_dir().to_path_buf()),
+        journal: None,
     };
     let started = Instant::now();
     let mut turn = |prompt: &str| -> Result<NativeTurn, CliError> {

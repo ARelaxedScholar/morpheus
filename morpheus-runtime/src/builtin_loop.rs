@@ -25,8 +25,9 @@ use crate::providers::{
 };
 use crate::tools::{
     active_tools_with_extensions, enter_in_process_dispatch, in_process_dispatch_depth, tool_names,
-    toolset_granted, workspace_granted, DispatchConfig, DispatchTarget, InProcessDispatchResult,
-    ToolCall, ToolDefinition, ToolExecutor, ToolOutcome,
+    toolset_granted, workspace_granted, AgentSteerMap, DispatchConfig, DispatchEvent,
+    DispatchMonitor, DispatchTarget, InProcessDispatchResult, ToolCall, ToolDefinition,
+    ToolExecutor, ToolOutcome,
 };
 use morpheus_core::{
     FreehandMode, Grant, ModelTier, PolicyAxes, ReceiptsMode, RefusalReason, ShapedMetrics,
@@ -128,6 +129,54 @@ pub struct NoopSink;
 
 impl EventSink for NoopSink {
     fn emit(&mut self, _event: &BuiltinEvent) {}
+}
+
+/// Forwards a delegated in-process child's live events to the operator's
+/// sub-agent monitor. Tool arguments are already model output; the summary is
+/// clamped so a huge call cannot blow the monitor's memory.
+struct MonitorSink {
+    monitor: DispatchMonitor,
+    id: String,
+}
+
+impl EventSink for MonitorSink {
+    fn emit(&mut self, event: &BuiltinEvent) {
+        match event {
+            BuiltinEvent::ToolCall {
+                tool, arguments, ..
+            } => (self.monitor)(DispatchEvent::Tool {
+                id: self.id.clone(),
+                tool: tool.clone(),
+                summary: compact_monitor_summary(&arguments.to_string()),
+                is_error: None,
+            }),
+            BuiltinEvent::ToolResult {
+                tool,
+                is_error,
+                preview,
+                ..
+            } => (self.monitor)(DispatchEvent::Tool {
+                id: self.id.clone(),
+                tool: tool.clone(),
+                summary: compact_monitor_summary(preview),
+                is_error: Some(*is_error),
+            }),
+            BuiltinEvent::AssistantDelta { text, .. } => (self.monitor)(DispatchEvent::Text {
+                id: self.id.clone(),
+                text: text.clone(),
+            }),
+            _ => {}
+        }
+    }
+}
+
+fn compact_monitor_summary(raw: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    let mut out: String = raw.chars().take(MAX_CHARS).collect();
+    if raw.chars().count() > MAX_CHARS {
+        out.push('…');
+    }
+    out
 }
 
 /// A sink that records events for assertions.
@@ -774,6 +823,8 @@ impl<'a> LoopState<'a> {
             .map(|d| d.tab.clone())
             .unwrap_or_else(|| engine.tab().to_string());
         let dispatch_cancel = request.cancel.clone();
+        let dispatch_monitor = request.dispatch.as_ref().and_then(|d| d.monitor.clone());
+        let dispatch_steers = request.dispatch.as_ref().and_then(|d| d.steers.clone());
         let mut executor = ToolExecutor::new(engine.workspace(), engine.memory(), active.clone())
             .with_plugin_tools(plugins.clone())
             .with_dispatch(request.dispatch.clone())
@@ -786,6 +837,8 @@ impl<'a> LoopState<'a> {
                     delegated_task,
                     timeout_ms,
                     dispatch_cancel.clone(),
+                    dispatch_monitor.clone(),
+                    dispatch_steers.clone(),
                 )
             });
         // Discovery is not free (~10 ms of scanning on a real home), so only
@@ -1373,6 +1426,7 @@ fn execute_tool_batch(
 /// worker thread, reusing the parent's warm HTTP pool, cached MCP pool,
 /// profiles, and plugins while enforcing the child role's own verified grant,
 /// workspace boundary, ledger tab, barricade, and wall-clock timeout.
+#[allow(clippy::too_many_arguments)]
 fn run_in_process_dispatch(
     parent_engine: &MorpheusEngine,
     parent_tab: &str,
@@ -1381,6 +1435,8 @@ fn run_in_process_dispatch(
     delegated_task: &str,
     timeout_ms: u64,
     parent_cancel: Option<Arc<AtomicBool>>,
+    monitor: Option<DispatchMonitor>,
+    steers: Option<AgentSteerMap>,
 ) -> Result<InProcessDispatchResult> {
     if is_cancelled(parent_cancel.as_ref()) {
         return Err(RuntimeError::Cancelled);
@@ -1421,16 +1477,34 @@ fn run_in_process_dispatch(
     let role_owned = role_name.to_string();
     let child_cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&child_cancel);
+    let steer_mailbox = steers.as_ref().and_then(|map| {
+        let mut map = map.lock().ok()?;
+        Some(
+            map.entry(role_name.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(Vec::new())))
+                .clone(),
+        )
+    });
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name(format!("morpheus-inproc-{role_owned}"))
         .spawn(move || {
             let _depth_guard = enter_in_process_dispatch();
-            let request = BuiltinLoopRequest::new(&child_profile, ctx, grant, task_owned)
+            let mut request = BuiltinLoopRequest::new(&child_profile, ctx, grant, task_owned)
                 .with_cancel(worker_cancel);
-            let mut sink = NoopSink;
-            let outcome = run_builtin_loop(&child_engine, request, &provider, &mut sink);
+            if let Some(mailbox) = steer_mailbox {
+                request = request.with_steer(mailbox);
+            }
+            let monitor_id = role_owned.clone();
+            let mut sink: Box<dyn EventSink> = match monitor {
+                Some(monitor) => Box::new(MonitorSink {
+                    monitor,
+                    id: monitor_id,
+                }),
+                None => Box::new(NoopSink),
+            };
+            let outcome = run_builtin_loop(&child_engine, request, &provider, sink.as_mut());
             let _ = tx.send(outcome);
         })
         .map_err(|e| RuntimeError::Tool(format!("spawn in-process {role_name}: {e}")))?;
