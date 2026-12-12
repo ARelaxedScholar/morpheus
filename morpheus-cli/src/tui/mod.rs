@@ -417,6 +417,11 @@ impl PlanPane {
 #[derive(Debug, Clone)]
 enum AgentRunState {
     Pending,
+    /// A dispatch was requested. The child has not connected or produced any
+    /// text/tool event yet, so this is not evidence that it is executing.
+    Starting {
+        started: Instant,
+    },
     Running {
         started: Instant,
     },
@@ -434,6 +439,7 @@ impl AgentRunState {
     fn glyph(&self) -> &'static str {
         match self {
             Self::Pending => "○",
+            Self::Starting { .. } => "◌",
             Self::Running { .. } => "●",
             Self::Done {
                 is_error: false, ..
@@ -446,6 +452,9 @@ impl AgentRunState {
     fn label(&self) -> String {
         match self {
             Self::Pending => "pending".into(),
+            Self::Starting { started } => {
+                format!("starting · {:.1}s", started.elapsed().as_secs_f64())
+            }
             Self::Running { started, .. } => {
                 format!("running · {:.1}s", started.elapsed().as_secs_f64())
             }
@@ -465,7 +474,7 @@ impl AgentRunState {
     }
 
     fn is_running(&self) -> bool {
-        matches!(self, Self::Running { .. })
+        matches!(self, Self::Starting { .. } | Self::Running { .. })
     }
 }
 
@@ -496,8 +505,28 @@ struct AgentView {
 }
 
 impl AgentView {
+    /// Promote a not-yet-observed worker to `Running`. Only a text or tool
+    /// event calls this: it is the evidence that the child is executing.
+    fn observe_activity(&mut self) {
+        match self.state {
+            AgentRunState::Starting { started } => {
+                self.state = AgentRunState::Running { started };
+            }
+            AgentRunState::Pending => {
+                self.state = AgentRunState::Running {
+                    started: Instant::now(),
+                };
+            }
+            _ => {}
+        }
+    }
+
     fn activity(&self) -> String {
         match self.state {
+            AgentRunState::Starting { started } => format!(
+                "dispatch requested · worker startup unconfirmed · {}s elapsed",
+                started.elapsed().as_secs()
+            ),
             AgentRunState::Running { started } => match self.last_output {
                 Some(when) => format!("last text or tool event {}s ago", when.elapsed().as_secs()),
                 None if self.connected => format!(
@@ -650,6 +679,9 @@ impl AgentsPane {
             DispatchEvent::Connected { id } => {
                 if let Some(agent) = self.agents.iter_mut().find(|a| a.id == id) {
                     agent.connected = true;
+                    if let AgentRunState::Starting { started } = agent.state {
+                        agent.state = AgentRunState::Running { started };
+                    }
                 }
             }
             DispatchEvent::Started {
@@ -671,7 +703,7 @@ impl AgentsPane {
                 agent.connected = false;
                 agent.last_output = None;
                 agent.tools.clear();
-                agent.state = AgentRunState::Running {
+                agent.state = AgentRunState::Starting {
                     started: Instant::now(),
                 };
                 if first_tab {
@@ -696,6 +728,7 @@ impl AgentsPane {
                 ) {
                     return;
                 }
+                agent.observe_activity();
                 agent.last_output = Some(Instant::now());
                 match is_error {
                     None => agent.tools.push(AgentTool {
@@ -747,6 +780,7 @@ impl AgentsPane {
                 ) {
                     return;
                 }
+                agent.observe_activity();
                 agent.last_output = Some(Instant::now());
                 agent.output.push_str(&text);
                 clamp_agent_output(&mut agent.output);
@@ -791,7 +825,7 @@ impl AgentsPane {
             .to_string();
         for agent in &mut self.agents {
             match &agent.state {
-                AgentRunState::Running { started } => {
+                AgentRunState::Starting { started } | AgentRunState::Running { started } => {
                     let duration = started.elapsed().as_millis() as u64;
                     agent.state = AgentRunState::Done {
                         status: if cancelled {
@@ -22087,6 +22121,7 @@ fn draw_agents_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &Tui
             let agent = &pane.agents[index];
             let color = match &agent.state {
                 AgentRunState::Running { .. } => p.accent,
+                AgentRunState::Starting { .. } => p.warning,
                 AgentRunState::Done {
                     is_error: false, ..
                 } => p.success,
@@ -22153,6 +22188,7 @@ fn draw_agents_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &Tui
                 agent.state.label(),
                 Style::default().fg(match &agent.state {
                     AgentRunState::Running { .. } => p.accent,
+                    AgentRunState::Starting { .. } => p.warning,
                     AgentRunState::Done {
                         is_error: false, ..
                     } => p.success,
@@ -22238,6 +22274,9 @@ fn draw_agents_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &Tui
         lines.push(
             match agent.state {
                 AgentRunState::Pending => "Waiting for dispatch.",
+                AgentRunState::Starting { .. } => {
+                    "Dispatch requested. Worker startup unconfirmed."
+                }
                 AgentRunState::Running { .. } if agent.connected => {
                     "No assistant text yet. The harness may be buffering output."
                 }

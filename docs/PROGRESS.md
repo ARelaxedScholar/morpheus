@@ -156,16 +156,24 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
 
 ### ORCH-006 — Worker displayed as running before any evidence
 - priority: P0
-- status: INVESTIGATING
+- status: VERIFIED_FIXTURE
 - objective: A dispatched worker is `starting` until it connects or produces a
   text/tool event; only then is it `running`.
-- reproduction: `AgentsPane.apply(Started)` sets `AgentRunState::Running`
-  before spawn confirmation; the status column says "running" even though the
-  activity line says "worker startup unconfirmed".
-- root_cause: request-to-dispatch is conflated with execution.
-- implementation: pending.
-- tests: pending.
-- verification: pending.
+- reproduction: `AgentsPane.apply(Started)` set `AgentRunState::Running` before
+  spawn confirmation; the status column said "running" even though the activity
+  line said "worker startup unconfirmed".
+- root_cause: request-to-dispatch was conflated with execution.
+- implementation: a distinct `AgentRunState::Starting` holds the elapsed time
+  after `Started` (glyph `◌`, warning tone, "dispatch requested · worker
+  startup unconfirmed"). `Connected`, the first text chunk, or the first tool
+  event promotes it to `Running`. `finish_plan` resolves a still-starting tab
+  as failed/cancelled instead of leaving a spinner.
+- tests: `tui::tests::agent_monitor_tracks_live_events_and_marks_unrun_steps_skipped`
+  (explicit Starting→Running transitions);
+  `tui::tests::agent_monitor_keeps_a_silent_worker_starting_and_promotes_on_evidence`
+  (silent worker, text-only promotion, stop while starting).
+- verification: VERIFIED_FIXTURE (state-machine tests; TUI rendering compiles
+  with the new arm and the full CLI/TUI unit suite passes).
 
 ### ORCH-007 — Single json-fenced plan needs model repair
 - priority: P1

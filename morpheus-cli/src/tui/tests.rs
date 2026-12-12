@@ -3334,10 +3334,19 @@ fn agent_monitor_tracks_live_events_and_marks_unrun_steps_skipped() {
         model: "deepseek-chat".into(),
         task: "write the code".into(),
     });
+    assert!(
+        matches!(pane.agents[0].state, AgentRunState::Starting { .. }),
+        "a requested dispatch is not execution evidence: {:?}",
+        pane.agents[0].state
+    );
     assert!(pane.agents[0].state.is_running());
     assert_eq!(pane.agents[0].runs, 1);
-    assert!(pane.agents[0].activity().contains("waiting for worker"));
+    assert!(pane.agents[0].activity().contains("worker startup unconfirmed"));
     pane.apply(DispatchEvent::Connected { id: "s1".into() });
+    assert!(
+        matches!(pane.agents[0].state, AgentRunState::Running { .. }),
+        "a connected worker may be reported as running"
+    );
     assert!(pane.agents[0].activity().contains("worker connected"));
 
     pane.apply(DispatchEvent::Tool {
@@ -3396,4 +3405,60 @@ fn agent_monitor_tracks_live_events_and_marks_unrun_steps_skipped() {
         pane.agents[1].state,
         AgentRunState::Skipped { .. }
     ));
+}
+
+#[test]
+fn agent_monitor_keeps_a_silent_worker_starting_and_promotes_on_evidence() {
+    let plan = test_plan();
+    let mut pane = AgentsPane::default();
+    pane.load_plan(&plan);
+    pane.apply(DispatchEvent::Started {
+        id: "s1".into(),
+        role: "implementer".into(),
+        harness: "codex".into(),
+        model: "gpt".into(),
+        task: "think".into(),
+    });
+    // A silent worker has produced no evidence: it must stay "starting", never
+    // "running", no matter how long the dispatch request has been pending.
+    assert!(matches!(
+        pane.agents[0].state,
+        AgentRunState::Starting { .. }
+    ));
+    assert!(pane.agents[0].activity().contains("startup unconfirmed"));
+
+    // The first text event is evidence even if no Connected event arrived.
+    pane.apply(DispatchEvent::Text {
+        id: "s1".into(),
+        text: "hello".into(),
+    });
+    assert!(matches!(
+        pane.agents[0].state,
+        AgentRunState::Running { .. }
+    ));
+    assert_eq!(pane.agents[0].output, "hello");
+
+    // A plan that stops while the child is still starting resolves the tab
+    // honestly instead of leaving a permanent spinner.
+    pane.apply(DispatchEvent::Started {
+        id: "s2".into(),
+        role: "reviewer".into(),
+        harness: "codex".into(),
+        model: "gpt".into(),
+        task: "review".into(),
+    });
+    let outcome = PlanOutcome {
+        goal: plan.goal.clone(),
+        steps: Vec::new(),
+        rounds: 0,
+        repairs: 0,
+        verdict: None,
+        stopped: Some("step s2 failed".into()),
+    };
+    pane.finish_plan(&outcome, false);
+    assert!(matches!(
+        pane.agents[1].state,
+        AgentRunState::Done { is_error: true, .. }
+    ));
+    assert!(pane.agents[1].state.label().contains("step s2 failed"));
 }
