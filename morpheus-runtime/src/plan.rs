@@ -309,9 +309,11 @@ fn fenced_blocks(text: &str) -> Vec<FencedBlock> {
 
 /// Find and parse exactly one `morpheus-plan` fenced block.
 ///
-/// Prose outside the fence is ignored. Unmarked plan JSON requests repair,
-/// more than one is malformed, and a body that is not one strict JSON
-/// `TeamPlan` is malformed.
+/// Prose outside the fence is ignored. A reply that is *only* one complete
+/// `json`/unmarked fence (or only bare JSON) is normalized to the same plan
+/// without spending a model repair turn. Prose-wrapped plan JSON, multiple
+/// plan-shaped objects, and raw quoted JSON still request repair; none of them
+/// is ever executed automatically.
 pub fn extract_plan(text: &str) -> PlanParse {
     let blocks = fenced_blocks(text);
     let mut plans = blocks
@@ -319,41 +321,122 @@ pub fn extract_plan(text: &str) -> PlanParse {
         .filter(|block| block.info.eq_ignore_ascii_case("morpheus-plan"));
     match (plans.next(), plans.next()) {
         (None, _) => {
-            // Never execute unmarked examples. A standalone plan-shaped answer
-            // should enter the bounded repair path instead of ending the turn.
             let raw = text.trim();
-            let candidate = match blocks.as_slice() {
-                [block]
-                    if (block.info.is_empty() || block.info.eq_ignore_ascii_case("json"))
-                        && opening_fence(raw).is_some() =>
-                {
-                    block.body.trim()
+            // A single fence that is the entire reply is transport-equivalent
+            // to `morpheus-plan`: normalize it deterministically. Anything
+            // outside the fence means the model wrote prose too, which stays on
+            // the repair path so an example can never be executed by accident.
+            if let [block] = blocks.as_slice() {
+                let is_json_fence = block.info.is_empty()
+                    || block.info.eq_ignore_ascii_case("json");
+                if is_json_fence && whole_reply_is_one_fence(raw) {
+                    return parse_plan_body(&block.body);
                 }
-                [] => raw,
-                _ => return PlanParse::Absent,
-            };
-            if candidate.starts_with('{')
-                && candidate.contains("\"goal\"")
-                && candidate.contains("\"steps\"")
-                && barricade::parse_structured(candidate)
-                    .is_some_and(|v| v.get("goal").is_some() && v.get("steps").is_some())
-            {
-                PlanParse::Malformed("missing morpheus-plan fence around plan JSON".into())
-            } else {
-                PlanParse::Absent
+            }
+            if blocks.is_empty() {
+                if raw.starts_with('{') {
+                    if let Ok(plan) = serde_json::from_str::<TeamPlan>(raw) {
+                        return PlanParse::Found(plan);
+                    }
+                }
+            }
+            // Never execute unmarked examples. A plan-shaped object anywhere
+            // else enters the bounded repair path instead of ending the turn.
+            let mut candidates = blocks
+                .iter()
+                .filter(|block| {
+                    (block.info.is_empty() || block.info.eq_ignore_ascii_case("json"))
+                        && plan_shaped_json(&block.body)
+                })
+                .count();
+            if candidates == 0 && contains_plan_shaped_object(raw) {
+                candidates = 1;
+            }
+            match candidates {
+                0 => PlanParse::Absent,
+                1 => PlanParse::Malformed(
+                    "missing morpheus-plan fence around plan JSON".to_string(),
+                ),
+                _ => PlanParse::Malformed("multiple plan-shaped blocks".to_string()),
             }
         }
-        (Some(block), None) => match serde_json::from_str::<TeamPlan>(&block.body) {
-            Ok(plan) => PlanParse::Found(plan),
-            Err(error) if error.is_syntax() || error.is_eof() => PlanParse::Malformed(format!(
-                "plan block is not valid JSON at line {}, column {}",
-                error.line(),
-                error.column()
-            )),
-            Err(error) => PlanParse::Malformed(short_json_error(&error)),
-        },
+        (Some(block), None) => parse_plan_body(&block.body),
         _ => PlanParse::Malformed("multiple morpheus-plan blocks".to_string()),
     }
+}
+
+fn parse_plan_body(body: &str) -> PlanParse {
+    match serde_json::from_str::<TeamPlan>(body) {
+        Ok(plan) => PlanParse::Found(plan),
+        Err(error) if error.is_syntax() || error.is_eof() => PlanParse::Malformed(format!(
+            "plan block is not valid JSON at line {}, column {}",
+            error.line(),
+            error.column()
+        )),
+        Err(error) => PlanParse::Malformed(short_json_error(&error)),
+    }
+}
+
+/// True when the opening fence is the first non-empty line and the closing
+/// fence is the last one, i.e. the reply carries no prose outside the fence.
+fn whole_reply_is_one_fence(text: &str) -> bool {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let Some((fence, run)) = opening_fence(first) else {
+        return false;
+    };
+    let info: String = first
+        .trim_start()
+        .chars()
+        .skip(run)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !info.is_empty() && !info.eq_ignore_ascii_case("json") {
+        return false;
+    }
+    let Some(last) = text.lines().filter(|line| !line.trim().is_empty()).last() else {
+        return false;
+    };
+    closing_fence(last, fence, run)
+}
+
+/// A JSON object that *looks* like a plan (has `goal` and `steps`) even if it
+/// does not deserialize as `TeamPlan`. Used only to choose repair over a
+/// silent direct answer.
+fn plan_shaped_json(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with('{')
+        && barricade::parse_structured(trimmed)
+            .is_some_and(|value| value.get("goal").is_some() && value.get("steps").is_some())
+}
+
+/// Scan prose for a plan-shaped JSON object. This is a repair signal, never an
+/// execution path: embedded JSON is exactly what an assistant message or a
+/// quoted example looks like, so it must not be executed automatically.
+fn contains_plan_shaped_object(text: &str) -> bool {
+    let mut offset = 0;
+    while offset < text.len() {
+        let Some(relative) = text[offset..].find('{') else {
+            break;
+        };
+        let start = offset + relative;
+        let mut stream =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+        match stream.next() {
+            Some(Ok(value)) => {
+                if value.get("goal").is_some() && value.get("steps").is_some() {
+                    return true;
+                }
+                let consumed = stream.byte_offset();
+                offset = if consumed > 0 { start + consumed } else { start + 1 };
+            }
+            _ => offset = start + 1,
+        }
+    }
+    false
 }
 
 /// Remove every `morpheus-plan` fenced block from text, leaving prose and
@@ -2641,12 +2724,45 @@ mod tests {
     }
 
     #[test]
-    fn unmarked_plans_request_repair_without_execution() {
-        let raw = r#"{"goal":"g","steps":[]}"#;
-        for candidate in [raw.to_owned(), format!("```json\n{raw}\n```")] {
-            assert!(matches!(parse(&candidate), PlanParse::Malformed(_)));
+    fn a_single_complete_unmarked_plan_is_normalized_but_examples_repair() {
+        let plan = r#"{"goal":"g","steps":[{"id":"s1","role":"implementer","task":"t"}]}"#;
+        // A whole-reply json fence or bare JSON is transport-equivalent to
+        // `morpheus-plan`; normalization must not spend a model repair turn.
+        for candidate in [
+            plan.to_owned(),
+            format!("```json\n{plan}\n```"),
+            format!("```\n{plan}\n```"),
+            format!("~~~JSON\n{plan}\n~~~"),
+        ] {
+            match parse(&candidate) {
+                PlanParse::Found(plan) => assert_eq!(plan.steps.len(), 1),
+                other => panic!("expected Found for {candidate:?}, got {other:?}"),
+            }
         }
+
+        // Prose around the same plan is not executed automatically: it enters
+        // the repair path so a quoted example can never run.
+        for candidate in [
+            format!("Here is the plan:\n```json\n{plan}\n```"),
+            format!("Plan: {plan}"),
+            format!("```json\n{plan}\n```\nThanks!"),
+        ] {
+            match parse(&candidate) {
+                PlanParse::Malformed(message) => {
+                    assert!(message.contains("morpheus-plan"), "{message}")
+                }
+                other => panic!("expected Malformed for {candidate:?}, got {other:?}"),
+            }
+        }
+
+        // Two plan-shaped blocks are ambiguous.
+        match parse(&format!("```json\n{plan}\n```\n```json\n{plan}\n```")) {
+            PlanParse::Malformed(message) => assert!(message.contains("multiple"), "{message}"),
+            other => panic!("expected multiple-plan Malformed, got {other:?}"),
+        }
+
         assert_eq!(parse(r#"{"steps":[]}"#), PlanParse::Absent);
+        assert_eq!(parse("no plan here"), PlanParse::Absent);
     }
 
     #[test]

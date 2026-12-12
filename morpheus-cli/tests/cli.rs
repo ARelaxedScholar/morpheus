@@ -3977,6 +3977,75 @@ fn claude_orchestrator_resolves_default_axes_but_explicit_handle_receipts_refuse
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn json_fenced_plan_executes_without_a_repair_turn() {
+    let dir = temp_dir("json-fenced-plan");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n\
+         reviewer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n",
+    )
+    .unwrap();
+
+    let plan = serde_json::json!({
+        "goal": "ship it",
+        "steps": [
+            {"id": "s1", "role": "implementer", "task": "do it"},
+            {"id": "s2", "role": "reviewer", "task": "check it", "depends_on": ["s1"]}
+        ]
+    })
+    .to_string();
+    let json_fenced = format!("```json\n{plan}\n```");
+
+    let bin = temp_dir("json-fenced-plan-bin");
+    let plan_calls = bin.join("plan-calls");
+    write_fake_harness(
+        &bin,
+        "reasonix",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"previous reply could not be executed\"*) exit 3 ;;\n\
+               *\"MORPHEUS PLAN PROTOCOL\"*)\n\
+                 n=$(cat '{calls}' 2>/dev/null || echo 0); echo $((n+1)) > '{calls}'\n\
+                 cat <<'JSON'\n{plan_env}\nJSON\n\
+                 ;;\n\
+               *\"MORPHEUS PLAN RESULT\"*) cat <<'JSON'\n{synth}\nJSON\n;;\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*) cat <<'JSON'\n{impl}\nJSON\n;;\n\
+               *\"[MORPHEUS REVIEWER]\"*) cat <<'JSON'\n{rev}\nJSON\n;;\n\
+               *) printf '%s' '{{\"status\":\"failed\",\"output\":\"unexpected\"}}'; exit 1 ;;\n\
+             esac\n",
+            calls = plan_calls.display(),
+            plan_env = harness_envelope(&json_fenced),
+            synth = harness_envelope("Synthesis: done."),
+            impl = harness_envelope("implemented"),
+            rev = harness_envelope("{\"verdict\":\"PASS\",\"findings\":[]}")
+        ),
+    );
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["plan"]["status"], "pass", "{value}");
+    assert_eq!(value["plan"]["repairs"], 0, "{value}");
+    assert_eq!(
+        std::fs::read_to_string(&plan_calls).unwrap().trim(),
+        "1",
+        "a single whole-reply json fence must not spend a repair turn: {value}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
 
 
 

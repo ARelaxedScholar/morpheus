@@ -177,16 +177,25 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
 
 ### ORCH-007 — Single json-fenced plan needs model repair
 - priority: P1
-- status: INVESTIGATING
+- status: VERIFIED_FIXTURE
 - objective: One complete, valid plan object in a `json` (or bare) fence is
   executed deterministically; prose examples, multiple plans, and raw quoted
   JSON still require repair.
-- reproduction: planner replies with ```json {goal,steps}```; the turn spends
-  two repair rounds and then degrades to a direct answer.
-- root_cause: only `morpheus-plan` fences are accepted.
-- implementation: pending.
-- tests: pending.
-- verification: pending.
+- reproduction: a planner replied with ```json {goal,steps}```; the turn spent
+  two repair rounds and then degraded to a direct answer.
+- root_cause: only `morpheus-plan` fences were accepted.
+- implementation: `extract_plan` normalizes a reply that is *only* one
+  `json`/unmarked fence or only bare JSON into the same `TeamPlan` without a
+  model turn. A plan-shaped object with prose around it, or embedded in an
+  assistant message, now enters the bounded repair path (instead of being
+  treated as a direct answer); two plan-shaped blocks are reported as
+  ambiguous. Nothing outside the whole-reply case is executed automatically.
+- tests: `plan::tests::a_single_complete_unmarked_plan_is_normalized_but_examples_repair`;
+  `cli::json_fenced_plan_executes_without_a_repair_turn` (compiled binary;
+  asserts exactly one planner call and `repairs=0`).
+- verification: VERIFIED_FIXTURE.
+- remaining_limitations: native structured-output/tool-based plans are not yet
+  transported by any adapter; they still travel as assistant text.
 
 ### ORCH-008 — Native CLI targets refuse the role profile's axes
 - priority: P0
