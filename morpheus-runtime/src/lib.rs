@@ -135,11 +135,13 @@ pub use providers::{
 pub use secrets::{has_key, SecretStore};
 pub use sessions::{
     append_morpheus_transcript_turn, append_morpheus_transcript_turn_rich,
-    discover_resumable_sessions, discover_resumable_sessions_streaming,
-    discover_resumable_sessions_streaming_with_cache, extract_conversation_preview,
-    extract_conversation_replay, extract_verbatim_intent, morpheus_transcript_path,
-    resume_foreign_session, ConversationPreview, ConversationReplay, PreviewMessage, PreviewRole,
-    ReplayToolCall, ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
+    discover_resumable_sessions_streaming, discover_resumable_sessions_streaming_with_cache,
+    extract_conversation_preview, extract_conversation_replay, extract_verbatim_intent,
+    morpheus_transcript_path, resolve_resumable_session, resume_foreign_session,
+    search_resumable_sessions, search_session_content, session_metadata_matches,
+    session_search_text, ContentSearch, ConversationPreview, ConversationReplay, PreviewMessage,
+    PreviewRole, ReplayToolCall, ResumableSession, SessionResolution, SessionSearchQuery,
+    SessionSearchReport, SessionSearchStop, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
 pub use skills::{Skill, SkillRegistry};
 pub use team::{

@@ -5096,13 +5096,10 @@ struct HarnessStatus {
 fn cmd_sessions(app: &App, action: Option<crate::cli::SessionsCmd>) -> Result<i32, CliError> {
     use crate::cli::SessionsCmd;
     let host = crate::host_name();
-    let discovered = morpheus_runtime::discover_resumable_sessions(
-        &crate::tui::resolve_cli_profile_state_dir(&app.dir).1,
-        &host,
-    );
+    let (_, state_dir) = crate::tui::resolve_cli_profile_state_dir(&app.dir);
 
     match action {
-        None => cmd_sessions_search(app, &discovered, None, false, None, 50),
+        None => cmd_sessions_search(app, &state_dir, &host, None, false, None, 50),
         Some(SessionsCmd::Search {
             query,
             include_children,
@@ -5110,14 +5107,15 @@ fn cmd_sessions(app: &App, action: Option<crate::cli::SessionsCmd>) -> Result<i3
             limit,
         }) => cmd_sessions_search(
             app,
-            &discovered,
+            &state_dir,
+            &host,
             query.as_deref(),
             include_children,
             harness.as_deref(),
             limit,
         ),
         Some(SessionsCmd::Inspect { id, limit }) => {
-            cmd_sessions_inspect(app, &discovered, &id, limit)
+            cmd_sessions_inspect(app, &state_dir, &host, &id, limit)
         }
     }
 }
@@ -5138,68 +5136,49 @@ fn session_json(session: &morpheus_runtime::ResumableSession) -> Value {
 
 fn cmd_sessions_search(
     app: &App,
-    discovered: &[morpheus_runtime::ResumableSession],
+    state_dir: &Path,
+    host: &str,
     query: Option<&str>,
     include_children: bool,
     harness: Option<&str>,
     limit: usize,
 ) -> Result<i32, CliError> {
-    let needle = query
-        .map(str::trim)
-        .filter(|q| !q.is_empty())
-        .map(str::to_ascii_lowercase);
-    let harness_filter = harness
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(str::to_ascii_lowercase);
-
-    let mut matches: Vec<&morpheus_runtime::ResumableSession> = Vec::new();
-    for session in discovered {
-        if !include_children && session.is_child {
-            continue;
-        }
-        if let Some(ref h) = harness_filter {
-            if session.source.prefix().to_ascii_lowercase() != *h {
-                continue;
-            }
-        }
-        if let Some(ref q) = needle {
-            let meta_hit = session.id.to_ascii_lowercase().contains(q)
-                || session.title.to_ascii_lowercase().contains(q)
-                || session.excerpt.to_ascii_lowercase().contains(q)
-                || session.full_label().to_ascii_lowercase().contains(q);
-            let body_hit = if meta_hit {
-                true
-            } else {
-                morpheus_runtime::sessions::session_contains(&session.search_path(), q, 256 * 1024)
-            };
-            if !body_hit {
-                continue;
-            }
-        }
-        matches.push(session);
-        if matches.len() >= limit {
-            break;
-        }
-    }
+    let filter = morpheus_runtime::SessionSearchQuery {
+        text: query.map(str::to_string),
+        include_children,
+        harness: harness.map(str::to_string),
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    // The result limit is enforced inside the runtime walk, after child,
+    // harness and content filtering. It is never a cap on discovery.
+    let report =
+        morpheus_runtime::search_resumable_sessions(state_dir, host, &filter, limit, &cancel);
 
     if app.json {
-        let items: Vec<Value> = matches.iter().map(|s| session_json(s)).collect();
+        let items: Vec<Value> = report.sessions.iter().map(session_json).collect();
         let payload = json!({
             "schema": "morpheus-sessions/v1",
             "total": items.len(),
             "include_children": include_children,
+            "scanned": report.scanned,
+            "complete": report.complete(),
+            "truncated": !report.complete(),
+            "stop_reason": report.stop_reason(),
+            "read_errors": report.read_errors,
             "sessions": items,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(0);
     }
 
-    if matches.is_empty() {
-        println!("no matching sessions");
+    if report.sessions.is_empty() {
+        match report.stop_reason() {
+            Some(reason) => println!("no matching sessions (search incomplete: {reason})"),
+            None => println!("no matching sessions"),
+        }
         return Ok(0);
     }
-    for session in matches {
+    for session in &report.sessions {
         println!(
             "{:<24} {:>4}t  {}",
             session.full_label(),
@@ -5207,41 +5186,41 @@ fn cmd_sessions_search(
             session.title
         );
     }
+    if let Some(reason) = report.stop_reason() {
+        println!(
+            "search incomplete after {} sessions ({reason}); more matches may exist",
+            report.scanned
+        );
+    }
     Ok(0)
 }
 
 fn cmd_sessions_inspect(
     app: &App,
-    discovered: &[morpheus_runtime::ResumableSession],
+    state_dir: &Path,
+    host: &str,
     id: &str,
     limit: usize,
 ) -> Result<i32, CliError> {
     let target = id.trim();
-    let exact: Vec<&morpheus_runtime::ResumableSession> = discovered
-        .iter()
-        .filter(|s| s.id == target || s.full_label() == target)
-        .collect();
-    let chosen = if exact.len() == 1 {
-        exact[0]
-    } else if exact.len() > 1 {
-        return Err(CliError::Message(format!(
-            "ambiguous session `{target}` ({} exact matches)",
-            exact.len()
-        )));
-    } else {
-        let prefix: Vec<&morpheus_runtime::ResumableSession> = discovered
-            .iter()
-            .filter(|s| s.id.starts_with(target) || s.full_label().starts_with(target))
-            .collect();
-        match prefix.as_slice() {
-            [one] => *one,
-            [] => return Err(CliError::Message(format!("session `{target}` not found"))),
-            many => {
-                return Err(CliError::Message(format!(
-                    "ambiguous session prefix `{target}` ({} matches)",
-                    many.len()
-                )))
-            }
+    let chosen = match morpheus_runtime::resolve_resumable_session(state_dir, host, target) {
+        morpheus_runtime::SessionResolution::Found(session) => session,
+        morpheus_runtime::SessionResolution::NotFound => {
+            return Err(CliError::Message(format!("session `{target}` not found")))
+        }
+        morpheus_runtime::SessionResolution::Ambiguous { matches, exact } => {
+            let message = if exact {
+                format!("ambiguous session `{target}` ({matches} exact matches)")
+            } else {
+                format!("ambiguous session prefix `{target}` ({matches} matches)")
+            };
+            return Err(CliError::Message(message));
+        }
+        morpheus_runtime::SessionResolution::Unreadable(path) => {
+            return Err(CliError::Message(format!(
+                "session `{target}` matched {} but could not be read",
+                display_path(path)
+            )))
         }
     };
 
@@ -5255,7 +5234,7 @@ fn cmd_sessions_inspect(
     if app.json {
         let payload = json!({
             "schema": "morpheus-session-inspect/v1",
-            "session": session_json(chosen),
+            "session": session_json(&chosen),
             "total_messages": preview.total_messages,
             "truncated": preview.truncated,
             "messages": preview.messages,

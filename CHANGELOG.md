@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Session retrieval no longer stops at 200 collected sessions.** The CLI used
+  a recency-ordered collection cap before child/harness/content filtering, so
+  an older primary conversation behind 200+ newer sidechains disappeared from
+  both `sessions search` and `sessions inspect`. Discovery now streams
+  semantically filtered candidates and applies the `--limit` only after
+  filtering. Exact id/full-label resolution walks the whole metadata index, so
+  recency cannot hide a session.
+- **CLI content search covers the whole session body.** The previous 256 KiB
+  prefix read missed text in the middle and end of a large conversation. The
+  reusable runtime search (`search_session_content`) streams the file in fixed
+  chunks with needle overlap, polls a cancellation flag, and returns
+  `matched/scanned_bytes/complete/cancelled/read_error`. The CLI and TUI both
+  call it.
+- **Search completeness is explicit.** `sessions search --json` now emits
+  `scanned`, `complete`, `truncated`, `stop_reason` and `read_errors`; human
+  output prints the same warning. The TUI picker shows `partial search` when a
+  body scan could not read a candidate.
+- **Excerpts keep the newest turn.** Reverse scanning now walks complete JSONL
+  records instead of discarding a split 16 KiB tail; a newest user message
+  larger than the excerpt budget contributes its ending, and older turns are
+  prepended only while room remains. Excerpt scanning is bounded to 1 MiB of
+  trailing records so a multi-hundred-MiB journal cannot slow discovery; full
+  content search remains uncapped.
+
+### Verification
+
+- `fault_matrix::ten_thousand_newer_sidechains_never_hide_the_oldest_primary_session`
+  drives the compiled binary over 10,001 sessions and resolves the oldest
+  primary by id and content.
+- `fault_matrix::content_search_spans_the_whole_large_session_and_excerpt_keeps_the_latest_message`
+  and `fault_matrix::result_limits_apply_after_filtering_and_incomplete_searches_say_so`
+  cover the 850 KiB body, the latest-message excerpt and explicit incompleteness.
+- Runtime tests cover chunk-boundary matches, cancellation, oversized records,
+  and limit-after-filter reports. Release measurements are recorded in
+  `docs/PERFORMANCE.md` (10,001 candidates: 20 ms inspect / 20 ms filtered
+  search without a huge body; 220 ms and ~10.5 MiB peak when streaming a
+  128 MiB body).
+
 ## 0.2.0-beta.3 — 2026-12-12
 
 ### Added

@@ -78,6 +78,9 @@ acceptance adds evidence that the Phase One table could not provide:
 | Startup / responsiveness | `startup::the_pane_reaches_an_interactive_frame...` |
 | Conversation persistence + content search | `conversation::a_conversation_survives_exit...` |
 | Session scale / child separation | `session_discovery::...` (2,000 primaries + 300 children) |
+| Session retrieval at 10k / exact id | `fault_matrix::ten_thousand_newer_sidechains...` (10,000 newer sidechains + oldest primary) |
+| Large-content search / latest-message excerpt | `fault_matrix::content_search_spans_the_whole_large_session...` (850 KiB, middle/end + latest message) |
+| Limit after filtering / explicit incompleteness | `fault_matrix::result_limits_apply_after_filtering...` |
 | Plan card → accept → subprocesses | `tui_plan::...` |
 | Live monitor + steering | `sub_agent_monitor::...` |
 | Cancellation / cleanup | `cancel_cleanup::...` |

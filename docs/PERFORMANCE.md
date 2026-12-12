@@ -88,6 +88,43 @@ before the first frame, so a naive PTY measurement reports a fake 2 s startup
 regression. The harness now behaves like a terminal; the number above is the
 render time, not the probe timeout.
 
+## Ten-thousand-session retrieval and unbounded content search (release)
+
+Measured 2026-12-12 against `target/release/morpheus` after the beta.3 session
+retrieval fix. The fixture is one Claude primary conversation behind **10,000
+newer Claude sidechains** (`projects/bulk/subagents/*.jsonl`), one ~850 KiB
+conversation whose unique markers sit at the opening, middle and end, and one
+128 MiB single-record conversation with a marker at its end. All sessions live
+under an isolated `HOME`/XDG store.
+
+| Metric | Value | Reference budget | State |
+|---|---:|---:|---|
+| `sessions inspect` oldest primary by exact id (10,001 candidates) | 20 ms | ≤ 1,000 ms | pass |
+| `sessions search` title/excerpt over 10,001 candidates + 128 MiB file | 220 ms | ≤ 3,000 ms | pass |
+| `sessions search` over 10,001 candidates without the 128 MiB file | 20 ms | ≤ 500 ms | pass |
+| `sessions search` marker in the middle of the 850 KiB file | 20 ms | ≤ 500 ms | pass |
+| Peak RSS, inspect / search (incl. 128 MiB file) | 9.2 / 10.5 MiB | ≤ 150 MiB | pass |
+| `read` syscalls, search incl. 128 MiB file | 2,237 | — | reference |
+| `statx` calls, 10,001-candidate walk | 10,008 | — | reference |
+| `openat` calls, search after filtering | 31 | — | reference |
+| `getdents64` calls | 11 | — | reference |
+
+The 10,001-candidate walk costs ~20 ms when no huge body must be scanned; the
+remaining ~200 ms is a full 128 MiB content scan. The walk issues one `statx`
+per candidate but opens only the candidate bodies that survive child/harness
+filtering and metadata misses (3 bodies here), so a store full of sidechains
+does not turn into thousands of file opens. Peak RSS stays within ~10.5 MiB
+while streaming the 128 MiB file: search uses fixed 64 KiB chunks with needle
+overlap, and excerpt scanning reads at most 256 KiB of trailing records through
+one ring buffer.
+
+The excerpt marker in the final user turn of the 850 KiB file is retained, and
+the 128 MiB body marker is found by the uncapped streaming search (the excerpt
+itself stays intentionally bounded). Search reports `complete`, `scanned`,
+`read_errors` and `stop_reason` so a limited or unreadable walk never claims a
+complete answer. Full discovery over the operator's real 4,815-session store
+takes 0.81 s release / 5.4 s debug with ~34 MiB peak RSS.
+
 ## Still unmeasured
 
 - Live provider latency (network) and live harness token accounting. The mock
@@ -95,8 +132,6 @@ render time, not the probe timeout.
 - Idle CPU under long soak (hours).
 - Rendering a conversation with thousands of *tool calls* (3,000 plain turns
   are covered).
-- Ten thousand sessions (2,300 are covered; the cost per session is bounded
-  and linear by construction, but not yet measured at 10k).
 - Token overhead for every role/harness combination; the table records the
   free/built-in role only.
 

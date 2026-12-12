@@ -49,9 +49,11 @@
       "live": false,
       "tests": [
         "tests/conversation.rs::a_conversation_survives_exit_and_is_found_by_its_content",
-        "tests/session_discovery.rs::thousands_of_conversations_keep_children_out_of_the_default_listing"
+        "tests/session_discovery.rs::thousands_of_conversations_keep_children_out_of_the_default_listing",
+        "tests/fault_matrix.rs::content_search_spans_the_whole_large_session_and_excerpt_keeps_the_latest_message",
+        "tests/fault_matrix.rs::result_limits_apply_after_filtering_and_incomplete_searches_say_so"
       ],
-      "limitations": "Deep search is bounded per file; results are excerpts, not full-text index ranking."
+      "limitations": "Deep search streams the whole session body with caller cancellation and fixed-size chunks; there is no per-file byte ceiling. A limited or unreadable walk reports `complete:false` plus a stop reason instead of claiming completeness. Excerpts are bounded display text, not a ranked full-text index, but they retain the newest turn (ending included when that turn exceeds the excerpt budget)."
     },
     {
       "id": "CAP-05",
@@ -59,12 +61,15 @@
       "status": "verified_fixture",
       "live": false,
       "tests": [
-        "tests/session_discovery.rs::thousands_of_conversations_keep_children_out_of_the_default_listing"
+        "tests/session_discovery.rs::thousands_of_conversations_keep_children_out_of_the_default_listing",
+        "tests/fault_matrix.rs::ten_thousand_newer_sidechains_never_hide_the_oldest_primary_session",
+        "tests/fault_matrix.rs::result_limits_apply_after_filtering_and_incomplete_searches_say_so"
       ],
       "runtime_tests": [
-        "morpheus-runtime/src/sessions.rs::thousands_of_primaries_and_hundreds_of_children_stay_separated_and_searchable"
+        "morpheus-runtime/src/sessions.rs::thousands_of_primaries_and_hundreds_of_children_stay_separated_and_searchable",
+        "morpheus-runtime/src/sessions.rs::exact_resolution_and_search_ignore_recency_and_report_limits"
       ],
-      "limitations": "Legacy children are classified by tab-name heuristic; explicit lineage metadata is used when present."
+      "limitations": "Legacy children are classified by tab-name heuristic; explicit lineage metadata is used when present. Child filtering happens before the result limit, including a path/name fast path that avoids opening known sidechains."
     },
     {
       "id": "CAP-06",
@@ -229,9 +234,12 @@
         "tests/fault_matrix.rs::partial_utf8_and_binary_garbage_from_external_harness_never_panics",
         "tests/fault_matrix.rs::excessive_worker_output_is_bounded_and_does_not_hang_or_panic",
         "tests/fault_matrix.rs::concurrent_ledger_writes_from_parallel_processes_never_corrupt_the_chain",
-        "tests/fault_matrix.rs::worker_crash_mid_plan_reports_failure_and_never_claims_pass"
+        "tests/fault_matrix.rs::worker_crash_mid_plan_reports_failure_and_never_claims_pass",
+        "tests/fault_matrix.rs::ten_thousand_newer_sidechains_never_hide_the_oldest_primary_session",
+        "tests/fault_matrix.rs::content_search_spans_the_whole_large_session_and_excerpt_keeps_the_latest_message",
+        "tests/fault_matrix.rs::result_limits_apply_after_filtering_and_incomplete_searches_say_so"
       ],
-      "limitations": "Exercises deterministic local HTTP/subprocess faults against the compiled binary; long-running soak and real network/disk-full faults remain open."
+      "limitations": "Exercises deterministic local HTTP/subprocess and session-store faults against the compiled binary; long-running soak and real network/disk-full faults remain open."
     }
   ]
 }

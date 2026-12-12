@@ -19,11 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-
-/// At most this many sessions are returned by the convenience
-/// [`discover_resumable_sessions`] wrapper. The streaming variant has no cap,
-/// so every session is reachable as the user scrolls.
-const COLLECTED_SESSION_LIMIT: usize = 200;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How many bytes of parsed session records are inspected when building a
 /// picker row. Titles come from the head of the file, never from a full read.
@@ -40,8 +36,18 @@ const HEAD_MAX_RECORD_BYTES: u64 = 8 * 1024;
 /// pathological file cannot stall discovery.
 const HEAD_MAX_RAW_BYTES: u64 = 1024 * 1024;
 
-/// Bytes read from the end of a session to build the searchable excerpt.
-const TAIL_PREVIEW_BYTES: u64 = 16 * 1024;
+/// Chunk size used when reading a session file backwards for its excerpt.
+const EXCERPT_CHUNK_BYTES: usize = 8 * 1024;
+
+/// How far back the excerpt scanner reads. Excerpts are display/search hints,
+/// not retrieval: a bounded tail keeps discovery fast on multi-hundred-MiB
+/// journals while still covering a large newest message and its neighbours.
+/// Full-content search is separate and uncapped.
+const MAX_EXCERPT_SCAN_BYTES: u64 = 256 * 1024;
+
+/// Chunk size used by full-content streaming search. Memory stays at one
+/// chunk plus the overlap needed to match a needle across a chunk boundary.
+const SEARCH_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Longest searchable excerpt kept per session row.
 const MAX_EXCERPT_CHARS: usize = 400;
@@ -255,7 +261,9 @@ fn transcript_for_log(path: &Path) -> Option<PathBuf> {
 impl ResumableSession {
     pub fn search_path(&self) -> PathBuf {
         if self.source == SessionSource::MorpheusTab {
-            if let Some(path) = transcript_for_log(&self.path) {
+            // Prefer the visual transcript when it exists; otherwise the
+            // ledger itself is still searchable content for this tab.
+            if let Some(path) = transcript_for_log(&self.path).filter(|path| path.is_file()) {
                 return path;
             }
         }
@@ -268,19 +276,242 @@ impl ResumableSession {
     }
 }
 
-/// Discover resume-able sessions in a Morpheus workspace and in the foreign
-/// harness stores under the current user's home directory.
+/// Semantic filter applied before a result limit is enforced.
+#[derive(Debug, Clone, Default)]
+pub struct SessionSearchQuery {
+    /// Case-insensitive text matched against label, title, excerpt and the
+    /// session body. `None` or blank returns every semantically eligible row.
+    pub text: Option<String>,
+    /// Keep delegated child sessions in the result set.
+    pub include_children: bool,
+    /// Restrict to one harness prefix (`morpheus`, `claude`, `codex`, ...).
+    pub harness: Option<String>,
+}
+
+/// Why a session walk stopped before exhausting every candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSearchStop {
+    /// The requested result limit was reached with candidates still unseen.
+    Limit,
+    /// A caller-supplied cancellation flag was set.
+    Cancelled,
+}
+
+impl SessionSearchStop {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Limit => "limit",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Outcome of a semantic session search.
 ///
-/// This is the collecting form of
-/// [`discover_resumable_sessions_streaming`], capped at
-/// [`COLLECTED_SESSION_LIMIT`] sessions, newest first.
-pub fn discover_resumable_sessions(workspace_dir: &Path, host: &str) -> Vec<ResumableSession> {
-    let mut sessions = Vec::new();
-    discover_resumable_sessions_streaming(workspace_dir, host, |session| {
-        sessions.push(session);
-        sessions.len() < COLLECTED_SESSION_LIMIT
-    });
-    sessions
+/// `sessions` is always ordered newest first. A caller must treat
+/// [`SessionSearchReport::complete`] as the authority: a limited result set or
+/// an unreadable candidate means unseen matches may exist.
+#[derive(Debug, Clone, Default)]
+pub struct SessionSearchReport {
+    pub sessions: Vec<ResumableSession>,
+    /// Candidates examined (including rows rejected by a filter).
+    pub scanned: usize,
+    pub stop: Option<SessionSearchStop>,
+    /// Candidate files that existed in the index but could not be read.
+    pub read_errors: usize,
+}
+
+impl SessionSearchReport {
+    /// True only when every candidate was examined without an unreadable file.
+    pub fn complete(&self) -> bool {
+        self.stop.is_none() && self.read_errors == 0
+    }
+
+    /// Machine-readable reason when [`Self::complete`] is false.
+    pub fn stop_reason(&self) -> Option<&'static str> {
+        self.stop
+            .map(SessionSearchStop::as_str)
+            .or_else(|| (self.read_errors > 0).then_some("read_error"))
+    }
+}
+
+/// Result of resolving a session id, full label or unique prefix.
+#[derive(Debug, Clone)]
+pub enum SessionResolution {
+    Found(ResumableSession),
+    NotFound,
+    Ambiguous {
+        matches: usize,
+        exact: bool,
+    },
+    /// The matching file disappeared or could not be read.
+    Unreadable(PathBuf),
+}
+
+/// Search resume-able sessions under the current user's home directory.
+///
+/// Discovery stays metadata-only and incremental: candidates are walked newest
+/// first and the result limit is enforced *after* child, harness and content
+/// filtering. A limited or partially unreadable walk reports itself via
+/// [`SessionSearchReport::complete`] instead of implying a complete answer.
+pub fn search_resumable_sessions(
+    workspace_dir: &Path,
+    host: &str,
+    query: &SessionSearchQuery,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> SessionSearchReport {
+    search_resumable_sessions_in(
+        workspace_dir,
+        host,
+        home_dir().as_deref(),
+        query,
+        limit,
+        cancel,
+    )
+}
+
+fn search_resumable_sessions_in(
+    workspace_dir: &Path,
+    host: &str,
+    home: Option<&Path>,
+    query: &SessionSearchQuery,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> SessionSearchReport {
+    let mut report = SessionSearchReport::default();
+    if limit == 0 {
+        report.stop = Some(SessionSearchStop::Limit);
+        return report;
+    }
+    let needle = query
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_ascii_lowercase);
+    let harness_filter = query
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let candidates = collect_candidates(workspace_dir, host, home);
+    let total = candidates.len();
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            report.stop = Some(SessionSearchStop::Cancelled);
+            break;
+        }
+        report.scanned += 1;
+        if let Some(ref harness) = harness_filter {
+            if !candidate.source.prefix().eq_ignore_ascii_case(harness) {
+                continue;
+            }
+        }
+        // Path/name-shaped children are known without opening the file. This
+        // keeps a store full of delegated sidechains from dominating a default
+        // primary listing or search.
+        if !query.include_children && candidate.is_definitely_child() {
+            continue;
+        }
+        let Some(session) = candidate.into_resumable() else {
+            report.read_errors += 1;
+            continue;
+        };
+        if !query.include_children && session.is_child {
+            continue;
+        }
+        if let Some(ref needle) = needle {
+            if !session_metadata_matches(&session, needle) {
+                let content = search_session_content(&session.search_path(), needle, cancel);
+                if content.cancelled {
+                    report.stop = Some(SessionSearchStop::Cancelled);
+                    break;
+                }
+                if content.read_error {
+                    report.read_errors += 1;
+                }
+                if !content.matched {
+                    continue;
+                }
+            }
+        }
+        report.sessions.push(session);
+        if report.sessions.len() >= limit {
+            if index + 1 < total {
+                report.stop = Some(SessionSearchStop::Limit);
+            }
+            break;
+        }
+    }
+    report
+}
+
+/// Resolve one session by exact id/full label, then by unique prefix.
+///
+/// Resolution reads candidate metadata only and never depends on recency or on
+/// a result limit. Content is opened only for the winning candidate.
+pub fn resolve_resumable_session(
+    workspace_dir: &Path,
+    host: &str,
+    target: &str,
+) -> SessionResolution {
+    resolve_resumable_session_in(workspace_dir, host, home_dir().as_deref(), target)
+}
+
+fn resolve_resumable_session_in(
+    workspace_dir: &Path,
+    host: &str,
+    home: Option<&Path>,
+    target: &str,
+) -> SessionResolution {
+    let target = target.trim();
+    let mut exact = Vec::new();
+    let mut prefix = Vec::new();
+    for candidate in collect_candidates(workspace_dir, host, home) {
+        if candidate.matches_exact(target) {
+            exact.push(candidate);
+        } else if candidate.matches_prefix(target) {
+            prefix.push(candidate);
+        }
+    }
+    let exact_hit = !exact.is_empty();
+    let matches = if exact_hit { exact } else { prefix };
+    match matches.len() {
+        0 => SessionResolution::NotFound,
+        1 => {
+            let candidate = matches.into_iter().next().expect("one candidate");
+            let path = candidate.path.clone();
+            match candidate.into_resumable() {
+                Some(session) => SessionResolution::Found(session),
+                None => SessionResolution::Unreadable(path),
+            }
+        }
+        count => SessionResolution::Ambiguous {
+            matches: count,
+            exact: exact_hit,
+        },
+    }
+}
+
+/// True when a session row matches a lowercased text query in its searchable
+/// metadata. The body is searched separately by
+/// [`search_session_content`].
+pub fn session_metadata_matches(session: &ResumableSession, needle_lower: &str) -> bool {
+    let haystack = session_search_text(session);
+    haystack.to_ascii_lowercase().contains(needle_lower)
+}
+
+/// The human-readable metadata both the CLI and TUI match against.
+pub fn session_search_text(session: &ResumableSession) -> String {
+    format!(
+        "{} {} {}",
+        session.full_label(),
+        session.title,
+        session.excerpt
+    )
 }
 
 /// Stream every resumable session, newest first, as soon as it is known.
@@ -356,7 +587,7 @@ fn stream_resumable_sessions<F>(
     }
 }
 
-/// Testable form of [`discover_resumable_sessions`] with an explicit home.
+/// Testable form of the streaming walk with an explicit home.
 #[cfg(test)]
 fn discover_resumable_sessions_in(
     workspace_dir: &Path,
@@ -366,7 +597,7 @@ fn discover_resumable_sessions_in(
     let mut sessions = Vec::new();
     stream_resumable_sessions(workspace_dir, host, Some(home), None, |session| {
         sessions.push(session);
-        sessions.len() < COLLECTED_SESSION_LIMIT
+        true
     });
     sessions
 }
@@ -388,6 +619,35 @@ struct SessionCandidate {
 }
 
 impl SessionCandidate {
+    /// Stable full label (`source/name`) from metadata alone.
+    fn full_label(&self) -> String {
+        format!("{}/{}", self.source.prefix(), self.label)
+    }
+
+    fn matches_exact(&self, target: &str) -> bool {
+        self.label == target || self.full_label() == target
+    }
+
+    fn matches_prefix(&self, target: &str) -> bool {
+        self.label.starts_with(target) || self.full_label().starts_with(target)
+    }
+
+    /// Child lineage that is knowable from the path or tab name alone. Used to
+    /// reject delegated rows before opening their files.
+    fn is_definitely_child(&self) -> bool {
+        match self.source {
+            SessionSource::MorpheusTab => {
+                self.label.ends_with("-implementer") || self.label.ends_with("-reviewer")
+            }
+            SessionSource::Claude => self
+                .path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "subagents"),
+            _ => false,
+        }
+    }
+
     /// Phase C: read only the head of the file to build a picker row.
     fn into_resumable(self) -> Option<ResumableSession> {
         let scan = scan_session_head(&self.path, &self.source)?;
@@ -417,19 +677,7 @@ impl SessionCandidate {
                 (title, scan.user_turns, excerpt)
             }
         };
-        // Older dispatches used <tab>-<role> with no explicit lineage.
-        let is_child = scan.child
-            || match self.source {
-                SessionSource::MorpheusTab => {
-                    self.label.ends_with("-implementer") || self.label.ends_with("-reviewer")
-                }
-                SessionSource::Claude => self
-                    .path
-                    .parent()
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| name == "subagents"),
-                _ => false,
-            };
+        let is_child = scan.child || self.is_definitely_child();
         Some(ResumableSession {
             is_child,
             id: self.label.clone(),
@@ -828,85 +1076,214 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
     Some(scan)
 }
 
-/// Case-insensitive raw-text search across one session file, stopping at the
-/// first hit.
+/// Outcome of a full-content session search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContentSearch {
+    /// The needle appeared somewhere in the file.
+    pub matched: bool,
+    /// Raw bytes read before the answer became decisive.
+    pub scanned_bytes: u64,
+    /// True when EOF or a match settled the question. Cancellation and I/O
+    /// errors leave this false, so a caller never reports a partial scan as a
+    /// complete absence.
+    pub complete: bool,
+    pub cancelled: bool,
+    pub read_error: bool,
+}
+
+/// Case-insensitive, dialect-blind raw-text search across an entire session
+/// file.
 ///
-/// This is deliberately dialect-blind: conversation text is written as text, so
-/// a conversation stays findable by what was said inside it even when the
-/// per-harness JSON parser does not understand a record. Reads at most
-/// `max_bytes` so a pathological file cannot stall a search.
-pub fn session_contains(path: &Path, needle: &str, max_bytes: u64) -> bool {
+/// Text is streamed in fixed-size chunks with only the overlap required to
+/// match a needle across a chunk boundary kept in memory. There is no
+/// fixed-byte cutoff: the middle and end of a large conversation are as
+/// reachable as its opening. `cancel` is polled before every read so a closing
+/// picker or a superseded query stops promptly.
+pub fn search_session_content(path: &Path, needle: &str, cancel: &AtomicBool) -> ContentSearch {
     let needle = needle.as_bytes();
     if needle.is_empty() {
-        return false;
+        return ContentSearch {
+            complete: true,
+            ..ContentSearch::default()
+        };
     }
+    let mut outcome = ContentSearch::default();
     let Ok(file) = File::open(path) else {
-        return false;
+        outcome.read_error = true;
+        return outcome;
     };
-    let mut reader = BufReader::new(file).take(max_bytes);
-    let mut line = Vec::new();
+    let mut reader = BufReader::with_capacity(SEARCH_CHUNK_BYTES, file);
+    let mut chunk = vec![0u8; SEARCH_CHUNK_BYTES];
+    let overlap = needle.len().saturating_sub(1);
+    let mut pending: Vec<u8> = Vec::with_capacity(SEARCH_CHUNK_BYTES + overlap);
     loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) => return false,
-            Ok(_) => {}
-            Err(_) => return false,
+        if cancel.load(Ordering::Relaxed) {
+            outcome.cancelled = true;
+            return outcome;
         }
-        if line
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle))
-        {
-            return true;
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                outcome.complete = true;
+                return outcome;
+            }
+            Ok(read) => {
+                outcome.scanned_bytes += read as u64;
+                pending.extend_from_slice(&chunk[..read]);
+                if pending.len() >= needle.len()
+                    && pending
+                        .windows(needle.len())
+                        .any(|window| window.eq_ignore_ascii_case(needle))
+                {
+                    outcome.matched = true;
+                    outcome.complete = true;
+                    return outcome;
+                }
+                // Keep only the suffix that can participate in a match that
+                // straddles the next chunk boundary.
+                if pending.len() > overlap {
+                    let discard = pending.len() - overlap;
+                    pending.drain(..discard);
+                }
+            }
+            Err(_) => {
+                outcome.read_error = true;
+                return outcome;
+            }
         }
     }
 }
 
-/// Read the last [`TAIL_PREVIEW_BYTES`] of a session file and return the user
-/// text it contains, newest turn first, collapsed to one searchable line.
+/// Legacy boolean wrapper around [`search_session_content`].
 ///
-/// The head gives a session its title; the tail is what makes `/resume`
-/// findable by what was said. Neither needs a full-file read.
-fn scan_session_tail(path: &Path, source: &SessionSource) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(TAIL_PREVIEW_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    // Starting mid-file can split a line; drop the fragment so a partial record
-    // is never parsed as if it were whole.
-    if start > 0 {
+/// The third argument is ignored: a fixed byte cap is exactly the defect this
+/// API replaces. Callers that need cancellation should use
+/// [`search_session_content`] directly.
+pub fn session_contains(path: &Path, needle: &str, _max_bytes: u64) -> bool {
+    search_session_content(path, needle, &AtomicBool::new(false)).matched
+}
+
+/// Visit complete JSONL records from the end of `path` towards its start.
+///
+/// At most [`MAX_EXCERPT_SCAN_BYTES`] of the file is read. The scan uses a
+/// fixed chunk and one ring buffer, so memory stays bounded even for a
+/// multi-hundred-MiB journal. A record split across chunks is reassembled; if
+/// the budget ends inside a record, that partial record is not visited.
+fn for_each_line_reverse<F>(path: &Path, mut visit: F)
+where
+    F: FnMut(&[u8]) -> bool,
+{
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+    let Ok(len) = file.metadata().map(|metadata| metadata.len()) else {
+        return;
+    };
+    let mut pos = len;
+    let mut scanned = 0u64;
+    let mut tail: VecDeque<u8> = VecDeque::new();
+    let mut chunk = vec![0u8; EXCERPT_CHUNK_BYTES];
+    loop {
+        if pos == 0 {
+            if !tail.is_empty() {
+                visit(tail.make_contiguous());
+            }
+            return;
+        }
+        if scanned >= MAX_EXCERPT_SCAN_BYTES {
+            return;
+        }
+        let take = pos
+            .min(EXCERPT_CHUNK_BYTES as u64)
+            .min(MAX_EXCERPT_SCAN_BYTES - scanned) as usize;
+        if take == 0 {
+            return;
+        }
+        pos -= take as u64;
+        scanned += take as u64;
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut chunk[..take]).is_err()
         {
-            let index = bytes.iter().position(|byte| *byte == b'\n')?;
-            bytes.drain(..=index);
+            return;
+        }
+        let mut end = take;
+        while let Some(newline) = chunk[..end].iter().rposition(|byte| *byte == b'\n') {
+            // `start` is the earliest known part of this record; `tail` holds
+            // its later bytes from chunks already read.
+            let start = &chunk[newline + 1..end];
+            let mut record = Vec::with_capacity(start.len() + tail.len());
+            record.extend_from_slice(start);
+            record.extend(tail.iter().copied());
+            if !record.is_empty() && !visit(&record) {
+                return;
+            }
+            tail.clear();
+            end = newline;
+        }
+        if end > 0 {
+            // Earlier bytes belong at the front of the ring buffer.
+            for byte in chunk[..end].iter().rev() {
+                tail.push_front(*byte);
+            }
+            while tail.len() > MAX_EXCERPT_SCAN_BYTES as usize {
+                tail.pop_front();
+            }
+        }
+        if pos == 0 {
+            if !tail.is_empty() {
+                visit(tail.make_contiguous());
+            }
+            return;
         }
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut recent: Vec<String> = Vec::new();
-    let mut chars = 0usize;
-    for line in text.lines().rev() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
+}
+
+/// Read complete records backwards from the end of a session file and return
+/// the user text they contain, newest turn last and collapsed to one line.
+///
+/// The excerpt budget applies to the *oldest* context, never the latest
+/// message: a newest message larger than the excerpt budget contributes its
+/// tail, and older turns are prepended only while room remains.
+fn scan_session_tail(path: &Path, source: &SessionSource) -> Option<String> {
+    let mut selected: VecDeque<String> = VecDeque::new();
+    let mut used = 0usize;
+    let mut found = false;
+    for_each_line_reverse(path, |line| {
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+            return true;
         };
         let Some(text) = user_text(&value, source) else {
-            continue;
+            return true;
         };
         let text = collapse_whitespace(&text);
         if text.is_empty() {
-            continue;
+            return true;
         }
-        chars += text.len();
-        recent.push(text);
-        if chars >= MAX_EXCERPT_CHARS {
-            break;
+        found = true;
+        let length = text.chars().count();
+        let separator = usize::from(!selected.is_empty());
+        if used + length + separator <= MAX_EXCERPT_CHARS {
+            selected.push_front(text);
+            used += length + separator;
+            true
+        } else {
+            let remaining = MAX_EXCERPT_CHARS.saturating_sub(used + separator);
+            if remaining > 0 {
+                let piece = if selected.is_empty() {
+                    // This is the newest message and it is larger than the
+                    // whole excerpt: keep its ending, which is the latest
+                    // content the user needs to recognize.
+                    tail_chars(&text, remaining)
+                } else {
+                    truncate_chars(&text, remaining)
+                };
+                selected.push_front(piece);
+            }
+            false
         }
-    }
-    if recent.is_empty() {
+    });
+    if !found {
         return None;
     }
-    recent.reverse();
-    let joined = recent.join(" ");
-    Some(truncate_chars(&joined, MAX_EXCERPT_CHARS))
+    Some(selected.into_iter().collect::<Vec<_>>().join(" "))
 }
 
 /// Pull verbatim user text out of each harness's JSONL dialect.
@@ -2276,6 +2653,22 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Keep the end of `text`, which is where the latest content lives.
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out = String::with_capacity(text.len());
+    out.push('…');
+    out.extend(text.chars().skip(count - keep));
+    out
+}
+
 /// Recent receipt/artifact handles already present in the workspace.
 fn recent_handles(engine: &MorpheusEngine) -> Vec<String> {
     const LIMIT: usize = 8;
@@ -3226,6 +3619,196 @@ mod tests {
                 .count(),
             2
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streaming_content_search_covers_large_files_and_honours_cancellation() {
+        let root = crate::test_support::temp_dir("sessions-stream-search");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("large.jsonl");
+        let filler = "z".repeat(1_024);
+        let mut text = String::new();
+        text.push_str("{\"role\":\"user\",\"text\":\"OPENING-LARGE-MARKER-AAA\"}\n");
+        for index in 0..300 {
+            text.push_str(&format!(
+                "{{\"role\":\"assistant\",\"text\":\"filler-{index:04}-{filler}\"}}\n"
+            ));
+        }
+        text.push_str("{\"role\":\"assistant\",\"text\":\"MIDDLE-LARGE-MARKER-BBB\"}\n");
+        for index in 0..300 {
+            text.push_str(&format!(
+                "{{\"role\":\"assistant\",\"text\":\"filler-{index:04}-{filler}\"}}\n"
+            ));
+        }
+        text.push_str("{\"role\":\"assistant\",\"text\":\"FINAL-LARGE-MARKER-CCC\"}\n");
+        std::fs::write(&path, &text).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(len > 600 * 1024, "fixture exceeds the old 256 KiB cap");
+
+        let never = AtomicBool::new(false);
+        for needle in [
+            "OPENING-LARGE-MARKER-AAA",
+            "MIDDLE-LARGE-MARKER-BBB",
+            "FINAL-LARGE-MARKER-CCC",
+        ] {
+            let outcome = search_session_content(&path, needle, &never);
+            assert!(outcome.matched, "{needle} must be reachable");
+            assert!(outcome.complete && !outcome.cancelled && !outcome.read_error);
+            assert!(outcome.scanned_bytes <= len);
+        }
+
+        // A needle split across the 64 KiB chunk boundary must still match.
+        let boundary = root.join("boundary.txt");
+        let mut bytes = vec![b'.'; SEARCH_CHUNK_BYTES * 2];
+        let marker = b"BOUNDARY-SPLIT-MARKER";
+        let start = SEARCH_CHUNK_BYTES - 8;
+        bytes[start..start + marker.len()].copy_from_slice(marker);
+        std::fs::write(&boundary, &bytes).unwrap();
+        assert!(search_session_content(&boundary, "boundary-split-marker", &never).matched);
+
+        // Pre-set cancellation returns promptly without claiming completeness.
+        let cancelled = AtomicBool::new(true);
+        let outcome = search_session_content(&path, "FINAL-LARGE-MARKER-CCC", &cancelled);
+        assert!(outcome.cancelled);
+        assert!(!outcome.complete);
+        assert!(!outcome.matched);
+
+        let missing = search_session_content(&root.join("absent.jsonl"), "x", &never);
+        assert!(missing.read_error && !missing.complete);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn excerpt_keeps_the_latest_oversized_user_message() {
+        let root = crate::test_support::temp_dir("sessions-excerpt-latest");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("latest.jsonl");
+        let marker = "LATEST-USER-MARKER-ZZZ-7104";
+        let mut latest = String::from("latest request context: ");
+        latest.push_str(&"y".repeat(40 * 1024));
+        latest.push(' ');
+        latest.push_str(marker);
+        let rows = [
+            r#"{"type":"user","message":{"role":"user","content":"older request alpha"}}"#.to_string(),
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}}}}",
+                "long trailing assistant output ".repeat(2_000)
+            ),
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":{}}}}}",
+                serde_json::to_string(&latest).unwrap()
+            ),
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}}}}",
+                "z".repeat(40 * 1024)
+            ),
+        ];
+        std::fs::write(&path, rows.join("\n") + "\n").unwrap();
+
+        let excerpt = scan_session_tail(&path, &SessionSource::Claude).expect("excerpt");
+        assert!(
+            excerpt.contains(marker),
+            "the newest user message must survive; got {excerpt:?}"
+        );
+        assert!(
+            excerpt.ends_with(marker),
+            "a truncated newest message keeps its tail; got {excerpt:?}"
+        );
+        assert!(excerpt.chars().count() <= MAX_EXCERPT_CHARS);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_single_record_excerpt_keeps_its_tail() {
+        let root = crate::test_support::temp_dir("sessions-excerpt-oversized");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("huge.jsonl");
+        let marker = "LARGE-TAIL-MARKER-9999";
+        // Larger than the old 16 KiB tail window, still inside the bounded
+        // reverse-scan budget.
+        let mut content = "q".repeat(128 * 1024);
+        content.push(' ');
+        content.push_str(marker);
+        let row = format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":{}}}}}",
+            serde_json::to_string(&content).unwrap()
+        );
+        std::fs::write(&path, row + "\n").unwrap();
+
+        let excerpt = scan_session_tail(&path, &SessionSource::Claude).expect("excerpt");
+        assert!(
+            excerpt.contains(marker),
+            "a single oversized user record keeps its newest tail; got {excerpt:?}"
+        );
+        assert!(excerpt.chars().count() <= MAX_EXCERPT_CHARS);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exact_resolution_and_search_ignore_recency_and_report_limits() {
+        let root = crate::test_support::temp_dir("sessions-resolution");
+        let state = root.join("state");
+        let home = root.join("home");
+        let project = home.join(".claude").join("projects").join("bulk");
+        let subagents = project.join("subagents");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&subagents).unwrap();
+
+        let primary = project.join("oldest-primary.jsonl");
+        std::fs::write(
+            &primary,
+            "{\"type\":\"user\",\"isSidechain\":false,\"message\":{\"role\":\"user\",\"content\":\"OLDEST-PRIMARY-UNIQUE-TEXT\"}}\n",
+        )
+        .unwrap();
+        set_mtime(&primary, 1_000);
+        for index in 0..300 {
+            let path = subagents.join(format!("side-{index:03}.jsonl"));
+            std::fs::write(
+                &path,
+                format!(
+                    "{{\"type\":\"user\",\"isSidechain\":true,\"message\":{{\"role\":\"user\",\"content\":\"SIDECHAIN-{index:03}\"}}}}\n"
+                ),
+            )
+            .unwrap();
+            set_mtime(&path, 2_000 + index as u64);
+        }
+
+        match resolve_resumable_session_in(&state, "host", Some(&home), "oldest-primary") {
+            SessionResolution::Found(session) => {
+                assert_eq!(session.id, "oldest-primary");
+                assert_eq!(session.updated_unix_ms, 1_000);
+            }
+            other => panic!("oldest primary must resolve by exact id: {other:?}"),
+        }
+
+        let query = SessionSearchQuery {
+            text: Some("OLDEST-PRIMARY-UNIQUE-TEXT".into()),
+            include_children: false,
+            harness: None,
+        };
+        let never = AtomicBool::new(false);
+        let report = search_resumable_sessions_in(&state, "host", Some(&home), &query, 50, &never);
+        assert!(report.complete(), "full walk is complete");
+        assert_eq!(report.sessions.len(), 1);
+        assert_eq!(report.sessions[0].id, "oldest-primary");
+        assert!(report.scanned >= 301);
+
+        let limited_query = SessionSearchQuery {
+            text: Some("SIDECHAIN".into()),
+            include_children: true,
+            harness: None,
+        };
+        let limited =
+            search_resumable_sessions_in(&state, "host", Some(&home), &limited_query, 1, &never);
+        assert_eq!(limited.sessions.len(), 1);
+        assert_eq!(limited.stop, Some(SessionSearchStop::Limit));
+        assert!(!limited.complete());
+        assert_eq!(limited.stop_reason(), Some("limit"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

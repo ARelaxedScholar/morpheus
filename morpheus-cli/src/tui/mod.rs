@@ -68,8 +68,9 @@ use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::sessions::{
     append_morpheus_transcript_turn_rich, discover_resumable_sessions_streaming_with_cache,
-    extract_conversation_replay, resume_foreign_session, session_contains, PreviewRole,
-    ReplayToolCall, ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
+    extract_conversation_replay, resume_foreign_session, search_session_content,
+    session_search_text, PreviewRole, ReplayToolCall, ResumableSession, SessionSource,
+    HANDOFF_MAX_USER_MESSAGES,
 };
 use morpheus_runtime::team as team_config;
 use morpheus_runtime::{
@@ -2340,6 +2341,13 @@ const RESUME_SOURCES: &[(SessionSource, &str)] = &[
     (SessionSource::Reasonix, "reasonix"),
 ];
 
+/// Result of the background full-content search.
+enum DeepSearchMsg {
+    Hit(PathBuf),
+    /// A file could not be read, so the result set may be incomplete.
+    Incomplete,
+}
+
 struct ResumePicker {
     source_filter: Option<usize>,
     query: String,
@@ -2351,19 +2359,18 @@ struct ResumePicker {
     deep_query: String,
     /// Sessions whose *contents* matched `deep_query` (not their title).
     deep_hits: std::collections::HashSet<PathBuf>,
-    deep_rx: Option<Receiver<PathBuf>>,
+    deep_rx: Option<Receiver<DeepSearchMsg>>,
     deep_stop: Option<Arc<AtomicBool>>,
     /// Bumped on every hit so the filtered-index cache invalidates.
     deep_version: u64,
     /// True once a query ran to completion (so a longer query can reuse it).
     deep_complete: bool,
+    /// True when a body scan hit an unreadable file or was otherwise partial.
+    deep_incomplete: bool,
 }
 
 /// Shortest query worth a raw-text scan of the whole session store.
 const MIN_DEEP_QUERY_CHARS: usize = 3;
-
-/// Per-file ceiling for a raw-text scan.
-const DEEP_SCAN_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 impl ResumePicker {
     fn open(initial_query: String) -> Self {
@@ -2381,6 +2388,7 @@ impl ResumePicker {
             deep_stop: None,
             deep_version: 0,
             deep_complete: false,
+            deep_incomplete: false,
         }
     }
 
@@ -2390,12 +2398,7 @@ impl ResumePicker {
         if query.is_empty() {
             return Some(0);
         }
-        let hay = format!(
-            "{}\u{20}{}\u{20}{}",
-            session.full_label(),
-            session.title,
-            session.excerpt
-        );
+        let hay = session_search_text(session);
         if let Some(score) = fuzzy_score(query, &hay) {
             return Some(score.saturating_add(2));
         }
@@ -2413,6 +2416,7 @@ impl ResumePicker {
             if !self.deep_query.is_empty() {
                 self.stop_deep_search();
                 self.deep_hits.clear();
+                self.deep_incomplete = false;
                 self.deep_version = self.deep_version.wrapping_add(1);
             }
             return;
@@ -2435,6 +2439,7 @@ impl ResumePicker {
         self.deep_query = query.clone();
         self.deep_hits.clear();
         self.deep_complete = false;
+        self.deep_incomplete = false;
         self.deep_version = self.deep_version.wrapping_add(1);
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
@@ -2445,10 +2450,18 @@ impl ResumePicker {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                if session_contains(&search_path, &query, DEEP_SCAN_MAX_BYTES)
-                    && tx.send(path).is_err()
-                {
-                    return;
+                let found = search_session_content(&search_path, &query, &stop);
+                if found.matched {
+                    if tx.send(DeepSearchMsg::Hit(path)).is_err() {
+                        return;
+                    }
+                } else if !found.complete && !found.cancelled {
+                    // The file could not be read: the visible result set is
+                    // partial and the picker must say so instead of implying
+                    // that no match exists.
+                    if tx.send(DeepSearchMsg::Incomplete).is_err() {
+                        return;
+                    }
                 }
             }
         });
@@ -2471,15 +2484,21 @@ impl ResumePicker {
         let mut changed = false;
         loop {
             match rx.try_recv() {
-                Ok(path) => {
+                Ok(DeepSearchMsg::Hit(path)) => {
                     self.deep_hits.insert(path);
+                    changed = true;
+                }
+                Ok(DeepSearchMsg::Incomplete) => {
+                    self.deep_incomplete = true;
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.deep_rx = None;
                     self.deep_stop = None;
-                    self.deep_complete = true;
+                    // A partial scan cannot safely narrow a longer query: the
+                    // unread files may contain the extension.
+                    self.deep_complete = !self.deep_incomplete;
                     changed = true;
                     break;
                 }
@@ -21639,6 +21658,8 @@ fn draw_resume_picker(
 
     let count_badge = if index.scanning {
         format!("({} · scanning…)", index.sessions.len())
+    } else if picker.deep_incomplete {
+        format!("({} · partial search)", index.sessions.len())
     } else {
         format!("({})", index.sessions.len())
     };

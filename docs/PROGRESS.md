@@ -667,8 +667,10 @@ native sub-agent events of KI-6.
   - `morpheus-cli/src/cli.rs`: `Command::Sessions { action }` with
     `SessionsCmd::Search` and `SessionsCmd::Inspect`.
   - `morpheus-cli/src/commands.rs`: `cmd_sessions`, `cmd_sessions_search` and
-    `cmd_sessions_inspect`, backed by `discover_resumable_sessions()` over the
-    CLI profile state directory.
+    `cmd_sessions_inspect`, backed by the runtime's streaming
+    `search_resumable_sessions()` / `resolve_resumable_session()` over the CLI
+    profile state directory. Result limits are applied after semantic
+    filtering, and exact ids resolve independently of recency.
   - Search lists primary sessions by default; `--include-children` (alias
     `--agents`), `--harness` and `--limit` narrow the result. Inspect accepts a
     full label, id or unique prefix and reports ambiguity instead of guessing.
@@ -740,3 +742,37 @@ native sub-agent events of KI-6.
 - Pending before publishing: push, CI run, release artifacts and installer
   verification. Live vendor-harness verification is still open (KI-11), so
   this remains a beta.
+
+## Session retrieval hotfix (unreleased)
+
+- **Defect 1.** `COLLECTED_SESSION_LIMIT = 200` was applied to a recency-sorted
+  collection before child filtering, so one primary Claude conversation behind
+  200 newer sidechains vanished from `sessions search` and `sessions inspect`.
+  The collecting wrapper is gone. `search_resumable_sessions()` walks the
+  metadata index newest-first, rejects known children and harness mismatches
+  before opening files, and only then applies the caller's result limit.
+  `resolve_resumable_session()` matches exact id/full labels over the whole
+  candidate set, so recency cannot hide a target.
+- **Defect 2.** CLI content search read only the first 256 KiB. The shared
+  runtime `search_session_content()` streams fixed-size chunks with needle
+  overlap, polls a cancellation flag, and reports
+  `matched/scanned_bytes/complete/cancelled/read_error`. The CLI and TUI both
+  use it; the TUI shows `partial search` when a candidate could not be read.
+- **Excerpts.** Reverse record scanning keeps complete records and the newest
+  user turn, including a turn larger than the excerpt budget. The reverse scan
+  is bounded to 1 MiB of trailing records so a multi-hundred-MiB journal cannot
+  slow discovery; full-content search remains uncapped.
+- **Completeness.** `sessions search --json` adds `scanned`, `complete`,
+  `truncated`, `stop_reason` and `read_errors`; human output prints the same
+  warning. A limited or unreadable walk never claims completeness.
+- **Acceptance matrix.** `CAP-18` now records three session-store scenarios:
+  - `ten_thousand_newer_sidechains_never_hide_the_oldest_primary_session`
+  - `content_search_spans_the_whole_large_session_and_excerpt_keeps_the_latest_message`
+  - `result_limits_apply_after_filtering_and_incomplete_searches_say_so`
+  Runtime tests also cover chunk-boundary matching, cancellation, large
+  records, and limit-after-filter reports.
+- **Measurement.** Release, 10,001 candidates with an 850 KiB conversation and
+  a 128 MiB single-record conversation: inspect 20 ms / 9.2 MiB RSS; filtered
+  search 20 ms / 9.4 MiB without the huge body; 220 ms / 10.5 MiB when scanning
+  128 MiB. Filesystem: 10,008 `statx`, 31 `openat`, 2,237 `read`, 11
+  `getdents64`. Recorded in `docs/PERFORMANCE.md`.
