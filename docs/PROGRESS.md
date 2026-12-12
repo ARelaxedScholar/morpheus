@@ -601,3 +601,141 @@ native sub-agent events of KI-6.
 - Installer verification: `MORPHEUS_INSTALL_DIR=<temp> sh site/install.sh`
   downloaded the published archive and the installed binary reported
   `morpheus 0.2.0-beta.2`.
+
+## Phase Four — typed harness capabilities and agent CLI (0.2.0-beta.3)
+
+### INTEROP-001 — Typed harness capabilities and native toolset mapping (KI-1)
+- priority: P1
+- status: VERIFIED_FIXTURE
+- objective: adapters declare a typed capability matrix that agents can read,
+  and every writing role's toolset reaches a native CLI in that CLI's own
+  allowlist vocabulary instead of Morpheus names.
+- reproduction: `morpheus run --role implementer --harness claude --dry-run`
+  emitted `--allowedTools file,search,terminal,skills`; a strict harness could
+  reject the unknown names. There was no typed capability source and no
+  `morpheus capabilities` command; `docs/CAPABILITIES.md` was prose only.
+- root_cause: the native command builder passed `effective_toolset_names()`
+  verbatim to `allowed_tools_flag`, and adapter support levels lived only in
+  documentation.
+- implementation:
+  - `morpheus-runtime/src/adapters.rs`: `Support` enum, `HarnessCapabilities`
+    struct, `harness_capabilities()` (canonical name and alias lookup; unknown
+    harnesses are all-`unknown`), and `map_toolsets_to_native_tools()` with
+    `claude` / `reasonix` / `pi` vocabularies, internal-toolset filtering and
+    order-preserving deduplication.
+  - `morpheus-runtime/src/lib.rs`: re-exports `Support`, `HarnessCapabilities`,
+    `harness_capabilities` and `map_toolsets_to_native_tools`.
+  - `morpheus-cli/src/cli.rs`: `Command::Capabilities { harness }`.
+  - `morpheus-cli/src/commands.rs`: `cmd_capabilities` (human table plus
+    `morpheus-capabilities/v1` JSON) and the `execute_run` mapping of a
+    writing role's toolsets for non-builtin harnesses.
+  - `docs/CAPABILITIES.md`, `docs/KNOWN_ISSUES.md`, `README.md`: typed matrix,
+    `capabilities` command and the KI-1 resolution record.
+- tests:
+  - `adapters::tests::map_toolsets_to_native_tools_translates_morpheus_vocabulary`
+  - `adapters::tests::harness_capabilities_covers_all_registered_harnesses`
+  - `cli::claude_implementer_dry_run_maps_toolsets_to_native_names`
+  - `cli::capabilities_json_exposes_typed_harness_matrix_and_filters_by_alias`
+  - `cli::pi_dry_run_builds_the_official_headless_command` (expectation updated
+    from `file,search,terminal` to `read,grep,find,ls,bash`)
+  - `registry::every_recorded_capability_points_at_a_real_test` (unchanged;
+    still green, so the documentation change added no stale claim)
+- verification: VERIFIED_FIXTURE. `cargo test -p morpheus-runtime --lib`
+  with each adapter filter: 1 passed / 1 passed.
+  `cargo test -p morpheus-cli --test cli` with each new filter: 1 passed / 1
+  passed. `cargo test -p morpheus-cli --test registry`: 3 passed, including
+  `every_recorded_capability_points_at_a_real_test`. No live vendor harness was
+  run, so this is not `VERIFIED_LIVE` (KI-11).
+- remaining_limitations:
+  - Only `claude`, `reasonix` and `pi` document a tool allowlist and therefore
+    have a typed map; `codex`, `opencode`, `agy`, `hashmal-py` and custom
+    manifests without `allowed_tools_flag` receive an empty list.
+  - `web` is dropped on `reasonix`/`pi` because those vocabularies document no
+    web tool; `claude` maps it to `WebFetch`/`WebSearch`.
+  - Custom or newly registered harnesses declare their own native names;
+    `harness_capabilities` reports all-`unknown` until a branch is added.
+  - Capability values remain adapter declarations; the matrix is not a live
+    check of an installed vendor build. ACP read-only enforcement is still
+    KI-9.
+
+### AGENT-CLI-002 — Resumable session search and inspect
+- priority: P1
+- status: VERIFIED_FIXTURE
+- objective: an agent can find and reopen a previous conversation from the CLI
+  without launching the TUI.
+- implementation:
+  - `morpheus-cli/src/cli.rs`: `Command::Sessions { action }` with
+    `SessionsCmd::Search` and `SessionsCmd::Inspect`.
+  - `morpheus-cli/src/commands.rs`: `cmd_sessions`, `cmd_sessions_search` and
+    `cmd_sessions_inspect`, backed by `discover_resumable_sessions()` over the
+    CLI profile state directory.
+  - Search lists primary sessions by default; `--include-children` (alias
+    `--agents`), `--harness` and `--limit` narrow the result. Inspect accepts a
+    full label, id or unique prefix and reports ambiguity instead of guessing.
+  - JSON schemas: `morpheus-sessions/v1` and `morpheus-session-inspect/v1`.
+- tests:
+  - `cli::sessions_search_and_inspect_json_expose_primary_conversations_and_messages`
+- verification: VERIFIED_FIXTURE; the test drives the compiled binary and
+  asserts both JSON documents, child filtering and the not-found error.
+
+### TUI-AGT-001 — Per-agent monitor scroll, follow and bounded render cache
+- priority: P1
+- status: VERIFIED_FIXTURE
+- objective: reviewing several sub-agents must not lose one tab's reading
+  position, and idle frames must not re-parse a long Markdown stream.
+- implementation:
+  - `morpheus-cli/src/tui/mod.rs`: `AgentView` owns `scroll`, `follow`,
+    `output_version` and a `RenderedAgentOutput` cache; pane mutations act only
+    on the selected agent. `clamp_agent_output` reports whether it drained so
+    the version can be bumped.
+  - The cache key is `(output_version, width)`; a palette change calls
+    `invalidate_render_caches`. Retained rows are bounded by the wrapped
+    equivalent of `AGENT_OUTPUT_MAX_BYTES`, keeping at least the newest line.
+  - Wide shells draw a roster plus inspector with a wrapped-row scroll
+    indicator; narrow shells keep the compact tab bar.
+- tests:
+  - `agent_monitor_keeps_scroll_and_follow_per_agent`
+  - `agent_monitor_shell_renders_roster_counts_and_cancel_state`
+  - `agent_monitor_long_markdown_wraps_without_eating_the_tail`
+  - `agent_monitor_wrapped_scroll_and_follow_survive_tab_switch`
+  - `agent_monitor_render_cache_reuses_and_invalidates`
+  - `agent_monitor_render_cache_keeps_the_tail_at_the_output_cap`
+- verification: VERIFIED_FIXTURE through the PTY screen harness.
+
+### FAULT-001 (CAP-18) — Adversarial fault-injection matrix
+- priority: P1
+- status: VERIFIED_FIXTURE
+- objective: hostile input from providers, harnesses and sibling processes must
+  fail cleanly and leave a valid ledger.
+- implementation: `morpheus-cli/tests/fault_matrix.rs`, registered as `CAP-18`
+  in `docs/acceptance.json`.
+- tests:
+  - `malformed_sse_stream_and_abrupt_disconnect_fail_cleanly_without_panic`
+  - `partial_utf8_and_binary_garbage_from_external_harness_never_panics`
+  - `excessive_worker_output_is_bounded_and_does_not_hang_or_panic`
+  - `concurrent_ledger_writes_from_parallel_processes_never_corrupt_the_chain`
+  - `worker_crash_mid_plan_reports_failure_and_never_claims_pass`
+- verification: VERIFIED_FIXTURE (5 adversarial tests plus the shared screen
+  support tests). Long-running soak and real network/disk-full faults remain
+  open.
+
+## Release audit — 0.2.0-beta.3 (2026-12-12)
+
+- Version bumped to `0.2.0-beta.3` in `morpheus-cli/Cargo.toml`,
+  `morpheus-runtime/Cargo.toml`, `Cargo.lock` and `flake.nix`;
+  `morpheus-core` stays at `0.1.0`.
+- `cargo fmt --all -- --check`: clean.
+- `cargo clippy -p morpheus-runtime -p morpheus-cli --all-targets --no-deps -- -D warnings`: clean.
+- `cargo check --locked --workspace`: clean.
+- CI-style workspace suite (Verus-only tests skipped, matching
+  `.github/workflows/ci.yml`): **747 passed, 0 failed**.
+- `tests/registry.rs`: 3 passed, including
+  `every_recorded_capability_points_at_a_real_test`; `CAP-18` resolves to the
+  new fault matrix.
+- `tests/fault_matrix.rs`: 7 passed.
+- Release performance budgets (`MORPHEUS_PERF_BUDGETS=1`) against a fresh
+  `cargo build --release --locked -p morpheus-cli`: `tests/perf.rs` and
+  `tests/perf_release.rs` pass.
+- Pending before publishing: tag `v0.2.0-beta.3`, CI run, release artifacts
+  and installer verification. Live vendor-harness verification is still open
+  (KI-11), so this remains a beta.

@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.2.0-beta.3 — 2026-12-12
+
+### Added
+
+- **Typed harness capabilities.** `HarnessCapabilities` declares a `Support`
+  value (`native`, `emulated`, `partial`, `unsupported`, `unknown`) for
+  `streaming`, `tool_events`, `native_resume`, `steering`, `cancellation`,
+  `images`, `permissions`, `structured_output`, `context_usage`,
+  `native_commands` and `subagents`. Lookup accepts canonical names and
+  aliases; unregistered harnesses resolve to all-`unknown` rather than a
+  fabricated native guarantee. The declarations are exported from
+  `morpheus-runtime` and documented in `docs/CAPABILITIES.md`.
+- **Native toolset mapping (KI-1).** A writing role's Morpheus toolsets are
+  translated into the harness's documented allowlist vocabulary before the
+  flag is built (`claude`: `Read`/`Edit`/`Bash`/…; `reasonix`:
+  `read_file`/`write_file`/`bash`/…; `pi`: `read`/`edit`/`bash`/…). Internal
+  toolsets (`dispatch`, `skills`, `memory`, `marks`, `mcp`) are dropped, and
+  harnesses without a documented allowlist receive an empty list instead of
+  invented names.
+- **`morpheus capabilities [--harness NAME] [--json]`.** A human-readable
+  matrix of harness, tier, install discovery and typed support, or a
+  `morpheus-capabilities/v1` JSON document for agents. Alias filtering
+  (`builtin` -> `morpheus`) is supported; the command needs no `init`.
+- **`morpheus sessions search|inspect [--json]`.** Search and inspect the
+  resumable conversations already discovered from every harness
+  (`morpheus-sessions/v1` and `morpheus-session-inspect/v1`). Search matches
+  title, excerpt, label, id and transcript body; `--include-children` (alias
+  `--agents`) adds sub-agent sessions, `--harness` filters by source prefix,
+  and `--limit` bounds the result. Inspect resolves a full label, id or unique
+  prefix and returns bounded recent messages.
+
+### Changed
+
+- **Sub-agent monitor.** Each sub-agent now keeps its own scroll offset and
+  follow mode, so switching tabs preserves every agent's reading position;
+  `Home`/`End`/`f` and the mouse wheel act on the selected agent only. Output
+  Markdown is cached per (output version, width), the cache is bounded to the
+  wrapped equivalent of the raw output cap, and a palette change invalidates
+  it. Wide shells render a roster beside a wrapped-row inspector; narrow shells
+  fall back to a compact tab bar. A restart resets only the restarted agent's
+  view.
+
+### Verification
+
+- `adapters::tests::map_toolsets_to_native_tools_translates_morpheus_vocabulary`
+  and `adapters::tests::harness_capabilities_covers_all_registered_harnesses`
+  pass in `morpheus-runtime`.
+- `cli::claude_implementer_dry_run_maps_toolsets_to_native_names` asserts the
+  compiled binary's `--allowedTools` argv;
+  `cli::capabilities_json_exposes_typed_harness_matrix_and_filters_by_alias`
+  drives `--json`, alias filtering and the unknown-harness error.
+- `cli::sessions_search_and_inspect_json_expose_primary_conversations_and_messages`
+  covers search filtering, child inclusion, inspect output and the
+  not-found error.
+- `tui::tests` covers per-agent scroll/follow across tab switches, the
+  wrapped-row tail, render-cache reuse/invalidation and the compact shell.
+- **Adversarial fault matrix (CAP-18).** `morpheus-cli/tests/fault_matrix.rs`
+  drives the compiled binary through malformed SSE and abrupt provider
+  disconnects, invalid UTF-8 from an external harness, a ~2 MiB output flood,
+  six concurrent ledger writers, and a plan worker killed mid-run (exit 137).
+- CI-equivalent workspace suite: **747 passed, 0 failed**; `tests/registry.rs`
+  3 passed; release performance budgets pass.
+- All of the above are fixture-verified. No live vendor-harness run is
+  claimed (KI-11).
+
 ## 0.2.0-beta.2 — 2026-12-12
 
 ### Fixed
