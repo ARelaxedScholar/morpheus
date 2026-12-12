@@ -41,9 +41,14 @@ fn base(dir: &Path) -> Command {
         .arg(dir)
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
+        // A benchmark must not depend on the operator's real harness configs,
+        // MCP servers or model cache: the same workspace must produce the same
+        // numbers on any machine.
+        .env("HOME", dir.join(".home"))
         .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
         .env("XDG_DATA_HOME", dir.join(".xdg-data"))
         .env("XDG_CACHE_HOME", dir.join(".xdg-cache"))
+        .env("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env_remove("MORPHEUS_PROFILE");
     command
 }

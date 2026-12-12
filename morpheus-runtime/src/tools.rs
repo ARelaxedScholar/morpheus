@@ -2255,6 +2255,28 @@ pub fn delegation_task(role: &str, task: &str) -> String {
     )
 }
 
+/// Spawn a dispatch child, retrying briefly when the executable is still open
+/// for writing (Linux `ETXTBSY`). This happens when an installer is replacing a
+/// harness binary or when a test writes a script immediately before exec. A
+/// persistent error is still returned.
+fn spawn_dispatch_child(command: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut attempt = 0u32;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if attempt < 3
+                    && (error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        || error.raw_os_error() == Some(26)) =>
+            {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(5 * u64::from(attempt)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Run one delegated role as a bounded child `morpheus run` process.
 ///
 /// Pure subprocess plumbing: spawn with `MORPHEUS_DISPATCH_DEPTH=1`, drain both
@@ -2387,14 +2409,14 @@ pub fn run_monitored_dispatch(
     if config.monitor.is_some() {
         command.env("MORPHEUS_LIVE_CHILD", "1");
     }
-    let mut child = command
+    command
         .args(&args)
         .current_dir(workspace)
         .stdin(if live { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("MORPHEUS_DISPATCH_DEPTH", "1")
-        .spawn()
+        .env("MORPHEUS_DISPATCH_DEPTH", "1");
+    let mut child = spawn_dispatch_child(&mut command)
         .map_err(|e| RuntimeError::Tool(format!("spawn dispatch {role}: {e}")))?;
     let stdout = child
         .stdout
@@ -3736,6 +3758,46 @@ mod tests {
             started.elapsed() >= Duration::from_millis(150),
             "the child must be allowed to finish, not killed at a deadline"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_briefly_busy_executable_is_retried_instead_of_failing_the_dispatch() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+
+        let dir = crate::test_support::temp_dir("dispatch-etxtbsy");
+        let script = dir.join("busy.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s' '{\"status\":\"ok\",\"output\":\"ran\"}'\n")
+            .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        // Hold the script open for writing so execve returns ETXTBSY, then
+        // release it. The bounded retry must still spawn the child.
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let writer_path = script.clone();
+        let writer = std::thread::spawn(move || {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&writer_path)
+                .unwrap();
+            ready_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            drop(file);
+        });
+        ready_rx.recv().unwrap();
+        let mut command = std::process::Command::new(&script);
+        command.stdout(std::process::Stdio::piped());
+        let started = Instant::now();
+        let child = spawn_dispatch_child(&mut command).expect("retry must survive ETXTBSY");
+        let output = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        assert!(output.status.success());
+        assert!(started.elapsed() >= Duration::from_millis(15));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
