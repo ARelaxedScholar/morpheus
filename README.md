@@ -403,6 +403,13 @@ For queries of at least three characters, background search reads up to
 64 MiB per conversation, including Morpheus visual transcripts. Use `Tab`
 to filter by harness.
 
+### Reading long replies
+
+Local Markdown file links show their labels in the transcript and agent monitor.
+Press **Ctrl+O** in the transcript to reveal the full paths alongside the labels.
+Press it again to return to compact view. Wrapped list items keep their text
+aligned beneath the first word, including when you resize the pane.
+
 ### Incremental orchestration and explicit plans
 
 The built-in supervisor uses native dispatch. External supervisors can request

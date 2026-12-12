@@ -885,9 +885,9 @@ fn bounded_live_tool_window_and_post_turn_folding_work() {
         thought: None,
     };
     let mut folded = Vec::new();
-    render_entry(&mut folded, &entry, &p, false, HistoryViewMode::Full);
+    render_entry(&mut folded, &entry, &p, false, HistoryViewMode::Full, 100);
     let mut expanded = Vec::new();
-    render_entry(&mut expanded, &entry, &p, true, HistoryViewMode::Full);
+    render_entry(&mut expanded, &entry, &p, true, HistoryViewMode::Full, 100);
     assert!(folded.len() < expanded.len());
 }
 
@@ -904,7 +904,7 @@ fn thinking_is_collapsed_by_default_and_expands_with_details() {
 
     let render_text = |expanded: bool| {
         let mut lines = Vec::new();
-        render_entry(&mut lines, &entry, &p, expanded, HistoryViewMode::Full);
+        render_entry(&mut lines, &entry, &p, expanded, HistoryViewMode::Full, 100);
         let text: String = lines
             .iter()
             .flat_map(|line| line.spans.iter())
@@ -1088,7 +1088,7 @@ fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
     // metadata footer, and the sleek context boundary seam.
     let mut full_folded = Vec::new();
     for e in &entries {
-        render_entry(&mut full_folded, e, &p, false, HistoryViewMode::Full);
+        render_entry(&mut full_folded, e, &p, false, HistoryViewMode::Full, 100);
     }
     let flat_full = flatten(&full_folded);
     assert!(flat_full.contains("Prior question"));
@@ -1102,7 +1102,7 @@ fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
     // Expanding tools (Ctrl+O) expands replayed tool pills too.
     let mut full_expanded = Vec::new();
     for e in &entries {
-        render_entry(&mut full_expanded, e, &p, true, HistoryViewMode::Full);
+        render_entry(&mut full_expanded, e, &p, true, HistoryViewMode::Full, 100);
     }
     assert!(full_expanded.len() > full_folded.len());
     assert!(flatten(&full_expanded).contains("morpheus-runtime/src/sessions.rs"));
@@ -1112,7 +1112,14 @@ fn replayed_turns_render_natively_and_carry_into_explicit_context_dumps() {
     let mut agent_lines = Vec::new();
     for (idx, e) in entries.iter().enumerate() {
         let mut per_entry = Vec::new();
-        render_entry(&mut per_entry, e, &p, false, HistoryViewMode::AgentContext);
+        render_entry(
+            &mut per_entry,
+            e,
+            &p,
+            false,
+            HistoryViewMode::AgentContext,
+            100,
+        );
         if idx < 2 {
             assert!(
                 per_entry.is_empty(),
@@ -1256,7 +1263,7 @@ fn transcript_bottom_message_and_footer_are_never_hidden_behind_composer() {
     let mut history_rows = 0usize;
     for e in &entries {
         let mut r = Vec::new();
-        render_entry(&mut r, e, &p, false, HistoryViewMode::Full);
+        render_entry(&mut r, e, &p, false, HistoryViewMode::Full, 100);
         let h = wrapped_line_count(&r, width).saturating_add(1);
         history_rows += h;
         heights.push((width, h));
@@ -1354,6 +1361,7 @@ fn title_page_scrolls_away_with_the_conversation_instead_of_pinning() {
             &p,
             false,
             HistoryViewMode::Full,
+            100,
         );
         let h = wrapped_line_count(&rendered, width).saturating_add(1);
         history_rows += h;
@@ -1444,6 +1452,7 @@ fn pentachoron_row_budget_matches_emblem_and_off_frame_cull() {
         &p,
         false,
         HistoryViewMode::Full,
+        100,
     );
     let entry_h = wrapped_line_count(&rendered, width).saturating_add(1);
     let (lines, skipped_rows) = compose_transcript_view(
@@ -2033,6 +2042,11 @@ fn wrapped_line_count_matches_ratatui_for_whitespace_only_lines() {
 #[test]
 fn incremental_live_markdown_matches_full_render() {
     let p = TuiPalette::morpheus();
+    let md = Markdown {
+        palette: &p,
+        width: 80,
+        details: false,
+    };
     let full = "# Heading\n\nSome **bold** and `code` text.\n- item 1\n- item 2\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n> quote line\ntrailing partial";
 
     let mut complete_lines = Vec::new();
@@ -2050,7 +2064,7 @@ fn incremental_live_markdown_matches_full_render() {
         while let Some(nl_rel) = remainder[cursor..].find('\n') {
             let line_end = cursor + nl_rel;
             let raw = remainder[cursor..line_end].trim_end_matches('\r');
-            render_markdown_line(&mut complete_lines, &mut in_code, raw, &p);
+            md.line(&mut complete_lines, &mut in_code, raw);
             cursor = line_end + 1;
         }
         parsed_bytes += cursor;
@@ -2060,7 +2074,7 @@ fn incremental_live_markdown_matches_full_render() {
         } else {
             let mut tmp_in_code = in_code;
             let mut tmp_lines = Vec::with_capacity(1);
-            render_markdown_line(&mut tmp_lines, &mut tmp_in_code, tail, &p);
+            md.line(&mut tmp_lines, &mut tmp_in_code, tail);
             tail_line = tmp_lines.into_iter().next();
         }
     }
@@ -2069,7 +2083,7 @@ fn incremental_live_markdown_matches_full_render() {
     }
 
     let mut expected = Vec::new();
-    render_markdown(&mut expected, full, &p);
+    md.render(&mut expected, full);
     assert_eq!(complete_lines, expected);
 }
 
@@ -3981,5 +3995,112 @@ fn incremental_action_needs_approval_and_does_not_echo_raw_json() {
     state.refuse_pending_plan();
     assert!(state.pending_plan.is_none());
     assert!(state.worker_rx.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn file_list_compacts_paths_and_details_restore_them() {
+    let p = TuiPalette::morpheus();
+    let path="/home/user/Documents/jericho_falls/android/app/src/main/java/ui/(debug)/DashboardScreen.kt";
+    let source=format!("### New / Updated Files\n- [DashboardScreen.kt](file://{path})\n- [`ci.yml`](file:///home/user/Documents/jericho_falls/.github/workflows/ci.yml)");
+    let mut rows = Vec::new();
+    Markdown {
+        palette: &p,
+        width: 36,
+        details: false,
+    }
+    .render(&mut rows, &source);
+    assert_eq!(
+        rows.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        [
+            "  New / Updated Files",
+            "  • DashboardScreen.kt",
+            "  • ci.yml"
+        ]
+    );
+    rows.clear();
+    Markdown {
+        palette: &p,
+        width: 200,
+        details: true,
+    }
+    .render(&mut rows, &source);
+    assert!(rows[1].to_string().contains(path));
+}
+
+#[test]
+fn markdown_preserves_literals_and_renders_heading_code_without_padding() {
+    let p = TuiPalette::morpheus();
+    let mut rows = Vec::new();
+    Markdown{palette:&p,width:80,details:false}.render(&mut rows,"## Release gate (`v0.2`)\n\n\n[docs](https://example.org)\n```txt\n- [src](file:///home/a)\n```\n[unfinished](file:///x");
+    let rows: Vec<_> = rows.iter().map(ToString::to_string).collect();
+    assert_eq!(rows[0], "  Release gate (v0.2)");
+    assert_eq!(rows[2], "  [docs](https://example.org)");
+    assert!(rows[4].contains("- [src](file:///home/a)"));
+    assert!(rows[5].contains("[unfinished](file:///x"));
+}
+
+#[test]
+fn markdown_list_wraps_numbered_nested_and_wide_tokens() {
+    let p = TuiPalette::morpheus();
+    for (src, first, indent) in [
+        (
+            "12. **SDK** and `cargo-ndk` verification",
+            "  12. SDK",
+            "      ",
+        ),
+        (
+            "  - DashboardScreen.kt日本語👩‍💻.rs",
+            "    • Dashboard",
+            "      ",
+        ),
+    ] {
+        let mut rows = Vec::new();
+        Markdown {
+            palette: &p,
+            width: 16,
+            details: false,
+        }
+        .render(&mut rows, src);
+        assert!(rows[0].to_string().starts_with(first), "{rows:?}");
+        assert!(rows.len() > 1);
+        assert!(rows[1..].iter().all(|r| r.to_string().starts_with(indent)));
+        assert!(rows.iter().all(|r| r.width() <= 16));
+        assert_eq!(wrapped_line_count(&rows, 16), rows.len());
+    }
+}
+
+#[test]
+fn markdown_stream_reflows_on_resize_and_link_completion() {
+    let dir = std::env::temp_dir().join(format!("md-resize-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    let p = TuiPalette::morpheus();
+    state.live_text =
+        "1. Run `cargo test` and inspect the output\n  - [file.rs](file:///tmp/large/path/file.rs"
+            .into();
+    state.live_text_version += 1;
+    for width in [18, 55, 23] {
+        update_live_markdown_cache(&mut state, width, &p);
+        let mut expected = Vec::new();
+        Markdown {
+            palette: &p,
+            width,
+            details: false,
+        }
+        .render(&mut expected, &state.live_text);
+        let mut actual = state.cached_live_complete_lines.clone();
+        actual.extend(state.cached_live_tail_lines.clone());
+        assert_eq!(actual, expected);
+        assert_eq!(
+            state.cached_live_complete_rows,
+            wrapped_line_count(&state.cached_live_complete_lines, width)
+        );
+        if width == 55 {
+            state.live_text.push(')');
+            state.live_text_version += 1;
+        }
+    }
+    assert_eq!(state.cached_live_tail_lines[0].to_string(), "    • file.rs");
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -8,6 +8,7 @@
 mod clipboard;
 mod emblem;
 mod layout;
+mod markdown;
 mod selection;
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ mod tests;
 use self::clipboard::*;
 use self::emblem::*;
 use self::layout::*;
+use self::markdown::Markdown;
 use self::selection::*;
 
 use crate::commands::{self, CliError};
@@ -3917,6 +3919,7 @@ struct TuiState {
     /// Per-entry `(width, wrapped_rows_including_separator)` height cache for
     /// O(1) scroll height summation and viewport culling.
     rendered_entry_heights: Vec<(u16, usize)>,
+    transcript_width: u16,
     /// `(width, height, role, wrapped_rows)` of the title page. Its height is
     /// time-invariant, so a scrolled-away title page never needs the emblem
     /// projected again just to know how many rows to skip.
@@ -3940,7 +3943,7 @@ struct TuiState {
     cached_live_complete_rows: usize,
     cached_live_width: u16,
     /// Rendered trailing incomplete line (after the last `\n`), if any.
-    cached_live_tail_line: Option<Line<'static>>,
+    cached_live_tail_lines: Vec<Line<'static>>,
     live_thought: String,
     live_thought_version: u64,
     cached_thought_key: (u64, usize),
@@ -4292,6 +4295,7 @@ impl TuiState {
             archived_turns: 0,
             rendered_entries: Vec::new(),
             rendered_entry_heights: Vec::new(),
+            transcript_width: 0,
             welcome_rows_cache: None,
             emblem_visible: true,
             queued_prompts: VecDeque::new(),
@@ -4305,7 +4309,7 @@ impl TuiState {
             cached_live_complete_heights: Vec::new(),
             cached_live_complete_rows: 0,
             cached_live_width: 0,
-            cached_live_tail_line: None,
+            cached_live_tail_lines: Vec::new(),
             live_thought: String::new(),
             live_thought_version: 0,
             cached_thought_key: (0, 0),
@@ -4740,6 +4744,7 @@ impl TuiState {
             &self.palette,
             self.expand_tools,
             self.history_view,
+            self.transcript_width,
         );
         // Only the user's own prompt re-engages follow mode. Assistant text,
         // tool results, and system notices must never steal the viewport while
@@ -4851,6 +4856,7 @@ impl TuiState {
                     &self.palette,
                     self.expand_tools,
                     self.history_view,
+                    self.transcript_width,
                 );
                 Some(lines)
             } else {
@@ -4870,7 +4876,7 @@ impl TuiState {
         self.cached_live_complete_heights.clear();
         self.cached_live_complete_rows = 0;
         self.cached_live_width = 0;
-        self.cached_live_tail_line = None;
+        self.cached_live_tail_lines.clear();
     }
 
     fn toggle_history_view(&mut self, target: Option<HistoryViewMode>) {
@@ -15678,10 +15684,18 @@ fn wrapped_single_line_count(line: &Line<'_>, width: u16) -> usize {
 
 /// Incrementally parse newly appended bytes of `state.live_text` into
 /// `cached_live_complete_lines` (with per-line wrapped heights) and
-/// `cached_live_tail_line`, turning O(N^2) per-chunk streaming markdown into
-/// O(chunk_len).
+/// `cached_live_tail_lines`. Reparse the unfinished line on append and
+/// rebuild completed rows only when the layout changes.
 fn update_live_markdown_cache(state: &mut TuiState, width: u16, p: &TuiPalette) {
-    if state.cached_live_version != state.live_text_version {
+    let md = Markdown {
+        palette: p,
+        width,
+        details: state.expand_tools,
+    };
+    if state.cached_live_width != width {
+        state.invalidate_live_cache();
+    }
+    if state.cached_live_version != state.live_text_version || state.cached_live_width != width {
         if state.live_text.len() < state.cached_live_bytes {
             state.invalidate_live_cache();
         }
@@ -15691,11 +15705,10 @@ fn update_live_markdown_cache(state: &mut TuiState, width: u16, p: &TuiPalette) 
             let line_end = cursor + nl_rel;
             let raw = remainder[cursor..line_end].trim_end_matches('\r');
             let before = state.cached_live_complete_lines.len();
-            render_markdown_line(
+            md.line(
                 &mut state.cached_live_complete_lines,
                 &mut state.cached_live_in_code,
                 raw,
-                p,
             );
             if state.cached_live_width == width {
                 for line in &state.cached_live_complete_lines[before..] {
@@ -15710,13 +15723,10 @@ fn update_live_markdown_cache(state: &mut TuiState, width: u16, p: &TuiPalette) 
         state.cached_live_bytes += cursor;
 
         let tail = remainder[cursor..].trim_end_matches('\r');
-        if tail.is_empty() {
-            state.cached_live_tail_line = None;
-        } else {
-            let mut tmp_in_code = state.cached_live_in_code;
-            let mut tmp_lines = Vec::with_capacity(1);
-            render_markdown_line(&mut tmp_lines, &mut tmp_in_code, tail, p);
-            state.cached_live_tail_line = tmp_lines.into_iter().next();
+        state.cached_live_tail_lines.clear();
+        if !tail.is_empty() {
+            let mut code = state.cached_live_in_code;
+            md.line(&mut state.cached_live_tail_lines, &mut code, tail);
         }
         state.cached_live_version = state.live_text_version;
     }
@@ -15797,6 +15807,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         }
     };
 
+    // Reflow list continuations after a resize.
+    if state.transcript_width != inner.width {
+        state.transcript_width = inner.width;
+        state.rendered_entries.fill(None);
+        state.rendered_entry_heights.fill((0, 0));
+    }
     // Lazily maintain per-entry wrapped heights for the active viewport width
     // so summing history height and culling off-screen entries is O(entries)
     // with zero per-frame allocations.
@@ -15819,6 +15835,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                             &state.palette,
                             state.expand_tools,
                             state.history_view,
+                            state.transcript_width,
                         );
                         &temp
                     }
@@ -15883,7 +15900,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
-            if let Some(tail) = &state.cached_live_tail_line {
+            if let Some((tail, prior)) = state.cached_live_tail_lines.split_last() {
+                live_post_lines.extend_from_slice(prior);
                 let mut tail_line = tail.clone();
                 if cursor_on && !state.live_phase_thought {
                     tail_line
@@ -16114,6 +16132,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                     &state.palette,
                     state.expand_tools,
                     state.history_view,
+                    state.transcript_width,
                 );
                 state.rendered_entries[index] = Some(lines);
             }
@@ -16166,6 +16185,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                         &state.palette,
                         state.expand_tools,
                         state.history_view,
+                        state.transcript_width,
                     );
                     state.rendered_entries[index] = Some(lines);
                 }
@@ -16316,6 +16336,7 @@ fn render_entry(
     p: &TuiPalette,
     expand_tools: bool,
     history_view: HistoryViewMode,
+    width: u16,
 ) {
     match entry {
         EntryKind::User { text } => {
@@ -16380,7 +16401,12 @@ fn render_entry(
                     }
                 }
             }
-            render_markdown(lines, text, p);
+            Markdown {
+                palette: p,
+                width,
+                details: expand_tools,
+            }
+            .render(lines, text);
             lines.push(Line::from(vec![
                 Span::styled("  ", Style::default()),
                 Span::styled(footer.clone(), Style::default().fg(p.muted)),
@@ -16630,7 +16656,12 @@ fn render_entry(
                 }
             }
             if !text.trim().is_empty() {
-                render_markdown(lines, text, p);
+                Markdown {
+                    palette: p,
+                    width,
+                    details: expand_tools,
+                }
+                .render(lines, text);
             }
             if !footer.trim().is_empty() {
                 lines.push(Line::from(vec![
@@ -17183,65 +17214,6 @@ fn render_tool_pill(
     Line::from(spans)
 }
 
-fn render_markdown_line(
-    lines: &mut Vec<Line<'static>>,
-    in_code: &mut bool,
-    raw: &str,
-    p: &TuiPalette,
-) {
-    if let Some(rest) = raw.trim_start().strip_prefix("```") {
-        *in_code = !*in_code;
-        if *in_code {
-            let lang = rest.trim();
-            let label = if lang.is_empty() { "code" } else { lang };
-            lines.push(Line::from(vec![
-                Span::styled("  ▎ ", Style::default().fg(p.muted).bg(p.surface_alt)),
-                Span::styled(
-                    format!("{label} "),
-                    Style::default().fg(p.muted).bg(p.surface_alt),
-                ),
-            ]));
-        }
-        return;
-    }
-    if *in_code {
-        lines.push(Line::from(vec![
-            Span::styled("  ▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
-            Span::styled(
-                format!("{raw} "),
-                Style::default().fg(p.code_fg).bg(p.surface_alt),
-            ),
-        ]));
-        return;
-    }
-
-    if let Some(heading) = raw
-        .strip_prefix("### ")
-        .or_else(|| raw.strip_prefix("## "))
-        .or_else(|| raw.strip_prefix("# "))
-    {
-        lines.push(Line::from(vec![
-            Span::styled("  ", Style::default()),
-            Span::styled(
-                heading.to_string(),
-                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        return;
-    }
-
-    let mut spans = vec![Span::styled("  ", Style::default())];
-    spans.extend(parse_inline_markdown(raw, p));
-    lines.push(Line::from(spans));
-}
-
-fn render_markdown(lines: &mut Vec<Line<'static>>, text: &str, p: &TuiPalette) {
-    let mut in_code = false;
-    for raw in text.lines() {
-        render_markdown_line(lines, &mut in_code, raw, p);
-    }
-}
-
 /// A finished turn's reasoning, collapsed to one line by default. `Ctrl+O`
 /// (the existing details toggle) expands it in place; the full tail is already
 /// kept in the entry, so no disk read is needed.
@@ -17289,64 +17261,6 @@ fn render_thought_block(
             ]));
         }
     }
-}
-
-fn parse_inline_markdown(line: &str, p: &TuiPalette) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut chars = line.chars().peekable();
-    let mut buf = String::new();
-
-    while let Some(ch) = chars.next() {
-        if ch == '`' {
-            if !buf.is_empty() {
-                spans.push(Span::styled(
-                    std::mem::take(&mut buf),
-                    Style::default().fg(p.text),
-                ));
-            }
-            let mut code = String::new();
-            for next in chars.by_ref() {
-                if next == '`' {
-                    break;
-                }
-                code.push(next);
-            }
-            spans.push(Span::styled(
-                format!(" {code} "),
-                Style::default().fg(p.code_fg).bg(p.surface_alt),
-            ));
-        } else if ch == '*' && chars.peek() == Some(&'*') {
-            chars.next();
-            if !buf.is_empty() {
-                spans.push(Span::styled(
-                    std::mem::take(&mut buf),
-                    Style::default().fg(p.text),
-                ));
-            }
-            let mut bold = String::new();
-            while let Some(next) = chars.next() {
-                if next == '*' && chars.peek() == Some(&'*') {
-                    chars.next();
-                    break;
-                }
-                bold.push(next);
-            }
-            spans.push(Span::styled(
-                bold,
-                Style::default().fg(p.text).add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            buf.push(ch);
-        }
-    }
-
-    if !buf.is_empty() {
-        spans.push(Span::styled(buf, Style::default().fg(p.text)));
-    }
-    if spans.is_empty() {
-        spans.push(Span::styled("", Style::default().fg(p.text)));
-    }
-    spans
 }
 
 fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette) {
@@ -23744,7 +23658,12 @@ fn render_agent_output<'a>(
         .is_some_and(|cache| cache.output_version == agent.output_version && cache.width == width);
     if !fresh {
         let mut lines: Vec<Line<'static>> = Vec::new();
-        render_markdown(&mut lines, &agent.output, p);
+        Markdown {
+            palette: p,
+            width,
+            details: false,
+        }
+        .render(&mut lines, &agent.output);
 
         // Bound the retained render to the wrapped equivalent of the raw
         // output cap. A pathological stream of one-word lines can therefore
