@@ -819,6 +819,8 @@ reliability, performance and polish work on existing functionality.
     unavailable with the missing key named.
   - `morpheus-cli/src/tui/mod.rs`: a rejected model produces an actionable
     `press Ctrl+P` hint (`HarnessFailure::Model`).
+  - `morpheus-cli/src/doctor.rs`: the team check shows the model a delegated
+    child will actually receive (`dispatch_config_for`), not a stale profile id.
 - tests:
   - `cli::explicit_harness_uses_that_harnesses_model_catalog`
   - `cli::reasonix_corrects_a_model_its_live_catalog_does_not_offer`
@@ -826,6 +828,7 @@ reliability, performance and polish work on existing functionality.
   - `tui::tests::priority_catalog_replaces_only_that_harness`
   - `tui::tests::failure_classifier_detects_auth_and_quota_cleanly`
   - `models::tests::reasonix_doctor_models_are_the_resolved_catalog`
+  - `doctor::team_check_shows_the_model_a_delegated_child_will_use`
 - verification: compiled-binary dry-run argv assertions, a PTY startup that
   reconciles the model within 4 s and persists it to `prefs.json`, and the
   installed Reasonix accepting the selected id (it then reports the missing

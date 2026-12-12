@@ -20,6 +20,9 @@
   flaked under load). Appends now register their handles; exit joins them,
   flushed prefs/prompt-history writes are ordered, and a turn still streaming
   at exit persists its visible partial text marked `interrupted`.
+- **`morpheus doctor` shows the effective team model.** The team check now
+  reports the model a delegated child will actually receive, instead of a stale
+  profile id that dispatch would replace.
 - **Reasonix availability follows `reasonix doctor`.** `provider.key_present:
   false` now marks every model on that provider unavailable with the missing
   key named, instead of showing `ok` for a model the harness cannot

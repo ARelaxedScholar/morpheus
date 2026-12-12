@@ -110,3 +110,37 @@ fn deep_checks_probe_versions_and_the_full_chain() {
         "{reach:#}"
     );
 }
+
+#[test]
+fn team_check_shows_the_model_a_delegated_child_will_use() {
+    let ws = TestWorkspace::new("doctor-effective-team");
+    ws.init();
+    // Claude's catalog resolves `claude-opus-5-5`; the profile says otherwise.
+    let catalog = ws.home.join(".claude/cache/model-catalog");
+    std::fs::create_dir_all(&catalog).expect("catalog dir");
+    std::fs::write(
+        catalog.join("catalog.json"),
+        r#"{"catalog":{"config":{"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main"}]},"state":{"model":"claude-opus-5-5"}}}"#,
+    )
+    .expect("catalog");
+    let profile = ws
+        .read("profiles/implementer.toml")
+        .replace("harness = \"reasonix\"", "harness = \"claude\"")
+        .replace("model = \"deepseek-v4.1-pro\"", "model = \"stale-model\"");
+    ws.write("profiles/implementer.toml", &profile);
+
+    let output = ws.run(&["--json", "doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = support::json_stdout(&output);
+    let team = check(&value, "team");
+    let detail = team["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("implementer=claude/claude-opus-5-5"),
+        "doctor must show the effective model, got: {detail}"
+    );
+    assert!(!detail.contains("stale-model"), "{detail}");
+}

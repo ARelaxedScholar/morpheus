@@ -359,11 +359,19 @@ fn collect(app: &App, deep: bool) -> Result<Report, CliError> {
                 let fallback = engine
                     .as_ref()
                     .map(|engine| {
+                        // Show the model a delegated child will actually get,
+                        // not a stale profile id that an explicit override
+                        // would replace.
+                        let config = crate::commands::dispatch_config_for(
+                            engine,
+                            &app.tab,
+                            app.permission.unwrap_or_default(),
+                        );
                         ["implementer", "reviewer"]
                             .iter()
                             .filter_map(|role| {
-                                engine.profile(role).ok().map(|profile| {
-                                    format!("{role}={}/{}", profile.harness, profile.model)
+                                config.target(role).map(|target| {
+                                    format!("{role}={}/{}", target.harness, target.model)
                                 })
                             })
                             .collect::<Vec<_>>()

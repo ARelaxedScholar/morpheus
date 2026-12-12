@@ -2511,7 +2511,7 @@ fn run_dry_native(
 /// Default delegation targets for a CLI orchestrator run. The TUI supplies its
 /// user-configured /team bindings instead; the CLI falls back to the role
 /// profiles so `morpheus run --role orchestrator` still has a working team.
-fn dispatch_config_for(
+pub(crate) fn dispatch_config_for(
     engine: &MorpheusEngine,
     tab: &str,
     permission: PermissionPosture,
