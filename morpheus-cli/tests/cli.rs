@@ -290,6 +290,144 @@ fn builtin_dry_run_shows_four_tools_when_freehand_is_off() {
 }
 
 #[test]
+fn explicit_harness_uses_that_harnesses_model_catalog() {
+    let dir = temp_dir("harness-model");
+    assert!(run(&dir, &["init"]).status.success());
+    let home = dir.join("home");
+    let catalog_dir = home.join(".claude/cache/model-catalog");
+    std::fs::create_dir_all(&catalog_dir).unwrap();
+    std::fs::write(
+        catalog_dir.join("catalog.json"),
+        r#"{"catalog":{"config":{"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main"}]},"state":{"model":"claude-opus-5-5"}}}"#,
+    )
+    .unwrap();
+
+    // `free` is a Reasonix profile. Selecting Claude must not forward the
+    // Reasonix model id to Claude.
+    let output = base(&dir)
+        .env("HOME", &home)
+        .arg("--json")
+        .args([
+            "--permission",
+            "allow",
+            "run",
+            "--role",
+            "free",
+            "--harness",
+            "claude",
+            "--dry-run",
+            "hello",
+        ])
+        .output()
+        .expect("spawn morpheus");
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["model"], "claude-opus-5-5", "{value}");
+    let args: Vec<&str> = value["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    let model = args
+        .windows(2)
+        .find(|pair| pair[0] == "--model")
+        .map(|pair| pair[1])
+        .expect("native command carries a model");
+    assert_eq!(model, "claude-opus-5-5");
+    assert!(!args.contains(&"deepseek-v4.1-pro"));
+}
+
+#[test]
+fn reasonix_corrects_a_model_its_live_catalog_does_not_offer() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("reasonix-live-model");
+    assert!(run(&dir, &["init"]).status.success());
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("reasonix");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+case "$*" in
+  *doctor*)
+    cat <<'JSON'
+{"config":{"default_model":"deepseek-flash"},"providers":[{"name":"deepseek","models":["deepseek-flash"]}]}
+JSON
+    ;;
+  *)
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let output = base(&dir)
+        .env("HOME", &home)
+        .env("PATH", path)
+        .env_remove("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY")
+        .arg("--json")
+        .args(["run", "--role", "free", "--dry-run", "hello"])
+        .output()
+        .expect("spawn morpheus");
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["model"], "deepseek/deepseek-flash", "{value}");
+    let args: Vec<&str> = value["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    let model = args
+        .windows(2)
+        .find(|pair| pair[0] == "--model")
+        .map(|pair| pair[1])
+        .expect("reasonix command carries a model");
+    assert_eq!(model, "deepseek/deepseek-flash");
+}
+
+#[test]
+fn edg_axis_accepts_the_spec_and_cli_spellings() {
+    let dir = temp_dir("edg-spelling");
+    assert!(run(&dir, &["init"]).status.success());
+    let mut seen = Vec::new();
+    for spelling in ["gdr_ccs", "gdr-ccs"] {
+        let output = run_json(
+            &dir,
+            &[
+                "run",
+                "--role",
+                "implementer",
+                "--harness",
+                "morpheus",
+                "--edg",
+                spelling,
+                "--dry-run",
+                "hello",
+            ],
+        );
+        assert!(output.status.success(), "{spelling}: {}", stdout(&output));
+        let value = json_of(&output);
+        seen.push(value["policy"]["edg"].clone());
+    }
+    assert_eq!(seen[0], seen[1], "both spellings must select the same axis");
+    assert_eq!(seen[0], "gdr_ccs");
+}
+
+#[test]
 fn builtin_read_only_dry_run_has_no_writing_tools() {
     let dir = temp_dir("builtin-read-only");
     let output = run_json(
@@ -762,6 +900,8 @@ fn pi_dry_run_builds_the_official_headless_command() {
             "reviewer",
             "--harness",
             "pi",
+            "--model",
+            "claude-opus",
             "--dry-run",
             "review this",
         ],
@@ -812,6 +952,8 @@ fn claude_implementer_dry_run_maps_toolsets_to_native_names() {
             "implementer",
             "--harness",
             "claude",
+            "--model",
+            "deepseek-v4.1-pro",
             "--relax-unenforced-axes",
             "--dry-run",
             "implement feature",
@@ -870,6 +1012,8 @@ fn reasonix_implementer_dry_run_sends_native_write_tools() {
             "implementer",
             "--harness",
             "reasonix",
+            "--model",
+            "deepseek-v4.1-pro",
             "--dry-run",
             "implement feature",
         ],
@@ -933,6 +1077,8 @@ fn pi_implementer_dry_run_sends_native_write_tools() {
             "implementer",
             "--harness",
             "pi",
+            "--model",
+            "deepseek-v4.1-pro",
             "--dry-run",
             "implement feature",
         ],
@@ -1127,6 +1273,8 @@ fn reasonix_dry_run_uses_print_json_not_the_redacted_event_stream() {
             "orchestrator",
             "--harness",
             "reasonix",
+            "--model",
+            "deepseek-v4.1-pro",
             "--dry-run",
             "say hello",
         ],
@@ -1293,6 +1441,12 @@ fn fake_plan_bins(result: &str, sentinel: &Path) -> PathBuf {
         &reasonix,
         format!(
             "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *doctor*)\n\
+                 printf '%s\\n' '{{\"config\":{{\"default_model\":\"deepseek-flash\"}},\"providers\":[{{\"name\":\"deepseek\",\"models\":[\"deepseek-flash\"]}}]}}'\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n\
              n=$(cat '{calls}' 2>/dev/null || echo 0)\n\
              n=$((n+1))\n\
              echo \"$n\" > '{calls}'\n\
@@ -1701,6 +1855,31 @@ fn fake_full_plan_bins_with_reviewer_repairs(plan_result: &str, sentinel: &Path)
     permissions.set_mode(0o755);
     std::fs::set_permissions(&script_path, permissions).unwrap();
     dir
+}
+
+#[test]
+fn a_plan_without_a_reviewer_reports_unverified_not_pass() {
+    let dir = temp_dir("orchestrator-unreviewed");
+    assert!(run(&dir, &["init"]).status.success());
+    let sentinel = dir.join("dispatched.sentinel");
+    let plan = "```morpheus-plan\n{\"goal\":\"ship it\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"}]}\n```";
+    let bin = fake_full_plan_bins(plan, &sentinel);
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert!(
+        output.status.success(),
+        "execution succeeded even though it was not reviewed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
+    assert_eq!(value["plan"]["status"], "unverified", "{value}");
+    assert!(value["plan"]["verdict"].is_null(), "{value}");
+    assert!(value["synthesis"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Synthesis"));
+    assert!(sentinel.exists(), "the implementer step must have run");
 }
 
 #[test]
