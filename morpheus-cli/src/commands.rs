@@ -2088,6 +2088,7 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     if spec.read_only {
         profile = profile.read_only();
     }
+    let profile_harness = profile.harness.clone();
     let mut ctx = engine.context_for_role(new_request_id(), &spec.role)?;
 
     if let Some(harness) = &spec.harness {
@@ -2097,6 +2098,43 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     }
     let harness = adapter_for(&ctx.harness)?;
     let builtin_harness = matches!(ctx.harness.as_str(), "morpheus" | "builtin");
+    // An explicit `--harness` chooses a different agent; the profile's model
+    // belongs to the profile's harness and may not exist there at all (for
+    // example a Reasonix model id handed to Claude). Unless the operator named
+    // a model, resolve the target harness's own default instead of forwarding
+    // a foreign id. Reasonix publishes an authoritative live catalog and
+    // validates it in `session/new`, so ask it rather than reading a config
+    // whose unknown entries it silently drops; a configured id it does not
+    // list is corrected even without a `--harness` override.
+    if spec.model.is_none() && !builtin_harness {
+        let overridden = spec.harness.is_some() && ctx.harness != profile_harness;
+        let authoritative = ctx.harness == "reasonix";
+        if overridden || authoritative {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let live = authoritative;
+            let picked = morpheus_runtime::models::default_model_with(
+                &ctx.harness,
+                Some(engine.workspace()),
+                home.as_deref(),
+                live,
+            );
+            let unnamed_model = overridden
+                || !morpheus_runtime::models::discover_models_with(
+                    &ctx.harness,
+                    Some(engine.workspace()),
+                    home.as_deref(),
+                    live,
+                )
+                .iter()
+                .any(|model| model.id == ctx.model);
+            if unnamed_model {
+                if let Some(picked) = picked {
+                    ctx.model = picked.id;
+                    ctx.tier = picked.tier;
+                }
+            }
+        }
+    }
     // A delegated child, and the plan protocol's own planner turn, carry a
     // Morpheus-generated policy. Resolve it against the adapter that will run
     // it before an explicit operator override is applied: an axis the adapter

@@ -409,6 +409,15 @@ fn discover_reasonix(
                 return models;
             }
         }
+    } else if let Some(output) = cached_live_models("reasonix", "reasonix", &["doctor", "--json"]) {
+        // A recent resolved catalog is authoritative even when the caller
+        // asked for a non-blocking default (the TUI startup path). Reading it
+        // from disk costs no subprocess and avoids handing a harness a model
+        // its own config parser no longer resolves.
+        let models = parse_reasonix_doctor(&output, "reasonix doctor (cached)");
+        if !models.is_empty() {
+            return models;
+        }
     }
     let mut candidates = Vec::new();
     if let Some(ws) = workspace_dir {
@@ -508,6 +517,18 @@ fn parse_reasonix_doctor(text: &str, source: &str) -> Vec<DiscoveredModel> {
         let Some(name) = provider.get("name").and_then(Value::as_str) else {
             continue;
         };
+        let api_key_env = provider
+            .get("api_key_env")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|env| !env.is_empty())
+            .map(str::to_string);
+        // Reasonix reports whether its own key store has a credential. A
+        // model the harness cannot authenticate is listed but not usable.
+        let key_present = provider
+            .get("key_present")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let entries = provider
             .get("models")
             .and_then(Value::as_array)
@@ -528,7 +549,16 @@ fn parse_reasonix_doctor(text: &str, source: &str) -> Vec<DiscoveredModel> {
                 format!("{prefix}{entry}")
             };
             let is_default = default_model == Some(id.as_str()) || default_model == Some(entry);
-            models.push(make(id, Some(name.to_string()), is_default, source));
+            let mut model = make(id, Some(name.to_string()), is_default, source);
+            model.api_key_env = api_key_env.clone();
+            if !key_present {
+                model.available = false;
+                model.note = Some(match api_key_env.as_deref() {
+                    Some(env) => format!("needs {env} (reasonix reports no stored key)"),
+                    None => "reasonix reports no stored key".to_string(),
+                });
+            }
+            models.push(model);
         }
     }
     dedupe_models(models)
@@ -1329,6 +1359,18 @@ pub fn clear_live_model_cache() {
     }
 }
 
+/// Read a live catalog previously written by `run_live_models` without
+/// running the harness command. Returns `None` when the cache is missing,
+/// stale, or records a failure.
+fn cached_live_models(harness: &str, program: &str, args: &[&str]) -> Option<String> {
+    let dir = model_cache_dir()?;
+    let key = model_cache_key(harness, program, args);
+    match read_disk_model_cache(&dir, &key) {
+        Some(Ok(output)) => Some(output),
+        _ => None,
+    }
+}
+
 fn run_live_models(
     harness: &str,
     program: &str,
@@ -1914,8 +1956,8 @@ mod tests {
         let text = r#"{
             "config": {"default_model": "deepseek-flash/deepseek-flash"},
             "providers": [
-                {"name": "deepseek-flash", "models": ["deepseek-flash"]},
-                {"name": "deepseek-pro", "models": ["deepseek-v4-pro", ""]}
+                {"name": "deepseek-flash", "models": ["deepseek-flash"], "api_key_env": "DEEPSEEK_API_KEY", "key_present": false},
+                {"name": "deepseek-pro", "models": ["deepseek-v4-pro", ""], "api_key_env": "DEEPSEEK_API_KEY", "key_present": true}
             ]
         }"#;
         let models = parse_reasonix_doctor(text, "reasonix doctor");
@@ -1930,6 +1972,13 @@ mod tests {
         assert_eq!(models[0].provider.as_deref(), Some("deepseek-flash"));
         assert!(models[0].is_default);
         assert!(!models[1].is_default);
+        assert!(!models[0].available, "a keyless provider is not usable");
+        assert!(models[0]
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("DEEPSEEK_API_KEY"));
+        assert!(models[1].available);
     }
 
     #[test]
