@@ -231,6 +231,14 @@ fn wrap_item(lines: &mut Vec<Row>, spans: Vec<Piece>, width: usize) {
         } else {
             Span::raw(" ".repeat(indent))
         }];
+        // Non-painting spans tell selection to undo a hanging indent. A
+        // second marker means the wrap split a token without a space.
+        if start > 0 {
+            row.push(Span::raw(""));
+            if !text[..start].ends_with(' ') {
+                row.push(Span::raw(""));
+            }
+        }
         while span_idx < spans.len() && span_start < end {
             let span = &spans[span_idx];
             let span_end = span_start + span.content.len();

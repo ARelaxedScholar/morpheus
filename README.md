@@ -403,6 +403,18 @@ For queries of at least three characters, background search reads up to
 64 MiB per conversation, including Morpheus visual transcripts. Use `Tab`
 to filter by harness.
 
+### Selecting and pasting text
+
+Drag in the transcript to copy on release. Keep the mouse button down and
+scroll the wheel, or drag above or below the transcript to extend the selection.
+A resize that changes the transcript width cancels the selection.
+
+Soft wraps are joined on copy. Code indentation and blank lines are preserved
+without the decorative gutter. Copying uses the displayed text, so expand
+details first if you need full file paths. Multiline pastes preserve tabs
+and normalize line endings to LF. Delete a large paste's placeholder to
+exclude it from the next message.
+
 ### Reading long replies
 
 Local Markdown file links show their labels in the transcript and agent monitor.

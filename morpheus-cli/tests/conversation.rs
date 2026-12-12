@@ -108,3 +108,139 @@ fn a_conversation_survives_exit_and_is_found_by_its_content() {
     assert!(found_user, "user text was not persisted");
     assert!(found_answer, "assistant text was not persisted");
 }
+
+#[test]
+fn terminal_drag_copies_logical_code_lines_through_clipboard_helper() {
+    let ws = TestWorkspace::new("select");
+    ws.init();
+    let clip = ws.bin.join("clip");
+    for name in ["xclip", "wl-copy", "pbcopy", "xsel"] {
+        ws.install_binary(name, &format!("#!/bin/sh\ncat > '{}'\n", clip.display()));
+    }
+    const CODE: &str = "START_COPY\n    let result = very_long_function_name_with_arguments(42, 123, 456, 789);\n\nEND_COPY";
+    let provider = FakeProvider::start(|_, _| {
+        vec![
+            Chunk::text(format!("```rust\n{CODE}\n```")),
+            Chunk::Finish("stop"),
+            Chunk::Done,
+        ]
+    });
+    let mut tui = ws.spawn_pane_with_env(
+        &[
+            "--role",
+            "free",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "ollama",
+            "--base-url",
+            &provider.base_url(),
+        ],
+        36,
+        68,
+        &[
+            ("OLLAMA_HOST", provider.base_url()),
+            ("PATH", ws.path_env()),
+            ("DISPLAY", ":test".into()),
+        ],
+    );
+    tui.wait_for_text("MORPHEUS", Duration::from_secs(5));
+    tui.write_text("show code").unwrap();
+    tui.enter().unwrap();
+    tui.wait_for_text("END_COPY", START);
+    tui.wait_for_text("seq", Duration::from_secs(5));
+    let screen = tui.screen_text();
+    let row = |s: &str| screen.lines().position(|line| line.contains(s)).unwrap() + 1;
+    let a = row("START_COPY");
+    let b = row("END_COPY");
+    tui.write_bytes(format!("\x1b[<0;3;{a}M\x1b[<32;64;{b}M\x1b[<0;64;{b}m").as_bytes())
+        .unwrap();
+    tui.wait_for_text("copied", Duration::from_secs(5));
+    let copied = std::fs::read_to_string(clip).unwrap();
+    let prior = provider.request_count();
+    assert_eq!(copied, CODE);
+    // Feed the captured bytes back through bracketed paste, then check the
+    // actual provider payload. Embedded newlines must not submit early.
+    tui.write_bytes(format!("\x1b[200~{copied}\x1b[201~").as_bytes())
+        .unwrap();
+    tui.enter().unwrap();
+    assert!(provider.wait_for_requests(prior + 1, Duration::from_secs(5)));
+    let requests = provider.requests();
+    assert!(
+        requests[prior]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|msg| msg["role"] == "user"
+                && msg["content"].as_str().is_some_and(|s| s.contains(CODE))),
+        "{:?}",
+        requests[prior]["messages"]
+    );
+    quit(&mut tui);
+}
+
+#[test]
+fn wheel_during_reverse_drag_copies_rows_that_left_the_screen() {
+    let ws = TestWorkspace::new("select-scroll");
+    ws.init();
+    let clip = ws.bin.join("clip");
+    for name in ["xclip", "wl-copy", "pbcopy", "xsel"] {
+        ws.install_binary(name, &format!("#!/bin/sh\ncat > '{}'\n", clip.display()));
+    }
+    let provider = FakeProvider::start(|_, _| {
+        vec![
+            Chunk::text(
+                (0..90)
+                    .map(|i| format!("ROW-{i:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            Chunk::Finish("stop"),
+            Chunk::Done,
+        ]
+    });
+    let mut tui = ws.spawn_pane_with_env(
+        &[
+            "--role",
+            "free",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "ollama",
+            "--base-url",
+            &provider.base_url(),
+        ],
+        26,
+        100,
+        &[
+            ("OLLAMA_HOST", provider.base_url()),
+            ("PATH", ws.path_env()),
+            ("DISPLAY", ":test".into()),
+        ],
+    );
+    let wait = Duration::from_secs(5);
+    tui.wait_for_text("MORPHEUS", wait);
+    tui.write_text("many rows").unwrap();
+    tui.enter().unwrap();
+    tui.wait_for_text("ROW-89", wait);
+    tui.wait_for_text("seq", wait);
+    let row = |screen: &str, s: &str| screen.lines().position(|line| line.contains(s)).unwrap() + 1;
+    let b = row(&tui.screen_text(), "ROW-89");
+    tui.write_bytes(format!("\x1b[<0;16;{b}M").as_bytes())
+        .unwrap();
+    tui.write_bytes("\x1b[<64;16;10M".repeat(9).as_bytes())
+        .unwrap();
+    // Nine wheel events shift the viewport by 27 rows.
+    let a = b - 5;
+    tui.write_bytes(format!("\x1b[<32;3;{a}M\x1b[<0;3;{a}m").as_bytes())
+        .unwrap();
+    tui.wait_for_text("copied", wait);
+    assert_eq!(
+        std::fs::read_to_string(clip).unwrap(),
+        (57..90)
+            .map(|i| format!("ROW-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    quit(&mut tui);
+}

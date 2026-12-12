@@ -3998,7 +3998,6 @@ struct TuiState {
     auto_scroll: bool,
     last_max_scroll: usize,
     transcript_rect: Option<Rect>,
-    transcript_cells: Vec<Vec<String>>,
     text_selection: Option<TextSelection>,
     busy_since: Option<Instant>,
     started_at: Instant,
@@ -4353,7 +4352,6 @@ impl TuiState {
             auto_scroll: true,
             last_max_scroll: 0,
             transcript_rect: None,
-            transcript_cells: Vec::new(),
             text_selection: None,
             busy_since: None,
             started_at: Instant::now(),
@@ -5130,11 +5128,20 @@ impl TuiState {
         self.dispatch_prompt_with_images(msg.display, msg.text, msg.images);
     }
 
+    fn composer_message(&self) -> String {
+        // Indentation and the final newline can be significant in a pasted block.
+        if self.input.contains('\n') {
+            self.input.clone()
+        } else {
+            self.input.trim().to_owned()
+        }
+    }
+
     /// Take the next message the operator meant to send: the composer draft when
     /// it has content, otherwise the front queued prompt.
     fn take_outbound(&mut self) -> Option<QueuedPrompt> {
-        let raw_display = self.input.trim().to_string();
-        if raw_display.is_empty() && self.attached_images.is_empty() {
+        let raw_display = self.composer_message();
+        if raw_display.trim().is_empty() && self.attached_images.is_empty() {
             return self.queued_prompts.pop_front();
         }
         let raw = self.expand_pasted_blocks(raw_display.clone());
@@ -5241,7 +5248,6 @@ impl TuiState {
     }
 
     fn handle_paste(&mut self, raw: String) {
-        let raw = raw.replace('\t', "    ");
         let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(paths) = extract_pasted_image_paths(&normalized, &self.dir) {
             let mut attached_any = false;
@@ -5371,20 +5377,35 @@ impl TuiState {
                 active.push(img);
             }
         }
-        (text.trim().to_string(), active)
+        if text.contains('\n') {
+            (text, active)
+        } else {
+            (text.trim().to_owned(), active)
+        }
     }
 
-    fn expand_pasted_blocks(&mut self, mut text: String) -> String {
-        for block in self.pasted_blocks.drain(..) {
-            if text.contains(&block.tag) {
-                text = text.replacen(&block.tag, &block.content.replace('\t', "    "), 1);
+    fn expand_pasted_blocks(&mut self, text: String) -> String {
+        // Only substitute placeholders still present in the draft. Never scan
+        // inserted content for another block's tag.
+        let blocks = std::mem::take(&mut self.pasted_blocks);
+        if blocks.is_empty() {
+            return text;
+        }
+        let mut result = String::new();
+        let mut rest = text.as_str();
+        while let Some(i) = rest.find("[pasted text #") {
+            result.push_str(&rest[..i]);
+            rest = &rest[i..];
+            if let Some(block) = blocks.iter().find(|block| rest.starts_with(&block.tag)) {
+                result.push_str(&block.content);
+                rest = &rest[block.tag.len()..];
             } else {
-                // The tag was edited or deleted; never drop the pasted payload.
-                text.push_str("\n\n");
-                text.push_str(&block.content.replace('\t', "    "));
+                result.push('[');
+                rest = &rest[1..];
             }
         }
-        text
+        result.push_str(rest);
+        result
     }
 
     fn delete_forward(&mut self) {
@@ -7835,8 +7856,8 @@ impl TuiState {
     }
 
     fn submit(&mut self) {
-        let raw_display = self.input.trim().to_string();
-        if raw_display.is_empty() {
+        let raw_display = self.composer_message();
+        if raw_display.trim().is_empty() {
             return;
         }
         let raw = self.expand_pasted_blocks(raw_display.clone());
@@ -13074,6 +13095,7 @@ pub fn run(
     let mut dirty = true;
     let mut stream_dirty = false;
     let mut last_draw = Instant::now() - EMBLEM_FRAME_INTERVAL;
+    let mut last_drag_scroll = Instant::now();
     let mut last_anim_tick = Instant::now();
     // Account for POSIX `poll(2)` integer-millisecond truncation so a 16.667ms
     // target waking at 16.0-16.3ms fires cleanly instead of sleeping another 1-2ms.
@@ -13349,6 +13371,28 @@ pub fn run(
             }
         }
 
+        if let Some(sel) = state
+            .text_selection
+            .as_mut()
+            .filter(|s| s.dragging && s.edge != 0)
+        {
+            let period = Duration::from_millis(60);
+            anim_interval = Some(anim_interval.unwrap_or(period).min(period));
+            if now.duration_since(last_drag_scroll) >= period {
+                last_drag_scroll = now;
+                let next = if sel.edge < 0 {
+                    state.scroll.saturating_sub(1)
+                } else {
+                    (state.scroll + 1).min(state.last_max_scroll)
+                };
+                if next != state.scroll {
+                    sel.scroll(state.scroll, next);
+                    state.scroll = next;
+                    state.auto_scroll = next == state.last_max_scroll;
+                    dirty = true;
+                }
+            }
+        }
         if stream_dirty
             && now.saturating_duration_since(last_draw) + POLL_JITTER_ALLOWANCE
                 >= EMBLEM_FRAME_INTERVAL
@@ -13429,6 +13473,13 @@ pub fn run(
                     Event::Mouse(mouse) => {
                         if handle_mouse(&mut state, mouse) {
                             dirty = true;
+                            // Capture the initial page and every crossed page even if
+                            // release is already queued in this input batch.
+                            if state.text_selection.as_ref().is_some_and(|s| s.dragging)
+                                && !matches!(mouse.kind, MouseEventKind::Drag(_))
+                            {
+                                break;
+                            }
                         }
                     }
                     Event::Resize(_, _) => {
@@ -13799,11 +13850,7 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             // Drag-to-select inside the transcript area (no Shift required).
             if let Some(rect) = state.transcript_rect {
                 if rect_contains(rect, col, row) {
-                    state.text_selection = Some(TextSelection {
-                        anchor: (col, row),
-                        head: (col, row),
-                        dragging: true,
-                    });
+                    state.text_selection = Some(TextSelection::new(rect, state.scroll, col, row));
                     return true;
                 }
             }
@@ -13813,7 +13860,7 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             if let (Some(rect), Some(sel)) = (state.transcript_rect, state.text_selection.as_mut())
             {
                 if sel.dragging {
-                    sel.head = clamp_to_rect(col, row, rect);
+                    sel.drag(rect, state.scroll, col, row);
                     return true;
                 }
             }
@@ -13823,14 +13870,8 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             if let (Some(rect), Some(sel)) = (state.transcript_rect, state.text_selection.as_mut())
             {
                 if sel.dragging {
-                    sel.head = clamp_to_rect(col, row, rect);
-                    sel.dragging = false;
-                    let completed = *sel;
-                    if completed.anchor == completed.head {
-                        state.text_selection = None;
-                        return true;
-                    }
-                    let text = extract_selection_text(&state.transcript_cells, rect, completed);
+                    sel.drag(rect, state.scroll, col, row);
+                    let text = sel.finish();
                     if text.is_empty() {
                         state.text_selection = None;
                     } else {
@@ -13851,6 +13892,19 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             return false;
         }
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            if let Some(sel) = state.text_selection.as_mut().filter(|s| s.dragging) {
+                let step = TRANSCRIPT_SCROLL_LINES
+                    .min(state.transcript_rect.map_or(1, |r| r.height as usize));
+                let next = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                    state.scroll.saturating_sub(step)
+                } else {
+                    (state.scroll + step).min(state.last_max_scroll)
+                };
+                sel.scroll(state.scroll, next);
+                state.scroll = next;
+                state.auto_scroll = next == state.last_max_scroll;
+                return true;
+            }
             state.text_selection = None;
         }
         _ => return false,
@@ -14996,22 +15050,19 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         ])
         .split(area);
 
-    let transcript_area = if state.show_inspector && chunks[0].width >= 76 {
+    state.transcript_rect = None;
+    if state.show_inspector && chunks[0].width >= 76 {
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
             .split(chunks[0]);
         draw_transcript(frame, body[0], state, &p);
         draw_inspector(frame, body[1], state, &p);
-        body[0]
     } else {
         draw_transcript(frame, chunks[0], state, &p);
-        chunks[0]
-    };
-    state.transcript_rect = Some(transcript_area);
-    state.transcript_cells = capture_rect_cells(frame.buffer_mut(), transcript_area);
-    if let Some(sel) = state.text_selection {
-        apply_selection_highlight(frame.buffer_mut(), transcript_area, sel, p.accent, p.bg);
+    }
+    if let (Some(sel), Some(rect)) = (&state.text_selection, state.transcript_rect) {
+        sel.highlight(frame.buffer_mut(), rect, state.scroll, p.accent, p.bg);
     }
 
     if !slash_matches.is_empty() {
@@ -16058,8 +16109,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             max_scroll,
             previous_max_scroll,
         );
-        state.scroll = scroll;
-        state.auto_scroll = auto_scroll;
+        if state.text_selection.as_ref().is_some_and(|s| s.dragging) {
+            state.scroll = state.scroll.min(max_scroll);
+        } else {
+            state.scroll = scroll;
+            state.auto_scroll = auto_scroll;
+        }
     }
 
     let emblem_rows = welcome_emblem_rows(inner.height);
@@ -16159,7 +16214,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             }
         }
         borrowed.extend(live_post_lines.iter().map(borrow_line));
-        let para = Paragraph::new(borrowed).wrap(Wrap { trim: false });
+
         let actual_rows = total_lines.min(viewport_h) as u16;
         let top_pad = inner.height.saturating_sub(actual_rows) / 2;
         let anchored = Rect {
@@ -16168,7 +16223,15 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             width: inner.width,
             height: actual_rows,
         };
-        frame.render_widget(para, anchored);
+        state.transcript_rect = Some(anchored);
+        paint_transcript(
+            frame,
+            borrowed,
+            anchored,
+            state.scroll,
+            0,
+            &mut state.text_selection,
+        );
     } else {
         // Zero-String-clone viewport culling across hero, history entries, AND
         // long streaming live responses: only lines intersecting
@@ -16280,11 +16343,18 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             }
         }
 
-        let para = Paragraph::new(borrowed).wrap(Wrap { trim: false });
         let local_scroll = view_start
             .saturating_sub(skipped_rows)
             .min(u16::MAX as usize) as u16;
-        frame.render_widget(para.scroll((local_scroll, 0)), inner);
+        state.transcript_rect = Some(inner);
+        paint_transcript(
+            frame,
+            borrowed,
+            inner,
+            state.scroll,
+            local_scroll,
+            &mut state.text_selection,
+        );
     }
 }
 

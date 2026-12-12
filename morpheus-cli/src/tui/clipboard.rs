@@ -98,10 +98,11 @@ pub(super) fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
             .stderr(Stdio::null())
             .spawn()
         {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if child.wait().is_ok_and(|s| s.success()) {
+            let written = child
+                .stdin
+                .take()
+                .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+            if child.wait().is_ok_and(|s| s.success()) && written {
                 return Ok(label);
             }
         }

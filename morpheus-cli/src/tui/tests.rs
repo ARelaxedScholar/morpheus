@@ -4104,3 +4104,22 @@ fn markdown_stream_reflows_on_resize_and_link_completion() {
     assert_eq!(state.cached_live_tail_lines[0].to_string(), "    • file.rs");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn multiline_paste_survives_submit_and_deleted_blocks_stay_deleted() {
+    let dir = std::env::temp_dir().join(format!("paste-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_, _, mut state) = plan_test_state(&dir);
+    for n in [2, 15] {
+        let text = "\tcall()\r\n    next()\r\n".repeat(n);
+        state.handle_paste(text.clone());
+        assert_eq!(
+            state.take_outbound().unwrap().text,
+            text.replace("\r\n", "\n")
+        );
+    }
+    state.handle_paste("private\n".repeat(20));
+    state.input = "replacement".into();
+    assert_eq!(state.take_outbound().unwrap().text, "replacement");
+    let _ = std::fs::remove_dir_all(dir);
+}
