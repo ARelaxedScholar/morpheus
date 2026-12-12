@@ -76,7 +76,7 @@ fn a_conversation_survives_exit_and_is_found_by_its_content() {
     for ch in "persisted-answer".chars() {
         second.write_text(&ch.to_string()).expect("type query");
     }
-    let found = second.wait_for(ANSWER, Duration::from_secs(10));
+    let found = second.wait_for(ANSWER, START);
     assert!(
         found.is_some(),
         "content search did not find a conversation by its assistant text\n{}",

@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "morpheus-cli"
-version = "0.1.3"
+version = "0.2.0-beta.1"
 dependencies = [
  "clap",
  "crossterm",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "morpheus-runtime"
-version = "0.1.3"
+version = "0.2.0-beta.1"
 dependencies = [
  "edelweiss",
  "libc",

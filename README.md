@@ -21,6 +21,14 @@ One fast native Rust binary (~11 MB stripped, ~5 MB tarball, ~3.6 ms CLI startup
 
 Switch models and harnesses mid-conversation with `Ctrl+P`, resume conversations from any harness with `/resume`, inspect and roll back agent edits with `/diff`, `/undo`, and `/worktree`, and script multi-agent roles from bash with `--json`.
 
+> **0.2.0 beta.** The deterministic fixture suite is green, including the new
+> `/bug` and `/git_issue` reporting path, but live vendor-harness/provider
+> verification and the material open items in
+> [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) are still in progress. Treat
+> this release as a beta for experienced terminal users, not as a claim that
+> every wrapped harness/provider has been live-verified. See
+> [CHANGELOG.md](CHANGELOG.md).
+
 ---
 
 ## Why Terminal-First?

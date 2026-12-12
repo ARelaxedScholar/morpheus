@@ -48,7 +48,7 @@
         rec {
           morpheus = pkgs.rustPlatform.buildRustPackage {
             pname = "morpheus";
-            version = "0.1.2";
+            version = "0.2.0-beta.1";
             src = source;
 
             cargoLock.lockFile = ./Cargo.lock;

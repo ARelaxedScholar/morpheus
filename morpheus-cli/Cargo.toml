@@ -1,6 +1,6 @@
 [package]
 name = "morpheus-cli"
-version = "0.1.3"
+version = "0.2.0-beta.1"
 edition = "2021"
 description = "Morpheus terminal control pane: one coherent chrome over every AI coding agent harness, with a formally verified policy core."
 license = "MIT"

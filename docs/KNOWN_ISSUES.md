@@ -142,3 +142,19 @@ what a user sees, the workaround, and what would make it done.
 - **Done when:** a bounded, opt-in authenticated probe exists that costs no
   model tokens (for example a models list call) and is clearly labeled as
   network I/O.
+
+## KI-13 — Diagnostic issue reporting is fixture-verified
+
+- **Symptom:** `/bug` and `/git_issue` are driven end-to-end through the
+  compiled TUI against a real TCP mock of the GitHub API, but no live GitHub
+  submission or live vendor-harness run is recorded yet.
+- **Scope:** the request shape, authentication resolution, exact approved ->
+  submitted payload correspondence, redaction, duplicate detection, linking,
+  commenting, cancellation, network/permission/auth failures, and active-agent
+  reporting are covered deterministically.
+- **Workaround:** export the reviewed Markdown with `w` and inspect it before
+  submitting; use a private test repository for the first live run.
+- **Done when:** a live submission against a private test repository and a
+  live vendor-harness report are recorded with date and version, and the
+  acceptance registry moves `CAP-17` to `verified_live`. Owner: Phase Nine /
+  release verification.
