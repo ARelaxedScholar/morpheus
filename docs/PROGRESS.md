@@ -110,19 +110,26 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
 
 ### ORCH-004 — Duplicate/preview agent messages corrupt plans and status
 - priority: P0
-- status: INVESTIGATING
+- status: VERIFIED_FIXTURE
 - objective: A transport that emits `item.updated` (partial) and
   `item.completed` (full) for the same assistant message must not produce two
   concatenated text blocks.
-- reproduction: fake harness emits a partial fence in `item.updated` then the
-  full fence in `item.completed`; the normalized reply contains two fences, the
-  first unclosed, and plan extraction fails with
-  `plan block is not valid JSON at line 2, column 1`.
-- root_cause: `extract_item` maps both event kinds to `Piece::Text`; the
-  normalizers append both.
-- implementation: pending.
-- tests: pending.
-- verification: pending.
+- reproduction: a fake harness emitted a partial fence in `item.updated` then
+  the full fence in `item.completed`; the normalized reply contained two
+  fences, the first unclosed, and plan extraction failed with
+  `plan block is not valid JSON at line 2, column 1`. The production CLI spent
+  a repair round and then degraded to a direct answer.
+- root_cause: `extract_item` mapped both event kinds to `Piece::Text`; the
+  normalizers appended both.
+- implementation: `theme::extract_object` treats `item.completed` as the only
+  authoritative agent-message text for Codex exec events. `item.updated` /
+  `item.started` still contribute tool progress, but not duplicate agent text.
+  This applies to both `normalize_harness_output` and `StreamNormalizer`.
+- tests: `theme::tests::codex_partial_snapshot_and_completion_are_one_plan_reply`
+  (both normalizers; exactly one plan fence, plan parses).
+- verification: VERIFIED_FIXTURE by the compiled CLI against a fake harness
+  that emits the partial snapshot and completion; the plan now executes with
+  `repairs=0` instead of degrading.
 
 ### ORCH-005 — Failing step evidence hidden from the operator
 - priority: P0

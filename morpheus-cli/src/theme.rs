@@ -1218,8 +1218,24 @@ fn extract_object(object: &Map<String, Value>) -> Vec<Piece> {
         "content_block_delta" | "content_block_start" => {
             return extract_stream_event(&Value::Object(object.clone()));
         }
-        "item.completed" | "item.updated" | "item.started" => {
+        // Codex `exec --json` reports an agent message twice: an `item.updated`
+        // / `item.started` progress snapshot and the authoritative
+        // `item.completed`. Only the completion carries the message for the
+        // reply; appending the snapshot as well duplicates prose and can split
+        // a `morpheus-plan` fence across two blocks. Tool progress is still
+        // useful, so only agent_message text is suppressed.
+        "item.completed" => {
             if let Some(item) = object.get("item") {
+                return extract_item(item);
+            }
+        }
+        "item.updated" | "item.started" => {
+            if let Some(item) = object.get("item") {
+                if item.get("type").and_then(Value::as_str) == Some("agent_message")
+                    || item.get("type").and_then(Value::as_str) == Some("agentMessage")
+                {
+                    return Vec::new();
+                }
                 return extract_item(item);
             }
         }
@@ -1793,6 +1809,58 @@ mod tests {
         let normalized = normalize_harness_output("codex", &raw);
         assert!(normalized.contains("Implemented it."));
         assert!(normalized.contains("· exec cargo test"));
+    }
+
+    #[test]
+    fn codex_partial_snapshot_and_completion_are_one_plan_reply() {
+        let plan = r#"```morpheus-plan
+{"goal":"g","steps":[{"id":"s1","role":"implementer","task":"t"}]}
+```"#;
+        let partial = "Here is the plan:\n```morpheus-plan\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s1\",";
+        let full = format!("Here is the plan:\n{plan}");
+        let raw = [
+            serde_json::json!({
+                "type": "item.updated",
+                "item": {"id": "m1", "type": "agent_message", "text": partial}
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "item.completed",
+                "item": {"id": "m1", "type": "agent_message", "text": full}
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        let normalized = normalize_harness_output("codex", &raw);
+        assert_eq!(
+            normalized.matches("```morpheus-plan").count(),
+            1,
+            "the snapshot must not create a second, unclosed fence: {normalized:?}"
+        );
+        assert!(matches!(
+            morpheus_runtime::plan::extract_plan(&normalized),
+            morpheus_runtime::plan::PlanParse::Found(_)
+        ));
+
+        let mut stream = StreamNormalizer::new();
+        let mut text = String::new();
+        for line in raw.lines() {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
+                if let Some(out) = stream.push_value(&value) {
+                    text.push_str(&out);
+                }
+            }
+        }
+        assert_eq!(
+            text.matches("```morpheus-plan").count(),
+            1,
+            "the live normalizer must not append the snapshot: {text:?}"
+        );
+        assert!(matches!(
+            morpheus_runtime::plan::extract_plan(&text),
+            morpheus_runtime::plan::PlanParse::Found(_)
+        ));
     }
 
     #[test]
