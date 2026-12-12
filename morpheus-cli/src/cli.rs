@@ -154,6 +154,14 @@ pub enum Command {
         action: Option<HandlesCmd>,
     },
 
+    /// Diagnose the workspace, configuration and (with --deep) live integrations.
+    Doctor {
+        /// Also probe installed harnesses, provider origins, the full ledger
+        /// chain and the full session index. Never makes a model call.
+        #[arg(long)]
+        deep: bool,
+    },
+
     /// Interactive terminal control pane.
     Pane {
         /// Initial role (defaults to the first loaded profile).

@@ -1,0 +1,773 @@
+//! `morpheus doctor` — cheap, machine-readable health checks with an opt-in
+//! deep pass.
+//!
+//! The default pass never spawns a harness, never contacts a provider and
+//! never makes a model call: it inspects the workspace, the profile store, the
+//! ledger tail, configuration files, PATH presence and key availability. The
+//! `--deep` pass additionally executes harness `--version` probes (with a hard
+//! timeout), opens a TCP connection to each configured provider origin, walks
+//! the full sight ledger chain and performs a full session discovery.
+//!
+//! Every check has a stable id so automation can key off it. Exit code is 0
+//! when nothing failed, 1 when at least one check failed. Warnings never fail
+//! a workspace.
+
+use crate::commands::CliError;
+use crate::App;
+use morpheus_runtime::adapters::all_harness_specs;
+use morpheus_runtime::{MorpheusEngine, RuntimeError};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Ok,
+    Warn,
+    Fail,
+    Skip,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Ok => "ok",
+            Status::Warn => "warn",
+            Status::Fail => "fail",
+            Status::Skip => "skip",
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Status::Ok => "✓",
+            Status::Warn => "!",
+            Status::Fail => "✗",
+            Status::Skip => "·",
+        }
+    }
+}
+
+struct Check {
+    id: &'static str,
+    status: Status,
+    detail: String,
+    duration_ms: u64,
+}
+
+struct Report {
+    checks: Vec<Check>,
+    started: Instant,
+}
+
+impl Report {
+    fn push(&mut self, id: &'static str, started: Instant, status: Status, detail: String) {
+        self.checks.push(Check {
+            id,
+            status,
+            detail,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    fn worst(&self) -> Status {
+        if self.checks.iter().any(|check| check.status == Status::Fail) {
+            Status::Fail
+        } else if self.checks.iter().any(|check| check.status == Status::Warn) {
+            Status::Warn
+        } else {
+            Status::Ok
+        }
+    }
+}
+
+pub fn run(app: &App, deep: bool) -> Result<i32, CliError> {
+    let report = collect(app, deep)?;
+    let overall = report.worst();
+
+    if app.json {
+        let value = json!({
+            "status": overall.as_str(),
+            "deep": deep,
+            "duration_ms": report.started.elapsed().as_millis() as u64,
+            "workspace": app.dir.display().to_string(),
+            "checks": report.checks.iter().map(|check| json!({
+                "id": check.id,
+                "status": check.status.as_str(),
+                "detail": check.detail,
+                "duration_ms": check.duration_ms,
+            })).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "{} {}\n",
+            app.theme.section("morpheus doctor"),
+            if deep {
+                app.theme.dim("deep")
+            } else {
+                app.theme
+                    .dim("cheap checks · --deep for integration probes")
+            }
+        ));
+        for check in &report.checks {
+            let tone = match check.status {
+                Status::Ok => app.theme.green(check.status.glyph()),
+                Status::Warn => app.theme.amber(check.status.glyph()),
+                Status::Fail => app.theme.red(check.status.glyph()),
+                Status::Skip => app.theme.dim(check.status.glyph()),
+            };
+            out.push_str(&format!(
+                "  {tone} {:<22} {}{}\n",
+                check.id,
+                check.detail,
+                if check.duration_ms >= 1 {
+                    format!("  ({}ms)", check.duration_ms)
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        let tone = match overall {
+            Status::Ok => app.theme.green("ok"),
+            Status::Warn => app.theme.amber("warnings"),
+            Status::Fail => app.theme.red("failed"),
+            Status::Skip => "skipped".to_string(),
+        };
+        out.push_str(&format!(
+            "\n{} {} · {:.2}s\n",
+            app.theme.dim("overall"),
+            tone,
+            report.started.elapsed().as_secs_f64()
+        ));
+        print!("{out}");
+    }
+
+    Ok(match overall {
+        Status::Fail => 1,
+        _ => 0,
+    })
+}
+
+fn collect(app: &App, deep: bool) -> Result<Report, CliError> {
+    let started = Instant::now();
+    let mut report = Report {
+        checks: Vec::new(),
+        started,
+    };
+    let host = crate::sanitize_segment(&crate::host_name(), "local");
+    let tab = crate::sanitize_segment(&app.tab, "local");
+
+    // --- workspace ---------------------------------------------------------
+    let t = Instant::now();
+    let write_probe = app.dir.join(".morpheus").join(format!(
+        "doctor-probe-{}-{}",
+        std::process::id(),
+        started.elapsed().as_nanos()
+    ));
+    let workspace_writable = (|| {
+        if let Some(parent) = write_probe.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::File::create(&write_probe)?;
+        file.write_all(b"ok")?;
+        std::fs::remove_file(&write_probe)
+    })();
+    match workspace_writable {
+        Ok(()) => report.push(
+            "workspace",
+            t,
+            Status::Ok,
+            format!("{} is a writable directory", app.dir.display()),
+        ),
+        Err(error) => report.push(
+            "workspace",
+            t,
+            Status::Fail,
+            format!("{} is not writable: {error}", app.dir.display()),
+        ),
+    }
+
+    let t = Instant::now();
+    let trusted = morpheus_runtime::is_workspace_trusted(&app.dir);
+    report.push(
+        "trust",
+        t,
+        if trusted { Status::Ok } else { Status::Warn },
+        if trusted {
+            "workspace is trusted; repo-scoped plugins/harnesses/profiles are active".into()
+        } else {
+            "workspace is untrusted; repo-scoped configs are ignored (run `morpheus trust` to enable)"
+                .into()
+        },
+    );
+
+    // --- engine, profiles, ledger ------------------------------------------
+    let t = Instant::now();
+    let engine = match app.engine() {
+        Ok(engine) => {
+            let roles: Vec<&str> = engine
+                .profiles()
+                .iter()
+                .map(|profile| profile.role.as_str())
+                .collect();
+            report.push(
+                "profiles",
+                t,
+                if roles.is_empty() {
+                    Status::Fail
+                } else {
+                    Status::Ok
+                },
+                format!("{} role profile(s): {}", roles.len(), roles.join(", ")),
+            );
+            Some(engine)
+        }
+        Err(error) => {
+            report.push(
+                "profiles",
+                t,
+                Status::Fail,
+                format!("profile store could not be opened: {error}"),
+            );
+            None
+        }
+    };
+
+    if let Some(engine) = engine.as_ref() {
+        let t = Instant::now();
+        match engine.ledger().last_row() {
+            Ok(Some(row)) => report.push(
+                "ledger.tail",
+                t,
+                Status::Ok,
+                format!("tab {tab}: last row is seq {} ({:?})", row.seq, row.kind),
+            ),
+            Ok(None) => report.push("ledger.tail", t, Status::Ok, "no ledger rows yet".into()),
+            Err(error) => report.push(
+                "ledger.tail",
+                t,
+                Status::Fail,
+                format!("ledger could not be read: {error}"),
+            ),
+        }
+        if deep {
+            let t = Instant::now();
+            match engine.ledger().verify_chain() {
+                Ok(chain) => report.push(
+                    "ledger.chain",
+                    t,
+                    Status::Ok,
+                    format!(
+                        "{} row(s) verified; head {}",
+                        chain.rows,
+                        &chain.head_sha256[..12]
+                    ),
+                ),
+                Err(error) => report.push(
+                    "ledger.chain",
+                    t,
+                    Status::Fail,
+                    format!("hash chain is broken: {error}"),
+                ),
+            }
+        }
+
+        let t = Instant::now();
+        let state_dir = engine.state_dir();
+        let logs = count_entries(&state_dir.join("logs"));
+        let transcripts = count_entries(&state_dir.join("transcripts"));
+        let cache = state_dir.join(".morpheus").join("sessions_cache_v2.json");
+        let cache_note = if cache.is_file() {
+            match std::fs::read_to_string(&cache)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            {
+                Some(Value::Array(items)) => format!("cache ok ({} entries)", items.len()),
+                _ => {
+                    report.checks.push(Check {
+                        id: "sessions.cache",
+                        status: Status::Warn,
+                        detail: "sessions cache is unreadable; the picker will rescan".into(),
+                        duration_ms: t.elapsed().as_millis() as u64,
+                    });
+                    "cache unreadable".to_string()
+                }
+            }
+        } else {
+            "no cache yet".to_string()
+        };
+        report.push(
+            "sessions.store",
+            t,
+            Status::Ok,
+            format!("{logs} ledger file(s), {transcripts} transcript(s), {cache_note}"),
+        );
+
+        if deep {
+            let t = Instant::now();
+            let mut count = 0usize;
+            morpheus_runtime::discover_resumable_sessions_streaming(state_dir, &host, |session| {
+                count += 1;
+                let _ = session;
+                true
+            });
+            report.push(
+                "sessions.discovery",
+                t,
+                Status::Ok,
+                format!("{count} resumable session(s) discovered"),
+            );
+        }
+    } else {
+        report.push(
+            "ledger.tail",
+            Instant::now(),
+            Status::Skip,
+            "profile store unavailable".into(),
+        );
+        report.push(
+            "sessions.store",
+            Instant::now(),
+            Status::Skip,
+            "profile store unavailable".into(),
+        );
+    }
+
+    // --- configuration ------------------------------------------------------
+    let t = Instant::now();
+    match morpheus_runtime::load_team(&app.dir) {
+        Ok(load) => {
+            let configured = [
+                ("supervisor", load.config.supervisor.as_ref()),
+                ("implementer", load.config.implementer.as_ref()),
+                ("reviewer", load.config.reviewer.as_ref()),
+            ]
+            .iter()
+            .filter_map(|(slot, member)| member.map(|member| format!("{slot}={}", member.label())))
+            .collect::<Vec<_>>();
+            let (status, detail) = if load.workspace_ignored_untrusted {
+                (
+                    Status::Warn,
+                    "workspace team.toml ignored because the workspace is untrusted".to_string(),
+                )
+            } else if configured.is_empty() {
+                let fallback = engine
+                    .as_ref()
+                    .map(|engine| {
+                        ["implementer", "reviewer"]
+                            .iter()
+                            .filter_map(|role| {
+                                engine.profile(role).ok().map(|profile| {
+                                    format!("{role}={}/{}", profile.harness, profile.model)
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    })
+                    .unwrap_or_default();
+                if fallback.is_empty() {
+                    (
+                        Status::Warn,
+                        "no team slots and no role profiles; delegation is unavailable".to_string(),
+                    )
+                } else {
+                    (
+                        Status::Ok,
+                        format!("no team.toml slots; delegating from role profiles: {fallback}"),
+                    )
+                }
+            } else {
+                (Status::Ok, configured.join(" · "))
+            };
+            report.push("team", t, status, detail);
+        }
+        Err(error) => report.push("team", t, Status::Fail, format!("team.toml: {error}")),
+    }
+
+    let t = Instant::now();
+    match morpheus_runtime::keybindings::load(&app.dir) {
+        Ok(load) => {
+            let (status, detail) = if load.workspace_ignored_untrusted {
+                (
+                    Status::Warn,
+                    "workspace keybindings ignored (untrusted workspace)".into(),
+                )
+            } else if !load.keymap.warnings.is_empty() {
+                (
+                    Status::Warn,
+                    format!(
+                        "{} binding(s) loaded with {} warning(s): {}",
+                        load.keymap.bindings.len(),
+                        load.keymap.warnings.len(),
+                        load.keymap.warnings.join("; ")
+                    ),
+                )
+            } else {
+                (
+                    Status::Ok,
+                    format!("{} binding(s) loaded", load.keymap.bindings.len()),
+                )
+            };
+            report.push("keybindings", t, status, detail);
+        }
+        Err(error) => report.push("keybindings", t, Status::Fail, format!("{error}")),
+    }
+
+    let t = Instant::now();
+    let registry = morpheus_runtime::McpRegistry::discover(
+        Some(&app.dir),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        trusted,
+    );
+    let enabled = registry.enabled().count();
+    report.push(
+        "mcp.config",
+        t,
+        Status::Ok,
+        format!(
+            "{} server(s) discovered, {} enabled",
+            registry.len(),
+            enabled
+        ),
+    );
+
+    // --- harnesses and providers -------------------------------------------
+    let t = Instant::now();
+    let mut installed = Vec::new();
+    let mut missing = Vec::new();
+    for spec in all_harness_specs() {
+        if spec.name == "morpheus" {
+            installed.push("morpheus (built-in)");
+            continue;
+        }
+        let Some(cli) = spec.cli.as_ref() else {
+            missing.push(spec.name);
+            continue;
+        };
+        if find_on_path(cli.program).is_some() {
+            installed.push(spec.name);
+        } else {
+            missing.push(spec.name);
+        }
+    }
+    report.push(
+        "harness.path",
+        t,
+        Status::Ok,
+        format!(
+            "installed: {}{}",
+            if installed.is_empty() {
+                "none".to_string()
+            } else {
+                installed.join(", ")
+            },
+            if missing.is_empty() {
+                String::new()
+            } else {
+                format!(" · missing: {}", missing.join(", "))
+            }
+        ),
+    );
+
+    let t = Instant::now();
+    let mut have_key = Vec::new();
+    let mut keyless = Vec::new();
+    let mut bad_provider = Vec::new();
+    if let Some(engine) = engine.as_ref() {
+        // Only providers that Morpheus itself calls need a key. External
+        // harnesses authenticate through their own CLIs; a profile's provider
+        // field is inert for them. This keeps the check truthful instead of
+        // demanding keys for credentials the operator does not need.
+        let mut used: Vec<String> = engine
+            .profiles()
+            .iter()
+            .filter(|profile| is_builtin(&profile.harness))
+            .map(|profile| profile.provider.trim().to_string())
+            .filter(|provider| !provider.is_empty())
+            .collect();
+        if let Ok(load) = morpheus_runtime::load_team(&app.dir) {
+            for slot in [
+                morpheus_runtime::TeamSlot::Supervisor,
+                morpheus_runtime::TeamSlot::Implementer,
+                morpheus_runtime::TeamSlot::Reviewer,
+            ] {
+                if let Some(member) = load.config.member(slot) {
+                    if is_builtin(&member.harness) {
+                        if let Some(provider) = member.provider.as_deref() {
+                            used.push(provider.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for provider in used.into_iter().filter(|provider| !provider.is_empty()) {
+            if !seen.insert(provider.clone()) {
+                continue;
+            }
+            match morpheus_runtime::providers::ProviderConfig::resolve(&provider, None) {
+                Ok(config) => match config.api_key() {
+                    Ok(_) => have_key.push(provider),
+                    Err(_) => keyless.push(format!("{provider} ({})", config.api_key_env)),
+                },
+                Err(error) => bad_provider.push(format!("{provider}: {error}")),
+            }
+        }
+    }
+    let status = if !bad_provider.is_empty() {
+        Status::Fail
+    } else if !keyless.is_empty() {
+        Status::Warn
+    } else if have_key.is_empty() {
+        Status::Skip
+    } else {
+        Status::Ok
+    };
+    let mut detail = if have_key.is_empty() && keyless.is_empty() && bad_provider.is_empty() {
+        "the built-in loop has no provider configured (external harnesses authenticate themselves)"
+            .to_string()
+    } else {
+        format!("ready: {}", have_key.join(", "))
+    };
+    if !keyless.is_empty() {
+        detail.push_str(&format!(" · needs a key: {}", keyless.join(", ")));
+    }
+    if !bad_provider.is_empty() {
+        detail.push_str(&format!(" · invalid: {}", bad_provider.join(", ")));
+    }
+    report.push("provider.keys", t, status, detail);
+
+    // --- frozen core lockfile ----------------------------------------------
+    let t = Instant::now();
+    match find_core_lockfile(&app.dir) {
+        Some(path) => report.push(
+            "core.lock",
+            t,
+            Status::Ok,
+            format!("frozen Edelweiss lockfile at {}", path.display()),
+        ),
+        None => report.push(
+            "core.lock",
+            t,
+            Status::Skip,
+            "no morpheus-core/spec.edw.lock.json in this workspace (source checkout only)".into(),
+        ),
+    }
+
+    // --- deep probes --------------------------------------------------------
+    if deep {
+        let t = Instant::now();
+        let mut probed = Vec::new();
+        let mut failures = Vec::new();
+        for spec in all_harness_specs() {
+            if spec.name == "morpheus" {
+                continue;
+            }
+            let Some(cli) = spec.cli.as_ref() else {
+                continue;
+            };
+            let Some(path) = find_on_path(cli.program) else {
+                continue;
+            };
+            match probe_version(&path) {
+                Some(line) => probed.push(format!("{}={line}", spec.name)),
+                None => failures.push(spec.name),
+            }
+        }
+        let status = if failures.is_empty() {
+            Status::Ok
+        } else {
+            Status::Warn
+        };
+        report.push(
+            "harness.version",
+            t,
+            status,
+            format!(
+                "{}{}",
+                probed.join(" · "),
+                if failures.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "{}no --version answer: {}",
+                        if probed.is_empty() { "" } else { " · " },
+                        failures.join(", ")
+                    )
+                }
+            ),
+        );
+
+        let t = Instant::now();
+        let mut reachable = Vec::new();
+        let mut unreachable = Vec::new();
+        if let Some(engine) = engine.as_ref() {
+            let mut seen = std::collections::BTreeSet::new();
+            for profile in engine.profiles() {
+                let provider = profile.provider.trim();
+                if provider.is_empty() || !seen.insert(provider.to_string()) {
+                    continue;
+                }
+                let Ok(config) =
+                    morpheus_runtime::providers::ProviderConfig::resolve(provider, None)
+                else {
+                    continue;
+                };
+                match tcp_reachable(&config.base_url, Duration::from_secs(3)) {
+                    Some(addr) => reachable.push(format!("{provider} → {addr}")),
+                    None => unreachable.push(provider.to_string()),
+                }
+            }
+        }
+        report.push(
+            "provider.reach",
+            t,
+            if unreachable.is_empty() {
+                Status::Ok
+            } else {
+                Status::Warn
+            },
+            format!(
+                "{}{}",
+                reachable.join(" · "),
+                if unreachable.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "{}unreachable: {}",
+                        if reachable.is_empty() { "" } else { " · " },
+                        unreachable.join(", ")
+                    )
+                }
+            ),
+        );
+    } else {
+        report.push(
+            "harness.version",
+            Instant::now(),
+            Status::Skip,
+            "--deep runs `--version` probes".into(),
+        );
+        report.push(
+            "provider.reach",
+            Instant::now(),
+            Status::Skip,
+            "--deep opens provider connections".into(),
+        );
+    }
+
+    Ok(report)
+}
+
+fn count_entries(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().is_file())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn find_on_path(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_core_lockfile(workspace: &Path) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    for start in [Some(workspace), cwd.as_deref()].into_iter().flatten() {
+        let mut current = Some(start);
+        while let Some(dir) = current {
+            let candidate = dir.join("morpheus-core").join("spec.edw.lock.json");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            current = dir.parent();
+        }
+    }
+    None
+}
+
+fn is_builtin(harness: &str) -> bool {
+    harness.eq_ignore_ascii_case("morpheus") || harness.eq_ignore_ascii_case("builtin")
+}
+
+fn probe_version(program: &Path) -> Option<String> {
+    let mut child = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    let text = if output.stdout.is_empty() {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    } else {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(80).collect())
+}
+
+fn tcp_reachable(base_url: &str, timeout: Duration) -> Option<String> {
+    let (default_port, rest) = if let Some(rest) = base_url.strip_prefix("https://") {
+        (443u16, rest)
+    } else {
+        let rest = base_url.strip_prefix("http://")?;
+        (80u16, rest)
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
+            (host, port.parse::<u16>().ok()?)
+        }
+        _ => (authority, default_port),
+    };
+    let addrs = (host, port).to_socket_addrs().ok()?;
+    for addr in addrs {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return Some(addr.to_string());
+        }
+    }
+    None
+}
+
+/// Map an engine error into the CLI's error surface. Kept here so future
+/// doctor checks can reuse it without reaching into `commands` internals.
+#[allow(dead_code)]
+fn as_runtime(error: RuntimeError) -> CliError {
+    CliError::Runtime(error)
+}
+
+#[allow(dead_code)]
+fn engine_for(app: &App) -> Result<MorpheusEngine, CliError> {
+    app.engine()
+}

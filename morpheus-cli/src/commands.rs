@@ -186,6 +186,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Ledger { action }) => cmd_ledger(app, action),
         Some(Command::Cards { action }) => cmd_cards(app, action),
         Some(Command::Handles { action }) => cmd_handles(app, action),
+        Some(Command::Doctor { deep }) => crate::doctor::run(app, deep),
         Some(Command::Pane {
             role,
             harness,
@@ -2091,8 +2092,7 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     // recorded on the shaped row and surfaced to the operator. A direct
     // operator run of any other role still refuses (explicit overrides below
     // are gated exactly as before).
-    let plan_planner =
-        spec.role == "orchestrator" && !builtin_harness && harness.cli.is_some();
+    let plan_planner = spec.role == "orchestrator" && !builtin_harness && harness.cli.is_some();
     if (spec.relax_unenforced_axes || plan_planner) && !builtin_harness {
         let resolved = resolve_unenforced_axes(harness.capabilities, ctx.policy);
         ctx.policy = resolved.policy;
@@ -2175,10 +2175,7 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     // A harness with no documented allowlist flag can only be given an empty
     // tool list. Naming tools would ask Morpheus to emulate a flag the CLI
     // does not have (and codex/opencode would fail the command build).
-    let has_native_tool_flag = harness
-        .cli
-        .and_then(|cli| cli.allowed_tools_flag)
-        .is_some();
+    let has_native_tool_flag = harness.cli.and_then(|cli| cli.allowed_tools_flag).is_some();
     let allowed_tools: Vec<String> = if !builtin_harness && !has_native_tool_flag {
         Vec::new()
     } else if read_only_role {

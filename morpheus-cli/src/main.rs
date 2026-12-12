@@ -6,6 +6,7 @@
 
 mod cli;
 mod commands;
+mod doctor;
 mod learn;
 mod pane;
 mod plan_turn;
