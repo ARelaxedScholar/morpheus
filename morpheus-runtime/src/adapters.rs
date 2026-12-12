@@ -140,6 +140,264 @@ pub fn read_only_native_tools(harness: &str) -> &'static [&'static str] {
     }
 }
 
+/// Typed support level for a harness capability (`MASTER_PLAN.md` §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Support {
+    Native,
+    Emulated,
+    Partial,
+    Unsupported,
+    Unknown,
+}
+
+/// Typed interoperability capability declaration for a bound harness adapter
+/// (`MASTER_PLAN.md` §7, aligned with `docs/CAPABILITIES.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HarnessCapabilities {
+    pub streaming: Support,
+    pub tool_events: Support,
+    pub native_resume: Support,
+    pub steering: Support,
+    pub cancellation: Support,
+    pub images: Support,
+    pub permissions: Support,
+    pub structured_output: Support,
+    pub context_usage: Support,
+    pub native_commands: Support,
+    pub subagents: Support,
+}
+
+impl HarnessCapabilities {
+    pub const fn unknown() -> Self {
+        Self {
+            streaming: Support::Unknown,
+            tool_events: Support::Unknown,
+            native_resume: Support::Unknown,
+            steering: Support::Unknown,
+            cancellation: Support::Unknown,
+            images: Support::Unknown,
+            permissions: Support::Unknown,
+            structured_output: Support::Unknown,
+            context_usage: Support::Unknown,
+            native_commands: Support::Unknown,
+            subagents: Support::Unknown,
+        }
+    }
+}
+
+/// Return the declared interoperability capabilities for a harness by canonical
+/// name or alias (e.g. `builtin` -> `morpheus`). Unknown or custom harnesses
+/// return `HarnessCapabilities::unknown()` without fabricating native
+/// guarantees.
+pub fn harness_capabilities(harness: &str) -> HarnessCapabilities {
+    use Support::{Emulated, Native, Partial, Unknown, Unsupported};
+    let canonical = harness_spec(harness).map(|s| s.name).unwrap_or(harness);
+    match canonical {
+        "morpheus" => HarnessCapabilities {
+            streaming: Native,
+            tool_events: Native,
+            native_resume: Emulated,
+            steering: Native,
+            cancellation: Native,
+            images: Native,
+            permissions: Native,
+            structured_output: Partial,
+            context_usage: Native,
+            native_commands: Emulated,
+            subagents: Native,
+        },
+        "claude" => HarnessCapabilities {
+            streaming: Native,
+            tool_events: Native,
+            native_resume: Native,
+            steering: Emulated,
+            cancellation: Partial,
+            images: Unknown,
+            permissions: Native,
+            structured_output: Partial,
+            context_usage: Partial,
+            native_commands: Partial,
+            subagents: Partial,
+        },
+        "codex" => HarnessCapabilities {
+            streaming: Native,
+            tool_events: Native,
+            native_resume: Native,
+            steering: Emulated,
+            cancellation: Native,
+            images: Unknown,
+            permissions: Native,
+            structured_output: Partial,
+            context_usage: Native,
+            native_commands: Unsupported,
+            subagents: Partial,
+        },
+        "reasonix" => HarnessCapabilities {
+            streaming: Partial,
+            tool_events: Native,
+            native_resume: Partial,
+            steering: Emulated,
+            cancellation: Native,
+            images: Unknown,
+            permissions: Native,
+            structured_output: Partial,
+            context_usage: Partial,
+            native_commands: Partial,
+            subagents: Unsupported,
+        },
+        "pi" => HarnessCapabilities {
+            streaming: Native,
+            tool_events: Native,
+            native_resume: Native,
+            steering: Emulated,
+            cancellation: Partial,
+            images: Unknown,
+            permissions: Partial,
+            structured_output: Partial,
+            context_usage: Partial,
+            native_commands: Partial,
+            subagents: Unsupported,
+        },
+        "opencode" => HarnessCapabilities {
+            streaming: Native,
+            tool_events: Native,
+            native_resume: Native,
+            steering: Emulated,
+            cancellation: Partial,
+            images: Unknown,
+            permissions: Partial,
+            structured_output: Partial,
+            context_usage: Partial,
+            native_commands: Partial,
+            subagents: Partial,
+        },
+        "agy" => HarnessCapabilities {
+            streaming: Native,
+            tool_events: Native,
+            native_resume: Partial,
+            steering: Emulated,
+            cancellation: Native,
+            images: Partial,
+            permissions: Native,
+            structured_output: Unsupported,
+            context_usage: Partial,
+            native_commands: Native,
+            subagents: Unsupported,
+        },
+        "hashmal-py" => HarnessCapabilities {
+            streaming: Partial,
+            tool_events: Partial,
+            native_resume: Emulated,
+            steering: Unsupported,
+            cancellation: Partial,
+            images: Unsupported,
+            permissions: Partial,
+            structured_output: Partial,
+            context_usage: Partial,
+            native_commands: Unsupported,
+            subagents: Unsupported,
+        },
+        _ => HarnessCapabilities::unknown(),
+    }
+}
+
+/// Translate Morpheus profile toolset names (`file`, `search`, `terminal`, `web`)
+/// into a harness's own documented tool-allowlist vocabulary (KI-1).
+///
+/// Harnesses without a documented allowlist flag (`codex`, `opencode`, `agy`,
+/// `hashmal-py`, `morpheus`) return an empty list. Morpheus-internal toolsets
+/// (`dispatch`, `skills`) are never forwarded. Already-native names passed in a
+/// profile are preserved verbatim and deduplicated in order.
+pub fn map_toolsets_to_native_tools(
+    harness: &str,
+    toolsets: &[String],
+    allow_write: bool,
+) -> Vec<String> {
+    let canonical = harness_spec(harness).map(|s| s.name).unwrap_or(harness);
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |name: &str| {
+        if !out.iter().any(|existing| existing == name) {
+            out.push(name.to_string());
+        }
+    };
+
+    for toolset in toolsets {
+        let name = toolset.as_str();
+        if matches!(name, "dispatch" | "skills" | "memory" | "marks" | "mcp") {
+            continue;
+        }
+        match canonical {
+            "claude" => match name {
+                "file" => {
+                    for t in ["Read", "Grep", "Glob", "LS"] {
+                        push_unique(t);
+                    }
+                    if allow_write {
+                        for t in ["Edit", "Write"] {
+                            push_unique(t);
+                        }
+                    }
+                }
+                "search" => {
+                    for t in ["Grep", "Glob"] {
+                        push_unique(t);
+                    }
+                }
+                "terminal" => push_unique("Bash"),
+                "web" => {
+                    for t in ["WebFetch", "WebSearch"] {
+                        push_unique(t);
+                    }
+                }
+                other => push_unique(other),
+            },
+            "reasonix" => match name {
+                "file" => {
+                    for t in ["read_file", "ls", "glob", "grep"] {
+                        push_unique(t);
+                    }
+                    if allow_write {
+                        for t in ["write_file", "edit_file", "move_file"] {
+                            push_unique(t);
+                        }
+                    }
+                }
+                "search" => {
+                    for t in ["grep", "glob"] {
+                        push_unique(t);
+                    }
+                }
+                "terminal" => push_unique("bash"),
+                "web" => {}
+                other => push_unique(other),
+            },
+            "pi" => match name {
+                "file" => {
+                    for t in ["read", "grep", "find", "ls"] {
+                        push_unique(t);
+                    }
+                    if allow_write {
+                        for t in ["edit", "write"] {
+                            push_unique(t);
+                        }
+                    }
+                }
+                "search" => {
+                    for t in ["grep", "find"] {
+                        push_unique(t);
+                    }
+                }
+                "terminal" => push_unique("bash"),
+                "web" => {}
+                other => push_unique(other),
+            },
+            _ => return Vec::new(),
+        }
+    }
+    out
+}
+
 /// True when a grant can neither write the repo nor run shell.
 ///
 /// This is the planner/reader posture: read tools are allowed, write and
@@ -2385,6 +2643,99 @@ program = "wire"
                 "{harness} must not invent a read-only allowlist"
             );
         }
+    }
+
+    #[test]
+    fn map_toolsets_to_native_tools_translates_morpheus_vocabulary() {
+        let toolsets: Vec<String> = [
+            "file", "search", "terminal", "dispatch", "skills", "memory", "marks", "mcp",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        // Implementer (allow_write = true) gets native read+write+shell tools.
+        assert_eq!(
+            map_toolsets_to_native_tools("claude", &toolsets, true),
+            vec!["Read", "Grep", "Glob", "LS", "Edit", "Write", "Bash"]
+        );
+        // Reviewer (allow_write = false) gets native read+shell without Edit/Write.
+        assert_eq!(
+            map_toolsets_to_native_tools("claude", &toolsets, false),
+            vec!["Read", "Grep", "Glob", "LS", "Bash"]
+        );
+        assert_eq!(
+            map_toolsets_to_native_tools("reasonix", &toolsets, true),
+            vec![
+                "read_file",
+                "ls",
+                "glob",
+                "grep",
+                "write_file",
+                "edit_file",
+                "move_file",
+                "bash"
+            ]
+        );
+        assert_eq!(
+            map_toolsets_to_native_tools("pi", &toolsets, false),
+            vec!["read", "grep", "find", "ls", "bash"]
+        );
+        // Harnesses without a documented allowlist flag return empty.
+        for harness in ["codex", "opencode", "agy", "hashmal-py", "morpheus"] {
+            assert!(
+                map_toolsets_to_native_tools(harness, &toolsets, true).is_empty(),
+                "{harness} should not emit native allowlist tools"
+            );
+        }
+        // Aliases resolve to the canonical vocabulary, and native names already
+        // present in a profile are preserved and deduplicated in order.
+        assert_eq!(
+            map_toolsets_to_native_tools("builtin", &toolsets, true),
+            Vec::<String>::new()
+        );
+        let native = vec!["Read".to_string(), "Bash".to_string(), "Read".to_string()];
+        assert_eq!(
+            map_toolsets_to_native_tools("claude", &native, true),
+            vec!["Read", "Bash"]
+        );
+    }
+
+    #[test]
+    fn harness_capabilities_covers_all_registered_harnesses() {
+        for spec in HARNESS_REGISTRY {
+            let caps = harness_capabilities(spec.name);
+            assert_ne!(
+                caps.streaming,
+                Support::Unknown,
+                "{} streaming capability must be declared",
+                spec.name
+            );
+            assert_ne!(
+                caps.permissions,
+                Support::Unknown,
+                "{} permissions capability must be declared",
+                spec.name
+            );
+            for alias in spec.aliases {
+                assert_eq!(
+                    harness_capabilities(alias),
+                    caps,
+                    "{alias} must resolve to {}",
+                    spec.name
+                );
+            }
+        }
+        assert_eq!(
+            harness_capabilities("builtin"),
+            harness_capabilities("morpheus")
+        );
+        assert_eq!(harness_capabilities("morpheus").steering, Support::Native);
+        assert_eq!(harness_capabilities("claude").steering, Support::Emulated);
+        assert_eq!(
+            harness_capabilities("unknown-harness"),
+            HarnessCapabilities::unknown()
+        );
     }
 
     #[test]

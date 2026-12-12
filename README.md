@@ -373,6 +373,9 @@ Everything in the TUI also works scriptably (with `--json` support):
 morpheus init                                        # Write role profiles and open the isolated profile store
 morpheus status                                      # Show workspace, harnesses, roles, and ledger health
 morpheus doctor                                      # Cheap health checks (--deep for probes, --json for automation)
+morpheus capabilities --json                         # Typed per-harness capability matrix (--harness NAME to filter)
+morpheus sessions search "auth" --json               # Search resumable conversations (--include-children for sub-agents)
+morpheus sessions inspect <id> --json                # Session metadata and recent messages
 morpheus run --harness morpheus --dry-run "check"    # Preview gated request without calling an API
 morpheus swap --from agy --to claude --intent "..."  # Seal a SHA-256 handoff packet between harnesses
 morpheus verify cmd --task t1 --claim "tests" -- cargo test

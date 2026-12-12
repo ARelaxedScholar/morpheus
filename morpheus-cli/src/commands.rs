@@ -26,11 +26,11 @@ use morpheus_runtime::profiles::{
 };
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::{
-    adapter_for, all_harness_specs, discover_models_for_harness_in, now_unix_ms,
-    read_only_native_tools, resolve_unenforced_axes, sha256_hex, CardDraft, DispatchConfig,
-    DispatchTarget, HandoffMessage, HandoffPacket, LedgerRow, McpConfigFile, McpManager,
-    McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture, PlanJournal,
-    PlanRunStatus, PlanRunner, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
+    adapter_for, all_harness_specs, discover_models_for_harness_in, map_toolsets_to_native_tools,
+    now_unix_ms, read_only_native_tools, resolve_unenforced_axes, sha256_hex, CardDraft,
+    DispatchConfig, DispatchTarget, HandoffMessage, HandoffPacket, LedgerRow, McpConfigFile,
+    McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture,
+    PlanJournal, PlanRunStatus, PlanRunner, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
     VerificationReport, DEFAULT_PLAN_STEP_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
@@ -47,7 +47,14 @@ use std::time::Instant;
 /// registered later (built-in manifests such as `qwen-code`, or user
 /// manifests) are appended after these.
 const HARNESS_ORDER: &[&str] = &[
-    "reasonix", "morpheus", "claude", "codex", "agy", "pi", "opencode",
+    "reasonix",
+    "morpheus",
+    "claude",
+    "codex",
+    "agy",
+    "pi",
+    "opencode",
+    "hashmal-py",
 ];
 
 /// Every name handled by the built-in slash dispatcher, including aliases.
@@ -154,7 +161,8 @@ pub enum CliError {
 pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
     // A typo in `--dir` must not silently invent a workspace and a fresh
     // session. Only `init` is allowed to create the directory.
-    if !matches!(&command, Some(Command::Init)) && !app.dir.is_dir() {
+    if !matches!(&command, Some(Command::Init | Command::Capabilities { .. })) && !app.dir.is_dir()
+    {
         return Err(CliError::Message(format!(
             "workspace {} does not exist (create it with `morpheus --dir {} init`)",
             app.dir.display(),
@@ -188,6 +196,8 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Ledger { action }) => cmd_ledger(app, action),
         Some(Command::Cards { action }) => cmd_cards(app, action),
         Some(Command::Handles { action }) => cmd_handles(app, action),
+        Some(Command::Sessions { action }) => cmd_sessions(app, action),
+        Some(Command::Capabilities { harness }) => cmd_capabilities(app, harness),
         Some(Command::Doctor { deep }) => crate::doctor::run(app, deep),
         Some(Command::Pane {
             role,
@@ -2185,14 +2195,20 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
             .iter()
             .map(|tool| (*tool).to_string())
             .collect()
+    } else if !builtin_harness {
+        let filtered: Vec<String> = profile
+            .effective_toolset_names()
+            .iter()
+            .filter(|tool| !matches!(tool.as_str(), "dispatch" | "skills"))
+            .filter(|tool| role_may_write || role_can_run_shell || tool.as_str() != "file")
+            .cloned()
+            .collect();
+        map_toolsets_to_native_tools(&ctx.harness, &filtered, role_may_write)
     } else {
         profile
             .effective_toolset_names()
             .iter()
             .filter(|tool| !matches!(tool.as_str(), "dispatch" | "skills"))
-            .filter(|tool| {
-                builtin_harness || role_may_write || role_can_run_shell || tool.as_str() != "file"
-            })
             .cloned()
             .collect()
     };
@@ -5075,6 +5091,290 @@ struct HarnessStatus {
     path: Option<PathBuf>,
     tier: AdapterTier,
     has_cli: bool,
+}
+
+fn cmd_sessions(app: &App, action: Option<crate::cli::SessionsCmd>) -> Result<i32, CliError> {
+    use crate::cli::SessionsCmd;
+    let host = crate::host_name();
+    let discovered = morpheus_runtime::discover_resumable_sessions(
+        &crate::tui::resolve_cli_profile_state_dir(&app.dir).1,
+        &host,
+    );
+
+    match action {
+        None => cmd_sessions_search(app, &discovered, None, false, None, 50),
+        Some(SessionsCmd::Search {
+            query,
+            include_children,
+            harness,
+            limit,
+        }) => cmd_sessions_search(
+            app,
+            &discovered,
+            query.as_deref(),
+            include_children,
+            harness.as_deref(),
+            limit,
+        ),
+        Some(SessionsCmd::Inspect { id, limit }) => {
+            cmd_sessions_inspect(app, &discovered, &id, limit)
+        }
+    }
+}
+
+fn session_json(session: &morpheus_runtime::ResumableSession) -> Value {
+    json!({
+        "id": session.id,
+        "label": session.full_label(),
+        "source": session.source.prefix(),
+        "is_child": session.is_child,
+        "title": session.title,
+        "excerpt": session.excerpt,
+        "turns": session.turns,
+        "updated_unix_ms": session.updated_unix_ms,
+        "path": display_path(&session.path),
+    })
+}
+
+fn cmd_sessions_search(
+    app: &App,
+    discovered: &[morpheus_runtime::ResumableSession],
+    query: Option<&str>,
+    include_children: bool,
+    harness: Option<&str>,
+    limit: usize,
+) -> Result<i32, CliError> {
+    let needle = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_ascii_lowercase);
+    let harness_filter = harness
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut matches: Vec<&morpheus_runtime::ResumableSession> = Vec::new();
+    for session in discovered {
+        if !include_children && session.is_child {
+            continue;
+        }
+        if let Some(ref h) = harness_filter {
+            if session.source.prefix().to_ascii_lowercase() != *h {
+                continue;
+            }
+        }
+        if let Some(ref q) = needle {
+            let meta_hit = session.id.to_ascii_lowercase().contains(q)
+                || session.title.to_ascii_lowercase().contains(q)
+                || session.excerpt.to_ascii_lowercase().contains(q)
+                || session.full_label().to_ascii_lowercase().contains(q);
+            let body_hit = if meta_hit {
+                true
+            } else {
+                morpheus_runtime::sessions::session_contains(&session.search_path(), q, 256 * 1024)
+            };
+            if !body_hit {
+                continue;
+            }
+        }
+        matches.push(session);
+        if matches.len() >= limit {
+            break;
+        }
+    }
+
+    if app.json {
+        let items: Vec<Value> = matches.iter().map(|s| session_json(s)).collect();
+        let payload = json!({
+            "schema": "morpheus-sessions/v1",
+            "total": items.len(),
+            "include_children": include_children,
+            "sessions": items,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(0);
+    }
+
+    if matches.is_empty() {
+        println!("no matching sessions");
+        return Ok(0);
+    }
+    for session in matches {
+        println!(
+            "{:<24} {:>4}t  {}",
+            session.full_label(),
+            session.turns,
+            session.title
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_sessions_inspect(
+    app: &App,
+    discovered: &[morpheus_runtime::ResumableSession],
+    id: &str,
+    limit: usize,
+) -> Result<i32, CliError> {
+    let target = id.trim();
+    let exact: Vec<&morpheus_runtime::ResumableSession> = discovered
+        .iter()
+        .filter(|s| s.id == target || s.full_label() == target)
+        .collect();
+    let chosen = if exact.len() == 1 {
+        exact[0]
+    } else if exact.len() > 1 {
+        return Err(CliError::Message(format!(
+            "ambiguous session `{target}` ({} exact matches)",
+            exact.len()
+        )));
+    } else {
+        let prefix: Vec<&morpheus_runtime::ResumableSession> = discovered
+            .iter()
+            .filter(|s| s.id.starts_with(target) || s.full_label().starts_with(target))
+            .collect();
+        match prefix.as_slice() {
+            [one] => *one,
+            [] => return Err(CliError::Message(format!("session `{target}` not found"))),
+            many => {
+                return Err(CliError::Message(format!(
+                    "ambiguous session prefix `{target}` ({} matches)",
+                    many.len()
+                )))
+            }
+        }
+    };
+
+    let preview = morpheus_runtime::extract_conversation_preview(
+        &chosen.path,
+        chosen.source.clone(),
+        limit,
+        2_000,
+    )?;
+
+    if app.json {
+        let payload = json!({
+            "schema": "morpheus-session-inspect/v1",
+            "session": session_json(chosen),
+            "total_messages": preview.total_messages,
+            "truncated": preview.truncated,
+            "messages": preview.messages,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(0);
+    }
+
+    println!(
+        "{} ({} messages{})",
+        chosen.full_label(),
+        preview.total_messages,
+        if preview.truncated { ", truncated" } else { "" }
+    );
+    for msg in &preview.messages {
+        let role = match msg.role {
+            morpheus_runtime::PreviewRole::User => "user",
+            morpheus_runtime::PreviewRole::Assistant => "assistant",
+        };
+        println!("[{role}] {}", msg.text);
+    }
+    Ok(0)
+}
+
+fn support_short(support: morpheus_runtime::Support) -> &'static str {
+    use morpheus_runtime::Support::{Emulated, Native, Partial, Unknown, Unsupported};
+    match support {
+        Native => "native",
+        Emulated => "emulated",
+        Partial => "partial",
+        Unsupported => "unsupported",
+        Unknown => "unknown",
+    }
+}
+
+fn cmd_capabilities(app: &App, filter: Option<String>) -> Result<i32, CliError> {
+    let canonical_filter = if let Some(ref name) = filter {
+        let Some(spec) = morpheus_runtime::harness_spec(name) else {
+            return Err(CliError::Message(format!("unknown harness `{name}`")));
+        };
+        Some(spec.name)
+    } else {
+        None
+    };
+
+    let mut specs: Vec<_> = all_harness_specs()
+        .into_iter()
+        .filter(|spec| canonical_filter.is_none_or(|target| spec.name == target))
+        .collect();
+    specs.sort_by_key(|spec| {
+        HARNESS_ORDER
+            .iter()
+            .position(|name| *name == spec.name)
+            .unwrap_or(usize::MAX)
+    });
+
+    if app.json {
+        let entries: Vec<Value> = specs
+            .iter()
+            .map(|spec| {
+                let builtin = spec.name == "morpheus";
+                let program = spec.cli.map(|cli| cli.program).unwrap_or(spec.name);
+                let path = if builtin || spec.cli.is_none() {
+                    None
+                } else {
+                    which(program)
+                };
+                let caps = morpheus_runtime::harness_capabilities(spec.name);
+                json!({
+                    "name": spec.name,
+                    "aliases": spec.aliases,
+                    "builtin": builtin,
+                    "found": builtin || path.is_some(),
+                    "path": path.as_ref().map(display_path),
+                    "adapter_tier": theme::adapter_tier_label(spec.tier),
+                    "official_cli": spec.cli.is_some(),
+                    "allowed_tools_flag": spec.cli.and_then(|cli| cli.allowed_tools_flag),
+                    "policy_axes": {
+                        "freehand": spec.capabilities.supports_freehand,
+                        "handle_receipts": spec.capabilities.supports_handle_receipts,
+                        "edg": spec.capabilities.supports_edg,
+                        "budget_meter": spec.capabilities.supports_budget_meter,
+                        "toolset_restriction": spec.capabilities.supports_toolset_restriction,
+                        "prompt_section_restriction": spec.capabilities.supports_prompt_section_restriction,
+                    },
+                    "capabilities": caps,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "schema": "morpheus-capabilities/v1",
+            "version": env!("CARGO_PKG_VERSION"),
+            "harnesses": entries,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(0);
+    }
+
+    println!(
+        "{:<12} {:<12} {:<6} {:<10} {:<10} {:<10} {:<10}",
+        "harness", "tier", "found", "streaming", "steering", "resume", "subagents"
+    );
+    for spec in &specs {
+        let builtin = spec.name == "morpheus";
+        let program = spec.cli.map(|cli| cli.program).unwrap_or(spec.name);
+        let found = builtin || (spec.cli.is_some() && which(program).is_some());
+        let caps = morpheus_runtime::harness_capabilities(spec.name);
+        println!(
+            "{:<12} {:<12} {:<6} {:<10} {:<10} {:<10} {:<10}",
+            spec.name,
+            theme::adapter_tier_label(spec.tier),
+            if found { "yes" } else { "no" },
+            support_short(caps.streaming),
+            support_short(caps.steering),
+            support_short(caps.native_resume),
+            support_short(caps.subagents),
+        );
+    }
+    Ok(0)
 }
 
 fn detect_harnesses() -> Vec<HarnessStatus> {

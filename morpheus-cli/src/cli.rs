@@ -154,6 +154,19 @@ pub enum Command {
         action: Option<HandlesCmd>,
     },
 
+    /// Search and inspect resumable conversations (`--json` for agents).
+    Sessions {
+        #[command(subcommand)]
+        action: Option<SessionsCmd>,
+    },
+
+    /// Inspect typed adapter and harness capabilities (`--json` for agents).
+    Capabilities {
+        /// Restrict output to one harness (canonical name or alias).
+        #[arg(long, value_name = "NAME")]
+        harness: Option<String>,
+    },
+
     /// Diagnose the workspace, configuration and (with --deep) live integrations.
     Doctor {
         /// Also probe installed harnesses, provider origins, the full ledger
@@ -658,5 +671,33 @@ pub enum HandlesCmd {
     Get {
         #[arg(value_name = "HANDLE")]
         handle: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionsCmd {
+    /// Search primary conversations (pass --include-children to include sub-agents).
+    Search {
+        /// Optional substring query matched against title, excerpt, and transcript body.
+        #[arg(value_name = "QUERY")]
+        query: Option<String>,
+        /// Include child/sub-agent sessions in results.
+        #[arg(long = "include-children", alias = "agents")]
+        include_children: bool,
+        /// Filter by harness/source prefix (e.g. morpheus, claude, codex, pi, opencode).
+        #[arg(long, value_name = "NAME")]
+        harness: Option<String>,
+        /// Maximum sessions to return.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Inspect one session's metadata and bounded recent messages.
+    Inspect {
+        /// Session id, full label (e.g. morpheus/main), or unique prefix.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Maximum recent messages to include.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
 }

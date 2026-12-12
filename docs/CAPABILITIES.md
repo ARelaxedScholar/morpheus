@@ -34,14 +34,68 @@ CLI = official headless CLI.
 | Cancellation | N (cooperative flag) | N (ACP cancel / kill) | P (process kill; no graceful protocol) | N (app-server interrupt; CLI kill) | P (kill) | P (kill) | N (`session/cancel`) | P |
 | Recovery | P (durable plan runs; tab/ledger) | P (session discovery + handoff) | N (native resume) | N (native resume) | N | N | P (handoff packet, not native reload) | P |
 
+## Typed capabilities (Phase Four)
+
+The matrix above is the Phase Zero audit, written by hand from the bound
+adapter. Phase Four adds a machine-readable declaration for the interoperability
+surface the adapter can enforce.
+`morpheus-runtime/src/adapters.rs::HarnessCapabilities` carries one
+`Support` value for each of `streaming`, `tool_events`, `native_resume`,
+`steering`, `cancellation`, `images`, `permissions`, `structured_output`,
+`context_usage`, `native_commands` and `subagents`.
+
+| Typed value | Meaning |
+|---|---|
+| `native` | The harness exposes the mechanism; Morpheus drives it directly. |
+| `emulated` | Morpheus supplies the behavior around a harness that lacks it. |
+| `partial` | The mechanism exists but the limitation named in the audit applies. |
+| `unsupported` | The harness does not expose it, or Morpheus deliberately does not. |
+| `unknown` | No claim is made; the code path may exist but is unverified. |
+
+| Harness | Streaming | Tool events | Native resume | Steering | Cancellation | Images | Permissions | Structured output | Context usage | Native commands | Subagents |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| morpheus (built-in) | native | native | emulated | native | native | native | native | partial | native | emulated | native |
+| reasonix | partial | native | partial | emulated | native | unknown | native | partial | partial | partial | unsupported |
+| claude | native | native | native | emulated | partial | unknown | native | partial | partial | partial | partial |
+| codex | native | native | native | emulated | native | unknown | native | partial | native | unsupported | partial |
+| pi | native | native | native | emulated | partial | unknown | partial | partial | partial | partial | unsupported |
+| opencode | native | native | native | emulated | partial | unknown | partial | partial | partial | partial | partial |
+| agy (ACP) | native | native | partial | emulated | native | partial | native | unsupported | partial | native | unsupported |
+| hashmal-py | partial | partial | emulated | unsupported | partial | unsupported | partial | partial | partial | unsupported | unsupported |
+
+`unknown` is not a soft `unsupported`: it means no claim is made. Custom or
+newly registered harnesses resolve to `Support::Unknown` for every field until
+they declare otherwise; the built-in registry is covered by
+`adapters::tests::harness_capabilities_covers_all_registered_harnesses`. These
+are adapter declarations, not live vendor runs (KI-11).
+
+### `morpheus capabilities`
+
+```sh
+morpheus capabilities                       # Human-readable table
+morpheus capabilities --harness builtin     # One harness, by name or alias
+morpheus capabilities --json                # Machine-readable matrix
+```
+
+The command needs no `init` and no existing workspace. It prints `harness`,
+`tier`, `found`, `streaming`, `steering`, `native_resume` and `subagents` in
+human mode. `--harness` accepts a canonical name or alias (`builtin` resolves
+to `morpheus`) and an unknown name exits non-zero. `--json` (a global flag)
+emits schema `morpheus-capabilities/v1` with a `version` and a `harnesses`
+array; each entry carries `name`, `aliases`, `builtin`, `found`, `path`,
+`adapter_tier`, `official_cli`, `allowed_tools_flag`, the policy axes and the
+typed `capabilities` object. `found` is install discovery (`PATH` lookup for the
+official CLI; the built-in is always found), not a live run.
+
 ## Capability gaps that are real bugs, not disclaimers
 
-1. **Native-CLI tool names for writing roles.** A non-read-only external role
-   passes Morpheus toolset names (`file`, `search`, `terminal`) to a harness's
-   native allowlist flag. Read-only planners use the harness's own vocabulary
-   (`Read`, `Grep`, …), but a writing implementer does not. A harness that
-   rejects unknown names can fail. Workaround: a compatible profile or the
-   harness's own permission posture. Owner: Phase Four (typed capability map).
+1. ~~**Native-CLI tool names for writing roles.**~~ **Fixed (Phase Four,
+   fixture-verified).** `map_toolsets_to_native_tools` now translates a writing
+   role's toolsets into the harness's documented allowlist vocabulary;
+   internal toolsets are dropped and a harness with no flag receives an empty
+   list. Remaining gaps: only `claude`, `reasonix` and `pi` publish an
+   allowlist, `web` is dropped on `reasonix`/`pi`, and custom manifests must
+   supply their own native names. See KI-1 in `docs/KNOWN_ISSUES.md`.
 2. **Native structured plans.** No adapter requests structured output or a
    plan tool; plans travel as assistant text. The parser now handles bare JSON,
    `json` fences and `morpheus-plan` fences (ORCH-007), but a harness-native

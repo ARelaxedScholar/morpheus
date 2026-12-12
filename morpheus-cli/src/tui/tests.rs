@@ -3464,3 +3464,382 @@ fn agent_monitor_keeps_a_silent_worker_starting_and_promotes_on_evidence() {
     ));
     assert!(pane.agents[1].state.label().contains("step s2 failed"));
 }
+
+#[test]
+fn agent_monitor_keeps_scroll_and_follow_per_agent() {
+    let plan = test_plan();
+    let mut pane = AgentsPane::default();
+    pane.load_plan(&plan);
+
+    // New agents start at the top in follow mode.
+    assert_eq!(pane.agents[0].scroll, 0);
+    assert!(pane.agents[0].follow);
+
+    pane.scroll_selected(5);
+    assert_eq!(pane.agents[0].scroll, 5);
+    assert!(!pane.agents[0].follow);
+
+    // Switching tabs must not reset the first tab's reading position.
+    pane.select_next(true);
+    assert_eq!(pane.agents[1].scroll, 0);
+    assert!(pane.agents[1].follow);
+    pane.scroll_selected(2);
+
+    pane.select(0);
+    assert_eq!(
+        pane.agents[0].scroll, 5,
+        "switching tabs preserves the agent's own scroll"
+    );
+    assert!(!pane.agents[0].follow);
+    assert_eq!(pane.agents[1].scroll, 2);
+
+    // Follow toggling and Home act on the selected agent only.
+    pane.toggle_selected_follow();
+    assert!(pane.agents[0].follow);
+    pane.jump_selected_top();
+    assert_eq!(pane.agents[0].scroll, 0);
+    assert!(!pane.agents[0].follow);
+    assert_eq!(pane.agents[1].scroll, 2);
+
+    // A restart resets only the restarted agent's own view.
+    pane.scroll_selected(7);
+    pane.agents[1].scroll = 9;
+    pane.agents[1].follow = false;
+    pane.apply(DispatchEvent::Started {
+        id: "s1".into(),
+        role: "implementer".into(),
+        harness: "morpheus".into(),
+        model: "deepseek-chat".into(),
+        task: "write the code".into(),
+    });
+    assert_eq!(pane.agents[0].scroll, 0);
+    assert!(pane.agents[0].follow);
+    assert_eq!(
+        pane.agents[1].scroll, 9,
+        "a restart must not disturb another agent's scroll"
+    );
+    assert!(!pane.agents[1].follow);
+}
+
+#[test]
+fn agent_monitor_shell_renders_roster_counts_and_cancel_state() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let dir = std::env::temp_dir().join(format!("morpheus-monitor-shell-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state = TuiState::new(
+        &app,
+        &engine,
+        Some("orchestrator".to_string()),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    state.agents_pane.load_plan(&test_plan());
+    state.agents_pane.open = true;
+    state.agents_pane.agents[0].state = AgentRunState::Done {
+        status: "cancelled".into(),
+        is_error: true,
+        duration_ms: 1_200,
+    };
+
+    let palette = TuiPalette::morpheus();
+    let backend = TestBackend::new(140, 42);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            draw_agents_pane(frame, area, &mut state, &palette);
+        })
+        .expect("render wide sub-agent monitor");
+
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..42 {
+        for x in 0..140 {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(
+        screen.contains("◆ sub-agents"),
+        "the pane marker must survive the redesign:\n{screen}"
+    );
+    assert!(
+        screen.contains("0 running"),
+        "the header must report the resolved run count:\n{screen}"
+    );
+    assert!(
+        screen.contains("cancelled"),
+        "a cancelled agent must stay legible:\n{screen}"
+    );
+    assert!(
+        screen.contains("implementer") && screen.contains("reviewer"),
+        "the wide roster must list every agent:\n{screen}"
+    );
+    assert!(
+        screen.contains("no tool events"),
+        "an empty tool list must collapse to one header badge:\n{screen}"
+    );
+    assert!(
+        screen.contains("Tab switch") && screen.contains("Esc close"),
+        "the footer must stay a scannable key/label line:\n{screen}"
+    );
+    assert!(state.hit_map.modal_rect.is_some());
+
+    // Narrow shells drop the side roster and use the compact tab bar instead.
+    let backend = TestBackend::new(80, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            draw_agents_pane(frame, area, &mut state, &palette);
+        })
+        .expect("render narrow sub-agent monitor");
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..30 {
+        for x in 0..80 {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(
+        screen.contains("◆ sub-agents"),
+        "the marker must survive the narrow layout:\n{screen}"
+    );
+    assert!(
+        screen.contains(" s1 ") || screen.contains("1✗"),
+        "the compact tab bar must still expose tab indices:\n{screen}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agent_monitor_long_markdown_wraps_without_eating_the_tail() {
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+
+    let p = TuiPalette::morpheus();
+    let mut agent = AgentView::new("s1", "implementer", "write the code");
+    agent.output = format!("## Report\n\n{}{}\n", "word ".repeat(80), "TAIL-MARKER");
+    agent.output_version = agent.output_version.saturating_add(1);
+
+    let width = 36u16;
+    let logical_lines = agent.output.lines().count();
+    let rows = render_agent_output(&mut agent, width, &p).total_rows;
+    assert!(
+        rows > logical_lines,
+        "a long Markdown line must soft-wrap ({rows} rows for {logical_lines} logical lines)"
+    );
+    let cached = agent.render_cache.as_ref().unwrap();
+    let rendered_text: String = cached
+        .lines
+        .iter()
+        .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+        .collect();
+    assert!(
+        rendered_text.contains("TAIL-MARKER"),
+        "the markdown render must not truncate the end of a long line"
+    );
+
+    // Render the inspector into a narrow sub-rect of a wider terminal: the
+    // marker must survive and no cell may be written outside the pane.
+    let backend = TestBackend::new(90, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let area = Rect {
+        x: 10,
+        y: 2,
+        width,
+        height: 20,
+    };
+    terminal
+        .draw(|frame| draw_agents_inspector(frame, area, &mut agent, &p))
+        .expect("render the markdown inspector");
+
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in area.y..area.y + area.height {
+        let mut row = String::new();
+        for x in 0..90 {
+            let symbol = buf[(x, y)].symbol();
+            if x < area.x || x >= area.x + area.width {
+                assert!(
+                    symbol.trim().is_empty(),
+                    "output spilled past the inspector width at ({x}, {y}): {symbol:?}"
+                );
+            } else {
+                row.push_str(symbol);
+            }
+        }
+        assert!(
+            str_display_width(row.trim_end()) <= width as usize,
+            "a rendered row exceeded the pane width: {row:?}"
+        );
+        screen.push_str(&row);
+        screen.push('\n');
+    }
+    assert!(
+        screen.contains("TAIL-MARKER"),
+        "follow mode must keep the wrapped tail visible:\n{screen}"
+    );
+}
+
+#[test]
+fn agent_monitor_wrapped_scroll_and_follow_survive_tab_switch() {
+    let plan = test_plan();
+    let mut pane = AgentsPane::default();
+    pane.load_plan(&plan);
+    pane.apply(DispatchEvent::Started {
+        id: "s1".into(),
+        role: "implementer".into(),
+        harness: "morpheus".into(),
+        model: "deepseek-chat".into(),
+        task: "write the code".into(),
+    });
+    pane.apply(DispatchEvent::Text {
+        id: "s1".into(),
+        text: "line one\nline two\nline three\n".into(),
+    });
+
+    // Pause the first agent part-way through its wrapped stream.
+    pane.scroll_selected(7);
+    assert_eq!(pane.agents[0].scroll, 7);
+    assert!(!pane.agents[0].follow);
+
+    // Switching tabs and scrolling another agent must not touch it.
+    pane.select_next(true);
+    pane.scroll_selected(2);
+    assert_eq!(pane.agents[1].scroll, 2);
+    assert!(!pane.agents[1].follow);
+
+    pane.select(0);
+    assert_eq!(
+        pane.agents[0].scroll, 7,
+        "switching tabs preserves the first agent's wrapped scroll"
+    );
+    assert!(!pane.agents[0].follow);
+
+    // Follow toggles act only on the selected agent.
+    pane.toggle_selected_follow();
+    assert!(pane.agents[0].follow);
+    pane.select_next(true);
+    assert!(!pane.agents[1].follow);
+    assert_eq!(pane.agents[1].scroll, 2);
+}
+
+#[test]
+fn agent_monitor_render_cache_reuses_and_invalidates() {
+    let plan = test_plan();
+    let mut pane = AgentsPane::default();
+    pane.load_plan(&plan);
+    pane.apply(DispatchEvent::Started {
+        id: "s1".into(),
+        role: "implementer".into(),
+        harness: "morpheus".into(),
+        model: "deepseek-chat".into(),
+        task: "write the code".into(),
+    });
+    pane.apply(DispatchEvent::Text {
+        id: "s1".into(),
+        text: "hello `world`\n".into(),
+    });
+    let p = TuiPalette::morpheus();
+    let width = 40u16;
+
+    let first_version;
+    {
+        let agent = &mut pane.agents[0];
+        first_version = agent.output_version;
+        let first_rows = render_agent_output(agent, width, &p).total_rows;
+        assert_eq!(agent.render_builds, 1, "the first render fills the cache");
+
+        // Same output version and geometry: no re-parse, same rows.
+        let second_rows = render_agent_output(agent, width, &p).total_rows;
+        assert_eq!(second_rows, first_rows);
+        assert_eq!(
+            agent.render_builds, 1,
+            "an unchanged frame must reuse the cached render"
+        );
+        let cache = agent.render_cache.as_ref().unwrap();
+        assert_eq!(cache.output_version, first_version);
+        assert_eq!(cache.width, width);
+    }
+
+    // A Text event bumps the version, so the next render rebuilds.
+    pane.apply(DispatchEvent::Text {
+        id: "s1".into(),
+        text: "\nmore output\n".into(),
+    });
+    {
+        let agent = &mut pane.agents[0];
+        assert!(agent.output_version > first_version);
+        render_agent_output(agent, width, &p);
+        assert_eq!(
+            agent.render_builds, 2,
+            "a Text event must invalidate the cached render"
+        );
+
+        // Geometry changes invalidate too.
+        render_agent_output(agent, width + 11, &p);
+        assert_eq!(
+            agent.render_builds, 3,
+            "a width change must invalidate the cached render"
+        );
+        let cache = agent.render_cache.as_ref().unwrap();
+        assert_eq!(cache.width, width + 11);
+        assert_eq!(cache.output_version, agent.output_version);
+    }
+
+    // A palette swap drops palette-derived spans.
+    pane.invalidate_render_caches();
+    {
+        let agent = &mut pane.agents[0];
+        render_agent_output(agent, width + 11, &p);
+        assert_eq!(
+            agent.render_builds, 4,
+            "a palette swap must drop the cached render"
+        );
+    }
+}
+
+#[test]
+fn agent_monitor_render_cache_keeps_the_tail_at_the_output_cap() {
+    let p = TuiPalette::morpheus();
+    let mut agent = AgentView::new("s1", "implementer", "task");
+    // One logical line at the raw output cap, taller than the wrapped row
+    // budget at this width. Dropping it would blank the whole stream.
+    let mut body = "a".repeat(AGENT_OUTPUT_MAX_BYTES - "TAIL-MARKER".len());
+    body.push_str("TAIL-MARKER");
+    assert_eq!(body.len(), AGENT_OUTPUT_MAX_BYTES);
+    agent.output = body;
+    agent.output_version = agent.output_version.saturating_add(1);
+
+    let width = 24u16;
+    let rendered = render_agent_output(&mut agent, width, &p);
+    let text: String = rendered
+        .lines
+        .iter()
+        .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+        .collect();
+    assert!(
+        rendered.total_rows > 0,
+        "the capped single line must not be dropped"
+    );
+    assert!(
+        text.contains("TAIL-MARKER"),
+        "the newest bytes must survive the wrapped-row cap"
+    );
+}

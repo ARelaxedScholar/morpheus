@@ -218,6 +218,20 @@
         "morpheus-runtime/src/issues.rs::fingerprint_parser_accepts_marker_and_json"
       ],
       "limitations": "GitHub transport is a real HTTP client driven against a deterministic mock endpoint; no live GitHub submission or live vendor-harness run is recorded. Duplicate scanning reads one page (100 issues). Unavailable diagnostics are omitted, never fabricated."
+    },
+    {
+      "id": "CAP-18",
+      "name": "Adversarial fault-injection matrix",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/fault_matrix.rs::malformed_sse_stream_and_abrupt_disconnect_fail_cleanly_without_panic",
+        "tests/fault_matrix.rs::partial_utf8_and_binary_garbage_from_external_harness_never_panics",
+        "tests/fault_matrix.rs::excessive_worker_output_is_bounded_and_does_not_hang_or_panic",
+        "tests/fault_matrix.rs::concurrent_ledger_writes_from_parallel_processes_never_corrupt_the_chain",
+        "tests/fault_matrix.rs::worker_crash_mid_plan_reports_failure_and_never_claims_pass"
+      ],
+      "limitations": "Exercises deterministic local HTTP/subprocess faults against the compiled binary; long-running soak and real network/disk-full faults remain open."
     }
   ]
 }

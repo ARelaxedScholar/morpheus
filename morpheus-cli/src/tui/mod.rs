@@ -86,7 +86,7 @@ use morpheus_runtime::{
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -510,6 +510,29 @@ struct AgentView {
     tools: Vec<AgentTool>,
     steers: Vec<String>,
     runs: u32,
+    /// This agent's own output scroll offset. Kept per agent so switching
+    /// tabs preserves where each stream was being read (MASTER_PLAN §5.3).
+    scroll: usize,
+    /// This agent's own follow-tail mode. New agents follow by default.
+    follow: bool,
+    /// Monotonic counter bumped whenever `output` changes. The render cache
+    /// key includes it so an idle frame never re-parses Markdown.
+    output_version: u64,
+    /// Markdown rendering for the last (output_version, width) pair.
+    render_cache: Option<RenderedAgentOutput>,
+    #[cfg(test)]
+    render_builds: u64,
+}
+
+/// A rendered sub-agent output stream. `lines` are logical Markdown lines;
+/// `Paragraph::wrap` still soft-wraps them at the inspector width, while
+/// `total_rows` is the exact wrapped row count used by the scroll indicator.
+#[derive(Debug, Clone, Default)]
+struct RenderedAgentOutput {
+    output_version: u64,
+    width: u16,
+    total_rows: usize,
+    lines: Vec<Line<'static>>,
 }
 
 impl AgentView {
@@ -564,6 +587,12 @@ impl AgentView {
             tools: Vec::new(),
             steers: Vec::new(),
             runs: 0,
+            scroll: 0,
+            follow: true,
+            output_version: 0,
+            render_cache: None,
+            #[cfg(test)]
+            render_builds: 0,
         }
     }
 }
@@ -575,8 +604,6 @@ struct AgentsPane {
     open: bool,
     agents: Vec<AgentView>,
     selected: usize,
-    scroll: usize,
-    follow: bool,
     steering: Option<InlineEditor>,
 }
 
@@ -587,9 +614,15 @@ impl AgentsPane {
     fn clear(&mut self) {
         self.agents.clear();
         self.selected = 0;
-        self.scroll = 0;
         self.steering = None;
-        self.follow = true;
+    }
+
+    /// Palette-derived spans are baked into the rendered cache; drop every
+    /// cache when the active theme changes so a stale color never persists.
+    fn invalidate_render_caches(&mut self) {
+        for agent in &mut self.agents {
+            agent.render_cache = None;
+        }
     }
 
     /// Replace the tabs with one per plan step, preserving the pane's open
@@ -616,6 +649,7 @@ impl AgentsPane {
                 .find(|agent| agent.id == completed.id)
             {
                 agent.output = completed.output.clone();
+                agent.output_version = agent.output_version.saturating_add(1);
                 agent.state = AgentRunState::Done {
                     status: completed.status.clone(),
                     is_error: completed.is_error,
@@ -642,8 +676,6 @@ impl AgentsPane {
             self.selected = 0;
         } else {
             self.selected = index.min(self.agents.len() - 1);
-            self.scroll = 0;
-            self.follow = true;
         }
     }
 
@@ -657,8 +689,39 @@ impl AgentsPane {
         } else {
             (self.selected + len - 1) % len
         };
-        self.scroll = 0;
-        self.follow = true;
+    }
+
+    /// Scroll the selected agent's own output view and leave follow mode.
+    /// Because the offset lives on the `AgentView`, switching tabs keeps the
+    /// other tabs' reading positions intact.
+    fn scroll_selected(&mut self, delta: isize) {
+        if let Some(agent) = self.agents.get_mut(self.selected) {
+            if delta < 0 {
+                agent.scroll = agent.scroll.saturating_sub(delta.unsigned_abs());
+            } else {
+                agent.scroll = agent.scroll.saturating_add(delta as usize);
+            }
+            agent.follow = false;
+        }
+    }
+
+    fn follow_selected(&mut self, follow: bool) {
+        if let Some(agent) = self.agents.get_mut(self.selected) {
+            agent.follow = follow;
+        }
+    }
+
+    fn toggle_selected_follow(&mut self) {
+        if let Some(agent) = self.agents.get_mut(self.selected) {
+            agent.follow = !agent.follow;
+        }
+    }
+
+    fn jump_selected_top(&mut self) {
+        if let Some(agent) = self.agents.get_mut(self.selected) {
+            agent.scroll = 0;
+            agent.follow = false;
+        }
     }
 
     fn ensure_agent(&mut self, id: &str, role: &str) -> usize {
@@ -706,6 +769,9 @@ impl AgentsPane {
             if agent.steers.len() > 12 {
                 agent.steers.remove(0);
             }
+            // The queued steer is about to change this agent's stream; follow
+            // that agent's tail so its delivery is visible.
+            agent.follow = true;
         }
     }
 
@@ -735,18 +801,19 @@ impl AgentsPane {
                 agent.task = task;
                 agent.runs = agent.runs.saturating_add(1);
                 agent.output.clear();
+                agent.output_version = agent.output_version.saturating_add(1);
                 agent.connected = false;
                 agent.last_output = None;
                 agent.tools.clear();
                 agent.state = AgentRunState::Starting {
                     started: Instant::now(),
                 };
+                // A restart resets only this agent's own view; other tabs keep
+                // their scroll and follow state.
+                agent.scroll = 0;
+                agent.follow = true;
                 if first_tab {
                     self.selected = index;
-                }
-                if index == self.selected {
-                    self.scroll = 0;
-                    self.follow = true;
                 }
             }
             DispatchEvent::Tool {
@@ -818,7 +885,10 @@ impl AgentsPane {
                 agent.observe_activity();
                 agent.last_output = Some(Instant::now());
                 agent.output.push_str(&text);
-                clamp_agent_output(&mut agent.output);
+                agent.output_version = agent.output_version.saturating_add(1);
+                if clamp_agent_output(&mut agent.output) {
+                    agent.output_version = agent.output_version.saturating_add(1);
+                }
             }
             DispatchEvent::Finished {
                 id,
@@ -831,7 +901,10 @@ impl AgentsPane {
                 let agent = &mut self.agents[index];
                 if !output.trim().is_empty() {
                     agent.output = output;
-                    clamp_agent_output(&mut agent.output);
+                    agent.output_version = agent.output_version.saturating_add(1);
+                    if clamp_agent_output(&mut agent.output) {
+                        agent.output_version = agent.output_version.saturating_add(1);
+                    }
                 }
                 for pill in &mut agent.tools {
                     if pill.running {
@@ -899,15 +972,16 @@ impl AgentsPane {
     }
 }
 
-fn clamp_agent_output(output: &mut String) {
+fn clamp_agent_output(output: &mut String) -> bool {
     if output.len() <= AGENT_OUTPUT_MAX_BYTES {
-        return;
+        return false;
     }
     let mut start = output.len() - AGENT_OUTPUT_MAX_BYTES / 2;
     while start < output.len() && !output.is_char_boundary(start) {
         start += 1;
     }
     output.drain(..start);
+    true
 }
 
 fn next_plan_focus(current: PlanFocus, forward: bool) -> PlanFocus {
@@ -5386,9 +5460,6 @@ impl TuiState {
             return;
         }
         self.agents_pane.open = !self.agents_pane.open;
-        if self.agents_pane.open {
-            self.agents_pane.scroll = 0;
-        }
     }
 
     /// Queue an operator steer for the selected sub-agent. The shared mailbox
@@ -9298,6 +9369,7 @@ impl TuiState {
                 let custom_count = reload_custom_harnesses(Some(&self.dir));
                 if let Ok(palette) = TuiPalette::resolve(&self.dir, Some(&self.palette.name)) {
                     self.palette = palette;
+                    self.agents_pane.invalidate_render_caches();
                 }
                 self.rebuild_rendered_entries();
                 // A reload is an explicit "ask again": drop the cached live
@@ -9452,6 +9524,7 @@ impl TuiState {
                         Ok(palette) => {
                             let loaded = palette.name.clone();
                             self.palette = palette;
+                            self.agents_pane.invalidate_render_caches();
                             self.rebuild_rendered_entries();
                             self.save_prefs();
                             self.push_system(
@@ -13422,12 +13495,9 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
         return true;
     }
     if state.agents_pane.open {
-        if delta_up {
-            state.agents_pane.scroll = state.agents_pane.scroll.saturating_sub(3);
-        } else {
-            state.agents_pane.scroll = state.agents_pane.scroll.saturating_add(3);
-        }
-        state.agents_pane.follow = false;
+        state
+            .agents_pane
+            .scroll_selected(if delta_up { -3 } else { 3 });
         return true;
     }
 
@@ -14147,12 +14217,10 @@ fn handle_agents_key(state: &mut TuiState, key: KeyEvent) {
                 }
             }
             KeyCode::Char('u') => {
-                state.agents_pane.scroll = state.agents_pane.scroll.saturating_sub(10);
-                state.agents_pane.follow = false;
+                state.agents_pane.scroll_selected(-10);
             }
             KeyCode::Char('d') => {
-                state.agents_pane.scroll = state.agents_pane.scroll.saturating_add(10);
-                state.agents_pane.follow = false;
+                state.agents_pane.scroll_selected(10);
             }
             _ => {}
         }
@@ -14173,34 +14241,29 @@ fn handle_agents_key(state: &mut TuiState, key: KeyEvent) {
             state.agents_pane.select(index);
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            state.agents_pane.scroll = state.agents_pane.scroll.saturating_sub(3);
-            state.agents_pane.follow = false;
+            state.agents_pane.scroll_selected(-3);
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            state.agents_pane.scroll = state.agents_pane.scroll.saturating_add(3);
-            state.agents_pane.follow = false;
+            state.agents_pane.scroll_selected(3);
         }
         KeyCode::PageUp => {
-            state.agents_pane.scroll = state.agents_pane.scroll.saturating_sub(20);
-            state.agents_pane.follow = false;
+            state.agents_pane.scroll_selected(-20);
         }
         KeyCode::PageDown => {
-            state.agents_pane.scroll = state.agents_pane.scroll.saturating_add(20);
-            state.agents_pane.follow = false;
+            state.agents_pane.scroll_selected(20);
         }
         KeyCode::Home => {
-            state.agents_pane.scroll = 0;
-            state.agents_pane.follow = false;
+            state.agents_pane.jump_selected_top();
         }
         KeyCode::End => {
-            state.agents_pane.follow = true;
+            state.agents_pane.follow_selected(true);
         }
         KeyCode::Char('i') | KeyCode::Char('I') => {
             state.agents_pane.steering = Some(InlineEditor::default());
-            state.agents_pane.follow = true;
+            state.agents_pane.follow_selected(true);
         }
         KeyCode::Char('f') | KeyCode::Char('F') => {
-            state.agents_pane.follow = !state.agents_pane.follow;
+            state.agents_pane.toggle_selected_follow();
         }
         _ => {}
     }
@@ -20114,6 +20177,7 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                         let next = &themes[(pos + 1) % themes.len()];
                         if let Ok(pal) = TuiPalette::resolve(&state.dir, Some(next)) {
                             state.palette = pal;
+                            state.agents_pane.invalidate_render_caches();
                             state.rebuild_rendered_entries();
                             state.save_prefs();
                         }
@@ -23070,9 +23134,471 @@ fn draw_plan_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPa
     );
 }
 
+fn agent_state_color(state: &AgentRunState, p: &TuiPalette) -> ratatui::style::Color {
+    match state {
+        AgentRunState::Running { .. } => p.accent,
+        AgentRunState::Starting { .. } => p.warning,
+        AgentRunState::Done {
+            is_error: false, ..
+        } => p.success,
+        AgentRunState::Done { is_error: true, .. } => p.error,
+        AgentRunState::Skipped { .. } => p.muted,
+        AgentRunState::Pending => p.text_dim,
+    }
+}
+
+fn agent_elapsed(agent: &AgentView) -> String {
+    match &agent.state {
+        AgentRunState::Starting { started } | AgentRunState::Running { started } => {
+            format!("{}s", started.elapsed().as_secs())
+        }
+        AgentRunState::Done { duration_ms, .. } => {
+            if *duration_ms >= 1_000 {
+                format!("{:.1}s", *duration_ms as f64 / 1000.0)
+            } else {
+                format!("{duration_ms}ms")
+            }
+        }
+        AgentRunState::Skipped { .. } | AgentRunState::Pending => "—".to_string(),
+    }
+}
+
+fn agent_tool_duration(tool: &AgentTool) -> String {
+    let millis = if tool.running {
+        tool.started_at
+            .map(|started| started.elapsed().as_millis() as u64)
+    } else {
+        tool.duration_ms
+    };
+    match millis {
+        Some(ms) if ms >= 1_000 => format!("{:.1}s", ms as f64 / 1000.0),
+        Some(ms) => format!("{ms}ms"),
+        None => "—".to_string(),
+    }
+}
+
+/// Compact tab/roster bar used when the shell is too narrow for a side-by-side
+/// roster. The existing windowing logic keeps the selected tab visible.
+fn agents_tab_line(pane: &AgentsPane, width: u16, p: &TuiPalette) -> Line<'static> {
+    if pane.agents.is_empty() {
+        return Line::from(Span::styled(
+            "no sub-agents yet · run an orchestrator plan or dispatch a child",
+            Style::default().fg(p.muted).bg(p.surface),
+        ));
+    }
+    let labels: Vec<String> = pane
+        .agents
+        .iter()
+        .enumerate()
+        .map(|(index, agent)| {
+            format!(
+                " {}{} {} ",
+                index + 1,
+                agent.state.glyph(),
+                truncate_single_line(&agent.id, 14)
+            )
+        })
+        .collect();
+    let widths: Vec<usize> = labels
+        .iter()
+        .map(|label| str_display_width(label))
+        .collect();
+    let available = width as usize;
+    let mut start = pane.selected;
+    let mut used = widths.get(start).copied().unwrap_or(0);
+    while start > 0 && used + widths[start - 1] < available {
+        start -= 1;
+        used += widths[start] + 1;
+    }
+    let mut end = (start + 1).min(labels.len());
+    while end < labels.len() && used + widths[end] < available {
+        used += widths[end] + 1;
+        end += 1;
+    }
+    if end <= pane.selected && pane.selected < labels.len() {
+        end = pane.selected + 1;
+    }
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if start > 0 {
+        spans.push(Span::styled(
+            "‹",
+            Style::default().fg(p.muted).bg(p.surface),
+        ));
+    }
+    for (offset, index) in (start..end).enumerate() {
+        if offset > 0 {
+            spans.push(Span::styled(" ", Style::default().bg(p.surface)));
+        }
+        let selected = index == pane.selected;
+        let agent = &pane.agents[index];
+        let color = agent_state_color(&agent.state, p);
+        spans.push(Span::styled(
+            labels[index].clone(),
+            if selected {
+                Style::default()
+                    .fg(p.bg)
+                    .bg(color)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color).bg(p.surface)
+            },
+        ));
+    }
+    if end < labels.len() {
+        spans.push(Span::styled(
+            "›",
+            Style::default().fg(p.muted).bg(p.surface),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// Left-hand roster for wide shells: one selection/status row plus an activity
+/// hint per agent, windowed so the selected row stays visible.
+fn draw_agents_roster(frame: &mut Frame, area: Rect, pane: &AgentsPane, p: &TuiPalette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let roster_w = area.width as usize;
+    let capacity = (area.height as usize / 2).max(1);
+    let first = pane.selected.saturating_add(1).saturating_sub(capacity);
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for (index, agent) in pane.agents.iter().enumerate().skip(first).take(capacity) {
+        let selected = index == pane.selected;
+        let row_bg = if selected { p.surface_alt } else { p.surface };
+        let elapsed = agent_elapsed(agent);
+        let name_w = roster_w
+            .saturating_sub(6 + str_display_width(&elapsed))
+            .max(4);
+        let name_raw = if agent.role.is_empty() {
+            agent.id.as_str()
+        } else {
+            agent.role.as_str()
+        };
+        let name = truncate_single_line(name_raw, name_w);
+        rows.push(Line::from(vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default()
+                    .fg(if selected { p.accent } else { p.muted })
+                    .bg(row_bg),
+            ),
+            Span::styled(
+                format!("{} ", index + 1),
+                Style::default().fg(p.muted).bg(row_bg),
+            ),
+            Span::styled(
+                format!("{} ", agent.state.glyph()),
+                Style::default()
+                    .fg(agent_state_color(&agent.state, p))
+                    .bg(row_bg),
+            ),
+            Span::styled(
+                format!("{name:<name_w$}"),
+                Style::default()
+                    .fg(if selected { p.text } else { p.text_dim })
+                    .bg(row_bg)
+                    .add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(
+                elapsed,
+                Style::default()
+                    .fg(if selected { p.text_dim } else { p.muted })
+                    .bg(row_bg),
+            ),
+        ]));
+        rows.push(Line::from(vec![
+            Span::styled("      ", Style::default().bg(row_bg)),
+            Span::styled(
+                truncate_single_line(&agent.activity(), roster_w.saturating_sub(6)),
+                Style::default()
+                    .fg(if selected { p.text_dim } else { p.muted })
+                    .bg(row_bg),
+            ),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(rows), area);
+}
+
+fn draw_agents_divider(frame: &mut Frame, area: Rect, p: &TuiPalette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let rows: Vec<Line<'static>> = (0..area.height)
+        .map(|_| {
+            Line::from(Span::styled(
+                "│",
+                Style::default().fg(p.muted).bg(p.surface),
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), area);
+}
+
+/// Render (or reuse) one agent's Markdown body at the current inspector width.
+///
+/// The cache key is `output_version` + width. Every Text event, a finished
+/// output replacement, a drain, and a restart bumps the version, while an idle
+/// frame keeps the parsed lines. A palette swap clears the cache explicitly so
+/// palette-derived spans cannot go stale.
+fn render_agent_output<'a>(
+    agent: &'a mut AgentView,
+    width: u16,
+    p: &TuiPalette,
+) -> &'a RenderedAgentOutput {
+    let fresh = agent
+        .render_cache
+        .as_ref()
+        .is_some_and(|cache| cache.output_version == agent.output_version && cache.width == width);
+    if !fresh {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        render_markdown(&mut lines, &agent.output, p);
+
+        // Bound the retained render to the wrapped equivalent of the raw
+        // output cap. A pathological stream of one-word lines can therefore
+        // never pin an unbounded number of `Line`s in memory; the oldest
+        // rows fall out of the cache, exactly like the raw cap drops the
+        // oldest bytes. The newest line is never dropped: one line taller
+        // than the whole row budget must still show its tail instead of
+        // blanking the stream. The retained cache is therefore bounded by
+        // the row budget plus at most one line's wrapped height.
+        let heights: Vec<usize> = lines
+            .iter()
+            .map(|line| wrapped_single_line_count(line, width))
+            .collect();
+        let mut total_rows: usize = heights.iter().sum();
+        let max_rows = (AGENT_OUTPUT_MAX_BYTES / usize::from(width).max(1)).max(1);
+        let mut drop_to = 0usize;
+        while total_rows > max_rows && drop_to + 1 < heights.len() {
+            total_rows -= heights[drop_to];
+            drop_to += 1;
+        }
+        if drop_to > 0 {
+            lines.drain(..drop_to);
+        }
+        #[cfg(test)]
+        {
+            agent.render_builds = agent.render_builds.saturating_add(1);
+        }
+        agent.render_cache = Some(RenderedAgentOutput {
+            output_version: agent.output_version,
+            width,
+            total_rows,
+            lines,
+        });
+    }
+    agent
+        .render_cache
+        .as_ref()
+        .expect("the render cache was filled above")
+}
+
+fn draw_agents_inspector(frame: &mut Frame, area: Rect, agent: &mut AgentView, p: &TuiPalette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let tool_count = agent.tools.len().min(3);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(tool_count as u16)])
+        .split(area);
+    let header_h = 1u16.min(chunks[0].height);
+    let header_area = Rect {
+        height: header_h,
+        ..chunks[0]
+    };
+    let body_area = Rect {
+        y: chunks[0].y.saturating_add(header_h),
+        height: chunks[0].height.saturating_sub(header_h),
+        ..chunks[0]
+    };
+    draw_agents_tools(frame, chunks[1], agent, p);
+
+    // Wrapped-row geometry drives both the viewport and the indicator.
+    let total_rows = render_agent_output(agent, body_area.width, p).total_rows;
+    let output_rows = body_area.height as usize;
+    let max_scroll = total_rows.saturating_sub(output_rows);
+    let scroll = if agent.follow {
+        max_scroll
+    } else {
+        agent.scroll.min(max_scroll)
+    };
+    // Keep the stored offset in sync with the viewport. While following this
+    // parks it at the bottom, so the first Up/wheel step pauses from the tail
+    // rather than from a stale pre-follow position.
+    agent.scroll = scroll;
+    let top_line = if total_rows == 0 {
+        0
+    } else {
+        (scroll + 1).min(total_rows)
+    };
+
+    if header_h > 0 {
+        let indicator = if agent.follow {
+            "following".to_string()
+        } else {
+            format!("line {top_line}/{total_rows} · paused")
+        };
+        let width = header_area.width as usize;
+        let indicator_w = str_display_width(&indicator);
+        let left_budget = width.saturating_sub(indicator_w.saturating_add(1));
+        let activity = truncate_single_line(&agent.activity(), left_budget.saturating_sub(9));
+        let left = format!("output · {activity}");
+        let gap = width.saturating_sub(str_display_width(&left) + indicator_w);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "output",
+                    Style::default()
+                        .fg(p.accent)
+                        .bg(p.surface)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" · {activity}"),
+                    Style::default().fg(p.text_dim).bg(p.surface),
+                ),
+                Span::styled(" ".repeat(gap), Style::default().bg(p.surface)),
+                Span::styled(
+                    indicator,
+                    Style::default()
+                        .fg(if agent.follow { p.success } else { p.warning })
+                        .bg(p.surface),
+                ),
+            ]))
+            .style(Style::default().bg(p.surface)),
+            header_area,
+        );
+    }
+
+    if body_area.height == 0 {
+        return;
+    }
+    if total_rows == 0 {
+        let hint = match agent.state {
+            AgentRunState::Pending => "Waiting for dispatch.",
+            AgentRunState::Starting { .. } => "Dispatch requested. Worker startup unconfirmed.",
+            AgentRunState::Running { .. } if agent.connected => {
+                "No assistant text yet. The harness may be buffering output."
+            }
+            AgentRunState::Running { .. } => "Dispatch requested. Worker startup unconfirmed.",
+            _ => "No assistant text recorded.",
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                hint,
+                Style::default().fg(p.text_dim).bg(p.surface),
+            )))
+            .style(Style::default().bg(p.surface)),
+            body_area,
+        );
+        return;
+    }
+
+    // Borrow the cached lines instead of cloning their span strings, then let
+    // `Paragraph` soft-wrap at the inspector width. `scroll` is already in
+    // wrapped visual rows, matching the indicator above.
+    let cached = agent
+        .render_cache
+        .as_ref()
+        .expect("the render cache was filled above");
+    let borrowed: Vec<Line<'_>> = cached.lines.iter().map(borrow_line).collect();
+    frame.render_widget(
+        Paragraph::new(borrowed)
+            .style(Style::default().bg(p.surface))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        body_area,
+    );
+}
+
+fn draw_agents_tools(frame: &mut Frame, area: Rect, agent: &AgentView, p: &TuiPalette) {
+    let tools: Vec<&AgentTool> = agent
+        .tools
+        .iter()
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if tools.is_empty() || area.height == 0 || area.width == 0 {
+        return;
+    }
+    // Up to three recent tools, aligned: glyph · name · summary · duration.
+    let width = area.width as usize;
+    let name_w = 10usize;
+    let duration_w = 7usize;
+    let summary_w = width.saturating_sub(2 + name_w + 1 + duration_w);
+    let mut tool_rows: Vec<Line<'static>> = Vec::new();
+    for tool in tools {
+        let (glyph, color) = if tool.running {
+            ("●", p.accent)
+        } else if tool.is_error {
+            ("✗", p.error)
+        } else {
+            ("✓", p.success)
+        };
+        let duration = agent_tool_duration(tool);
+        // Long summaries (a full shell command, say) do not fit the aligned
+        // name/summary/duration columns. Rather than truncate away the tail of
+        // a command, fall back to a compact glyph+summary row that uses the
+        // whole width; the aligned form is kept for ordinary summaries.
+        let aligned_w = 2 + name_w + 1 + str_display_width(&tool.summary) + 1 + duration_w;
+        if aligned_w <= width {
+            tool_rows.push(Line::from(vec![
+                Span::styled(
+                    format!("{glyph} "),
+                    Style::default().fg(color).bg(p.surface),
+                ),
+                Span::styled(
+                    format!("{:<name_w$}", truncate_single_line(&tool.tool, name_w)),
+                    Style::default().fg(p.text).bg(p.surface),
+                ),
+                Span::styled(" ", Style::default().bg(p.surface)),
+                Span::styled(
+                    format!(
+                        "{:<summary_w$}",
+                        truncate_single_line(&tool.summary, summary_w)
+                    ),
+                    Style::default().fg(p.muted).bg(p.surface),
+                ),
+                Span::styled(
+                    format!("{duration:>duration_w$}"),
+                    Style::default()
+                        .fg(if tool.running { p.accent } else { p.muted })
+                        .bg(p.surface),
+                ),
+            ]));
+        } else {
+            tool_rows.push(Line::from(vec![
+                Span::styled(
+                    format!("{glyph} "),
+                    Style::default().fg(color).bg(p.surface),
+                ),
+                Span::styled(
+                    tool.summary.clone(),
+                    Style::default().fg(p.muted).bg(p.surface),
+                ),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(tool_rows), area);
+}
+
 fn draw_agents_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
-    let modal_w = area.width.saturating_sub(4).clamp(64, 120).min(area.width);
-    let modal_h = area.height.saturating_sub(4).clamp(16, 40).min(area.height);
+    // Shell: most of the terminal, clamped and centered, with the plain border
+    // used by the rest of the control pane. Steering lights the border.
+    let modal_w = ((area.width as u32 * 9 / 10) as u16)
+        .clamp(48, 156)
+        .min(area.width);
+    let modal_h = ((area.height as u32 * 9 / 10) as u16)
+        .clamp(10, 48)
+        .min(area.height);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(modal_w) / 2,
         y: area.y + area.height.saturating_sub(modal_h) / 2,
@@ -23081,348 +23607,311 @@ fn draw_agents_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &Tui
     };
     state.hit_map.modal_rect = Some(rect);
     frame.render_widget(Clear, rect);
-    frame.render_widget(Block::default().style(Style::default().bg(p.surface)), rect);
+
+    let border_color = if state.agents_pane.steering.is_some() {
+        p.accent
+    } else {
+        p.muted
+    };
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Plain)
+            .border_style(Style::default().fg(border_color))
+            .style(Style::default().bg(p.surface)),
+        rect,
+    );
 
     let inner = Rect {
-        x: rect.x.saturating_add(2),
+        x: rect.x.saturating_add(1),
         y: rect.y.saturating_add(1),
-        width: rect.width.saturating_sub(4),
+        width: rect.width.saturating_sub(2),
         height: rect.height.saturating_sub(2),
     };
-    if inner.width < 40 || inner.height < 10 {
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    // One cell of breathing room inside the border, like the rest of the chrome.
+    let content = Rect {
+        x: inner.x.saturating_add(1),
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+    if content.width == 0 {
+        return;
+    }
+    // Tiny terminals get one honest line instead of a blank slab.
+    if content.width < 24 || content.height < 5 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_single_line("◆ sub-agents · resize for detail", content.width as usize),
+                Style::default().fg(p.muted).bg(p.surface),
+            ))),
+            Rect {
+                height: 1,
+                ..content
+            },
+        );
         return;
     }
 
-    let pane = &state.agents_pane;
-    let running = pane
-        .agents
-        .iter()
-        .filter(|agent| agent.state.is_running())
-        .count();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // header
-            Constraint::Length(1), // tabs
-            Constraint::Length(4), // task + metadata
-            Constraint::Length(3), // tools
-            Constraint::Min(2),    // output
-            Constraint::Length(if pane.steering.is_some() { 2 } else { 1 }),
-            Constraint::Length(1), // footer
-        ])
-        .split(inner);
+    let inspector_area = {
+        let pane = &state.agents_pane;
+        let running = pane
+            .agents
+            .iter()
+            .filter(|agent| agent.state.is_running())
+            .count();
+        let agent = pane.agents.get(pane.selected);
 
-    let header = Line::from(vec![
-        Span::styled(
-            "◆ sub-agents ",
-            Style::default()
-                .fg(p.accent)
-                .bg(p.surface)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{} total · {running} running ", pane.agents.len()),
-            Style::default().fg(p.muted).bg(p.surface),
-        ),
-        Span::styled(
-            if pane.follow {
-                "· following output"
+        // Header: marker + counts on one line, then metadata and task (at most two
+        // lines), then a muted rule. No blank padding rows.
+        let mut header_lines: Vec<Line<'static>> = Vec::new();
+        let mut title = vec![
+            Span::styled(
+                "◆ sub-agents ",
+                Style::default()
+                    .fg(p.accent)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} total · {running} running", pane.agents.len()),
+                Style::default().fg(p.muted).bg(p.surface),
+            ),
+        ];
+        if let Some(agent) = agent {
+            title.push(Span::styled(
+                if agent.follow {
+                    " · following output"
+                } else {
+                    " · scroll paused"
+                },
+                Style::default()
+                    .fg(if agent.follow { p.success } else { p.warning })
+                    .bg(p.surface),
+            ));
+            if agent.tools.is_empty() {
+                title.push(Span::styled(
+                    " no tool events ",
+                    Style::default().fg(p.muted).bg(p.surface_alt),
+                ));
+            }
+        }
+        header_lines.push(Line::from(title));
+
+        if let Some(agent) = agent {
+            let role = if agent.role.is_empty() {
+                agent.id.as_str()
             } else {
-                "· scroll paused"
-            },
-            Style::default()
-                .fg(if pane.follow { p.success } else { p.warning })
-                .bg(p.surface),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(header), chunks[0]);
+                agent.role.as_str()
+            };
+            header_lines.push(Line::from(vec![
+                Span::styled("role ", Style::default().fg(p.muted).bg(p.surface)),
+                Span::styled(
+                    role.to_string(),
+                    Style::default()
+                        .fg(p.accent_alt)
+                        .bg(p.surface)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        " · {}{}{} · run {} · ",
+                        if agent.harness.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            agent.harness.clone()
+                        },
+                        if agent.model.is_empty() { "" } else { "/" },
+                        agent.model,
+                        agent.runs.max(1)
+                    ),
+                    Style::default().fg(p.muted).bg(p.surface),
+                ),
+                Span::styled(
+                    agent.state.label(),
+                    Style::default()
+                        .fg(agent_state_color(&agent.state, p))
+                        .bg(p.surface),
+                ),
+            ]));
+            let task = agent.task.replace('\n', " ⏎ ");
+            let task = task.trim();
+            if !task.is_empty() {
+                header_lines.push(Line::from(vec![
+                    Span::styled("task ", Style::default().fg(p.muted).bg(p.surface)),
+                    Span::styled(
+                        truncate_single_line(task, content.width.saturating_sub(6) as usize),
+                        Style::default().fg(p.text).bg(p.surface),
+                    ),
+                ]));
+            }
+        }
 
-    // Tabs: keep the selected tab visible without ever wrapping.
-    if pane.agents.is_empty() {
+        // The steer editor gets its own band; a queued steer gets one highlighted
+        // row. With neither, the footer carries the hint and no row is wasted.
+        let steer_h = if let Some(editor) = pane.steering.as_ref() {
+            let width = content.width.saturating_sub(2).max(1) as usize;
+            layout_input(&editor.text(), width)
+                .len()
+                .clamp(1, 4)
+                .saturating_add(1) as u16
+        } else if agent.map(|agent| !agent.steers.is_empty()).unwrap_or(false) {
+            1
+        } else {
+            0
+        };
+        let footer_h = 1u16;
+        // Drop the least important header rows first so a short terminal still
+        // shows live output instead of collapsing into a blank slab.
+        while header_lines.len() as u16 + 1 + 1 + steer_h + footer_h > content.height
+            && header_lines.len() > 1
+        {
+            header_lines.pop();
+        }
+        if header_lines.len() as u16 + 1 + 1 + steer_h + footer_h > content.height {
+            if let Some(title) = header_lines.into_iter().next() {
+                frame.render_widget(
+                    Paragraph::new(title),
+                    Rect {
+                        height: 1,
+                        ..content
+                    },
+                );
+            }
+            return;
+        }
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(header_lines.len() as u16),
+                Constraint::Length(1), // muted rule
+                Constraint::Min(1),    // roster / inspector
+                Constraint::Length(steer_h),
+                Constraint::Length(footer_h),
+            ])
+            .split(content);
+        frame.render_widget(Paragraph::new(header_lines), chunks[0]);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "no sub-agents yet · run an orchestrator plan or dispatch a child",
+                "─".repeat(chunks[1].width as usize),
                 Style::default().fg(p.muted).bg(p.surface),
             ))),
             chunks[1],
         );
-    } else {
-        let labels: Vec<String> = pane
-            .agents
-            .iter()
-            .enumerate()
-            .map(|(index, agent)| {
-                format!(
-                    " {}{} {} ",
-                    index + 1,
-                    agent.state.glyph(),
-                    truncate_single_line(&agent.id, 14)
-                )
-            })
-            .collect();
-        let widths: Vec<usize> = labels
-            .iter()
-            .map(|label| str_display_width(label))
-            .collect();
-        let available = chunks[1].width as usize;
-        let mut start = pane.selected;
-        let mut width = widths.get(start).copied().unwrap_or(0);
-        while start > 0 && width + widths[start - 1] < available {
-            start -= 1;
-            width += widths[start] + 1;
-        }
-        let mut end = (start + 1).min(labels.len());
-        while end < labels.len() && width + widths[end] < available {
-            width += widths[end] + 1;
-            end += 1;
-        }
-        if end <= pane.selected && pane.selected < labels.len() {
-            end = pane.selected + 1;
-        }
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        if start > 0 {
-            spans.push(Span::styled(
-                "‹",
-                Style::default().fg(p.muted).bg(p.surface),
-            ));
-        }
-        for (offset, index) in (start..end).enumerate() {
-            if offset > 0 {
-                spans.push(Span::styled(" ", Style::default().bg(p.surface)));
-            }
-            let selected = index == pane.selected;
-            let agent = &pane.agents[index];
-            let color = match &agent.state {
-                AgentRunState::Running { .. } => p.accent,
-                AgentRunState::Starting { .. } => p.warning,
-                AgentRunState::Done {
-                    is_error: false, ..
-                } => p.success,
-                AgentRunState::Done { is_error: true, .. } => p.error,
-                AgentRunState::Skipped { .. } => p.muted,
-                AgentRunState::Pending => p.text_dim,
-            };
-            spans.push(Span::styled(
-                labels[index].clone(),
-                if selected {
-                    Style::default()
-                        .fg(p.bg)
-                        .bg(color)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(color).bg(p.surface)
-                },
-            ));
-        }
-        if end < labels.len() {
-            spans.push(Span::styled(
-                "›",
-                Style::default().fg(p.muted).bg(p.surface),
-            ));
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)), chunks[1]);
-    }
 
-    let Some(agent) = pane.agents.get(pane.selected) else {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Esc closes · i has nothing to steer yet",
-                Style::default().fg(p.muted).bg(p.surface),
-            ))),
-            chunks[6],
-        );
-        return;
-    };
-
-    let meta = vec![
-        Line::from(vec![
-            Span::styled("role  ", Style::default().fg(p.muted).bg(p.surface)),
-            Span::styled(
-                agent.role.clone(),
-                Style::default()
-                    .fg(p.accent_alt)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(
-                    " · {}{}{} · run {} · ",
-                    if agent.harness.is_empty() {
-                        "unknown".to_string()
-                    } else {
-                        agent.harness.clone()
-                    },
-                    if agent.model.is_empty() { "" } else { "/" },
-                    agent.model,
-                    agent.runs.max(1)
-                ),
-                Style::default().fg(p.muted).bg(p.surface),
-            ),
-            Span::styled(
-                agent.state.label(),
-                Style::default().fg(match &agent.state {
-                    AgentRunState::Running { .. } => p.accent,
-                    AgentRunState::Starting { .. } => p.warning,
-                    AgentRunState::Done {
-                        is_error: false, ..
-                    } => p.success,
-                    AgentRunState::Done { is_error: true, .. } => p.error,
-                    AgentRunState::Skipped { .. } => p.muted,
-                    AgentRunState::Pending => p.text_dim,
-                }),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("task  ", Style::default().fg(p.muted).bg(p.surface)),
-            Span::styled(
-                truncate_single_line(
-                    &agent.task.replace('\n', " ⏎ "),
-                    chunks[2].width.saturating_sub(8) as usize,
-                ),
-                Style::default().fg(p.text).bg(p.surface),
-            ),
-        ]),
-    ];
-    frame.render_widget(Paragraph::new(meta).wrap(Wrap { trim: false }), chunks[2]);
-
-    // Tool activity, newest last.
-    let mut tool_rows: Vec<Line<'static>> = Vec::new();
-    tool_rows.push(Line::from(Span::styled(
-        "tools",
-        Style::default()
-            .fg(p.accent)
-            .bg(p.surface)
-            .add_modifier(Modifier::BOLD),
-    )));
-    let tools: Vec<&AgentTool> = agent.tools.iter().rev().take(3).collect();
-    if tools.is_empty() {
-        tool_rows.push(Line::from(Span::styled(
-            "(no tool events yet)",
-            Style::default().fg(p.muted).bg(p.surface),
-        )));
-    } else {
-        for tool in tools.into_iter().rev() {
-            let (glyph, color) = if tool.running {
-                (render_activity_wave(state.tick), p.accent)
-            } else if tool.is_error {
-                ("✗", p.error)
+        let body_area = chunks[2];
+        let mut inspector_area = None;
+        if pane.agents.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "no sub-agents yet · run an orchestrator plan or dispatch a child",
+                    Style::default().fg(p.muted).bg(p.surface),
+                ))),
+                body_area,
+            );
+        } else {
+            // Wide shells: persistent roster column, thin divider, inspector.
+            // Narrow shells: the compact tab bar above the inspector.
+            let area = if inner.width >= 100 {
+                let columns = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([
+                        Constraint::Length(30),
+                        Constraint::Length(1),
+                        Constraint::Min(1),
+                    ])
+                    .split(body_area);
+                draw_agents_roster(frame, columns[0], pane, p);
+                draw_agents_divider(frame, columns[1], p);
+                columns[2]
             } else {
-                ("✓", p.success)
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Min(1)])
+                    .split(body_area);
+                frame.render_widget(
+                    Paragraph::new(agents_tab_line(pane, rows[0].width, p)),
+                    rows[0],
+                );
+                rows[1]
             };
-            let duration = tool
-                .duration_ms
-                .map(|ms| format!(" · {ms}ms"))
-                .unwrap_or_default();
-            tool_rows.push(Line::from(vec![
-                Span::styled(
-                    format!("{glyph} "),
-                    Style::default().fg(color).bg(p.surface),
-                ),
-                Span::styled(
-                    format!("{:<12}", truncate_single_line(&tool.tool, 12)),
-                    Style::default().fg(p.text).bg(p.surface),
-                ),
-                Span::styled(
-                    truncate_single_line(
-                        &tool.summary,
-                        chunks[3].width.saturating_sub(20) as usize,
+            inspector_area = Some(area);
+        }
+
+        if let Some(editor) = pane.steering.as_ref() {
+            render_inline_editor(frame, chunks[3], editor, "steer", p);
+        } else if let Some(last) = agent.and_then(|agent| agent.steers.last()) {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        "↳ steer ",
+                        Style::default()
+                            .fg(p.accent_alt)
+                            .bg(p.surface_alt)
+                            .add_modifier(Modifier::BOLD),
                     ),
+                    Span::styled(
+                        truncate_single_line(last, chunks[3].width.saturating_sub(10) as usize),
+                        Style::default().fg(p.text).bg(p.surface_alt),
+                    ),
+                ]))
+                .style(Style::default().bg(p.surface_alt)),
+                chunks[3],
+            );
+        }
+
+        let mut footer: Vec<Span<'static>> = Vec::new();
+        let pairs: [(&str, &str); 6] = [
+            ("Tab", "switch"),
+            ("↑/↓", "scroll"),
+            ("f", "follow"),
+            ("i", "steer"),
+            ("Ctrl+C", "cancel"),
+            ("Esc", "close"),
+        ];
+        for (index, (key, label)) in pairs.iter().enumerate() {
+            if index > 0 {
+                footer.push(Span::styled(
+                    if content.width < 74 { "·" } else { " · " },
                     Style::default().fg(p.muted).bg(p.surface),
-                ),
-                Span::styled(duration, Style::default().fg(p.muted).bg(p.surface)),
-            ]));
+                ));
+            }
+            footer.push(Span::styled(
+                *key,
+                Style::default()
+                    .fg(p.accent)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            footer.push(Span::styled(
+                format!(" {label}"),
+                Style::default().fg(p.muted).bg(p.surface),
+            ));
+        }
+        if let Some(agent) = agent {
+            if !agent.harness.is_empty() && !is_builtin_harness(&agent.harness) {
+                footer.push(Span::styled(
+                    " · i queue for next dispatch only · cannot interrupt this external run",
+                    Style::default().fg(p.warning).bg(p.surface),
+                ));
+            }
+        }
+        frame.render_widget(Paragraph::new(Line::from(footer)), chunks[4]);
+        inspector_area
+    };
+
+    // The inspector mutates only this agent's render cache, so take the
+    // mutable borrow after every immutable pane use has ended.
+    if let Some(area) = inspector_area {
+        let pane = &mut state.agents_pane;
+        let selected = pane.selected;
+        if let Some(agent) = pane.agents.get_mut(selected) {
+            draw_agents_inspector(frame, area, agent, p);
         }
     }
-    frame.render_widget(Paragraph::new(tool_rows), chunks[3]);
-
-    // Output: logical-line scrolling with follow mode.
-    let output_rows = chunks[4].height.saturating_sub(1) as usize;
-    let mut lines = vec![format!("output · {}", agent.activity())];
-    let body: Vec<&str> = agent.output.lines().collect();
-    let start = if pane.follow {
-        body.len().saturating_sub(output_rows)
-    } else {
-        pane.scroll.min(body.len())
-    };
-    if body.is_empty() {
-        lines.push(
-            match agent.state {
-                AgentRunState::Pending => "Waiting for dispatch.",
-                AgentRunState::Starting { .. } => "Dispatch requested. Worker startup unconfirmed.",
-                AgentRunState::Running { .. } if agent.connected => {
-                    "No assistant text yet. The harness may be buffering output."
-                }
-                AgentRunState::Running { .. } => "Dispatch requested. Worker startup unconfirmed.",
-                _ => "No assistant text recorded.",
-            }
-            .into(),
-        );
-    } else {
-        lines.extend(
-            body.iter()
-                .skip(start)
-                .take(output_rows)
-                .map(|line| line.to_string()),
-        );
-    }
-    let output_lines: Vec<Line<'static>> = lines
-        .into_iter()
-        .enumerate()
-        .map(|(index, line)| {
-            if index == 0 {
-                Line::from(Span::styled(
-                    line,
-                    Style::default()
-                        .fg(p.accent)
-                        .bg(p.surface)
-                        .add_modifier(Modifier::BOLD),
-                ))
-            } else {
-                Line::from(Span::styled(
-                    truncate_single_line(&line, chunks[4].width as usize),
-                    Style::default().fg(p.text_dim).bg(p.surface),
-                ))
-            }
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(output_lines), chunks[4]);
-
-    if let Some(editor) = pane.steering.as_ref() {
-        render_inline_editor(frame, chunks[5], editor, "steer", p);
-    } else if !agent.steers.is_empty() {
-        let last = agent.steers.last().map(String::as_str).unwrap_or("");
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("↳ steer ", Style::default().fg(p.accent_alt).bg(p.surface)),
-                Span::styled(
-                    truncate_single_line(last, chunks[5].width.saturating_sub(10) as usize),
-                    Style::default().fg(p.muted).bg(p.surface),
-                ),
-            ])),
-            chunks[5],
-        );
-    } else {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                if agent.harness.is_empty() {
-                    "i steer · queued for dispatch"
-                } else if is_builtin_harness(&agent.harness) {
-                    "i steer · next tool boundary"
-                } else {
-                    "i queue for next dispatch only · cannot interrupt this external run"
-                },
-                Style::default().fg(p.muted).bg(p.surface),
-            ))),
-            chunks[5],
-        );
-    }
-
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "Tab/1-9 switch  ↑/↓ scroll  f follow  i steer  Ctrl+C cancel  Esc close",
-            Style::default().fg(p.muted).bg(p.surface),
-        ))),
-        chunks[6],
-    );
 }
 
 fn draw_model_picker(

@@ -1,21 +1,52 @@
 # Known issues
 
 Open, reproducible problems that are not fixed in this phase. Each entry says
-what a user sees, the workaround, and what would make it done.
+what a user sees, the workaround, and what would make it done. A resolved entry
+keeps its identifier and history and adds a **Resolved** record.
 
-## KI-1 — Writing roles pass Morpheus toolset names to native allowlists
+## KI-1 — Writing roles pass Morpheus toolset names to native allowlists (RESOLVED — VERIFIED_FIXTURE)
 
-- **Symptom:** an implementer on a native CLI can receive `--allowedTools
-  file,search,terminal,skills` (Morpheus vocabulary) instead of the harness's
-  own names (`Read`, `Edit`, `Bash`, …). A strict harness may reject the
-  command or ignore the list.
-- **Scope:** writing roles on `claude`; read-only roles already use
-  `read_only_native_tools`. `codex`/`opencode` have no allowlist flag and now
+- **Resolved:** Phase Four (unreleased typed-capability work), fixture-verified.
+  A writing role's toolsets are now translated by
+  `map_toolsets_to_native_tools` into the harness's documented allowlist
+  vocabulary before `--allowedTools` / `--allowed-tools` / `--tools` is built.
+  Internal toolsets (`dispatch`, `skills`, `memory`, `marks`, `mcp`) are never
+  forwarded, read-only planners still use `read_only_native_tools`, and a
+  harness without a documented flag receives no names at all.
+- **Symptom (historical):** an implementer on a native CLI could receive
+  `--allowedTools file,search,terminal,skills` (Morpheus vocabulary) instead of
+  the harness's own names (`Read`, `Edit`, `Bash`, …). A strict harness could
+  reject the command or ignore the list.
+- **Scope (historical):** writing roles on `claude`; read-only roles already
+  used `read_only_native_tools`. `codex`/`opencode` have no allowlist flag and
   receive an empty list.
-- **Workaround:** use the built-in harness, reasonix/pi (their allowlists are
-  mapped), or a profile whose toolset list matches the harness.
-- **Done when:** a typed per-harness toolset map drives the flag and a fixture
-  proves the exact argv. Owner: Phase Four.
+- **Evidence:** `adapters::tests::map_toolsets_to_native_tools_translates_morpheus_vocabulary`
+  exercises the exact `claude`, `reasonix` and `pi` names, drops the internal
+  toolsets, resolves the `builtin` alias, preserves already-native names, and
+  asserts that `codex`, `opencode`, `agy`, `hashmal-py` and `morpheus` emit an
+  empty list. `adapters::tests::harness_capabilities_covers_all_registered_harnesses`
+  proves every registry entry and alias resolves to a declared matrix.
+  `cli::claude_implementer_dry_run_maps_toolsets_to_native_names` asserts the
+  compiled binary's dry-run argv is
+  `Bash,Read,Grep,Glob,LS,Edit,Write,WebFetch,WebSearch` and contains none of
+  `file`, `terminal` or `memory`; the `pi` dry-run expectation is
+  `read,grep,find,ls,bash`.
+- **Remaining harness-native tool-name gaps:**
+  - Only `claude`, `reasonix` and `pi` publish a documented tool allowlist, so
+    only those three have a typed map.
+  - `codex`, `opencode`, `agy`, `hashmal-py` and custom manifests without
+    `allowed_tools_flag` receive an empty list; Morpheus deliberately does not
+    invent a flag or names for them.
+  - `web` has no documented equivalent in the mapped `reasonix` and `pi`
+    vocabularies and is dropped there; `claude` maps it to
+    `WebFetch`/`WebSearch`.
+  - A custom or newly registered manifest that uses its own tool names must
+    supply already-native names; unknown names are preserved verbatim rather
+    than translated.
+  - ACP transports still expose no native tool allowlist (KI-9 covers their
+    read-only posture).
+- **Done when (historical acceptance):** a typed per-harness toolset map drives
+  the flag and a fixture proves the exact argv. Owner: Phase Four.
 
 ## KI-2 — Cold start can be dominated by ambient discovery
 

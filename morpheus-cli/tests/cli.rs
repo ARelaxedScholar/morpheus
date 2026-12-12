@@ -790,13 +790,328 @@ fn pi_dry_run_builds_the_official_headless_command() {
             "--model",
             "claude-opus",
             "--tools",
-            "file,search,terminal"
+            "read,grep,find,ls,bash"
         ]
     );
 
     let rows = ledger_rows(&dir);
     assert_eq!(rows.last().unwrap()["kind"], "RequestShaped");
     assert_eq!(rows.last().unwrap()["harness"], "pi");
+}
+
+#[test]
+fn claude_implementer_dry_run_maps_toolsets_to_native_names() {
+    let dir = temp_dir("claude-native-tools");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "claude",
+            "--relax-unenforced-axes",
+            "--dry-run",
+            "implement feature",
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    let args: Vec<&str> = value["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            "-p",
+            "--permission-prompts",
+            "none",
+            "implement feature",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--model",
+            "deepseek-v4.1-pro",
+            "--allowedTools",
+            "Bash,Read,Grep,Glob,LS,Edit,Write,WebFetch,WebSearch",
+        ]
+    );
+    let tools_arg = args[args.len() - 1];
+    assert!(!tools_arg.contains("file"));
+    assert!(!tools_arg.contains("terminal"));
+    for native in ["Bash", "Read", "Grep", "Glob", "LS", "Edit", "Write"] {
+        assert!(tools_arg.split(',').any(|tool| tool == native));
+    }
+    // Morpheus-internal toolsets never cross the harness boundary.
+    for internal in ["dispatch", "skills", "memory", "marks", "mcp"] {
+        assert!(
+            !tools_arg.contains(internal),
+            "claude allowlist leaked internal toolset {internal}: {tools_arg}"
+        );
+    }
+}
+
+#[test]
+fn reasonix_implementer_dry_run_sends_native_write_tools() {
+    let dir = temp_dir("reasonix-native-write-tools");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "reasonix",
+            "--dry-run",
+            "implement feature",
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["status"], "preview");
+    assert_eq!(value["mode"], "native_cli");
+    let args: Vec<&str> = value["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            "-p",
+            "--output-format",
+            "json",
+            "implement feature",
+            "--model",
+            "deepseek-v4.1-pro",
+            "--allowed-tools",
+            "bash,read_file,ls,glob,grep,write_file,edit_file,move_file",
+        ]
+    );
+    let tools_arg = args[args.len() - 1];
+    for native in [
+        "bash",
+        "read_file",
+        "ls",
+        "glob",
+        "grep",
+        "write_file",
+        "edit_file",
+        "move_file",
+    ] {
+        assert!(tools_arg.split(',').any(|tool| tool == native));
+    }
+    for internal in [
+        "dispatch", "skills", "memory", "marks", "mcp", "file", "terminal",
+    ] {
+        assert!(
+            !tools_arg.split(',').any(|tool| tool == internal),
+            "reasonix allowlist leaked {internal}: {tools_arg}"
+        );
+    }
+}
+
+#[test]
+fn pi_implementer_dry_run_sends_native_write_tools() {
+    let dir = temp_dir("pi-native-write-tools");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let output = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "pi",
+            "--dry-run",
+            "implement feature",
+        ],
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["status"], "preview");
+    assert_eq!(value["mode"], "native_cli");
+    let args: Vec<&str> = value["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            "-p",
+            "--mode",
+            "json",
+            "--no-session",
+            "implement feature",
+            "--model",
+            "deepseek-v4.1-pro",
+            "--tools",
+            "bash,read,grep,find,ls,edit,write",
+        ]
+    );
+    let tools_arg = args[args.len() - 1];
+    for native in ["bash", "read", "grep", "find", "ls", "edit", "write"] {
+        assert!(tools_arg.split(',').any(|tool| tool == native));
+    }
+    for internal in [
+        "dispatch", "skills", "memory", "marks", "mcp", "file", "terminal",
+    ] {
+        assert!(
+            !tools_arg.split(',').any(|tool| tool == internal),
+            "pi allowlist leaked {internal}: {tools_arg}"
+        );
+    }
+}
+
+#[test]
+fn harnesses_without_a_native_allowlist_flag_get_no_tool_argument() {
+    let dir = temp_dir("no-native-allowlist");
+    assert!(run(&dir, &["init"]).status.success());
+
+    // Every harness whose CLI documents no tool allowlist must shape a command
+    // with no tool list at all; Morpheus never emulates a flag it cannot honor.
+    for harness in ["codex", "opencode", "agy"] {
+        let output = run_json(
+            &dir,
+            &[
+                "run",
+                "--role",
+                "implementer",
+                "--harness",
+                harness,
+                "--relax-unenforced-axes",
+                "--dry-run",
+                "implement feature",
+            ],
+        );
+        assert!(output.status.success(), "{harness}: {}", stdout(&output));
+        let value = json_of(&output);
+        assert_eq!(value["status"], "preview", "{harness}: {value}");
+        let args: Vec<&str> = value["command"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        for forbidden in [
+            "--allowedTools",
+            "--allowed-tools",
+            "--tools",
+            "Read",
+            "read_file",
+            "read",
+            "bash",
+            "file",
+            "terminal",
+            "dispatch",
+            "skills",
+            "memory",
+            "marks",
+            "mcp",
+        ] {
+            assert!(
+                !args.contains(&forbidden),
+                "{harness} forwarded {forbidden}: {args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn capabilities_json_exposes_typed_harness_matrix_and_filters_by_alias() {
+    let dir = temp_dir("capabilities-json");
+    // Does not even require `morpheus init`.
+    let output = run_json(&dir, &["capabilities"]);
+    assert!(output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["schema"], "morpheus-capabilities/v1");
+    let harnesses = value["harnesses"].as_array().expect("harnesses array");
+    let morpheus = harnesses
+        .iter()
+        .find(|h| h["name"] == "morpheus")
+        .expect("morpheus entry");
+    assert_eq!(morpheus["builtin"], true);
+    assert_eq!(morpheus["found"], true);
+    assert_eq!(morpheus["capabilities"]["steering"], "native");
+    assert_eq!(morpheus["capabilities"]["subagents"], "native");
+
+    let claude = harnesses
+        .iter()
+        .find(|h| h["name"] == "claude")
+        .expect("claude entry");
+    assert_eq!(claude["allowed_tools_flag"], "--allowedTools");
+    assert_eq!(claude["capabilities"]["steering"], "emulated");
+    assert_eq!(claude["capabilities"]["native_resume"], "native");
+
+    // Alias filtering (`builtin` -> `morpheus`) returns exactly one harness.
+    let filtered = run_json(&dir, &["capabilities", "--harness", "builtin"]);
+    assert!(filtered.status.success(), "{}", stdout(&filtered));
+    let filtered_val = json_of(&filtered);
+    let filtered_list = filtered_val["harnesses"].as_array().unwrap();
+    assert_eq!(filtered_list.len(), 1);
+    assert_eq!(filtered_list[0]["name"], "morpheus");
+
+    // Unknown harness fails cleanly with structured JSON error.
+    let bad = run_json(&dir, &["capabilities", "--harness", "does-not-exist"]);
+    assert!(!bad.status.success());
+    let bad_val = json_of(&bad);
+    assert_eq!(bad_val["status"], "error");
+}
+
+#[test]
+fn sessions_search_and_inspect_json_expose_primary_conversations_and_messages() {
+    let dir = temp_dir("sessions-json");
+    assert!(run(&dir, &["init"]).status.success());
+
+    // Record a real dry-run turn on a named primary tab so a Morpheus session exists.
+    let dry = run_json(
+        &dir,
+        &[
+            "--tab",
+            "alpha-session",
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--dry-run",
+            "unique-session-needle-42",
+        ],
+    );
+    assert!(dry.status.success(), "{}", stdout(&dry));
+
+    let search = run_json(&dir, &["sessions", "search", "alpha-session"]);
+    assert!(search.status.success(), "{}", stdout(&search));
+    let val = json_of(&search);
+    assert_eq!(val["schema"], "morpheus-sessions/v1");
+    let list = val["sessions"].as_array().expect("sessions array");
+    assert!(
+        list.iter().any(|s| s["id"] == "alpha-session"),
+        "expected alpha-session in {val}"
+    );
+
+    let inspect = run_json(&dir, &["sessions", "inspect", "alpha-session"]);
+    assert!(inspect.status.success(), "{}", stdout(&inspect));
+    let iv = json_of(&inspect);
+    assert_eq!(iv["schema"], "morpheus-session-inspect/v1");
+    assert_eq!(iv["session"]["id"], "alpha-session");
+    assert!(iv["messages"].is_array());
+
+    let missing = run_json(&dir, &["sessions", "inspect", "no-such-session"]);
+    assert!(!missing.status.success());
+    assert_eq!(json_of(&missing)["status"], "error");
 }
 
 #[test]
