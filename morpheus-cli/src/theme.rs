@@ -1002,12 +1002,20 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
                             if let Some(flushed) = flush_stream(&mut stream, &mut blocks) {
                                 last_streamed = Some(flushed);
                             }
-                            // A streaming harness often repeats the final answer
-                            // in a `result` event; never print it twice.
-                            if !blocks.iter().any(|block| !block.starts_with("· "))
+                            // A partial stream can end mid-fence (a dropped
+                            // connection, a truncated delta). The terminal
+                            // `result` is authoritative in that case: replace
+                            // the truncated prefix instead of suppressing the
+                            // only complete plan in the reply.
+                            if replace_truncated_plan_stream(&mut blocks, &text) {
+                                last_streamed = None;
+                            } else if !blocks.iter().any(|block| !block.starts_with("· "))
                                 || (text.contains("morpheus-plan")
                                     && !blocks.iter().any(|b| b.contains("morpheus-plan")))
                             {
+                                // A streaming harness often repeats the final
+                                // answer in a `result` event; never print it
+                                // twice.
                                 push_block(&mut blocks, text);
                             }
                         }
@@ -1159,6 +1167,62 @@ fn push_block(blocks: &mut Vec<String>, text: String) {
     if !text.trim().is_empty() {
         blocks.push(text.to_string());
     }
+}
+
+/// True when `text` opens a `morpheus-plan` fence that never closes.
+fn has_unclosed_plan_fence(text: &str) -> bool {
+    let mut open = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            if open {
+                open = false;
+            } else if trimmed
+                .trim_start_matches('`')
+                .trim()
+                .eq_ignore_ascii_case("morpheus-plan")
+            {
+                open = true;
+            }
+        }
+    }
+    open
+}
+
+/// True when `text` contains at least one fully closed `morpheus-plan` fence.
+fn has_complete_plan_fence(text: &str) -> bool {
+    let mut open = false;
+    let mut complete = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            if open {
+                open = false;
+                complete = true;
+            } else if trimmed
+                .trim_start_matches('`')
+                .trim()
+                .eq_ignore_ascii_case("morpheus-plan")
+            {
+                open = true;
+            }
+        }
+    }
+    complete
+}
+
+/// If the last block is a truncated streamed plan and the terminal result is a
+/// complete plan, replace the prefix with the authoritative result.
+fn replace_truncated_plan_stream(blocks: &mut [String], final_text: &str) -> bool {
+    let replaced = blocks
+        .last()
+        .is_some_and(|last| has_unclosed_plan_fence(last) && has_complete_plan_fence(final_text));
+    if replaced {
+        if let Some(last) = blocks.last_mut() {
+            *last = final_text.trim_end().to_string();
+        }
+    }
+    replaced
 }
 
 fn flush_stream(stream: &mut String, blocks: &mut Vec<String>) -> Option<String> {
@@ -1816,7 +1880,8 @@ mod tests {
         let plan = r#"```morpheus-plan
 {"goal":"g","steps":[{"id":"s1","role":"implementer","task":"t"}]}
 ```"#;
-        let partial = "Here is the plan:\n```morpheus-plan\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s1\",";
+        let partial =
+            "Here is the plan:\n```morpheus-plan\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s1\",";
         let full = format!("Here is the plan:\n{plan}");
         let raw = [
             serde_json::json!({
@@ -2060,5 +2125,52 @@ mod tests {
 
         let full = normalize_harness_output("claude", &lines.join("\n"));
         assert_eq!(full, "Hello world\nSecond line.");
+    }
+
+    #[test]
+    fn a_truncated_streamed_plan_is_replaced_by_the_authoritative_final_plan() {
+        // Reproduces a real transport shape: Claude streams a plan fence, the
+        // delta is cut mid-JSON, and the terminal `result` carries the complete
+        // plan. The truncated prefix must not suppress the only complete plan.
+        let plan = r#"{"goal":"accept the fixture plan","steps":[{"id":"s1","role":"implementer","task":"implement the fixture change"},{"id":"s2","role":"reviewer","task":"review the fixture change","depends_on":["s1"],"read_only":true}],"max_rounds":1}"#;
+        let fence = format!("```morpheus-plan\n{plan}\n```");
+        let truncated = &fence[..fence.len() / 2];
+        let lines = [
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I will delegate this."}]}}"#.to_string(),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": truncated}}
+            })
+            .to_string(),
+            serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": fence})
+                .to_string(),
+        ];
+        let normalized = normalize_harness_output("claude", &lines.join("\n"));
+        assert!(
+            normalized.contains(plan),
+            "the complete final plan was suppressed by its own truncated prefix: {normalized}"
+        );
+        assert_eq!(
+            normalized.matches("```morpheus-plan").count(),
+            1,
+            "exactly one plan fence: {normalized}"
+        );
+        assert!(
+            has_complete_plan_fence(&normalized),
+            "the surviving fence must be complete: {normalized}"
+        );
+    }
+
+    #[test]
+    fn a_truncated_stream_without_a_final_plan_stays_incomplete() {
+        let fence = "```morpheus-plan\n{\"goal\":\"x\",\"steps\":[{\"id\":\"s1\"";
+        let lines = [serde_json::json!({
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": fence}}
+        })
+        .to_string()];
+        let normalized = normalize_harness_output("claude", &lines.join("\n"));
+        assert!(has_unclosed_plan_fence(&normalized), "{normalized}");
+        assert!(!has_complete_plan_fence(&normalized), "{normalized}");
     }
 }
