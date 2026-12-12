@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn saved_model_provenance_survives_old_and_new_prefs() {
+    let old: TuiPrefs = serde_json::from_str(r#"{"harness":"reasonix","model":"stale"}"#).unwrap();
+    assert_eq!(
+        old.model_auto, None,
+        "older prefs have no provenance marker"
+    );
+    let auto: TuiPrefs =
+        serde_json::from_str(r#"{"harness":"reasonix","model":"m","model_auto":true}"#).unwrap();
+    assert_eq!(auto.model_auto, Some(true));
+    let picked: TuiPrefs =
+        serde_json::from_str(r#"{"harness":"reasonix","model":"m","model_auto":false}"#).unwrap();
+    assert_eq!(picked.model_auto, Some(false));
+}
+
+#[test]
 fn mouse_capture_defaults_on_and_ignores_stale_off_values() {
     let fresh: TuiPrefs = serde_json::from_str("{}").unwrap();
     assert!(
@@ -726,10 +741,24 @@ fn failure_classifier_detects_auth_and_quota_cleanly() {
         classify_harness_failure("Here is your refactored Rust function.", false),
         None
     );
+    assert_eq!(
+        classify_harness_failure("unknown model \"deepseek-v4-flash\"", true),
+        Some(HarnessFailure::Model)
+    );
+    assert_eq!(
+        classify_harness_failure("model_not_found: requested model is unavailable", false),
+        Some(HarnessFailure::Model)
+    );
+    // A quota message that happens to name a model stays a quota failure.
+    assert_eq!(
+        classify_harness_failure("rate limit reached for model gpt-x", false),
+        Some(HarnessFailure::Quota)
+    );
 
     for harness in ["agy", "claude", "codex", "opencode", "pi", "reasonix"] {
         let quota_hint = format_harness_failure_hint(harness, None, HarnessFailure::Quota);
         let auth_hint = format_harness_failure_hint(harness, None, HarnessFailure::Auth);
+        let model_hint = format_harness_failure_hint(harness, None, HarnessFailure::Model);
         assert!(
             quota_hint.contains(&format!("/login {harness}")),
             "quota hint for {harness} must mention /login {harness}: {quota_hint}"
@@ -737,6 +766,10 @@ fn failure_classifier_detects_auth_and_quota_cleanly() {
         assert!(
             auth_hint.contains(&format!("/login {harness}")),
             "auth hint for {harness} must mention /login {harness}: {auth_hint}"
+        );
+        assert!(
+            model_hint.contains("Ctrl+P") && model_hint.contains(harness),
+            "model hint for {harness} must point at the picker: {model_hint}"
         );
     }
     let morpheus_hint = format_harness_failure_hint("morpheus", None, HarnessFailure::Quota);
@@ -1555,6 +1588,7 @@ fn model_choice(
         note: (!available).then(|| "needs TEST_API_KEY".into()),
         base_url: None,
         api_key_env: None,
+        is_default: false,
     }
 }
 
@@ -1582,6 +1616,51 @@ fn model_picker_orders_usable_models_first_and_searches_display_names() {
     assert!(searched
         .iter()
         .any(|choice| choice.model_id == "claude-opus-5-5"));
+}
+
+#[test]
+fn live_catalog_reconciliation_keeps_listed_models_and_adopts_the_default() {
+    let mut resolved = model_choice("reasonix", "deepseek-flash/deepseek-flash", None, true);
+    resolved.is_default = true;
+    let other = model_choice("reasonix", "deepseek-flash/other", None, true);
+    let choices = vec![other, resolved];
+
+    // A listed model is never replaced.
+    assert!(compatible_model_choice(&choices, "deepseek-flash/deepseek-flash").is_none());
+    // A stale, auto-selected model becomes the harness default.
+    let replacement =
+        compatible_model_choice(&choices, "deepseek-flash/deepseek-v4-flash").unwrap();
+    assert_eq!(replacement.model_id, "deepseek-flash/deepseek-flash");
+    // No usable catalog entry means no guess.
+    assert!(compatible_model_choice(&[], "stale").is_none());
+    // A default that is not usable is skipped in favor of a usable entry.
+    let mut unavailable = model_choice("reasonix", "no-key", None, false);
+    unavailable.is_default = true;
+    let usable = model_choice("reasonix", "usable", None, true);
+    let choices = vec![unavailable, usable];
+    assert_eq!(
+        compatible_model_choice(&choices, "stale").unwrap().model_id,
+        "usable"
+    );
+}
+
+#[test]
+fn priority_catalog_replaces_only_that_harness() {
+    let mut current = (
+        vec![
+            model_choice("reasonix", "stale", None, true),
+            model_choice("claude", "claude-opus-5-5", None, true),
+        ],
+        vec!["reasonix".to_string(), "claude".to_string()],
+    );
+    let replacement = (
+        vec![model_choice("reasonix", "resolved", None, true)],
+        vec!["reasonix".to_string()],
+    );
+    replace_harness_models(&mut current, replacement, "reasonix");
+    let ids: Vec<&str> = current.0.iter().map(|c| c.model_id.as_str()).collect();
+    assert_eq!(ids, vec!["claude-opus-5-5", "resolved"]);
+    assert_eq!(current.1, vec!["reasonix", "claude"]);
 }
 
 #[test]
@@ -3842,4 +3921,40 @@ fn agent_monitor_render_cache_keeps_the_tail_at_the_output_cap() {
         text.contains("TAIL-MARKER"),
         "the newest bytes must survive the wrapped-row cap"
     );
+}
+
+#[test]
+fn flush_transcript_writes_waits_for_a_pending_append() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&done);
+    TRANSCRIPT_WRITES
+        .lock()
+        .expect("write registry")
+        .push(std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            flag.store(true, Ordering::SeqCst);
+        }));
+    flush_transcript_writes();
+    assert!(
+        done.load(Ordering::SeqCst),
+        "exit must not return before a finished turn reaches disk"
+    );
+}
+
+#[test]
+fn flush_persist_queue_applies_earlier_writes() {
+    let dir = std::env::temp_dir().join(format!(
+        "morpheus-prefs-flush-{}-{}",
+        std::process::id(),
+        new_req_id()
+    ));
+    let path = dir.join("prefs.json");
+    let _ = persist_sender().send(PersistTask::SavePrefs(path.clone(), "{}".into()));
+    flush_persist_queue();
+    let text = std::fs::read_to_string(&path).expect("flush must wait for the write");
+    assert_eq!(text, "{}");
+    let _ = std::fs::remove_dir_all(dir);
 }

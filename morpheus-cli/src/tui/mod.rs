@@ -1566,6 +1566,18 @@ impl EventSink for ChannelSink {
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ENHANCED_KEYS: AtomicBool = AtomicBool::new(false);
 static TERMINAL_PANIC_HOOK: Once = Once::new();
+/// In-flight visual-transcript appends. Normal exit and `/resume` wait for
+/// these, so a conversation cannot be lost between drawing a reply and writing
+/// it to disk.
+static TRANSCRIPT_WRITES: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+fn flush_transcript_writes() {
+    if let Ok(mut writes) = TRANSCRIPT_WRITES.lock() {
+        for write in writes.drain(..) {
+            let _ = write.join();
+        }
+    }
+}
 
 fn restore_terminal_state(enhanced_keys: bool) {
     let mut stdout = io::stdout();
@@ -1644,11 +1656,46 @@ struct ModelChoice {
     note: Option<String>,
     base_url: Option<String>,
     api_key_env: Option<String>,
+    /// True for the harness-resolved default (from a config alias or a live
+    /// catalog command), so live reconciliation can adopt it.
+    is_default: bool,
 }
 
 impl ModelChoice {
     fn full_label(&self) -> String {
         format!("{}/{}", self.harness, self.model_id)
+    }
+}
+
+/// Pick the harness-resolved replacement for an automatically selected model
+/// that the live catalog no longer offers. `None` means the current model is
+/// valid (or there is nothing safer to switch to).
+fn compatible_model_choice<'a>(
+    choices: &'a [ModelChoice],
+    current: &str,
+) -> Option<&'a ModelChoice> {
+    if choices.is_empty() || choices.iter().any(|choice| choice.model_id == current) {
+        return None;
+    }
+    choices
+        .iter()
+        .find(|choice| choice.is_default && choice.available)
+        .or_else(|| choices.iter().find(|choice| choice.available))
+        .or_else(|| choices.first())
+}
+
+/// Replace one harness's rows in a published catalog, keeping the others.
+fn replace_harness_models(
+    current: &mut ModelCatalogData,
+    replacement: ModelCatalogData,
+    harness: &str,
+) {
+    current.0.retain(|choice| choice.harness != harness);
+    current.0.extend(replacement.0);
+    for name in replacement.1 {
+        if !current.1.iter().any(|existing| existing == &name) {
+            current.1.push(name);
+        }
     }
 }
 
@@ -1658,35 +1705,91 @@ type ModelCatalogData = (Vec<ModelChoice>, Vec<String>);
 struct ModelCatalog {
     cache: Arc<Mutex<Option<ModelCatalogData>>>,
     workspace: PathBuf,
+    /// Increments on every published catalog. `0` means nothing is published;
+    /// `1` is the cheap config-only catalog, `2+` a live harness catalog.
+    version: Arc<AtomicU64>,
 }
 
 impl ModelCatalog {
-    fn start(workspace: &Path) -> Self {
+    fn start(workspace: &Path, priority_harness: &str) -> Self {
         let cache = Arc::new(Mutex::new(None));
+        let version = Arc::new(AtomicU64::new(0));
         let bg = Arc::clone(&cache);
+        let bg_version = Arc::clone(&version);
         let workspace = workspace.to_path_buf();
         let live_workspace = workspace.clone();
+        let priority = priority_harness.to_string();
         std::thread::spawn(move || {
             // Publish the cheap config/cache catalog first so the picker is
-            // usable immediately, then replace it with the live harness
-            // catalog once the slow model commands return.
-            let built = Self::discover_sync(&live_workspace, false);
+            // usable immediately.
+            let built = Self::discover_sync(&live_workspace, false, None);
             if let Ok(mut g) = bg.lock() {
                 *g = Some(built);
             }
-            let built = Self::discover_sync(&live_workspace, true);
+            bg_version.fetch_add(1, Ordering::Release);
+
+            // Resolve the harness the user is actually on before the rest.
+            // Its live command is the one that can prove an auto-selected
+            // model is invalid; waiting for a slow unrelated harness would
+            // leave the first turn exposed to a stale id.
+            if harness_is_available(&priority) {
+                let resolved = Self::discover_sync(&live_workspace, true, Some(priority.as_str()));
+                if !resolved.0.is_empty() {
+                    if let Ok(mut g) = bg.lock() {
+                        if let Some(data) = g.as_mut() {
+                            replace_harness_models(data, resolved, &priority);
+                        }
+                    }
+                    bg_version.fetch_add(1, Ordering::Release);
+                }
+            }
+
+            // Then replace everything with the full live catalog.
+            let built = Self::discover_sync(&live_workspace, true, None);
             if let Ok(mut g) = bg.lock() {
                 *g = Some(built);
             }
+            bg_version.fetch_add(1, Ordering::Release);
         });
-        Self { cache, workspace }
+        Self {
+            cache,
+            workspace,
+            version,
+        }
     }
 
-    fn discover_sync(workspace: &Path, live: bool) -> (Vec<ModelChoice>, Vec<String>) {
+    fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// True once a live harness catalog has been published (version >= 2).
+    fn live_ready(&self) -> bool {
+        self.version() >= 2
+    }
+
+    fn choices_for_harness(&self, harness: &str) -> Vec<ModelChoice> {
+        if let Ok(g) = self.cache.lock() {
+            if let Some((all, _)) = g.as_ref() {
+                return all
+                    .iter()
+                    .filter(|choice| choice.harness == harness)
+                    .cloned()
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    fn discover_sync(
+        workspace: &Path,
+        live: bool,
+        only: Option<&str>,
+    ) -> (Vec<ModelChoice>, Vec<String>) {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let specs: Vec<_> = all_harness_specs()
             .into_iter()
             .filter(|spec| harness_is_available(spec.name))
+            .filter(|spec| only.is_none_or(|name| spec.name == name))
             .collect();
 
         // Live harness commands (agy, opencode) are slow and independent.
@@ -1750,6 +1853,7 @@ impl ModelCatalog {
                     note: m.note,
                     base_url: m.base_url,
                     api_key_env: m.api_key_env,
+                    is_default: m.is_default,
                 });
             }
         }
@@ -1787,12 +1891,14 @@ impl ModelCatalog {
 
     fn refresh(&self) {
         let bg = Arc::clone(&self.cache);
+        let version = Arc::clone(&self.version);
         let workspace = self.workspace.clone();
         std::thread::spawn(move || {
-            let built = Self::discover_sync(&workspace, true);
+            let built = Self::discover_sync(&workspace, true, None);
             if let Ok(mut g) = bg.lock() {
                 *g = Some(built);
             }
+            version.fetch_add(1, Ordering::Release);
         });
     }
 }
@@ -3086,6 +3192,10 @@ struct TuiPrefs {
     harness: Option<String>,
     model: Option<String>,
     model_tier: Option<String>,
+    /// Whether `model` was auto-resolved (safe to reconcile against a live
+    /// harness catalog) or explicitly chosen by the operator.
+    #[serde(default)]
+    model_auto: Option<bool>,
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
@@ -3128,6 +3238,8 @@ struct TuiPrefs {
 enum PersistTask {
     SavePrefs(PathBuf, String),
     AppendHistory(PathBuf, String),
+    /// Wait until every earlier task has been applied (used on exit).
+    Flush(Sender<()>),
 }
 
 fn persist_sender() -> &'static Sender<PersistTask> {
@@ -3150,11 +3262,23 @@ fn persist_sender() -> &'static Sender<PersistTask> {
                     PersistTask::AppendHistory(path, entry) => {
                         append_prompt_history_to(&path, &entry);
                     }
+                    PersistTask::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
                 }
             }
         });
         tx
     })
+}
+
+/// Wait for queued preferences/history writes. The queue is ordered, so a
+/// flush reply proves every earlier `save_prefs`/history append reached disk.
+fn flush_persist_queue() {
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if persist_sender().send(PersistTask::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
 }
 
 /// UTF-8-safe byte offset right after the last whitespace character in `trimmed`.
@@ -3775,6 +3899,11 @@ struct TuiState {
     max_fuel: u64,
     model: String,
     model_tier: ModelTier,
+    /// True while the model came from automatic resolution (harness/profile
+    /// default) rather than an explicit user choices or saved preference.
+    model_auto: bool,
+    /// Catalog version whose live result was already reconciled.
+    model_catalog_reconciled: (u64, String),
     adapter_tier: AdapterTier,
     mark: MarkState,
     entries: Vec<EntryKind>,
@@ -3985,21 +4114,24 @@ impl TuiState {
         let base_url = base_url.or_else(|| prefs.base_url.clone());
         let api_key_env = prefs.api_key_env.clone();
         let discovery_home = std::env::var_os("HOME").map(PathBuf::from);
-        let (model, model_tier) =
+        let (model, model_tier, model_auto) =
             if let Some(saved_model) = prefs.model.clone().filter(|_| same_saved_harness) {
                 let tier = match prefs.model_tier.as_deref() {
                     Some("lower") => ModelTier::Lower,
                     Some("frontier") => ModelTier::Frontier,
                     _ => morpheus_runtime::models::resolve_model_tier(&saved_model, Some(&app.dir)),
                 };
-                (saved_model, tier)
+                // A saved auto-selection stays eligible for live reconciliation;
+                // an operator pick (or an older prefs file with no marker) does
+                // not.
+                (saved_model, tier, prefs.model_auto.unwrap_or(false))
             } else if let Some(discovered) =
                 default_model_with(spec.name, Some(&app.dir), discovery_home.as_deref(), false)
             {
-                (discovered.id, discovered.tier)
+                (discovered.id, discovered.tier, true)
             } else {
                 let tier = profile.model_tier();
-                (profile.model.clone(), tier)
+                (profile.model.clone(), tier, true)
             };
         let freehand_override = prefs.freehand.map(|on| {
             if on {
@@ -4043,7 +4175,7 @@ impl TuiState {
             + 1;
         let (memory_profile, state_dir) = resolve_tui_profile_state_dir(&app.dir, &prefs);
         let session_index = SessionIndex::start(&state_dir, &host);
-        let model_catalog = ModelCatalog::start(&app.dir);
+        let model_catalog = ModelCatalog::start(&app.dir, spec.name);
         let cached_profiles = engine.profiles().to_vec();
         let profile_freehand = profile
             .policy_axes()
@@ -4151,6 +4283,8 @@ impl TuiState {
             max_fuel: profile.max_fuel,
             model,
             model_tier,
+            model_auto,
+            model_catalog_reconciled: (0, String::new()),
             adapter_tier: spec.tier,
             mark,
             entries: Vec::new(),
@@ -4306,6 +4440,7 @@ impl TuiState {
             self.harness = spec.name.to_string();
             self.adapter_tier = spec.tier;
             self.model = binding.model.clone();
+            self.model_auto = false;
             self.model_tier = match binding.model_tier.as_str() {
                 "lower" => ModelTier::Lower,
                 "frontier" => ModelTier::Frontier,
@@ -4354,6 +4489,9 @@ impl TuiState {
             provider,
         };
         self.apply_role_binding(&binding);
+        // This binding was resolved from the profile, not chosen by the
+        // operator, so a later live catalog may correct it.
+        self.model_auto = true;
     }
 
     fn record_current_role_binding(&mut self) {
@@ -5332,6 +5470,7 @@ impl TuiState {
             harness: Some(self.harness.clone()),
             model: Some(self.model.clone()),
             model_tier: Some(theme::model_tier_label(self.model_tier).to_string()),
+            model_auto: Some(self.model_auto),
             provider: self.provider.clone(),
             base_url: self.base_url.clone(),
             api_key_env: self.api_key_env.clone(),
@@ -5726,6 +5865,7 @@ impl TuiState {
         if let Some(m) = default_model_for_harness(spec.name) {
             self.model = m.id;
             self.model_tier = m.tier;
+            self.model_auto = true;
             if let Some(prov) = m.provider {
                 self.provider = Some(prov);
             }
@@ -5765,6 +5905,13 @@ impl TuiState {
         };
         match kind {
             HarnessFailure::Auth => {
+                if self.show_hints {
+                    let hint = format_harness_failure_hint(harness, self.provider.as_deref(), kind);
+                    self.push_system("hint", hint, SystemTone::Warning);
+                }
+                false
+            }
+            HarnessFailure::Model => {
                 if self.show_hints {
                     let hint = format_harness_failure_hint(harness, self.provider.as_deref(), kind);
                     self.push_system("hint", hint, SystemTone::Warning);
@@ -6231,6 +6378,8 @@ impl TuiState {
     }
 
     fn open_resume_picker(&mut self, query: String) {
+        // A turn that just finished must be on disk before discovery scans.
+        flush_transcript_writes();
         self.session_index.refresh(&self.state_dir, &self.host);
         self.resume_picker = Some(ResumePicker::open(query));
     }
@@ -6955,8 +7104,11 @@ impl TuiState {
             note: default_m.as_ref().and_then(|m| m.note.clone()),
             base_url: default_m.as_ref().and_then(|m| m.base_url.clone()),
             api_key_env: default_m.as_ref().and_then(|m| m.api_key_env.clone()),
+            is_default: true,
         };
         self.apply_model_choice(choice);
+        // The auth hub picked the harness default, not the operator.
+        self.model_auto = true;
         self.auth_hub.startup_notified = false;
         self.auth_hub.probe_one(
             &self.harness.clone(),
@@ -8709,6 +8861,9 @@ impl TuiState {
 
         match cmd {
             "quit" | "exit" | "q" => {
+                self.checkpoint_inflight_turn();
+                flush_transcript_writes();
+                flush_persist_queue();
                 self.should_quit = true;
             }
             "new" => {
@@ -9590,6 +9745,7 @@ impl TuiState {
                             note: exact.note.clone(),
                             base_url: exact.base_url.clone(),
                             api_key_env: exact.api_key_env.clone(),
+                            is_default: exact.is_default,
                         };
                         self.apply_model_choice(choice);
                         return;
@@ -9608,6 +9764,7 @@ impl TuiState {
                             note: m.note.clone(),
                             base_url: m.base_url.clone(),
                             api_key_env: m.api_key_env.clone(),
+                            is_default: m.is_default,
                         };
                         self.apply_model_choice(choice);
                         return;
@@ -9807,6 +9964,7 @@ impl TuiState {
                 if let Some(m) = next_model {
                     self.model = m.id;
                     self.model_tier = m.tier;
+                    self.model_auto = true;
                     if let Some(prov) = m.provider {
                         self.provider = Some(prov);
                     }
@@ -10647,6 +10805,7 @@ impl TuiState {
         self.adapter_tier = choice.adapter_tier;
         self.model = choice.model_id.clone();
         self.model_tier = choice.tier;
+        self.model_auto = false;
         if let Some(prov) = choice.provider.clone() {
             if self.provider.as_deref() != Some(prov.as_str()) {
                 self.base_url = None;
@@ -10693,6 +10852,88 @@ impl TuiState {
         );
     }
 
+    /// Adopt the harness's own resolved default when a live catalog proves an
+    /// automatically selected model is not offered. The startup path uses a
+    /// config/cache-only default so the first frame is never blocked; a native
+    /// harness may still reject that id (Reasonix, for example, drops unknown
+    /// config entries and then fails `session/new`). Reconciliation happens
+    /// off the first frame and only for a model the operator did not choose.
+    fn reconcile_model_catalog(&mut self) -> bool {
+        let version = self.model_catalog.version();
+        if !self.model_catalog.live_ready() || version == 0 {
+            return false;
+        }
+        if self.model_catalog_reconciled == (version, self.harness.clone()) {
+            return false;
+        }
+        if self.is_busy() {
+            // Never swap a model under a running turn; retry after it finishes.
+            return false;
+        }
+        self.model_catalog_reconciled = (version, self.harness.clone());
+        if !self.model_auto {
+            return false;
+        }
+        let choices = self.model_catalog.choices_for_harness(&self.harness);
+        let Some(choice) = compatible_model_choice(&choices, &self.model).cloned() else {
+            return false;
+        };
+        let previous = self.model.clone();
+        self.model = choice.model_id.clone();
+        self.model_tier = choice.tier;
+        if let Some(provider) = choice.provider.clone() {
+            self.provider = Some(provider);
+        }
+        self.base_url = choice.base_url.clone();
+        self.api_key_env = choice.api_key_env.clone();
+        // The harness rejected the auto-selected id; it is safe to restart the
+        // warm substrate because no turn has used the model yet. Keep a native
+        // session if the harness itself did not change.
+        self.prewarm_acp();
+        self.save_prefs();
+        self.push_system(
+            "model updated",
+            format!(
+                "{} does not offer {previous}; using {}/{} (harness default)\nfrom {}",
+                self.harness, self.harness, self.model, choice.source
+            ),
+            SystemTone::Accent,
+        );
+        true
+    }
+
+    /// Persist the live partial answer of an in-flight turn before the process
+    /// exits. `/quit` during a stream that already showed its answer must not
+    /// drop the turn from the searchable transcript.
+    fn checkpoint_inflight_turn(&self) {
+        if !self.is_busy() {
+            return;
+        }
+        let text = self.live_text.trim();
+        if text.is_empty() && self.live_tools.is_empty() {
+            return;
+        }
+        let tools = self
+            .live_tools
+            .iter()
+            .map(|pill| ReplayToolCall {
+                tool: pill.tool.clone(),
+                summary: pill.summary.clone(),
+                is_error: pill.is_error,
+                duration_ms: pill.duration_ms,
+            })
+            .collect();
+        let thought = (!self.live_thought.trim().is_empty()).then(|| self.live_thought.clone());
+        self.record_visual_transcript(
+            PreviewRole::Assistant,
+            Some(self.harness.clone()),
+            text.to_string(),
+            tools,
+            Some("interrupted · Morpheus exited while this turn was running".to_string()),
+            thought,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_visual_transcript(
         &self,
@@ -10709,7 +10950,7 @@ impl TuiState {
         let state_dir = self.state_dir.clone();
         let host = self.host.clone();
         let tab = self.tab.clone();
-        std::thread::spawn(move || {
+        let write = move || {
             let _ = append_morpheus_transcript_turn_rich(
                 &state_dir,
                 &host,
@@ -10721,7 +10962,18 @@ impl TuiState {
                 footer.as_deref(),
                 thought.as_deref(),
             );
-        });
+        };
+        // A detached writer that outlives `/quit` loses the last turn. Keep
+        // the handles so exit (and opening `/resume`) can wait for the bytes
+        // to reach disk; fall back to a synchronous write if the registry is
+        // poisoned rather than dropping conversation history.
+        match TRANSCRIPT_WRITES.lock() {
+            Ok(mut writes) => {
+                writes.retain(|write| !write.is_finished());
+                writes.push(std::thread::spawn(write));
+            }
+            Err(_) => write(),
+        }
     }
 
     /// Load this tab's persisted transcript into the viewport on launch.
@@ -10934,6 +11186,7 @@ impl TuiState {
                         if let Some(m) = default_model_for_harness(spec.name) {
                             self.model = m.id;
                             self.model_tier = m.tier;
+                            self.model_auto = true;
                         }
                         self.save_prefs();
                     }
@@ -12918,6 +13171,9 @@ pub fn run(
         if state.poll_meta() {
             dirty = true;
         }
+        if state.reconcile_model_catalog() {
+            dirty = true;
+        }
         if state.poll_team_file() {
             dirty = true;
         }
@@ -13100,6 +13356,12 @@ pub fn run(
         }
     }
 
+    // Ctrl+C and other direct exits bypass the `/quit` handler; never leave a
+    // finished (or streaming) turn, preference, or prompt-history write only
+    // in memory.
+    state.checkpoint_inflight_turn();
+    flush_transcript_writes();
+    flush_persist_queue();
     Ok(0)
 }
 
@@ -17935,6 +18197,7 @@ fn discover_installed_skills(dir: &std::path::Path) -> Vec<(String, String, Stri
 enum HarnessFailure {
     Auth,
     Quota,
+    Model,
 }
 
 fn format_harness_failure_hint(
@@ -17968,6 +18231,9 @@ fn format_harness_failure_hint(
                 )
             }
         }
+        HarnessFailure::Model => format!(
+            "model issue on {harness} · press Ctrl+P to choose a model this harness offers, or run /model <id>; the current selection was rejected"
+        ),
     }
 }
 
@@ -18002,6 +18268,20 @@ fn classify_harness_failure(text: &str, footer_failed: bool) -> Option<HarnessFa
                 || lower.contains("please login")));
     if is_auth {
         return Some(HarnessFailure::Auth);
+    }
+    // A rejected model id is actionable: pick one the harness offers. This
+    // must come last so a quota message mentioning a model stays quota.
+    let is_model = lower.contains("unknown model")
+        || lower.contains("model not found")
+        || lower.contains("invalid model")
+        || lower.contains("unsupported model")
+        || lower.contains("no such model")
+        || lower.contains("model does not exist")
+        || lower.contains("model_not_found")
+        || lower.contains("unknown_model")
+        || lower.contains("invalid_model");
+    if is_model {
+        return Some(HarnessFailure::Model);
     }
     None
 }
@@ -20142,6 +20422,7 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                             if let Some(m) = default_model_for_harness(spec.name) {
                                 state.model = m.id;
                                 state.model_tier = m.tier;
+                                state.model_auto = true;
                             }
                             state.reset_cli_session();
                             state.refresh_harness_commands();
@@ -22460,6 +22741,7 @@ fn handle_picker_key(state: &mut TuiState, key: KeyEvent) {
                     note: m.note.clone(),
                     base_url: m.base_url.clone(),
                     api_key_env: m.api_key_env.clone(),
+                    is_default: m.is_default,
                 })
             });
             state.model_picker = None;
