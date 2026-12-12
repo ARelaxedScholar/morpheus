@@ -3641,6 +3641,15 @@ fn emit_plan_executed(
     for step in outcome.steps.iter().take(8) {
         let flag = if step.is_error { " (error)" } else { "" };
         let _ = writeln!(human, "- {} {} {}{}", step.id, step.role, step.status, flag);
+        // A failed step must show why. The journal has the full output, but an
+        // operator watching the plan should not have to run `plan show` to
+        // learn that the child exited 1 or refused an adapter axis.
+        if step.is_error {
+            let detail = plan_step_detail(&step.output, 2 * 1024);
+            for line in detail.lines().take(20) {
+                let _ = writeln!(human, "    {line}");
+            }
+        }
     }
     let _ = writeln!(human);
     if !spec.interactive {
@@ -3685,6 +3694,20 @@ fn emit_plan_executed(
     Ok(exit)
 }
 
+/// A bounded, UTF-8-safe excerpt of a failed step's output for the operator
+/// and the `--json` contract.
+fn plan_step_detail(output: &str, max_bytes: usize) -> String {
+    let trimmed = output.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &trimmed[..end])
+}
+
 /// Build the `--json` contract for an executed plan. Kept pure so the plan +
 /// synthesis shape is asserted without a live model.
 #[allow(clippy::too_many_arguments)]
@@ -3715,12 +3738,18 @@ fn plan_executed_value(
         .steps
         .iter()
         .map(|step| {
-            json!({
+            let mut value = json!({
                 "id": step.id,
                 "role": step.role,
                 "status": step.status,
                 "is_error": step.is_error,
-            })
+            });
+            // Only failing steps carry the child's output: a passing step's
+            // body can be large and is already available in the plan journal.
+            if step.is_error {
+                value["output"] = Value::String(plan_step_detail(&step.output, 2 * 1024));
+            }
+            value
         })
         .collect();
     json!({

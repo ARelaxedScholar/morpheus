@@ -3699,4 +3699,110 @@ fn reviewer_fenced_json_verdict_is_validated_but_prose_is_still_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn failing_plan_step_shows_the_child_error_in_human_and_json() {
+    let dir = temp_dir("plan-failing-step-detail");
+    let init = run(&dir, &["init"]);
+    assert!(init.status.success(), "{}", stdout(&init));
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n",
+    )
+    .unwrap();
+
+    let envelope = |result: &str| {
+        serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": result
+        })
+        .to_string()
+    };
+    let plan = "```morpheus-plan\n{\"goal\":\"ship it\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"}]}\n```";
+    let bin = temp_dir("fake-plan-failing-child");
+    let script = bin.join("reasonix");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*)\n\
+                 echo 'BOOM: child failed to compile'\n\
+                 exit 2\n\
+                 ;;\n\
+               *\"MORPHEUS PLAN RESULT\"*)\n\
+                 cat <<'JSON'\n{synth}\nJSON\n\
+                 ;;\n\
+               *)\n\
+                 cat <<'JSON'\n{plan}\nJSON\n\
+                 ;;\n\
+             esac\n",
+            synth = envelope("Synthesis after the failed step."),
+            plan = envelope(plan)
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let output = base(&dir)
+        .env("PATH", &path)
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "reasonix",
+            "ship it",
+        ])
+        .output()
+        .expect("spawn morpheus");
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let value = json_of(&output);
+    assert_eq!(value["plan"]["status"], "failed");
+    let step = &value["plan"]["steps"][0];
+    assert_eq!(step["status"], "failed");
+    assert_eq!(step["is_error"], true);
+    assert!(
+        step["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("BOOM: child failed to compile"),
+        "the failing child's output must survive into --json: {value}"
+    );
+
+    let human = base(&dir)
+        .env("PATH", &path)
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "reasonix",
+            "ship it",
+        ])
+        .output()
+        .expect("spawn morpheus");
+    let text = stdout(&human);
+    assert!(!human.status.success(), "{text}");
+    assert!(
+        text.contains("BOOM: child failed to compile"),
+        "the human plan summary must show the failing step's output:\n{text}"
+    );
+    assert!(text.contains("failed"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
 

@@ -133,19 +133,26 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
 
 ### ORCH-005 — Failing step evidence hidden from the operator
 - priority: P0
-- status: INVESTIGATING
+- status: VERIFIED_FIXTURE
 - objective: A failed plan step displays the bounded child output and the exact
   stopped reason in the CLI and JSON; a non-zero child exit can never be shown
   as `status: ok`.
-- reproduction: a refused reviewer step prints only
-  `- s2 reviewer refused (error)`; the journal contains the refusal detail but
-  `--json` drops it. `run_monitored_dispatch` trusts a child's JSON
-  `status:"ok"` even when the process exits non-zero.
-- root_cause: presentation/status mapping drops `StepOutcome::output` and
-  over-trusts child JSON on non-zero exit.
-- implementation: pending.
-- tests: pending.
-- verification: pending.
+- reproduction: a refused reviewer step printed only
+  `- s2 reviewer refused (error)`; the journal contained the refusal detail but
+  the human summary and `--json` dropped it. `run_monitored_dispatch` trusted a
+  child's JSON `status:"ok"` even when the process exited non-zero.
+- root_cause: presentation/status mapping dropped `StepOutcome::output` and
+  over-trusted child JSON on non-zero exit.
+- implementation: `run_monitored_dispatch` keeps a non-zero exit as a failure
+  even when the child printed `{"status":"ok"}`. `emit_plan_executed` prints a
+  bounded (2 KiB, 20-line) excerpt for every failing step, and
+  `plan_executed_value` includes the same bounded `output` for failing steps.
+- tests: `tools::tests::a_nonzero_exit_cannot_be_reported_as_ok_from_stale_child_json`;
+  `cli::failing_plan_step_shows_the_child_error_in_human_and_json` (compiled
+  binary, human + JSON).
+- verification: VERIFIED_FIXTURE.
+- remaining_limitations: `morpheus plan show` remains the place for the full
+  unbounded attempt output.
 
 ### ORCH-006 — Worker displayed as running before any evidence
 - priority: P0

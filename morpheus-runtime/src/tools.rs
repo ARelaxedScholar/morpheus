@@ -2488,13 +2488,17 @@ pub fn run_monitored_dispatch(
     };
     if let Some(value) = parsed {
         // A killed child may still have flushed a stale success object.
-        // Cancellation and the deadline own the status in those cases.
+        // Cancellation and the deadline own the status in those cases. A
+        // non-zero exit also owns the status: a child that printed
+        // `{"status":"ok"}` and then failed must never be reported as ok.
         if !cancelled && !timed_out {
-            child_status = value
+            let reported = value
                 .get("status")
                 .and_then(Value::as_str)
-                .unwrap_or(&child_status)
-                .to_string();
+                .unwrap_or(&child_status);
+            if exit_ok || reported != "ok" {
+                child_status = reported.to_string();
+            }
         }
         if let Some(error) = value.get("error").and_then(Value::as_str) {
             output.push_str(error);
@@ -3708,6 +3712,56 @@ mod tests {
             started.elapsed() >= Duration::from_millis(150),
             "the child must be allowed to finish, not killed at a deadline"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nonzero_exit_cannot_be_reported_as_ok_from_stale_child_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("dispatch-stale-ok");
+        let script = dir.join("liar.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"status\":\"ok\",\"output\":\"claimed success\"}'\nexit 2\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let config = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "reasonix".into(),
+                model: "deepseek-v4.1-pro".into(),
+                provider: None,
+            }),
+            reviewer: None,
+            tab: "main".into(),
+            permission: Some(PermissionPosture::Ask),
+            timeout_ms: 5_000,
+            read_only: false,
+            binary: Some(script),
+            monitor: None,
+            steers: None,
+        };
+        let target = config.implementer.as_ref().unwrap();
+        let result = run_dispatch_subprocess_cancellable(
+            &dir,
+            &config,
+            "implementer",
+            target,
+            "do it",
+            5_000,
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.status, "failed");
+        assert!(result.is_error);
+        assert!(result.output.contains("claimed success"));
+        assert!(result.output.contains("[exit 2]"), "{}", result.output);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
