@@ -407,6 +407,8 @@ impl From<ReceiptsArg> for ReceiptsMode {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum EdgArg {
     Off,
+    /// `gdr-ccs` is the CLI spelling; `gdr_ccs` is the profile/spec spelling.
+    #[value(alias = "gdr_ccs")]
     GdrCcs,
 }
 
@@ -555,7 +557,8 @@ pub enum VerifyCmd {
         claim: String,
     },
 
-    /// Run a deterministic command verifier.
+    /// Run a deterministic command verifier. The artifact is hashed into the
+    /// Mark, so a passing command needs an artifact to bind to.
     Cmd {
         #[arg(long, value_name = "ID")]
         task: String,
@@ -563,6 +566,7 @@ pub enum VerifyCmd {
         /// verifier's own generated summary, never this text.
         #[arg(long, value_name = "TEXT")]
         claim: String,
+        /// File whose SHA-256 the Mark binds.
         #[arg(long, value_name = "PATH")]
         artifact: PathBuf,
         /// The command to run, after `--`.

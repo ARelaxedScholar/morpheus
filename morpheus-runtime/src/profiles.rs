@@ -338,10 +338,17 @@ impl RoleProfile {
     }
 }
 
-/// Load one profile from a TOML file.
+/// Load one profile from a TOML file. A parse or read failure names the file:
+/// a bare `toml error: line 1` leaves the operator guessing which profile in
+/// `profiles/` (or the user config) is broken.
 pub fn load_profile(path: impl AsRef<Path>) -> Result<RoleProfile> {
-    let text = std::fs::read_to_string(path)?;
-    let profile: RoleProfile = toml::from_str(&text)?;
+    let path = path.as_ref();
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        RuntimeError::InvalidProfile(format!("read profile {}: {error}", path.display()))
+    })?;
+    let profile: RoleProfile = toml::from_str(&text).map_err(|error| {
+        RuntimeError::InvalidProfile(format!("parse profile {}: {error}", path.display()))
+    })?;
     Ok(profile)
 }
 
@@ -734,5 +741,22 @@ mod tests {
         assert!(!free.barricade);
         assert_eq!(free.max_fuel, 500);
         assert_ne!(free.policy_axes().unwrap().toolsets, 0);
+    }
+
+    #[test]
+    fn a_malformed_profile_error_names_the_file() {
+        let dir = crate::test_support::temp_dir("profile-parse");
+        let path = dir.join("broken.toml");
+        std::fs::write(&path, "role = ").unwrap();
+        let error = load_profile(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("broken.toml"),
+            "the error must name the profile: {error}"
+        );
+        assert!(
+            error.contains("parse profile"),
+            "the error must say parsing failed: {error}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
