@@ -243,6 +243,17 @@ pub trait PlanRunner: Clone + Send {
         false
     }
 
+    /// Whether a sequential `read_only: true` reviewer step can be dispatched
+    /// under an enforced read-only mode. This is deliberately separate from
+    /// [`Self::supports_read_only`]: a harness with a native read-only mode
+    /// (`claude --permission-mode plan`, `codex --sandbox read-only`,
+    /// `opencode --agent plan`, `reasonix --permission-mode read-only`) can
+    /// enforce one step, but a *parallel* wave still requires the stronger
+    /// clone-wide guarantee. The default keeps existing runners unchanged.
+    fn supports_step_read_only(&self) -> bool {
+        self.supports_read_only()
+    }
+
     /// Mark a runner clone for a read-only wave. A no-op by default; a runner
     /// that reports `supports_read_only` must make the flag effective.
     fn set_read_only(&mut self, _read_only: bool) {}
@@ -1110,7 +1121,9 @@ fn execute_sequential_step<R: PlanRunner>(
     let step_timeout = step_timeout_ms(step, timeout_ms);
     // A sequential read-only reviewer still runs under an enforced read-only
     // child when the runner supports it. Use a clone so the flag can never
-    // leak to a later implementer on the shared runner.
+    // leak to a later implementer on the shared runner. A parallel wave still
+    // requires `supports_read_only`; this weaker per-step check lets a harness
+    // with a native read-only mode enforce its own sequential step.
     crate::diagnostics::record(
         crate::diagnostics::DiagnosticEventKind::WorkerStart,
         Some("plan"),
@@ -1122,7 +1135,7 @@ fn execute_sequential_step<R: PlanRunner>(
             is_read_only(step)
         ),
     );
-    let result = if is_read_only(step) && runner.supports_read_only() {
+    let result = if is_read_only(step) && runner.supports_step_read_only() {
         let mut reader = runner.clone();
         reader.set_read_only(true);
         reader.dispatch_step(step, &initial_task, step_timeout)
@@ -2093,6 +2106,65 @@ mod tests {
         }
     }
 
+    /// A runner with no clone-wide read-only guarantee but a per-step one.
+    /// Used to prove the executor keeps the reader wave sequential while still
+    /// marking each sequential reader read-only.
+    #[derive(Clone)]
+    struct StepOnlyRunner {
+        read_only: bool,
+        flags: Arc<Mutex<Vec<bool>>>,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    }
+
+    impl StepOnlyRunner {
+        fn new() -> Self {
+            Self {
+                read_only: false,
+                flags: Arc::new(Mutex::new(Vec::new())),
+                active: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl PlanRunner for StepOnlyRunner {
+        fn dispatch(
+            &mut self,
+            role: &str,
+            _task: &str,
+            _timeout_ms: u64,
+        ) -> crate::Result<InProcessDispatchResult> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            self.flags.lock().unwrap().push(self.read_only);
+            // Give an accidental parallel wave a chance to overlap.
+            std::thread::sleep(Duration::from_millis(10));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(InProcessDispatchResult {
+                status: "ok".to_string(),
+                output: if role == "reviewer" {
+                    verdict_pass()
+                } else {
+                    "impl output".to_string()
+                },
+                is_error: false,
+            })
+        }
+
+        fn supports_read_only(&self) -> bool {
+            false
+        }
+
+        fn supports_step_read_only(&self) -> bool {
+            true
+        }
+
+        fn set_read_only(&mut self, read_only: bool) {
+            self.read_only = read_only;
+        }
+    }
+
     fn parse(text: &str) -> PlanParse {
         extract_plan(text)
     }
@@ -2396,6 +2468,34 @@ mod tests {
         );
         assert_eq!(outcome.steps.len(), 3);
         assert!(outcome.stopped.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_step_read_only_runner_serializes_but_enforces_its_sequential_reader() {
+        let plan = plan(
+            vec![
+                step("i1", "implementer", "build", &[]),
+                reader("r1", "audit one", &["i1"]),
+                reader("r2", "audit two", &["i1"]),
+            ],
+            4,
+        );
+        let mut runner = StepOnlyRunner::new();
+        let flags = Arc::clone(&runner.flags);
+        let max_active = Arc::clone(&runner.max_active);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(outcome.steps.len(), 3);
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+        assert_eq!(
+            *flags.lock().unwrap(),
+            vec![false, true, true],
+            "the implementer runs normally; each sequential reader is read-only"
+        );
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "a per-step capability must not turn a reader wave parallel"
+        );
     }
 
     #[test]

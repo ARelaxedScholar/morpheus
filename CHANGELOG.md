@@ -2,8 +2,48 @@
 
 ## Unreleased
 
+### Added
+
+- **`morpheus update` installs release binaries and local builds in-process.**
+  The default path fetches release metadata from GitHub, selects
+  `morpheus-<target>.tar.gz` for the host triple, verifies the published
+  `morpheus-<target>.tar.gz.sha256` when present (failing closed on a
+  mismatch), extracts only the `morpheus` member, and atomically renames it
+  into place without ever writing over the running binary. `--check` reports
+  the available version without modifying disk, `--version <TAG>` pins a
+  release, and `--dest <PATH>` overrides the install target. `--local` builds
+  the workspace with the new fast `[profile.local]` and installs
+  `target/local/morpheus`, sharing the existing `target/` cache. Every mode
+  supports `--json` under the `morpheus-update/v1` schema.
+- **Release tarballs ship a SHA-256 sidecar.** The release workflow now
+  publishes `morpheus-<target>.tar.gz.sha256` (`sha256sum` on Linux,
+  `shasum -a 256` on macOS) alongside each archive for verified self-updates.
+
 ### Fixed
 
+- **Multi-step narration no longer poisons a reviewer artifact.** A
+  barricaded reviewer running under a multi-turn harness (`opencode`, `codex`,
+  `claude`, `pi`) narrates before each tool call. `native_artifact` now tracks
+  only the terminal assistant turn: a new step or tool boundary clears the
+  prior turn's text, whole-message events replace the prior message, and
+  streamed text parts inside the final turn still concatenate. Final turns that
+  put prose around the JSON are returned intact, so the barricade still refuses
+  them.
+- **`--read-only` is enforced natively on supported external harnesses
+  (KI-9).** `morpheus run --read-only` now runs `claude` under
+  `--permission-mode plan`, `codex` under `--sandbox read-only
+  --ask-for-approval never`, `opencode` under `--agent plan` (clearing
+  `--auto`), and `reasonix` under `--permission-mode read-only`. The flag sets
+  `read_only_planner`, forces the `reject` posture, and narrows
+  `--allowedTools`/`--allowed-tools` to the harness's read-only tools even when
+  the operator passed a global `--permission allow`. A sequential
+  `read_only: true` reviewer step on those targets is dispatched with
+  `--read-only`; a harness with no native mode (`pi`, `agy`, custom manifests)
+  is refused with a clear error instead of being asked not to write. The
+  read-only posture is resolved before explicit axis overrides, so
+  `--receipts handle` (or any axis the target cannot enforce) still reaches the
+  verified sight gate and refuses; the built-in loop's read-only grant cannot be
+  widened by `--freehand on`. Parallel read-only waves remain built-in-only.
 - **A harness-selected model is now one that harness actually offers.** The
   TUI's startup default and `morpheus run`'s model selection could come from a
   config-only catalog. Reasonix drops config entries it does not resolve and
@@ -66,6 +106,17 @@
 
 ### Verification
 
+- `tests/cli.rs::read_only_external_harnesses_use_their_native_mode_even_under_allow`
+  asserts the exact dry-run argv for `claude`, `codex`, `opencode` and
+  `reasonix` under a global `--permission allow`;
+  `::external_read_only_plan_step_enforces_the_native_flag` drives a compiled
+  plan whose `read_only: true` reviewer step reaches a fake Claude with
+  `--permission-mode plan`, rejects a write attempt, and accepts a clean PASS;
+  `::unsupported_harnesses_refuse_read_only_instead_of_pretending` covers `pi`.
+  Runtime units are
+  `adapters::tests::supports_native_read_only_matches_the_documented_switches_only`,
+  `adapters::tests::read_only_role_uses_the_harness_native_read_only_mode`, and
+  `plan::tests::a_step_read_only_runner_serializes_but_enforces_its_sequential_reader`.
 - `tests/cli.rs::explicit_harness_uses_that_harnesses_model_catalog` and
   `::reasonix_corrects_a_model_its_live_catalog_does_not_offer` drive the
   compiled binary; the TUI catalog/reconciliation units are

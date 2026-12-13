@@ -21,6 +21,7 @@ pub mod error;
 pub mod git_safety;
 pub mod handoff;
 pub mod hash;
+pub mod http;
 pub mod instructions;
 pub mod issues;
 pub mod keybindings;
@@ -52,10 +53,10 @@ pub use adapters::{
     discover_custom_harnesses, harness_capabilities, harness_names, harness_spec, is_acp_harness,
     map_toolsets_to_native_tools, read_only_native_tools, register_custom_harness_manifest,
     reload_custom_harnesses, resolve_unenforced_axes, save_user_harness_manifest,
-    user_harnesses_dir, CallContext, CliPrompt, HarnessCapabilities, HarnessManifest,
-    HarnessPermissionsManifest, HarnessSpec, NativeCli, NativeCliPreview, NativeCliResult,
-    NativeCliSpec, ObservedResponse, PermissionPosture, ResolvedAxes, ShapedRequest, Support,
-    WireOverlay, HARNESS_REGISTRY, RECEIPT_ELISION_THRESHOLD_BYTES,
+    supports_native_read_only, user_harnesses_dir, CallContext, CliPrompt, HarnessCapabilities,
+    HarnessManifest, HarnessPermissionsManifest, HarnessSpec, NativeCli, NativeCliPreview,
+    NativeCliResult, NativeCliSpec, ObservedResponse, PermissionPosture, ResolvedAxes,
+    ShapedRequest, Support, WireOverlay, HARNESS_REGISTRY, RECEIPT_ELISION_THRESHOLD_BYTES,
 };
 pub use barricade::{BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
 pub use codex::{CodexCancelHandle, CodexSession};
@@ -80,6 +81,7 @@ pub use git_safety::{
 };
 pub use handoff::{HandoffMessage, HandoffPacket};
 pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
+pub use http::{http_get, HttpGetResponse, DEFAULT_MAX_HTTP_BYTES};
 pub use instructions::{
     discover_project_instructions, render_project_instructions_block, ProjectInstruction,
     MAX_INSTRUCTION_FILE_BYTES, MAX_TOTAL_INSTRUCTIONS_BYTES,

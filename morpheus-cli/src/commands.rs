@@ -4,7 +4,7 @@
 
 use crate::cli::{
     CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd, McpAddArgs, McpCmd, ModelsCmd, PlanCmd,
-    ProfilesCmd, PromoteArgs, RunArgs, SecretsCmd, SwapArgs, UnlearnArgs, VerifyCmd,
+    ProfilesCmd, PromoteArgs, RunArgs, SecretsCmd, SwapArgs, UnlearnArgs, UpdateArgs, VerifyCmd,
 };
 use crate::pane;
 use crate::plan_turn::{
@@ -27,11 +27,11 @@ use morpheus_runtime::profiles::{
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::{
     adapter_for, all_harness_specs, discover_models_for_harness_in, map_toolsets_to_native_tools,
-    now_unix_ms, read_only_native_tools, resolve_unenforced_axes, sha256_hex, CardDraft,
-    DispatchConfig, DispatchTarget, HandoffMessage, HandoffPacket, LedgerRow, McpConfigFile,
-    McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture,
-    PlanJournal, PlanRunStatus, PlanRunner, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
-    VerificationReport, DEFAULT_PLAN_STEP_TIMEOUT_MS,
+    now_unix_ms, read_only_native_tools, resolve_unenforced_axes, sha256_hex,
+    supports_native_read_only, CardDraft, DispatchConfig, DispatchTarget, HandoffMessage,
+    HandoffPacket, LedgerRow, McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport,
+    MorpheusEngine, PermissionPosture, PlanJournal, PlanRunStatus, PlanRunner, PolicySnapshot,
+    RoleProfile, RowKind, RuntimeError, VerificationReport, DEFAULT_PLAN_STEP_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
 use std::fmt::Display;
@@ -161,7 +161,10 @@ pub enum CliError {
 pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
     // A typo in `--dir` must not silently invent a workspace and a fresh
     // session. Only `init` is allowed to create the directory.
-    if !matches!(&command, Some(Command::Init | Command::Capabilities { .. })) && !app.dir.is_dir()
+    if !matches!(
+        &command,
+        Some(Command::Init | Command::Capabilities { .. } | Command::Update(_))
+    ) && !app.dir.is_dir()
     {
         return Err(CliError::Message(format!(
             "workspace {} does not exist (create it with `morpheus --dir {} init`)",
@@ -199,12 +202,29 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Sessions { action }) => cmd_sessions(app, action),
         Some(Command::Capabilities { harness }) => cmd_capabilities(app, harness),
         Some(Command::Doctor { deep }) => crate::doctor::run(app, deep),
+        Some(Command::Update(args)) => cmd_update(app, args),
         Some(Command::Pane {
             role,
             harness,
             provider,
             base_url,
         }) => pane::run(app, role, harness, provider, base_url),
+    }
+}
+
+fn cmd_update(app: &App, args: UpdateArgs) -> Result<i32, CliError> {
+    match crate::update::run(app, &args) {
+        Ok(report) => {
+            app.emit(report.human(), report.json());
+            Ok(0)
+        }
+        // `--json` keeps the update schema even on failure; the generic
+        // dispatcher error shape is for commands without their own contract.
+        Err(error) if app.json => {
+            println!("{}", serde_json::to_string_pretty(&error.json())?);
+            Ok(1)
+        }
+        Err(error) => Err(CliError::Message(error.to_string())),
     }
 }
 
@@ -2098,6 +2118,20 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     }
     let harness = adapter_for(&ctx.harness)?;
     let builtin_harness = matches!(ctx.harness.as_str(), "morpheus" | "builtin");
+    // `--read-only` is enforced differently by target. The built-in loop already
+    // narrows the grant and removes write/shell toolsets. A supported external
+    // harness instead runs under its own native read-only mode
+    // (`claude --permission-mode plan`, `codex --sandbox read-only`,
+    // `opencode --agent plan`, `reasonix --permission-mode read-only`): the flag
+    // is not a prompt hint, so never accept it for a harness that has no such
+    // mode. Refuse before any policy resolution so an explicit axis override
+    // cannot make an unenforceable posture look acceptable.
+    if spec.read_only && !builtin_harness && !supports_native_read_only(&ctx.harness) {
+        return Err(CliError::Message(format!(
+            "--read-only cannot be enforced on harness {}: it has no native read-only mode; use morpheus, claude, codex, opencode or reasonix, or drop --read-only",
+            ctx.harness
+        )));
+    }
     // An explicit `--harness` chooses a different agent; the profile's model
     // belongs to the profile's harness and may not exist there at all (for
     // example a Reasonix model id handed to Claude). Unless the operator named
@@ -2135,15 +2169,24 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
             }
         }
     }
-    // A delegated child, and the plan protocol's own planner turn, carry a
-    // Morpheus-generated policy. Resolve it against the adapter that will run
-    // it before an explicit operator override is applied: an axis the adapter
-    // cannot enforce must not make every plan step fail, but the relaxation is
-    // recorded on the shaped row and surfaced to the operator. A direct
-    // operator run of any other role still refuses (explicit overrides below
-    // are gated exactly as before).
+    if spec.read_only {
+        // The grant below is the enforced boundary; this keeps the shaped
+        // policy honest too (no terminal, dispatch, mcp, or freehand collapse).
+        // It must happen before the relaxation below so a harness that cannot
+        // enforce `toolsets` (codex, opencode) still resolves that axis
+        // cleanly instead of carrying an unenforceable mask into the sight gate.
+        ctx.policy.toolsets = profile.policy_axes()?.toolsets;
+        ctx.policy.freehand = FreehandMode::Off;
+    }
+    // A delegated child, the plan protocol's own planner turn, and a read-only
+    // run carry a Morpheus-generated policy. Resolve it against the adapter
+    // that will run it before an explicit operator override is applied: an axis
+    // the adapter cannot enforce must not make every plan step fail, but the
+    // relaxation is recorded on the shaped row and surfaced to the operator.
+    // A direct operator run of any other role still refuses (explicit
+    // overrides below are gated exactly as before).
     let plan_planner = spec.role == "orchestrator" && !builtin_harness && harness.cli.is_some();
-    if (spec.relax_unenforced_axes || plan_planner) && !builtin_harness {
+    if (spec.relax_unenforced_axes || plan_planner || spec.read_only) && !builtin_harness {
         let resolved = resolve_unenforced_axes(harness.capabilities, ctx.policy);
         ctx.policy = resolved.policy;
         if resolved.is_relaxed() {
@@ -2178,11 +2221,13 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
         ctx.policy.budget_meter = budget_meter;
         ctx.relaxed_axes.retain(|axis| axis != "budget_meter");
     }
-    if spec.read_only {
-        // The grant below is the enforced boundary; this keeps the shaped
-        // policy honest too (no terminal, dispatch, mcp, or freehand collapse).
-        ctx.policy.toolsets = profile.policy_axes()?.toolsets;
+    if spec.read_only && builtin_harness {
+        // The built-in loop enforces `--read-only` through its grant; never let
+        // an explicit `--freehand on` widen that boundary. External harnesses
+        // do not get this pass: an explicit freehand request either reaches
+        // their native mode (`reasonix`, `pi`) or the sight gate refuses it.
         ctx.policy.freehand = FreehandMode::Off;
+        ctx.relaxed_axes.retain(|axis| axis != "freehand");
     }
     // The CLI owns the receipt store and can bind a handle for any payload the
     // adapter elides; that is what makes handle-mode receipts attributable.
@@ -2191,18 +2236,20 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
     ctx.remaining_fuel = profile.max_fuel;
     ctx.permission = app.permission.unwrap_or_default();
 
+    // The read-only posture's axes were resolved above, before explicit
+    // overrides. Select the harness's native mode and force the strict
+    // permission posture so a global `--permission allow` cannot widen it.
+    if spec.read_only && !builtin_harness {
+        ctx.read_only_planner = true;
+        ctx.permission = PermissionPosture::Reject;
+    }
+
     let grant = DefaultGrantPolicy::narrow_grant(
         engine.operator_grant(),
         profile.declaration_grant(engine.policy_epoch())?,
         ctx.tier,
         workspace_mask(&profile.workspaces)?,
     );
-    if spec.read_only && !builtin_harness {
-        return Err(CliError::Message(
-            "--read-only is only enforceable with the built-in morpheus harness; external harnesses serialize instead"
-                .to_string(),
-        ));
-    }
     // `dispatch` is a Morpheus-internal tool (it runs a child `morpheus run`);
     // never leak it into an external harness's `--allowed-tools` list. Native
     // `file` tools are read-plus-write, so a shell-less read-only role (the

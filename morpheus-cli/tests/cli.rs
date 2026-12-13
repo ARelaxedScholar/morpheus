@@ -3,11 +3,14 @@
 //! Every test gets a fresh workspace. Nothing here reaches a real model: runs
 //! are gated previews or typed refusals, and verification is deterministic.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 const HELLO_SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
@@ -473,7 +476,7 @@ fn builtin_read_only_dry_run_has_no_writing_tools() {
 }
 
 #[test]
-fn external_harnesses_refuse_read_only_instead_of_pretending() {
+fn unsupported_harnesses_refuse_read_only_instead_of_pretending() {
     let dir = temp_dir("external-read-only");
     let output = run(
         &dir,
@@ -482,7 +485,7 @@ fn external_harnesses_refuse_read_only_instead_of_pretending() {
             "--role",
             "implementer",
             "--harness",
-            "claude",
+            "pi",
             "--read-only",
             "--dry-run",
             "inspect only",
@@ -494,7 +497,240 @@ fn external_harnesses_refuse_read_only_instead_of_pretending() {
         stdout(&output),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(text.contains("only enforceable"), "{text}");
+    assert!(text.contains("cannot be enforced"), "{text}");
+    assert!(text.contains("pi"), "{text}");
+}
+
+#[test]
+fn read_only_resolution_precedes_explicit_axes() {
+    let dir = temp_dir("read-only-explicit-axis");
+    // Regression for ORCH-008/KI-9: the read-only posture is resolved before
+    // explicit operator overrides, so `--receipts handle` is not silently
+    // relaxed after the operator asked for it.
+    let refused = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "reviewer",
+            "--harness",
+            "claude",
+            "--read-only",
+            "--receipts",
+            "handle",
+            "--dry-run",
+            "review this",
+        ],
+    );
+    assert!(!refused.status.success(), "{}", stdout(&refused));
+    let value = json_of(&refused);
+    assert_eq!(value["status"], "refused", "{value}");
+    assert_eq!(value["reason"], "unsupported_adapter_axis", "{value}");
+    let rows = ledger_rows(&dir);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["kind"], "DeliveryRefused", "{rows:?}");
+    assert_eq!(rows[0]["reason"], "unsupported_adapter_axis", "{rows:?}");
+
+    // Without an explicit axis request the same run still uses Claude's native
+    // read-only mode and reports its resolved (here empty) relaxed-axis list
+    // instead of silently widening the operator's posture.
+    let preview = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "reviewer",
+            "--harness",
+            "claude",
+            "--read-only",
+            "--dry-run",
+            "review this",
+        ],
+    );
+    assert!(
+        preview.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&preview),
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let value = json_of(&preview);
+    assert_eq!(value["status"], "preview", "{value}");
+    assert_eq!(value["mode"], "native_cli", "{value}");
+    let args: Vec<&str> = value["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["--permission-mode", "plan"]),
+        "{value}"
+    );
+    assert!(value["relaxed_axes"].is_array(), "{value}");
+
+    // A harness with no toolset/prompt-section flags resolves those axes from
+    // the read-only posture (recorded), instead of carrying an unenforceable
+    // mask into the sight gate.
+    let codex = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "reviewer",
+            "--harness",
+            "codex",
+            "--read-only",
+            "--dry-run",
+            "review this",
+        ],
+    );
+    assert!(codex.status.success(), "{}", stdout(&codex));
+    let value = json_of(&codex);
+    let axes = value["relaxed_axes"].as_array().unwrap();
+    assert!(axes.iter().any(|axis| axis == "toolsets"), "{value}");
+
+    // The built-in loop's read-only boundary cannot be widened by an explicit
+    // freehand request.
+    let builtin = run_json(
+        &dir,
+        &[
+            "run",
+            "--role",
+            "reviewer",
+            "--harness",
+            "morpheus",
+            "--read-only",
+            "--freehand",
+            "on",
+            "--dry-run",
+            "inspect only",
+        ],
+    );
+    assert!(builtin.status.success(), "{}", stdout(&builtin));
+    let value = json_of(&builtin);
+    assert_eq!(value["policy"]["freehand"], "off", "{value}");
+}
+
+#[test]
+fn read_only_external_harnesses_use_their_native_mode_even_under_allow() {
+    let dir = temp_dir("external-read-only-argv");
+    assert!(run(&dir, &["init"]).status.success());
+    let cases: Vec<(&str, &str, Vec<&str>)> = vec![
+        (
+            "claude",
+            "claude-opus-5-5",
+            vec![
+                "-p",
+                "--permission-mode",
+                "plan",
+                "inspect only",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--model",
+                "claude-opus-5-5",
+                "--allowedTools",
+                "Read,Grep,Glob,LS",
+            ],
+        ),
+        (
+            "codex",
+            "gpt-5.4",
+            vec![
+                "exec",
+                "--json",
+                "--sandbox",
+                "read-only",
+                "--ask-for-approval",
+                "never",
+                "inspect only",
+                "-m",
+                "gpt-5.4",
+            ],
+        ),
+        (
+            "opencode",
+            "provider/model",
+            vec![
+                "run",
+                "--format",
+                "json",
+                "--archived",
+                "--agent",
+                "plan",
+                "inspect only",
+                "-m",
+                "provider/model",
+            ],
+        ),
+        (
+            "reasonix",
+            "deepseek-v4.1-pro",
+            vec![
+                "-p",
+                "--output-format",
+                "json",
+                "--permission-mode",
+                "read-only",
+                "inspect only",
+                "--model",
+                "deepseek-v4.1-pro",
+                "--allowed-tools",
+                "read_file,ls,glob,grep",
+            ],
+        ),
+    ];
+
+    for (harness, model, expected) in cases {
+        let output = run_json(
+            &dir,
+            &[
+                "--permission",
+                "allow",
+                "run",
+                "--role",
+                "implementer",
+                "--harness",
+                harness,
+                "--model",
+                model,
+                "--read-only",
+                "--dry-run",
+                "inspect only",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{harness}: stdout:\n{}\nstderr:\n{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value = json_of(&output);
+        assert_eq!(value["status"], "preview", "{harness}: {value}");
+        assert_eq!(value["mode"], "native_cli", "{harness}: {value}");
+        assert_eq!(value["harness"], harness, "{harness}: {value}");
+        let args: Vec<&str> = value["command"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert_eq!(args, expected, "{harness}: {value}");
+
+        // Never forward a write tool or an auto-approval flag, even though the
+        // operator's global posture was `allow`.
+        for arg in &args {
+            let lower = arg.to_ascii_lowercase();
+            for denied in ["write", "edit", "auto", "dangerously", "bypasspermissions"] {
+                assert!(
+                    !lower.contains(denied),
+                    "{harness} leaked {denied} into a read-only argv: {args:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -4388,6 +4624,132 @@ fn delegated_codex_and_claude_steps_resolve_unenforceable_profile_axes() {
 }
 
 #[test]
+fn external_read_only_plan_step_enforces_the_native_flag() {
+    let dir = temp_dir("external-read-only-plan");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    // The default reviewer is Claude. Disable the artifact barricade so the
+    // fake transport envelope is the only thing under test.
+    let reviewer_profile = dir.join("profiles").join("reviewer.toml");
+    let profile = std::fs::read_to_string(&reviewer_profile)
+        .unwrap()
+        .replace("barricade = true", "barricade = false");
+    assert!(!profile.contains("barricade = true"));
+    std::fs::write(&reviewer_profile, profile).unwrap();
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n\
+         reviewer = { harness = \"claude\", model = \"claude-opus\" }\n",
+    )
+    .unwrap();
+
+    let bin = temp_dir("external-read-only-plan-bin");
+    let plan = "```morpheus-plan\n{\"goal\":\"ship it\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"},{\"id\":\"s2\",\"role\":\"reviewer\",\"task\":\"review the change\",\"read_only\":true,\"depends_on\":[\"s1\"]}]}\n```";
+    write_fake_harness(
+        &bin,
+        "reasonix",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"MORPHEUS PLAN PROTOCOL\"*) cat <<'JSON'\n{plan}\nJSON\n;;\n\
+               *\"MORPHEUS PLAN RESULT\"*) cat <<'JSON'\n{synth}\nJSON\n;;\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*) cat <<'JSON'\n{impl}\nJSON\n;;\n\
+               *) printf '%s' '{{\"status\":\"failed\",\"output\":\"unexpected reasonix call\"}}'; exit 1 ;;\n\
+             esac\n",
+            plan = harness_envelope(plan),
+            synth = harness_envelope("Synthesis: reviewed."),
+            impl = harness_envelope("implemented")
+        ),
+    );
+
+    // The fake Claude is a reader only when the native plan mode is present.
+    // It records that the flag reached it and rejects any write request; a
+    // clean review returns a PASS verdict.
+    let marker = bin.join("claude-plan-flag");
+    let claude = r#"#!/bin/sh
+case "$*" in
+  *"--permission-mode plan"*) : > '__MARKER__' ;;
+  *) echo 'native read-only mode missing' >&2; exit 21 ;;
+esac
+case "$*" in
+  *WRITE_ATTEMPT*) echo 'write rejected by native read-only mode' >&2; exit 22 ;;
+esac
+printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"```json\n{\"verdict\":\"PASS\",\"findings\":[]}\n```"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"```json\n{\"verdict\":\"PASS\",\"findings\":[]}\n```"}'
+"#
+    .replace("__MARKER__", &marker.display().to_string());
+    write_fake_harness(&bin, "claude", &claude);
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = base(&dir)
+        .env("PATH", &path)
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "reasonix",
+            "ship it",
+        ])
+        .output()
+        .expect("spawn morpheus");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["plan"]["status"], "pass", "{value}");
+    assert_eq!(value["plan"]["verdict"], "PASS", "{value}");
+    let reviewer_steps: Vec<&Value> = value["plan"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step["role"] == "reviewer")
+        .collect();
+    assert_eq!(reviewer_steps.len(), 1, "{value}");
+    assert!(
+        marker.exists(),
+        "the read-only reviewer step must reach Claude with --permission-mode plan: {value}"
+    );
+
+    // The same fake harness under the same flag rejects a write attempt.
+    let write = base(&dir)
+        .env("PATH", &path)
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "reviewer",
+            "--harness",
+            "claude",
+            "--read-only",
+            "WRITE_ATTEMPT",
+        ])
+        .output()
+        .expect("spawn morpheus");
+    assert!(!write.status.success(), "{}", stdout(&write));
+    let text = format!(
+        "{}\n{}",
+        stdout(&write),
+        String::from_utf8_lossy(&write.stderr)
+    );
+    assert!(
+        text.contains("write rejected by native read-only mode"),
+        "a read-only child must reject the write attempt: {text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn claude_orchestrator_resolves_default_axes_but_explicit_handle_receipts_refuses() {
     let dir = temp_dir("claude-orchestrator-axes");
     assert!(run(&dir, &["init"]).status.success());
@@ -4762,4 +5124,432 @@ esac
     assert_eq!(v["plan"]["steps"].as_array().unwrap().len(), 4, "{v}");
     assert_eq!(v["plan"]["status"], "pass", "{v}");
     assert_eq!(v["synthesis"], "Verified.", "{v}");
+}
+
+// ---------------------------------------------------------------------------
+// update
+// ---------------------------------------------------------------------------
+
+struct UpdateServer {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl UpdateServer {
+    fn start(tag: &str, target: &str, tarball: Vec<u8>, checksum: Option<String>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind update server");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking update listener");
+        let addr = listener.local_addr().expect("update addr");
+        let base = format!("http://{addr}");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let tag = tag.to_string();
+        let target = target.to_string();
+        std::thread::spawn(move || {
+            while !shutdown_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let base = base.clone();
+                        let tag = tag.clone();
+                        let target = target.clone();
+                        let tarball = tarball.clone();
+                        let checksum = checksum.clone();
+                        std::thread::spawn(move || {
+                            let _ = serve_update(
+                                stream,
+                                &base,
+                                &tag,
+                                &target,
+                                &tarball,
+                                checksum.as_deref(),
+                            );
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { addr, shutdown }
+    }
+
+    fn api(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for UpdateServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+fn serve_update(
+    mut stream: TcpStream,
+    base: &str,
+    tag: &str,
+    target: &str,
+    tarball: &[u8],
+    checksum: Option<&str>,
+) -> std::io::Result<()> {
+    let Some(request_line) = read_request_line(&mut stream)? else {
+        return Ok(());
+    };
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+    let tarball_name = format!("morpheus-{target}.tar.gz");
+
+    if path.contains("/releases/latest") || path.contains("/releases/tags/") {
+        let mut assets = vec![json!({
+            "name": tarball_name,
+            "browser_download_url": format!("{base}/download/{tarball_name}"),
+        })];
+        if checksum.is_some() {
+            assets.push(json!({
+                "name": format!("{tarball_name}.sha256"),
+                "browser_download_url": format!("{base}/download/{tarball_name}.sha256"),
+            }));
+        }
+        let body = json!({"tag_name": tag, "assets": assets}).to_string();
+        return respond_update(&mut stream, 200, "OK", "application/json", body.as_bytes());
+    }
+    if path == format!("/download/{tarball_name}") {
+        return respond_update(&mut stream, 200, "OK", "application/octet-stream", tarball);
+    }
+    if path == format!("/download/{tarball_name}.sha256") {
+        if let Some(checksum) = checksum {
+            return respond_update(&mut stream, 200, "OK", "text/plain", checksum.as_bytes());
+        }
+    }
+    respond_update(
+        &mut stream,
+        404,
+        "Not Found",
+        "application/json",
+        br#"{"message":"Not Found"}"#,
+    )
+}
+
+fn read_request_line(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..position]).into_owned();
+            return Ok(head.lines().next().map(str::to_string));
+        }
+        if buffer.len() > 64 * 1024 {
+            return Ok(None);
+        }
+    }
+}
+
+fn respond_update(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn update_test_target() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => "x86_64-unknown-linux-gnu",
+        ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
+        ("x86_64", "macos") => "x86_64-apple-darwin",
+        ("aarch64", "macos") => "aarch64-apple-darwin",
+        other => panic!("update tests need a shipped target triple, got {other:?}"),
+    }
+}
+
+fn make_release_tarball(label: &str, program: &str) -> Vec<u8> {
+    let dir = temp_dir(label);
+    let payload = dir.join("payload");
+    std::fs::create_dir_all(&payload).unwrap();
+    std::fs::write(payload.join("morpheus"), program).unwrap();
+    let archive = dir.join("release.tar.gz");
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&payload)
+        .arg("morpheus")
+        .status()
+        .expect("run tar to build the release fixture");
+    assert!(status.success(), "tar failed to build the release fixture");
+    let bytes = std::fs::read(&archive).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    bytes
+}
+
+fn update_output(dir: &Path, api: &str, args: &[&str]) -> Output {
+    let mut command = base(dir);
+    command
+        .env("MORPHEUS_UPDATE_API", api)
+        .env("MORPHEUS_UPDATE_REPO", "owner/repo")
+        .args(args);
+    command.output().expect("spawn morpheus update")
+}
+
+fn update_leftovers(parent: &Path) -> Vec<String> {
+    std::fs::read_dir(parent)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".morpheus-update-"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn update_check_reports_available_release_without_touching_disk() {
+    let dir = temp_dir("update-check");
+    let target = update_test_target();
+    let tarball = make_release_tarball("update-check-tar", "#!/bin/sh\necho nope\n");
+    let server = UpdateServer::start("v999.0.0", target, tarball, None);
+    let dest = dir.join("bin").join("morpheus");
+
+    let output = update_output(
+        &dir,
+        &server.api(),
+        &[
+            "--json",
+            "update",
+            "--check",
+            "--dest",
+            dest.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["schema"], "morpheus-update/v1");
+    assert_eq!(value["status"], "update_available");
+    assert_eq!(value["source"], "remote");
+    assert_eq!(value["target"], target);
+    assert_eq!(value["updated"], false);
+    assert!(!dest.exists(), "a check must not create the destination");
+}
+
+#[test]
+fn update_check_reports_up_to_date_without_touching_disk() {
+    let dir = temp_dir("update-current");
+    let target = update_test_target();
+    let tarball = make_release_tarball("update-current-tar", "#!/bin/sh\necho nope\n");
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let server = UpdateServer::start(&tag, target, tarball, None);
+    let dest = dir.join("bin").join("morpheus");
+
+    let output = update_output(
+        &dir,
+        &server.api(),
+        &[
+            "--json",
+            "update",
+            "--check",
+            "--dest",
+            dest.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["schema"], "morpheus-update/v1");
+    assert_eq!(value["status"], "up_to_date");
+    assert_eq!(value["latest"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["updated"], false);
+    assert!(!dest.exists(), "a check must not create the destination");
+}
+
+#[test]
+fn update_reports_missing_target_asset_without_touching_the_binary() {
+    let dir = temp_dir("update-missing-asset");
+    let tarball = make_release_tarball("update-missing-tar", "#!/bin/sh\necho nope\n");
+    // Publish an asset for a different target than the host binary.
+    let server = UpdateServer::start("v999.0.0", "riscv64-unknown-linux-gnu", tarball, None);
+    let dest = dir.join("bin").join("morpheus");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, "existing").unwrap();
+
+    let output = update_output(
+        &dir,
+        &server.api(),
+        &["--json", "update", "--dest", dest.to_str().unwrap()],
+    );
+    assert!(
+        !output.status.success(),
+        "a missing target asset must fail the update"
+    );
+    let value = json_of(&output);
+    assert_eq!(value["schema"], "morpheus-update/v1");
+    assert_eq!(value["status"], "error");
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no target asset"),
+        "{value}"
+    );
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "existing");
+}
+
+#[test]
+fn update_installs_release_asset_atomically_and_runs_it() {
+    let dir = temp_dir("update-install");
+    let target = update_test_target();
+    let program = "#!/bin/sh\necho morpheus-updated\n";
+    let tarball = make_release_tarball("update-install-tar", program);
+    let digest = morpheus_runtime::sha256_hex(&tarball);
+    let checksum = format!("{digest}  morpheus-{target}.tar.gz\n");
+    let server = UpdateServer::start("v999.0.0", target, tarball, Some(checksum));
+
+    let dest = dir.join("bin").join("morpheus");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, "old binary").unwrap();
+
+    let output = update_output(
+        &dir,
+        &server.api(),
+        &[
+            "--json",
+            "update",
+            "--version",
+            "v999.0.0",
+            "--dest",
+            dest.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["schema"], "morpheus-update/v1");
+    assert_eq!(value["status"], "updated");
+    assert_eq!(value["source"], "remote");
+    assert_eq!(value["target"], target);
+    assert_eq!(value["checksum"], "verified");
+    assert_eq!(value["updated"], true);
+    assert_eq!(value["dest"], dest.display().to_string());
+
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+        assert!(
+            mode & 0o111 != 0,
+            "installed binary is not executable: {mode:o}"
+        );
+    }
+    let run = Command::new(&dest)
+        .output()
+        .expect("run the installed fixture binary");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "morpheus-updated\n");
+    assert!(
+        update_leftovers(dest.parent().unwrap()).is_empty(),
+        "temporary update files were left behind"
+    );
+}
+
+#[test]
+fn update_refuses_checksum_mismatch_and_leaves_binary_untouched() {
+    let dir = temp_dir("update-checksum");
+    let target = update_test_target();
+    let tarball = make_release_tarball("update-checksum-tar", "#!/bin/sh\necho nope\n");
+    let wrong = "0".repeat(64);
+    let checksum = format!("{wrong}  morpheus-{target}.tar.gz\n");
+    let server = UpdateServer::start("v999.0.0", target, tarball, Some(checksum));
+
+    let dest = dir.join("bin").join("morpheus");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, "keep-me").unwrap();
+
+    let output = update_output(
+        &dir,
+        &server.api(),
+        &["--json", "update", "--dest", dest.to_str().unwrap()],
+    );
+    assert!(
+        !output.status.success(),
+        "a checksum mismatch must fail the update"
+    );
+    let value = json_of(&output);
+    assert_eq!(value["schema"], "morpheus-update/v1");
+    assert_eq!(value["status"], "error");
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("checksum mismatch"),
+        "{value}"
+    );
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "keep-me");
+    assert!(
+        update_leftovers(dest.parent().unwrap()).is_empty(),
+        "a refused update must not leave temporary files"
+    );
+}
+
+#[test]
+fn update_local_check_reports_without_building() {
+    let dir = temp_dir("update-local-check");
+    let dest = dir.join("bin").join("morpheus");
+    let output = base(&dir)
+        .args([
+            "--json",
+            "update",
+            "--local",
+            "--check",
+            "--dest",
+            dest.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn morpheus update --local --check");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["schema"], "morpheus-update/v1");
+    assert_eq!(value["status"], "local_available");
+    assert_eq!(value["source"], "local");
+    assert_eq!(value["updated"], false);
+    assert!(!dest.exists(), "a check must not create the destination");
 }

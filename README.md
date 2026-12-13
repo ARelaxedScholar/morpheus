@@ -296,6 +296,21 @@ nix profile install github:ARelaxedScholar/morpheus
 nix run github:ARelaxedScholar/morpheus
 ```
 
+`morpheus update` replaces the running binary in place from the matching
+GitHub Release and verifies its published SHA-256 before the atomic rename.
+Use `--check` to compare versions without touching disk, `--version <TAG>` to
+pin a release, and `--dest <PATH>` to install somewhere other than the running
+binary (or `~/.local/bin/morpheus`).
+
+```sh
+morpheus update --check          # report only
+morpheus update                  # latest release
+morpheus update --local          # fast incremental `[profile.local]` build + install
+```
+
+`--local` runs `cargo build --profile local -p morpheus-cli` in `--dir` and
+installs `target/local/morpheus`, sharing the workspace `target/` cache.
+
 ### Launch
 
 ```sh

@@ -228,7 +228,10 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
   `cli::delegated_codex_and_claude_steps_resolve_unenforceable_profile_axes`
   (plan passes with Codex implementer + Claude reviewer, fenced verdict);
   `cli::claude_orchestrator_resolves_default_axes_but_explicit_handle_receipts_refuses`
-  (relaxed_axes includes receipts/budget_meter; explicit handle still refuses).
+  (relaxed_axes includes receipts/budget_meter; explicit handle still refuses);
+  `cli::read_only_resolution_precedes_explicit_axes` (a read-only external run
+  resolves before explicit overrides, so `--receipts handle` refuses while the
+  clean run keeps `--permission-mode plan` and recorded relaxation).
 - verification: VERIFIED_FIXTURE (compiled binary + fake harnesses). A live
   Codex/Claude run is still required for VERIFIED_LIVE.
 - remaining_limitations: the relaxation is a real widening of what the harness
@@ -251,21 +254,34 @@ VERIFIED_LIVE, BLOCKED, REGRESSED.
 
 ### ORCH-012 — A read-only plan step on an external target is not enforced
 - priority: P0
-- status: BLOCKED
+- status: VERIFIED_FIXTURE
 - objective: A `read_only: true` reviewer step should be physically unable to
   write, or the operator should be told it cannot be enforced.
-- reproduction: `SubprocessPlanRunner.supports_read_only()` is false for an
-  external harness, so `execute_sequential_step` runs the step serialized
-  without `--read-only`. The plan flag is therefore a scheduling/repair hint,
-  not an enforced boundary.
-- attempted_implementation: a hard refusal was added, but it contradicted the
-  documented external-reviewer design (AGENTS.md: an external reviewer
-  serializes) and broke seven plan-scheduling tests. Reverted.
-- remaining_limitations: native read-only enforcement for external reviewers
-  needs each adapter's own read-only mode (`claude --permission-mode plan`,
-  `codex --sandbox read-only`, `opencode --agent plan`) and a child flag that
-  selects it. That is Phase Four (typed capabilities), tracked as KI-9.
-- verification: documented behavior; no code change retained.
+- reproduction (historical): `SubprocessPlanRunner.supports_read_only()` was
+  false for an external harness, so `execute_sequential_step` ran the step
+  serialized without `--read-only`. The plan flag was therefore a
+  scheduling/repair hint, not an enforced boundary.
+- implementation: `adapters::supports_native_read_only` names the targets with
+  a documented mode (`morpheus`/`builtin`, `claude`, `codex`, `opencode`,
+  `reasonix`). `NativeCli::build_command_with_options` selects
+  `--permission-mode plan`, `--sandbox read-only --ask-for-approval never`,
+  `--agent plan` (clearing `--auto`) or `--permission-mode read-only`.
+  `execute_run` accepts `--read-only` only for those targets, sets
+  `read_only_planner`, forces `PermissionPosture::Reject`, and narrows
+  `allowed_tools` to `read_only_native_tools`. `PlanRunner::supports_step_read_only`
+  lets a sequential reader dispatch read-only on a supported external target
+  while `supports_read_only` (parallel waves) stays built-in only.
+- tests: `adapters::tests::supports_native_read_only_matches_the_documented_switches_only`,
+  `adapters::tests::read_only_role_uses_the_harness_native_read_only_mode`,
+  `plan::tests::a_step_read_only_runner_serializes_but_enforces_its_sequential_reader`,
+  `cli::read_only_external_harnesses_use_their_native_mode_even_under_allow`,
+  `cli::external_read_only_plan_step_enforces_the_native_flag`,
+  `cli::unsupported_harnesses_refuse_read_only_instead_of_pretending`.
+- remaining_limitations: `pi`, `agy` and custom manifests have no native
+  read-only mode; `--read-only` is refused and a read-only reviewer step still
+  serializes without the flag. Parallel read-only waves remain built-in only
+  because only the built-in child offers a clone-wide grant guarantee.
+- verification: VERIFIED_FIXTURE.
 
 ## Deliverables
 
@@ -318,8 +334,9 @@ configuration effect, not a code claim.
 ### Still unverified
 
 Live Claude/Codex/Pi/OpenCode/ACP runs; a PTY-driven TUI session; multi-hour
-workers; a real provider outage; native toolset-name mapping (KI-1); native
-read-only enforcement for external reviewers (KI-9).
+workers; a real provider outage; native toolset-name mapping (KI-1).
+External-harness read-only enforcement is fixture-verified; `pi`, `agy` and
+custom targets remain unenforceable and are refused (KI-9).
 
 ### Stash reconciliation
 
@@ -338,7 +355,8 @@ already-applied `morpheus.patch`; neither binary artifact is committed.
   where practical.
 - No test, permission, verification or validation was weakened. The one
   attempted stricter read-only guard was reverted because it contradicted the
-  documented external-reviewer behavior; the gap is recorded (KI-9).
+  documented external-reviewer behavior at the time; it was later replaced by
+  native per-harness read-only modes (ORCH-012, VERIFIED_FIXTURE).
 
 # Engineering assurance phase — 2026-12-12
 
@@ -526,8 +544,8 @@ The TUI switch scenario is covered twice: the CLI adapter switch in
 `tui_switch::the_model_picker_changes_the_model_and_tab_cycles_the_harness`.
 
 Still unverified: live vendor providers/CLIs, multi-hour workers, real network
-outages, native read-only enforcement for external reviewers (KI-9), and the
-native sub-agent events of KI-6.
+outages, native sub-agent events of KI-6, and native read-only modes for `pi`,
+`agy` and custom targets (KI-9).
 
 ## 0.2 beta — Diagnostic issue reporting
 

@@ -15,6 +15,7 @@ mod theme;
 mod tui;
 mod tui_theme;
 mod unlearn;
+mod update;
 
 use clap::Parser;
 use commands::CliError;

@@ -140,6 +140,25 @@ pub fn read_only_native_tools(harness: &str) -> &'static [&'static str] {
     }
 }
 
+/// True when `harness` has a documented native read-only mode that Morpheus
+/// can select, so a planner/reviewer role can be made unable to write.
+///
+/// The supported set is the built-in loop (`morpheus`, including the
+/// `builtin` alias) and the wrapped harnesses with an official switch:
+/// `claude --permission-mode plan`, `codex --sandbox read-only`,
+/// `opencode --agent plan`, and `reasonix --permission-mode read-only`.
+///
+/// `pi`, `agy` and custom manifests expose no such mode; callers must refuse
+/// `--read-only` for them instead of pretending the flag is enforced.
+pub fn supports_native_read_only(harness: &str) -> bool {
+    harness_spec(harness).is_some_and(|spec| {
+        matches!(
+            spec.name,
+            "morpheus" | "claude" | "codex" | "opencode" | "reasonix"
+        )
+    })
+}
+
 /// Typed support level for a harness capability (`MASTER_PLAN.md` §7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1851,14 +1870,6 @@ impl<'a> NativeCli<'a> {
             .iter()
             .map(|arg| (*arg).to_string())
             .collect();
-        // A planner is a reader. On a harness that ships a native read-only
-        // agent, use it instead of inventing a tool allowlist the CLI does not
-        // have: opencode's `plan` agent denies edits while keeping the read
-        // tools, so the orchestrator can inspect the workspace without gaining
-        // write authority.
-        if read_only_role && spec.name == "opencode" && !prefix.iter().any(|arg| arg == "--agent") {
-            prefix.extend(["--agent".to_string(), "plan".to_string()]);
-        }
         let mut session_args: Vec<String> = Vec::new();
         match session_id {
             None => {}
@@ -1914,6 +1925,13 @@ impl<'a> NativeCli<'a> {
             permission_args.extend(
                 ["--sandbox", "read-only", "--ask-for-approval", "never"].map(str::to_string),
             );
+        }
+        // opencode documents a read-only `plan` agent and no tool allowlist.
+        // Select it for a planner and drop `--auto`, which would otherwise
+        // auto-approve the writes the agent is meant to deny.
+        if read_only_role && spec.name == "opencode" {
+            permission_args.clear();
+            permission_args.extend(["--agent", "plan"].map(str::to_string));
         }
         // claude has a native `plan` permission mode. Use it for a planner
         // instead of inheriting `--dangerously-skip-permissions`; the
@@ -2646,6 +2664,24 @@ program = "wire"
     }
 
     #[test]
+    fn supports_native_read_only_matches_the_documented_switches_only() {
+        for harness in [
+            "morpheus", "builtin", "claude", "codex", "opencode", "reasonix",
+        ] {
+            assert!(
+                supports_native_read_only(harness),
+                "{harness} has a documented native read-only mode"
+            );
+        }
+        for harness in ["pi", "agy", "hashmal-py", "not-a-harness"] {
+            assert!(
+                !supports_native_read_only(harness),
+                "{harness} must not claim a read-only mode it does not have"
+            );
+        }
+    }
+
+    #[test]
     fn map_toolsets_to_native_tools_translates_morpheus_vocabulary() {
         let toolsets: Vec<String> = [
             "file", "search", "terminal", "dispatch", "skills", "memory", "marks", "mcp",
@@ -3260,6 +3296,31 @@ program = "wire"
         .unwrap();
         assert!(!args_of(&writer).iter().any(|arg| arg == "--agent"));
 
+        // A global `allow` posture must not survive as opencode's `--auto` on a
+        // read-only role: the native `plan` agent is the boundary, not a flag
+        // that auto-approves writes.
+        let planner_allow = NativeCli::build_command_with_options(
+            harness_spec("opencode").unwrap(),
+            "plan the work",
+            &[],
+            &cwd,
+            Some("provider/model"),
+            None,
+            None,
+            PermissionPosture::Allow,
+            true,
+        )
+        .unwrap();
+        let args = args_of(&planner_allow);
+        assert!(
+            !args.iter().any(|arg| arg == "--auto"),
+            "read-only opencode must clear --auto: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|pair| pair == ["--agent", "plan"]),
+            "read-only opencode must select the plan agent: {args:?}"
+        );
+
         // codex enforces read-only at the sandbox level, independent of the
         // operator's global permission posture.
         let codex = NativeCli::build_command_with_options(
@@ -3695,6 +3756,11 @@ allow = ["--auto"]
         assert_eq!(harness_spec("gcli-test").unwrap().name, "gemini-test");
         assert!(is_acp_harness("gemini-test"));
         assert!(!is_acp_harness("goose-test"));
+        // A custom manifest declares no native read-only mode, so `--read-only`
+        // must be refused for it rather than silently pretending.
+        assert!(!supports_native_read_only("gemini-test"));
+        assert!(!supports_native_read_only("goose-test"));
+        assert!(!supports_native_read_only("gcli-test"));
 
         let (prog, acp_args) =
             acp_command_for("gemini-test", PermissionPosture::Allow).expect("acp cmd");

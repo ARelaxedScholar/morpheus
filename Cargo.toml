@@ -6,3 +6,16 @@ resolver = "2"
 opt-level = 3
 lto = "thin"
 strip = "symbols"
+
+# Fast local builds for `morpheus update --local` and interactive development.
+# Dependencies are still optimised so a dev build stays usable, while the
+# workspace crates compile quickly with incremental line-table debug info.
+[profile.local]
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+lto = false
+incremental = true
+
+[profile.local.package."*"]
+opt-level = 2

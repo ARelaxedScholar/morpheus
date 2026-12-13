@@ -134,3 +134,44 @@ fn count_lines(path: &Path) -> usize {
         .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
         .unwrap_or(0)
 }
+
+/// A fake `opencode` reviewer that narrates before a tool call, then emits its
+/// final JSON verdict in two streamed `text` parts. Only the terminal turn is
+/// the artifact; the pre-tool narration must not poison the barricade.
+fn fake_opencode_reviewer(ws: &TestWorkspace) {
+    let script = r#"#!/bin/sh
+cat <<'JSONL'
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"text","part":{"type":"text","text":"Let me verify the diff first."}}
+{"type":"tool_use","part":{"type":"tool","tool":"shell","state":{"status":"completed","input":{"command":"git diff"},"output":"diff --git a/x b/x"}}}
+{"type":"step_finish","part":{"type":"step-finish","reason":"tool-calls"}}
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"text","part":{"type":"text","text":"{\"verdict\":\"PASS\","}}
+{"type":"text","part":{"type":"text","text":"\"findings\":[]}"}}
+{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}
+JSONL
+"#;
+    write_executable(&ws.bin, "opencode", script);
+}
+
+#[test]
+fn a_multi_step_opencode_reviewer_keeps_only_its_final_json_verdict() {
+    let ws = TestWorkspace::new("reviewer-opencode-multistep");
+    ws.init();
+    ws.write_user_team("reasonix", Some("opencode"));
+    install_planner(&ws);
+    let impl_calls = fake_reasonix(&ws, "pass");
+    fake_opencode_reviewer(&ws);
+
+    let output = run_orchestrator(&ws);
+    assert!(
+        output.status.success(),
+        "pre-tool narration poisoned the reviewer artifact\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = support::json_stdout(&output);
+    assert_eq!(value["status"], "pass", "{value:#}");
+    assert_eq!(value["plan"]["verdict"], "PASS", "{value:#}");
+    assert_eq!(count_lines(&impl_calls), 1);
+}

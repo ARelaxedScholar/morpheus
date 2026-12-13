@@ -22,8 +22,8 @@ use morpheus_runtime::plan::{
 use morpheus_runtime::team as team_config;
 use morpheus_runtime::tools::{delegation_task, run_monitored_dispatch, DispatchEvent};
 use morpheus_runtime::{
-    DispatchConfig, DispatchTarget, InProcessDispatchResult, NativeCliResult, PlanJournal, PlanRun,
-    RuntimeError,
+    supports_native_read_only, DispatchConfig, DispatchTarget, InProcessDispatchResult,
+    NativeCliResult, PlanJournal, PlanRun, RuntimeError,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -579,11 +579,22 @@ impl PlanRunner for SubprocessPlanRunner {
     }
 
     fn supports_read_only(&self) -> bool {
-        // Only a built-in child can enforce `--read-only` by narrowing its own
-        // grant. An external harness would merely be told not to write.
+        // A parallel wave offers a clone-wide guarantee: only a built-in child
+        // can enforce `--read-only` by narrowing its own grant for every
+        // caller. An external harness serializes instead.
         self.config
             .target("reviewer")
             .is_some_and(|target| matches!(target.harness.as_str(), "morpheus" | "builtin"))
+    }
+
+    fn supports_step_read_only(&self) -> bool {
+        // One sequential reviewer step may still use an external harness's own
+        // native read-only mode (claude/codex/opencode/reasonix). The child is
+        // a `morpheus run --read-only` process, which now selects that mode;
+        // a target without one (pi, agy, custom) keeps the serialized hint.
+        self.config
+            .target("reviewer")
+            .is_some_and(|target| supports_native_read_only(&target.harness))
     }
 
     fn set_read_only(&mut self, read_only: bool) {
@@ -659,10 +670,11 @@ impl SubprocessPlanRunner {
                 "no {role} target configured; set the /team {role} slot before running a plan"
             ))
         })?;
-        if self.config.read_only && !matches!(target.harness.as_str(), "morpheus" | "builtin") {
-            return Err(RuntimeError::Tool(
-                "read-only is only enforceable with the built-in morpheus harness".to_string(),
-            ));
+        if self.config.read_only && !supports_native_read_only(&target.harness) {
+            return Err(RuntimeError::Tool(format!(
+                "read-only cannot be enforced on harness {}: it has no native read-only mode",
+                target.harness
+            )));
         }
         // Keep `Instant + Duration` in `run_dispatch_subprocess` panic-free even
         // if a hand-edited roster contains a zero or absurd timeout.
@@ -1475,9 +1487,16 @@ mod tests {
             state_dir: None,
             journal: None,
         };
+        // The default reviewer is Claude: it can enforce one sequential
+        // read-only step, but a parallel wave still requires the built-in
+        // clone-wide guarantee.
         assert!(
             !runner.supports_read_only(),
-            "external reviewer targets must serialize"
+            "external reviewer targets must serialize in a wave"
+        );
+        assert!(
+            runner.supports_step_read_only(),
+            "claude has a native read-only mode for a sequential step"
         );
 
         runner.config.reviewer = Some(DispatchTarget {
@@ -1486,6 +1505,7 @@ mod tests {
             provider: None,
         });
         assert!(runner.supports_read_only());
+        assert!(runner.supports_step_read_only());
         runner.set_read_only(true);
         assert!(runner.config.read_only);
 
@@ -1494,11 +1514,18 @@ mod tests {
             model: "opus".into(),
             provider: None,
         });
+        assert!(!runner.supports_read_only());
+        assert!(runner.supports_step_read_only());
+
+        runner.config.reviewer = Some(DispatchTarget {
+            harness: "pi".into(),
+            model: "pi-model".into(),
+            provider: None,
+        });
+        assert!(!runner.supports_read_only());
+        assert!(!runner.supports_step_read_only());
         let error = runner.dispatch("reviewer", "audit", 1_000).unwrap_err();
-        assert!(
-            error.to_string().contains("built-in morpheus harness"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("cannot be enforced"), "{error}");
     }
 
     #[test]

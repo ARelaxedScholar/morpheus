@@ -130,22 +130,44 @@ keeps its identifier and history and adds a **Resolved** record.
 - **Done when:** a stall watchdog distinguishes a quiet agent from a dead
   transport, and reconnect/resume is verified. Owner: Phase One/Two.
 
-## KI-9 — Read-only plan steps on external targets are not enforced
+## KI-9 — Read-only plan steps on external targets are not enforced (RESOLVED — VERIFIED_FIXTURE)
 
-- **Symptom:** `"read_only": true` on a reviewer step makes an external
-  reviewer serialize (never run in a parallel wave) and disables repair, but it
-  does **not** physically prevent the harness from writing. The step still runs
-  under the normal reviewer profile; the harness's own permission posture is
-  the only write boundary. This is the documented AGENTS.md compromise ("an
-  external reviewer target cannot be constrained and therefore serializes"),
-  but the flag reads stronger than it is.
-- **Workaround:** use the built-in `morpheus` reviewer when a pure reader is a
-  guarantee; otherwise rely on the reviewer profile's `repo_read` grant and the
-  harness's own sandbox/permission mode.
-- **Done when:** each external adapter selects its native read-only mode for a
-  read-only step (`claude --permission-mode plan`, `codex --sandbox
-  read-only`, `opencode --agent plan`) and a fixture proves writes fail. Owner:
-  Phase Four (typed capabilities).
+- **Resolved:** native read-only enforcement (unreleased), fixture-verified.
+  `morpheus run --read-only` now accepts the built-in loop and the harnesses
+  with a documented native read-only mode: `claude --permission-mode plan`,
+  `codex --sandbox read-only --ask-for-approval never`, `opencode --agent
+  plan` (clearing `--auto`), and `reasonix --permission-mode read-only`. For
+  those targets `execute_run` sets `read_only_planner`, forces
+  `PermissionPosture::Reject`, and narrows `allowed_tools` to
+  `read_only_native_tools`, so a global `--permission allow` cannot widen the
+  role. A sequential `read_only: true` reviewer step on a supported external
+  target is dispatched as `morpheus run --read-only`;
+  `PlanRunner::supports_step_read_only` gates that without weakening the
+  parallel-wave rule.
+- **Symptom (historical):** `"read_only": true` on a reviewer step made an
+  external reviewer serialize (never run in a parallel wave) and disabled
+  repair, but it did **not** physically prevent the harness from writing. The
+  step still ran under the normal reviewer profile; the harness's own
+  permission posture was the only write boundary.
+- **Evidence:** `adapters::tests::supports_native_read_only_matches_the_documented_switches_only`,
+  `adapters::tests::read_only_role_uses_the_harness_native_read_only_mode`
+  (exact argv under `--permission allow`),
+  `plan::tests::a_step_read_only_runner_serializes_but_enforces_its_sequential_reader`,
+  `cli::read_only_external_harnesses_use_their_native_mode_even_under_allow`,
+  `cli::external_read_only_plan_step_enforces_the_native_flag` (compiled binary;
+  fake harness rejects a write under the flag and accepts a clean verdict),
+  `cli::read_only_resolution_precedes_explicit_axes` (explicit `--receipts
+  handle` still refuses; native plan mode and recorded relaxation otherwise),
+  and `cli::unsupported_harnesses_refuse_read_only_instead_of_pretending`.
+- **Remaining gaps:** `pi`, `agy` and custom manifests expose no native
+  read-only mode, so `--read-only` is refused for them (never silently
+  accepted) and a `read_only: true` reviewer step on those targets still
+  serializes without the flag. Parallel read-only waves remain restricted to
+  the built-in `morpheus` reviewer, the only target with a clone-wide grant
+  guarantee.
+- **Done when (historical acceptance):** each external adapter selects its
+  native read-only mode for a read-only step and a fixture proves writes fail.
+  Owner: Phase Four (typed capabilities).
 
 ## KI-10 — Performance coverage is incomplete at the high end
 

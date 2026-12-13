@@ -175,6 +175,9 @@ pub enum Command {
         deep: bool,
     },
 
+    /// Update the installed binary from a GitHub Release or a local build.
+    Update(UpdateArgs),
+
     /// Interactive terminal control pane.
     Pane {
         /// Initial role (defaults to the first loaded profile).
@@ -483,9 +486,12 @@ pub struct RunArgs {
     #[arg(long = "max-output-tokens", value_name = "TOKENS")]
     pub max_output_tokens: Option<u64>,
 
-    /// Enforce a read-only turn. Only the built-in `morpheus` harness can
-    /// enforce this: terminal, dispatch, and MCP are removed and writes are
-    /// denied by the grant, not by prompt text.
+    /// Enforce a read-only turn. Supported by the built-in `morpheus` loop and
+    /// by `claude`, `codex`, `opencode` and `reasonix`, which run under their
+    /// own native read-only mode (`--permission-mode plan`, `--sandbox
+    /// read-only`, `--agent plan`, `--permission-mode read-only`). A harness
+    /// with no such mode refuses the flag instead of merely being asked not to
+    /// write.
     #[arg(long)]
     pub read_only: bool,
 
@@ -503,6 +509,26 @@ pub struct RunArgs {
     /// The prompt to shape or dispatch.
     #[arg(value_name = "PROMPT", required = true, num_args = 1..)]
     pub prompt: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UpdateArgs {
+    /// Check the latest release against this build without modifying disk.
+    #[arg(long)]
+    pub check: bool,
+
+    /// Install a specific release tag instead of the latest release.
+    #[arg(long, value_name = "TAG")]
+    pub version: Option<String>,
+
+    /// Fast incremental dev update: build the workspace with the `local`
+    /// profile, then atomically install the result.
+    #[arg(long)]
+    pub local: bool,
+
+    /// Install to this binary path instead of the resolved install path.
+    #[arg(long, value_name = "PATH")]
+    pub dest: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]

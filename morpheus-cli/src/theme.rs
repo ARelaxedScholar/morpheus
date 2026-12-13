@@ -885,6 +885,12 @@ enum Piece {
 /// Decode a native CLI transport before applying the role's artifact policy.
 /// Only assistant channels can supply an artifact. Never mine tool output,
 /// arbitrary prose, or an error result for embedded verdicts.
+///
+/// Multi-step harnesses narrate before each tool call. Only the *terminal*
+/// assistant turn may supply an artifact, so a new step or tool boundary clears
+/// the prose accumulated from the prior turn. Within one turn, streamed text
+/// parts still concatenate, and a whole-message event replaces the prior
+/// completed message cleanly.
 pub fn native_artifact(raw: &str) -> Option<String> {
     let mut text = String::new();
     let mut terminal = None;
@@ -901,22 +907,45 @@ pub fn native_artifact(raw: &str) -> Option<String> {
                 }
                 terminal = Some(value["result"].as_str()?.to_owned());
             }
-            "item.completed" if value["item"]["type"] == "agent_message" => {
-                text.push_str(value["item"]["text"].as_str()?);
+            // A new step or tool boundary opens a fresh assistant turn.
+            "step_start" | "tool_use" | "tool_call" | "tool_result" | "tool_execution_start" => {
+                text.clear();
             }
-            "message" if value["role"] == "assistant" => text.push_str(value["content"].as_str()?),
+            "item.started" | "item.completed" => {
+                let item = &value["item"];
+                match item["type"].as_str() {
+                    Some("agent_message") if kind == "item.completed" => {
+                        // The authoritative whole message replaces narration
+                        // from an earlier tool-calling step.
+                        text = item["text"].as_str()?.to_owned();
+                    }
+                    Some("command_execution" | "mcp_tool_call" | "tool_call") => text.clear(),
+                    _ => {}
+                }
+            }
+            "message" if value["role"] == "assistant" => {
+                // Partial-message streams (`delta: true`) are chunks of one
+                // turn; a whole message replaces the earlier one.
+                if value["delta"] == true {
+                    text.push_str(value["content"].as_str()?);
+                } else {
+                    text = value["content"].as_str()?.to_owned();
+                }
+            }
             "text" if value["part"]["type"] == "text" => {
                 text.push_str(value["part"]["text"].as_str()?)
             }
             "message_end" if value["message"]["role"] == "assistant" => {
                 if let Some(message) = message_final_text(&value["message"]) {
-                    text.push_str(&message);
+                    text = message;
                 }
             }
             "assistant" => {
                 for piece in extract_pieces(&value) {
-                    if let Piece::Text(part) = piece {
-                        text.push_str(&part);
+                    match piece {
+                        Piece::Text(part) => text.push_str(&part),
+                        Piece::Tool(_) => text.clear(),
+                        _ => {}
                     }
                 }
             }
@@ -1815,6 +1844,149 @@ mod tests {
         ] {
             assert!(native_artifact(&raw).is_none());
         }
+    }
+
+    #[test]
+    fn opencode_multi_step_stream_keeps_only_the_terminal_json_artifact() {
+        let verdict = r#"{"verdict":"PASS","findings":[]}"#;
+        let raw = [
+            r#"{"type":"step_start","part":{"type":"step-start"}}"#.to_string(),
+            serde_json::json!({
+                "type": "text",
+                "part": {"type": "text", "text": "I will check the diff."}
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "tool_use",
+                "part": {
+                    "type": "tool",
+                    "tool": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "git diff"},
+                        "output": "diff --git a/x b/x"
+                    }
+                }
+            })
+            .to_string(),
+            r#"{"type":"step_finish","part":{"type":"step-finish","reason":"tool-calls"}}"#
+                .to_string(),
+            r#"{"type":"step_start","part":{"type":"step-start"}}"#.to_string(),
+            serde_json::json!({
+                "type": "text",
+                "part": {"type": "text", "text": "{\"verdict\":\"PASS\","}
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "text",
+                "part": {"type": "text", "text": "\"findings\":[]}"}
+            })
+            .to_string(),
+            r#"{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}"#.to_string(),
+        ]
+        .join("\n");
+
+        let artifact = native_artifact(&raw).expect("terminal JSON artifact");
+        assert_eq!(artifact, verdict);
+        assert!(!artifact.contains("check the diff"));
+        assert!(
+            morpheus_runtime::barricade::evaluate_artifact(
+                &artifact,
+                Some("reviewer_verdict"),
+                true
+            )
+            .is_ok(),
+            "the final JSON verdict must pass the barricade: {artifact}"
+        );
+    }
+
+    #[test]
+    fn opencode_prose_around_the_final_json_is_still_refused() {
+        let verdict = r#"{"verdict":"PASS","findings":[]}"#;
+        let raw = [
+            r#"{"type":"step_start","part":{"type":"step-start"}}"#.to_string(),
+            serde_json::json!({
+                "type": "text",
+                "part": {"type": "text", "text": format!("Here is my verdict: {verdict}")}
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        let artifact = native_artifact(&raw).expect("final assistant turn");
+        assert!(artifact.contains("Here is my verdict"), "{artifact}");
+        let error = morpheus_runtime::barricade::evaluate_artifact(
+            &artifact,
+            Some("reviewer_verdict"),
+            true,
+        )
+        .expect_err("prose around the artifact must be refused");
+        assert_eq!(
+            error.refusal_reason(),
+            Some(RefusalReason::MalformedBarricadeArtifact)
+        );
+    }
+
+    #[test]
+    fn codex_multi_message_stream_keeps_only_the_final_agent_message() {
+        let verdict = r#"{"verdict":"PASS","findings":[]}"#;
+        let raw = [
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Checking the tests."}}"#
+                .to_string(),
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"cargo test"}}"#
+                .to_string(),
+            r#"{"type":"item.completed","item":{"type":"command_execution","command":"cargo test"}}"#
+                .to_string(),
+            serde_json::json!({
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": verdict}
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        let artifact = native_artifact(&raw).expect("final agent message");
+        assert_eq!(artifact, verdict);
+        assert!(
+            morpheus_runtime::barricade::evaluate_artifact(
+                &artifact,
+                Some("reviewer_verdict"),
+                true
+            )
+            .is_ok(),
+            "the final JSON verdict must pass the barricade: {artifact}"
+        );
+    }
+
+    #[test]
+    fn pi_multi_turn_message_stream_keeps_only_the_final_assistant_message() {
+        let verdict = r#"{"verdict":"PASS","findings":[]}"#;
+        let raw = [
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Reading the diff."}]}}"#
+                .to_string(),
+            r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"git diff"}}"#
+                .to_string(),
+            r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","isError":false}"#
+                .to_string(),
+            serde_json::json!({
+                "type": "message_end",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": verdict}]}
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        let artifact = native_artifact(&raw).expect("final assistant message");
+        assert_eq!(artifact, verdict);
+        assert!(
+            morpheus_runtime::barricade::evaluate_artifact(
+                &artifact,
+                Some("reviewer_verdict"),
+                true
+            )
+            .is_ok(),
+            "the final JSON verdict must pass the barricade: {artifact}"
+        );
     }
 
     #[test]
