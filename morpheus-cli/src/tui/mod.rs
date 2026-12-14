@@ -5119,10 +5119,14 @@ impl TuiState {
 
     fn restore_pending_handoff(&mut self) {
         if let Some(context) = self.pending_handoff.take() {
-            self.resumed_context = Some(context);
+            if self.resumed_context.is_none() {
+                self.resumed_context = Some(context);
+            }
         }
         if let Some(skill) = self.skill_for_turn.take() {
-            self.pending_skill = Some(skill);
+            if self.pending_skill.is_none() {
+                self.pending_skill = Some(skill);
+            }
         }
     }
 
@@ -5265,6 +5269,10 @@ impl TuiState {
         if self.acp_resume.is_some() {
             self.finish_acp_resume(Err("session/load cancelled".into()));
         }
+        // The worker channel is being dropped before a completed reply was
+        // observed: restore any in-flight handoff so the replacement or next
+        // turn still delivers the resumed context.
+        self.restore_pending_handoff();
 
         self.worker_rx = None;
         self.busy_since = None;
@@ -5989,6 +5997,8 @@ impl TuiState {
         }
         self.permission = next;
         self.save_prefs();
+        let harness = self.harness.clone();
+        self.ensure_handoff_before_respawn(&harness, &harness);
         self.reset_warm_acp();
         self.prewarm_acp();
         self.role_toast = Some(match next {
@@ -6080,6 +6090,8 @@ impl TuiState {
             if let Some((dump, _)) = self.build_full_context_dump(failed_harness, spec.name) {
                 self.resumed_context = Some(dump);
             }
+        } else {
+            self.ensure_handoff_before_respawn(failed_harness, spec.name);
         }
         self.harness = spec.name.to_string();
         self.adapter_tier = spec.tier;
@@ -6092,6 +6104,7 @@ impl TuiState {
             }
         }
         self.reset_cli_session();
+        self.reset_warm_acp();
         self.refresh_harness_commands();
         self.record_current_role_binding();
         self.save_prefs();
@@ -6883,6 +6896,8 @@ impl TuiState {
                                     // after a successful ACP handshake. Only a later
                                     // change of account should invalidate that session.
                                     if self.auth_hub.startup_notified {
+                                        let harness = self.harness.clone();
+                                        self.ensure_handoff_before_respawn(&harness, &harness);
                                         self.reset_warm_acp();
                                     } else {
                                         self.auth_hub.startup_notified = true;
@@ -6950,6 +6965,7 @@ impl TuiState {
                     if matches!(action, AuthAction::Logout | AuthAction::SwitchAccount)
                         && harness == self.harness
                     {
+                        self.ensure_handoff_before_respawn(&harness, &harness);
                         self.reset_cli_session();
                         self.reset_warm_acp();
                     }
@@ -7142,6 +7158,7 @@ impl TuiState {
         };
 
         if login.harness == self.harness {
+            self.ensure_handoff_before_respawn(&login.harness, &login.harness);
             self.reset_cli_session();
             self.reset_warm_acp();
         }
@@ -7232,6 +7249,7 @@ impl TuiState {
 
         // Immediately drop any warm ACP / CLI session for this harness.
         if harness == self.harness {
+            self.ensure_handoff_before_respawn(harness, harness);
             self.reset_cli_session();
             self.reset_warm_acp();
         }
@@ -7621,10 +7639,15 @@ impl TuiState {
             self.live_status = None;
             self.reset_live_stream();
             self.live_tools.clear();
-            // A plan turn consumes the same one-shot skill/handoff context as a
-            // normal assistant turn; never leak it into the synthesis turn.
-            self.pending_handoff = None;
-            self.skill_for_turn = None;
+            // A completed plan turn consumes the same one-shot skill/handoff
+            // context as a normal assistant turn; a cancelled plan restores it
+            // so the next turn still delivers resumed context.
+            if cancelled {
+                self.restore_pending_handoff();
+            } else {
+                self.pending_handoff = None;
+                self.skill_for_turn = None;
+            }
             if cancelled {
                 // The operator stopped the plan: never synthesize a result as
                 // if it had finished, and let a queued prompt run next.
@@ -7686,8 +7709,7 @@ impl TuiState {
             }
             self.finish_plan_thread();
             self.plan_cancel_requested = false;
-            self.pending_handoff = None;
-            self.skill_for_turn = None;
+            self.restore_pending_handoff();
             self.plan_mode = PlanMode::Off;
             self.agents_pane.finish_blocked(&reason);
             self.agent_steers
@@ -7985,6 +8007,28 @@ impl TuiState {
                     let was_final_answer = self.plan_mode == PlanMode::FinalAnswer;
                     self.plan_mode = PlanMode::Off;
                     self.restore_pending_handoff();
+                    // If a warm ACP or Codex child died during the turn, the
+                    // worker dropped the warm slot; arm a fresh handoff so the
+                    // next turn's respawned `session/new` retains context.
+                    if self.resumed_context.is_none()
+                        && (is_acp_harness(&self.harness) || self.harness == "codex")
+                    {
+                        let slot_empty = if is_acp_harness(&self.harness) {
+                            self.warm_acp
+                                .try_lock()
+                                .ok()
+                                .is_some_and(|g| g.is_none())
+                        } else {
+                            self.warm_codex
+                                .try_lock()
+                                .ok()
+                                .is_some_and(|g| g.is_none())
+                        };
+                        if slot_empty {
+                            let harness = self.harness.clone();
+                            self.ensure_handoff_before_respawn(&harness, &harness);
+                        }
+                    }
                     let check_err = err.clone();
                     let active_harness = self.harness.clone();
                     self.push_system("error", err, SystemTone::Error);
@@ -9148,6 +9192,7 @@ impl TuiState {
                 self.tab = next_tab;
                 self.clear_entries();
                 self.resumed_context = None;
+                self.pending_handoff = None;
                 self.last_prompt = None;
                 self.last_prompt_images.clear();
                 self.queued_prompts.clear();
@@ -9186,9 +9231,11 @@ impl TuiState {
                 let dump_note = if let Some((dump, turns)) =
                     self.build_full_context_dump(&self.harness, &self.harness)
                 {
+                    self.pending_handoff = None;
                     self.resumed_context = Some(dump);
                     format!(" ({turns} turns carried forward)")
                 } else {
+                    self.pending_handoff = None;
                     String::new()
                 };
                 self.reset_cli_session();
@@ -10205,6 +10252,7 @@ impl TuiState {
                     Ok(engine) => self.queue_switch_handoff(&engine, &from, spec.name),
                     Err(_) => String::new(),
                 };
+                self.ensure_handoff_before_respawn(&from, spec.name);
 
                 let naked_note = if self.naked_mode && from != spec.name {
                     if let Some((dump, turns)) = self.build_full_context_dump(&from, spec.name) {
@@ -10241,6 +10289,7 @@ impl TuiState {
                     }
                 }
                 self.reset_cli_session();
+                self.reset_warm_acp();
                 self.refresh_harness_commands();
                 self.record_current_role_binding();
                 self.save_prefs();
@@ -10980,6 +11029,75 @@ impl TuiState {
         });
     }
 
+    /// Build a non-empty fallback handoff block directly from active/replayed
+    /// conversation entries when the engine or store cannot seal a packet.
+    fn build_unsealed_resume_handoff(&self, from_label: &str, to_harness: &str) -> Option<String> {
+        let messages = handoff_messages_from_entries(&self.entries);
+        if messages.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::with_capacity(messages.len());
+        for message in &messages {
+            let role = message.role.to_uppercase();
+            lines.push(format!("{role}:\n{}", message.text.trim()));
+        }
+        Some(format!(
+            "[MORPHEUS HANDOFF · fallback · from {from_label} -> {to_harness} · {} messages]\n{}\n---\n",
+            messages.len(),
+            lines.join("\n\n"),
+        ))
+    }
+
+    /// Preserve an already-armed handoff or queue a fresh sealed handoff from
+    /// active/replayed entries before killing or respawning a warm substrate.
+    fn ensure_handoff_before_respawn(&mut self, from_harness: &str, to_harness: &str) {
+        if self.resumed_context.is_some() || self.acp_resume.is_some() {
+            return;
+        }
+        let messages = handoff_messages_from_entries(&self.entries);
+        if messages.is_empty() {
+            return;
+        }
+        if let Ok(engine) = self.open_engine() {
+            let _ = self.queue_switch_handoff(&engine, from_harness, to_harness);
+        }
+        if self.resumed_context.is_none() {
+            if let Some(fallback) = self.build_unsealed_resume_handoff(from_harness, to_harness) {
+                self.resumed_context = Some(fallback);
+            }
+        }
+    }
+
+    /// True when an existing warm ACP or Codex child exited unexpectedly or
+    /// drifted in harness/model/permission, meaning the next turn will respawn
+    /// a fresh `session/new`.
+    fn warm_session_needs_respawn(&self) -> bool {
+        if is_acp_harness(&self.harness) {
+            if let Ok(mut guard) = self.warm_acp.try_lock() {
+                return guard.as_mut().is_some_and(|w| {
+                    w.harness != self.harness
+                        || w.model != self.model
+                        || w.permission != self.permission
+                        || !w.session.is_alive()
+                });
+            }
+            return false;
+        }
+        if self.harness == "codex" {
+            if let Ok(mut guard) = self.warm_codex.try_lock() {
+                return guard.as_mut().is_some_and(|w| {
+                    w.harness != self.harness
+                        || w.model != self.model
+                        || w.effort != self.thinking_level
+                        || w.permission != self.permission
+                        || !w.session.is_alive()
+                });
+            }
+            return false;
+        }
+        false
+    }
+
     /// Seal a handoff for a harness switch, queue its wire block for the next
     /// prompt, and return a one-line display note. Empty when there is nothing
     /// to hand off yet.
@@ -11043,10 +11161,12 @@ impl TuiState {
         let context_restarts = harness_changed
             || (self.model != choice.model_id && harness_restarts_on_model_change(&from_harness));
         let handoff_note = if context_restarts {
-            match self.open_engine() {
+            let note = match self.open_engine() {
                 Ok(engine) => self.queue_switch_handoff(&engine, &from_harness, &choice.harness),
                 Err(_) => String::new(),
-            }
+            };
+            self.ensure_handoff_before_respawn(&from_harness, &choice.harness);
+            note
         } else {
             String::new()
         };
@@ -11093,6 +11213,9 @@ impl TuiState {
         // resumes it with the new model. Only a harness change invalidates it.
         if harness_changed {
             self.reset_cli_session();
+            self.reset_warm_acp();
+        } else if context_restarts {
+            self.reset_warm_acp();
         }
         self.refresh_harness_commands();
         self.record_current_role_binding();
@@ -11285,18 +11408,28 @@ impl TuiState {
             self.start_acp_resume(session, replay);
             return;
         }
-        let Ok(engine) = self.open_engine() else {
-            return;
-        };
-        let Ok(packet) = resume_foreign_session(&engine, &session, &self.harness) else {
-            return;
-        };
-        if packet.recent_messages.is_empty() {
-            return;
+        match self
+            .open_engine()
+            .and_then(|engine| Ok(resume_foreign_session(&engine, &session, &self.harness)?))
+        {
+            Ok(packet) => {
+                let block = packet.render_prompt_block(Some(&session.path.display().to_string()));
+                self.last_prompt = Some(packet.verbatim_user_intent_and_rules);
+                self.resumed_context = Some(block);
+            }
+            Err(err) => {
+                if let Some(fallback) =
+                    self.build_unsealed_resume_handoff(&session.full_label(), &self.harness)
+                {
+                    self.resumed_context = Some(fallback);
+                }
+                self.push_system(
+                    "resume handoff warning",
+                    format!("sealed handoff unavailable ({err}) · fallback handoff armed"),
+                    SystemTone::Warning,
+                );
+            }
         }
-        let block = packet.render_prompt_block(Some(&session.path.display().to_string()));
-        self.last_prompt = Some(packet.verbatim_user_intent_and_rules);
-        self.resumed_context = Some(block);
     }
 
     /// Load and render the full `.jsonl` conversation natively into the viewport
@@ -11397,6 +11530,10 @@ impl TuiState {
                     return;
                 }
                 self.reset_warm_acp();
+            } else {
+                // Drop any warm Codex/ACP session so the resumed tab never
+                // leaks into a stale background thread.
+                self.reset_warm_acp();
             }
             let ResumeReplay {
                 turns,
@@ -11420,8 +11557,8 @@ impl TuiState {
                 // model context. Build the same sealed handoff packet foreign
                 // sessions get, from this tab's transcript, so the short
                 // conversation is replayed verbatim on the wire.
-                let packet = self.open_engine().ok().and_then(|engine| {
-                    resume_foreign_session(&engine, &session, &self.harness).ok()
+                let seal_result = self.open_engine().and_then(|engine| {
+                    Ok(resume_foreign_session(&engine, &session, &self.harness)?)
                 });
                 let mut mode_label = "morpheus tab".to_string();
                 let mut packet_hash = None;
@@ -11434,23 +11571,45 @@ impl TuiState {
                     self.tab,
                     rows.len()
                 );
-                if let Some(packet) = packet {
-                    let block =
-                        packet.render_prompt_block(Some(&session.path.display().to_string()));
-                    wire_payload_chars = block.chars().count();
-                    packet_hash = Some(theme::short_hash(&packet.packet_sha256));
-                    mark_state = Some(packet.latest_mark_state.clone());
-                    handle_count = packet.memory_and_artifact_handles.len();
-                    mode_label = "sealed handoff".into();
-                    wire_summary = format!(
-                        "sealed handoff sha256:{} · {} wire · {handle_count} handles · mark {}",
-                        packet_hash.as_deref().unwrap_or("-"),
-                        format_compact_chars(wire_payload_chars),
-                        packet.latest_mark_state,
-                    );
-                    handoff_verbatim = Some(packet.verbatim_user_intent_and_rules.clone());
-                    self.last_prompt = Some(packet.verbatim_user_intent_and_rules);
-                    self.resumed_context = Some(block);
+                match seal_result {
+                    Ok(packet) => {
+                        let block =
+                            packet.render_prompt_block(Some(&session.path.display().to_string()));
+                        wire_payload_chars = block.chars().count();
+                        packet_hash = Some(theme::short_hash(&packet.packet_sha256));
+                        mark_state = Some(packet.latest_mark_state.clone());
+                        handle_count = packet.memory_and_artifact_handles.len();
+                        mode_label = "sealed handoff".into();
+                        wire_summary = format!(
+                            "sealed handoff sha256:{} · {} wire · {handle_count} handles · mark {}",
+                            packet_hash.as_deref().unwrap_or("-"),
+                            format_compact_chars(wire_payload_chars),
+                            packet.latest_mark_state,
+                        );
+                        handoff_verbatim = Some(packet.verbatim_user_intent_and_rules.clone());
+                        self.last_prompt = Some(packet.verbatim_user_intent_and_rules);
+                        self.resumed_context = Some(block);
+                    }
+                    Err(err) => {
+                        if let Some(fallback) = self.build_unsealed_resume_handoff(
+                            &format!("morpheus/{}", self.tab),
+                            &self.harness,
+                        ) {
+                            wire_payload_chars = fallback.chars().count();
+                            mode_label = "handoff fallback".into();
+                            wire_summary = format!(
+                                "unsealed handoff fallback · {} wire · seal error: {}",
+                                format_compact_chars(wire_payload_chars),
+                                truncate_single_line(&err.to_string(), 100),
+                            );
+                            self.resumed_context = Some(fallback);
+                        }
+                        self.push_system(
+                            "resume handoff warning",
+                            format!("failed to seal handoff packet: {err}"),
+                            SystemTone::Error,
+                        );
+                    }
                 }
                 self.resumed_meta = Some(ResumedSessionMeta {
                     session_label: format!("morpheus/{}", self.tab),
@@ -11543,14 +11702,15 @@ impl TuiState {
                     self.start_acp_resume(session, replay);
                     return;
                 }
+                self.reset_warm_acp();
                 self.set_cli_session(native_harness, &session.id);
                 // Native resume can be unsupported by the installed CLI build
                 // or fail on a stale id, silently starting a blank thread. Arm
                 // the sealed packet as well: the same turns travel verbatim if
                 // the native path is not actually honoured, and the receiving
                 // agent never loses the conversation.
-                let packet = self.open_engine().ok().and_then(|engine| {
-                    resume_foreign_session(&engine, &session, &self.harness).ok()
+                let seal_result = self.open_engine().and_then(|engine| {
+                    Ok(resume_foreign_session(&engine, &session, &self.harness)?)
                 });
                 let ResumeReplay {
                     turns,
@@ -11563,18 +11723,31 @@ impl TuiState {
                 let mut handle_count = 0usize;
                 let mut wire_payload_chars = 0usize;
                 let mut handoff_verbatim = None;
-                if let Some(packet) = packet {
-                    let block =
-                        packet.render_prompt_block(Some(&session.path.display().to_string()));
-                    wire_payload_chars = block.chars().count();
-                    packet_hash = Some(theme::short_hash(&packet.packet_sha256));
-                    mark_state = Some(packet.latest_mark_state.clone());
-                    handle_count = packet.memory_and_artifact_handles.len();
-                    handoff_verbatim = Some(packet.verbatim_user_intent_and_rules.clone());
-                    self.last_prompt = Some(packet.verbatim_user_intent_and_rules);
-                    self.resumed_context = Some(block);
-                } else {
-                    self.resumed_context = None;
+                match seal_result {
+                    Ok(packet) => {
+                        let block =
+                            packet.render_prompt_block(Some(&session.path.display().to_string()));
+                        wire_payload_chars = block.chars().count();
+                        packet_hash = Some(theme::short_hash(&packet.packet_sha256));
+                        mark_state = Some(packet.latest_mark_state.clone());
+                        handle_count = packet.memory_and_artifact_handles.len();
+                        handoff_verbatim = Some(packet.verbatim_user_intent_and_rules.clone());
+                        self.last_prompt = Some(packet.verbatim_user_intent_and_rules);
+                        self.resumed_context = Some(block);
+                    }
+                    Err(err) => {
+                        if let Some(fallback) =
+                            self.build_unsealed_resume_handoff(&session.full_label(), &self.harness)
+                        {
+                            wire_payload_chars = fallback.chars().count();
+                            self.resumed_context = Some(fallback);
+                        }
+                        self.push_system(
+                            "resume handoff warning",
+                            format!("failed to seal handoff packet: {err}"),
+                            SystemTone::Error,
+                        );
+                    }
                 }
                 let target_label = format!(
                     "{} ({}) · {}",
@@ -11627,9 +11800,7 @@ impl TuiState {
             }
         }
 
-        if is_acp_harness(&self.harness) {
-            self.reset_warm_acp();
-        }
+        self.reset_warm_acp();
         let reason = matches!(session.source, SessionSource::Agy | SessionSource::Reasonix)
             .then_some("different target harness");
         self.resume_with_handoff(&session, None, reason);
@@ -11722,7 +11893,30 @@ impl TuiState {
                     EntryKind::ReplayedUser { text, .. } => Some(text.clone()),
                     _ => None,
                 });
-                self.show_resume_boundary(&session, replay, None, None);
+                // Always arm a sealed handoff packet even when ACP
+                // `session/load` succeeded: some ACP servers accept
+                // `session/load` without hydrating model context, and a later
+                // substrate respawn must still carry the conversation.
+                match self.open_engine().and_then(|engine| {
+                    Ok(resume_foreign_session(&engine, &session, &self.harness)?)
+                }) {
+                    Ok(packet) => {
+                        self.show_resume_boundary(&session, replay, Some(packet), None, true);
+                    }
+                    Err(err) => {
+                        if let Some(fallback) =
+                            self.build_unsealed_resume_handoff(&session.full_label(), &self.harness)
+                        {
+                            self.resumed_context = Some(fallback);
+                        }
+                        self.push_system(
+                            "resume handoff warning",
+                            format!("failed to seal handoff packet: {err}"),
+                            SystemTone::Error,
+                        );
+                        self.show_resume_boundary(&session, replay, None, None, true);
+                    }
+                }
                 return;
             }
         };
@@ -11744,9 +11938,23 @@ impl TuiState {
                     self.clear_entries();
                     self.push_resume_replay(session, true)
                 });
-                self.show_resume_boundary(session, replay, Some(packet), reason);
+                self.show_resume_boundary(session, replay, Some(packet), reason, false);
             }
-            Err(err) => self.push_system("resume failed", err.to_string(), SystemTone::Error),
+            Err(err) => {
+                let replay = replay.unwrap_or_else(|| {
+                    self.clear_entries();
+                    self.push_resume_replay(session, true)
+                });
+                if let Some(fallback) =
+                    self.build_unsealed_resume_handoff(&session.full_label(), &self.harness)
+                {
+                    self.resumed_context = Some(fallback);
+                }
+                self.push_system("resume failed", err.to_string(), SystemTone::Error);
+                if replay.turns > 0 {
+                    self.show_resume_boundary(session, replay, None, reason, false);
+                }
+            }
         }
     }
 
@@ -11756,6 +11964,7 @@ impl TuiState {
         replay: ResumeReplay,
         packet: Option<morpheus_runtime::HandoffPacket>,
         reason: Option<&str>,
+        is_native_acp: bool,
     ) {
         let ResumeReplay {
             turns,
@@ -11763,36 +11972,58 @@ impl TuiState {
             source_bytes,
             ..
         } = replay;
-        let is_native = packet.is_none();
+        let is_native = is_native_acp || packet.is_none();
         let mut packet_hash = None;
         let mut mark_state = None;
         let mut handle_count = 0;
         let mut handoff_verbatim = None;
-        let mut wire_payload_chars = 0;
-        let (mode_label, wire_summary) = if let Some(packet) = packet {
+        let (mode_label, wire_summary, wire_payload_chars) = if let Some(packet) = packet {
             let block = packet.render_prompt_block(Some(&session.path.display().to_string()));
-            wire_payload_chars = block.chars().count();
+            let wire_payload_chars = block.chars().count();
             let short_hash = theme::short_hash(&packet.packet_sha256);
             handle_count = packet.memory_and_artifact_handles.len();
-            let mode = reason.map_or_else(
-                || "sealed handoff".to_string(),
-                |why| format!("handoff fallback · {why}"),
-            );
-            let summary = format!(
-                "{mode} · sha256:{short_hash} · {} wire · {handle_count} handles · mark {}",
-                format_compact_chars(wire_payload_chars),
-                packet.latest_mark_state,
-            );
+            let (mode, summary) = if is_native_acp {
+                let mode = "native ACP reload".to_string();
+                let summary = format!(
+                    "native ACP reload succeeded · session/load · sealed handoff fallback armed · sha256:{short_hash} · {} wire · {handle_count} handles · mark {}",
+                    format_compact_chars(wire_payload_chars),
+                    packet.latest_mark_state,
+                );
+                (mode, summary)
+            } else {
+                let mode = reason.map_or_else(
+                    || "sealed handoff".to_string(),
+                    |why| format!("handoff fallback · {why}"),
+                );
+                let summary = format!(
+                    "{mode} · sha256:{short_hash} · {} wire · {handle_count} handles · mark {}",
+                    format_compact_chars(wire_payload_chars),
+                    packet.latest_mark_state,
+                );
+                (mode, summary)
+            };
             self.resumed_context = Some(block);
             self.last_prompt = Some(packet.verbatim_user_intent_and_rules.clone());
             packet_hash = Some(short_hash);
             mark_state = Some(packet.latest_mark_state);
             handoff_verbatim = Some(packet.verbatim_user_intent_and_rules);
-            (mode, summary)
+            (mode, summary, wire_payload_chars)
         } else {
+            let wire_payload_chars = self
+                .resumed_context
+                .as_ref()
+                .map_or(0, |ctx| ctx.chars().count());
             (
                 "native ACP reload".into(),
-                "native ACP reload succeeded · session/load · no handoff sent".into(),
+                if wire_payload_chars > 0 {
+                    format!(
+                        "native ACP reload succeeded · session/load · fallback handoff armed · {} wire",
+                        format_compact_chars(wire_payload_chars),
+                    )
+                } else {
+                    "native ACP reload succeeded · session/load".into()
+                },
+                wire_payload_chars,
             )
         };
         let target_label = format!(
@@ -11801,6 +12032,7 @@ impl TuiState {
             execution_mode_label(&self.harness),
             self.model
         );
+        let delivered = self.resumed_context.is_none();
         self.resumed_meta = Some(ResumedSessionMeta {
             session_label: session.full_label(),
             turns,
@@ -11809,7 +12041,7 @@ impl TuiState {
             mode_label: mode_label.clone(),
             wire_payload_chars,
             is_native,
-            delivered: is_native,
+            delivered,
         });
         self.push_entry(EntryKind::ContextBoundary {
             session_label: session.full_label(),
@@ -11826,7 +12058,7 @@ impl TuiState {
             handoff_verbatim,
             file_path: session.path.display().to_string(),
             is_native,
-            delivered: is_native,
+            delivered,
         });
         self.role_toast = Some(format!(
             "opened {} ({turns} turns · {tools} tools) · Ctrl+T agent context · Ctrl+O tools",
@@ -12615,6 +12847,14 @@ impl TuiState {
             internal,
         });
         if !internal {
+            // If the warm ACP or Codex child died unexpectedly before this turn
+            // (so the worker will spawn a fresh `session/new`), queue a fresh
+            // sealed handoff from the existing conversation entries BEFORE
+            // appending the new user prompt.
+            if self.resumed_context.is_none() && self.warm_session_needs_respawn() {
+                let harness = self.harness.clone();
+                self.ensure_handoff_before_respawn(&harness, &harness);
+            }
             self.last_prompt = Some(prompt.clone());
             self.last_prompt_images = images.clone();
             // Sending consumes the draft for this tab; persist that immediately
@@ -13626,6 +13866,7 @@ pub fn run(
                 Some(&action.banner),
             )?;
             if action.harness == state.harness {
+                state.ensure_handoff_before_respawn(&action.harness, &action.harness);
                 state.reset_cli_session();
                 state.reset_warm_acp();
             }

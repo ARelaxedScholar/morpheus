@@ -4326,3 +4326,128 @@ fn osc52_clipboard_round_trips_multiline_commands_with_tabs() {
     assert!(wrapped.contains(encoded));
     assert!(wrapped.ends_with("\x07\x1b\\"));
 }
+
+fn make_paste_test_state(label: &str) -> (PathBuf, TuiState) {
+    let dir = std::env::temp_dir().join(format!("morpheus-pp-{label}-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state = TuiState::new(
+        &app,
+        &engine,
+        Some("free".to_string()),
+        Some("morpheus".to_string()),
+        None,
+        None,
+    )
+    .unwrap();
+    state.state_dir = dir.join(".morpheus-state");
+    state.dry_run = true;
+    (dir, state)
+}
+
+#[test]
+fn set_permission_preserves_armed_handoff_and_rearms_when_entries_exist() {
+    let (dir, mut state) = make_paste_test_state("perm-handoff");
+    state.harness = "morpheus".into();
+    state.permission = PermissionPosture::Ask;
+
+    // Case 1: already-armed handoff is preserved across Shift+Tab.
+    let armed = "[MORPHEUS HANDOFF · sha256:abc]\nPRIOR\n---\n".to_string();
+    state.resumed_context = Some(armed.clone());
+    state.set_permission(PermissionPosture::Allow);
+    assert_eq!(state.resumed_context.as_deref(), Some(armed.as_str()));
+
+    // Case 2: after handoff is consumed (None), Shift+Tab with active/replayed
+    // entries queues a fresh sealed handoff before respawning.
+    state.resumed_context = None;
+    state.entries.push(EntryKind::ReplayedUser {
+        text: "keep secret token ORION-77".into(),
+        in_handoff: true,
+    });
+    state.entries.push(EntryKind::ReplayedAssistant {
+        harness: "agy".into(),
+        text: "noted ORION-77".into(),
+        tools: Vec::new(),
+        footer: "replayed".into(),
+        thought: None,
+    });
+    state.set_permission(PermissionPosture::Reject);
+    let queued = state
+        .resumed_context
+        .as_deref()
+        .expect("set_permission must queue a fresh handoff when history exists");
+    assert!(queued.contains("[MORPHEUS HANDOFF"), "got: {queued}");
+    assert!(queued.contains("ORION-77"), "got: {queued}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_active_turn_restores_pending_handoff_into_resumed_context() {
+    let (dir, mut state) = make_paste_test_state("cancel-handoff");
+    let armed = "[MORPHEUS HANDOFF · sha256:def]\nRECOVER ME\n---\n".to_string();
+    state.resumed_context = None;
+    state.pending_handoff = Some(armed.clone());
+    state.busy_since = Some(Instant::now());
+
+    state.cancel_active_turn(true, "cancelled");
+
+    assert_eq!(state.pending_handoff, None);
+    assert_eq!(state.resumed_context.as_deref(), Some(armed.as_str()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_acp_reload_boundary_still_arms_sealed_handoff() {
+    let (dir, mut state) = make_paste_test_state("native-acp-handoff");
+    state.harness = "agy".into();
+    let transcript = dir.join("agy-session.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>token VEGA-42</USER_REQUEST>\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"ack VEGA-42\"}\n",
+        ),
+    )
+    .unwrap();
+    let session = morpheus_runtime::ResumableSession {
+        is_child: false,
+        id: "agy-42".into(),
+        source: morpheus_runtime::SessionSource::Agy,
+        source_label: "agy/agy-42".into(),
+        title: "token VEGA-42".into(),
+        excerpt: String::new(),
+        path: transcript,
+        updated_unix_ms: 0,
+        turns: 2,
+        lineage: None,
+    };
+    let engine = state.open_engine().unwrap();
+    let packet = resume_foreign_session(&engine, &session, &state.harness).unwrap();
+    let replay = ResumeReplay {
+        turns: 2,
+        tools: 0,
+        source_bytes: 128,
+        acp_session_id: Some("agy-42".into()),
+    };
+
+    state.show_resume_boundary(&session, replay, Some(packet), None, true);
+
+    let armed = state
+        .resumed_context
+        .as_deref()
+        .expect("native ACP reload must still arm a sealed handoff");
+    assert!(armed.contains("[MORPHEUS HANDOFF"), "got: {armed}");
+    assert!(armed.contains("VEGA-42"), "got: {armed}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

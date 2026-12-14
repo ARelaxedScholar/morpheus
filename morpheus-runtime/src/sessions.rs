@@ -2367,6 +2367,24 @@ fn read_bounded_session_text(path: &Path) -> Result<String> {
     })
 }
 
+/// Resolve the best on-disk transcript file for a session. For Antigravity,
+/// prefer sibling `transcript_full.jsonl` when present so compacted entries
+/// (`[truncated]`) in `transcript.jsonl` are never served to replay or handoff.
+fn resolve_session_read_path<'a>(
+    path: &'a Path,
+    source: &SessionSource,
+) -> std::borrow::Cow<'a, Path> {
+    if *source == SessionSource::Agy
+        && path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl")
+    {
+        let sibling = path.with_file_name("transcript_full.jsonl");
+        if sibling.is_file() {
+            return std::borrow::Cow::Owned(sibling);
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 /// Read a JSONL session and return up to the last six user messages verbatim,
 /// clamped to a sane character budget.
 pub fn extract_verbatim_intent(path: &Path, source: SessionSource) -> Result<String> {
@@ -2374,7 +2392,8 @@ pub fn extract_verbatim_intent(path: &Path, source: SessionSource) -> Result<Str
         return extract_morpheus_intent(path);
     }
 
-    let text = read_bounded_session_text(path)?;
+    let read_path = resolve_session_read_path(path, &source);
+    let text = read_bounded_session_text(&read_path)?;
     let mut recent: VecDeque<String> = VecDeque::new();
     for line in text.lines() {
         if line.trim().is_empty() {
@@ -2394,6 +2413,27 @@ pub fn extract_verbatim_intent(path: &Path, source: SessionSource) -> Result<Str
             recent.pop_front();
         }
         recent.push_back(text.to_string());
+    }
+
+    // If the file exceeded `MAX_FULL_INTENT_READ_BYTES` and the tail window
+    // contained only large assistant/tool payloads, stream the full file so we
+    // never drop user intent that exists on disk.
+    if recent.is_empty() {
+        if let Ok(replay) = extract_conversation_replay(path, source) {
+            for message in replay.messages {
+                if message.role != PreviewRole::User {
+                    continue;
+                }
+                let text = message.text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                if recent.len() == MAX_USER_MESSAGES {
+                    recent.pop_front();
+                }
+                recent.push_back(text.to_string());
+            }
+        }
     }
 
     let joined = recent.into_iter().collect::<Vec<_>>().join("\n\n");
@@ -2427,20 +2467,9 @@ pub fn extract_conversation_replay(
 
     // For Antigravity, prefer sibling `transcript_full.jsonl` when present so
     // long responses that were compacted in `transcript.jsonl` replay in full.
-    let read_path: PathBuf = if source == SessionSource::Agy
-        && path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl")
-    {
-        let sibling = path.with_file_name("transcript_full.jsonl");
-        if sibling.is_file() {
-            sibling
-        } else {
-            path.to_path_buf()
-        }
-    } else {
-        path.to_path_buf()
-    };
+    let read_path = resolve_session_read_path(path, &source);
 
-    let file = File::open(&read_path)?;
+    let file = File::open(&*read_path)?;
     let source_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
@@ -5053,5 +5082,67 @@ mod tests {
         ] {
             assert!(!is_delegated_preamble(text), "{text:?} is a quote");
         }
+    }
+
+    #[test]
+    fn agy_extract_verbatim_intent_prefers_transcript_full_over_compacted() {
+        let root = crate::test_support::temp_dir("agy-compacted-intent");
+        let state = root.join("state");
+        let home = root.join("home");
+        let agy_dir = home.join(".gemini/antigravity-cli/brain/compacted-42/.system_generated/logs");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let compact = agy_dir.join("transcript.jsonl");
+        let full = agy_dir.join("transcript_full.jsonl");
+
+        std::fs::write(
+            &compact,
+            concat!(
+                "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>[truncated]</USER_REQUEST>\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"[truncated]\"}\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &full,
+            concat!(
+                "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Deploy the zero-downtime migration with rollback token ZETA-99.</USER_REQUEST>\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Migration plan ready with token ZETA-99.\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let intent = extract_verbatim_intent(&compact, SessionSource::Agy).unwrap();
+        assert!(
+            intent.contains("Deploy the zero-downtime migration with rollback token ZETA-99."),
+            "expected full user intent, got: {intent:?}"
+        );
+        assert!(
+            !intent.contains("[truncated]"),
+            "compacted placeholder leaked into intent: {intent:?}"
+        );
+
+        let sessions = discover_resumable_sessions_in(&state, "host", &home);
+        let agy = sessions
+            .iter()
+            .find(|s| s.source == SessionSource::Agy && s.id == "compacted-42")
+            .expect("discovered agy session");
+        let engine = MorpheusEngine::open(&state, "host", "main").unwrap();
+        let packet = resume_foreign_session(&engine, agy, "reasonix").unwrap();
+        assert!(
+            packet
+                .verbatim_user_intent_and_rules
+                .contains("ZETA-99"),
+            "missing full intent in sealed packet: {:?}",
+            packet.verbatim_user_intent_and_rules
+        );
+        assert!(
+            !packet
+                .verbatim_user_intent_and_rules
+                .contains("[truncated]"),
+            "compacted marker leaked into sealed packet: {:?}",
+            packet.verbatim_user_intent_and_rules
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

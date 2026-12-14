@@ -86,12 +86,17 @@ fn check_load(ws: &TestWorkspace, id: &str) {
     );
 }
 
-fn check_native_prompts(prompts: &[Value], id: &str) {
+fn check_native_prompts_with_handoff(prompts: &[Value], id: &str, expected_history: &[&str]) {
     assert_eq!(prompts.len(), 2);
-    for (params, text) in prompts.iter().zip(["continue ONE", "continue TWO"]) {
-        assert_eq!(params["sessionId"], id);
-        assert_eq!(params["prompt"], json!([{"type":"text", "text":text}]));
+    assert_eq!(prompts[0]["sessionId"], id);
+    let wire = prompts[0]["prompt"][0]["text"].as_str().unwrap();
+    assert_eq!(wire.matches("[MORPHEUS HANDOFF ·").count(), 1, "{wire}");
+    for text in expected_history {
+        assert!(wire.contains(text), "missing {text:?} in {wire}");
     }
+    assert!(wire.contains("continue ONE"), "{wire}");
+    assert_eq!(prompts[1]["sessionId"], id);
+    assert_eq!(prompts[1]["prompt"][0]["text"], "continue TWO");
 }
 
 #[test]
@@ -107,13 +112,16 @@ fn picker_loads_the_native_id_and_sends_only_new_prompts() {
             "{}",
             tui.dump()
         );
-        assert!(!tui.screen_contains("queued for next prompt"));
         check_load(&ws, "historic-42");
         if harness == "agy" {
             assert!(calls(&ws, "session/new").is_empty());
         }
         follow_up(&mut tui);
-        check_native_prompts(&calls(&ws, "session/prompt"), "historic-42");
+        check_native_prompts_with_handoff(
+            &calls(&ws, "session/prompt"),
+            "historic-42",
+            &["OLD-QUESTION", "OLD-ANSWER"],
+        );
     }
 }
 
@@ -153,12 +161,14 @@ fn tab_picker_holds_an_early_prompt_until_load_is_confirmed() {
     tui.wait_for_text("FIXTURE-ACK-ONE", WAIT);
     quit(&mut tui);
     check_load(&ws, "opaque-7");
-    assert_eq!(
-        calls(&ws, "session/prompt"),
-        [json!({
-            "sessionId":"opaque-7", "prompt":[{"type":"text","text":"continue ONE"}]
-        })]
-    );
+    let prompts = calls(&ws, "session/prompt");
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["sessionId"], "opaque-7");
+    let wire = prompts[0]["prompt"][0]["text"].as_str().unwrap();
+    assert_eq!(wire.matches("[MORPHEUS HANDOFF ·").count(), 1, "{wire}");
+    for text in ["OLD-QUESTION", "OLD-ANSWER", "continue ONE"] {
+        assert!(wire.contains(text), "missing {text:?} in {wire}");
+    }
 }
 
 #[test]
@@ -177,7 +187,11 @@ fn restart_loads_the_id_saved_by_a_completed_acp_turn() {
     check_load(&ws, "fresh-1");
     follow_up(&mut tui);
     assert_eq!(calls(&ws, "session/new").len(), 1);
-    check_native_prompts(&calls(&ws, "session/prompt")[1..], "fresh-1");
+    check_native_prompts_with_handoff(
+        &calls(&ws, "session/prompt")[1..],
+        "fresh-1",
+        &["remember INITIAL", "FIXTURE-ACK-INITIAL"],
+    );
 }
 
 fn check_handoff(prompts: &[Value], id: &str) {

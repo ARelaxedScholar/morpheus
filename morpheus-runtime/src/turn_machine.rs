@@ -99,15 +99,26 @@ pub enum TurnEvent {
         preserve_partial: bool,
         reason: String,
     },
-    /// `/new` or `/fork`: cancels any active turn and clears queued prompts and
-    /// undelivered steers so nothing from the old session leaks into the new tab.
+    /// `/new` or `/fork`: cancels any active turn and clears queued prompts,
+    /// undelivered steers, and armed/pending handoffs so nothing from the old
+    /// session leaks into the new tab.
     SessionReset {
         reason: String,
+    },
+    /// Arm a sealed handoff block for the next dispatched turn (e.g. after
+    /// `/resume` or a warm substrate respawn).
+    ArmHandoff {
+        payload: String,
     },
     TurnStreamed {
         turn_id: u64,
     },
     TurnFinished {
+        turn_id: u64,
+    },
+    /// Active turn ended with an error, refusal, or disconnect before a
+    /// completed reply was observed; restores any pending handoff.
+    TurnFailed {
         turn_id: u64,
     },
     SubAgentStarted {
@@ -169,11 +180,41 @@ pub struct TurnMachine {
     pub queued_prompts: VecDeque<QueuedMessage>,
     pub steer_mailbox: Vec<String>,
     pub monitor_workers: BTreeMap<String, WorkerMonitorState>,
+    /// Sealed handoff armed for the next dispatched turn.
+    pub armed_handoff: Option<String>,
+    /// Handoff consumed by the currently active turn, held until completion so
+    /// cancellation or failure restores it back into `armed_handoff`.
+    pub pending_handoff: Option<String>,
 }
 
 impl TurnMachine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn arm_handoff(&mut self, payload: impl Into<String>) {
+        self.armed_handoff = Some(payload.into());
+    }
+
+    pub fn armed_handoff(&self) -> Option<&str> {
+        self.armed_handoff.as_deref()
+    }
+
+    pub fn pending_handoff(&self) -> Option<&str> {
+        self.pending_handoff.as_deref()
+    }
+
+    pub fn restore_pending_handoff(&mut self) {
+        if let Some(payload) = self.pending_handoff.take() {
+            if self.armed_handoff.is_none() {
+                self.armed_handoff = Some(payload);
+            }
+        }
+    }
+
+    pub fn clear_handoff(&mut self) {
+        self.armed_handoff = None;
+        self.pending_handoff = None;
     }
 
     pub fn is_busy(&self) -> bool {
@@ -261,6 +302,11 @@ impl TurnMachine {
                 // Nothing from the old session may leak into the fresh tab.
                 self.queued_prompts.clear();
                 self.steer_mailbox.clear();
+                self.clear_handoff();
+            }
+
+            TurnEvent::ArmHandoff { payload } => {
+                self.arm_handoff(payload);
             }
 
             TurnEvent::TurnStreamed { turn_id } => {
@@ -306,8 +352,11 @@ impl TurnMachine {
                 }
                 let finished = self.active_turn.take().unwrap();
                 if finished.cancelling {
+                    self.restore_pending_handoff();
                     self.mark_running_workers_cancelled("cancelled", &mut effects);
                 } else {
+                    // Turn completed cleanly: commit the one-shot handoff.
+                    self.pending_handoff = None;
                     for state in self.monitor_workers.values_mut() {
                         if matches!(*state, WorkerMonitorState::Running { turn_id: id } if id == turn_id)
                         {
@@ -316,6 +365,21 @@ impl TurnMachine {
                     }
                 }
                 self.requeue_steers(finished.kind);
+                if let Some(next) = self.queued_prompts.pop_front() {
+                    self.start_turn(next.text, next.kind, &mut effects);
+                }
+            }
+
+            TurnEvent::TurnFailed { turn_id } => {
+                self.cancelled_inflight.remove(&turn_id);
+                let is_active = self.active_turn.as_ref().is_some_and(|t| t.id == turn_id);
+                if !is_active {
+                    return effects;
+                }
+                let failed = self.active_turn.take().unwrap();
+                self.restore_pending_handoff();
+                self.mark_running_workers_cancelled("failed", &mut effects);
+                self.requeue_steers(failed.kind);
                 if let Some(next) = self.queued_prompts.pop_front() {
                     self.start_turn(next.text, next.kind, &mut effects);
                 }
@@ -333,6 +397,14 @@ impl TurnMachine {
     fn start_turn(&mut self, prompt: String, kind: TurnKind, effects: &mut Vec<TurnEffect>) {
         self.next_turn_id += 1;
         let turn_id = self.next_turn_id;
+        let handoff = self.armed_handoff.take();
+        if let Some(ctx) = handoff.as_ref() {
+            self.pending_handoff = Some(ctx.clone());
+        }
+        let wire_prompt = match handoff {
+            Some(ctx) => format!("{ctx}{prompt}"),
+            None => prompt,
+        };
         self.active_turn = Some(ActiveTurn {
             id: turn_id,
             kind,
@@ -342,7 +414,7 @@ impl TurnMachine {
         effects.push(TurnEffect::DispatchTurn {
             turn_id,
             kind,
-            prompt,
+            prompt: wire_prompt,
         });
     }
 
@@ -382,6 +454,7 @@ impl TurnMachine {
         }
 
         self.active_turn = None;
+        self.restore_pending_handoff();
         self.mark_running_workers_cancelled(reason, effects);
         self.requeue_steers(kind);
     }
@@ -408,6 +481,250 @@ impl TurnMachine {
                 text,
                 kind: fallback_kind,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HANDOFF: &str = "[MORPHEUS HANDOFF · sha256:test]\nPRIOR CONTEXT\n---\n";
+
+    fn dispatched_prompts(effects: &[TurnEffect]) -> Vec<(u64, String)> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                TurnEffect::DispatchTurn {
+                    turn_id, prompt, ..
+                } => Some((*turn_id, prompt.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn handoff_commits_on_completion_and_is_not_replayed_on_second_turn() {
+        let mut tm = TurnMachine::new();
+        tm.step(TurnEvent::ArmHandoff {
+            payload: HANDOFF.into(),
+        });
+        assert_eq!(tm.armed_handoff(), Some(HANDOFF));
+        assert_eq!(tm.pending_handoff(), None);
+
+        let e1 = tm.step(TurnEvent::SubmitPrompt {
+            text: "first".into(),
+            kind: TurnKind::Acp,
+        });
+        let dispatches = dispatched_prompts(&e1);
+        assert_eq!(dispatches.len(), 1);
+        assert!(dispatches[0].1.starts_with(HANDOFF));
+        assert!(dispatches[0].1.ends_with("first"));
+        assert_eq!(tm.armed_handoff(), None);
+        assert_eq!(tm.pending_handoff(), Some(HANDOFF));
+
+        tm.step(TurnEvent::TurnFinished {
+            turn_id: dispatches[0].0,
+        });
+        assert_eq!(tm.armed_handoff(), None);
+        assert_eq!(tm.pending_handoff(), None);
+
+        let e2 = tm.step(TurnEvent::SubmitPrompt {
+            text: "second".into(),
+            kind: TurnKind::Acp,
+        });
+        let dispatches2 = dispatched_prompts(&e2);
+        assert_eq!(dispatches2.len(), 1);
+        assert_eq!(dispatches2[0].1, "second");
+    }
+
+    #[test]
+    fn handoff_restores_on_cancel_steer_force_send_and_failure() {
+        // 1. Esc cancel restores handoff for the next turn.
+        let mut tm = TurnMachine::new();
+        tm.arm_handoff(HANDOFF);
+        let e1 = tm.step(TurnEvent::SubmitPrompt {
+            text: "first".into(),
+            kind: TurnKind::Acp,
+        });
+        assert!(dispatched_prompts(&e1)[0].1.starts_with(HANDOFF));
+        tm.step(TurnEvent::CancelRequested {
+            preserve_partial: true,
+            reason: "cancelled".into(),
+        });
+        assert_eq!(tm.armed_handoff(), Some(HANDOFF));
+        assert_eq!(tm.pending_handoff(), None);
+        let e2 = tm.step(TurnEvent::SubmitPrompt {
+            text: "retry".into(),
+            kind: TurnKind::Acp,
+        });
+        let d2 = dispatched_prompts(&e2);
+        assert!(d2[0].1.starts_with(HANDOFF));
+        assert!(d2[0].1.ends_with("retry"));
+
+        // 2. Steer (InterruptAndContinue) restores handoff into replacement turn.
+        let e3 = tm.step(TurnEvent::SteerPrompt {
+            text: "steered".into(),
+            kind: TurnKind::Acp,
+            has_images: false,
+            harness_supports_freehand: false,
+        });
+        let d3 = dispatched_prompts(&e3);
+        assert_eq!(d3.len(), 1);
+        assert!(d3[0].1.starts_with(HANDOFF));
+        assert!(d3[0].1.ends_with("steered"));
+
+        // 3. ForceSend restores handoff into replacement turn.
+        let e4 = tm.step(TurnEvent::ForceSend {
+            text: "forced".into(),
+            kind: TurnKind::Acp,
+        });
+        let d4 = dispatched_prompts(&e4);
+        assert_eq!(d4.len(), 1);
+        assert!(d4[0].1.starts_with(HANDOFF));
+        assert!(d4[0].1.ends_with("forced"));
+
+        // 4. TurnFailed restores handoff for the next turn.
+        tm.step(TurnEvent::TurnFailed { turn_id: d4[0].0 });
+        assert_eq!(tm.armed_handoff(), Some(HANDOFF));
+        assert_eq!(tm.pending_handoff(), None);
+    }
+
+    #[test]
+    fn cancelled_plan_restores_handoff_for_queued_replacement_turn() {
+        let mut tm = TurnMachine::new();
+        tm.arm_handoff(HANDOFF);
+        let e1 = tm.step(TurnEvent::SubmitPrompt {
+            text: "plan turn".into(),
+            kind: TurnKind::Plan,
+        });
+        let plan_id = dispatched_prompts(&e1)[0].0;
+
+        // Force-send while plan is running cancels it and queues the message.
+        let e2 = tm.step(TurnEvent::ForceSend {
+            text: "after plan".into(),
+            kind: TurnKind::Acp,
+        });
+        assert!(dispatched_prompts(&e2).is_empty());
+        assert_eq!(tm.pending_handoff(), Some(HANDOFF));
+
+        // When the cancelled plan finishes reaping, handoff is restored and
+        // immediately attached to the queued replacement turn.
+        let e3 = tm.step(TurnEvent::TurnFinished { turn_id: plan_id });
+        let d3 = dispatched_prompts(&e3);
+        assert_eq!(d3.len(), 1);
+        assert!(d3[0].1.starts_with(HANDOFF));
+        assert!(d3[0].1.ends_with("after plan"));
+    }
+
+    #[test]
+    fn session_reset_clears_armed_and_pending_handoffs() {
+        let mut tm = TurnMachine::new();
+        tm.arm_handoff(HANDOFF);
+        tm.step(TurnEvent::SubmitPrompt {
+            text: "old".into(),
+            kind: TurnKind::Acp,
+        });
+        assert_eq!(tm.pending_handoff(), Some(HANDOFF));
+
+        tm.step(TurnEvent::SessionReset {
+            reason: "new session".into(),
+        });
+        assert_eq!(tm.armed_handoff(), None);
+        assert_eq!(tm.pending_handoff(), None);
+
+        let e = tm.step(TurnEvent::SubmitPrompt {
+            text: "fresh".into(),
+            kind: TurnKind::Acp,
+        });
+        assert_eq!(dispatched_prompts(&e)[0].1, "fresh");
+    }
+
+    #[test]
+    fn property_handoff_never_lost_across_cancellations_steers_and_failures() {
+        // Deterministic LCG property test over 100 seeds x 40 events.
+        for seed in 1u64..=100 {
+            let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut next_rand = || -> u64 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                state >> 32
+            };
+
+            let mut tm = TurnMachine::new();
+            tm.arm_handoff(HANDOFF);
+            let mut committed = false;
+            let mut ever_delivered_on_wire = false;
+
+            for step_idx in 0..40 {
+                let active_id = tm.active_turn.as_ref().map(|t| t.id);
+                let active_cancelling = tm.active_turn.as_ref().is_some_and(|t| t.cancelling);
+                let kind = match next_rand() % 4 {
+                    0 => TurnKind::Acp,
+                    1 => TurnKind::Codex,
+                    2 => TurnKind::ExternalCli,
+                    _ => TurnKind::Plan,
+                };
+                let choice = next_rand() % 6;
+                let effects = match choice {
+                    0 => tm.step(TurnEvent::SubmitPrompt {
+                        text: format!("p{step_idx}"),
+                        kind,
+                    }),
+                    1 => tm.step(TurnEvent::SteerPrompt {
+                        text: format!("s{step_idx}"),
+                        kind,
+                        has_images: false,
+                        harness_supports_freehand: false,
+                    }),
+                    2 => tm.step(TurnEvent::ForceSend {
+                        text: format!("f{step_idx}"),
+                        kind,
+                    }),
+                    3 => tm.step(TurnEvent::CancelRequested {
+                        preserve_partial: true,
+                        reason: "cancelled".into(),
+                    }),
+                    4 => {
+                        if let Some(id) = active_id {
+                            if !active_cancelling {
+                                committed = true;
+                            }
+                            tm.step(TurnEvent::TurnFinished { turn_id: id })
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = active_id {
+                            tm.step(TurnEvent::TurnFailed { turn_id: id })
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                };
+
+                for (_, prompt) in dispatched_prompts(&effects) {
+                    if prompt.starts_with(HANDOFF) {
+                        ever_delivered_on_wire = true;
+                    }
+                }
+
+                // Core conservation invariant: until a non-cancelling turn
+                // completes cleanly, the handoff must never be lost!
+                if !committed {
+                    assert!(
+                        tm.armed_handoff().is_some() || tm.pending_handoff().is_some(),
+                        "seed={seed} step={step_idx}: handoff lost before any turn completed"
+                    );
+                } else {
+                    assert!(
+                        ever_delivered_on_wire,
+                        "seed={seed} step={step_idx}: turn completed without ever delivering handoff on wire"
+                    );
+                }
+            }
         }
     }
 }
