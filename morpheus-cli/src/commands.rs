@@ -2468,6 +2468,52 @@ fn expand_prompt_from_commands(
         .map_err(|error| CliError::Message(format!("/{name}: {error}")))
 }
 
+/// Return the slash-command body (without the leading `/`) only when the first
+/// whitespace-delimited token is a plausible command name rather than an
+/// absolute filesystem path (such as `/home/user/file.zip`, `/Users/...`,
+/// `/tmp/...`, `/var/...`, `/etc/...`, or any token containing a second `/`).
+pub(crate) fn strip_slash_command(input: &str) -> Option<&str> {
+    let rest = input.strip_prefix('/')?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let first_token = rest.split_whitespace().next()?;
+    if first_token.contains('/') || first_token.contains('\\') || first_token.starts_with('.') {
+        return None;
+    }
+    if matches!(
+        first_token,
+        "home"
+            | "Users"
+            | "tmp"
+            | "var"
+            | "etc"
+            | "usr"
+            | "opt"
+            | "bin"
+            | "sbin"
+            | "lib"
+            | "dev"
+            | "proc"
+            | "sys"
+            | "root"
+            | "mnt"
+            | "srv"
+            | "run"
+            | "boot"
+    ) {
+        return None;
+    }
+    if first_token != "?"
+        && !first_token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+    {
+        return None;
+    }
+    Some(rest)
+}
+
 /// Expand a leading project command first, then prepend any handoff prefix.
 ///
 /// Ordering matters: `resumed_context` used to be prepended before
@@ -2478,8 +2524,8 @@ pub(crate) fn prepare_run_prompt(
     prompt: &str,
     prompt_prefix: Option<&str>,
 ) -> Result<String, CliError> {
-    // Do not touch the filesystem for an ordinary prompt.
-    if !prompt.starts_with('/') {
+    // Do not touch the filesystem for an ordinary prompt or filesystem path.
+    if strip_slash_command(prompt).is_none() {
         return Ok(with_prompt_prefix(prompt.to_string(), prompt_prefix));
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);

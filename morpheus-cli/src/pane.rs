@@ -99,7 +99,7 @@ pub fn run(
             continue;
         }
 
-        if let Some(command) = input.strip_prefix('/') {
+        if let Some(command) = commands::strip_slash_command(input) {
             match handle_slash(app, &engine, &mut state, command) {
                 Ok(true) => print_status_header(app, &engine, &state)?,
                 Ok(false) => {}

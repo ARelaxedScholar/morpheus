@@ -178,6 +178,7 @@ fn tree_rows_include_replayed_history_tools_and_branch_previews() {
         },
         EntryKind::User {
             text: "second question".into(),
+            expanded: None,
         },
         EntryKind::Assistant {
             harness: "claude".into(),
@@ -197,6 +198,7 @@ fn tree_rows_include_replayed_history_tools_and_branch_previews() {
         tab: "main-b1".into(),
         entries: vec![EntryKind::User {
             text: "abandoned path".into(),
+            expanded: None,
         }],
         archived_turns: 0,
     }];
@@ -298,7 +300,10 @@ fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
             footer: "replayed".into(),
             thought: None,
         },
-        EntryKind::User { text: long_turn },
+        EntryKind::User {
+            text: long_turn,
+            expanded: None,
+        },
         EntryKind::Assistant {
             harness: "claude".into(),
             text: "ran the checks".into(),
@@ -311,6 +316,7 @@ fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
         tab: "main-b1".into(),
         entries: vec![EntryKind::User {
             text: "abandoned experiment".into(),
+            expanded: None,
         }],
         archived_turns: 0,
     }];
@@ -379,12 +385,15 @@ fn tree_filter_ranks_contiguous_matches_and_keeps_tree_order_without_query() {
     let entries = vec![
         EntryKind::User {
             text: "run cargo now".into(),
+            expanded: None,
         },
         EntryKind::User {
             text: "cargo".into(),
+            expanded: None,
         },
         EntryKind::User {
             text: "unrelated".into(),
+            expanded: None,
         },
     ];
     let rows = build_tree_rows_from(&entries, &[]);
@@ -488,6 +497,7 @@ fn naked_context_dump_preserves_every_turn_verbatim() {
         },
         EntryKind::User {
             text: "first question".into(),
+            expanded: None,
         },
         EntryKind::Assistant {
             harness: "opencode".into(),
@@ -498,6 +508,7 @@ fn naked_context_dump_preserves_every_turn_verbatim() {
         },
         EntryKind::User {
             text: "second question".into(),
+            expanded: None,
         },
     ];
     let (dump, turns) =
@@ -665,7 +676,7 @@ fn custom_command_dispatch_expands_and_sends_as_a_prompt() {
         Some("Review src/main.rs carefully with src/main.rs")
     );
     match state.entries.last() {
-        Some(EntryKind::User { text }) => assert_eq!(text, "/review src/main.rs"),
+        Some(EntryKind::User { text, .. }) => assert_eq!(text, "/review src/main.rs"),
         other => panic!("expected the user-visible /review display, got {other:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1262,6 +1273,7 @@ fn transcript_bottom_message_and_footer_are_never_hidden_behind_composer() {
         },
         EntryKind::User {
             text: "MY_BRAND_NEW_SENT_MESSAGE".into(),
+            expanded: None,
         },
     ];
 
@@ -1366,6 +1378,7 @@ fn title_page_scrolls_away_with_the_conversation_instead_of_pinning() {
             &mut rendered,
             &EntryKind::User {
                 text: format!("message number {i}"),
+                expanded: None,
             },
             &p,
             false,
@@ -1457,6 +1470,7 @@ fn pentachoron_row_budget_matches_emblem_and_off_frame_cull() {
         &mut rendered,
         &EntryKind::User {
             text: "below the fold".into(),
+            expanded: None,
         },
         &p,
         false,
@@ -2378,6 +2392,7 @@ fn switch_handoff_queues_recent_turns_and_survives_a_retry() {
         TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
     state.entries.push(EntryKind::User {
         text: "fix the parser bug".into(),
+        expanded: None,
     });
     state.entries.push(EntryKind::Assistant {
         harness: "reasonix".into(),
@@ -2769,6 +2784,7 @@ fn handoff_messages_include_replayed_history_and_let_the_packet_budget_them() {
             if i % 2 == 0 {
                 EntryKind::User {
                     text: format!("user {i}"),
+                    expanded: None,
                 }
             } else {
                 EntryKind::Assistant {
@@ -4231,6 +4247,7 @@ fn mouse_drag_copies_multiline_commands_tabs_and_wrapped_paths_cleanly() {
         state.entries = vec![
             EntryKind::User {
                 text: command.to_string(),
+                expanded: None,
             },
             EntryKind::Assistant {
                 harness: "morpheus".into(),
@@ -4351,6 +4368,247 @@ fn make_paste_test_state(label: &str) -> (PathBuf, TuiState) {
     state.state_dir = dir.join(".morpheus-state");
     state.dry_run = true;
     (dir, state)
+}
+
+fn large_paste_fixture(marker: &str) -> String {
+    (1..=14)
+        .map(|i| format!("{marker}-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn absolute_filesystem_paths_are_not_slash_commands() {
+    use crate::commands::strip_slash_command;
+
+    for path_prompt in [
+        "/home/user/Downloads/sm_superstore_case3(1).zip please inspect",
+        "/Users/alice/Documents/report.pdf summarize",
+        "/tmp/data.csv check columns",
+        "/var/log/syslog tail errors",
+        "/etc/hosts show entries",
+        "/a/b/c",
+        "// leading comment",
+        "/.env check keys",
+        "/README.md summarize",
+        "/tmp is full",
+        "/home directory",
+    ] {
+        assert_eq!(
+            strip_slash_command(path_prompt),
+            None,
+            "filesystem path must not be parsed as a slash command: {path_prompt}"
+        );
+    }
+
+    for slash_cmd in [
+        "/help",
+        "/?",
+        "/model opus",
+        "/git_issue broken paste",
+        "/switch-account claude",
+        "/ops:deploy prod",
+        "/nonexistent arg",
+    ] {
+        assert!(
+            strip_slash_command(slash_cmd).is_some(),
+            "plausible slash command must still parse as a command: {slash_cmd}"
+        );
+    }
+
+    let (dir, mut state) = make_paste_test_state("abs-path");
+    let payload = large_paste_fixture("ABS_PATH_PASTE");
+    state.insert_str("/home/user/Downloads/sm_superstore_case3(1).zip analyze ");
+    state.handle_paste(payload.clone());
+    assert!(
+        state.input.contains("[pasted text #"),
+        "large paste should collapse to a compact placeholder in the composer"
+    );
+    state.submit();
+
+    assert!(
+        !state
+            .entries
+            .iter()
+            .any(|e| matches!(e, EntryKind::System { title, .. } if title == "unknown command")),
+        "absolute path prompt must never be rejected as unknown command"
+    );
+    let dispatched = state
+        .last_prompt
+        .as_deref()
+        .expect("absolute path prompt must be dispatched");
+    assert!(
+        dispatched.starts_with("/home/user/Downloads/sm_superstore_case3(1).zip analyze "),
+        "dispatched prompt must preserve the leading path: {dispatched}"
+    );
+    assert!(
+        dispatched.contains(&payload),
+        "dispatched prompt must contain the expanded pasted payload"
+    );
+    assert!(
+        !dispatched.contains("[pasted text #"),
+        "wire prompt must never contain raw paste placeholders: {dispatched}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejected_slash_command_plus_up_arrow_preserves_and_expands_paste() {
+    let (dir, mut state) = make_paste_test_state("rejected-slash");
+    let payload = large_paste_fixture("REJECTED_SLASH_PASTE");
+    state.insert_str("/nonexistent ");
+    state.handle_paste(payload.clone());
+    state.submit();
+
+    assert!(
+        state
+            .entries
+            .iter()
+            .any(|e| matches!(e, EntryKind::System { title, .. } if title == "unknown command")),
+        "unknown slash command should still be rejected"
+    );
+    assert!(
+        state.last_prompt.is_none(),
+        "rejected slash command must not dispatch to the agent"
+    );
+
+    state.history_up();
+    assert!(
+        state.input.starts_with("/nonexistent ") && state.input.contains("[pasted text #"),
+        "Up Arrow should recall the compact prompt with its placeholder: {}",
+        state.input
+    );
+    state.input = state.input.replacen("/nonexistent", "analyze", 1);
+    state.cursor = state.input.len();
+    state.submit();
+
+    let dispatched = state
+        .last_prompt
+        .as_deref()
+        .expect("edited recalled prompt must dispatch");
+    assert!(
+        dispatched.starts_with("analyze "),
+        "edited prefix must be preserved: {dispatched}"
+    );
+    assert!(
+        dispatched.contains(&payload),
+        "recalled paste must expand to full content after rejected slash command"
+    );
+    assert!(
+        !dispatched.contains("[pasted text #"),
+        "wire prompt must never contain raw paste placeholders: {dispatched}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn normal_up_arrow_history_recall_preserves_and_expands_paste() {
+    let (dir, mut state) = make_paste_test_state("history-recall");
+    let payload = large_paste_fixture("HISTORY_RECALL_PASTE");
+    state.insert_str("summarize ");
+    state.handle_paste(payload.clone());
+    state.submit();
+
+    let first = state
+        .last_prompt
+        .clone()
+        .expect("first submit must dispatch");
+    assert!(first.contains(&payload));
+    assert!(!first.contains("[pasted text #"));
+
+    // Reset busy state so the second submit dispatches immediately.
+    state.worker_rx = None;
+    state.busy_since = None;
+    state.last_prompt = None;
+
+    state.history_up();
+    assert!(state.input.contains("[pasted text #"));
+    state.submit();
+
+    let second = state
+        .last_prompt
+        .as_deref()
+        .expect("recalled submit must dispatch");
+    assert!(
+        second.contains(&payload),
+        "resubmitted history entry must expand pasted content"
+    );
+    assert!(
+        !second.contains("[pasted text #"),
+        "resubmitted wire prompt must never contain raw paste placeholders: {second}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn draft_stash_and_restore_preserves_pasted_blocks() {
+    let (dir, mut state) = make_paste_test_state("draft-stash");
+    let payload = large_paste_fixture("STASHED_DRAFT_PASTE");
+    state.insert_str("review ");
+    state.handle_paste(payload.clone());
+    state.stash_current_draft();
+
+    // Simulate switching to another tab and losing in-memory pasted_blocks
+    // (as across a restart or tab switch).
+    state.tab = "other".into();
+    state.load_draft_for_current_tab();
+    assert!(state.input.is_empty());
+    state.pasted_blocks.clear();
+
+    state.tab = "main".into();
+    state.load_draft_for_current_tab();
+    assert!(state.input.contains("[pasted text #"));
+    state.submit();
+
+    let dispatched = state
+        .last_prompt
+        .as_deref()
+        .expect("restored draft must dispatch");
+    assert!(
+        dispatched.contains(&payload),
+        "restored draft must expand its stashed pasted block"
+    );
+    assert!(
+        !dispatched.contains("[pasted text #"),
+        "restored draft must never leak raw paste placeholders: {dispatched}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn visual_transcript_and_handoff_preserve_expanded_pasted_content() {
+    let (dir, mut state) = make_paste_test_state("transcript-handoff");
+    let payload = large_paste_fixture("TRANSCRIPT_HANDOFF_PASTE");
+    state.insert_str("inspect ");
+    state.handle_paste(payload.clone());
+    state.submit();
+
+    flush_transcript_writes();
+    let transcript_path =
+        morpheus_runtime::morpheus_transcript_path(&state.state_dir, &state.host, &state.tab);
+    let raw_transcript = std::fs::read_to_string(&transcript_path)
+        .expect("visual transcript should be persisted for user turn");
+    assert!(
+        raw_transcript.contains(&payload.replace('\n', "\\n")),
+        "persisted visual transcript must carry the real pasted content, got:\n{raw_transcript}"
+    );
+    assert!(
+        !raw_transcript.contains("[pasted text #"),
+        "persisted visual transcript must never contain raw paste placeholders:\n{raw_transcript}"
+    );
+
+    let handoff = handoff_messages_from_entries(&state.entries);
+    assert_eq!(handoff.len(), 1);
+    assert!(handoff[0].text.contains(&payload));
+    assert!(!handoff[0].text.contains("[pasted text #"));
+
+    let (dump, turns) = build_full_context_dump_from_entries(&state.entries, "claude", "codex")
+        .expect("full context dump");
+    assert_eq!(turns, 1);
+    assert!(dump.contains(&payload));
+    assert!(!dump.contains("[pasted text #"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

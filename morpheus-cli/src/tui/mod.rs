@@ -181,6 +181,11 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
 enum EntryKind {
     User {
         text: String,
+        /// Full expanded user text (with any large pasted blocks expanded) when
+        /// different from the compact display `text`. Used by handoff, full
+        /// context dump, export, and compaction so pasted payloads are never
+        /// lost behind `[pasted text #N · M lines]` placeholders.
+        expanded: Option<String>,
     },
     Assistant {
         harness: String,
@@ -211,10 +216,7 @@ enum EntryKind {
     /// Historical user turn replayed natively from a `.jsonl` session.
     /// Display-only for ordinary prompts, but explicitly carried by handoffs,
     /// `/compact`, naked switches, and branch context dumps.
-    ReplayedUser {
-        text: String,
-        in_handoff: bool,
-    },
+    ReplayedUser { text: String, in_handoff: bool },
     /// Historical assistant turn replayed natively from a `.jsonl` session
     /// (with full markdown, collapsible tool pills, and metadata footer).
     /// Display-only for ordinary prompts, but explicitly carried by handoffs,
@@ -3500,10 +3502,44 @@ impl TuiPrefs {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Upper bound on in-memory pasted blocks kept per TUI session so repeated
+/// recall and editing never orphans placeholders while memory stays bounded.
+const MAX_PASTED_BLOCKS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PastedBlock {
     tag: String,
     content: String,
+}
+
+fn parse_paste_id(tag: &str) -> Option<usize> {
+    let rest = tag.strip_prefix("[pasted text #")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<usize>().ok()
+}
+
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    text: String,
+    pasted_blocks: Vec<PastedBlock>,
+}
+
+impl From<&str> for HistoryEntry {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            pasted_blocks: Vec::new(),
+        }
+    }
+}
+
+impl From<String> for HistoryEntry {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            pasted_blocks: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3529,6 +3565,8 @@ struct DraftState {
     text: String,
     #[serde(default)]
     images: Vec<AttachedImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pasted_blocks: Vec<PastedBlock>,
 }
 
 impl DraftState {
@@ -3537,11 +3575,16 @@ impl DraftState {
     }
 }
 
-/// Keep prefs.json bounded: text always survives, images stop at 8 MiB total
-/// per tab (they are clipboard payloads, not a media library).
+/// Keep prefs.json bounded: text and referenced pasted blocks always survive,
+/// images stop at 8 MiB total per tab (they are clipboard payloads, not a media
+/// library).
 const MAX_DRAFT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
-fn capped_draft(text: String, images: Vec<AttachedImage>) -> DraftState {
+fn capped_draft(
+    text: String,
+    images: Vec<AttachedImage>,
+    pasted_blocks: Vec<PastedBlock>,
+) -> DraftState {
     let mut total = 0usize;
     let mut kept = Vec::new();
     for image in images {
@@ -3551,7 +3594,15 @@ fn capped_draft(text: String, images: Vec<AttachedImage>) -> DraftState {
         total += image.bytes;
         kept.push(image);
     }
-    DraftState { text, images: kept }
+    let kept_pastes: Vec<PastedBlock> = pasted_blocks
+        .into_iter()
+        .filter(|block| text.contains(&block.tag))
+        .collect();
+    DraftState {
+        text,
+        images: kept,
+        pasted_blocks: kept_pastes,
+    }
 }
 
 fn draft_key(dir: &Path, tab: &str) -> String {
@@ -3578,6 +3629,7 @@ mod draft_tests {
         let draft = DraftState {
             text: "hello".into(),
             images: vec![image("#1", 10)],
+            pasted_blocks: Vec::new(),
         };
         let json = serde_json::to_string(&draft).unwrap();
         let decoded: DraftState = serde_json::from_str(&json).unwrap();
@@ -3591,6 +3643,7 @@ mod draft_tests {
         let draft = capped_draft(
             "keep me".into(),
             vec![image("#1", MAX_DRAFT_IMAGE_BYTES), image("#2", 1)],
+            Vec::new(),
         );
         assert_eq!(draft.text, "keep me");
         assert_eq!(draft.images.len(), 1, "the second image exceeds the cap");
@@ -3600,7 +3653,7 @@ mod draft_tests {
     fn huge_draft_text_is_preserved_verbatim() {
         // Only images are capped; a long prompt must never be silently cut.
         let text = "x".repeat(2 * 1024 * 1024);
-        let draft = capped_draft(text.clone(), Vec::new());
+        let draft = capped_draft(text.clone(), Vec::new(), Vec::new());
         assert_eq!(draft.text.len(), text.len());
         let json = serde_json::to_string(&draft).unwrap();
         let decoded: DraftState = serde_json::from_str(&json).unwrap();
@@ -4145,9 +4198,9 @@ struct TuiState {
     next_paste_id: usize,
     attached_images: Vec<AttachedImage>,
     next_image_id: usize,
-    history: Vec<String>,
+    history: Vec<HistoryEntry>,
     history_idx: Option<usize>,
-    history_draft: Option<String>,
+    history_draft: Option<HistoryEntry>,
     history_nav_pure: bool,
     last_prompt: Option<String>,
     last_prompt_images: Vec<AttachedImage>,
@@ -4350,6 +4403,13 @@ impl TuiState {
             .max()
             .unwrap_or(0)
             + 1;
+        let restored_next_paste_id = restored_draft
+            .pasted_blocks
+            .iter()
+            .filter_map(|block| parse_paste_id(&block.tag))
+            .max()
+            .unwrap_or(0)
+            + 1;
         let (memory_profile, state_dir) = resolve_tui_profile_state_dir(&app.dir, &prefs);
         let session_index = SessionIndex::start(&state_dir, &host);
         let model_catalog = ModelCatalog::start(&app.dir, spec.name);
@@ -4514,11 +4574,17 @@ impl TuiState {
             composer_scroll: 0,
             composer_wrap_width: 76,
             desired_col: None,
-            pasted_blocks: Vec::new(),
-            next_paste_id: 1,
+            pasted_blocks: restored_draft.pasted_blocks.clone(),
+            next_paste_id: restored_next_paste_id,
             attached_images: restored_draft.images.clone(),
             next_image_id: restored_next_image_id,
-            history: load_prompt_history(),
+            history: load_prompt_history()
+                .into_iter()
+                .map(|text| HistoryEntry {
+                    text,
+                    pasted_blocks: Vec::new(),
+                })
+                .collect(),
             history_idx: None,
             history_draft: None,
             history_nav_pure: false,
@@ -5326,9 +5392,9 @@ impl TuiState {
         if raw_display.trim().is_empty() && self.attached_images.is_empty() {
             return self.queued_prompts.pop_front();
         }
-        let raw = self.expand_pasted_blocks(raw_display.clone());
-        let (clean_prompt, images) = self.extract_attached_images(raw);
-        self.record_history(&raw_display, true);
+        let raw = self.expand_pasted_blocks(&raw_display);
+        let (clean_prompt, images) = self.extract_attached_images(raw.clone());
+        self.record_history(&raw_display, &raw, true);
         self.input.clear();
         self.cursor = 0;
         self.composer_scroll = 0;
@@ -5388,17 +5454,26 @@ impl TuiState {
                 // The built-in loop owns a step boundary it can be steered at
                 // without interrupting: the mailbox lands before its next model
                 // call.
+                let transcript_text = if text.trim().is_empty() {
+                    display.clone()
+                } else {
+                    text.clone()
+                };
+                let expanded = (!text.trim().is_empty() && text != display).then(|| text.clone());
                 self.steers().push(text);
                 self.record_visual_transcript(
                     PreviewRole::User,
                     None,
                     None,
-                    display.clone(),
+                    transcript_text,
                     Vec::new(),
                     None,
                     None,
                 );
-                self.push_entry(EntryKind::User { text: display });
+                self.push_entry(EntryKind::User {
+                    text: display,
+                    expanded,
+                });
                 self.role_toast = Some("steered · the agent sees it before its next step".into());
                 self.toast_seen = None;
                 return;
@@ -5472,7 +5547,7 @@ impl TuiState {
             let id = self.next_paste_id;
             self.next_paste_id += 1;
             let tag = format!("[pasted text #{id} · {line_count} lines]");
-            self.pasted_blocks.push(PastedBlock {
+            self.remember_pasted_block(PastedBlock {
                 tag: tag.clone(),
                 content: normalized,
             });
@@ -5585,19 +5660,46 @@ impl TuiState {
         }
     }
 
-    fn expand_pasted_blocks(&mut self, text: String) -> String {
-        // Only substitute placeholders still present in the draft. Never scan
-        // inserted content for another block's tag.
-        let blocks = std::mem::take(&mut self.pasted_blocks);
-        if blocks.is_empty() {
-            return text;
+    fn remember_pasted_block(&mut self, block: PastedBlock) {
+        if let Some(id) = parse_paste_id(&block.tag) {
+            self.next_paste_id = self.next_paste_id.max(id + 1);
+        }
+        if let Some(existing) = self.pasted_blocks.iter_mut().find(|b| b.tag == block.tag) {
+            existing.content = block.content;
+            return;
+        }
+        self.pasted_blocks.push(block);
+        if self.pasted_blocks.len() > MAX_PASTED_BLOCKS {
+            let excess = self.pasted_blocks.len() - MAX_PASTED_BLOCKS;
+            self.pasted_blocks.drain(..excess);
+        }
+    }
+
+    fn pasted_blocks_in(&self, text: &str) -> Vec<PastedBlock> {
+        self.pasted_blocks
+            .iter()
+            .filter(|block| text.contains(&block.tag))
+            .cloned()
+            .collect()
+    }
+
+    fn expand_pasted_blocks(&self, text: &str) -> String {
+        // Non-destructively substitute placeholders still present in the draft
+        // so rejected slash commands, history recall, and draft restore never
+        // orphan pasted payloads. Never scan inserted content for another tag.
+        if self.pasted_blocks.is_empty() {
+            return text.to_string();
         }
         let mut result = String::new();
-        let mut rest = text.as_str();
+        let mut rest = text;
         while let Some(i) = rest.find("[pasted text #") {
             result.push_str(&rest[..i]);
             rest = &rest[i..];
-            if let Some(block) = blocks.iter().find(|block| rest.starts_with(&block.tag)) {
+            if let Some(block) = self
+                .pasted_blocks
+                .iter()
+                .find(|block| rest.starts_with(&block.tag))
+            {
                 result.push_str(&block.content);
                 rest = &rest[block.tag.len()..];
             } else {
@@ -5689,7 +5791,11 @@ impl TuiState {
         }
         let mut drafts = self.drafts.clone();
         let key = draft_key(&self.dir, &self.tab);
-        let current = capped_draft(self.input.clone(), self.attached_images.clone());
+        let current = capped_draft(
+            self.input.clone(),
+            self.attached_images.clone(),
+            self.pasted_blocks_in(&self.input),
+        );
         if current.is_empty() {
             drafts.remove(&key);
         } else {
@@ -5726,7 +5832,11 @@ impl TuiState {
     /// Snapshot the composer into the per-tab map before the tab changes.
     fn stash_current_draft(&mut self) {
         let key = draft_key(&self.dir, &self.tab);
-        let current = capped_draft(self.input.clone(), self.attached_images.clone());
+        let current = capped_draft(
+            self.input.clone(),
+            self.attached_images.clone(),
+            self.pasted_blocks_in(&self.input),
+        );
         if current.is_empty() {
             self.drafts.remove(&key);
         } else {
@@ -5751,6 +5861,9 @@ impl TuiState {
             .max()
             .unwrap_or(0)
             + 1;
+        for block in draft.pasted_blocks {
+            self.remember_pasted_block(block);
+        }
         self.slash_selection = 0;
     }
 
@@ -6403,19 +6516,28 @@ impl TuiState {
         }
     }
 
-    fn record_history(&mut self, entry: &str, persist: bool) {
-        let trimmed = entry.trim();
+    fn record_history(&mut self, display: &str, expanded: &str, persist: bool) {
+        let trimmed = display.trim();
         if trimmed.is_empty() {
             return;
         }
-        if self.history.last().map(String::as_str) != Some(trimmed) {
-            self.history.push(trimmed.to_string());
+        let pasted_blocks = self.pasted_blocks_in(trimmed);
+        if self.history.last().map(|e| e.text.as_str()) != Some(trimmed) {
+            self.history.push(HistoryEntry {
+                text: trimmed.to_string(),
+                pasted_blocks,
+            });
             if self.history.len() > MAX_PROMPT_HISTORY {
                 let excess = self.history.len() - MAX_PROMPT_HISTORY;
                 self.history.drain(..excess);
             }
             if persist {
-                append_prompt_history(trimmed);
+                let persisted = expanded.trim();
+                append_prompt_history(if persisted.is_empty() {
+                    trimmed
+                } else {
+                    persisted
+                });
             }
         }
         self.history_idx = None;
@@ -6538,7 +6660,11 @@ impl TuiState {
             return;
         }
         if self.history_idx.is_none() {
-            self.history_draft = Some(self.input.clone());
+            let pasted_blocks = self.pasted_blocks_in(&self.input);
+            self.history_draft = Some(HistoryEntry {
+                text: self.input.clone(),
+                pasted_blocks,
+            });
         }
         let next = match self.history_idx {
             None => self.history.len() - 1,
@@ -6548,7 +6674,11 @@ impl TuiState {
         self.history_idx = Some(next);
         self.history_nav_pure = true;
         self.slash_selection = 0;
-        self.input = self.history[next].clone();
+        let entry = self.history[next].clone();
+        for block in entry.pasted_blocks {
+            self.remember_pasted_block(block);
+        }
+        self.input = entry.text;
         self.cursor = self.input.len();
         self.composer_scroll = 0;
     }
@@ -6561,14 +6691,25 @@ impl TuiState {
             self.history_idx = None;
             self.history_nav_pure = false;
             self.slash_selection = 0;
-            self.input = self.history_draft.take().unwrap_or_default();
+            if let Some(draft) = self.history_draft.take() {
+                for block in draft.pasted_blocks {
+                    self.remember_pasted_block(block);
+                }
+                self.input = draft.text;
+            } else {
+                self.input.clear();
+            }
             self.cursor = self.input.len();
             self.composer_scroll = 0;
         } else {
             self.history_idx = Some(idx + 1);
             self.history_nav_pure = true;
             self.slash_selection = 0;
-            self.input = self.history[idx + 1].clone();
+            let entry = self.history[idx + 1].clone();
+            for block in entry.pasted_blocks {
+                self.remember_pasted_block(block);
+            }
+            self.input = entry.text;
             self.cursor = self.input.len();
             self.composer_scroll = 0;
         }
@@ -8098,16 +8239,16 @@ impl TuiState {
         if raw_display.trim().is_empty() {
             return;
         }
-        let raw = self.expand_pasted_blocks(raw_display.clone());
+        let raw = self.expand_pasted_blocks(&raw_display);
         let (clean_prompt, images) = self.extract_attached_images(raw.clone());
-        self.record_history(&raw_display, true);
+        self.record_history(&raw_display, &raw, true);
         self.input.clear();
         self.cursor = 0;
         self.composer_scroll = 0;
         self.desired_col = None;
 
         if images.is_empty() {
-            if let Some(cmd) = raw.strip_prefix('/') {
+            if let Some(cmd) = crate::commands::strip_slash_command(&raw) {
                 self.handle_slash(cmd);
                 return;
             }
@@ -8459,7 +8600,7 @@ impl TuiState {
             return Ok(());
         };
         let prompt_label = match self.entries.get(user_idx) {
-            Some(EntryKind::User { text }) => checkpoint_label_for_prompt(text),
+            Some(EntryKind::User { text, .. }) => checkpoint_label_for_prompt(text),
             _ => return Ok(()),
         };
         let keep_response = !matches!(self.entries.get(entry_idx), Some(EntryKind::User { .. }));
@@ -11463,7 +11604,7 @@ impl TuiState {
                     let in_handoff =
                         mark_trailing_handoff_users && user_ord >= handoff_start_user_ord;
                     user_ord += 1;
-                    self.record_history(&msg.text, false);
+                    self.record_history(&msg.text, &msg.text, false);
                     self.push_entry(EntryKind::ReplayedUser {
                         text: msg.text,
                         in_handoff,
@@ -12863,16 +13004,25 @@ impl TuiState {
                 self.drafts.remove(&draft_key(&self.dir, &self.tab));
                 self.save_prefs();
             }
+            let transcript_text = if prompt.trim().is_empty() {
+                display.clone()
+            } else {
+                prompt.clone()
+            };
+            let expanded = (!prompt.trim().is_empty() && prompt != display).then(|| prompt.clone());
             self.record_visual_transcript(
                 PreviewRole::User,
                 None,
                 None,
-                display.clone(),
+                transcript_text,
                 Vec::new(),
                 None,
                 None,
             );
-            self.push_entry(EntryKind::User { text: display });
+            self.push_entry(EntryKind::User {
+                text: display,
+                expanded,
+            });
         }
         let mut effective_prompt = String::new();
         if internal {
@@ -15655,9 +15805,13 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.push_system("cancelled", "cancelled active request", SystemTone::Warning);
             } else if state.role_toast.is_some() {
                 state.role_toast = None;
-            } else if state.input.starts_with('/') {
-                // Esc dismisses the slash-command palette. A normal draft is
-                // preserved so an accidental Esc never throws away the prompt.
+            } else if crate::commands::strip_slash_command(&state.input).is_some()
+                || state.input == "/"
+            {
+                // Esc dismisses the slash-command palette. A normal draft (and
+                // absolute filesystem paths) are preserved so an accidental Esc
+                // never throws away the prompt, and the paste registry stays
+                // intact so recalled history entries never lose pasted content.
                 state.input.clear();
                 state.cursor = 0;
                 state.composer_scroll = 0;
@@ -15666,7 +15820,6 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.history_idx = None;
                 state.history_draft = None;
                 state.history_nav_pure = false;
-                state.pasted_blocks.clear();
             }
         }
         KeyCode::Enter => {
@@ -17243,7 +17396,7 @@ fn render_entry_inner(
     width: u16,
 ) {
     match entry {
-        EntryKind::User { text } => {
+        EntryKind::User { text, .. } => {
             for (idx, line) in text.lines().enumerate() {
                 let prefix = if idx == 0 {
                     vec![
@@ -18889,7 +19042,7 @@ fn matching_slash_commands(
     harness_commands: &[(String, String)],
     custom_commands: &[morpheus_runtime::CustomCommand],
 ) -> Vec<SlashMatch> {
-    if !input.starts_with('/') || input.contains(' ') {
+    if !input.starts_with('/') || input.contains(' ') || input[1..].contains('/') {
         return Vec::new();
     }
     let mut out: Vec<SlashMatch> = SLASH_COMMANDS
@@ -19299,7 +19452,7 @@ fn harness_restarts_on_model_change(harness: &str) -> bool {
 /// Rough in-memory size of one entry's owned text, used for transcript bounds.
 fn entry_size(entry: &EntryKind) -> usize {
     match entry {
-        EntryKind::User { text } => text.len(),
+        EntryKind::User { text, expanded } => text.len() + expanded.as_deref().map_or(0, str::len),
         EntryKind::Assistant {
             harness,
             text,
@@ -19380,7 +19533,10 @@ fn handoff_messages_from_entries(entries: &[EntryKind]) -> Vec<HandoffMessage> {
     let messages: Vec<HandoffMessage> = entries
         .iter()
         .filter_map(|entry| match entry {
-            EntryKind::User { text } => Some(HandoffMessage::new("user", text)),
+            EntryKind::User { text, expanded } => Some(HandoffMessage::new(
+                "user",
+                expanded.as_deref().unwrap_or(text),
+            )),
             EntryKind::Assistant { harness, text, .. } => {
                 Some(HandoffMessage::new(format!("assistant ({harness})"), text))
             }
@@ -19405,7 +19561,13 @@ fn build_full_context_dump_from_entries(
     let mut blocks = Vec::new();
     for entry in entries {
         match entry {
-            EntryKind::User { text } | EntryKind::ReplayedUser { text, .. } => {
+            EntryKind::User { text, expanded } => {
+                blocks.push(format!(
+                    "USER:\n{}",
+                    expanded.as_deref().unwrap_or(text).trim()
+                ));
+            }
+            EntryKind::ReplayedUser { text, .. } => {
                 blocks.push(format!("USER:\n{}", text.trim()));
             }
             EntryKind::Assistant { harness, text, .. }
@@ -20429,9 +20591,9 @@ fn export_transcript_markdown(
     );
     for entry in entries {
         match entry {
-            EntryKind::User { text } => {
+            EntryKind::User { text, expanded } => {
                 out.push_str("## User\n\n");
-                out.push_str(text.trim());
+                out.push_str(expanded.as_deref().unwrap_or(text).trim());
                 out.push_str("\n\n");
             }
             EntryKind::Assistant {
@@ -20481,7 +20643,20 @@ fn build_compacted_context(
     let mut bullets = Vec::new();
     for entry in entries {
         match entry {
-            EntryKind::User { text } | EntryKind::ReplayedUser { text, .. } => {
+            EntryKind::User { text, expanded } => {
+                let body = expanded.as_deref().unwrap_or(text);
+                turns += 1;
+                before_chars += body.len();
+                let one_line: String = body
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(240)
+                    .collect();
+                bullets.push(format!("- USER: {one_line}"));
+            }
+            EntryKind::ReplayedUser { text, .. } => {
                 turns += 1;
                 before_chars += text.len();
                 let one_line: String = text
@@ -20646,7 +20821,7 @@ fn build_tree_rows_from(entries: &[EntryKind], branches: &[SavedBranch]) -> Vec<
     let mut rows = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
         match entry {
-            EntryKind::User { text } => rows.push(TreeRow::Turn {
+            EntryKind::User { text, .. } => rows.push(TreeRow::Turn {
                 entry_idx: idx,
                 kind: TreeRowKind::User,
                 role: "you".into(),
@@ -20727,7 +20902,7 @@ fn build_tree_rows_from(entries: &[EntryKind], branches: &[SavedBranch]) -> Vec<
             .entries
             .iter()
             .find_map(|entry| match entry {
-                EntryKind::User { text } | EntryKind::ReplayedUser { text, .. } => {
+                EntryKind::User { text, .. } | EntryKind::ReplayedUser { text, .. } => {
                     Some(tree_preview(text, 72))
                 }
                 _ => None,
@@ -20871,7 +21046,7 @@ fn checkpoint_label_for_prompt(prompt: &str) -> String {
 /// Newest live user entry whose stored label equals `label`.
 fn prompt_entry_for_label(entries: &[EntryKind], label: &str) -> Option<usize> {
     entries.iter().rposition(|entry| match entry {
-        EntryKind::User { text } => checkpoint_label_for_prompt(text) == label,
+        EntryKind::User { text, .. } => checkpoint_label_for_prompt(text) == label,
         _ => false,
     })
 }
@@ -20898,6 +21073,7 @@ mod rewind_label_tests {
     fn user(text: &str) -> EntryKind {
         EntryKind::User {
             text: text.to_string(),
+            expanded: None,
         }
     }
 

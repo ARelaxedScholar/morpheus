@@ -521,7 +521,10 @@ mod tests {
             let mut rendered = Vec::new();
             render_entry(
                 &mut rendered,
-                &EntryKind::User { text: text.into() },
+                &EntryKind::User {
+                    text: text.into(),
+                    expanded: None,
+                },
                 &p,
                 false,
                 HistoryViewMode::Full,
@@ -691,6 +694,7 @@ mod tests {
             &mut user,
             &crate::tui::EntryKind::User {
                 text: "echo hi\n  indented".into(),
+                expanded: None,
             },
             &p,
             false,
