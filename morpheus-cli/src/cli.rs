@@ -121,6 +121,24 @@ pub enum Command {
         action: Option<PlanCmd>,
     },
 
+    /// List, inspect, and resume durable runs (`--json` for agents).
+    Runs {
+        #[command(subcommand)]
+        action: Option<RunsCmd>,
+    },
+
+    /// List, inspect, and retry plan tasks (`--json` for agents).
+    Tasks {
+        #[command(subcommand)]
+        action: Option<TasksCmd>,
+    },
+
+    /// List and inspect stored artifacts: receipt handles, Marks, and step outputs.
+    Artifacts {
+        #[command(subcommand)]
+        action: Option<ArtifactsCmd>,
+    },
+
     /// Build and seal a mid-thread HandoffPacket.
     Swap(SwapArgs),
 
@@ -502,6 +520,10 @@ pub struct RunArgs {
     #[arg(long, hide = true)]
     pub relax_unenforced_axes: bool,
 
+    /// Internal dispatch metadata, never forwarded to the harness.
+    #[arg(long, hide = true)]
+    pub session_lineage: Option<String>,
+
     /// Gate and preview without spawning a harness.
     #[arg(long)]
     pub dry_run: bool,
@@ -729,5 +751,65 @@ pub enum SessionsCmd {
         /// Maximum recent messages to include.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RunsCmd {
+    /// List durable runs under this profile.
+    List,
+    /// Inspect one durable run and its step attempts.
+    Inspect {
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Resume the newest resumable run, or the one named by ID.
+    Resume {
+        /// Run id. Omit to resume the newest resumable run for this workspace.
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TasksCmd {
+    /// List tasks across durable runs (or for a single `--run`).
+    List {
+        /// Restrict listing to one durable run id.
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
+    },
+    /// Inspect one task's definition, attempts, and completed output.
+    Inspect {
+        /// Task id (`<step_id>` or `<run_id>:<step_id>`).
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Durable run id when `<step_id>` is not qualified.
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
+    },
+    /// Reset a task (and its transitive dependents) and resume its run.
+    Retry {
+        /// Task id (`<step_id>` or `<run_id>:<step_id>`).
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Durable run id when `<step_id>` is not qualified.
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ArtifactsCmd {
+    /// List durable artifacts (receipt handles, verified Marks, step outputs).
+    List {
+        /// Filter by kind: handle, mark, or step_output.
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+    },
+    /// Inspect one artifact by handle, mark hash, or `<run_id>:<step_id>`.
+    Inspect {
+        #[arg(value_name = "ID")]
+        id: String,
     },
 }

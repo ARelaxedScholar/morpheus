@@ -18,6 +18,7 @@ use crate::barricade::{self, ReviewerFinding, ReviewerVerdict};
 use crate::diagnostics::error_class;
 use crate::error::{Result, RuntimeError};
 use crate::tools::InProcessDispatchResult;
+use morpheus_core::RefusalReason;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of steps in one plan.
@@ -100,6 +101,61 @@ pub struct PlanStep {
     pub repairs: Option<String>,
 }
 
+/// JSON Schema for a native structured plan tool (`submit_plan`) or provider
+/// structured-output response format (Master Plan §4.2 / KI-3).
+pub fn plan_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["goal", "steps"],
+        "additionalProperties": false,
+        "properties": {
+            "goal": {
+                "type": "string",
+                "description": "Concise goal statement for the orchestrated plan."
+            },
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_PLAN_STEPS,
+                "items": {
+                    "type": "object",
+                    "required": ["id", "role", "task"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "id": { "type": "string" },
+                        "role": { "type": "string" },
+                        "task": { "type": "string" },
+                        "depends_on": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "read_only": { "type": "boolean" },
+                        "repair": { "type": "boolean" },
+                        "repairs": { "type": "string" },
+                        "timeout_ms": { "type": "integer", "minimum": 0 }
+                    }
+                }
+            },
+            "max_rounds": { "type": "integer", "minimum": 1 },
+            "max_parallel": { "type": "integer", "minimum": 1, "maximum": MAX_PLAN_PARALLEL },
+            "isolated_worktrees": { "type": "boolean" }
+        }
+    })
+}
+
+/// Deserialize and deterministically validate a structured plan payload coming
+/// from a native tool call or JSON-schema structured output (bypassing
+/// markdown/fence text extraction).
+pub fn parse_structured_plan_args(
+    args: &serde_json::Value,
+    has_role: impl Fn(&str) -> bool,
+) -> std::result::Result<TeamPlan, String> {
+    let plan: TeamPlan = serde_json::from_value(args.clone())
+        .map_err(|error| format!("structured plan does not match TeamPlan schema: {error}"))?;
+    validate_plan(&plan, has_role)?;
+    Ok(plan)
+}
+
 /// A strict orchestrator plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +168,10 @@ pub struct TeamPlan {
     /// Defaults to 4 and is clamped to `1..=MAX_PLAN_PARALLEL` at execution.
     #[serde(default = "default_max_parallel")]
     pub max_parallel: usize,
+    /// Opt-in Stage 2 worktree isolation for parallel writer waves. Defaults
+    /// to false (sequential writers) per AGENTS.md until measured.
+    #[serde(default)]
+    pub isolated_worktrees: bool,
 }
 
 fn default_max_rounds() -> u8 {
@@ -253,6 +313,34 @@ pub trait PlanRunner: Clone + Send {
     fn supports_step_read_only(&self) -> bool {
         self.supports_read_only()
     }
+
+    /// Stage 2 worktree isolation: whether this runner can give each parallel
+    /// writer step its own isolated git worktree and integrate results
+    /// deterministically with conflict detection. Defaults to false so writer
+    /// waves serialize unless explicitly opted in and supported.
+    fn supports_worktree_isolation(&self) -> bool {
+        false
+    }
+
+    /// Prepare an isolated worktree for `step_id` and return a cloned runner
+    /// bound to that worktree plus its opaque worktree identifier.
+    fn with_worktree(&self, _step_id: &str) -> std::result::Result<(Self, Option<String>), String> {
+        Ok((self.clone(), None))
+    }
+
+    /// Integrate a completed step's worktree back into the base workspace.
+    /// Returning `Err(detail)` signals a merge/overlap conflict and stops the
+    /// plan while preserving the worktree for inspection or rollback.
+    fn integrate_worktree(
+        &mut self,
+        _step_id: &str,
+        _worktree_id: &str,
+    ) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    /// Clean up an unused or failed step worktree.
+    fn discard_worktree(&mut self, _step_id: &str, _worktree_id: &str) {}
 
     /// Mark a runner clone for a read-only wave. A no-op by default; a runner
     /// that reports `supports_read_only` must make the flag effective.
@@ -722,105 +810,15 @@ fn strip_dispatch_framing(text: &str) -> &str {
     text
 }
 
-#[derive(Deserialize)]
-struct RawReviewerVerdict {
-    verdict: String,
-    #[serde(default)]
-    findings: Vec<ReviewerFinding>,
-}
-
-fn verdict_from_value(value: serde_json::Value) -> Option<ReviewerVerdict> {
-    if !value
-        .get("verdict")
-        .is_some_and(|verdict| verdict.is_string())
-    {
-        return None;
-    }
-    let raw: RawReviewerVerdict = serde_json::from_value(value).ok()?;
-    matches!(raw.verdict.as_str(), "PASS" | "NEEDS_FIX").then_some(ReviewerVerdict {
-        verdict: raw.verdict,
-        findings: raw.findings,
-    })
-}
-
-fn parse_verdict_json(raw: &str) -> Option<ReviewerVerdict> {
-    verdict_from_value(barricade::parse_structured(raw)?)
-}
-
-/// Scan prose for every JSON object carrying an accepted string verdict.
-fn scan_verdict_objects(text: &str) -> Vec<ReviewerVerdict> {
-    let mut verdicts = Vec::new();
-    let mut offset = 0;
-    while offset < text.len() {
-        let rest = &text[offset..];
-        let Some(relative) = rest.find('{') else {
-            break;
-        };
-        let start = offset + relative;
-        let mut stream =
-            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
-        match stream.next() {
-            Some(Ok(value)) => {
-                if let Some(verdict) = verdict_from_value(value) {
-                    verdicts.push(verdict);
-                }
-                let consumed = stream.byte_offset();
-                offset = if consumed > 0 {
-                    start + consumed
-                } else {
-                    start + 1
-                };
-            }
-            _ => offset = start + 1,
-        }
-    }
-    verdicts
-}
-
-fn verdict_key(verdict: &ReviewerVerdict) -> (String, String) {
-    (
-        verdict.verdict.clone(),
-        serde_json::to_string(&verdict.findings).unwrap_or_default(),
-    )
-}
-
 /// Parse a reviewer output from real dispatch framing.
 ///
-/// The whole framing-stripped text wins when it is exactly one verdict object.
-/// Otherwise every ```json fence object and every brace-scanned object with a
-/// string verdict is collected. Zero distinct candidates means no verdict;
-/// more than one distinct candidate is an explicit ambiguity error. Only
-/// `PASS` and `NEEDS_FIX` are accepted, and findings may be absent.
+/// The extraction itself lives in `barricade::extract_reviewer_verdict`, so the
+/// parent and the child barricade always agree on what one valid verdict is:
+/// bare JSON, one fenced object, or a single unambiguous object surrounded by
+/// prose. Zero candidates means no verdict; conflicting candidates are an
+/// explicit ambiguity error.
 fn parse_reviewer_verdict(output: &str) -> std::result::Result<Option<ReviewerVerdict>, String> {
-    let text = strip_dispatch_framing(output);
-    if let Some(verdict) = parse_verdict_json(text) {
-        return Ok(Some(verdict));
-    }
-
-    let mut candidates = Vec::new();
-    for block in fenced_blocks(text) {
-        if block.info.eq_ignore_ascii_case("json") {
-            if let Some(verdict) = parse_verdict_json(block.body.trim()) {
-                candidates.push(verdict);
-            }
-        }
-    }
-    candidates.extend(scan_verdict_objects(text));
-
-    let mut seen: Vec<(String, String)> = Vec::new();
-    let mut distinct: Vec<ReviewerVerdict> = Vec::new();
-    for candidate in candidates {
-        let key = verdict_key(&candidate);
-        if !seen.contains(&key) {
-            seen.push(key);
-            distinct.push(candidate);
-        }
-    }
-    match distinct.len() {
-        0 => Ok(None),
-        1 => Ok(distinct.pop()),
-        _ => Err("ambiguous reviewer verdict".to_string()),
-    }
+    barricade::extract_reviewer_verdict(strip_dispatch_framing(output))
 }
 
 /// Truncate `text` to at most `max_bytes`, on a char boundary, with `marker`.
@@ -982,13 +980,186 @@ pub fn verdict_repair_suffix(attempt: u8) -> String {
     )
 }
 
-/// Append the verdict-repair suffix without exceeding the task cap. The base
-/// task is truncated first, so the instructions always survive.
-fn reviewer_task_with_repair(base: &str, attempt: u8) -> String {
-    let suffix = format!("\n\n{}", verdict_repair_suffix(attempt));
+/// Append the verdict-repair suffix, plus the exact refusal the previous reply
+/// earned, without exceeding the task cap. The base task is truncated first, so
+/// the instructions always survive.
+fn reviewer_task_with_repair(base: &str, attempt: u8, refusal: Option<&str>) -> String {
+    let mut suffix = String::new();
+    if let Some(refusal) = refusal {
+        suffix.push_str("\n\n[REVIEWER BARRICADE REFUSAL]\n");
+        suffix.push_str(
+            "Your previous reply was refused because it did not contain exactly one valid \
+             structured verdict. Reason: ",
+        );
+        suffix.push_str(refusal);
+        suffix.push('\n');
+    }
+    suffix.push_str("\n\n");
+    suffix.push_str(&verdict_repair_suffix(attempt));
     let base_budget = MAX_PLAN_TASK_BYTES.saturating_sub(suffix.len());
     let base = truncate_text(base, base_budget, TASK_TRUNCATION_MARKER);
     format!("{base}{suffix}")
+}
+
+/// Detail strings the artifact edge attaches to a barricade refusal. These are
+/// the typed refusal code and the human detail, kept as markers so a
+/// subprocess's JSON envelope is recognized without depending on its layout.
+const BARRICADE_REFUSAL_MARKERS: [&str; 5] = [
+    "malformed_barricade_artifact",
+    "MalformedBarricadeArtifact",
+    "artifact contains raw prose outside JSON",
+    "artifact does not satisfy schema",
+    "artifact is not valid JSON",
+];
+
+/// True when a dispatched reviewer result is a barricade/verdict-format
+/// refusal rather than a transport failure. Timeouts, cancellation and crashes
+/// are real failures and are never recoverable this way.
+fn is_barricade_refusal_result(result: &InProcessDispatchResult) -> bool {
+    if !result.is_error {
+        return false;
+    }
+    if matches!(result.status.as_str(), "cancelled" | "timed_out") {
+        return false;
+    }
+    // The status alone is not enough: a child can also be refused for a
+    // non-artifact reason (for example a toolset grant). Only the typed
+    // barricade markers make a refusal recoverable by re-asking for a verdict.
+    BARRICADE_REFUSAL_MARKERS
+        .iter()
+        .any(|marker| result.output.contains(marker))
+}
+
+fn is_barricade_error(error: &RuntimeError) -> bool {
+    error.refusal_reason() == Some(RefusalReason::MalformedBarricadeArtifact)
+        || matches!(error, RuntimeError::MalformedBarricadeArtifact(_))
+}
+
+/// Turn an in-process barricade refusal into the same shape a child process
+/// reports, so both dispatch transports share one repair path.
+fn refused_dispatch_result(error: RuntimeError) -> InProcessDispatchResult {
+    InProcessDispatchResult {
+        status: "refused".to_string(),
+        output: error.to_string(),
+        is_error: true,
+    }
+}
+
+/// Bounded refusal evidence for the repair task and the stopped reason.
+fn barricade_refusal_detail(result: &InProcessDispatchResult) -> Option<String> {
+    if !is_barricade_refusal_result(result) {
+        return None;
+    }
+    let cleaned = strip_dispatch_framing(&result.output).trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    // A subprocess refusal envelope carries the typed code and detail.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(cleaned) {
+        if let Some(detail) = value.get("detail").and_then(|detail| detail.as_str()) {
+            let reason = value
+                .get("reason")
+                .and_then(|reason| reason.as_str())
+                .unwrap_or("malformed_barricade_artifact");
+            return Some(format!(
+                "{reason}: {}",
+                truncate_text(detail, 768, "[truncated]")
+            ));
+        }
+    }
+    Some(truncate_text(cleaned, 1024, "[truncated]"))
+}
+
+fn real_failure_reason(step: &PlanStep, result: &InProcessDispatchResult) -> String {
+    if result.status == "cancelled" {
+        "cancelled".to_string()
+    } else {
+        format!("step {:?} failed with status {:?}", step.id, result.status)
+    }
+}
+
+fn verdict_failure_reason(
+    parsed: &std::result::Result<Option<ReviewerVerdict>, String>,
+    result: &InProcessDispatchResult,
+) -> String {
+    if let Some(detail) = barricade_refusal_detail(result) {
+        return detail;
+    }
+    match parsed {
+        Ok(None) => "reviewer verdict unparseable".to_string(),
+        Err(reason) => reason.clone(),
+        Ok(Some(_)) => "reviewer verdict parse error".to_string(),
+    }
+}
+
+/// Dispatch one plan step, enforcing read-only for a sequential reader on a
+/// clone. Shared by the initial dispatch and every verdict-repair retry so a
+/// read-only reviewer never gains write access during a repair.
+fn dispatch_plan_step<R: PlanRunner>(
+    runner: &mut R,
+    step: &PlanStep,
+    task: &str,
+    timeout_ms: u64,
+) -> Result<InProcessDispatchResult> {
+    if is_read_only(step) && runner.supports_step_read_only() {
+        let mut reader = runner.clone();
+        reader.set_read_only(true);
+        reader.dispatch_step(step, task, timeout_ms)
+    } else {
+        runner.dispatch_step(step, task, timeout_ms)
+    }
+}
+
+/// Re-dispatch a reviewer whose reply the barricade refused, up to
+/// [`MAX_VERDICT_REPAIRS`] times. No write ever happens here: only the same
+/// reviewer is asked to restate its verdict. Returns the first parsed verdict,
+/// or a stop reason once the budget is exhausted or a non-barricade failure is
+/// observed.
+fn recover_reviewer_verdict<R: PlanRunner>(
+    plan: &TeamPlan,
+    index: usize,
+    runner: &mut R,
+    timeout_ms: u64,
+    outcome: &mut PlanOutcome,
+    base_task: &str,
+    mut result: InProcessDispatchResult,
+) -> std::result::Result<ReviewerVerdict, String> {
+    let step = &plan.steps[index];
+    let mut verdict_repairs = 0u8;
+    loop {
+        if result.is_error && !is_barricade_refusal_result(&result) {
+            return Err(real_failure_reason(step, &result));
+        }
+        let parsed = parse_reviewer_verdict(&result.output);
+        match parsed {
+            Ok(Some(verdict)) => return Ok(verdict),
+            other => {
+                let reason = verdict_failure_reason(&other, &result);
+                if verdict_repairs >= MAX_VERDICT_REPAIRS {
+                    return Err(reason);
+                }
+                let attempt = verdict_repairs.saturating_add(1);
+                let repair_task = reviewer_task_with_repair(base_task, attempt, Some(&reason));
+                if runner.is_cancelled() {
+                    return Err("cancelled".to_string());
+                }
+                let review_timeout = step_timeout_ms(step, timeout_ms);
+                result = match dispatch_plan_step(runner, step, &repair_task, review_timeout) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if is_barricade_error(&error) {
+                            refused_dispatch_result(error)
+                        } else {
+                            return Err(format!("dispatch {:?} failed: {error}", step.id));
+                        }
+                    }
+                };
+                verdict_repairs = attempt;
+                outcome.repairs = outcome.repairs.saturating_add(1);
+                outcome.steps.push(step_outcome(step, &result));
+            }
+        }
+    }
 }
 
 /// Execute a plan in dependency waves.
@@ -1034,6 +1205,32 @@ pub fn execute_plan<R: PlanRunner>(
         // child physically unable to write. External targets serialize.
         if all_readers && max_parallel > 1 && wave.len() > 1 && runner.supports_read_only() {
             if !execute_parallel_wave(plan, &wave, runner, timeout_ms, max_parallel, &mut outcome) {
+                break;
+            }
+            continue;
+        }
+        // Stage 2 opt-in parallel writers: only when explicitly requested on
+        // the plan, every step in the wave is a non-reviewer writer, and the
+        // runner guarantees isolated git worktrees + explicit conflict-checked
+        // integration.
+        let all_writers = !wave.is_empty()
+            && wave.iter().all(|&index| {
+                plan.steps[index].role != "reviewer" && !is_read_only(&plan.steps[index])
+            });
+        if plan.isolated_worktrees
+            && all_writers
+            && max_parallel > 1
+            && wave.len() > 1
+            && runner.supports_worktree_isolation()
+        {
+            if !execute_parallel_worktree_wave(
+                plan,
+                &wave,
+                runner,
+                timeout_ms,
+                max_parallel,
+                &mut outcome,
+            ) {
                 break;
             }
             continue;
@@ -1110,6 +1307,11 @@ fn execute_sequential_step<R: PlanRunner>(
         return false;
     }
     if let Some(completed) = runner.completed_step_outcome(step) {
+        if step.role == "reviewer" {
+            if let Ok(Some(verdict)) = parse_reviewer_verdict(&completed.output) {
+                outcome.verdict = Some(verdict);
+            }
+        }
         outcome.steps.push(completed);
         return true;
     }
@@ -1135,16 +1337,47 @@ fn execute_sequential_step<R: PlanRunner>(
             is_read_only(step)
         ),
     );
-    let result = if is_read_only(step) && runner.supports_step_read_only() {
-        let mut reader = runner.clone();
-        reader.set_read_only(true);
-        reader.dispatch_step(step, &initial_task, step_timeout)
-    } else {
-        runner.dispatch_step(step, &initial_task, step_timeout)
-    };
-    let result = match result {
+    let result = match dispatch_plan_step(runner, step, &initial_task, step_timeout) {
         Ok(result) => result,
         Err(error) => {
+            // A reviewer whose reply the barricade refuses is a recoverable
+            // verdict-format failure, not a transport failure. Route it into
+            // the bounded repair loop instead of failing the whole plan.
+            if step.role == "reviewer" && is_barricade_error(&error) {
+                let result = refused_dispatch_result(error);
+                crate::diagnostics::record(
+                    crate::diagnostics::DiagnosticEventKind::WorkerFinish,
+                    Some("plan"),
+                    format!(
+                        "step {:?} role={} status={} error={}",
+                        step.id, step.role, result.status, result.is_error
+                    ),
+                );
+                outcome.steps.push(step_outcome(step, &result));
+                if can_repair(step) {
+                    return execute_reviewer_repairs(
+                        plan,
+                        index,
+                        runner,
+                        timeout_ms,
+                        max_rounds,
+                        outcome,
+                        initial_task,
+                        result,
+                    );
+                }
+                let stop_reason = no_repair_stop_reason(step);
+                return execute_no_repair_reviewer(
+                    plan,
+                    index,
+                    runner,
+                    timeout_ms,
+                    outcome,
+                    &initial_task,
+                    result,
+                    stop_reason,
+                );
+            }
             crate::diagnostics::record_error(
                 error_class(&error),
                 Some("plan"),
@@ -1162,13 +1395,39 @@ fn execute_sequential_step<R: PlanRunner>(
             step.id, step.role, result.status, result.is_error
         ),
     );
+    if result.is_error && step.role == "reviewer" && is_barricade_refusal_result(&result) {
+        // A barricade refusal is a format failure, not the reviewer's final
+        // word. Record the attempt (evidence) but route into the bounded
+        // verdict-repair loop; only an exhausted budget or a real transport
+        // failure may stop the plan.
+        outcome.steps.push(step_outcome(step, &result));
+        if can_repair(step) {
+            return execute_reviewer_repairs(
+                plan,
+                index,
+                runner,
+                timeout_ms,
+                max_rounds,
+                outcome,
+                initial_task,
+                result,
+            );
+        }
+        let stop_reason = no_repair_stop_reason(step);
+        return execute_no_repair_reviewer(
+            plan,
+            index,
+            runner,
+            timeout_ms,
+            outcome,
+            &initial_task,
+            result,
+            stop_reason,
+        );
+    }
     outcome.steps.push(step_outcome(step, &result));
     if result.is_error {
-        outcome.stopped = Some(if result.status == "cancelled" {
-            "cancelled".to_string()
-        } else {
-            format!("step {:?} failed with status {:?}", step.id, result.status)
-        });
+        outcome.stopped = Some(real_failure_reason(step, &result));
         return false;
     }
     if step.role != "reviewer" {
@@ -1178,18 +1437,17 @@ fn execute_sequential_step<R: PlanRunner>(
         return true;
     }
     if !can_repair(step) {
-        let reason = if is_read_only(step) {
-            READ_ONLY_REPAIR_STOP
-        } else {
-            "reviewer requested repair but repair is disabled"
-        };
-        let done = record_no_repair_verdict(&result.output, outcome, reason);
-        if done {
-            if let Some(completed) = outcome.steps.last().cloned() {
-                runner.record_step_completed(step, &completed);
-            }
-        }
-        return done;
+        let stop_reason = no_repair_stop_reason(step);
+        return execute_no_repair_reviewer(
+            plan,
+            index,
+            runner,
+            timeout_ms,
+            outcome,
+            &initial_task,
+            result,
+            stop_reason,
+        );
     }
     execute_reviewer_repairs(
         plan,
@@ -1203,22 +1461,42 @@ fn execute_sequential_step<R: PlanRunner>(
     )
 }
 
-/// Record a reviewer verdict without any repair. Returns false when the plan
-/// must stop; a NEEDS_FIX verdict stops it because the reviewer cannot write.
-fn record_no_repair_verdict(output: &str, outcome: &mut PlanOutcome, stop_reason: &str) -> bool {
-    match parse_reviewer_verdict(output) {
-        Ok(Some(verdict)) => {
+fn no_repair_stop_reason(step: &PlanStep) -> &'static str {
+    if is_read_only(step) {
+        READ_ONLY_REPAIR_STOP
+    } else {
+        "reviewer requested repair but repair is disabled"
+    }
+}
+
+/// Run a reviewer that may not repair. Verdict-format repairs are still
+/// allowed: re-asking a read-only reviewer to restate its verdict writes
+/// nothing. A NEEDS_FIX verdict stops the plan because the reviewer cannot
+/// write.
+#[allow(clippy::too_many_arguments)]
+fn execute_no_repair_reviewer<R: PlanRunner>(
+    plan: &TeamPlan,
+    index: usize,
+    runner: &mut R,
+    timeout_ms: u64,
+    outcome: &mut PlanOutcome,
+    base_task: &str,
+    result: InProcessDispatchResult,
+    stop_reason: &str,
+) -> bool {
+    let step = &plan.steps[index];
+    match recover_reviewer_verdict(plan, index, runner, timeout_ms, outcome, base_task, result) {
+        Ok(verdict) => {
             let needs_fix = verdict.verdict == "NEEDS_FIX";
             outcome.verdict = Some(verdict);
             if needs_fix {
                 outcome.stopped = Some(stop_reason.to_string());
                 return false;
             }
+            if let Some(completed) = outcome.steps.last().cloned() {
+                runner.record_step_completed(step, &completed);
+            }
             true
-        }
-        Ok(None) => {
-            outcome.stopped = Some("reviewer verdict unparseable".to_string());
-            false
         }
         Err(reason) => {
             outcome.stopped = Some(reason);
@@ -1228,7 +1506,9 @@ fn record_no_repair_verdict(output: &str, outcome: &mut PlanOutcome, stop_reason
 }
 
 /// Run a repair-capable reviewer: verdict-format repairs and NEEDS_FIX repair
-/// loops, unchanged from the strict sequential executor.
+/// loops. A barricade refusal from any reviewer dispatch entering this loop is
+/// treated as a format failure and consumes the bounded verdict-repair budget;
+/// a timeout, cancellation or crash stops immediately.
 #[allow(clippy::too_many_arguments)]
 fn execute_reviewer_repairs<R: PlanRunner>(
     plan: &TeamPlan,
@@ -1250,54 +1530,43 @@ fn execute_reviewer_repairs<R: PlanRunner>(
     let mut verdict_repairs = 0u8;
 
     loop {
-        let verdict = match parse_reviewer_verdict(&result.output) {
+        if result.is_error && !is_barricade_refusal_result(&result) {
+            outcome.stopped = Some(real_failure_reason(step, &result));
+            return false;
+        }
+        let parsed = parse_reviewer_verdict(&result.output);
+        let verdict = match parsed {
             Ok(Some(verdict)) => verdict,
             other => {
-                let reason = match other {
-                    Ok(None) => "reviewer verdict unparseable".to_string(),
-                    Err(reason) => reason,
-                    Ok(Some(_)) => {
-                        // Defensive: a successful parse cannot land here,
-                        // but stop gracefully instead of panicking.
-                        outcome.stopped = Some("reviewer verdict parse error".to_string());
-                        return false;
-                    }
-                };
+                let reason = verdict_failure_reason(&other, &result);
                 if verdict_repairs >= MAX_VERDICT_REPAIRS {
                     outcome.stopped = Some(reason);
                     return false;
                 }
                 let attempt = verdict_repairs.saturating_add(1);
-                let repair_task = reviewer_task_with_repair(&review_base, attempt);
+                let repair_task = reviewer_task_with_repair(&review_base, attempt, Some(&reason));
                 if runner.is_cancelled() {
                     outcome.stopped = Some("cancelled".to_string());
                     return false;
                 }
                 let review_timeout = step_timeout_ms(step, timeout_ms);
-                result = match runner.dispatch_step(step, &repair_task, review_timeout) {
+                result = match dispatch_plan_step(runner, step, &repair_task, review_timeout) {
                     Ok(result) => result,
                     Err(error) => {
-                        outcome.stopped = Some(format!("dispatch {:?} failed: {error}", step.id));
-                        return false;
+                        if is_barricade_error(&error) {
+                            refused_dispatch_result(error)
+                        } else {
+                            outcome.stopped =
+                                Some(format!("dispatch {:?} failed: {error}", step.id));
+                            return false;
+                        }
                     }
                 };
                 verdict_repairs = attempt;
                 outcome.repairs = outcome.repairs.saturating_add(1);
-                outcome.steps.push(StepOutcome {
-                    id: step.id.clone(),
-                    role: "reviewer".to_string(),
-                    status: result.status.clone(),
-                    output: result.output.clone(),
-                    is_error: result.is_error,
-                });
-                if result.is_error {
-                    outcome.stopped = Some(if result.status == "cancelled" {
-                        "cancelled".to_string()
-                    } else {
-                        format!("step {:?} failed with status {:?}", step.id, result.status)
-                    });
-                    return false;
-                }
+                outcome.steps.push(step_outcome(step, &result));
+                // The next iteration decides whether this attempt is a format
+                // failure (repair again), a real failure (stop), or a verdict.
                 continue;
             }
         };
@@ -1369,29 +1638,166 @@ fn execute_reviewer_repairs<R: PlanRunner>(
             return false;
         }
         let review_timeout = step_timeout_ms(step, timeout_ms);
-        result = match runner.dispatch_step(step, &review_task, review_timeout) {
+        result = match dispatch_plan_step(runner, step, &review_task, review_timeout) {
             Ok(result) => result,
             Err(error) => {
-                outcome.stopped = Some(format!("dispatch {:?} failed: {error}", step.id));
-                return false;
+                if is_barricade_error(&error) {
+                    refused_dispatch_result(error)
+                } else {
+                    outcome.stopped = Some(format!("dispatch {:?} failed: {error}", step.id));
+                    return false;
+                }
             }
         };
-        outcome.steps.push(StepOutcome {
-            id: step.id.clone(),
-            role: "reviewer".to_string(),
-            status: result.status.clone(),
-            output: result.output.clone(),
-            is_error: result.is_error,
-        });
-        if result.is_error {
-            outcome.stopped = Some(if result.status == "cancelled" {
-                "cancelled".to_string()
-            } else {
-                format!("step {:?} failed with status {:?}", step.id, result.status)
-            });
-            return false;
+        outcome.steps.push(step_outcome(step, &result));
+        // The loop top decodes this attempt: a barricade refusal consumes a
+        // verdict repair, a real failure stops, and a verdict continues the
+        // normal NEEDS_FIX/PASS decision.
+    }
+}
+
+/// Run a wave of non-reviewer writer steps concurrently in isolated worktrees,
+/// then integrate their changes sequentially with conflict detection.
+fn execute_parallel_worktree_wave<R: PlanRunner>(
+    plan: &TeamPlan,
+    wave: &[usize],
+    runner: &mut R,
+    timeout_ms: u64,
+    max_parallel: usize,
+    outcome: &mut PlanOutcome,
+) -> bool {
+    let mut pending: Vec<(usize, String, u64, R, Option<String>)> = Vec::new();
+    for &index in wave {
+        let step = &plan.steps[index];
+        if let Some(completed) = runner.completed_step_outcome(step) {
+            outcome.steps.push(completed);
+            continue;
+        }
+        match runner.with_worktree(&step.id) {
+            Ok((isolated, wt_id)) => {
+                let task = truncate_plan_task(&step.task);
+                let timeout = step_timeout_ms(step, timeout_ms);
+                pending.push((index, task, timeout, isolated, wt_id));
+            }
+            Err(error) => {
+                for (prev_idx, _, _, _, prev_wt) in pending {
+                    if let Some(wt) = prev_wt {
+                        runner.discard_worktree(&plan.steps[prev_idx].id, &wt);
+                    }
+                }
+                outcome.stopped = Some(format!(
+                    "worktree setup failed for step {}: {error}",
+                    step.id
+                ));
+                return false;
+            }
         }
     }
+
+    if pending.is_empty() {
+        return true;
+    }
+
+    let mut results: Vec<(usize, StepOutcome, Option<String>)> = Vec::with_capacity(pending.len());
+    let mut had_error = false;
+    let mut cancelled = false;
+
+    for chunk in pending.chunks_mut(max_parallel.max(1)) {
+        if runner.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let batch: Vec<(usize, StepOutcome, Option<String>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for (index, task, timeout, isolated, wt_id) in chunk.iter_mut() {
+                let idx = *index;
+                let step = &plan.steps[idx];
+                let task_ref = task.as_str();
+                let step_timeout = *timeout;
+                let wt_clone = wt_id.clone();
+                handles.push(scope.spawn(move || {
+                    let out = match isolated.dispatch_step(step, task_ref, step_timeout) {
+                        Ok(result) => StepOutcome {
+                            id: step.id.clone(),
+                            role: step.role.clone(),
+                            status: result.status,
+                            output: result.output,
+                            is_error: result.is_error,
+                        },
+                        Err(error) => StepOutcome {
+                            id: step.id.clone(),
+                            role: step.role.clone(),
+                            status: "error".to_string(),
+                            output: error.to_string(),
+                            is_error: true,
+                        },
+                    };
+                    (idx, out, wt_clone)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("worktree worker thread"))
+                .collect()
+        });
+
+        for (idx, step_out, wt_id) in batch {
+            outcome.rounds = outcome.rounds.saturating_add(1);
+            if step_out.status == "cancelled" {
+                cancelled = true;
+            } else if step_out.is_error {
+                had_error = true;
+            }
+            results.push((idx, step_out, wt_id));
+        }
+        if cancelled || had_error {
+            break;
+        }
+    }
+
+    if cancelled || had_error {
+        for (idx, _, _, _, wt_id) in &pending {
+            if let Some(wt) = wt_id {
+                runner.discard_worktree(&plan.steps[*idx].id, wt);
+            }
+        }
+        for (_, step_out, _) in results {
+            outcome.steps.push(step_out);
+        }
+        outcome.stopped = Some(if cancelled {
+            "cancelled".to_string()
+        } else {
+            "parallel worktree step failed".to_string()
+        });
+        return false;
+    }
+
+    // Explicit deterministic integration stage in plan order.
+    let mut iter = results.into_iter();
+    while let Some((idx, step_out, wt_id)) = iter.next() {
+        let step = &plan.steps[idx];
+        if let Some(ref wt) = wt_id {
+            if let Err(conflict) = runner.integrate_worktree(&step.id, wt) {
+                // Preserve the conflicted worktree for inspection/rollback,
+                // and discard any remaining unintegrated sibling worktrees so
+                // they are never leaked on disk.
+                for (rem_idx, _, rem_wt) in iter {
+                    if let Some(rem_wt) = rem_wt {
+                        runner.discard_worktree(&plan.steps[rem_idx].id, &rem_wt);
+                    }
+                }
+                outcome.steps.push(step_out);
+                outcome.stopped = Some(format!(
+                    "worktree integration conflict in step {}: {conflict}",
+                    step.id
+                ));
+                return false;
+            }
+        }
+        runner.record_step_completed(step, &step_out);
+        outcome.steps.push(step_out);
+    }
+    true
 }
 
 /// Run a wave of read-only reviewers concurrently, at most `max_parallel` at a
@@ -1473,12 +1879,33 @@ fn execute_parallel_wave<R: PlanRunner>(
                     );
                     let completed = step_outcome(step, &result);
                     outcome.steps.push(completed.clone());
+                    if result.is_error && is_barricade_refusal_result(&result) {
+                        // A reader's barricade refusal is a verdict-format
+                        // failure. Retry the same read-only reader through the
+                        // bounded repair path; it still cannot write.
+                        let base = reviewer_task_for(plan, index, &step.task, outcome);
+                        let mut retry = runner.clone();
+                        retry.set_read_only(true);
+                        match recover_reviewer_verdict(
+                            plan, index, &mut retry, timeout_ms, outcome, &base, result,
+                        ) {
+                            Ok(verdict) => {
+                                if verdict.verdict == "PASS" {
+                                    if let Some(last) = outcome.steps.last().cloned() {
+                                        recorder.record_step_completed(step, &last);
+                                    }
+                                }
+                                if verdict.verdict == "NEEDS_FIX" || outcome.verdict.is_none() {
+                                    needs_fix |= verdict.verdict == "NEEDS_FIX";
+                                    outcome.verdict = Some(verdict);
+                                }
+                            }
+                            Err(reason) => stop_reason = Some(reason),
+                        }
+                        continue;
+                    }
                     if result.is_error {
-                        stop_reason = Some(if result.status == "cancelled" {
-                            "cancelled".to_string()
-                        } else {
-                            format!("step {:?} failed with status {:?}", step.id, result.status)
-                        });
+                        stop_reason = Some(real_failure_reason(step, &result));
                         continue;
                     }
                     match parse_reviewer_verdict(&result.output) {
@@ -1536,13 +1963,33 @@ fn is_failure_stop(reason: &str) -> bool {
         || reason.contains(" failed with status ")
 }
 
+/// True when the final recorded attempt for any step id failed.
+///
+/// A repaired reviewer keeps its refused attempt as evidence, so a plain
+/// `any(is_error)` would mark a plan failed after a successful verdict repair.
+/// Only the last attempt for each step id represents that step's outcome.
+pub fn plan_has_error(outcome: &PlanOutcome) -> bool {
+    let mut last_attempt: Vec<(&str, bool)> = Vec::new();
+    for step in &outcome.steps {
+        if let Some(entry) = last_attempt
+            .iter_mut()
+            .find(|(id, _)| *id == step.id.as_str())
+        {
+            entry.1 = step.is_error;
+        } else {
+            last_attempt.push((step.id.as_str(), step.is_error));
+        }
+    }
+    last_attempt.into_iter().any(|(_, is_error)| is_error)
+}
+
 /// Status precedence: failed, then blocked, then needs_fix, then pass.
 ///
 /// Public so the CLI can map one plan status to exit codes and tone without
 /// re-deriving the precedence (a stopped dispatch is `failed`, not merely
 /// `blocked`).
 pub fn plan_status(outcome: &PlanOutcome) -> &'static str {
-    let has_error = outcome.steps.iter().any(|step| step.is_error);
+    let has_error = plan_has_error(outcome);
     let failed_stop = outcome.stopped.as_deref().is_some_and(is_failure_stop);
     if has_error || failed_stop {
         return "failed";
@@ -1815,6 +2262,7 @@ mod tests {
             steps,
             max_rounds,
             max_parallel: DEFAULT_PLAN_MAX_PARALLEL,
+            isolated_worktrees: false,
         }
     }
 
@@ -1850,6 +2298,10 @@ mod tests {
 
     fn verdict_needs_fix() -> String {
         r#"{"verdict":"NEEDS_FIX","findings":[{"file":"src/lib.rs","line":3,"severity":"high","invariant":"bounded","repro":"cargo test"}]}"#.to_string()
+    }
+
+    fn parse_verdict_json(raw: &str) -> Option<ReviewerVerdict> {
+        barricade::extract_reviewer_verdict(raw).expect("valid verdict artifact")
     }
 
     /// Script entries must be cloneable so a parallel wave can clone the
@@ -2775,7 +3227,10 @@ mod tests {
     }
 
     #[test]
-    fn read_only_malformed_verdict_gets_no_format_repair() {
+    fn read_only_reviewer_repairs_verdict_format_without_writing() {
+        // A read-only reviewer may not repair code, but re-asking the same
+        // reader to restate its verdict writes nothing. That format repair is
+        // consistent with a repair-capable reviewer.
         let plan = plan(
             vec![
                 step("i1", "implementer", "build", &[]),
@@ -2786,11 +3241,31 @@ mod tests {
         let mut runner =
             FakeRunner::new(vec![ok("IMPL"), ok("prose verdict"), ok(&verdict_pass())]);
         let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(runner.calls.len(), 3, "one format repair for the reader");
+        assert_eq!(outcome.repairs, 1);
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
         assert_eq!(
-            runner.calls.len(),
-            2,
-            "read-only reviewers must not retry a verdict format"
+            outcome
+                .verdict
+                .as_ref()
+                .map(|verdict| verdict.verdict.as_str()),
+            Some("PASS")
         );
+        assert_eq!(
+            runner
+                .calls
+                .iter()
+                .filter(|(role, _)| role == "implementer")
+                .count(),
+            1,
+            "a read-only verdict repair must never re-run the implementer"
+        );
+
+        // The same reader still gives up after the bounded budget.
+        let mut runner = FakeRunner::new(vec![ok("IMPL"), ok("prose"), ok("prose"), ok("prose")]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(runner.calls.len(), 4);
+        assert_eq!(outcome.repairs, MAX_VERDICT_REPAIRS);
         assert_eq!(
             outcome.stopped.as_deref(),
             Some("reviewer verdict unparseable")
@@ -3840,6 +4315,54 @@ mod tests {
     }
 
     #[test]
+    fn a_real_reviewer_failure_is_not_retried_as_a_format_repair() {
+        for status in ["timed_out", "failed", "cancelled"] {
+            let plan = simple_plan();
+            let mut runner = FakeRunner::new(vec![
+                ok("impl"),
+                Ok(InProcessDispatchResult {
+                    status: status.to_string(),
+                    output: format!("[{status}]"),
+                    is_error: true,
+                }),
+            ]);
+            let outcome = execute_plan(&plan, &mut runner, 1_000);
+            assert_eq!(
+                runner.calls.len(),
+                2,
+                "{status} must not consume a verdict-repair attempt"
+            );
+            assert_eq!(outcome.repairs, 0);
+            let expected = if status == "cancelled" {
+                "cancelled".to_string()
+            } else {
+                format!("step \"s2\" failed with status \"{status}\"")
+            };
+            assert_eq!(outcome.stopped.as_deref(), Some(expected.as_str()));
+        }
+    }
+
+    #[test]
+    fn a_non_barricade_refusal_is_not_retried_as_a_format_repair() {
+        let plan = simple_plan();
+        let mut runner = FakeRunner::new(vec![
+            ok("impl"),
+            Ok(InProcessDispatchResult {
+                status: "refused".to_string(),
+                output: "refused toolset_not_granted: the reviewer may not write".to_string(),
+                is_error: true,
+            }),
+        ]);
+        let outcome = execute_plan(&plan, &mut runner, 1_000);
+        assert_eq!(runner.calls.len(), 2);
+        assert_eq!(outcome.repairs, 0);
+        assert_eq!(
+            outcome.stopped.as_deref(),
+            Some("step \"s2\" failed with status \"refused\"")
+        );
+    }
+
+    #[test]
     fn each_reviewer_gets_its_own_verdict_repair_budget() {
         let mut plan = plan(
             vec![
@@ -4192,5 +4715,140 @@ mod tests {
             }
             other => panic!("protocol prompt example did not parse: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_structured_plan_args_validates_schema_and_dag() {
+        let schema = plan_tool_schema();
+        assert_eq!(schema["type"], "object");
+        assert!(schema["properties"]["steps"].is_object());
+
+        let valid = serde_json::json!({
+            "goal": "ship structured plan",
+            "steps": [
+                {"id": "s1", "role": "implementer", "task": "edit code"},
+                {"id": "s2", "role": "reviewer", "task": "review code", "depends_on": ["s1"]}
+            ]
+        });
+        let parsed =
+            parse_structured_plan_args(&valid, |r| matches!(r, "implementer" | "reviewer"))
+                .expect("valid structured plan");
+        assert_eq!(parsed.steps.len(), 2);
+        assert!(!parsed.isolated_worktrees);
+
+        let cyclic = serde_json::json!({
+            "goal": "cycle",
+            "steps": [
+                {"id": "s1", "role": "implementer", "task": "a", "depends_on": ["s2"]},
+                {"id": "s2", "role": "implementer", "task": "b", "depends_on": ["s1"]}
+            ]
+        });
+        let err = parse_structured_plan_args(&cyclic, |_| true).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+    }
+
+    #[test]
+    fn isolated_worktrees_run_parallel_writers_and_detect_integration_conflicts() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct WorktreeTestRunner {
+            fail_integrate_on: Option<String>,
+            integrated: Arc<Mutex<Vec<(String, String)>>>,
+            active: Arc<Mutex<usize>>,
+            max_active: Arc<Mutex<usize>>,
+        }
+
+        impl PlanRunner for WorktreeTestRunner {
+            fn dispatch(
+                &mut self,
+                _role: &str,
+                _task: &str,
+                _timeout_ms: u64,
+            ) -> Result<InProcessDispatchResult> {
+                {
+                    let mut cur = self.active.lock().unwrap();
+                    *cur += 1;
+                    let mut peak = self.max_active.lock().unwrap();
+                    *peak = (*peak).max(*cur);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                {
+                    let mut cur = self.active.lock().unwrap();
+                    *cur -= 1;
+                }
+                ok("implemented in worktree")
+            }
+
+            fn supports_worktree_isolation(&self) -> bool {
+                true
+            }
+
+            fn with_worktree(
+                &self,
+                step_id: &str,
+            ) -> std::result::Result<(Self, Option<String>), String> {
+                Ok((self.clone(), Some(format!("wt-{step_id}"))))
+            }
+
+            fn integrate_worktree(
+                &mut self,
+                step_id: &str,
+                worktree_id: &str,
+            ) -> std::result::Result<(), String> {
+                if self.fail_integrate_on.as_deref() == Some(step_id) {
+                    return Err("overlapping edit in src/lib.rs".into());
+                }
+                self.integrated
+                    .lock()
+                    .unwrap()
+                    .push((step_id.to_string(), worktree_id.to_string()));
+                Ok(())
+            }
+        }
+
+        let mut p = plan(
+            vec![
+                step("w1", "implementer", "edit module A", &[]),
+                step("w2", "implementer", "edit module B", &[]),
+            ],
+            1,
+        );
+        p.isolated_worktrees = true;
+
+        // Happy path: both writers execute concurrently and integrate in plan order.
+        let mut runner = WorktreeTestRunner {
+            fail_integrate_on: None,
+            integrated: Arc::new(Mutex::new(Vec::new())),
+            active: Arc::new(Mutex::new(0)),
+            max_active: Arc::new(Mutex::new(0)),
+        };
+        let outcome = execute_plan(&p, &mut runner, 0);
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+        assert_eq!(*runner.max_active.lock().unwrap(), 2);
+        assert_eq!(
+            *runner.integrated.lock().unwrap(),
+            vec![
+                ("w1".to_string(), "wt-w1".to_string()),
+                ("w2".to_string(), "wt-w2".to_string())
+            ]
+        );
+
+        // Conflict path: integration conflict stops cleanly and names the step.
+        let mut conflict_runner = WorktreeTestRunner {
+            fail_integrate_on: Some("w2".into()),
+            integrated: Arc::new(Mutex::new(Vec::new())),
+            active: Arc::new(Mutex::new(0)),
+            max_active: Arc::new(Mutex::new(0)),
+        };
+        let conflict = execute_plan(&p, &mut conflict_runner, 0);
+        assert!(
+            conflict
+                .stopped
+                .as_deref()
+                .unwrap_or("")
+                .contains("worktree integration conflict in step w2"),
+            "{conflict:?}"
+        );
     }
 }

@@ -37,6 +37,7 @@ fn base(dir: &Path) -> Command {
         // Keep every test's profile store inside its own temp workspace so the
         // suite never touches the real XDG profile directory and tests cannot
         // see each other's ledger, cards, or sessions.
+        .env("HOME", dir.join(".home"))
         .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
         .env("XDG_DATA_HOME", dir.join(".xdg-data"))
         .env("XDG_CACHE_HOME", dir.join(".xdg-cache"))
@@ -2253,6 +2254,81 @@ fn external_orchestrator_runs_a_valid_plan_and_synthesizes() {
         !PathBuf::from(format!("{}.profile", sentinel.display())).exists(),
         "the reviewer must use the /team harness, not the profile fallback"
     );
+
+    let journal = std::fs::read_dir(profile_state_dir(&dir).join("plans"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let plan_run: Value = serde_json::from_slice(&std::fs::read(journal).unwrap()).unwrap();
+    let search = |query: &str| json_of(&run_json(&dir, &["sessions", "search", query]));
+    let primary = search("harness:morpheus");
+    assert_eq!(primary["total"], 1, "{primary}");
+    assert_eq!(primary["sessions"][0]["id"], plan_run["tab"]);
+    assert!(primary["sessions"][0]["lineage"].is_null());
+    assert_eq!(search("agents:true harness:morpheus")["total"], 3);
+    for (step, role) in [("s1", "implementer"), ("s2", "reviewer")] {
+        let filtered = search(&format!("role:{role}"));
+        assert_eq!(filtered["total"], 1, "{filtered}");
+        let child = &filtered["sessions"][0];
+        assert_eq!(child["is_child"], true);
+        assert_eq!(
+            child["lineage"],
+            json!({
+                "parent_conversation_id": plan_run["tab"], "root_conversation_id": plan_run["tab"],
+                "run_id": plan_run["id"], "task_id": step, "role": role, "agent_id": child["id"],
+            })
+        );
+        let label = child["label"].as_str().unwrap();
+        let inspect = json_of(&run_json(&dir, &["sessions", "inspect", label]));
+        assert_eq!(inspect["session"], *child);
+        assert_eq!(inspect["total_messages"], 0, "metadata must not replay");
+        let human = stdout(&run(&dir, &["sessions", "inspect", label]));
+        assert!(human.contains(&format!("{role} · step {step}")), "{human}");
+        assert!(human.contains(plan_run["id"].as_str().unwrap()), "{human}");
+    }
+    assert_eq!(search("agents:false role:reviewer")["total"], 0);
+}
+
+#[test]
+fn top_level_and_malformed_dispatch_context_leave_primary_tabs_alone() {
+    let dir = temp_dir("primary-lineage");
+    assert!(run(&dir, &["init"]).status.success());
+    let bin = fake_reasonix();
+    for (tab, context) in [
+        ("primary", None),
+        ("broken", Some("{")),
+        ("empty", Some("{}")),
+    ] {
+        let mut cmd = base(&dir);
+        cmd.env_remove("MORPHEUS_DISPATCH_DEPTH")
+            .env_remove("MORPHEUS_LIVE_CHILD")
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .args([
+                "--json",
+                "--tab",
+                tab,
+                "run",
+                "--role",
+                "implementer",
+                "--harness",
+                "reasonix",
+            ]);
+        if let Some(context) = context {
+            cmd.env("MORPHEUS_DISPATCH_DEPTH", "1")
+                .args(["--session-lineage", context]);
+        }
+        let output = cmd.arg("ordinary task").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let inspected = json_of(&run_json(&dir, &["sessions", "inspect", tab]));
+        assert_eq!(inspected["session"]["is_child"], false, "{inspected}");
+        assert!(inspected["session"]["lineage"].is_null());
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -4376,6 +4452,29 @@ fn builtin_orchestrator_in_process_dispatch_has_no_default_deadline() {
         "timeout_ms=0 must not create an instant dispatch deadline: {value}"
     );
 
+    let primary = json_of(&run_json(&dir, &["sessions", "search"]));
+    assert_eq!(primary["total"], 1, "{primary}");
+    let parent = &primary["sessions"][0]["id"];
+    let filtered = json_of(&run_json(
+        &dir,
+        &["sessions", "search", "agents:true role:implementer"],
+    ));
+    assert_eq!(filtered["total"], 1, "{filtered}");
+    let child = &filtered["sessions"][0];
+    assert_eq!(child["is_child"], true);
+    assert_eq!(
+        child["lineage"],
+        json!({
+            "parent_conversation_id": parent, "root_conversation_id": parent,
+            "agent_id": child["id"], "role": "implementer",
+        })
+    );
+    let inspect = json_of(&run_json(
+        &dir,
+        &["sessions", "inspect", child["id"].as_str().unwrap()],
+    ));
+    assert_eq!(inspect["session"], *child);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5552,4 +5651,158 @@ fn update_local_check_reports_without_building() {
     assert_eq!(value["source"], "local");
     assert_eq!(value["updated"], false);
     assert!(!dest.exists(), "a check must not create the destination");
+}
+
+#[test]
+fn runs_tasks_and_artifacts_cli_expose_durable_state() {
+    let dir = temp_dir("agent-cli-runs-tasks-artifacts");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"codex\", model = \"o4-mini\" }\n\
+         reviewer = { harness = \"claude\", model = \"claude-opus\" }\n",
+    )
+    .unwrap();
+
+    let bin = temp_dir("agent-cli-bin");
+    let impl_count = bin.join("impl-count");
+    let rev_count = bin.join("rev-count");
+    write_fake_harness(
+        &bin,
+        "reasonix",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"MORPHEUS PLAN PROTOCOL\"*) cat <<'JSON'\n{plan}\nJSON\n;;\n\
+               *\"MORPHEUS PLAN RESULT\"*) cat <<'JSON'\n{synth}\nJSON\n;;\n\
+               *) printf '%s' '{{\"status\":\"failed\",\"output\":\"unexpected\"}}'; exit 1 ;;\n\
+             esac\n",
+            plan = harness_envelope(TWO_STEP_PLAN),
+            synth = harness_envelope("Synthesis: done.")
+        ),
+    );
+    write_fake_harness(
+        &bin,
+        "codex",
+        &format!(
+            "#!/bin/sh\necho x >> '{}'\nprintf '%s' '{{\"status\":\"ok\",\"output\":\"implemented-step-artifact\"}}'\n",
+            impl_count.display()
+        ),
+    );
+    write_fake_harness(
+        &bin,
+        "claude",
+        &format!(
+            "#!/bin/sh\necho x >> '{}'\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}}\"}}'\n",
+            rev_count.display()
+        ),
+    );
+
+    let out = orchestrator_run_json(&dir, &bin);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 1. runs list & inspect
+    let runs_out = run(&dir, &["--json", "runs", "list"]);
+    assert!(runs_out.status.success());
+    let runs_json = json_of(&runs_out);
+    assert_eq!(runs_json["version"], "morpheus-runs/v1");
+    let run_id = runs_json["runs"][0]["id"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+
+    let run_inspect = run(&dir, &["--json", "runs", "inspect", &run_id]);
+    assert!(run_inspect.status.success());
+    let inspect_json = json_of(&run_inspect);
+    assert_eq!(inspect_json["version"], "morpheus-run-inspect/v1");
+    assert_eq!(inspect_json["run"]["id"], run_id);
+
+    // 2. tasks list & inspect
+    let tasks_out = run(&dir, &["--json", "tasks", "list", "--run", &run_id]);
+    assert!(tasks_out.status.success());
+    let tasks_json = json_of(&tasks_out);
+    assert_eq!(tasks_json["version"], "morpheus-tasks/v1");
+    assert_eq!(tasks_json["tasks"].as_array().unwrap().len(), 2);
+
+    let task_id = format!("{run_id}:s1");
+    let task_inspect = run(&dir, &["--json", "tasks", "inspect", &task_id]);
+    assert!(task_inspect.status.success());
+    let task_json = json_of(&task_inspect);
+    assert_eq!(task_json["version"], "morpheus-task-inspect/v1");
+    assert_eq!(task_json["step"]["id"], "s1");
+
+    // 3. artifacts list & inspect (step_output + verified mark)
+    let sample = dir.join("sample.txt");
+    std::fs::write(&sample, b"hello").unwrap();
+    let verify_out = run(
+        &dir,
+        &[
+            "--json",
+            "verify",
+            "hash",
+            "--task",
+            "t-art",
+            "--claim",
+            "hello hash",
+            "--artifact",
+            sample.to_str().unwrap(),
+            "--expected",
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        ],
+    );
+    assert!(verify_out.status.success());
+
+    let arts_out = run(&dir, &["--json", "artifacts", "list"]);
+    assert!(arts_out.status.success());
+    let arts_json = json_of(&arts_out);
+    assert_eq!(arts_json["version"], "morpheus-artifacts/v1");
+    let arts = arts_json["artifacts"].as_array().unwrap();
+    assert!(arts
+        .iter()
+        .any(|a| a["kind"] == "step_output" && a["id"] == task_id));
+    assert!(arts
+        .iter()
+        .any(|a| a["kind"] == "mark" && a["task_id"] == "t-art"));
+
+    let art_inspect = run(&dir, &["--json", "artifacts", "inspect", &task_id]);
+    assert!(art_inspect.status.success());
+    let art_json = json_of(&art_inspect);
+    assert_eq!(art_json["version"], "morpheus-artifact-inspect/v1");
+    assert!(art_json["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("implemented-step-artifact"));
+
+    // 4. tasks retry re-runs s2 without re-running s1
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let retry_out = base(&dir)
+        .env("PATH", &path)
+        .args(["--json", "tasks", "retry", &format!("{run_id}:s2")])
+        .output()
+        .expect("retry");
+    assert!(
+        retry_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry_out.stderr)
+    );
+    let impl_runs = std::fs::read_to_string(&impl_count)
+        .unwrap()
+        .lines()
+        .count();
+    let rev_runs = std::fs::read_to_string(&rev_count).unwrap().lines().count();
+    assert_eq!(impl_runs, 1, "retrying s2 must not re-run completed s1");
+    assert_eq!(rev_runs, 2, "retrying s2 must run s2 a second time");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&bin);
 }

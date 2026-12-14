@@ -409,14 +409,25 @@ still come from `<workspace>/profiles/*.toml` and
 
 ### Finding conversations
 
-Open `/resume` to browse main conversations. Type a query to include matching
-child sessions below the main results. Child rows carry a `child` label.
+Open `/resume` to browse main conversations. Press `Ctrl+T` to include child
+sessions, marked `[sub]` below the main results. Press `Tab` to cycle through
+harnesses and `Enter` to open the highlighted conversation.
+
+Combine search terms with `harness:`, `project:`, `role:`, `agents:`,
+`after:` and `before:` in the picker or on the command line. Dates use
+inclusive UTC days. For example, these searches include reviewer sessions.
+
+```text
+/resume agents:true role:reviewer after:2026-12-01 lantern
+morpheus --json sessions search "agents:true role:reviewer after:2026-12-01 lantern"
+```
+
 Morpheus recognizes its implementer and reviewer tab suffixes, delegation
 prompts, Claude sidechains and Codex subagent metadata. A manually named
 tab ending in `-implementer` or `-reviewer` also matches this convention.
-For queries of at least three characters, background search reads up to
-64 MiB per conversation, including Morpheus visual transcripts. Use `Tab`
-to filter by harness.
+For queries of at least three characters, the picker searches conversation
+bodies in the background, including Morpheus visual transcripts. It reads
+in bounded chunks and cancels the scan when you close the picker.
 
 ### Selecting and pasting text
 

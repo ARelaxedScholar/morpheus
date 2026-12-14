@@ -192,7 +192,10 @@ fn turn_once(dir: &Path, base_url: &str) -> (u64, u64) {
         "turn failed: {err}\n{}",
         String::from_utf8_lossy(&seen)
     );
-    (first.unwrap_or(total), total)
+    (
+        first.expect("turn exited without the provider's first content"),
+        total,
+    )
 }
 
 /// Answer every request with one non-streaming JSON card after a fixed delay.
@@ -320,8 +323,8 @@ fn peak_rss_kb() -> Option<u64> {
 #[ignore = "lightspeed report; run explicitly with --ignored"]
 fn lightspeed_report() {
     let dir = temp_dir("report");
-    // Warm the profile store once, then measure steady-state cold starts.
-    let _ = status_once(&dir);
+    // Report the first launch separately from fresh processes on a warm store.
+    let cold_status = status_once(&dir);
     let mut statuses = Vec::new();
     for _ in 0..7 {
         statuses.push(status_once(&dir));
@@ -357,6 +360,7 @@ fn lightspeed_report() {
     let _ = std::fs::remove_dir_all(learn_dir);
 
     let report = json!({
+        "status_cold_ms": cold_status,
         "status_median_ms": status_median,
         "status_p95_ms": status_p95,
         "status_max_ms": statuses.iter().copied().max(),
@@ -371,6 +375,7 @@ fn lightspeed_report() {
         "learn_model_mock_p95_ms": p95(&mut model_learns.clone()),
         "peak_rss_kb": peak_rss_kb(),
         "budgets": {
+            "status_cold_ms": 1000,
             "status_median_ms": 1000,
             "cold_first_content_ms": 3000,
             "first_content_ms": 1000,
@@ -382,6 +387,7 @@ fn lightspeed_report() {
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
 
     if std::env::var("MORPHEUS_PERF_BUDGETS").ok().as_deref() == Some("1") {
+        assert!(cold_status < 1000, "cold status {cold_status}ms");
         assert!(status_median < 1000, "status median {status_median}ms");
         assert!(cold_first < 3000, "cold first content {cold_first}ms");
         assert!(

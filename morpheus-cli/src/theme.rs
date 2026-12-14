@@ -1901,7 +1901,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_prose_around_the_final_json_is_still_refused() {
+    fn opencode_prose_around_the_final_json_is_extracted() {
         let verdict = r#"{"verdict":"PASS","findings":[]}"#;
         let raw = [
             r#"{"type":"step_start","part":{"type":"step-start"}}"#.to_string(),
@@ -1915,15 +1915,17 @@ mod tests {
 
         let artifact = native_artifact(&raw).expect("final assistant turn");
         assert!(artifact.contains("Here is my verdict"), "{artifact}");
-        let error = morpheus_runtime::barricade::evaluate_artifact(
+        // Prose around exactly one verdict is transport decoration; the
+        // barricade extracts the object instead of failing on the sentence.
+        let outcome = morpheus_runtime::barricade::evaluate_artifact(
             &artifact,
             Some("reviewer_verdict"),
             true,
         )
-        .expect_err("prose around the artifact must be refused");
+        .expect("one unambiguous verdict is extracted");
         assert_eq!(
-            error.refusal_reason(),
-            Some(RefusalReason::MalformedBarricadeArtifact)
+            outcome.value,
+            Some(serde_json::json!({"verdict": "PASS", "findings": []}))
         );
     }
 

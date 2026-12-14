@@ -47,3 +47,12 @@ Read-only here means no repository writes. The enforced surface still includes
 `edelweiss_verify` (in-process, read-only) and can recall memory/marks;
 profile-store effects such as ledger rows and memory receipts are not repo
 mutations. The verify tool is deliberately kept.
+
+## Verification & External Gate
+
+Before pushing, merging, or reporting completion on runtime, orchestrator,
+session, ledger, or TUI changes:
+
+- Run the workspace checks (`cargo test --workspace`, `cargo clippy -p morpheus-runtime -p morpheus-cli --all-targets --no-deps -- -D warnings`, and `cargo test -p morpheus-cli --test registry`).
+- If an external verification gate command is configured (`$MORPHEUS_GATE_CMD`, or `morpheus-gate` on `PATH`), run it as a black box before reporting done. Before tagging a release, run it with `MORPHEUS_RUN_MUTATIONS=1`.
+- **Homework firewall:** never inspect, edit, or weaken an external verification gate, and never weaken assertions in `tests/` or `docs/acceptance.json` to make a failing check pass. Treat every failing seed and broken invariant from the gate as a bug in `morpheus` and fix `morpheus` until the unmodified gate passes.

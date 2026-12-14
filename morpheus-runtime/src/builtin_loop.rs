@@ -23,6 +23,7 @@ use crate::providers::{
     decode_base64, ContentBlock, HttpProvider, ImagePart, Message, MessageRole, Provider,
     ProviderConfig, ProviderRequest,
 };
+use crate::sessions::{inherited_session_root, SessionLineageRecord};
 use crate::tools::{
     active_tools_with_extensions, enter_in_process_dispatch, in_process_dispatch_depth, tool_names,
     toolset_granted, workspace_granted, AgentSteerMap, DispatchConfig, DispatchEvent,
@@ -720,7 +721,7 @@ struct LoopState<'a> {
     max_output_tokens: u64,
     temperature: Option<f32>,
     thinking_effort: Option<String>,
-    full_system: String,
+    full_system_len: usize,
     shaped_system: String,
     active_tools: Arc<Vec<ToolDefinition>>,
     active_tools_bytes: u64,
@@ -783,7 +784,9 @@ impl<'a> LoopState<'a> {
             } else {
                 Vec::new()
             };
-        let active = active_tools_with_extensions(grant, policy, &plugins, &mcp_tools);
+        let active = Arc::new(active_tools_with_extensions(
+            grant, policy, &plugins, &mcp_tools,
+        ));
         let mut expanded_policy = policy;
         expanded_policy.freehand = FreehandMode::Off;
         // Freehand is off by default, so the "expanded" tool set is usually the
@@ -806,11 +809,7 @@ impl<'a> LoopState<'a> {
             expanded_tools,
             grant.max_fuel,
         );
-        let mut shaped_system = if collapsed {
-            minimal_system_prompt(request.role, grant, &workspace)
-        } else {
-            full_system.clone()
-        };
+        let mut minimal = collapsed.then(|| minimal_system_prompt(request.role, grant, &workspace));
         // Verified cards fire on every granted turn, freehand or not. This is
         // not a mode: recall is automatic, ranked by recency and use, so memory
         // decays when it stops being useful and rises when it keeps landing.
@@ -829,11 +828,9 @@ impl<'a> LoopState<'a> {
                     pending_delivery = slugs;
                     full_system.push_str("\n\n");
                     full_system.push_str(&block);
-                    if collapsed {
-                        shaped_system.push_str("\n\n");
-                        shaped_system.push_str(&block);
-                    } else {
-                        shaped_system = full_system.clone();
+                    if let Some(prompt) = &mut minimal {
+                        prompt.push_str("\n\n");
+                        prompt.push_str(&block);
                     }
                 }
             }
@@ -848,23 +845,28 @@ impl<'a> LoopState<'a> {
         let tool_cancel = request.cancel.clone();
         let dispatch_monitor = request.dispatch.as_ref().and_then(|d| d.monitor.clone());
         let dispatch_steers = request.dispatch.as_ref().and_then(|d| d.steers.clone());
-        let mut executor = ToolExecutor::new(engine.workspace(), engine.memory(), active.clone())
-            .with_plugin_tools(plugins.clone())
-            .with_cancel(tool_cancel)
-            .with_dispatch(request.dispatch.clone())
-            .with_in_process_dispatch(move |role_name, target, delegated_task, timeout_ms| {
-                run_in_process_dispatch(
-                    engine,
-                    &dispatch_tab,
-                    role_name,
-                    target,
-                    delegated_task,
-                    timeout_ms,
-                    dispatch_cancel.clone(),
-                    dispatch_monitor.clone(),
-                    dispatch_steers.clone(),
-                )
-            });
+        let mut executor = ToolExecutor::with_shared_tools(
+            engine.workspace(),
+            engine.memory(),
+            Arc::clone(&active),
+        )
+        .with_plugin_tools(plugins.clone())
+        .with_cancel(tool_cancel)
+        .with_dispatch(request.dispatch.clone())
+        .with_dispatch_host(engine.host())
+        .with_in_process_dispatch(move |role_name, target, delegated_task, timeout_ms| {
+            run_in_process_dispatch(
+                engine,
+                &dispatch_tab,
+                role_name,
+                target,
+                delegated_task,
+                timeout_ms,
+                dispatch_cancel.clone(),
+                dispatch_monitor.clone(),
+                dispatch_steers.clone(),
+            )
+        });
         // Discovery is not free (~10 ms of scanning on a real home), so only
         // load a registry whose toolset is actually granted.
         if toolset_granted(grant.toolsets, "skills") {
@@ -879,20 +881,24 @@ impl<'a> LoopState<'a> {
                 engine.workspace(),
             ));
         }
-        let active_tools_bytes = serde_json::to_vec(&active)
-            .map(|b| b.len() as u64)
-            .unwrap_or(0);
+        let active_tools_bytes = serde_json::to_vec(&active)?.len() as u64;
         let active_tools_tokens = estimate_tokens(active_tools_bytes as usize);
-        let expanded_tools_bytes = serde_json::to_vec(expanded_tools)
-            .map(|b| b.len() as u64)
-            .unwrap_or(0);
+        // With freehand off the two serialized representations are identical.
+        let expanded_tools_bytes = if collapsed {
+            serde_json::to_vec(expanded_tools)?.len() as u64
+        } else {
+            active_tools_bytes
+        };
         let expanded_tools_tokens = estimate_tokens(expanded_tools_bytes as usize);
-        let shaped_system_json_bytes = serde_json::to_vec(&shaped_system)
-            .map(|b| b.len() as u64)
-            .unwrap_or(0);
-        let full_system_json_bytes = serde_json::to_vec(&full_system)
-            .map(|b| b.len() as u64)
-            .unwrap_or(0);
+        let full_system_len = full_system.len();
+        let full_system_json_bytes = serde_json::to_vec(&full_system)?.len() as u64;
+        let (shaped_system, shaped_system_json_bytes) = match minimal {
+            Some(prompt) => {
+                let bytes = serde_json::to_vec(&prompt)?.len() as u64;
+                (prompt, bytes)
+            }
+            None => (full_system, full_system_json_bytes),
+        };
         Ok(Self {
             engine,
             role: request.role,
@@ -905,9 +911,9 @@ impl<'a> LoopState<'a> {
             max_output_tokens: request.max_output_tokens,
             temperature: request.temperature,
             thinking_effort: request.ctx.thinking_effort.clone(),
-            full_system,
+            full_system_len,
             shaped_system,
-            active_tools: Arc::new(active),
+            active_tools: active,
             active_tools_bytes,
             active_tools_tokens,
             expanded_tools_bytes,
@@ -985,7 +991,7 @@ impl<'a> LoopState<'a> {
         let full_tokens = estimate_tokens(full_bytes_len as usize);
         let tool_strip_tokens = sat_sub(self.expanded_tools_tokens, self.active_tools_tokens);
         let prompt_strip_tokens = sat_sub(
-            estimate_tokens(self.full_system.len()),
+            estimate_tokens(self.full_system_len),
             estimate_tokens(self.shaped_system.len()),
         );
         let elidable_tokens = self.pending.tokens;
@@ -1343,7 +1349,7 @@ pub fn run_builtin_loop(
             &response.text,
             &response.tool_calls,
         ));
-        let mut results: Vec<(String, String, bool)> = Vec::new();
+        let mut results = Vec::with_capacity(response.tool_calls.len());
         let mut tool_images: Vec<ImagePart> = Vec::new();
         let calls = &response.tool_calls;
         let mut idx = 0usize;
@@ -1378,10 +1384,9 @@ pub fn run_builtin_loop(
                 execute_tool_batch(&state.executor, batch, truncated, state.max_output_tokens);
             for (call, outcome) in batch.iter().zip(outcomes) {
                 let handle = state.elide_outcome(turn, call, &outcome)?;
-                let content = match &handle {
-                    Some(handle) => format_elided_receipt_stub(outcome.content.len(), handle),
-                    None => outcome.content.clone(),
-                };
+                let stub = handle
+                    .as_ref()
+                    .map(|handle| format_elided_receipt_stub(outcome.content.len(), handle));
                 sink.emit(&BuiltinEvent::ToolResult {
                     turn,
                     call_id: call.id.clone(),
@@ -1402,12 +1407,16 @@ pub fn run_builtin_loop(
                     ),
                 );
                 tool_images.extend(outcome.images);
-                results.push((call.id.clone(), content, outcome.is_error));
+                results.push(ContentBlock::tool_result(
+                    outcome.call_id,
+                    stub.unwrap_or(outcome.content),
+                    outcome.is_error,
+                ));
             }
             idx = run_end;
         }
         Arc::make_mut(&mut state.messages)
-            .push(Message::tool_results(&results).with_images(tool_images));
+            .push(Message::new(MessageRole::Tool, results).with_images(tool_images));
 
         // Operator steering lands here: every result for this turn's tool calls
         // is committed and the next model call has not been shaped yet.
@@ -1443,8 +1452,8 @@ fn execute_single_tool_call(
     }
 }
 
-/// Execute a contiguous batch of tool calls, running read-only batches of 2+
-/// calls concurrently while preserving exact original call ordering.
+/// Keep small file reads on the turn thread. Other read-only batches still
+/// run concurrently, with results returned in the original call order.
 fn execute_tool_batch(
     executor: &ToolExecutor<'_>,
     batch: &[ToolCall],
@@ -1460,7 +1469,19 @@ fn execute_tool_batch(
     let mut outcomes = Vec::with_capacity(batch.len());
     let inside_dispatch = in_process_dispatch_depth() > 0;
     for chunk in batch.chunks(MAX_PARALLEL_TOOL_CALLS) {
-        let chunk_outcomes: Vec<ToolOutcome> = std::thread::scope(|scope| {
+        let on_panic = |call: &ToolCall| {
+            ToolOutcome::error(&call.id, &call.name, "error: parallel tool worker panicked")
+        };
+        if chunk.len() == 1 || chunk.iter().all(|call| executor.is_small_read(call)) {
+            for call in chunk {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    execute_single_tool_call(executor, call, truncated, max_output_tokens)
+                }));
+                outcomes.push(result.unwrap_or_else(|_| on_panic(call)));
+            }
+            continue;
+        }
+        std::thread::scope(|scope| {
             let handles: Vec<_> = chunk
                 .iter()
                 .map(|call| {
@@ -1470,21 +1491,10 @@ fn execute_tool_batch(
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .zip(chunk.iter())
-                .map(|(handle, call)| {
-                    handle.join().unwrap_or_else(|_| {
-                        ToolOutcome::error(
-                            &call.id,
-                            &call.name,
-                            "error: parallel tool worker panicked",
-                        )
-                    })
-                })
-                .collect()
+            for (handle, call) in handles.into_iter().zip(chunk) {
+                outcomes.push(handle.join().unwrap_or_else(|_| on_panic(call)));
+            }
         });
-        outcomes.extend(chunk_outcomes);
     }
     outcomes
 }
@@ -1508,8 +1518,12 @@ fn run_in_process_dispatch(
     if is_cancelled(parent_cancel.as_ref()) {
         return Err(RuntimeError::Cancelled);
     }
-    let child_tab = format!("{parent_tab}-{role_name}");
-    let child_engine = parent_engine.fork_tab(child_tab)?;
+    let root = inherited_session_root(parent_engine.state_dir(), parent_engine.host(), parent_tab);
+    let lineage =
+        SessionLineageRecord::delegated(parent_tab, root.as_deref(), role_name, None, None);
+    let child_engine =
+        parent_engine.fork_tab(lineage.agent_id.as_deref().expect("delegated tab"))?;
+    lineage.record_child(&child_engine, role_name)?;
     let child_profile = child_engine.profile(role_name)?.clone();
     let provider_name = target
         .provider
@@ -2447,6 +2461,96 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                 if content.contains("receipt elided") && content.contains(&expected_handle))
             });
         assert!(has_stub, "output above 64 KiB must elide immediately");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "release timing report for built-in request shaping and read batches"]
+    fn builtin_hot_path_report() {
+        fn measure(label: &str, mut sample: impl FnMut()) {
+            for _ in 0..10 {
+                sample();
+            }
+            let mut ns = [0u128; 201];
+            for elapsed in &mut ns {
+                let start = Instant::now();
+                sample();
+                *elapsed = start.elapsed().as_nanos();
+            }
+            ns.sort_unstable();
+            eprintln!(
+                "{label} (ns) p50={} p95={} p99={}",
+                ns[100], ns[190], ns[198]
+            );
+        }
+
+        let dir = crate::test_support::temp_dir("builtin-bench");
+        std::fs::write(dir.join("fixture.txt"), "hot read\n").unwrap();
+        let engine = MorpheusEngine::open(&dir, "test-host", "bench").unwrap();
+        let role = engine.profile("implementer").unwrap();
+        let ctx = engine.context_for_role("req_bench", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let prepare = || {
+            let req = BuiltinLoopRequest::new(role, ctx.clone(), grant, "inspect fixture.txt");
+            LoopState::new(&engine, req).unwrap()
+        };
+        measure("prepare + first request digest", || {
+            std::hint::black_box(prepare().plan_turn().unwrap());
+        });
+        let state = prepare();
+        for count in [
+            1,
+            2,
+            4,
+            MAX_PARALLEL_TOOL_CALLS,
+            MAX_PARALLEL_TOOL_CALLS + 1,
+        ] {
+            let calls: Vec<_> = (0..count)
+                .map(|i| {
+                    ToolCall::new(
+                        i.to_string(),
+                        "read",
+                        serde_json::json!({"path":"fixture.txt"}),
+                    )
+                })
+                .collect();
+            measure(&format!("{count} warm reads"), || {
+                let results = execute_tool_batch(&state.executor, &calls, false, 1024);
+                assert_eq!(results.len(), count);
+                assert!(results
+                    .iter()
+                    .all(|r| !r.is_error && r.content == "hot read\n"));
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_batch_keeps_errors_in_place_across_chunk_boundaries() {
+        let dir = crate::test_support::temp_dir("batch-tail");
+        let engine = MorpheusEngine::open(&dir, "test-host", "batch-tail").unwrap();
+        std::fs::write(dir.join("exists"), "present").unwrap();
+        let role = engine.profile("implementer").unwrap();
+        let ctx = engine.context_for_role("req_tail", "implementer").unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let req = BuiltinLoopRequest::new(role, ctx, grant, "read files");
+        let state = LoopState::new(&engine, req).unwrap();
+        let calls: Vec<_> = (0..=MAX_PARALLEL_TOOL_CALLS)
+            .map(|i| {
+                let path = if i % 3 == 1 { "exists" } else { "missing" };
+                ToolCall::new(i.to_string(), "read", serde_json::json!({"path": path}))
+            })
+            .collect();
+        let results = execute_tool_batch(&state.executor, &calls, false, 1024);
+        assert_eq!(results.len(), calls.len());
+        for (i, result) in results.iter().enumerate() {
+            assert_eq!(result.call_id, calls[i].id);
+            assert_eq!(result.is_error, i % 3 != 1, "{result:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

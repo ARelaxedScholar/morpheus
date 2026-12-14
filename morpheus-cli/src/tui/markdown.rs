@@ -20,6 +20,17 @@ impl Markdown<'_> {
     }
 
     pub fn line(&self, lines: &mut Vec<Row>, code: &mut bool, raw: &str) {
+        let start = lines.len();
+        self.line_inner(lines, code, raw);
+        super::normalize_display_lines(&mut lines[start..]);
+    }
+
+    fn line_inner(&self, lines: &mut Vec<Row>, code: &mut bool, raw: &str) {
+        // Expand tabulation before any width math: a raw `\t` scores 0 columns
+        // in `unicode-width` but jumps a tab stop in a terminal, which shifted
+        // every column after it and broke list wrapping and selection.
+        let raw = super::expand_tabs(raw);
+        let raw = raw.trim_end_matches([' ', '\r']);
         let p = self.palette;
         let trimmed = raw.trim_start();
         if let Some(rest) = trimmed.strip_prefix("```") {
@@ -28,7 +39,7 @@ impl Markdown<'_> {
                 let lang = rest.trim();
                 let label = if lang.is_empty() { "code" } else { lang };
                 lines.push(Line::styled(
-                    format!("  ▎ {label} "),
+                    format!("  ▎ {label}"),
                     Style::default().fg(p.muted).bg(p.surface_alt),
                 ));
             }
@@ -38,7 +49,7 @@ impl Markdown<'_> {
             lines.push(Line::from(vec![
                 Span::styled("  ▎ ", Style::default().fg(p.accent).bg(p.surface_alt)),
                 Span::styled(
-                    format!("{raw} "),
+                    raw.to_owned(),
                     Style::default().fg(p.code_fg).bg(p.surface_alt),
                 ),
             ]));

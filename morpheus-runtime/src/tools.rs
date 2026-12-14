@@ -25,6 +25,7 @@ use crate::memory::MemoryStore;
 use crate::plugins::{active_plugin_tools, invoke_plugin_json, PluginManifest};
 use crate::profiles::{TOOLSETS, WORKSPACES};
 use crate::providers::{detect_image_media_type, ImagePart, MAX_IMAGE_ATTACHMENT_BYTES};
+use crate::sessions::{inherited_session_root, SessionLineageRecord};
 use crate::skills::SkillRegistry;
 use morpheus_core::{FreehandMode, Grant, MarkState, PolicyAxes, ReceiptsMode};
 use serde::{Deserialize, Serialize};
@@ -580,6 +581,192 @@ pub enum DispatchEvent {
     },
 }
 
+/// Explicit steering delivery state (Master Plan §5.4).
+///
+/// A queued instruction must never be falsely represented as applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteeringState {
+    Queued,
+    Delivered,
+    Applied,
+    Rejected,
+    Expired,
+    Unsupported,
+}
+
+/// Universal typed agent event payload (Master Plan §5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEventKind {
+    Scheduled {
+        role: String,
+    },
+    Spawned {
+        role: String,
+        harness: String,
+        model: String,
+        task: String,
+    },
+    Connected,
+    TurnStarted,
+    AssistantDelta {
+        text: String,
+    },
+    ToolStarted {
+        tool: String,
+        summary: String,
+    },
+    ToolProgress {
+        tool: String,
+        detail: String,
+    },
+    ToolCompleted {
+        tool: String,
+        summary: String,
+        is_error: bool,
+    },
+    ArtifactCreated {
+        artifact_id: String,
+        kind: String,
+    },
+    PermissionRequested {
+        summary: String,
+    },
+    Waiting {
+        reason: String,
+    },
+    UsageUpdated {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+    MessageReceived {
+        from_agent: String,
+        summary: String,
+    },
+    SteeringUpdated {
+        state: SteeringState,
+        instruction: String,
+    },
+    Retrying {
+        attempt: u32,
+        reason: String,
+    },
+    Completed {
+        status: String,
+        output: String,
+        duration_ms: u64,
+    },
+    Failed {
+        status: String,
+        output: String,
+        duration_ms: u64,
+    },
+    Cancelled {
+        duration_ms: u64,
+    },
+}
+
+/// Universal typed event envelope associating every event with its unique
+/// agent, run, task, and monotonic sequence number (Master Plan §5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentEvent {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub sequence: u64,
+    pub timestamp_unix_ms: u64,
+    pub kind: AgentEventKind,
+}
+
+impl AgentEvent {
+    /// Lift a [`DispatchEvent`] into the universal [`AgentEvent`] envelope.
+    pub fn from_dispatch(
+        run_id: Option<String>,
+        task_id: Option<String>,
+        sequence: u64,
+        event: &DispatchEvent,
+    ) -> Self {
+        let (agent_id, kind) = match event {
+            DispatchEvent::Connected { id } => (id.clone(), AgentEventKind::Connected),
+            DispatchEvent::Started {
+                id,
+                role,
+                harness,
+                model,
+                task,
+            } => (
+                id.clone(),
+                AgentEventKind::Spawned {
+                    role: role.clone(),
+                    harness: harness.clone(),
+                    model: model.clone(),
+                    task: task.clone(),
+                },
+            ),
+            DispatchEvent::Tool {
+                id,
+                tool,
+                summary,
+                is_error,
+            } => (
+                id.clone(),
+                match is_error {
+                    None => AgentEventKind::ToolStarted {
+                        tool: tool.clone(),
+                        summary: summary.clone(),
+                    },
+                    Some(err) => AgentEventKind::ToolCompleted {
+                        tool: tool.clone(),
+                        summary: summary.clone(),
+                        is_error: *err,
+                    },
+                },
+            ),
+            DispatchEvent::Text { id, text } => (
+                id.clone(),
+                AgentEventKind::AssistantDelta { text: text.clone() },
+            ),
+            DispatchEvent::Finished {
+                id,
+                status,
+                output,
+                is_error,
+                duration_ms,
+            } => (
+                id.clone(),
+                if status == "cancelled" {
+                    AgentEventKind::Cancelled {
+                        duration_ms: *duration_ms,
+                    }
+                } else if *is_error {
+                    AgentEventKind::Failed {
+                        status: status.clone(),
+                        output: output.clone(),
+                        duration_ms: *duration_ms,
+                    }
+                } else {
+                    AgentEventKind::Completed {
+                        status: status.clone(),
+                        output: output.clone(),
+                        duration_ms: *duration_ms,
+                    }
+                },
+            ),
+        };
+        Self {
+            agent_id,
+            run_id,
+            task_id,
+            sequence,
+            timestamp_unix_ms: crate::now_unix_ms(),
+            kind,
+        }
+    }
+}
+
 /// Sink for live sub-agent events. Implementations must not block: the built-in
 /// loop calls this from the child worker thread.
 pub type DispatchMonitor = Arc<dyn Fn(DispatchEvent) + Send + Sync>;
@@ -804,15 +991,16 @@ fn is_inside_dispatch() -> bool {
 pub struct ToolExecutor<'a> {
     root: PathBuf,
     memory: &'a MemoryStore,
-    tools: Vec<ToolDefinition>,
+    tools: Arc<Vec<ToolDefinition>>,
     plugin_tools: Vec<PluginManifest>,
     dispatch: Option<DispatchConfig>,
+    dispatch_host: Option<&'a str>,
     in_process_dispatch: Option<Box<InProcessDispatcher<'a>>>,
     /// Skills are discovered on first use: a turn that never reads one pays
     /// nothing for scanning every harness root.
     skills: Option<Box<dyn Fn() -> SkillRegistry + Send + Sync + 'a>>,
     mcp: Option<McpManager>,
-    filter: Box<dyn OutputFilter + 'a>,
+    filter: Option<Box<dyn OutputFilter + 'a>>,
     /// Cooperative cancellation inherited from the turn that owns this
     /// executor. A running `bash` tool polls it and kills its child; a
     /// delegated subprocess observes it through the dispatch wait loop.
@@ -825,6 +1013,15 @@ impl<'a> ToolExecutor<'a> {
         memory: &'a MemoryStore,
         tools: Vec<ToolDefinition>,
     ) -> Self {
+        Self::with_shared_tools(workspace, memory, Arc::new(tools))
+    }
+
+    /// The gate, provider and executor can share one immutable tool surface.
+    pub(crate) fn with_shared_tools(
+        workspace: impl AsRef<Path>,
+        memory: &'a MemoryStore,
+        tools: Arc<Vec<ToolDefinition>>,
+    ) -> Self {
         let root = std::fs::canonicalize(workspace.as_ref())
             .unwrap_or_else(|_| workspace.as_ref().to_path_buf());
         Self {
@@ -833,10 +1030,11 @@ impl<'a> ToolExecutor<'a> {
             tools,
             plugin_tools: Vec::new(),
             dispatch: None,
+            dispatch_host: None,
             in_process_dispatch: None,
             skills: None,
             mcp: None,
-            filter: Box::new(PassThroughFilter),
+            filter: None,
             cancel: None,
         }
     }
@@ -859,6 +1057,11 @@ impl<'a> ToolExecutor<'a> {
     /// Configure the bounded `dispatch` tool surface for an orchestrator.
     pub fn with_dispatch(mut self, dispatch: Option<DispatchConfig>) -> Self {
         self.dispatch = dispatch;
+        self
+    }
+
+    pub(crate) fn with_dispatch_host(mut self, host: &'a str) -> Self {
+        self.dispatch_host = Some(host);
         self
     }
 
@@ -896,7 +1099,7 @@ impl<'a> ToolExecutor<'a> {
 
     /// Install a different tool-result filter. The loop itself does not change.
     pub fn with_filter(mut self, filter: impl OutputFilter + 'a) -> Self {
-        self.filter = Box::new(filter);
+        self.filter = Some(Box::new(filter));
         self
     }
 
@@ -920,6 +1123,21 @@ impl<'a> ToolExecutor<'a> {
             "read" | "search" | "list_skills" | "load_skill" | "read_handle" | "webfetch"
         ) || (call.name == "dispatch"
             && call.input.get("role").and_then(Value::as_str) == Some("reviewer"))
+    }
+
+    /// A scheduling hint only. Execution still enforces the grant and
+    /// resolves the path again. Custom filters can do arbitrary work.
+    pub(crate) fn is_small_read(&self, call: &ToolCall) -> bool {
+        if call.name != "read" || self.filter.is_some() || !self.allows("read") {
+            return false;
+        }
+        let Some(path) = call.input.get("path").and_then(Value::as_str) else {
+            return false;
+        };
+        self.resolve(path)
+            .ok()
+            .and_then(|p| p.metadata().ok())
+            .is_some_and(|m| m.is_file() && m.len() <= 8 * 1024)
     }
 
     /// Execute one tool call. Never panics: bad arguments and I/O failures are
@@ -961,21 +1179,17 @@ impl<'a> ToolExecutor<'a> {
                 }
             }
         };
-        match result {
-            Ok((content, is_error, images)) => ToolOutcome {
-                call_id: call.id.clone(),
-                tool: call.name.clone(),
-                content: self.filter.filter(&call.name, &content),
-                is_error,
-                images,
+        let (content, is_error, images) =
+            result.unwrap_or_else(|error| (format!("error: {error}"), true, Vec::new()));
+        ToolOutcome {
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            content: match &self.filter {
+                Some(filter) => filter.filter(&call.name, &content),
+                None => content,
             },
-            Err(error) => ToolOutcome {
-                call_id: call.id.clone(),
-                tool: call.name.clone(),
-                content: self.filter.filter(&call.name, &format!("error: {error}")),
-                is_error: true,
-                images: Vec::new(),
-            },
+            is_error,
+            images,
         }
     }
 
@@ -1093,13 +1307,13 @@ impl<'a> ToolExecutor<'a> {
 
     fn read(&self, input: &Value) -> Result<(String, bool)> {
         let path = self.resolve(required_str(input, "path")?)?;
-        if path.is_dir() {
+        let metadata = std::fs::metadata(&path)?;
+        if metadata.is_dir() {
             return Err(RuntimeError::Tool(format!(
                 "{} is a directory",
                 display_relative(&self.root, &path)
             )));
         }
-        let metadata = std::fs::metadata(&path)?;
         if metadata.len() > MAX_READ_BYTES {
             return Err(RuntimeError::Tool(format!(
                 "{} is {} bytes; the read tool is capped at {} bytes — inspect it in slices with bash",
@@ -1109,7 +1323,8 @@ impl<'a> ToolExecutor<'a> {
             )));
         }
         let bytes = std::fs::read(&path)?;
-        let text = String::from_utf8_lossy(&bytes);
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
         let start = optional_u64(input, "start_line")?.unwrap_or(1).max(1) as usize;
         let end = optional_u64(input, "end_line")?;
         let selected = if start > 1 || end.is_some() {
@@ -1122,7 +1337,7 @@ impl<'a> ToolExecutor<'a> {
                 .min(lines.len());
             lines[from..to].join("\n")
         } else {
-            text.to_string()
+            text
         };
         Ok((truncate_output(selected), false))
     }
@@ -1717,10 +1932,15 @@ impl<'a> ToolExecutor<'a> {
             }
         }
 
-        let res = match run_dispatch_subprocess_cancellable(
+        let root = self
+            .dispatch_host
+            .and_then(|host| inherited_session_root(self.memory.root(), host, &config.tab));
+        let lineage =
+            SessionLineageRecord::delegated(&config.tab, root.as_deref(), role, None, None);
+        let res = match run_session_dispatch(
             &self.root,
             config,
-            role,
+            &lineage,
             target,
             &delegated_task,
             timeout_ms,
@@ -2461,12 +2681,41 @@ pub fn run_monitored_dispatch(
     cancel: Option<&AtomicBool>,
     id: &str,
 ) -> Result<InProcessDispatchResult> {
+    let lineage =
+        SessionLineageRecord::delegated(&config.tab, None, role, (id != role).then_some(id), None);
+    run_session_dispatch(
+        workspace,
+        config,
+        &lineage,
+        target,
+        delegated_task,
+        timeout_ms,
+        cancel,
+    )
+}
+
+/// Dispatch the same child identity used by the plan monitor and journal.
+/// Metadata travels only to the Morpheus entry point, outside the prompt and
+/// outside the environment inherited by harnesses and tools.
+pub fn run_session_dispatch(
+    workspace: &Path,
+    config: &DispatchConfig,
+    lineage: &SessionLineageRecord,
+    target: &DispatchTarget,
+    delegated_task: &str,
+    timeout_ms: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<InProcessDispatchResult> {
+    let role = lineage
+        .role
+        .as_deref()
+        .ok_or_else(|| RuntimeError::Tool("missing dispatch role".into()))?;
+    let id = lineage.task_id.as_deref().unwrap_or(role);
     let exe = match config.binary.as_ref() {
         Some(path) => path.clone(),
         None => std::env::current_exe()
             .map_err(|e| RuntimeError::Tool(format!("locate current morpheus binary: {e}")))?,
     };
-    let args = dispatch_args(workspace, config, role, target, delegated_task);
     // A plan cancelled between steps must never spawn a child at all.
     if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Ok(InProcessDispatchResult {
@@ -2477,6 +2726,7 @@ pub fn run_monitored_dispatch(
     }
     let live =
         config.monitor.is_some() && matches!(target.harness.as_str(), "morpheus" | "builtin");
+    let args = dispatch_args(workspace, config, role, target, delegated_task, lineage)?;
     let mut command = Command::new(&exe);
     if config.monitor.is_some() {
         command.env("MORPHEUS_LIVE_CHILD", "1");
@@ -2670,9 +2920,8 @@ fn dispatch_args(
     role: &str,
     target: &DispatchTarget,
     task: &str,
-) -> Vec<String> {
-    let tab = config.tab.trim();
-    let tab = if tab.is_empty() { "main" } else { tab };
+    lineage: &SessionLineageRecord,
+) -> Result<Vec<String>> {
     let mut args = vec![
         "run".to_string(),
         "--role".to_string(),
@@ -2680,7 +2929,12 @@ fn dispatch_args(
         "--dir".to_string(),
         root.display().to_string(),
         "--tab".to_string(),
-        format!("{tab}-{role}"),
+        lineage
+            .agent_id
+            .clone()
+            .ok_or_else(|| RuntimeError::Tool("missing child tab".into()))?,
+        "--session-lineage".to_string(),
+        serde_json::to_string(lineage)?,
         "--json".to_string(),
         "--harness".to_string(),
         target.harness.clone(),
@@ -2709,7 +2963,7 @@ fn dispatch_args(
     }
     args.push("--".to_string());
     args.push(task.to_string());
-    args
+    Ok(args)
 }
 
 /// Drain a child stream while capping buffered bytes slightly above
@@ -3553,7 +3807,9 @@ mod tests {
             "implementer",
             target,
             "do the thing",
-        );
+            &SessionLineageRecord::delegated(&config.tab, None, "implementer", None, None),
+        )
+        .unwrap();
 
         assert_eq!(args.first().map(String::as_str), Some("run"));
         assert!(args.contains(&"--json".to_string()));
@@ -3597,7 +3853,15 @@ mod tests {
             ..DispatchConfig::default()
         };
         let target = config.implementer.as_ref().unwrap();
-        let args = dispatch_args(Path::new("/work"), &config, "reviewer", target, "audit");
+        let args = dispatch_args(
+            Path::new("/work"),
+            &config,
+            "reviewer",
+            target,
+            "audit",
+            &SessionLineageRecord::delegated(&config.tab, None, "reviewer", None, None),
+        )
+        .unwrap();
         assert!(args.contains(&"--read-only".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("audit"));
     }
@@ -4132,6 +4396,29 @@ echo '{"status":"ok","output":"steered"}'
     }
 
     #[test]
+    fn only_small_granted_regular_reads_without_filters_can_run_inline() {
+        let dir = crate::test_support::temp_dir("inline-read");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let executor = ToolExecutor::new(&dir, &memory, vec![read_tool()]);
+        let read = |path: &str| ToolCall::new("r", "read", json!({"path": path}));
+        std::fs::write(dir.join("small"), b"hello\xff").unwrap();
+        std::fs::write(dir.join("large"), vec![0; 8193]).unwrap();
+        let small = read("small");
+        assert!(executor.is_small_read(&small));
+        assert_eq!(executor.execute(&small).content, "hello�");
+        for path in ["large", ".", "missing", "../outside"] {
+            assert!(!executor.is_small_read(&read(path)));
+        }
+        let denied = ToolExecutor::new(&dir, &memory, Vec::new());
+        assert!(!denied.is_small_read(&small));
+        assert!(denied.execute(&small).is_error);
+        assert!(!executor
+            .with_filter(PassThroughFilter)
+            .is_small_read(&small));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn read_write_edit_and_bash_round_trip() {
         let dir = crate::test_support::temp_dir("tools-roundtrip");
         let memory = MemoryStore::open(&dir).unwrap();
@@ -4371,6 +4658,8 @@ echo '{"status":"ok","output":"steered"}'
         // The filter applies to the tool result, not the file contents.
         assert!(outcome.content.starts_with("wrote 6 bytes"));
         assert!(outcome.content.contains("sha256:"));
+        let read = ToolCall::new("c2", "read", json!({"path":"note.txt"}));
+        assert_eq!(executor.execute(&read).content, "[redacted]");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

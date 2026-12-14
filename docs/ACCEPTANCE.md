@@ -109,3 +109,19 @@ environment, so these are fixture/compiled-binary evidence unless stated.
 
 The fixture suite is green; a live vendor/provider run is still required for
 `VERIFIED_LIVE` (KI-11).
+
+## Session retrieval and built-in performance — 2026-12-13
+
+| Path | Checked behavior | Evidence |
+|---|---|---|
+| Filtered resume | Enter and a real mouse click resume the displayed reviewer. The CLI reports the effective child filter even for an empty result. | `session_discovery`, `session_resume` |
+| Streamed sessions | An out-of-order refresh preserves the row lookup. Changing a harness filter invalidates stale body hits. Impossible dates remain searchable. | `tui::tests`, `sessions::tests` |
+| Built-in tools | Mixed success and failure retain call order across the eight-call boundary. Grants and custom filters still apply. Both freehand previews retain their request hashes. | `builtin_loop::tests`, `tools::tests`, paired CLI dry runs |
+| Dispatch and handoff | A supervisor receives a worker result, then the operator switches from Morpheus to Pi and sees a sealed packet. | `perf_release::worker_and_harness_switch` |
+| Cancellation | The worker starts, its command appears in the monitor, Ctrl+C reaps the process and the monitor reports cancellation. | `cancel_cleanup` |
+
+The locked workspace run passed 878 tests including the three Edelweiss
+checks. Six tests were opt-in. The five performance reports ran separately
+against release code. The authenticated Codex app-server test remains
+unrun. See [release measurements](PERFORMANCE.md) for sample sizes, the
+unchanged search budget and remaining live and long-duration checks.

@@ -68,6 +68,7 @@ impl TestWorkspace {
     /// harness configuration and parallel tests cannot collide.
     pub fn apply_env(&self, command: &mut Command) {
         command
+            .env("GIT_CEILING_DIRECTORIES", self.dir.parent().unwrap())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("XDG_DATA_HOME", self.home.join(".local/share"))
@@ -80,6 +81,12 @@ impl TestWorkspace {
 
     pub fn envs(&self) -> Vec<(&'static str, String)> {
         vec![
+            // Cargo places these fixtures under target/tmp. Never checkpoint
+            // the developer's enclosing checkout when a test submits a turn.
+            (
+                "GIT_CEILING_DIRECTORIES",
+                self.dir.parent().unwrap().display().to_string(),
+            ),
             ("HOME", self.home.display().to_string()),
             (
                 "XDG_CONFIG_HOME",

@@ -20,6 +20,8 @@ use std::time::Duration;
 pub enum Chunk {
     /// Sleep before the next write. Lets a test observe live streaming.
     Delay(Duration),
+    /// Timestamp the next SSE write without estimating the provider delay.
+    Timestamp(std::sync::mpsc::Sender<std::time::Instant>),
     Text(String),
     ToolCall {
         id: String,
@@ -245,6 +247,9 @@ fn write_sse(stream: &mut TcpStream, chunks: &[Chunk]) -> std::io::Result<()> {
     for chunk in chunks {
         match chunk {
             Chunk::Delay(delay) => thread::sleep(*delay),
+            Chunk::Timestamp(tx) => {
+                let _ = tx.send(std::time::Instant::now());
+            }
             Chunk::Text(text) => emit(stream, &json!({"choices":[{"delta":{"content": text}}]}))?,
             Chunk::ToolCall {
                 id,

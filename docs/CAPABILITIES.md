@@ -21,7 +21,7 @@ CLI = official headless CLI.
 |---|---|---|---|---|---|---|---|---|
 | Streaming responses | N | N (ACP) / P (CLI final-only) | N (`stream-json`) | N (app-server; `exec --json` item events) | N (`--mode json`) | N (`--format json`) | N (ACP chunks) | P (declared transport) |
 | Tool activity | N | N (ACP) | N (`tool_use`) | N (items + approvals) | N | N | N (`tool_call`) | P |
-| Session resumption | E (Morpheus tab/ledger) | P (ACP; CLI has no resume flag) | N (`--resume`) | N (`exec resume`) | N (`--session-id`) | N (`--session`) | P (handoff, no native `session/load`) | P (`resume_flag`) |
+| Session resumption | E (Morpheus tab/ledger) | P (ACP `session/load` when advertised) | N (`--resume`) | N (`exec resume`) | N (`--session-id`) | N (`--session`) | P (`session/load` when advertised) | P (`resume_flag`) |
 | Model switching | N (`--model`) | N (`--model`) | N (`--model`) | N (`-m`) | N (`--model`) | N (`-m`) | P (`session/set_model` not wired through the CLI) | P |
 | Mid-turn steering | N (mailbox at tool boundary) | E (cancel + resend) | E (interrupt + `--resume`) | E (`turn/interrupt`; CLI kill+resume) | E | E | E (`session/cancel` + resend) | E/U |
 | Native commands | E (project commands) | P (ACP `available_commands_update`) | P (discovered, passthrough) | U | P | P | N (`available_commands_update`) | P |
@@ -32,7 +32,7 @@ CLI = official headless CLI.
 | MCP | N (built-in MCP tools) | P (own config; ACP `mcpServers` where used) | P (config discovery; harness owns the session) | P | P | P | P (`session/new` `mcpServers`) | P |
 | Sub-agents | N (`dispatch`, in-process) | U | P (native Task tool visible only as tool activity) | P | U | P (native agents not surfaced) | U | U |
 | Cancellation | N (cooperative flag) | N (ACP cancel / kill) | P (process kill; no graceful protocol) | N (app-server interrupt; CLI kill) | P (kill) | P (kill) | N (`session/cancel`) | P |
-| Recovery | P (durable plan runs; tab/ledger) | P (session discovery + handoff) | N (native resume) | N (native resume) | N | N | P (handoff packet, not native reload) | P |
+| Recovery | P (durable plan runs; tab/ledger) | P (ACP reload or handoff) | N (native resume) | N (native resume) | N | N | P (ACP reload or handoff) | P |
 
 ## Typed capabilities (Phase Four)
 
@@ -103,8 +103,10 @@ official CLI; the built-in is always found), not a live run.
 3. **Images on native CLIs.** `AcpSession` reads the advertised image
    capability. The native CLI builders do not pass image parts, so the matrix
    says `?` rather than claiming support.
-4. **ACP native session reload.** `/resume` of an ACP session builds a
-   handoff packet; it does not call a native `session/load`.
+4. **ACP native session reload.** Fixed in fixtures (KI-5). The picker and
+   interactive restart load a known session on a matching ACP harness.
+   A missing id, unsupported capability or load failure triggers a sealed
+   handoff with a visible reason. Live vendor verification remains open.
 5. **Harness sub-agents.** Claude/Codex/OpenCode may run their own sub-agents,
    but Morpheus sees them only as tool activity (if at all). A universal
    agent monitor (Phase Two) needs the harness's own child events.
@@ -115,7 +117,13 @@ official CLI; the built-in is always found), not a live run.
 - Native CLI build and flags: `NativeCli::build_command_with_options`.
 - ACP lifecycle, permissions, commands, images: `morpheus-runtime/src/acp.rs`.
 - Codex app-server lifecycle, approvals, usage: `morpheus-runtime/src/codex.rs`.
-- Session discovery: `morpheus-runtime/src/sessions.rs` and its tests.
+- Session discovery and resume use `morpheus-runtime/src/sessions.rs`.
+  `morpheus-cli/tests/session_discovery.rs` verifies structured filters,
+  the effective child scope in CLI JSON, and keyboard and mouse selection
+  in the real picker. These fixtures use local session files.
+- `morpheus-cli/tests/perf_release.rs` times a built-in worker request and
+  a subsequent `/swap pi` through the sealed handoff. The timer stops before
+  invoking the destination model.
 - Built-in loop: `morpheus-runtime/src/builtin_loop.rs` and its tests.
 - Black-box harness fixtures: `morpheus-cli/tests/cli.rs`,
   `morpheus-runtime/tests/native_delivery.rs`.

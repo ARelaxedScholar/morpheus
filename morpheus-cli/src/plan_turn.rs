@@ -7,7 +7,7 @@
 //! front ends cannot drift.
 //!
 //! Execution deliberately uses one child `morpheus run` per step via
-//! [`morpheus_runtime::tools::run_monitored_dispatch`], so a
+//! [`morpheus_runtime::tools::run_session_dispatch`], so a
 //! cancel flag can kill the running child and stop the plan before the next
 //! dispatch. The built-in `dispatch` tool keeps its in-process fast path; plan
 //! execution does not borrow it.
@@ -20,10 +20,10 @@ use morpheus_runtime::plan::{
     PlanParse, PlanRunner, TeamPlan, DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_STEP_TIMEOUT_MS,
 };
 use morpheus_runtime::team as team_config;
-use morpheus_runtime::tools::{delegation_task, run_monitored_dispatch, DispatchEvent};
+use morpheus_runtime::tools::{delegation_task, run_session_dispatch, DispatchEvent};
 use morpheus_runtime::{
     supports_native_read_only, DispatchConfig, DispatchTarget, InProcessDispatchResult,
-    NativeCliResult, PlanJournal, PlanRun, RuntimeError,
+    NativeCliResult, PlanJournal, PlanRun, RuntimeError, SessionLineageRecord,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -619,6 +619,10 @@ impl SubprocessPlanRunner {
             plan,
             original_prompt,
             &self.config,
+        )
+        .with_session_root(
+            state_dir,
+            &crate::sanitize_segment(&crate::host_name(), "local"),
         );
         let id = run.id.clone();
         self.journal = Some(PlanJournal::create(state_dir, run)?);
@@ -694,6 +698,10 @@ impl SubprocessPlanRunner {
         }
         let mut attempt = 0u32;
         let mut previous_timeout_ms = 0u64;
+        let lineage = match &self.journal {
+            Some(journal) => journal.step_lineage(id, role),
+            None => SessionLineageRecord::delegated(&self.config.tab, None, role, Some(id), None),
+        };
         loop {
             let steers = self.config.take_steers(id);
             let task_with_steers = if steers.is_empty() {
@@ -730,15 +738,14 @@ impl SubprocessPlanRunner {
             });
             let started = Instant::now();
             let started_at_unix_ms = morpheus_runtime::now_unix_ms();
-            let result = run_monitored_dispatch(
+            let result = run_session_dispatch(
                 &self.workspace,
                 &self.config,
-                role,
+                &lineage,
                 target,
                 &delegation_task(role, &task_for_attempt),
                 attempt_timeout_ms,
                 Some(self.cancel.as_ref()),
-                id,
             );
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if let Some(journal) = self.journal.as_ref() {
@@ -1422,6 +1429,7 @@ mod tests {
             ],
             max_rounds: 1,
             max_parallel: morpheus_runtime::plan::DEFAULT_PLAN_MAX_PARALLEL,
+            isolated_worktrees: false,
         };
         let mut runner = SubprocessPlanRunner {
             workspace: dir.clone(),
@@ -1625,6 +1633,7 @@ mod tests {
             }],
             max_rounds: 1,
             max_parallel: 1,
+            isolated_worktrees: false,
         };
         let mut runner = SubprocessPlanRunner {
             workspace: dir.clone(),
@@ -1823,6 +1832,7 @@ esac
             ],
             max_rounds: 1,
             max_parallel: 1,
+            isolated_worktrees: false,
         };
         let mut runner = SubprocessPlanRunner {
             workspace: dir.clone(),

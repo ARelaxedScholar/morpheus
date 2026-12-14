@@ -154,30 +154,17 @@ fn ctrl_c_stops_the_running_tool_and_leaves_no_orphans() {
     tui.write_text("delegate a long tool").expect("type");
     tui.enter().expect("enter");
 
-    // Open the monitor and wait for the tool to be visibly running.
-    let mut opened = false;
-    for _ in 0..80 {
-        tui.alt('a').expect("Alt+A");
-        if tui
-            .wait_for("◆ sub-agents", Duration::from_millis(350))
-            .is_some()
-        {
-            opened = true;
-            break;
-        }
-    }
-    assert!(opened, "monitor never opened\n{}", tui.dump());
-    tui.wait_for_text("WORKER-CANCEL-READY", START);
-    tui.wait_for_text(MARKER, Duration::from_secs(10));
-    let spawned_at = std::time::Instant::now();
-    while marker_processes().is_empty() && spawned_at.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // Alt+A toggles the pane. Wait for the worker first, so a second
+    // keystroke cannot close a monitor whose first frame was still pending.
     assert!(
-        !marker_processes().is_empty(),
+        support::wait_until(START, || (!marker_processes().is_empty()).then_some(())).is_some(),
         "the long-running tool never started\n{}",
         tui.dump()
     );
+    tui.alt('a').expect("Alt+A");
+    tui.wait_for_text("◆ sub-agents", START);
+    tui.wait_for_text("WORKER-CANCEL-READY", START);
+    tui.wait_for_text(MARKER, Duration::from_secs(10));
 
     // Ctrl+C while the monitor is open cancels the active turn.
     tui.ctrl('c').expect("ctrl+c");
@@ -206,16 +193,10 @@ fn ctrl_c_stops_the_running_tool_and_leaves_no_orphans() {
         tui.dump()
     );
     // The monitor must resolve the tab instead of spinning forever.
-    assert!(
-        tui.screen_contains("0 running"),
-        "the monitor still reports a running worker\n{}",
-        tui.dump()
-    );
-    assert!(
-        tui.screen_contains("cancelled"),
-        "the agent tab never showed the cancellation\n{}",
-        tui.dump()
-    );
+    tui.wait_until(Duration::from_secs(5), |screen| {
+        screen.contains("0 running") && screen.contains("cancelled")
+    })
+    .unwrap_or_else(|| panic!("the monitor never resolved cancellation\n{}", tui.dump()));
 
     // Close the monitor and read the transcript: a cancellation is reported,
     // not silently swallowed.

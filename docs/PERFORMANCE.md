@@ -1,40 +1,140 @@
 # Performance baseline
 
-Release build, measured 2026-12-12 on Linux amd64 (container). These are
-**wall-clock regression signals**, not vendor-independent promises. Every
-number is reproducible with the command below; provider latency is separated
-from Morpheus overhead.
+## Release measurements on 2026-12-13
 
-## How to reproduce
+The baseline is the incoming working tree on `82d4127`, including the
+uncommitted session and plan work. Both builds used the same Linux x86-64
+host and the same benchmark code. The host had competing CPU load. Timing
+and RSS vary with scheduling and cache state. All providers here are local
+fixtures. The reports identify the binary used for each PTY run.
+
+### Reproduction
 
 ```sh
-cargo build --release
-MORPHEUS_PERF_BIN="$PWD/target/release/morpheus" \
-  cargo test -p morpheus-cli --test perf -- \
+cargo build --locked --release -p morpheus-cli
+MORPHEUS_PERF_BIN="$PWD/target/release/morpheus" MORPHEUS_PERF_BUDGETS=1 \
+  cargo test --locked -p morpheus-cli --test perf --test perf_release -- \
+  --ignored --nocapture --test-threads=1
+cargo test --locked --release -p morpheus-runtime --lib builtin_hot_path_report -- \
   --ignored --nocapture --test-threads=1
 ```
 
-The benchmark isolates `HOME` and all XDG directories inside its own temp
-workspace and disables live model discovery. It talks to a local
-OpenAI-compatible SSE provider with a fixed 20 ms delay, so the measured
-"first content" includes that delay and Morpheus overhead, not a real network.
+The CLI fixtures isolate HOME and XDG and disable live model discovery.
+A cold launch uses a fresh profile. It does not flush the OS page cache.
+The PTY responds to the terminal capabilities probe and wakes waiters on
+output. It checks clean exits. Git checkpoints run in a small temporary
+repository and the test verifies the contents of an untracked file in the
+checkpoint. Model dispatch requires an HTTP request containing messages.
+The provider marks the first SSE text write after a 300 ms delay. This
+separates submit time from the time to show the provider's first token.
 
-## Results
+### Built-in tools and request preparation
 
-| Metric | Median | p95 | Reference budget | State |
-|---|---:|---:|---:|---|
-| `status` cold start (first run) | — | — | ≤ 1,000 ms | not reported separately; warmed first |
-| `status` warm start | 1 ms | 1 ms | ≤ 1,000 ms | pass |
-| First content, cold workspace (mock provider) | 36 ms | — | ≤ 3,000 ms | pass |
-| First content, warm (mock provider) | 27 ms | 27 ms | ≤ 1,000 ms | pass |
-| Whole one-shot turn (mock provider) | 27 ms | 28 ms | ≤ 2,000 ms | pass |
-| Deterministic `learn` (no model) | 1 ms | 2 ms | ≤ 500 ms | pass |
-| `learn` with one mock model call | 22 ms | 22 ms | — | reference |
-| Peak RSS (one-shot process) | 9,680 KiB | — | ≤ 150,000 KiB | pass |
+Five paired runs in alternating order. Each cell shows the median of the
+five reported percentiles in **microseconds**. Each run uses 10 warmups
+and 201 timed samples per case. The implementer fixture builds a first
+request and digest without network traffic. The read fixture checks every
+result against the same warm nine-byte UTF-8 file.
 
-Environment: `target/release/morpheus`, isolated `HOME`/XDG, local mock
-provider, `--model perf-model`, no MCP servers configured. The 20 ms provider
-delay is included in first-content and turn-total.
+| Work | Before p50 | After p50 | Before p95 | After p95 | Before p99 | After p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| Prepare and hash request | 251.8 | 181.4 | 3,456.0 | 3,258.3 | 9,437.6 | 3,865.9 |
+| 1 read | 20.0 | 17.9 | 22.7 | 19.4 | 61.0 | 46.9 |
+| 2 reads | 2,376.4 | 50.1 | 5,039.2 | 71.3 | 6,681.7 | 3,138.6 |
+| 4 reads | 3,004.9 | 102.7 | 5,267.7 | 137.1 | 8,207.4 | 4,185.8 |
+| 8 reads | 3,751.3 | 212.9 | 12,185.1 | 3,404.8 | 18,355.3 | 6,410.2 |
+| 9 reads | 4,860.3 | 233.1 | 12,186.3 | 3,448.5 | 21,667.1 | 6,439.8 |
+
+The turn thread handles a chunk of up to eight plain reads when all files
+are regular, granted, at most 8 KiB each and have no custom output filter.
+A lone tail call stays on that thread too. Other multi-call read-only
+chunks retain scoped workers. Every read still validates the path and grant.
+The fixture does not establish the crossover for cold storage, large files
+or network mounts. Timings include scheduler delays, especially at p99.
+
+The free-role `hello world` dry run produced identical request bodies and
+SHA-256 digests across builds for both freehand settings. With freehand off,
+the tool list contained 9 tools and 4,932 bytes. With freehand on, it
+contained 2 tools and 997 bytes. The reported input prefix was 1,767 tokens
+in both modes.
+
+### One-shot commands
+
+The local one-shot provider adds 20 ms. Warm measurements include that
+delay. The table reports the median across 21 paired benchmark runs in
+milliseconds except where noted.
+
+| Metric | Before | After | Budget |
+|---|---:|---:|---:|
+| First status | 14 | 15 | < 1,000 |
+| Warm status, p50 / p95 | 13 / 16 | 14 / 17 | < 1,000 p50 |
+| First content on a cold turn | 43 | 48 | < 3,000 |
+| Warm first content, p50 / p95 | 42 / 46 | 42 / 49 | < 1,000 p50 |
+| Whole turn, p50 / p95 | 44 / 46 | 46 / 51 | < 2,000 p50 |
+| Deterministic learn, p50 / p95 | 15 / 17 | 14 / 17 | < 500 p50 |
+| Learn with a model call, p50 / p95 | 37 / 39 | 36 / 40 | — |
+| Peak child RSS (KiB) | 7,296 | 7,244 | < 150,000 |
+
+Each run samples warm status seven times and warm turns three times. The
+reported p95 for those small series is their maximum.
+
+The 5 ms increase in cold first content warranted a second check. In a
+separate series of 101 alternating pairs, each launch used a fresh profile,
+one status command and a single free-role turn. A local HTTP server again
+waited 20 ms. Timing ran from process launch to the first `bench-ok` bytes
+on stdout. Median latency was 44.91 ms before and 45.01 ms after, with
+p95 of 53.31 and 52.14 ms and p99 of 61.30 and 56.85 ms. The median
+within-pair change was +0.02 ms. The 5 ms shift did not repeat.
+
+### Interactive results
+
+The table gives the median of seven paired PTY runs in milliseconds.
+The search timer starts when typing begins and includes any remaining background
+indexing. The 2,300 seeded tabs comprise 2,000 primaries and 300 children.
+The picker query matches a title. The separate CLI test below searches
+for an assistant reply.
+
+| Metric | Before | After | Budget |
+|---|---:|---:|---:|
+| First interactive frame | 29 | 27 | < 1,500 |
+| Typed text visible | 4 | 4 | < 250 |
+| Enter to model request | 150 | 152 | < 1,000 |
+| First SSE text to screen | 12 | 13 | < 250 |
+| Enter to screen, including delay | 466 | 461 | — |
+| External Pi fixture, median of five | 60 | 59 | < 500 |
+| Dispatch tool write to built-in worker request | 20 | 17 | — |
+| Enter on `/swap pi` to sealed handoff | 21 | 13 | — |
+| Picker opens | 7 | 8 | < 500 |
+| Picker finds `PERF-TOPIC-0042` | 401 | 286 | < 500 |
+| Replay 3,000 messages | 233 | 206 | < 3,000 |
+| Replay 1,000 tool calls | 259 | 158 | < 3,000 |
+| CLI finds a primary behind 10,000 sidechains | 214 | 169 | < 1,000 |
+| Idle CPU over 1.5 s (% of one core) | 5.33 | 5.33 | — |
+| Idle RSS (KiB) | 8,392 | 8,280 | < 150,000 |
+| Peak child RSS through the first pane exit (KiB) | 7,992 | 7,908 | — |
+| Idle child processes | 0 | 0 | 0 |
+
+Picker search times ranged from 311 to 919 ms before and 214 to 504 ms
+after. Two baseline runs and one revised run exceeded the 500 ms budget.
+The separate run with budget assertions enabled passed at 349 ms.
+Investigate the remaining variability under CPU and filesystem load.
+
+The worker test checks that the supervisor received the worker reply, then
+verifies the source, destination and sealed packet in the terminal. It stops
+before sending a prompt to the destination. The idle sample includes the
+animated welcome screen. RSS samples use Linux /proc and getrusage.
+
+The primary-only CLI search places one unique marker in the assistant
+response of a Claude-format conversation. The test verifies a complete scan
+and the exact matching ID. A single run on the revised build recorded
+18 ms for 100 conversations, 136 ms for 1,000 and 573 ms for 10,000.
+
+## Historical measurements from 2026-12-12
+
+The historical numbers below use an older driver in a Linux container.
+The old terminal driver polled every 20 ms. It could count a connection
+prewarm as dispatch and measured first-token overhead by subtracting a
+nominal delay. Use the 2026-12-13 protocol for new comparisons.
 
 ### Model resolution (reasonix, release, isolated HOME)
 
@@ -50,8 +150,7 @@ measured:
 
 So the correctness fix costs one bounded harness-catalog call on a cold
 external-harness run (38 ms here) and nothing on the warm path. The TUI does the
-same call on a background thread after the first frame; the first interactive
-frame remains 21 ms in the PTY budget below.
+same call on a background thread after the first frame; the historical PTY measurement was 21 ms.
 
 ## Measurement note: ambient configuration dominates cold start
 
@@ -66,44 +165,6 @@ A user with several MCP servers can legitimately pay seconds on the first
 turn. That cost must be attributed to discovery, not hidden in a generic
 "cold start" number. The benchmark now refuses to inherit ambient configs so a
 regression in our own code is visible.
-
-## Interactive, dispatch, search and footprint (release)
-
-Measured 2026-12-12 with `tests/perf_release.rs` against
-`target/release/morpheus`, through a real PTY and a real local provider:
-
-```sh
-cargo build --release
-MORPHEUS_PERF_BIN="$PWD/target/release/morpheus" \
-  cargo test -p morpheus-cli --test perf_release -- \
-  --ignored --nocapture --test-threads=1
-```
-
-| Metric | Value | Reference budget | State |
-|---|---:|---:|---|
-| First interactive frame | 21 ms | ≤ 1,500 ms | pass |
-| First keystroke echo | 20 ms | ≤ 250 ms | pass |
-| Enter → provider dispatch | 0 ms (local) | ≤ 1,000 ms | pass |
-| Provider first token → screen | 388 ms (300 ms injected provider delay) | n/a | pass |
-| Morpheus first-token overhead | 88 ms | ≤ 250 ms | pass |
-| Child process dispatch (fake harness, median of 5) | 9 ms | ≤ 500 ms | pass |
-| `/resume` open over 2,301 sessions | 20 ms | ≤ 500 ms | pass |
-| Content search over 2,301 sessions | 20 ms | ≤ 500 ms | pass |
-| Resume a 3,000-turn conversation | 62 ms | ≤ 3,000 ms | pass |
-| Idle TUI RSS | 11.0 MiB | ≤ 150 MiB | pass |
-| Peak child RSS (one-shot) | 17.3 MiB | ≤ 150 MiB | pass |
-| Idle child processes | 0 | 0 | pass |
-| Prompt prefix (free role, "hello world") | 1,767 tokens | — | reference |
-| Tool schema bytes / count | 4,932 B / 9 tools | — | reference |
-
-Seeding the 2,300-session fixture takes 77 ms; discovery itself is bounded
-head/tail reads (the runtime unit test reports 2,301 sessions in ~60 ms).
-
-**Measurement note.** The PTY harness answers crossterm's primary-device-
-attributes probe. Without that reply crossterm waits its full 2,000 ms timeout
-before the first frame, so a naive PTY measurement reports a fake 2 s startup
-regression. The harness now behaves like a terminal; the number above is the
-render time, not the probe timeout.
 
 ## Ten-thousand-session retrieval and unbounded content search (release)
 
@@ -144,19 +205,16 @@ takes 0.81 s release / 5.4 s debug with ~34 MiB peak RSS.
 
 ## Still unmeasured
 
-- Live provider latency (network) and live harness token accounting. The mock
-  subtracts its injected delay, so this is Morpheus overhead only.
-- Idle CPU under long soak (hours).
-- Rendering a conversation with thousands of *tool calls* (3,000 plain turns
-  are covered).
-- Token overhead for every role/harness combination; the table records the
-  free/built-in role only.
+- Live network latency and provider-reported token usage across all roles and harnesses.
+- Idle CPU and memory growth over a multi-hour soak.
+- Read batches across cold or remote storage and the crossover at different file sizes.
+- Harness switching with long histories and a live destination model.
 
 ## Hot-path rules
 
-- A regression in a table row is a bug, not a trade-off.
-- No optimization lands without a before/after number from this harness.
-- Keep provider latency out of Morpheus-overhead claims; the mock's fixed
-  delay is the separator.
-- `MORPHEUS_PERF_BUDGETS=1` turns both performance tests into CI assertions;
-  a budget failure is a regression, not a trade-off.
+- Investigate regressions against the same fixture and configuration.
+- Record before and after measurements for performance changes.
+- Time provider latency separately from terminal and runtime overhead.
+- Set `MORPHEUS_PERF_BUDGETS=1` to enforce CLI and PTY budgets. The
+  built-in percentile report, primary body scan, worker and switch timings
+  are descriptive. Their correctness assertions run whenever invoked.

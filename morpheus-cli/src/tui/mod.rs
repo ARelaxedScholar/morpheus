@@ -12,6 +12,7 @@ mod markdown;
 mod selection;
 #[cfg(test)]
 mod tests;
+mod wrap;
 
 use self::clipboard::*;
 use self::emblem::*;
@@ -45,6 +46,7 @@ use morpheus_core::{
     AdapterTier, BudgetMeterMode, EdgMode, FreehandMode, Grant, MarkState, ModelTier, PolicyAxes,
     ReceiptsMode, RefusalReason,
 };
+use morpheus_runtime::acp::AcpResume;
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
     SteerMailbox,
@@ -68,10 +70,10 @@ use morpheus_runtime::plan::{
 use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::sessions::{
-    append_morpheus_transcript_turn_rich, discover_resumable_sessions_streaming_with_cache,
+    append_morpheus_transcript_message, discover_resumable_sessions_streaming_with_cache,
     extract_conversation_replay, resume_foreign_session, search_session_content,
-    session_search_text, PreviewRole, ReplayToolCall, ResumableSession, SessionSource,
-    HANDOFF_MAX_USER_MESSAGES,
+    session_search_text, PreviewMessage, PreviewRole, ReplayToolCall, ResumableSession,
+    SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
 use morpheus_runtime::team as team_config;
 use morpheus_runtime::{
@@ -1441,12 +1443,68 @@ enum WorkerMsg {
     Finished(Box<WorkerResult>),
 }
 
+#[derive(Default)]
+struct ResumeReplay {
+    turns: usize,
+    tools: usize,
+    source_bytes: u64,
+    acp_session_id: Option<String>,
+}
+
+struct PendingAcpResume {
+    session: ResumableSession,
+    replay: ResumeReplay,
+    generation: u64,
+    harness: String,
+    tab: String,
+}
+
 struct WarmAcp {
     harness: String,
     model: String,
+    /// A fresh fallback session still needs the same model selection as a
+    /// cold first turn. A loaded conversation already has its own model.
+    needs_model: bool,
     effort: Option<String>,
     permission: PermissionPosture,
     session: AcpSession,
+}
+
+impl WarmAcp {
+    fn resume(
+        previous: Option<Self>,
+        harness: String,
+        model: String,
+        permission: PermissionPosture,
+        dir: &Path,
+        id: &str,
+    ) -> Result<(Self, AcpResume), RuntimeError> {
+        if let Some(mut warm) = previous {
+            if warm.harness == harness
+                && warm.model == model
+                && warm.permission == permission
+                && warm.session.is_alive()
+            {
+                let outcome = warm.session.resume_or_new(id, dir)?;
+                warm.needs_model = outcome != AcpResume::Loaded;
+                warm.effort = None;
+                return Ok((warm, outcome));
+            }
+        }
+        let (program, args) = acp_launch(&harness, permission, &model);
+        let (session, outcome) = AcpSession::spawn_resuming(program, &args, dir, id)?;
+        Ok((
+            Self {
+                harness,
+                model,
+                needs_model: outcome != AcpResume::Loaded,
+                effort: None,
+                permission,
+                session,
+            },
+            outcome,
+        ))
+    }
 }
 
 struct WarmCodex {
@@ -1535,7 +1593,9 @@ impl ActiveCancel {
 }
 
 enum WorkerResult {
+    AcpResume(Result<Box<(WarmAcp, AcpResume)>, String>),
     Assistant {
+        acp_session_id: Option<String>,
         harness: String,
         text: String,
         tools: Vec<ToolPill>,
@@ -2269,6 +2329,8 @@ struct SessionIndex {
     dirty_sort: bool,
     version: u64,
     rx: Option<Receiver<SessionIndexMsg>>,
+    /// Optional explicit home directory (used in tests for hermetic stores).
+    home_override: Option<PathBuf>,
 }
 
 impl SessionIndex {
@@ -2281,6 +2343,23 @@ impl SessionIndex {
             dirty_sort: false,
             version: 0,
             rx: None,
+            home_override: None,
+        };
+        idx.spawn_scan(workspace_dir, host, true);
+        idx
+    }
+
+    #[cfg(test)]
+    fn start_with_home(workspace_dir: &std::path::Path, host: &str, home: PathBuf) -> Self {
+        let mut idx = Self {
+            sessions: Vec::new(),
+            by_path: HashMap::new(),
+            scanning: false,
+            pending_refresh: false,
+            dirty_sort: false,
+            version: 0,
+            rx: None,
+            home_override: Some(home),
         };
         idx.spawn_scan(workspace_dir, host, true);
         idx
@@ -2301,10 +2380,11 @@ impl SessionIndex {
     fn spawn_scan(&mut self, workspace_dir: &std::path::Path, host: &str, seed_from_disk: bool) {
         let cache_path = workspace_dir
             .join(".morpheus")
-            .join("sessions_cache_v2.json");
+            .join("sessions_cache_v4.json");
         let (tx, rx) = mpsc::channel();
         let dir = workspace_dir.to_path_buf();
         let host = host.to_string();
+        let home_override = self.home_override.clone();
         let existing = if seed_from_disk {
             None
         } else {
@@ -2329,7 +2409,7 @@ impl SessionIndex {
                 return;
             }
             let mut collected = Vec::with_capacity(cached_map.len());
-            discover_resumable_sessions_streaming_with_cache(&dir, &host, &cached_map, |session| {
+            let on_session = |session: ResumableSession| {
                 let unchanged = cached_map
                     .get(&session.path)
                     .is_some_and(|prev| prev == &session);
@@ -2339,7 +2419,23 @@ impl SessionIndex {
                 } else {
                     tx.send(SessionIndexMsg::Item(session)).is_ok()
                 }
-            });
+            };
+            if let Some(ref home) = home_override {
+                morpheus_runtime::discover_resumable_sessions_streaming_with_home_and_cache(
+                    &dir,
+                    &host,
+                    Some(home.as_path()),
+                    &cached_map,
+                    on_session,
+                );
+            } else {
+                discover_resumable_sessions_streaming_with_cache(
+                    &dir,
+                    &host,
+                    &cached_map,
+                    on_session,
+                );
+            }
             collected.sort_by_key(|a| std::cmp::Reverse(a.updated_unix_ms));
             // Persist the cache on the background thread (atomic rename) so the
             // TUI thread never stalls writing JSON and readers never see a
@@ -2365,8 +2461,13 @@ impl SessionIndex {
         let mut disconnected = false;
         let mut changed = false;
         if let Some(rx) = &self.rx {
-            // Drain newly discovered sessions in O(1) per item via `by_path`.
-            for _ in 0..256 {
+            // Drain ready rows within a small slice of a frame. A fixed
+            // row count made a fast scanner wait many frames for the UI.
+            let started = Instant::now();
+            for count in 0..4096 {
+                if count != 0 && count % 64 == 0 && started.elapsed() >= Duration::from_millis(2) {
+                    break;
+                }
                 match rx.try_recv() {
                     Ok(SessionIndexMsg::Seed(seeded)) => {
                         self.by_path = seeded
@@ -2381,13 +2482,20 @@ impl SessionIndex {
                     }
                     Ok(SessionIndexMsg::Item(item)) => {
                         if let Some(&idx) = self.by_path.get(&item.path) {
+                            self.dirty_sort |=
+                                self.sessions[idx].updated_unix_ms != item.updated_unix_ms;
                             self.sessions[idx] = item;
                         } else {
+                            // Cold scans already stream newest first. Rebuild the
+                            // path map only if a refresh disturbed that order.
+                            self.dirty_sort |= self
+                                .sessions
+                                .last()
+                                .is_some_and(|last| last.updated_unix_ms < item.updated_unix_ms);
                             let idx = self.sessions.len();
                             self.by_path.insert(item.path.clone(), idx);
                             self.sessions.push(item);
                         }
-                        self.dirty_sort = true;
                         self.version = self.version.wrapping_add(1);
                         changed = true;
                     }
@@ -2458,12 +2566,23 @@ enum DeepSearchMsg {
 struct ResumePicker {
     source_filter: Option<usize>,
     query: String,
+    /// Sub-sessions are hidden by default, matching
+    /// `SessionSearchQuery.include_children = false`. Ctrl+T reveals them and
+    /// badges every row so a delegated worker can never masquerade as a main
+    /// conversation.
+    show_children: bool,
     cursor: usize,
     selected: usize,
-    cached_key: Option<(u64, Option<usize>, String, u64)>,
+    cached_key: Option<(u64, Option<usize>, String, u64, bool)>,
     cached_indices: Vec<usize>,
     /// Query the background raw-text search is running for.
     deep_query: String,
+    /// Input that produced the current hits. A paste and Enter can arrive
+    /// in one event batch, before the next background search starts.
+    deep_input: Option<(String, bool)>,
+    /// Filters change which bodies were read, even when the text is unchanged.
+    deep_filters: morpheus_runtime::ParsedSessionQuery,
+    children_visible: bool,
     /// Sessions whose *contents* matched `deep_query` (not their title).
     deep_hits: std::collections::HashSet<PathBuf>,
     deep_rx: Option<Receiver<DeepSearchMsg>>,
@@ -2479,17 +2598,27 @@ struct ResumePicker {
 /// Shortest query worth a raw-text scan of the whole session store.
 const MIN_DEEP_QUERY_CHARS: usize = 3;
 
+impl Drop for ResumePicker {
+    fn drop(&mut self) {
+        self.stop_deep_search();
+    }
+}
+
 impl ResumePicker {
     fn open(initial_query: String) -> Self {
         let cursor = initial_query.len();
         Self {
             source_filter: None,
             query: initial_query,
+            show_children: false,
             cursor,
             selected: 0,
             cached_key: None,
             cached_indices: Vec::new(),
             deep_query: String::new(),
+            deep_input: None,
+            deep_filters: Default::default(),
+            children_visible: false,
             deep_hits: std::collections::HashSet::new(),
             deep_rx: None,
             deep_stop: None,
@@ -2500,16 +2629,32 @@ impl ResumePicker {
     }
 
     /// Score a row against the query: `None` means filtered out, higher sorts
-    /// first. Title/label matches outrank raw-content matches.
+    /// first. Exact title/metadata substring matches outrank fuzzy matches,
+    /// which outrank raw-content hits.
     fn match_score(&self, query: &str, session: &ResumableSession) -> Option<i32> {
         if query.is_empty() {
             return Some(0);
         }
-        let hay = session_search_text(session);
-        if let Some(score) = fuzzy_score(query, &hay) {
+        if session.title.to_ascii_lowercase().contains(query)
+            || session.full_label().to_ascii_lowercase().contains(query)
+        {
+            return Some(20_000);
+        }
+        let mut hay = session_search_text(session);
+        hay.make_ascii_lowercase();
+        if hay.contains(query) {
+            return Some(10_000);
+        }
+        if let Some(score) = fuzzy_score_lowercase(query, &hay) {
             return Some(score.saturating_add(2));
         }
-        self.deep_hits.contains(&session.path).then_some(0)
+        (self.deep_input_current() && self.deep_hits.contains(&session.path)).then_some(0)
+    }
+
+    fn deep_input_current(&self) -> bool {
+        self.deep_input.as_ref().is_some_and(|(input, children)| {
+            input == &self.query && *children == self.show_children
+        })
     }
 
     /// Start (or replace) the background raw-text search for the current query.
@@ -2518,7 +2663,12 @@ impl ResumePicker {
     /// findable "even though I know what was in it" only if the picker also
     /// searches the bodies of the files.
     fn ensure_deep_search(&mut self, all: &[ResumableSession]) {
-        let query = self.query.trim().to_lowercase();
+        if self.deep_input_current() {
+            return;
+        }
+        let mut parsed = morpheus_runtime::ParsedSessionQuery::parse(&self.query);
+        let include_children = *parsed.include_children.get_or_insert(self.show_children);
+        let query = parsed.text.take().unwrap_or_default().to_lowercase();
         if query.chars().count() < MIN_DEEP_QUERY_CHARS {
             if !self.deep_query.is_empty() {
                 self.stop_deep_search();
@@ -2526,9 +2676,11 @@ impl ResumePicker {
                 self.deep_incomplete = false;
                 self.deep_version = self.deep_version.wrapping_add(1);
             }
+            self.deep_input = Some((self.query.clone(), self.show_children));
             return;
         }
-        if query == self.deep_query {
+        if query == self.deep_query && self.deep_filters == parsed {
+            self.deep_input = Some((self.query.clone(), self.show_children));
             return;
         }
         // Extending a finished query can only narrow the result set, so rescan
@@ -2536,14 +2688,19 @@ impl ResumePicker {
         // nothing instead of re-reading the whole store per keystroke.
         let narrow = self.deep_complete
             && !self.deep_query.is_empty()
+            && self.deep_filters == parsed
             && query.starts_with(&self.deep_query);
         let paths: Vec<_> = all
             .iter()
+            .filter(|s| include_children || !s.is_child)
+            .filter(|s| parsed.matches_filters(s))
             .filter(|s| !narrow || self.deep_hits.contains(&s.path))
-            .map(|s| (s.path.clone(), s.search_path()))
+            .map(|s| (s.path.clone(), s.source.clone()))
             .collect();
         self.stop_deep_search();
+        self.deep_input = Some((self.query.clone(), self.show_children));
         self.deep_query = query.clone();
+        self.deep_filters = parsed;
         self.deep_hits.clear();
         self.deep_complete = false;
         self.deep_incomplete = false;
@@ -2553,11 +2710,11 @@ impl ResumePicker {
         self.deep_stop = Some(Arc::clone(&stop));
         self.deep_rx = Some(rx);
         std::thread::spawn(move || {
-            for (path, search_path) in paths {
+            for (path, source) in paths {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let found = search_session_content(&search_path, &query, &stop);
+                let found = search_session_content(&source.search_path(&path), &query, &stop);
                 if found.matched {
                     if tx.send(DeepSearchMsg::Hit(path)).is_err() {
                         return;
@@ -2579,6 +2736,7 @@ impl ResumePicker {
             stop.store(true, Ordering::Relaxed);
         }
         self.deep_rx = None;
+        self.deep_input = None;
         self.deep_query.clear();
     }
 
@@ -2629,29 +2787,48 @@ impl ResumePicker {
         all: &[ResumableSession],
         index_version: u64,
     ) -> &'a [usize] {
-        let cache_hit = self.cached_key.as_ref().is_some_and(|(v, f, q, d)| {
+        let cache_hit = self.cached_key.as_ref().is_some_and(|(v, f, q, d, c)| {
             *v == index_version
                 && *f == self.source_filter
                 && q == &self.query
                 && *d == self.deep_version
+                && *c == self.show_children
         });
         if !cache_hit {
             let src_filter = self.active_source_filter();
-            let q = self.query.trim();
+            let parsed = morpheus_runtime::ParsedSessionQuery::parse(&self.query);
+            let include_children = parsed.include_children.unwrap_or(self.show_children);
+            self.children_visible = include_children;
+            let q = parsed
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             if q.is_empty() {
-                self.cached_indices = all
+                let mut indices: Vec<usize> = all
                     .iter()
                     .enumerate()
-                    .filter(|(_, s)| !s.is_child)
+                    .filter(|(_, s)| include_children || !s.is_child)
                     .filter(|(_, s)| src_filter.is_none_or(|f| &s.source == f))
+                    .filter(|(_, s)| parsed.matches_filters(s))
                     .map(|(i, _)| i)
                     .collect();
+                if include_children {
+                    // Revealing children must not let the newest delegated
+                    // sidechain displace a primary conversation: keep every
+                    // primary first, newest-first inside each group.
+                    indices.sort_by_key(|&index| all[index].is_child);
+                }
+                self.cached_indices = indices;
             } else {
                 let mut scored: Vec<(i32, usize)> = all
                     .iter()
                     .enumerate()
+                    .filter(|(_, s)| include_children || !s.is_child)
                     .filter(|(_, s)| src_filter.is_none_or(|f| &s.source == f))
-                    .filter_map(|(i, s)| self.match_score(q, s).map(|score| (score, i)))
+                    .filter(|(_, s)| parsed.matches_filters(s))
+                    .filter_map(|(i, s)| self.match_score(&q, s).map(|score| (score, i)))
                     .collect();
                 // Stable sort keeps newest-first order inside each score band.
                 scored.sort_by_key(|a| (all[a.1].is_child, std::cmp::Reverse(a.0)));
@@ -2662,6 +2839,7 @@ impl ResumePicker {
                 self.source_filter,
                 self.query.clone(),
                 self.deep_version,
+                self.show_children,
             ));
             if self.selected >= self.cached_indices.len() {
                 self.selected = self.cached_indices.len().saturating_sub(1);
@@ -2670,23 +2848,21 @@ impl ResumePicker {
         &self.cached_indices
     }
 
-    fn insert_char(&mut self, c: char, all: &[ResumableSession]) {
+    fn insert_char(&mut self, c: char) {
         self.cursor = self.cursor.min(self.query.len());
         self.query.insert(self.cursor, c);
         self.cursor += c.len_utf8();
         self.selected = 0;
-        self.clamp_selection(all);
     }
 
-    fn insert_str(&mut self, s: &str, all: &[ResumableSession]) {
+    fn insert_str(&mut self, s: &str) {
         self.cursor = self.cursor.min(self.query.len());
         self.query.insert_str(self.cursor, s);
         self.cursor += s.len();
         self.selected = 0;
-        self.clamp_selection(all);
     }
 
-    fn backspace(&mut self, all: &[ResumableSession]) {
+    fn backspace(&mut self) {
         self.cursor = self.cursor.min(self.query.len());
         if self.cursor == 0 {
             return;
@@ -2698,21 +2874,19 @@ impl ResumePicker {
             .unwrap_or(0);
         self.query.drain(prev..self.cursor);
         self.cursor = prev;
-        self.clamp_selection(all);
     }
 
-    fn delete_forward(&mut self, all: &[ResumableSession]) {
+    fn delete_forward(&mut self) {
         self.cursor = self.cursor.min(self.query.len());
         if self.cursor >= self.query.len() {
             return;
         }
         if let Some(ch) = self.query[self.cursor..].chars().next() {
             self.query.drain(self.cursor..self.cursor + ch.len_utf8());
-            self.clamp_selection(all);
         }
     }
 
-    fn delete_word_back(&mut self, all: &[ResumableSession]) {
+    fn delete_word_back(&mut self) {
         self.cursor = self.cursor.min(self.query.len());
         if self.cursor == 0 {
             return;
@@ -2722,17 +2896,15 @@ impl ResumePicker {
         let cut = prev_word_boundary(&before[..trimmed_len]);
         self.query.drain(cut..self.cursor);
         self.cursor = cut;
-        self.clamp_selection(all);
     }
 
-    fn kill_to_start(&mut self, all: &[ResumableSession]) {
+    fn kill_to_start(&mut self) {
         self.cursor = self.cursor.min(self.query.len());
         if self.cursor == 0 {
             return;
         }
         self.query.drain(..self.cursor);
         self.cursor = 0;
-        self.clamp_selection(all);
     }
 
     fn move_left(&mut self) {
@@ -2784,34 +2956,18 @@ impl ResumePicker {
         self.selected = 0;
     }
 
-    fn filtered<'a>(&self, all: &'a [ResumableSession]) -> Vec<&'a ResumableSession> {
-        let src_filter = self.active_source_filter();
-        let q = self.query.trim();
-        let mut scored: Vec<(i32, &'a ResumableSession)> = all
-            .iter()
-            .filter(|s| !s.is_child || !q.is_empty())
-            .filter(|s| src_filter.is_none_or(|f| &s.source == f))
-            .filter_map(|s| {
-                if q.is_empty() {
-                    Some((0, s))
-                } else {
-                    self.match_score(q, s).map(|score| (score, s))
-                }
-            })
-            .collect();
-        if !q.is_empty() {
-            scored.sort_by_key(|a| (a.1.is_child, std::cmp::Reverse(a.0)));
-        }
-        scored.into_iter().map(|(_, s)| s).collect()
+    /// Reveal or hide delegated sub-sessions. The default listing is primary
+    /// user conversations only; when revealed, children are explicitly badged
+    /// and sorted after every primary.
+    fn toggle_children(&mut self) {
+        self.show_children = !self.show_children;
+        self.selected = 0;
     }
 
-    fn clamp_selection(&mut self, all: &[ResumableSession]) {
-        let len = self.filtered(all).len();
-        if len == 0 {
-            self.selected = 0;
-        } else if self.selected >= len {
-            self.selected = len - 1;
-        }
+    /// Keyboard and mouse selection must resolve the same rows as the renderer.
+    fn row_at<'a>(&mut self, index: &'a SessionIndex, row: usize) -> Option<&'a ResumableSession> {
+        let rows = self.filtered_indices_cached(&index.sessions, index.version);
+        index.sessions.get(*rows.get(row)?)
     }
 }
 
@@ -3885,6 +4041,7 @@ struct TuiState {
     session_index: SessionIndex,
     task_rx: Option<Receiver<McpProbeMsg>>,
     resumed_context: Option<String>,
+    acp_resume: Option<Box<PendingAcpResume>>,
     /// Handoff block taken for the in-flight turn; restored when nothing was
     /// actually dispatched (dry-run, refusal, error).
     pending_handoff: Option<String>,
@@ -4063,6 +4220,24 @@ fn acp_command_args(harness: &str, posture: PermissionPosture) -> Vec<String> {
     let mut args = vec!["acp".to_string()];
     args.extend(acp_permission_args_for(harness, posture));
     args
+}
+
+fn acp_launch(
+    harness: &str,
+    permission: PermissionPosture,
+    model: &str,
+) -> (&'static str, Vec<String>) {
+    if harness == "reasonix" {
+        let mut args = acp_command_args(harness, permission);
+        if !model.is_empty() {
+            args.push("-model".into());
+            args.push(model.into());
+        }
+        ("reasonix", args)
+    } else {
+        acp_command_for(harness, permission)
+            .unwrap_or_else(|| ("agy", acp_command_args("agy", permission)))
+    }
 }
 
 impl TuiState {
@@ -4275,6 +4450,7 @@ impl TuiState {
             session_index,
             task_rx: None,
             resumed_context: None,
+            acp_resume: None,
             pending_handoff: None,
             pending_skill: None,
             skill_for_turn: None,
@@ -4388,13 +4564,6 @@ impl TuiState {
                 ),
                 SystemTone::Warning,
             );
-        }
-        // Bring the tab's persisted conversation back into the viewport on
-        // launch, so `/tree` shows the same history the transcript already has
-        // instead of starting at the launch point.
-        state.restore_tab_history();
-        if state.harness != "agy" {
-            state.prewarm_acp();
         }
         if let Some(run) = PlanJournal::latest_resumable(&state.state_dir, &state.dir) {
             state.role_toast = Some(format!("unfinished plan run {} · /plan resume", run.id));
@@ -5093,6 +5262,9 @@ impl TuiState {
         // otherwise the monitor shows a perpetual spinner after Ctrl+C.
         self.agents_pane.mark_cancelled(reason);
         self.finish_plan_thread();
+        if self.acp_resume.is_some() {
+            self.finish_acp_resume(Err("session/load cancelled".into()));
+        }
 
         self.worker_rx = None;
         self.busy_since = None;
@@ -5115,7 +5287,9 @@ impl TuiState {
         };
         if self.is_busy() {
             self.cancel_active_turn(true, "steered");
-            if self.is_busy() {
+            if !morpheus_runtime::turn_machine::can_dispatch_immediately_after_cancel(
+                self.is_busy(),
+            ) {
                 // A cancelled plan is still reaping its child. Starting this
                 // prompt now would run two plans at once; queue it instead.
                 self.queued_prompts.push_back(msg);
@@ -5198,23 +5372,30 @@ impl TuiState {
             self.dispatch_prompt_with_images(display, text, images);
             return;
         }
-        if harness_supports_freehand_in_tui(&self.harness) && images.is_empty() {
-            // The built-in loop owns a step boundary it can be steered at
-            // without interrupting: the mailbox lands before its next model
-            // call.
-            self.steers().push(text);
-            self.record_visual_transcript(
-                PreviewRole::User,
-                None,
-                display.clone(),
-                Vec::new(),
-                None,
-                None,
-            );
-            self.push_entry(EntryKind::User { text: display });
-            self.role_toast = Some("steered · the agent sees it before its next step".into());
-            self.toast_seen = None;
-            return;
+        match morpheus_runtime::turn_machine::classify_busy_steer(
+            harness_supports_freehand_in_tui(&self.harness),
+            !images.is_empty(),
+        ) {
+            morpheus_runtime::turn_machine::BusySteerAction::MailboxSteer => {
+                // The built-in loop owns a step boundary it can be steered at
+                // without interrupting: the mailbox lands before its next model
+                // call.
+                self.steers().push(text);
+                self.record_visual_transcript(
+                    PreviewRole::User,
+                    None,
+                    None,
+                    display.clone(),
+                    Vec::new(),
+                    None,
+                    None,
+                );
+                self.push_entry(EntryKind::User { text: display });
+                self.role_toast = Some("steered · the agent sees it before its next step".into());
+                self.toast_seen = None;
+                return;
+            }
+            morpheus_runtime::turn_machine::BusySteerAction::InterruptAndContinue => {}
         }
         // An external harness owns the whole turn, and ACP has no steering
         // message. The closest real steer is to interrupt at the current step
@@ -5223,6 +5404,18 @@ impl TuiState {
             "[MORPHEUS STEER] Continue the interrupted turn, incorporating this instruction:\n{text}"
         );
         self.cancel_active_turn(true, "steered");
+        if !morpheus_runtime::turn_machine::can_dispatch_immediately_after_cancel(self.is_busy()) {
+            // A cancelled plan is still reaping its child. Queue the steer
+            // instead of launching a second turn concurrently.
+            self.queued_prompts.push_back(QueuedPrompt {
+                display,
+                text: steer,
+                images,
+            });
+            self.role_toast = Some("plan still stopping · steer queued".into());
+            self.toast_seen = None;
+            return;
+        }
         self.failover_used_for_turn = false;
         self.role_toast = Some("steered · interrupted the current step".into());
         self.toast_seen = None;
@@ -5971,7 +6164,7 @@ impl TuiState {
 
     fn prewarm_acp(&mut self) {
         self.prewarm_provider_origin();
-        if !is_acp_harness(self.harness.as_str()) {
+        if self.acp_resume.is_some() || !is_acp_harness(self.harness.as_str()) {
             return;
         }
         let warm_acp = Arc::clone(&self.warm_acp);
@@ -5996,18 +6189,7 @@ impl TuiState {
                     return;
                 }
             }
-            let (program, args): (&str, Vec<String>) = if harness == "reasonix" {
-                let mut a = acp_command_args("reasonix", permission);
-                if !model.is_empty() {
-                    a.push("-model".into());
-                    a.push(model.clone());
-                }
-                ("reasonix", a)
-            } else if let Some((prog, a)) = acp_command_for(&harness, permission) {
-                (prog, a)
-            } else {
-                ("agy", acp_command_args("agy", permission))
-            };
+            let (program, args) = acp_launch(&harness, permission, &model);
             let Ok(mut session) = AcpSession::spawn(program, &args, &dir) else {
                 return;
             };
@@ -6038,6 +6220,7 @@ impl TuiState {
                     *guard = Some(WarmAcp {
                         harness,
                         model,
+                        needs_model: false,
                         effort,
                         permission,
                         session,
@@ -6696,8 +6879,12 @@ impl TuiState {
                         if harness_name == "agy" {
                             match status {
                                 AuthStatusKind::SignedOut => {
-                                    self.reset_warm_acp();
-                                    if !self.auth_hub.startup_notified {
+                                    // The initial out-of-band usage probe may finish
+                                    // after a successful ACP handshake. Only a later
+                                    // change of account should invalidate that session.
+                                    if self.auth_hub.startup_notified {
+                                        self.reset_warm_acp();
+                                    } else {
                                         self.auth_hub.startup_notified = true;
                                         self.role_toast = Some(
                                             "agy is signed out · run /login agy or /auth to sign in, or Ctrl+P to switch harness".into(),
@@ -7538,6 +7725,7 @@ impl TuiState {
                     WorkerResult::Assistant { footer, .. } => {
                         format!("worker finished assistant · {footer}")
                     }
+                    WorkerResult::AcpResume(_) => "ACP resume finished".to_string(),
                     WorkerResult::DryRun { .. } => "worker finished dry-run".to_string(),
                     WorkerResult::Refused { reason, .. } => {
                         format!("worker finished refused · {reason:?}")
@@ -7567,6 +7755,7 @@ impl TuiState {
             let mut failovered = false;
             match result {
                 WorkerResult::Assistant {
+                    acp_session_id,
                     harness,
                     text,
                     tools,
@@ -7647,6 +7836,7 @@ impl TuiState {
                             self.record_visual_transcript(
                                 PreviewRole::Assistant,
                                 Some(check_harness.clone()),
+                                acp_session_id,
                                 transcript_text,
                                 transcript_tools,
                                 Some(transcript_footer),
@@ -7757,6 +7947,7 @@ impl TuiState {
                         }
                     }
                 }
+                WorkerResult::AcpResume(result) => self.finish_acp_resume(result),
                 WorkerResult::DryRun { title, body } => {
                     self.plan_mode = PlanMode::Off;
                     self.restore_pending_handoff();
@@ -7850,6 +8041,9 @@ impl TuiState {
             self.reset_live_stream();
             self.live_tools.clear();
             self.restore_pending_handoff();
+            if self.acp_resume.is_some() {
+                self.finish_acp_resume(Err("session/load worker stopped".into()));
+            }
             self.push_system("cancelled", "worker stopped", SystemTone::Warning);
         }
         changed
@@ -8929,12 +9123,17 @@ impl TuiState {
 
         match cmd {
             "quit" | "exit" | "q" => {
-                self.checkpoint_inflight_turn();
+                // The shutdown path (after the event loop) checkpoints any
+                // in-flight turn exactly once. Checkpointing here as well would
+                // append a duplicate `interrupted` transcript row.
                 flush_transcript_writes();
                 flush_persist_queue();
                 self.should_quit = true;
             }
             "new" => {
+                if self.is_busy() {
+                    self.cancel_active_turn(false, "new session");
+                }
                 let raw_name = rest.join("-");
                 let next_tab = if raw_name.trim().is_empty() {
                     let secs = std::time::SystemTime::now()
@@ -8952,6 +9151,7 @@ impl TuiState {
                 self.last_prompt = None;
                 self.last_prompt_images.clear();
                 self.queued_prompts.clear();
+                let _ = self.take_steers();
                 self.reset_cli_session();
                 self.reset_warm_acp();
                 self.fuel = self.max_fuel;
@@ -8962,6 +9162,9 @@ impl TuiState {
                 self.role_toast = Some(format!("new session · tab {}", self.tab));
             }
             "fork" => {
+                if self.is_busy() {
+                    self.cancel_active_turn(true, "forked session");
+                }
                 let raw_name = rest.join("-");
                 let fork_tab = if raw_name.trim().is_empty() {
                     let secs = std::time::SystemTime::now()
@@ -10768,6 +10971,7 @@ impl TuiState {
             }
             let _ = tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
                 harness: format!("$ {cmd_owned}"),
+                acp_session_id: None,
                 text: body,
                 tools: Vec::new(),
                 footer,
@@ -10995,6 +11199,7 @@ impl TuiState {
         self.record_visual_transcript(
             PreviewRole::Assistant,
             Some(self.harness.clone()),
+            None,
             text.to_string(),
             tools,
             Some("interrupted · Morpheus exited while this turn was running".to_string()),
@@ -11007,6 +11212,7 @@ impl TuiState {
         &self,
         role: PreviewRole,
         label: Option<String>,
+        acp_session_id: Option<String>,
         text: String,
         tools: Vec<ReplayToolCall>,
         footer: Option<String>,
@@ -11019,16 +11225,20 @@ impl TuiState {
         let host = self.host.clone();
         let tab = self.tab.clone();
         let write = move || {
-            let _ = append_morpheus_transcript_turn_rich(
+            let _ = append_morpheus_transcript_message(
                 &state_dir,
                 &host,
                 &tab,
-                role,
-                label.as_deref(),
-                &text,
-                &tools,
-                footer.as_deref(),
-                thought.as_deref(),
+                PreviewMessage {
+                    role,
+                    label,
+                    acp_session_id,
+                    text,
+                    tools,
+                    model: None,
+                    footer,
+                    thought,
+                },
             );
         };
         // A detached writer that outlives `/quit` loses the last turn. Keep
@@ -11044,19 +11254,12 @@ impl TuiState {
         }
     }
 
-    /// Load this tab's persisted transcript into the viewport on launch.
-    ///
-    /// The TUI used to start with an empty `entries` vector even when the tab
-    /// already had a transcript on disk. That made `/tree` begin at the launch
-    /// point ("it still shows from resume") and hid every earlier turn from the
-    /// tree. Replaying the tab's own transcript as display-only `Replayed*`
-    /// entries keeps the viewport, `/tree`, and the saved file in agreement.
-    fn restore_tab_history(&mut self) {
+    fn current_tab_resume_session(&self) -> ResumableSession {
         let ledger_path = self
             .state_dir
             .join("logs")
             .join(format!("{}-{}.jsonl", self.host, self.tab));
-        let session = ResumableSession {
+        ResumableSession {
             is_child: false,
             id: self.tab.clone(),
             source: SessionSource::MorpheusTab,
@@ -11066,29 +11269,50 @@ impl TuiState {
             path: ledger_path,
             updated_unix_ms: 0,
             turns: 0,
-        };
-        let (turns, _, _) = self.push_resume_replay(&session, false);
-        if turns > 0 {
-            self.auto_scroll = true;
+            lineage: None,
         }
+    }
+
+    /// Both bare startup and `--tab` reopen the selected transcript.
+    fn restore_tab_history(&mut self) {
+        let session = self.current_tab_resume_session();
+        let replay = self.push_resume_replay(&session, false);
+        if replay.turns == 0 {
+            return;
+        }
+        self.auto_scroll = true;
+        if is_acp_harness(&self.harness) {
+            self.start_acp_resume(session, replay);
+            return;
+        }
+        let Ok(engine) = self.open_engine() else {
+            return;
+        };
+        let Ok(packet) = resume_foreign_session(&engine, &session, &self.harness) else {
+            return;
+        };
+        if packet.recent_messages.is_empty() {
+            return;
+        }
+        let block = packet.render_prompt_block(Some(&session.path.display().to_string()));
+        self.last_prompt = Some(packet.verbatim_user_intent_and_rules);
+        self.resumed_context = Some(block);
     }
 
     /// Load and render the full `.jsonl` conversation natively into the viewport
     /// (user prompts, assistant markdown, collapsible tool pills, and metadata
     /// footers) without injecting any of it into the wire prompt.
-    ///
-    /// Returns `(turns_shown, total_tools, source_bytes)`.
     fn push_resume_replay(
         &mut self,
         session: &ResumableSession,
         mark_trailing_handoff_users: bool,
-    ) -> (usize, usize, u64) {
+    ) -> ResumeReplay {
         let Ok(replay) = extract_conversation_replay(&session.path, session.source.clone()) else {
-            return (0, 0, 0);
+            return ResumeReplay::default();
         };
-        if replay.messages.is_empty() {
-            return (0, 0, replay.source_bytes);
-        }
+        let acp_session_id = session
+            .acp_session_id(&self.harness, replay.messages.last())
+            .map(str::to_owned);
 
         // Identify the exact trailing user turns that `extract_verbatim_intent`
         // carries into a sealed `HandoffPacket` so we can tag them subtly.
@@ -11140,14 +11364,23 @@ impl TuiState {
                 }
             }
         }
-        (
-            replay.total_messages,
-            replay.total_tools,
-            replay.source_bytes,
-        )
+        ResumeReplay {
+            turns: replay.total_messages,
+            tools: replay.total_tools,
+            source_bytes: replay.source_bytes,
+            acp_session_id,
+        }
     }
 
     fn apply_resume_session(&mut self, session: ResumableSession) {
+        if self.is_busy() {
+            self.push_system(
+                "busy",
+                "Finish or cancel the current request before resuming.",
+                SystemTone::Warning,
+            );
+            return;
+        }
         // A resume starts a new scope: never carry a queued handoff, draft
         // prompt, or queued prompt from the tab we are leaving.
         self.reset_pending_session_context();
@@ -11157,7 +11390,20 @@ impl TuiState {
             self.clear_entries();
             self.reset_cli_session();
             self.refresh_meta();
-            let (turns, tools, source_bytes) = self.push_resume_replay(&session, false);
+            let replay = self.push_resume_replay(&session, false);
+            if is_acp_harness(&self.harness) {
+                if replay.turns > 0 {
+                    self.start_acp_resume(session, replay);
+                    return;
+                }
+                self.reset_warm_acp();
+            }
+            let ResumeReplay {
+                turns,
+                tools,
+                source_bytes,
+                ..
+            } = replay;
             let rows = self
                 .open_engine()
                 .map(|e| e.ledger().rows().unwrap_or_default())
@@ -11169,18 +11415,50 @@ impl TuiState {
                 self.model
             );
             if turns > 0 {
-                let wire_summary = format!(
+                // A Morpheus tab has no native CLI thread to reuse: after a
+                // `/resume` (or a restart) the next turn starts from a blank
+                // model context. Build the same sealed handoff packet foreign
+                // sessions get, from this tab's transcript, so the short
+                // conversation is replayed verbatim on the wire.
+                let packet = self.open_engine().ok().and_then(|engine| {
+                    resume_foreign_session(&engine, &session, &self.harness).ok()
+                });
+                let mut mode_label = "morpheus tab".to_string();
+                let mut packet_hash = None;
+                let mut mark_state = Some(theme::mark_label(self.mark).to_string());
+                let mut handle_count = 0usize;
+                let mut wire_payload_chars = 0usize;
+                let mut handoff_verbatim = None;
+                let mut wire_summary = format!(
                     "local tab '{}' · {} ledger rows · fresh prompt unless /compact",
                     self.tab,
                     rows.len()
                 );
+                if let Some(packet) = packet {
+                    let block =
+                        packet.render_prompt_block(Some(&session.path.display().to_string()));
+                    wire_payload_chars = block.chars().count();
+                    packet_hash = Some(theme::short_hash(&packet.packet_sha256));
+                    mark_state = Some(packet.latest_mark_state.clone());
+                    handle_count = packet.memory_and_artifact_handles.len();
+                    mode_label = "sealed handoff".into();
+                    wire_summary = format!(
+                        "sealed handoff sha256:{} · {} wire · {handle_count} handles · mark {}",
+                        packet_hash.as_deref().unwrap_or("-"),
+                        format_compact_chars(wire_payload_chars),
+                        packet.latest_mark_state,
+                    );
+                    handoff_verbatim = Some(packet.verbatim_user_intent_and_rules.clone());
+                    self.last_prompt = Some(packet.verbatim_user_intent_and_rules);
+                    self.resumed_context = Some(block);
+                }
                 self.resumed_meta = Some(ResumedSessionMeta {
                     session_label: format!("morpheus/{}", self.tab),
                     turns,
                     tools,
                     source_bytes,
-                    mode_label: "morpheus tab".into(),
-                    wire_payload_chars: 0,
+                    mode_label: mode_label.clone(),
+                    wire_payload_chars,
                     is_native: false,
                     delivered: false,
                 });
@@ -11189,14 +11467,14 @@ impl TuiState {
                     turns,
                     tools,
                     source_bytes,
-                    mode_label: "morpheus tab".into(),
+                    mode_label,
                     target_label,
                     wire_summary,
-                    packet_hash: None,
-                    mark_state: Some(theme::mark_label(self.mark).to_string()),
-                    handle_count: 0,
-                    wire_payload_chars: 0,
-                    handoff_verbatim: None,
+                    packet_hash,
+                    mark_state,
+                    handle_count,
+                    wire_payload_chars,
+                    handoff_verbatim,
                     file_path: session.path.display().to_string(),
                     is_native: false,
                     delivered: false,
@@ -11242,9 +11520,8 @@ impl TuiState {
             return;
         }
 
-        // Direct native session reuse when resuming a CLI harness that supports
-        // `--session-id` / `--resume` / `exec resume` (always when already on
-        // that harness, or automatically switching harness in `/naked` mode).
+        // Native resume stays on the same harness unless /naked explicitly
+        // allows switching back to the source harness.
         if let Some(native_harness) = native_session_harness(&session.source) {
             if self.naked_mode || self.harness == native_harness {
                 if self.harness != native_harness {
@@ -11260,9 +11537,45 @@ impl TuiState {
                     }
                 }
                 self.clear_entries();
+                if is_acp_harness(native_harness) {
+                    self.reset_cli_session();
+                    let replay = self.push_resume_replay(&session, false);
+                    self.start_acp_resume(session, replay);
+                    return;
+                }
                 self.set_cli_session(native_harness, &session.id);
-                self.resumed_context = None;
-                let (turns, tools, source_bytes) = self.push_resume_replay(&session, false);
+                // Native resume can be unsupported by the installed CLI build
+                // or fail on a stale id, silently starting a blank thread. Arm
+                // the sealed packet as well: the same turns travel verbatim if
+                // the native path is not actually honoured, and the receiving
+                // agent never loses the conversation.
+                let packet = self.open_engine().ok().and_then(|engine| {
+                    resume_foreign_session(&engine, &session, &self.harness).ok()
+                });
+                let ResumeReplay {
+                    turns,
+                    tools,
+                    source_bytes,
+                    ..
+                } = self.push_resume_replay(&session, true);
+                let mut packet_hash = None;
+                let mut mark_state = None;
+                let mut handle_count = 0usize;
+                let mut wire_payload_chars = 0usize;
+                let mut handoff_verbatim = None;
+                if let Some(packet) = packet {
+                    let block =
+                        packet.render_prompt_block(Some(&session.path.display().to_string()));
+                    wire_payload_chars = block.chars().count();
+                    packet_hash = Some(theme::short_hash(&packet.packet_sha256));
+                    mark_state = Some(packet.latest_mark_state.clone());
+                    handle_count = packet.memory_and_artifact_handles.len();
+                    handoff_verbatim = Some(packet.verbatim_user_intent_and_rules.clone());
+                    self.last_prompt = Some(packet.verbatim_user_intent_and_rules);
+                    self.resumed_context = Some(block);
+                } else {
+                    self.resumed_context = None;
+                }
                 let target_label = format!(
                     "{} ({}) · {}",
                     theme::harness_display(&self.harness),
@@ -11270,9 +11583,14 @@ impl TuiState {
                     self.model
                 );
                 let wire_summary = format!(
-                    "{} continues native thread {} directly (--resume)",
+                    "{} continues native thread {} directly (--resume){}",
                     theme::harness_display(&self.harness),
-                    session.id
+                    session.id,
+                    if wire_payload_chars > 0 {
+                        " · sealed handoff fallback armed"
+                    } else {
+                        ""
+                    }
                 );
                 self.resumed_meta = Some(ResumedSessionMeta {
                     session_label: session.full_label(),
@@ -11280,7 +11598,7 @@ impl TuiState {
                     tools,
                     source_bytes,
                     mode_label: "native --resume".into(),
-                    wire_payload_chars: 0,
+                    wire_payload_chars,
                     is_native: true,
                     delivered: false,
                 });
@@ -11292,11 +11610,11 @@ impl TuiState {
                     mode_label: "native --resume".into(),
                     target_label,
                     wire_summary,
-                    packet_hash: None,
-                    mark_state: None,
-                    handle_count: 0,
-                    wire_payload_chars: 0,
-                    handoff_verbatim: None,
+                    packet_hash,
+                    mark_state,
+                    handle_count,
+                    wire_payload_chars,
+                    handoff_verbatim,
                     file_path: session.path.display().to_string(),
                     is_native: true,
                     delivered: false,
@@ -11309,65 +11627,211 @@ impl TuiState {
             }
         }
 
+        if is_acp_harness(&self.harness) {
+            self.reset_warm_acp();
+        }
+        let reason = matches!(session.source, SessionSource::Agy | SessionSource::Reasonix)
+            .then_some("different target harness");
+        self.resume_with_handoff(&session, None, reason);
+    }
+
+    /// Load on the worker, keeping the composer responsive. The normal busy
+    /// queue holds a prompt typed before the server confirms its destination.
+    fn start_acp_resume(&mut self, session: ResumableSession, mut replay: ResumeReplay) {
+        let Some(id) = replay.acp_session_id.take() else {
+            self.reset_warm_acp();
+            self.resume_with_handoff(
+                &session,
+                Some(replay),
+                Some("no native session id for this harness"),
+            );
+            return;
+        };
+        // Detach the slot before starting. A late prewarm or cancelled load
+        // must never install a different conversation underneath a new turn.
+        let generation = self.warm_acp_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let previous = self
+            .warm_acp
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        self.warm_acp = Arc::default();
+        let harness = self.harness.clone();
+        let model = self.model.clone();
+        let permission = self.permission;
+        let dir = self.dir.clone();
+        self.acp_resume = Some(Box::new(PendingAcpResume {
+            session,
+            replay,
+            generation,
+            harness: harness.clone(),
+            tab: self.tab.clone(),
+        }));
+        let (tx, rx) = mpsc::channel();
+        self.worker_rx = Some(rx);
+        self.busy_since = Some(Instant::now());
+        self.live_status = Some(format!("{harness} · loading native ACP session…"));
+        std::thread::spawn(move || {
+            let result = WarmAcp::resume(previous, harness, model, permission, &dir, &id)
+                .map(Box::new)
+                .map_err(|err| err.to_string());
+            let _ = tx.send(WorkerMsg::Finished(Box::new(WorkerResult::AcpResume(
+                result,
+            ))));
+        });
+    }
+
+    fn finish_acp_resume(&mut self, result: Result<Box<(WarmAcp, AcpResume)>, String>) {
+        let Some(pending) = self.acp_resume.take() else {
+            return;
+        };
+        let PendingAcpResume {
+            session,
+            replay,
+            generation,
+            harness,
+            tab,
+        } = *pending;
+        if self.tab != tab || self.harness != harness || self.resumed_context.is_some() {
+            if let Ok(old) = result {
+                std::thread::spawn(move || drop(old));
+            }
+            return;
+        }
+        let outcome = match result {
+            Ok(pair) => {
+                let (warm, outcome) = *pair;
+                if warm.model == self.model
+                    && warm.permission == self.permission
+                    && self.warm_acp_gen.load(Ordering::Acquire) == generation
+                {
+                    self.warm_acp = Arc::new(Mutex::new(Some(warm)));
+                    outcome
+                } else {
+                    std::thread::spawn(move || drop(warm));
+                    AcpResume::Failed("target settings changed".into())
+                }
+            }
+            Err(err) => AcpResume::Failed(format!("session/load failed · {err}")),
+        };
+        let reason = match outcome {
+            AcpResume::Unsupported => "server does not advertise loadSession".to_string(),
+            AcpResume::Failed(err) => truncate_single_line(&err, 140),
+            AcpResume::Loaded => {
+                self.last_prompt = self.entries.iter().rev().find_map(|entry| match entry {
+                    EntryKind::ReplayedUser { text, .. } => Some(text.clone()),
+                    _ => None,
+                });
+                self.show_resume_boundary(&session, replay, None, None);
+                return;
+            }
+        };
+        self.resume_with_handoff(&session, Some(replay), Some(&reason));
+    }
+
+    fn resume_with_handoff(
+        &mut self,
+        session: &ResumableSession,
+        replay: Option<ResumeReplay>,
+        reason: Option<&str>,
+    ) {
         match self
             .open_engine()
-            .and_then(|engine| Ok(resume_foreign_session(&engine, &session, &self.harness)?))
+            .and_then(|engine| Ok(resume_foreign_session(&engine, session, &self.harness)?))
         {
             Ok(packet) => {
-                self.clear_entries();
-                let (turns, tools, source_bytes) = self.push_resume_replay(&session, true);
-                let handoff_block =
-                    packet.render_prompt_block(Some(&session.path.display().to_string()));
-                let wire_payload_chars = handoff_block.chars().count();
-                let short_hash = theme::short_hash(&packet.packet_sha256);
-                let handle_count = packet.memory_and_artifact_handles.len();
-                let mark_state = packet.latest_mark_state.clone();
-                let target_label = format!(
-                    "{} ({}) · {}",
-                    theme::harness_display(&self.harness),
-                    execution_mode_label(&self.harness),
-                    self.model
-                );
-                let wire_summary = format!(
-                    "sealed handoff sha256:{short_hash} · {} wire · {handle_count} handles · mark {mark_state}",
-                    format_compact_chars(wire_payload_chars),
-                );
-                self.resumed_context = Some(handoff_block);
-                self.last_prompt = Some(packet.verbatim_user_intent_and_rules.clone());
-                self.resumed_meta = Some(ResumedSessionMeta {
-                    session_label: session.full_label(),
-                    turns,
-                    tools,
-                    source_bytes,
-                    mode_label: "sealed handoff".into(),
-                    wire_payload_chars,
-                    is_native: false,
-                    delivered: false,
+                let replay = replay.unwrap_or_else(|| {
+                    self.clear_entries();
+                    self.push_resume_replay(session, true)
                 });
-                self.push_entry(EntryKind::ContextBoundary {
-                    session_label: session.full_label(),
-                    turns,
-                    tools,
-                    source_bytes,
-                    mode_label: "sealed handoff".into(),
-                    target_label,
-                    wire_summary,
-                    packet_hash: Some(short_hash),
-                    mark_state: Some(mark_state),
-                    handle_count,
-                    wire_payload_chars,
-                    handoff_verbatim: Some(packet.verbatim_user_intent_and_rules),
-                    file_path: session.path.display().to_string(),
-                    is_native: false,
-                    delivered: false,
-                });
-                self.role_toast = Some(format!(
-                    "opened {} ({turns} turns · {tools} tools) · Ctrl+T agent context · Ctrl+O tools",
-                    session.full_label()
-                ));
+                self.show_resume_boundary(session, replay, Some(packet), reason);
             }
             Err(err) => self.push_system("resume failed", err.to_string(), SystemTone::Error),
         }
+    }
+
+    fn show_resume_boundary(
+        &mut self,
+        session: &ResumableSession,
+        replay: ResumeReplay,
+        packet: Option<morpheus_runtime::HandoffPacket>,
+        reason: Option<&str>,
+    ) {
+        let ResumeReplay {
+            turns,
+            tools,
+            source_bytes,
+            ..
+        } = replay;
+        let is_native = packet.is_none();
+        let mut packet_hash = None;
+        let mut mark_state = None;
+        let mut handle_count = 0;
+        let mut handoff_verbatim = None;
+        let mut wire_payload_chars = 0;
+        let (mode_label, wire_summary) = if let Some(packet) = packet {
+            let block = packet.render_prompt_block(Some(&session.path.display().to_string()));
+            wire_payload_chars = block.chars().count();
+            let short_hash = theme::short_hash(&packet.packet_sha256);
+            handle_count = packet.memory_and_artifact_handles.len();
+            let mode = reason.map_or_else(
+                || "sealed handoff".to_string(),
+                |why| format!("handoff fallback · {why}"),
+            );
+            let summary = format!(
+                "{mode} · sha256:{short_hash} · {} wire · {handle_count} handles · mark {}",
+                format_compact_chars(wire_payload_chars),
+                packet.latest_mark_state,
+            );
+            self.resumed_context = Some(block);
+            self.last_prompt = Some(packet.verbatim_user_intent_and_rules.clone());
+            packet_hash = Some(short_hash);
+            mark_state = Some(packet.latest_mark_state);
+            handoff_verbatim = Some(packet.verbatim_user_intent_and_rules);
+            (mode, summary)
+        } else {
+            (
+                "native ACP reload".into(),
+                "native ACP reload succeeded · session/load · no handoff sent".into(),
+            )
+        };
+        let target_label = format!(
+            "{} ({}) · {}",
+            theme::harness_display(&self.harness),
+            execution_mode_label(&self.harness),
+            self.model
+        );
+        self.resumed_meta = Some(ResumedSessionMeta {
+            session_label: session.full_label(),
+            turns,
+            tools,
+            source_bytes,
+            mode_label: mode_label.clone(),
+            wire_payload_chars,
+            is_native,
+            delivered: is_native,
+        });
+        self.push_entry(EntryKind::ContextBoundary {
+            session_label: session.full_label(),
+            turns,
+            tools,
+            source_bytes,
+            mode_label,
+            target_label,
+            wire_summary,
+            packet_hash,
+            mark_state,
+            handle_count,
+            wire_payload_chars,
+            handoff_verbatim,
+            file_path: session.path.display().to_string(),
+            is_native,
+            delivered: is_native,
+        });
+        self.role_toast = Some(format!(
+            "opened {} ({turns} turns · {tools} tools) · Ctrl+T agent context · Ctrl+O tools",
+            session.full_label()
+        ));
     }
 
     fn dispatch_prompt(&mut self, prompt: String) {
@@ -11867,7 +12331,8 @@ impl TuiState {
         };
         match PlanJournal::create(
             &self.state_dir,
-            PlanRun::new(&self.dir, &self.tab, plan, &prompt, config),
+            PlanRun::new(&self.dir, &self.tab, plan, &prompt, config)
+                .with_session_root(&self.state_dir, &self.host),
         ) {
             Ok(journal) => Some(journal),
             Err(error) => {
@@ -12161,6 +12626,7 @@ impl TuiState {
             self.record_visual_transcript(
                 PreviewRole::User,
                 None,
+                None,
                 display.clone(),
                 Vec::new(),
                 None,
@@ -12301,8 +12767,13 @@ impl TuiState {
         let checkpoint_label = prompt.clone();
         std::thread::spawn(move || {
             if !dry_run && permission != PermissionPosture::Reject {
+                let _ = tx.send(WorkerMsg::Status("checkpointing…".into()));
                 let _ = morpheus_runtime::create_checkpoint(&dir, &tab, &checkpoint_label);
             }
+            let _ = tx.send(WorkerMsg::Status(format!(
+                "dispatching to {}",
+                theme::harness_display(&harness)
+            )));
             let result = execute_worker(
                 &dir,
                 &state_dir,
@@ -12534,6 +13005,7 @@ fn execute_worker(
                 );
                 return WorkerResult::Assistant {
                     harness: "morpheus".into(),
+                    acp_session_id: None,
                     text: res.final_text,
                     tools: Vec::new(),
                     footer,
@@ -12746,6 +13218,7 @@ fn execute_worker(
                 turn.finish();
                 return WorkerResult::Assistant {
                     harness: spec.name.to_string(),
+                    acp_session_id: None,
                     text: if text.trim().is_empty() {
                         "(no output)".to_string()
                     } else {
@@ -12790,9 +13263,36 @@ fn execute_worker(
         };
 
         let started = Instant::now();
-        let mut guard = match warm_acp.lock() {
-            Ok(g) => g,
-            Err(e) => return WorkerResult::Error(format!("warm acp lock poisoned: {e}")),
+        let mut guard = {
+            let mut announced_wait = false;
+            let wait_start = Instant::now();
+            loop {
+                if turn.was_cancelled() {
+                    return WorkerResult::Error("cancelled before acquiring ACP session".into());
+                }
+                match warm_acp.try_lock() {
+                    Ok(g) => break g,
+                    Err(std::sync::TryLockError::Poisoned(e)) => {
+                        return WorkerResult::Error(format!("warm acp lock poisoned: {e}"));
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if !announced_wait {
+                            announced_wait = true;
+                            let _ = tx.send(WorkerMsg::Status(format!(
+                                "waiting for {} session…",
+                                spec.name
+                            )));
+                        }
+                        if wait_start.elapsed() >= Duration::from_secs(3) {
+                            return WorkerResult::Error(format!(
+                                "{} ACP session stayed locked for >3s (previous turn still exiting); retry now",
+                                spec.name
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
         };
         let needs_spawn = match guard.as_mut() {
             Some(w) => {
@@ -12806,23 +13306,13 @@ fn execute_worker(
         let warm_label = if needs_spawn { "cold->warm" } else { "warm" };
         if needs_spawn {
             let _ = tx.send(WorkerMsg::Status(format!("warming {} acp…", spec.name)));
-            let (program, args): (&str, Vec<String>) = if spec.name == "reasonix" {
-                let mut a = acp_command_args("reasonix", ctx.permission);
-                if !ctx.model.is_empty() {
-                    a.push("-model".into());
-                    a.push(ctx.model.clone());
-                }
-                ("reasonix", a)
-            } else if let Some((prog, a)) = acp_command_for(spec.name, ctx.permission) {
-                (prog, a)
-            } else {
-                ("agy", acp_command_args("agy", ctx.permission))
-            };
+            let (program, args) = acp_launch(spec.name, ctx.permission, &ctx.model);
             match AcpSession::spawn(program, &args, dir) {
                 Ok(session) => {
                     *guard = Some(WarmAcp {
                         harness: spec.name.to_string(),
                         model: ctx.model.clone(),
+                        needs_model: true,
                         effort: None,
                         permission: ctx.permission,
                         session,
@@ -12835,17 +13325,27 @@ fn execute_worker(
         let Some(warm) = guard.as_mut() else {
             return WorkerResult::Error("warm acp session unavailable".into());
         };
+        // Register cancel handle BEFORE `set_model` so Esc can interrupt a
+        // stalled model-switch RPC as well as the prompt turn itself.
+        if let Ok(mut cg) = active_cancel.lock() {
+            *cg = Some(ActiveCancel::Acp {
+                handle: warm.session.cancel_handle(),
+                token: turn.clone(),
+            });
+        }
         let mut agy_model_note: Option<&'static str> = None;
         if spec.name == "agy"
             && !ctx.model.is_empty()
-            && (needs_spawn || warm.effort != ctx.thinking_effort)
+            && (warm.needs_model || warm.effort != ctx.thinking_effort)
         {
+            let _ = tx.send(WorkerMsg::Status(format!("setting {} model…", spec.name)));
             let switched = if let Some(lvl) = ctx.thinking_effort.as_deref() {
                 let with_effort = format!("{}-{lvl}", ctx.model);
                 warm.session.set_model(&with_effort) || warm.session.set_model(&ctx.model)
             } else {
                 warm.session.set_model(&ctx.model)
             };
+            warm.needs_model = false;
             warm.effort = ctx.thinking_effort.clone();
             if !switched {
                 agy_model_note = Some("model:agy-default");
@@ -12854,12 +13354,6 @@ fn execute_worker(
         let stream_tx = tx.clone();
         let permission_tx = tx.clone();
         let acp_permission = ctx.permission;
-        if let Ok(mut cg) = active_cancel.lock() {
-            *cg = Some(ActiveCancel::Acp {
-                handle: warm.session.cancel_handle(),
-                token: turn.clone(),
-            });
-        }
         let _ = tx.send(WorkerMsg::Status(format!("{} thinking…", spec.name)));
         let (acp_prompt, acp_images): (String, &[ImagePart]) =
             if !image_parts.is_empty() && !warm.session.supports_images() {
@@ -12950,6 +13444,7 @@ fn execute_worker(
                 turn.finish();
                 return WorkerResult::Assistant {
                     harness: spec.name.to_string(),
+                    acp_session_id: Some(warm.session.session_id().to_owned()),
                     text: final_text,
                     tools: Vec::new(),
                     footer,
@@ -13037,6 +13532,7 @@ fn execute_worker(
             );
             WorkerResult::Assistant {
                 harness: spec.name.to_string(),
+                acp_session_id: None,
                 text,
                 tools: Vec::new(),
                 footer,
@@ -13082,6 +13578,10 @@ pub fn run(
     let engine =
         MorpheusEngine::open_with_profile(&app.dir, &state_dir, &memory_profile, host, tab)?;
     let mut state = TuiState::new(app, &engine, role, harness, provider, base_url)?;
+    state.restore_tab_history();
+    if state.harness != "agy" && state.acp_resume.is_none() {
+        state.prewarm_acp();
+    }
     // Warm DNS + TLS keep-alive sockets in the background while the user types.
     state.prewarm_provider_origin();
 
@@ -13326,9 +13826,6 @@ pub fn run(
             state.session_index.refresh(&state.state_dir, &state.host);
         }
         if index_changed && picker_open {
-            if let Some(picker) = state.resume_picker.as_mut() {
-                picker.clamp_selection(&state.session_index.sessions);
-            }
             dirty = true;
         }
 
@@ -13455,7 +13952,7 @@ pub fn run(
                         } else if let Some(picker) = state.model_picker.as_mut() {
                             picker.insert_str(text.trim());
                         } else if let Some(picker) = state.resume_picker.as_mut() {
-                            picker.insert_str(text.trim(), &state.session_index.sessions);
+                            picker.insert_str(text.trim());
                         } else if state.team_modal.is_some()
                             || state.tree_modal.is_some()
                             || state.settings_modal.is_some()
@@ -13619,7 +14116,6 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                         if let Some(picker) = state.resume_picker.as_mut() {
                             picker.source_filter = filter_idx;
                             picker.selected = 0;
-                            picker.clamp_selection(&state.session_index.sessions);
                         }
                         return true;
                     }
@@ -13639,16 +14135,17 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                         let clicked_idx =
                             state.hit_map.modal_scroll_offset + (row - list_rect.y) as usize;
                         let (was_selected, chosen) = {
-                            let Some(picker) = state.resume_picker.as_ref() else {
+                            let Some(picker) = state.resume_picker.as_mut() else {
                                 return false;
                             };
-                            let items = picker.filtered(&state.session_index.sessions);
-                            if clicked_idx >= items.len() {
+                            let Some(item) = picker.row_at(&state.session_index, clicked_idx)
+                            else {
                                 return false;
-                            }
-                            (picker.selected == clicked_idx, items[clicked_idx].clone())
+                            };
+                            (picker.selected == clicked_idx, item)
                         };
                         if was_selected {
+                            let chosen = chosen.clone();
                             state.resume_picker = None;
                             state.apply_resume_session(chosen);
                         } else if let Some(picker) = state.resume_picker.as_mut() {
@@ -13872,6 +14369,8 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                 if sel.dragging {
                     sel.drag(rect, state.scroll, col, row);
                     let text = sel.finish();
+                    #[cfg(test)]
+                    test_hooks::record_copy(&text);
                     if text.is_empty() {
                         state.text_selection = None;
                     } else {
@@ -15577,9 +16076,13 @@ fn welcome_lines_culled(
     } else {
         vec![Line::default(); welcome_emblem_rows(height)]
     };
-    welcome.extend(welcome_tail(role, p));
+    let mut tail = welcome_tail(role, p);
+    normalize_display_lines(&mut tail);
+    welcome.extend(tail);
     // Per-line alignment keeps the title page centered when it shares a
-    // paragraph with the left-aligned transcript turns.
+    // paragraph with the left-aligned transcript turns. The emblem rows keep
+    // their exact fixed `cols` width (trailing spaces intact) so centering
+    // never shifts or shears the 4D projection per row.
     for line in &mut welcome {
         line.alignment = Some(ratatui::layout::Alignment::Center);
     }
@@ -15690,13 +16193,88 @@ fn borrow_line<'a>(line: &'a Line<'_>) -> Line<'a> {
     }
 }
 
+/// Terminal cells consumed by one tab stop.
+const TAB_WIDTH: usize = 4;
+const TAB_SPACES: &str = "        ";
+
+/// Expand `\t` to four-column tab stops starting at `start_col`.
+///
+/// Raw tabs are poison for a cell grid: `unicode-width` scores them as 0 while
+/// terminals jump to the next tab stop, so every column after a tab (selection
+/// math, soft-wrap widths, `Buffer` symbols) disagrees. Expanding here keeps a
+/// single column model everywhere while copying clean indentation.
+pub(super) fn expand_tabs_at(text: &str, start_col: usize) -> String {
+    let mut out = String::with_capacity(text.len() + TAB_WIDTH);
+    let mut col = start_col;
+    for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
+        if grapheme == "\t" {
+            let pad = TAB_WIDTH - col % TAB_WIDTH;
+            out.push_str(&TAB_SPACES[..pad]);
+            col += pad;
+        } else {
+            out.push_str(grapheme);
+            col += Span::raw(grapheme).width();
+        }
+    }
+    out
+}
+
+/// [`expand_tabs_at`] from column 0, borrowing when the text is already clean.
+pub(super) fn expand_tabs(text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().contains(&b'\t') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(expand_tabs_at(text, 0))
+}
+
+/// Strip trailing blanks from a rendered row.
+///
+/// Rendering used to append a space to code lines, user prompts and refusal
+/// banners (`format!("{raw} ")`). Those spaces are invisible on screen but land
+/// in the clipboard as silent padding. Trim them once, at the producer, so
+/// height math, painting and copying all see the same text.
+pub(super) fn normalize_display_line(line: &mut Line<'static>) {
+    if line.spans.iter().any(|s| s.content.contains('\t')) {
+        let mut col = 0usize;
+        for span in &mut line.spans {
+            if span.content.contains('\t') {
+                let expanded = expand_tabs_at(&span.content, col);
+                col += Span::raw(expanded.as_str()).width();
+                span.content = Cow::Owned(expanded);
+            } else {
+                col += span.width();
+            }
+        }
+    }
+    let blanks = [' ', '\t', '\r'];
+    let keep = line
+        .spans
+        .iter()
+        .rposition(|span| !span.content.trim_end_matches(blanks).is_empty())
+        .map_or(0, |index| index + 1);
+    line.spans.truncate(keep);
+    if let Some(span) = line.spans.last_mut() {
+        let trimmed = span.content.trim_end_matches(blanks).len();
+        if trimmed < span.content.len() {
+            span.content.to_mut().truncate(trimmed);
+        }
+    }
+}
+
+/// Normalize every line produced by one render step.
+pub(super) fn normalize_display_lines(lines: &mut [Line<'static>]) {
+    for line in lines {
+        normalize_display_line(line);
+    }
+}
+
 /// Exact wrapped row count for a single `Line` matching
 /// `Paragraph::wrap(Wrap { trim: false }).line_count(width)`.
 ///
 /// Fast-paths pure printable ASCII lines whose total byte length fits inside
 /// `width` (guaranteed 1 row, zero allocations, zero `WordWrapper` work), and
-/// falls back to Ratatui's `Paragraph::line_count` on a borrowed `Line` (zero
-/// `String` clones) for wrapped or non-ASCII lines.
+/// falls back to [`wrap::row_count`], the shared port of Ratatui's wrapper that
+/// mouse selection also uses to slice the same visual rows.
 fn wrapped_single_line_count(line: &Line<'_>, width: u16) -> usize {
     if width == 0 {
         return 1;
@@ -15728,9 +16306,7 @@ fn wrapped_single_line_count(line: &Line<'_>, width: u16) -> usize {
     if pure_ascii && (ascii_bytes == 0 || has_non_space) {
         return 1;
     }
-    Paragraph::new(vec![borrow_line(line)])
-        .wrap(Wrap { trim: false })
-        .line_count(width)
+    wrap::row_count(line, width)
 }
 
 /// Incrementally parse newly appended bytes of `state.live_text` into
@@ -16077,6 +16653,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         live_post_lines.push(Line::from(status_spans));
     }
 
+    normalize_display_lines(&mut live_pre_lines);
+    normalize_display_lines(&mut live_post_lines);
     let live_pre_rows = wrapped_line_count(&live_pre_lines, inner.width);
     let live_complete_rows = if has_cached_live_text {
         state.cached_live_complete_rows
@@ -16408,6 +16986,21 @@ fn render_entry(
     history_view: HistoryViewMode,
     width: u16,
 ) {
+    let start = lines.len();
+    render_entry_inner(lines, entry, p, expand_tools, history_view, width);
+    // Tabs must never reach a terminal cell and invisible trailing padding must
+    // never reach the clipboard; normalize each entry once as it is built.
+    normalize_display_lines(&mut lines[start..]);
+}
+
+fn render_entry_inner(
+    lines: &mut Vec<Line<'static>>,
+    entry: &EntryKind,
+    p: &TuiPalette,
+    expand_tools: bool,
+    history_view: HistoryViewMode,
+    width: u16,
+) {
     match entry {
         EntryKind::User { text } => {
             for (idx, line) in text.lines().enumerate() {
@@ -16430,7 +17023,7 @@ fn render_entry(
                 };
                 let mut spans = prefix;
                 spans.push(Span::styled(
-                    format!("{line} "),
+                    line.to_owned(),
                     Style::default().fg(p.text).bg(p.surface),
                 ));
                 lines.push(Line::from(spans));
@@ -16583,7 +17176,7 @@ fn render_entry(
             lines.push(Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(p.error).bg(p.surface)),
                 Span::styled(
-                    format!("⊘ REFUSED · {reason} "),
+                    format!("⊘ REFUSED · {reason}"),
                     Style::default()
                         .fg(p.error)
                         .bg(p.surface)
@@ -16681,7 +17274,7 @@ fn render_entry(
                     ]
                 };
                 spans.push(Span::styled(
-                    format!("{line} "),
+                    line.to_owned(),
                     Style::default().fg(p.text).bg(p.surface),
                 ));
                 lines.push(Line::from(spans));
@@ -16797,7 +17390,7 @@ fn render_entry(
                     let above_note = if *is_native {
                         "↑ full .jsonl replayed above · ↓ native session resumes directly"
                     } else if packet_hash.is_some() {
-                        "↑ full .jsonl replayed above (0 tokens re-sent · ◈ marks carried intents)"
+                        "↑ full .jsonl replayed above · ↓ sealed handoff carries recent turns"
                     } else {
                         "↑ tab history replayed above (local display only)"
                     };
@@ -17866,7 +18459,7 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         )
     } else if state.resume_picker.is_some() {
         Cow::Borrowed(
-            " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ select · Enter resume · Ctrl+C/Esc close",
+            " Type to fuzzy-find · ←/→ cursor · Tab filter · Ctrl+T subs · ↑/↓ select · Enter resume · Ctrl+C/Esc close",
         )
     } else if state.model_picker.is_some() {
         Cow::Borrowed(
@@ -18446,7 +19039,8 @@ fn native_session_harness(source: &SessionSource) -> Option<&'static str> {
         SessionSource::Claude => Some("claude"),
         SessionSource::Codex => Some("codex"),
         SessionSource::Qwen => Some("qwen-code"),
-        SessionSource::MorpheusTab | SessionSource::Agy | SessionSource::Reasonix => None,
+        SessionSource::Agy | SessionSource::Reasonix => Some(source.prefix()),
+        SessionSource::MorpheusTab => None,
     }
 }
 
@@ -20838,6 +21432,26 @@ fn new_req_id() -> String {
     format!("req_{:x}", (nanos as u64) & 0x00ff_ffff_ffff)
 }
 
+/// Test-only capture of the last dragged selection. The release handler still
+/// goes through the real clipboard code; this records what it handed over so a
+/// TestBackend drag can be asserted end to end.
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LAST_COPY: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record_copy(text: &str) {
+        LAST_COPY.with(|slot| *slot.borrow_mut() = Some(text.to_owned()));
+    }
+
+    pub(super) fn take_copy() -> Option<String> {
+        LAST_COPY.with(|slot| slot.borrow_mut().take())
+    }
+}
+
 fn execute_auth_modal_action(state: &mut TuiState, action: AuthAction) {
     match action {
         AuthAction::CancelLogin => {
@@ -21863,13 +22477,19 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
             }
             KeyCode::Char('w') => {
                 if let Some(picker) = state.resume_picker.as_mut() {
-                    picker.delete_word_back(&state.session_index.sessions);
+                    picker.delete_word_back();
                 }
                 return;
             }
             KeyCode::Char('u') => {
                 if let Some(picker) = state.resume_picker.as_mut() {
-                    picker.kill_to_start(&state.session_index.sessions);
+                    picker.kill_to_start();
+                }
+                return;
+            }
+            KeyCode::Char('t') => {
+                if let Some(picker) = state.resume_picker.as_mut() {
+                    picker.toggle_children();
                 }
                 return;
             }
@@ -21884,7 +22504,6 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
         KeyCode::Tab => {
             if let Some(picker) = state.resume_picker.as_mut() {
                 picker.cycle_source_filter();
-                picker.clamp_selection(&state.session_index.sessions);
             }
         }
         KeyCode::Left => {
@@ -21927,20 +22546,18 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
         }
         KeyCode::Backspace => {
             if let Some(picker) = state.resume_picker.as_mut() {
-                picker.backspace(&state.session_index.sessions);
+                picker.backspace();
             }
         }
         KeyCode::Delete => {
             if let Some(picker) = state.resume_picker.as_mut() {
-                picker.delete_forward(&state.session_index.sessions);
+                picker.delete_forward();
             }
         }
         KeyCode::Enter => {
-            let chosen = state.resume_picker.as_ref().and_then(|picker| {
+            let chosen = state.resume_picker.as_mut().and_then(|picker| {
                 picker
-                    .filtered(&state.session_index.sessions)
-                    .get(picker.selected)
-                    .copied()
+                    .row_at(&state.session_index, picker.selected)
                     .cloned()
             });
             state.resume_picker = None;
@@ -21950,7 +22567,7 @@ fn handle_resume_key(state: &mut TuiState, key: KeyEvent) {
         }
         KeyCode::Char(c) if !ctrl => {
             if let Some(picker) = state.resume_picker.as_mut() {
-                picker.insert_char(c, &state.session_index.sessions);
+                picker.insert_char(c);
             }
         }
         _ => {}
@@ -22006,10 +22623,22 @@ fn draw_resume_picker(
         ])
         .split(inner);
 
+    picker.filtered_indices_cached(&index.sessions, index.version);
+    let hidden_children = if picker.children_visible {
+        0
+    } else {
+        index
+            .sessions
+            .iter()
+            .filter(|session| session.is_child)
+            .count()
+    };
     let count_badge = if index.scanning {
         format!("({} · scanning…)", index.sessions.len())
     } else if picker.deep_incomplete {
         format!("({} · partial search)", index.sessions.len())
+    } else if hidden_children > 0 {
+        format!("({} · {hidden_children} sub hidden)", index.sessions.len())
     } else {
         format!("({})", index.sessions.len())
     };
@@ -22118,7 +22747,7 @@ fn draw_resume_picker(
     hit.modal_scroll_offset = scroll_offset;
 
     let deep_running = picker.deep_search_running();
-    let item_indices = picker.filtered_indices_cached(&index.sessions, index.version);
+    let item_indices = &picker.cached_indices;
     let mut rows: Vec<Line<'static>> = Vec::new();
     if item_indices.is_empty() && index.scanning {
         let spin = SPINNER_FRAMES[spin_tick % SPINNER_FRAMES.len()];
@@ -22158,17 +22787,21 @@ fn draw_resume_picker(
             } else {
                 "  "
             };
-            let source_color = match item.source {
-                SessionSource::MorpheusTab => p.accent,
-                SessionSource::Agy => p.accent,
-                SessionSource::Claude => p.warning,
-                SessionSource::Pi => p.success,
-                SessionSource::Codex => p.accent_alt,
-                SessionSource::Reasonix => p.code_fg,
-                SessionSource::Qwen => p.code_fg,
+            let source_color = if item.is_child {
+                p.muted
+            } else {
+                match item.source {
+                    SessionSource::MorpheusTab => p.accent,
+                    SessionSource::Agy => p.accent,
+                    SessionSource::Claude => p.warning,
+                    SessionSource::Pi => p.success,
+                    SessionSource::Codex => p.accent_alt,
+                    SessionSource::Reasonix => p.code_fg,
+                    SessionSource::Qwen => p.code_fg,
+                }
             };
             let label = if item.is_child {
-                format!("child · {}", item.full_label())
+                format!("[sub] {}", item.full_label())
             } else {
                 item.full_label()
             };
@@ -22180,7 +22813,10 @@ fn draw_resume_picker(
                 label
             };
             let title_budget = (inner.width as usize).saturating_sub(36);
-            let title_clean = item.title.replace(['\n', '\r'], " ");
+            let mut title_clean = item.title.replace(['\n', '\r'], " ");
+            if let Some(lineage) = item.lineage.as_deref() {
+                title_clean = format!("{} · {title_clean}", commands::lineage_label(lineage));
+            }
             let short_title = elide_middle(&title_clean, title_budget);
             rows.push(Line::from(vec![
                 Span::styled(
@@ -22203,7 +22839,13 @@ fn draw_resume_picker(
                 Span::styled(
                     format!(" {}", short_title),
                     Style::default()
-                        .fg(if is_sel { p.text } else { p.text_dim })
+                        .fg(if is_sel {
+                            p.text
+                        } else if item.is_child {
+                            p.muted
+                        } else {
+                            p.text_dim
+                        })
                         .bg(row_bg),
                 ),
             ]));
@@ -24558,13 +25200,13 @@ fn harness_is_available(name: &str) -> bool {
 
 /// Space-separated multi-token fuzzy subsequence matcher. Higher score = better match.
 fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
-    let cand_lower = candidate.to_ascii_lowercase();
-    let mut cand_chars_cache: Option<Vec<char>> = None;
-    let mut total_score = 0i32;
+    fuzzy_score_lowercase(&query.to_ascii_lowercase(), &candidate.to_ascii_lowercase())
+}
 
+fn fuzzy_score_lowercase(query: &str, cand_lower: &str) -> Option<i32> {
+    let mut total_score = 0i32;
     for token in query.split_whitespace() {
-        let tok_lower = token.to_ascii_lowercase();
-        if let Some(pos) = cand_lower.find(&tok_lower) {
+        if let Some(pos) = cand_lower.find(token) {
             // Contiguous substring match gets a strong bonus, especially at start or after '/'.
             let boundary_bonus =
                 if pos == 0 || cand_lower[..pos].ends_with('/') || cand_lower[..pos].ends_with('-')
@@ -24577,30 +25219,29 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
             continue;
         }
 
-        // Fall back to ordered subsequence match (lazily allocate char vec only if needed).
-        let cand_chars = cand_chars_cache.get_or_insert_with(|| cand_lower.chars().collect());
-        let mut ci = 0usize;
-        let mut prev_match: Option<usize> = None;
+        // Track the preceding separator while scanning. A miss can stop
+        // without materializing every character in a long session excerpt.
+        let mut chars = cand_lower.chars().enumerate();
+        let mut boundary = true;
+        let mut prev_match = None;
         let mut sub_score = 0i32;
-        for qch in tok_lower.chars() {
-            let mut found = None;
-            while ci < cand_chars.len() {
-                if cand_chars[ci] == qch {
-                    found = Some(ci);
-                    ci += 1;
+        for qch in token.chars() {
+            loop {
+                let (idx, ch) = chars.next()?;
+                let at_boundary = boundary;
+                boundary = matches!(ch, '/' | '-' | '_' | ':');
+                if ch == qch {
+                    sub_score += 10;
+                    if prev_match == Some(idx.saturating_sub(1)) {
+                        sub_score += 8;
+                    }
+                    if at_boundary {
+                        sub_score += 12;
+                    }
+                    prev_match = Some(idx);
                     break;
                 }
-                ci += 1;
             }
-            let idx = found?;
-            sub_score += 10;
-            if prev_match == Some(idx.saturating_sub(1)) {
-                sub_score += 8;
-            }
-            if idx == 0 || matches!(cand_chars[idx - 1], '/' | '-' | '_' | ':') {
-                sub_score += 12;
-            }
-            prev_match = Some(idx);
         }
         total_score += sub_score;
     }

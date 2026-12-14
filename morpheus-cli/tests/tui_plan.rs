@@ -148,6 +148,18 @@ fn a_proposed_plan_is_reviewed_accepted_and_run_as_real_child_processes() {
         "child tab did not record the delegated harness"
     );
 
+    tui.wait_for_text("Ctrl+C quit", START);
+    tui.write_text("/resume").unwrap();
+    tui.enter().unwrap();
+    tui.wait_for_text("2 sub hidden", START);
+    assert!(!tui.screen_text().contains("[sub]"), "{}", tui.dump());
+    tui.write_text("agents:true role:reviewer").unwrap();
+    tui.wait_for_text("reviewer · step s2", START);
+    assert!(tui.screen_text().contains("[sub]"), "{}", tui.dump());
+    assert!(!tui.screen_text().contains("implementer · step s1"));
+    tui.enter().unwrap();
+    tui.wait_for_text("switched to tab", START);
+
     tui.write_text("/quit").expect("type quit");
     tui.enter().expect("enter");
     let code = tui

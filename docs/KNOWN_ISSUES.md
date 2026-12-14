@@ -80,15 +80,27 @@ keeps its identifier and history and adds a **Resolved** record.
 - **Done when:** the harness exposes mid-turn steering, or the adapter has a
   verified interrupt/resume contract with a receipt. Owner: Phase Two.
 
-## KI-5 — ACP resume is a handoff, not a native session reload
+## KI-5 — Native ACP session reload (RESOLVED — VERIFIED_FIXTURE)
 
-- **Symptom:** `/resume` of an ACP (`agy`, `reasonix acp`) conversation builds a
-  compact handoff packet and starts a fresh session; it does not call a native
-  `session/load`.
-- **Workaround:** the handoff preserves user intent, rules, handles and recent
-  turns; the operator is told what was carried.
-- **Done when:** ACP `session/load` is implemented and verified. Owner: Phase
-  Three/Four.
+- **Historical symptom.** Opening an ACP conversation always started a new
+  session with a compact handoff, even when the server could restore it.
+- **Resolved.** The `/resume` picker and interactive tab restart use
+  `session/load` for a known id on the matching ACP harness when it advertises
+  `loadSession`. The pane confirms native reload, keeps the local transcript
+  visible and sends only the new prompt. Missing ids, unsupported servers
+  and failed loads show the fallback reason and queue one sealed handoff
+  for a fresh session.
+- **Evidence.** `morpheus-cli/tests/acp_resume.rs` drives the compiled pane
+  through a PTY with a recording ACP server. It checks Agy and Reasonix ids,
+  restart, a prompt queued during load, the first two prompt bodies and
+  fallback after rejection or disconnect. Runtime tests
+  `acp_resume_only_attaches_on_a_confirmed_load` and
+  `acp_resume_ids_are_bound_to_the_last_reply_and_matching_harness` cover
+  malformed replies and stale or mismatched bindings.
+- **Remaining live verification.** Reopen a real saved conversation in each
+  authenticated `agy acp` and `reasonix acp` build. Record the advertised
+  capability and confirm that the next turn recalls earlier context, or
+  that the pane reports the expected handoff when reload is unavailable.
 
 ## KI-6 — Native sub-agents are mostly invisible
 
@@ -169,17 +181,20 @@ keeps its identifier and history and adds a **Resolved** record.
   native read-only mode for a read-only step and a fixture proves writes fail.
   Owner: Phase Four (typed capabilities).
 
-## KI-10 — Performance coverage is incomplete at the high end
+## KI-10 — Long-running and live performance coverage remains open
 
-- **Symptom:** the release baseline now covers first TUI frame, echo,
-  Enter-to-provider dispatch, first-token-to-screen, child dispatch, `/resume`
-  and content search over 2,301 sessions, a 3,000-turn replay, prompt/tool
-  prefix size, idle/peak RSS and idle child processes. It still does not cover
-  10,000 sessions, long soak/idle CPU, or live-network latency.
-- **Workaround:** treat `docs/PERFORMANCE.md` as the measured surface; the
-  missing rows are named there.
-- **Done when:** 10k-session and multi-hour measurements exist. Owner: Phase
-  Three/Phase Eight.
+The release tests now measure 10,000 primary conversations, 10,000 newer
+sidechains, 3,000 replay rows, 1,000 recorded tool calls, a built-in worker
+request and a sealed harness switch. Linux idle CPU covers only 1.5 seconds.
+Use [the release measurements](PERFORMANCE.md) for these fixture results.
+
+One of seven revised picker runs under load took 504 ms against the
+500 ms budget. The median was 286 ms. Track cold index scanning and
+rendering separately before calling the search budget reliable under load.
+
+Phase Three and Phase Eight still need a multi-hour CPU and RSS trace,
+real provider latency and token accounting, and read batches on cold and
+remote storage. A short sample cannot establish long-term memory stability.
 
 ## KI-11 — Every acceptance claim is fixture-verified, not live-verified
 

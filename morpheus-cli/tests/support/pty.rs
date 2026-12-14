@@ -16,7 +16,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ pub struct PtySession {
     child: Child,
     master: File,
     screen: Arc<Mutex<Screen>>,
+    changed: Arc<Condvar>,
     eof: Arc<AtomicBool>,
     rows: u16,
     cols: u16,
@@ -113,10 +114,12 @@ impl PtySession {
 
         let screen = Arc::new(Mutex::new(Screen::new(rows, cols)));
         let eof = Arc::new(AtomicBool::new(false));
+        let changed = Arc::new(Condvar::new());
         let mut reader = master.try_clone()?;
         let mut responder = master.try_clone()?;
         let screen_bg = Arc::clone(&screen);
         let eof_bg = Arc::clone(&eof);
+        let changed_bg = Arc::clone(&changed);
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
             // Crossterm asks the terminal for keyboard-enhancement flags and
@@ -140,13 +143,16 @@ impl PtySession {
                         if let Ok(mut guard) = screen_bg.lock() {
                             guard.feed(&buf[..n]);
                         }
+                        changed_bg.notify_all();
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     // Linux reports EIO when the last slave closes.
                     Err(_) => break,
                 }
             }
+            let _screen = screen_bg.lock().unwrap_or_else(|e| e.into_inner());
             eof_bg.store(true, Ordering::Release);
+            changed_bg.notify_all();
         });
 
         Ok(Self {
@@ -154,6 +160,7 @@ impl PtySession {
             master,
             screen,
             eof,
+            changed,
             rows,
             cols,
             exit: None,
@@ -239,7 +246,7 @@ impl PtySession {
             .unwrap_or(false)
     }
 
-    /// Poll until `needle` is rendered. Returns the moment it appeared.
+    /// Wait for actual PTY output so timing is not rounded to a polling interval.
     pub fn wait_for(&self, needle: &str, timeout: Duration) -> Option<Instant> {
         self.wait_until(timeout, |screen| screen.contains(needle))
     }
@@ -250,21 +257,21 @@ impl PtySession {
         mut predicate: impl FnMut(&Screen) -> bool,
     ) -> Option<Instant> {
         let deadline = Instant::now() + timeout;
-        let mut last = None;
-        while Instant::now() < deadline {
-            {
-                let guard = self.screen.lock().unwrap_or_else(|e| e.into_inner());
-                if predicate(&guard) {
-                    last = Some(Instant::now());
-                    return last;
-                }
+        let mut screen = self.screen.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if predicate(&screen) {
+                return Some(Instant::now());
             }
-            if self.eof.load(Ordering::Acquire) && self.exit.is_some() {
+            if self.eof.load(Ordering::Acquire) {
                 return None;
             }
-            thread::sleep(Duration::from_millis(20));
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            screen = self
+                .changed
+                .wait_timeout(screen, remaining)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-        last
     }
 
     pub fn wait_for_text(&self, needle: &str, timeout: Duration) -> Instant {

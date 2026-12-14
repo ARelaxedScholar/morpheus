@@ -406,6 +406,11 @@ fn fuzzy_matches_harness_slash_model_and_multi_token() {
     let exact_prefix = fuzzy_score("opus", "claude/claude-opus-4-6").unwrap();
     let scattered = fuzzy_score("opus", "opencode/google/user-test").unwrap();
     assert!(exact_prefix > scattered);
+    // Subsequence scoring counts adjacent characters and separator bonuses
+    // even if the preceding characters occupy several UTF-8 bytes.
+    assert_eq!(fuzzy_score("Açz", "alpha-çZero"), Some(62));
+    assert_eq!(fuzzy_score("zx", "文Z💬/X"), Some(32));
+    assert_eq!(fuzzy_score("zz", "文Z💬/X"), None);
 }
 
 #[test]
@@ -517,7 +522,11 @@ fn native_session_and_cli_session_id_extraction_work() {
         native_session_harness(&SessionSource::Qwen),
         Some("qwen-code")
     );
-    assert_eq!(native_session_harness(&SessionSource::Agy), None);
+    assert_eq!(native_session_harness(&SessionSource::Agy), Some("agy"));
+    assert_eq!(
+        native_session_harness(&SessionSource::Reasonix),
+        Some("reasonix")
+    );
 
     assert_eq!(
         extract_cli_session_id(r#"{"type":"system","session_id":"abc-123"}"#).as_deref(),
@@ -1547,18 +1556,18 @@ fn resume_and_model_picker_cursors_edit_and_click_accurately() {
     assert_eq!(rp.cursor, 11);
     rp.move_left();
     rp.move_left();
-    rp.insert_char('X', &[]);
+    rp.insert_char('X');
     assert_eq!(rp.query, "hello worXld");
     rp.move_home();
-    rp.insert_str("pi/ ", &[]);
+    rp.insert_str("pi/ ");
     assert_eq!(rp.query, "pi/ hello worXld");
     rp.set_cursor_col(4);
-    rp.delete_forward(&[]);
+    rp.delete_forward();
     assert_eq!(rp.query, "pi/ ello worXld");
     rp.move_end();
-    rp.delete_word_back(&[]);
+    rp.delete_word_back();
     assert_eq!(rp.query, "pi/ ello ");
-    rp.kill_to_start(&[]);
+    rp.kill_to_start();
     assert_eq!(rp.query, "");
     assert_eq!(rp.cursor, 0);
 
@@ -2695,7 +2704,9 @@ fn session_index_refresh_discovers_newly_created_morpheus_tab() {
     )
     .unwrap();
 
-    let mut index = SessionIndex::start(&dir, host);
+    let isolated_home = dir.join("home");
+    std::fs::create_dir_all(&isolated_home).unwrap();
+    let mut index = SessionIndex::start_with_home(&dir, host, isolated_home);
     let deadline = Instant::now() + Duration::from_secs(30);
     while index.scanning && Instant::now() < deadline {
         index.poll(true);
@@ -2729,6 +2740,24 @@ fn session_index_refresh_discovers_newly_created_morpheus_tab() {
             .any(|s| s.source == SessionSource::MorpheusTab && s.id == "tab-fresh"),
         "refresh() must discover tabs created after startup without restarting Morpheus"
     );
+
+    // Inspect incremental updates before Done can replace the entire list.
+    let (tx, rx) = mpsc::channel();
+    index.rx = Some(rx);
+    let mut newest = index.sessions[0].clone();
+    newest.path = logs.join("testhost-newest.jsonl");
+    newest.updated_unix_ms += 1;
+    tx.send(SessionIndexMsg::Item(newest.clone())).unwrap();
+    assert!(index.poll(true));
+    assert_eq!(index.sessions[0], newest);
+    newest.updated_unix_ms = 0;
+    tx.send(SessionIndexMsg::Item(newest.clone())).unwrap();
+    assert!(index.poll(true));
+    assert_eq!(index.sessions.last(), Some(&newest));
+    assert_eq!(index.sessions.len(), 3);
+    for (pos, session) in index.sessions.iter().enumerate() {
+        assert_eq!(index.by_path[&session.path], pos);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2827,14 +2856,18 @@ fn resume_picker_finds_a_session_by_what_was_said_inside_it() {
         path: path.to_path_buf(),
         updated_unix_ms: 0,
         turns: 1,
+        lineage: None,
     };
     let mut sessions = vec![row(&matching, "a"), row(&other, "b")];
     sessions[0].is_child = true;
     let mut empty = ResumePicker::open(String::new());
     assert_eq!(empty.filtered_indices_cached(&sessions, 0), &[1]);
-    assert_eq!(empty.filtered(&sessions), vec![&sessions[1]]);
+    assert_eq!(empty.cached_indices, vec![1]);
 
     let mut picker = ResumePicker::open("kswapd".to_string());
+    // Sub-sessions are hidden by default; this test intentionally makes the
+    // matching row a child, so reveal subs before searching its body.
+    picker.toggle_children();
     assert!(
         picker.match_score("kswapd", &sessions[0]).is_none(),
         "the body is not parsed into the row"
@@ -2857,11 +2890,26 @@ fn resume_picker_finds_a_session_by_what_was_said_inside_it() {
 
     let indices = picker.filtered_indices_cached(&sessions, 0);
     assert_eq!(indices, vec![0], "only the matching session is listed");
-    assert_eq!(
-        picker.filtered(&sessions).len(),
-        1,
-        "clamp_selection's view and the drawn list must agree"
+    picker.query = "unmatched-zyx987".into();
+    assert!(
+        picker.filtered_indices_cached(&sessions, 0).is_empty(),
+        "Enter in the same input batch must never reuse old body hits"
     );
+    picker.query = "harness:pi kswapd".into();
+    picker.ensure_deep_search(&sessions);
+    assert!(picker.filtered_indices_cached(&sessions, 0).is_empty());
+    picker.query = "harness:claude kswapd".into();
+    picker.ensure_deep_search(&sessions);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while picker.deep_search_running() && Instant::now() < deadline {
+        picker.poll_deep_search();
+        std::thread::yield_now();
+    }
+    assert_eq!(picker.filtered_indices_cached(&sessions, 0), &[0]);
+    let stop = Arc::new(AtomicBool::new(false));
+    picker.deep_stop = Some(Arc::clone(&stop));
+    drop(picker);
+    assert!(stop.load(Ordering::Relaxed));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2948,6 +2996,7 @@ fn invalid_plan_after_repair_cap_asks_for_a_direct_answer() {
         steps: Vec::new(),
         max_rounds: 1,
         max_parallel: morpheus_runtime::plan::DEFAULT_PLAN_MAX_PARALLEL,
+        isolated_worktrees: false,
     };
     assert!(state.start_plan_execution(invalid));
     assert_eq!(state.plan_mode, PlanMode::FinalAnswer);
@@ -2981,6 +3030,7 @@ fn drive_assistant_reply(state: &mut TuiState, text: &str) {
     let (tx, rx) = mpsc::channel();
     state.worker_rx = Some(rx);
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
         harness: "codex".into(),
         text: text.into(),
         tools: Vec::new(),
@@ -3209,6 +3259,7 @@ fn missing_team_target_is_not_model_repaired() {
         }],
         max_rounds: 1,
         max_parallel: morpheus_runtime::plan::DEFAULT_PLAN_MAX_PARALLEL,
+        isolated_worktrees: false,
     };
     assert!(!state.start_plan_execution(plan));
     assert_eq!(state.plan_mode, PlanMode::Off);
@@ -3329,6 +3380,7 @@ fn test_plan() -> TeamPlan {
         ],
         max_rounds: 1,
         max_parallel: 4,
+        isolated_worktrees: false,
     }
 }
 
@@ -4118,8 +4170,159 @@ fn multiline_paste_survives_submit_and_deleted_blocks_stay_deleted() {
             text.replace("\r\n", "\n")
         );
     }
+    // A command copied out of the transcript must paste back byte for byte,
+    // including backslash continuations, blank lines and leading indentation.
+    let command = concat!(
+        "cargo run -p morpheus-cli -- \\\n",
+        "  --tab nightly\n",
+        "\n",
+        "make -C crates/core \\\n",
+        "  TESTS='a b c'"
+    );
+    state.handle_paste(command.replace('\n', "\r\n"));
+    assert_eq!(state.take_outbound().unwrap().text, command);
     state.handle_paste("private\n".repeat(20));
     state.input = "replacement".into();
     assert_eq!(state.take_outbound().unwrap().text, "replacement");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Drive a real mouse drag over a TestBackend transcript and assert the text
+/// the release handler hands to the clipboard. This is the end-to-end harness:
+/// entries rendered by `render_entry`, wrapped and painted by Ratatui, captured
+/// by `TextSelection` from `handle_mouse`, with only the OS clipboard write
+/// observed through a test hook.
+#[test]
+fn mouse_drag_copies_multiline_commands_tabs_and_wrapped_paths_cleanly() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let command = concat!(
+        "cargo run -p morpheus-cli -- \\\n",
+        "  --tab nightly \\\n",
+        "  --provider https://api.example.org/v1/very/long/path/segments/chat/completions \\\n",
+        "  --model deepseek-flash"
+    );
+    let makefile = "all:\tbuild test\n\tcargo test --workspace -- --nocapture";
+    let expanded_makefile = "all:    build test\n    cargo test --workspace -- --nocapture";
+
+    for (width, height) in [(72u16, 140u16), (46, 200)] {
+        let dir = std::env::temp_dir().join(format!("morpheus-tui-copy-{width}-{}", new_req_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App {
+            dir: dir.clone(),
+            tab: "main".into(),
+            json: false,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        };
+        let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+        let mut state = TuiState::new(
+            &app,
+            &engine,
+            Some("free".to_string()),
+            Some("morpheus".to_string()),
+            None,
+            None,
+        )
+        .unwrap();
+        state.entries = vec![
+            EntryKind::User {
+                text: command.to_string(),
+            },
+            EntryKind::Assistant {
+                harness: "morpheus".into(),
+                text: format!(
+                    "Here is the fix:\n\n```make\n{makefile}\n```\n\nRun it with a single drag."
+                ),
+                tools: Vec::new(),
+                footer: "ok · 1.2s".into(),
+                thought: None,
+            },
+        ];
+        state.rebuild_rendered_entries();
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        let rect = state
+            .transcript_rect
+            .expect("a drawn transcript exposes a mouse rect");
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        assert!(handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y)
+        ));
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        assert!(handle_mouse(
+            &mut state,
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                rect.right() - 1,
+                rect.bottom() - 1
+            )
+        ));
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        assert!(handle_mouse(
+            &mut state,
+            mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                rect.right() - 1,
+                rect.bottom() - 1
+            )
+        ));
+
+        let copied = test_hooks::take_copy().expect("release records the copied text");
+        assert!(
+            copied.contains(command),
+            "width {width}: multi-line command must reassemble verbatim, got:\n{copied}"
+        );
+        assert!(
+            copied.contains(expanded_makefile),
+            "width {width}: tabbed code must expand and keep indentation, got:\n{copied}"
+        );
+        assert!(!copied.contains('\t'), "width {width}: raw tab copied");
+        assert!(
+            !copied.contains('▎') && !copied.contains("you  "),
+            "width {width}: chrome leaked into the copy:\n{copied}"
+        );
+        for line in copied.lines() {
+            assert_eq!(
+                line.trim_end_matches(' '),
+                line,
+                "width {width}: silent trailing space in:\n{copied}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn osc52_clipboard_round_trips_multiline_commands_with_tabs() {
+    use morpheus_runtime::decode_base64;
+
+    let text = "cargo test -- \\\n  --workspace\n\nmake -C core\tcheck\n";
+    let seq = osc52_sequence(text, false).expect("sequence fits the OSC 52 cap");
+    let encoded = seq
+        .strip_prefix("\x1b]52;c;")
+        .and_then(|rest| rest.strip_suffix("\x07"))
+        .expect("plain OSC 52 framing");
+    assert_eq!(
+        decode_base64(encoded).as_deref(),
+        Some(text.as_bytes()),
+        "OSC 52 must deliver the selection bytes unmodified"
+    );
+
+    // tmux wraps the same payload in a DCS passthrough without touching it.
+    let wrapped = osc52_sequence(text, true).expect("tmux sequence");
+    assert!(wrapped.starts_with("\x1bPtmux;\x1b\x1b]52;c;"));
+    assert!(wrapped.contains(encoded));
+    assert!(wrapped.ends_with("\x07\x1b\\"));
 }

@@ -471,6 +471,14 @@ impl AcpCancelHandle {
     }
 }
 
+/// Result of opening a saved conversation on an ACP connection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AcpResume {
+    Loaded,
+    Unsupported,
+    Failed(String),
+}
+
 /// A persistent, multi-turn ACP client.
 ///
 /// [`AcpSession::spawn`] starts the agent once and performs the
@@ -493,12 +501,32 @@ pub struct AcpSession {
     stderr_thread: Option<JoinHandle<()>>,
     permission_requests: usize,
     supports_images: bool,
+    supports_load_session: bool,
 }
 
 impl AcpSession {
     /// Spawn an ACP agent and complete the handshake: `initialize` with id 1,
     /// then `session/new` with id 2. The first prompt uses id 3.
     pub fn spawn(program: &str, args: &[String], cwd: &Path) -> Result<Self> {
+        let mut session = Self::initialize(program, args, cwd)?;
+        session.new_session(cwd)?;
+        Ok(session)
+    }
+
+    /// Try loading before creating a new session so a native resume leaves
+    /// no empty conversation in the agent's store.
+    pub fn spawn_resuming(
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        session_id: &str,
+    ) -> Result<(Self, AcpResume)> {
+        let mut session = Self::initialize(program, args, cwd)?;
+        let outcome = session.resume_or_new(session_id, cwd)?;
+        Ok((session, outcome))
+    }
+
+    fn initialize(program: &str, args: &[String], cwd: &Path) -> Result<Self> {
         let mut command = Command::new(program);
         command
             .args(args)
@@ -559,11 +587,12 @@ impl AcpSession {
             stdin: Arc::new(Mutex::new(Some(stdin))),
             exited: Arc::new(AtomicBool::new(false)),
             session_id: String::new(),
-            next_id: SESSION_PROMPT_ID,
+            next_id: SESSION_NEW_ID,
             stderr: stderr_text,
             stderr_thread: Some(stderr_thread),
             permission_requests: 0,
             supports_images: false,
+            supports_load_session: false,
         };
 
         session.send(&json!({
@@ -581,23 +610,49 @@ impl AcpSession {
         }))?;
         let init_response = session.expect_response(INITIALIZE_ID, "initialize")?;
         session.supports_images = extract_supports_images(&init_response);
+        session.supports_load_session = extract_supports_load_session(&init_response);
+        Ok(session)
+    }
 
+    fn new_session(&mut self, cwd: &Path) -> Result<()> {
         let abs_cwd = absolute(cwd)?;
-        session.send(&json!({
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({
             "jsonrpc": "2.0",
-            "id": SESSION_NEW_ID,
+            "id": id,
             "method": "session/new",
             "params": {
                 "cwd": abs_cwd,
                 "mcpServers": [],
             },
         }))?;
-        let response = session.expect_response(SESSION_NEW_ID, "session/new")?;
-        session.session_id = extract_session_id(&response).ok_or_else(|| {
+        let response = self.expect_response(id, "session/new")?;
+        self.session_id = extract_session_id(&response).ok_or_else(|| {
             RuntimeError::Adapter("ACP session/new response has no result.sessionId".into())
         })?;
+        Ok(())
+    }
 
-        Ok(session)
+    /// On a warm connection the current session may belong to another tab.
+    /// Always allocate a fresh destination before accepting a handoff.
+    pub fn resume_or_new(&mut self, session_id: &str, cwd: &Path) -> Result<AcpResume> {
+        let outcome = match self.load_session(session_id, cwd) {
+            Ok(true) => return Ok(AcpResume::Loaded),
+            Ok(false) => AcpResume::Unsupported,
+            Err(RuntimeError::Adapter(message)) => AcpResume::Failed(message),
+            Err(err) => AcpResume::Failed(format!("session/load failed ({err})")),
+        };
+        if let Err(err) = self.new_session(cwd) {
+            let reason = match outcome {
+                AcpResume::Failed(message) => message,
+                _ => "server does not advertise loadSession".into(),
+            };
+            return Err(RuntimeError::Adapter(format!(
+                "{reason} · session/new failed ({err})"
+            )));
+        }
+        Ok(outcome)
     }
 
     /// Run one prompt turn on the live session, invoking `on_chunk` for each
@@ -624,6 +679,59 @@ impl AcpSession {
     /// Whether the ACP agent advertised `promptCapabilities.image == true` during `initialize`.
     pub fn supports_images(&self) -> bool {
         self.supports_images
+    }
+
+    /// Whether the ACP agent advertised `agentCapabilities.loadSession == true`
+    /// during `initialize`.
+    pub fn supports_load_session(&self) -> bool {
+        self.supports_load_session
+    }
+
+    /// Reload an existing ACP session natively via `session/load`.
+    ///
+    /// Returns `Ok(true)` when the agent accepted `session/load` and the active
+    /// session id is now `session_id`. Returns `Ok(false)` when the agent did
+    /// not advertise `loadSession`, letting the caller fall back to a sealed
+    /// handoff packet without error.
+    pub fn load_session(&mut self, session_id: &str, cwd: &Path) -> Result<bool> {
+        if session_id.trim().is_empty() {
+            return Err(RuntimeError::Adapter(
+                "missing native ACP session id".into(),
+            ));
+        }
+        if !self.supports_load_session {
+            return Ok(false);
+        }
+        let abs_cwd = absolute(cwd)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/load",
+            "params": {
+                "sessionId": session_id,
+                "cwd": abs_cwd,
+                "mcpServers": [],
+            },
+        }))?;
+        let response = self.expect_response(id, "session/load")?;
+        // A load result can be empty. A malformed reply or a different
+        // session id must never be reported as a successful attachment.
+        let result = &response["result"];
+        if !result.is_object()
+            || ["sessionId", "session_id"].iter().any(|key| {
+                result
+                    .get(key)
+                    .is_some_and(|id| id.as_str() != Some(session_id))
+            })
+        {
+            return Err(RuntimeError::Adapter(
+                "invalid ACP session/load result".into(),
+            ));
+        }
+        self.session_id = session_id.to_string();
+        Ok(true)
     }
 
     /// Obtain a thread-safe cancellation handle that can send `session/cancel`
@@ -891,7 +999,7 @@ impl AcpSession {
         }
     }
 
-    /// The ACP session id established by `session/new`.
+    /// The ACP session id established by `session/new` or `session/load`.
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -1205,6 +1313,18 @@ fn extract_supports_images(response: &Value) -> bool {
         .or_else(|| caps.get("prompt_capabilities"));
     prompt_caps
         .and_then(|pc| pc.get("image"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn extract_supports_load_session(response: &Value) -> bool {
+    let Some(result) = response.get("result") else {
+        return false;
+    };
+    let caps = result
+        .get("agentCapabilities")
+        .or_else(|| result.get("agent_capabilities"));
+    caps.and_then(|c| c.get("loadSession").or_else(|| c.get("load_session")))
         .and_then(Value::as_bool)
         .unwrap_or(false)
 }
@@ -2946,6 +3066,132 @@ for line in sys.stdin:
             std::fs::read_to_string(dir.join("logout_called")).unwrap(),
             "yes"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_resume_only_attaches_on_a_confirmed_load() {
+        let dir = crate::test_support::temp_dir("acp-resume-or-new");
+        let script = dir.join("resume.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method, mid = req["method"], req["id"]
+    reply = {"jsonrpc":"2.0","id":mid}
+    if method == "initialize":
+        reply["result"] = {"agent_capabilities":{"load_session":True}}
+    elif method == "session/new":
+        reply["result"] = {"sessionId":f"fresh-{mid}"}
+    elif method == "session/load":
+        sid = req["params"]["sessionId"]
+        if sid == "expired":
+            reply["error"] = {"code":-32000,"message":"unknown session"}
+        elif sid == "wrong":
+            reply["result"] = {"sessionId":"somebody-else"}
+        elif sid == "valid":
+            reply["result"] = {}
+    print(json.dumps(reply), flush=True)
+"#,
+        )
+        .unwrap();
+        let args = [script.to_string_lossy().into_owned()];
+        let (mut session, outcome) =
+            AcpSession::spawn_resuming("python3", &args, &dir, "valid").unwrap();
+        assert_eq!(outcome, AcpResume::Loaded);
+        assert_eq!(session.session_id(), "valid");
+        assert_eq!(session.next_id, 3, "no redundant session/new");
+        assert!(session.load_session(" ", &dir).is_err());
+        assert_eq!(session.next_id, 3, "no load request without an id");
+        for invalid in ["expired", "wrong", "missing-result"] {
+            let old = session.session_id().to_string();
+            let outcome = session.resume_or_new(invalid, &dir).unwrap();
+            assert!(matches!(outcome, AcpResume::Failed(_)));
+            assert!(session.session_id().starts_with("fresh-"));
+            assert_ne!(session.session_id(), old);
+        }
+        drop(session);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn acp_session_load_natively_reloads_and_falls_back_when_unsupported() {
+        let dir = crate::test_support::temp_dir("acp-session-load");
+        let script_yes = dir.join("mock_acp_load_yes.py");
+        std::fs::write(
+            &script_yes,
+            r#"import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"ses_initial"}}), flush=True)
+    elif method == "session/load":
+        sid = msg["params"]["sessionId"]
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":sid}}), flush=True)
+    elif method == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"reloaded:{sid}"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#,
+        )
+        .unwrap();
+
+        let mut session = AcpSession::spawn(
+            "python3",
+            &[script_yes.to_string_lossy().into_owned()],
+            &dir,
+        )
+        .unwrap();
+        assert!(session.supports_load_session());
+        assert_eq!(session.session_id(), "ses_initial");
+        assert!(session.load_session("ses_historic_42", &dir).unwrap());
+        assert_eq!(session.session_id(), "ses_historic_42");
+        let reply = session.prompt_streaming("hi", |_| {}).unwrap();
+        assert_eq!(reply, "reloaded:ses_historic_42");
+        drop(session);
+
+        // Agent without loadSession must cleanly return Ok(false).
+        let script_no = dir.join("mock_acp_load_no.py");
+        std::fs::write(
+            &script_no,
+            r#"import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"ses_fresh"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let mut fallback =
+            AcpSession::spawn("python3", &[script_no.to_string_lossy().into_owned()], &dir)
+                .unwrap();
+        assert!(!fallback.supports_load_session());
+        assert!(!fallback.load_session("ses_historic_42", &dir).unwrap());
+        assert_eq!(fallback.session_id(), "ses_fresh");
+        assert_eq!(
+            fallback.resume_or_new("ses_historic_42", &dir).unwrap(),
+            AcpResume::Unsupported
+        );
+        assert_eq!(fallback.next_id, 4, "only session/new was sent");
+        drop(fallback);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

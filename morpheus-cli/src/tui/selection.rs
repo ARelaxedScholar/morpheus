@@ -1,5 +1,14 @@
 //! Mouse selection uses transcript rows, not screen positions. Capture only
 //! during a drag. Retain rows swept out of the viewport until release.
+//!
+//! Copy text is reconstructed from the transcript `Line`s and the shared
+//! visual-row wrapper ([`super::wrap`]) — never from painted cells. Reading the
+//! buffer lost tabs (zero width), trailing blanks and centred-alignment padding,
+//! and a `find`-based reassembly could glue repeated words together. Here each
+//! visual row carries its source slice, the whitespace the wrapper dropped at a
+//! soft break, and its own chrome width, so a drag reproduces exactly the text
+//! the operator read.
+use super::wrap;
 use super::{borrow_line, wrapped_single_line_count};
 use ratatui::{
     buffer::Buffer,
@@ -14,9 +23,14 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Default)]
 struct Row {
+    /// Source text painted on this visual row (tab-free, trailing blanks
+    /// already trimmed by the producer). `gutter` columns at its start are
+    /// chrome and skipped on extraction.
     text: String,
+    /// Chrome columns at the start of this visual row that must not be copied.
     gutter: usize,
-    // The delimiter before this visual row. A soft wrap can split a word.
+    /// What separates this row from the previous one: a soft-wrap gap (`" "`),
+    /// a hard newline (`"\n"`), or nothing (`""`) when a wrap split a token.
     before: String,
 }
 
@@ -40,6 +54,127 @@ fn point(rect: Rect, top: usize, col: u16, row: u16) -> Point {
         ),
         usize::from(col.saturating_sub(rect.x).min(rect.width.saturating_sub(1))),
     )
+}
+
+/// Glyphs that mark the transcript's left chrome (accent bars and rules).
+const BAR_GLYPHS: &[char] = &['▎', '│', '┃', '║', '═', '─', '━'];
+/// Short words that live inside the chrome, not in the copyable text.
+const LABEL_WORDS: &[&str] = &["you", "◈", "⚡", "◆", "◇"];
+
+/// Columns of leading chrome on a logical transcript line.
+///
+/// The renderer builds every row as `prefix + content`; stripping the prefix is
+/// safe as long as it never eats real indentation. A bar (`▎ `, `  ▎ `, `│  `)
+/// or a constructed margin (`  `, `    `, wrapped-list indents) is chrome. The
+/// user label (`you  `) and its padding are chrome too; text after them keeps
+/// its own leading spaces so code/command indentation survives.
+fn line_chrome(line: &Line<'_>) -> usize {
+    let Some(first) = line.spans.first().map(|span| span.content.as_ref()) else {
+        return 0;
+    };
+    let lead = first.bytes().take_while(|byte| *byte == b' ').count();
+    let rest = &first[lead..];
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|ch| BAR_GLYPHS.contains(&ch))
+    {
+        // Consume the bar/rule run and the spaces that follow it.
+        let mut cols = lead;
+        let mut tail = rest;
+        while let Some(ch) = tail.chars().next() {
+            if BAR_GLYPHS.contains(&ch) || ch == ' ' {
+                cols += 1;
+                tail = &tail[ch.len_utf8()..];
+            } else {
+                break;
+            }
+        }
+        // A short label directly after a leading bar (`▎ you  `) is chrome.
+        // Only for a bar in the first cell: `  ▎ ` prefixes code blocks whose
+        // content may legitimately be the word `you`.
+        let mut spans = line.spans.iter().skip(1);
+        if lead == 0 && tail.is_empty() {
+            if let Some(span) = spans.next() {
+                let content = span.content.as_ref();
+                if LABEL_WORDS.contains(&content.trim()) && !content.trim().is_empty() {
+                    cols += content.len();
+                    // Exactly one padding or handoff badge may follow the
+                    // label; anything else is real content.
+                    if let Some(badge) = spans.next() {
+                        let badge = badge.content.as_ref();
+                        let padding = !badge.is_empty()
+                            && badge.len() <= 6
+                            && badge.chars().all(|ch| ch == ' ');
+                        if padding || matches!(badge.trim(), "◈" | "⚡") {
+                            cols += badge.len();
+                        }
+                    }
+                } else if !content.is_empty()
+                    && content.len() <= 6
+                    && content.chars().all(|ch| ch == ' ')
+                {
+                    // Continuation rows of a user message: `▎      `.
+                    cols += content.len();
+                }
+            }
+        }
+        return cols;
+    }
+    // No bar: a constructed margin. Only the first span is a prefix, so real
+    // leading spaces in the content span are preserved.
+    if lead >= 2 {
+        lead
+    } else {
+        0
+    }
+}
+
+/// Separator carried by a pre-wrapped list continuation row, if this is one.
+///
+/// `wrap_item` emits `[spaces, "", contents]`; a second empty span means the
+/// wrap split a long token, so the rows must be glued without a space.
+fn continuation_separator(line: &Line<'_>) -> Option<&'static str> {
+    let spans = &line.spans;
+    let first = spans.first()?.content.as_ref();
+    if first.is_empty() || !first.bytes().all(|byte| byte == b' ') {
+        return None;
+    }
+    if !spans.get(1)?.content.is_empty() {
+        return None;
+    }
+    Some(
+        if spans.get(2).is_some_and(|span| span.content.is_empty()) {
+            ""
+        } else {
+            " "
+        },
+    )
+}
+
+/// Byte offset of the first grapheme after `columns` display columns.
+fn chrome_end(text: &str, columns: usize) -> usize {
+    if columns == 0 {
+        return 0;
+    }
+    let mut used = 0usize;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        if used >= columns {
+            return index;
+        }
+        used += Span::raw(grapheme).width();
+    }
+    text.len()
+}
+
+fn columns_between(text: &str, start: usize, end: usize) -> usize {
+    if start >= end {
+        return 0;
+    }
+    text[start..end]
+        .graphemes(true)
+        .map(|grapheme| Span::raw(grapheme).width())
+        .sum()
 }
 
 impl TextSelection {
@@ -78,130 +213,106 @@ impl TextSelection {
         if self.anchor == self.head {
             return String::new();
         }
-        let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        let (anchor, head) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        let Some((&last, _)) = self.rows.last_key_value() else {
+            return String::new();
+        };
+        // A drag may end past the last rendered row (blank viewport space, an
+        // empty transcript tail). Clamp to what exists instead of dropping the
+        // whole selection.
+        let end = head.0.min(last);
+        if anchor.0 > end {
+            return String::new();
+        }
         let mut out = String::new();
-        let last = self.rows.last_key_value().map_or(0, |(idx, _)| *idx);
-        for index in a.0..=b.0.min(last) {
-            let Some(row) = self.rows.get(&index) else {
-                return String::new();
-            };
-            if index > a.0 {
-                out.push_str(&row.before);
+        for index in anchor.0..=end {
+            if index > anchor.0 && !out.is_empty() {
+                // Missing rows (never painted, e.g. skipped between scroll
+                // steps) read as blank lines rather than failing the copy.
+                out.push_str(
+                    self.rows
+                        .get(&index)
+                        .map_or("\n", |row| row.before.as_str()),
+                );
             }
-            let left = if index == a.0 { a.1 } else { 0 }.max(row.gutter);
-            let right = if index == b.0 { b.1 } else { usize::MAX };
-            let mut x = 0;
-            for g in row.text.graphemes(true) {
-                let next = x + Span::raw(g).width();
+            let Some(row) = self.rows.get(&index) else {
+                continue;
+            };
+            let left = if index == anchor.0 { anchor.1 } else { 0 };
+            let right = if index == head.0 { head.1 } else { usize::MAX };
+            let mut x = 0usize;
+            for grapheme in row.text.graphemes(true) {
+                let next = x + Span::raw(grapheme).width();
+                if x < row.gutter {
+                    x = next;
+                    continue;
+                }
                 if x > right {
                     break;
                 }
                 if next > left {
-                    out.push_str(g);
+                    out.push_str(grapheme);
                 }
                 x = next;
             }
         }
         out.trim_matches('\n').to_owned()
     }
-    fn capture(&mut self, buf: &Buffer, rect: Rect, top: usize, skip: usize, lines: &[Line<'_>]) {
+    fn capture(&mut self, rect: Rect, top: usize, skip: usize, lines: &[Line<'_>]) {
         if !self.dragging || rect.is_empty() {
             return;
         }
-        let mut offset = 0;
+        let height = rect.height as usize;
+        let mut offset = 0usize;
         for line in lines {
-            if offset >= skip + rect.height as usize {
+            if offset >= skip + height {
                 break;
             }
-            let count = wrapped_single_line_count(line, rect.width);
+            let count = wrapped_single_line_count(line, rect.width).max(1);
             let first = skip.saturating_sub(offset);
             if first >= count {
                 offset += count;
                 continue;
             }
-            let prefix = line.spans.first().map(|s| s.content.as_ref()).unwrap_or("");
-            let user = prefix == "▎ "
-                && line.spans.get(1).is_some_and(|s| {
-                    matches!(s.content.as_ref(), "you" | "you  " | "     " | "      ")
-                });
-            let continuation = prefix.len() >= 4
-                && prefix.bytes().all(|c| c == b' ')
-                && line.spans.get(1).is_some_and(|s| s.content.is_empty());
-            let gutter = if user {
-                line.spans
-                    .iter()
-                    .take(line.spans.len() - 1)
-                    .map(Span::width)
-                    .sum()
-            } else if continuation || matches!(prefix, "  ▎ " | "▎ " | "  ") {
-                Span::raw(prefix).width()
-            } else if prefix.starts_with("  ") && prefix.ends_with(' ') && line.spans.len() > 1 {
-                2
-            } else {
-                0
-            };
-            let source = if count > 1 {
-                line.to_string()
-            } else {
-                String::new()
-            };
-            let mut remaining = source.as_str();
+            let display = line.to_string();
+            debug_assert!(
+                !display.contains('\t'),
+                "transcript rows must be tab-free before capture: {display:?}"
+            );
+            let rows = wrap::visual_rows(line, rect.width);
+            let chrome_end = chrome_end(&display, line_chrome(line));
+            let separator = continuation_separator(line).unwrap_or("\n");
             for part in first..count {
-                let r = offset + part - skip;
-                if r >= rect.height as usize {
+                let relative = offset + part - skip;
+                if relative >= height {
                     return;
                 }
-                let y = rect.y + r as u16;
-                let mut text = String::with_capacity(rect.width as usize);
-                let mut col = rect.x;
-                while col < rect.right() {
-                    let symbol = buf[(col, y)].symbol();
-                    text.push_str(symbol);
-                    col += Span::raw(symbol).width().max(1) as u16;
-                }
-                text.truncate(text.trim_end_matches(' ').len());
-                let before = if part == 0 {
-                    if continuation {
-                        if line.spans.get(2).is_some_and(|s| s.content.is_empty()) {
-                            ""
-                        } else {
-                            " "
-                        }
-                    } else {
-                        "\n"
-                    }
-                } else {
-                    ""
+                let Some(row) = rows.get(part).copied() else {
+                    break;
                 };
-                let mut before = before.to_string();
-                if count > 1 && !text.is_empty() {
-                    if let Some(at) = remaining.find(&text) {
-                        if part > first && remaining[..at].chars().all(char::is_whitespace) {
-                            before = remaining[..at].to_string();
-                        }
-                        remaining = &remaining[at + text.len()..];
-                        if part == 0 {
-                            // A narrow pane can wrap immediately after a gutter.
-                            let missing = gutter.saturating_sub(Span::raw(text.as_str()).width());
-                            let spaces = remaining
-                                .bytes()
-                                .take(missing)
-                                .take_while(|b| *b == b' ')
-                                .count();
-                            remaining = &remaining[spaces..];
-                        }
-                    }
+                let mut text = display[row.start..row.end].to_owned();
+                if part + 1 == count {
+                    // Last defence against a producer that still pads a row.
+                    text.truncate(text.trim_end_matches([' ', '\t']).len());
                 }
-                if part == first && first > 0 {
-                    if let Some(previous) = self.rows.get(&(top + r)) {
-                        before.clone_from(&previous.before);
-                    }
-                }
+                let gutter = if chrome_end > row.start {
+                    columns_between(&display, row.start, row.end.min(chrome_end))
+                } else {
+                    0
+                };
+                let before = if part == 0 {
+                    separator.to_owned()
+                } else {
+                    // A narrow pane can wrap inside the gutter itself: the
+                    // dropped whitespace after `▎` is chrome, not content.
+                    let gap_start = rows[part - 1].end.max(chrome_end.min(row.start));
+                    display[gap_start..row.start].to_owned()
+                };
                 self.rows.insert(
-                    top + r,
+                    top + relative,
                     Row {
                         text,
-                        gutter: if part == 0 { gutter } else { 0 },
+                        gutter,
                         before,
                     },
                 );
@@ -253,7 +364,7 @@ pub(super) fn paint_transcript(
                 .scroll((skip, 0)),
             rect,
         );
-        sel.capture(frame.buffer_mut(), rect, top, skip as usize, &lines);
+        sel.capture(rect, top, skip as usize, &lines);
     } else {
         frame.render_widget(
             Paragraph::new(lines)
@@ -269,9 +380,16 @@ mod tests {
     use super::*;
     use crate::tui::{Markdown, TuiPalette};
     use ratatui::{backend::TestBackend, Terminal};
-    fn select(lines: Vec<Line<'static>>, width: u16, from: (u16, u16), to: (u16, u16)) -> String {
-        let rect = Rect::new(0, 0, width, 20);
-        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+
+    fn select_with_height(
+        lines: Vec<Line<'static>>,
+        width: u16,
+        height: u16,
+        from: (u16, u16),
+        to: (u16, u16),
+    ) -> String {
+        let rect = Rect::new(0, 0, width, height);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut sel = Some(TextSelection::new(rect, 0, from.0, from.1));
         terminal
             .draw(|f| paint_transcript(f, lines.clone(), rect, 0, 0, &mut sel))
@@ -279,6 +397,43 @@ mod tests {
         let mut sel = sel.unwrap();
         sel.drag(rect, 0, to.0, to.1);
         sel.finish()
+    }
+    fn select(lines: Vec<Line<'static>>, width: u16, from: (u16, u16), to: (u16, u16)) -> String {
+        select_with_height(lines, width, 20, from, to)
+    }
+    fn total_rows(lines: &[Line<'static>], width: u16) -> u16 {
+        lines
+            .iter()
+            .map(|line| wrapped_single_line_count(line, width))
+            .sum::<usize>()
+            .max(1) as u16
+    }
+    /// Drag from the first to the last painted row of a whole transcript.
+    fn select_all(lines: Vec<Line<'static>>, width: u16) -> String {
+        let height = total_rows(&lines, width);
+        select_with_height(lines, width, height, (0, 0), (width - 1, height - 1))
+    }
+    fn screen(lines: &[Line<'_>], width: u16) -> String {
+        let backend = TestBackend::new(width, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let rect = Rect::new(0, 0, width, 20);
+                f.render_widget(
+                    Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false }),
+                    rect,
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..20 {
+            for x in 0..width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
     }
     fn markdown(s: &str, w: u16) -> Vec<Line<'static>> {
         let mut lines = vec![];
@@ -290,6 +445,19 @@ mod tests {
         .render(&mut lines, s);
         lines
     }
+    fn assert_paste_ready(text: &str) {
+        assert!(!text.contains('\t'), "raw tab in copy: {text:?}");
+        assert!(!text.contains('▎'), "chrome bar in copy: {text:?}");
+        assert!(!text.contains('│'), "chrome bar in copy: {text:?}");
+        for line in text.lines() {
+            assert_eq!(
+                line.trim_end_matches(' '),
+                line,
+                "silent trailing space in copy: {text:?}"
+            );
+        }
+    }
+
     #[test]
     fn reverse_selection_preserves_code_indentation_and_hard_breaks() {
         let src = "fn main() {\n    println!(\"a very long message here\");\n\n    done();\n}";
@@ -332,6 +500,71 @@ mod tests {
             "70000\n70001\n70002\n70003\n70004\n70005\n70006"
         );
     }
+
+    #[test]
+    fn scrolled_drag_over_real_entries_drops_chrome_across_viewports() {
+        use crate::tui::{
+            compose_transcript_view, render_entry, wrapped_line_count, EntryKind, HistoryViewMode,
+        };
+
+        let p = TuiPalette::morpheus();
+        let width = 22u16;
+        let viewport_h = 3usize;
+        let texts = [
+            "first entry with a /very/long/wrapped/path/file.rs tail",
+            "third entry\twith a tab",
+            "fifth\nsixth",
+        ];
+        let mut entries = Vec::new();
+        let mut heights = Vec::new();
+        for text in texts {
+            let mut rendered = Vec::new();
+            render_entry(
+                &mut rendered,
+                &EntryKind::User { text: text.into() },
+                &p,
+                false,
+                HistoryViewMode::Full,
+                width,
+            );
+            let height = wrapped_line_count(&rendered, width).saturating_add(1);
+            heights.push((width, height));
+            entries.push(rendered);
+        }
+        let history_rows: usize = heights.iter().map(|(_, height)| height).sum();
+        let max_scroll = history_rows.saturating_sub(viewport_h);
+        assert!(max_scroll > 3, "the transcript must span viewports");
+
+        let rect = Rect::new(0, 0, width, viewport_h as u16);
+        let mut terminal = Terminal::new(TestBackend::new(width, viewport_h as u16)).unwrap();
+        let mut sel = Some(TextSelection::new(rect, 0, 0, 0));
+        for view_start in 0..=max_scroll {
+            let (lines, skipped) = compose_transcript_view(
+                &[],
+                0,
+                &entries,
+                &heights,
+                history_rows,
+                Vec::new(),
+                view_start,
+                viewport_h,
+            );
+            let skip = (view_start - skipped) as u16;
+            terminal
+                .draw(|f| paint_transcript(f, lines, rect, view_start, skip, &mut sel))
+                .unwrap();
+        }
+        let mut sel = sel.unwrap();
+        sel.drag(rect, max_scroll, width - 1, (viewport_h - 1) as u16);
+        let copied = sel.finish();
+        assert_eq!(
+            copied,
+            "first entry with a /very/long/wrapped/path/file.rs tail\n\n\
+             third entry  with a tab\n\nfifth\nsixth",
+            "scrolled drag must keep every row and strip the `▎ you` chrome"
+        );
+        assert_paste_ready(&copied);
+    }
     #[test]
     fn no_copy_for_click_and_no_gutter_for_user() {
         let rows = vec![
@@ -340,5 +573,149 @@ mod tests {
         ];
         assert_eq!(select(rows.clone(), 24, (8, 0), (8, 0)), "");
         assert_eq!(select(rows, 24, (0, 0), (23, 1)), "hello\n  world");
+    }
+
+    #[test]
+    fn tabs_expand_to_stops_so_no_control_byte_reaches_a_cell() {
+        let makefile = "all:\tbuild test\n\tcargo test --workspace\n";
+        let rows = markdown(&format!("```make\n{makefile}```"), 80);
+        let painted = screen(&rows, 80);
+        assert!(!painted.contains('\t'), "raw tab painted: {painted:?}");
+        let copied = select_all(rows, 80);
+        assert_eq!(
+            copied,
+            "make\nall:    build test\n    cargo test --workspace"
+        );
+        assert_paste_ready(&copied);
+    }
+
+    #[test]
+    fn tabbed_code_and_tsv_reassemble_across_narrow_widths() {
+        let go = "func main() {\n\tif true {\n\t\tfmt.Println(\"hi\")\n\t}\n}";
+        for width in [18, 24, 40, 100] {
+            let rows = markdown(&format!("```go\n{go}\n```"), width);
+            assert!(!screen(&rows, width).contains('\t'), "width {width}");
+            let expected =
+                "go\nfunc main() {\n    if true {\n        fmt.Println(\"hi\")\n    }\n}";
+            assert_eq!(select_all(rows, width), expected, "width {width}");
+        }
+        let tsv = "name\tage\tcity\nana\t31\tlisbon\nbo\t42\toslo";
+        for width in [16, 28, 60] {
+            let rows = markdown(&format!("```text\n{tsv}\n```"), width);
+            // Tab stops are four columns apart, so each tab expands to the
+            // number of spaces that lands exactly on the next stop.
+            let expanded: Vec<String> = tsv
+                .lines()
+                .map(|line| crate::tui::expand_tabs(line).into_owned())
+                .collect();
+            let expected = format!("text\n{}", expanded.join("\n"));
+            assert_eq!(select_all(rows, width), expected, "width {width}");
+        }
+    }
+
+    #[test]
+    fn padded_code_blocks_never_capture_trailing_blanks() {
+        let src = "let a = 1;   \nlet b = 2;\t\n";
+        let rows = markdown(&format!("```rust\n{src}```"), 60);
+        let copied = select_all(rows, 60);
+        assert_eq!(copied, "rust\nlet a = 1;\nlet b = 2;");
+        assert_paste_ready(&copied);
+    }
+
+    #[test]
+    fn multi_line_shell_command_reassembles_at_every_width() {
+        let command = concat!(
+            "cargo run -p morpheus-cli -- \\\n",
+            "  --tab nightly \\\n",
+            "  --provider https://api.example.org/v1/very/long/path/segments/chat/completions \\\n",
+            "  --model deepseek-flash\n",
+            "make -C crates/core test \\\n",
+            "  TESTS='a b c'"
+        );
+        for width in [24, 32, 48, 120] {
+            let rows = markdown(&format!("```sh\n{command}\n```"), width);
+            let copied = select_all(rows, width);
+            let body = copied.strip_prefix("sh\n").expect("code fence label");
+            assert_eq!(body, command, "width {width}");
+            assert_paste_ready(&copied);
+        }
+    }
+
+    #[test]
+    fn repeated_tokens_soft_wrap_without_gluing_or_duplicating() {
+        let line = "test test test test test test test test";
+        for width in [12, 17, 23, 40] {
+            let rows = markdown(line, width);
+            assert_eq!(select_all(rows, width), line, "width {width}");
+        }
+        let tokens = "aaaa aaaa aaaa aaaa aaaa aaaa aaaa";
+        for width in [10, 15, 21] {
+            assert_eq!(select_all(markdown(tokens, width), width), tokens);
+        }
+    }
+
+    #[test]
+    fn selection_starting_in_the_gutter_and_past_the_line_end() {
+        let rows = vec![
+            Line::from(vec!["▎ ".into(), "you  ".into(), "cargo fmt".into()]),
+            Line::from(vec!["▎ ".into(), "     ".into(), "  --check".into()]),
+        ];
+        // Start inside the gutters, end beyond the last glyph of the last row.
+        assert_eq!(select(rows, 24, (1, 0), (23, 1)), "cargo fmt\n  --check");
+    }
+
+    #[test]
+    fn blank_lines_and_blank_rows_keep_their_place() {
+        let src = "one\n\ntwo\n\n\nthree";
+        for width in [10, 40] {
+            let rows = markdown(&format!("```text\n{src}\n```"), width);
+            let copied = select_all(rows, width);
+            assert_eq!(copied, format!("text\n{src}"), "width {width}");
+        }
+    }
+
+    #[test]
+    fn drag_past_the_transcript_end_copies_the_tail_instead_of_nothing() {
+        let rows = markdown("first\nsecond", 40);
+        // Rows 2..19 are empty viewport space: the copy must keep the last row.
+        assert_eq!(select(rows, 40, (0, 0), (39, 19)), "first\nsecond");
+        // Starting inside that empty space selects nothing.
+        assert_eq!(select(markdown("first", 40), 40, (0, 12), (39, 19)), "");
+    }
+
+    #[test]
+    fn user_and_system_chrome_is_stripped_but_content_indent_survives() {
+        let p = TuiPalette::morpheus();
+        let mut user = vec![];
+        crate::tui::render_entry(
+            &mut user,
+            &crate::tui::EntryKind::User {
+                text: "echo hi\n  indented".into(),
+            },
+            &p,
+            false,
+            crate::tui::HistoryViewMode::Full,
+            80,
+        );
+        assert_eq!(select_all(user, 80), "echo hi\n  indented");
+
+        let mut system = vec![];
+        crate::tui::render_entry(
+            &mut system,
+            &crate::tui::EntryKind::System {
+                title: "notice".into(),
+                body: "plain\ttabbed".into(),
+                tone: crate::tui::SystemTone::Accent,
+            },
+            &p,
+            false,
+            crate::tui::HistoryViewMode::Full,
+            80,
+        );
+        let copied = select_all(system, 80);
+        // Tab stops are absolute columns: after `▎ plain` the tab lands on the
+        // next four-column stop, so the visible (and copied) gap is one space.
+        assert_eq!(copied, "notice\nplain tabbed");
+        assert_paste_ready(&copied);
     }
 }

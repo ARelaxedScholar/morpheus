@@ -14,6 +14,7 @@
 use crate::adapters::PermissionPosture;
 use crate::error::{Result, RuntimeError};
 use crate::plan::{plan_status, PlanOutcome, PlanStep, StepOutcome, TeamPlan};
+use crate::sessions::{inherited_session_root, SessionLineageRecord};
 use crate::tools::{DispatchConfig, DispatchTarget};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -107,6 +108,110 @@ impl PlanRunRoster {
     }
 }
 
+/// Explicit orchestration lifecycle state machine (Master Plan §4.1).
+///
+/// Every state has a defined meaning, entry/exit condition, and visible label.
+/// Invalid transitions are rejected deterministically by [`Self::can_transition_to`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationPhase {
+    Planning,
+    Validating,
+    Repairing,
+    AwaitingApproval,
+    #[default]
+    Executing,
+    Reviewing,
+    Synthesizing,
+    Completed,
+    Blocked,
+    Cancelled,
+    Failed,
+}
+
+impl OrchestrationPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Planning => "planning",
+            Self::Validating => "validating",
+            Self::Repairing => "repairing",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Executing => "executing",
+            Self::Reviewing => "reviewing",
+            Self::Synthesizing => "synthesizing",
+            Self::Completed => "completed",
+            Self::Blocked => "blocked",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
+    }
+
+    pub fn can_transition_to(self, next: Self) -> bool {
+        if self == next {
+            return true;
+        }
+        match self {
+            Self::Planning => matches!(
+                next,
+                Self::Validating | Self::Blocked | Self::Cancelled | Self::Failed
+            ),
+            Self::Validating => matches!(
+                next,
+                Self::Repairing
+                    | Self::AwaitingApproval
+                    | Self::Executing
+                    | Self::Blocked
+                    | Self::Cancelled
+                    | Self::Failed
+            ),
+            Self::Repairing => matches!(
+                next,
+                Self::Validating | Self::Blocked | Self::Cancelled | Self::Failed
+            ),
+            Self::AwaitingApproval => matches!(
+                next,
+                Self::Executing | Self::Planning | Self::Cancelled | Self::Blocked
+            ),
+            Self::Executing => matches!(
+                next,
+                Self::Reviewing
+                    | Self::Synthesizing
+                    | Self::Completed
+                    | Self::Blocked
+                    | Self::Cancelled
+                    | Self::Failed
+            ),
+            Self::Reviewing => matches!(
+                next,
+                Self::Executing
+                    | Self::Synthesizing
+                    | Self::Completed
+                    | Self::Blocked
+                    | Self::Cancelled
+                    | Self::Failed
+            ),
+            Self::Synthesizing => {
+                matches!(next, Self::Completed | Self::Cancelled | Self::Failed)
+            }
+            Self::Blocked => matches!(
+                next,
+                Self::Planning
+                    | Self::Validating
+                    | Self::Executing
+                    | Self::Cancelled
+                    | Self::Failed
+            ),
+            // Terminal states may only re-enter Executing/Reviewing on explicit resume/retry.
+            Self::Cancelled | Self::Failed => matches!(next, Self::Executing | Self::Planning),
+            Self::Completed => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanRunStatus {
@@ -179,10 +284,16 @@ pub struct PlanRun {
     pub updated_at_unix_ms: u64,
     pub workspace: String,
     pub tab: String,
+    /// Absent for primary tabs and older journals. The run's tab is then the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_conversation_id: Option<String>,
     pub original_prompt: String,
     pub plan: TeamPlan,
     pub roster: PlanRunRoster,
     pub status: PlanRunStatus,
+    /// Explicit orchestration lifecycle phase (Master Plan §4.1).
+    #[serde(default)]
+    pub phase: OrchestrationPhase,
     pub steps: Vec<PlanRunStep>,
     /// Successful step outcomes a resumed execution may skip.
     #[serde(default)]
@@ -219,14 +330,22 @@ impl PlanRun {
             updated_at_unix_ms: now,
             workspace: normalize_workspace(workspace),
             tab: tab.to_string(),
+            root_conversation_id: None,
             original_prompt: original_prompt.to_string(),
             plan: plan.clone(),
             roster: PlanRunRoster::from_dispatch(config),
             status: PlanRunStatus::Running,
+            phase: OrchestrationPhase::Executing,
             steps: plan.steps.iter().map(PlanRunStep::new).collect(),
             completed_steps: Vec::new(),
             outcome: None,
         }
+    }
+
+    /// Resolve once, before saving, so resumed plans keep their original root.
+    pub fn with_session_root(mut self, state_dir: &Path, host: &str) -> Self {
+        self.root_conversation_id = inherited_session_root(state_dir, host, &self.tab);
+        self
     }
 
     fn touch(&mut self) {
@@ -248,6 +367,19 @@ impl PlanRun {
             .cloned()
     }
 
+    pub fn transition_phase(&mut self, next: OrchestrationPhase) -> Result<()> {
+        if !self.phase.can_transition_to(next) {
+            return Err(RuntimeError::InvalidProfile(format!(
+                "invalid orchestration phase transition: {} -> {}",
+                self.phase.label(),
+                next.label()
+            )));
+        }
+        self.phase = next;
+        self.touch();
+        Ok(())
+    }
+
     pub fn record_started(&mut self, id: &str, role: &str) {
         if let Some(step) = self.steps.iter_mut().find(|step| step.id == id) {
             step.status = "running".to_string();
@@ -260,6 +392,11 @@ impl PlanRun {
             });
         }
         self.status = PlanRunStatus::Running;
+        self.phase = if role == "reviewer" {
+            OrchestrationPhase::Reviewing
+        } else {
+            OrchestrationPhase::Executing
+        };
         self.touch();
     }
 
@@ -323,6 +460,12 @@ impl PlanRun {
         } else {
             PlanRunStatus::Failed
         };
+        self.phase = match self.status {
+            PlanRunStatus::Completed => OrchestrationPhase::Completed,
+            PlanRunStatus::Cancelled => OrchestrationPhase::Cancelled,
+            PlanRunStatus::Failed => OrchestrationPhase::Failed,
+            PlanRunStatus::Running | PlanRunStatus::Interrupted => OrchestrationPhase::Blocked,
+        };
         self.touch();
     }
 
@@ -331,6 +474,58 @@ impl PlanRun {
             self.status = PlanRunStatus::Interrupted;
         }
         self.touch();
+    }
+
+    /// Reset `step_id` and any step that transitively depends on it (via
+    /// `depends_on` or `repairs`) so the run can be resumed and those steps
+    /// re-executed. Earlier independent completed steps stay cached.
+    pub fn reset_step_for_retry(&mut self, step_id: &str) -> Result<Vec<String>> {
+        if !self.plan.steps.iter().any(|step| step.id == step_id) {
+            return Err(RuntimeError::InvalidProfile(format!(
+                "step {step_id:?} not found in plan run {}",
+                self.id
+            )));
+        }
+        let mut reset: std::collections::HashSet<String> = std::collections::HashSet::new();
+        reset.insert(step_id.to_string());
+        loop {
+            let mut added = false;
+            for step in &self.plan.steps {
+                if reset.contains(&step.id) {
+                    continue;
+                }
+                let depends = step.depends_on.iter().any(|dep| reset.contains(dep))
+                    || step
+                        .repairs
+                        .as_deref()
+                        .is_some_and(|target| reset.contains(target));
+                if depends {
+                    reset.insert(step.id.clone());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        self.completed_steps
+            .retain(|done| !reset.contains(&done.id));
+        for run_step in &mut self.steps {
+            if reset.contains(&run_step.id) {
+                run_step.status = "pending".to_string();
+            }
+        }
+        self.outcome = None;
+        self.status = PlanRunStatus::Interrupted;
+        self.touch();
+        let ordered: Vec<String> = self
+            .plan
+            .steps
+            .iter()
+            .filter(|step| reset.contains(&step.id))
+            .map(|step| step.id.clone())
+            .collect();
+        Ok(ordered)
     }
 
     pub fn summary(&self) -> PlanRunSummary {
@@ -448,6 +643,17 @@ impl PlanJournal {
             .unwrap_or_default()
     }
 
+    pub fn step_lineage(&self, id: &str, role: &str) -> SessionLineageRecord {
+        let run = self.run.lock().unwrap_or_else(|poison| poison.into_inner());
+        SessionLineageRecord::delegated(
+            &run.tab,
+            run.root_conversation_id.as_deref(),
+            role,
+            Some(id),
+            Some(&run.id),
+        )
+    }
+
     pub fn snapshot(&self) -> PlanRun {
         self.run
             .lock()
@@ -471,6 +677,17 @@ impl PlanJournal {
             update(&mut run);
         }
         self.save()
+    }
+
+    /// Reset `step_id` and its transitive dependents to pending, persist the
+    /// journal atomically, and return the ordered list of reset step ids.
+    pub fn reset_step_for_retry(&self, step_id: &str) -> Result<Vec<String>> {
+        let reset = {
+            let mut run = self.run.lock().unwrap_or_else(|poison| poison.into_inner());
+            run.reset_step_for_retry(step_id)?
+        };
+        self.save()?;
+        Ok(reset)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -567,7 +784,32 @@ mod tests {
             }],
             max_rounds: 1,
             max_parallel: 4,
+            isolated_worktrees: false,
         }
+    }
+
+    #[test]
+    fn resumed_run_keeps_its_root_and_separates_same_role_steps() {
+        let dir = temp_dir("lineage");
+        let parent = SessionLineageRecord::delegated("original", None, "implementer", None, None);
+        let tab = parent.agent_id.as_deref().unwrap();
+        let engine = crate::MorpheusEngine::open(&dir, "host", tab).unwrap();
+        parent.record_child(&engine, "implementer").unwrap();
+        let run = PlanRun::new(&dir, tab, &plan(), "audit", &DispatchConfig::default())
+            .with_session_root(&dir, "host");
+        let journal = PlanJournal::create(&dir, run).unwrap();
+        let first = journal.step_lineage("red/team", "reviewer");
+        let second = journal.step_lineage("red-team", "reviewer");
+        assert_ne!(first.agent_id, second.agent_id);
+        assert!(!first.agent_id.as_deref().unwrap().contains('/'));
+        assert_eq!(first.task_id.as_deref(), Some("red/team"));
+        assert_eq!(first.parent_conversation_id.as_deref(), Some(tab));
+        assert_eq!(first.root_conversation_id.as_deref(), Some("original"));
+        assert_eq!(first.run_id.as_deref(), Some(journal.run_id().as_str()));
+        std::fs::remove_file(crate::morpheus_transcript_path(&dir, "host", tab)).unwrap();
+        let resumed = PlanJournal::load(&dir, &journal.run_id()).unwrap();
+        assert_eq!(resumed.step_lineage("red/team", "reviewer"), first);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -617,5 +859,88 @@ mod tests {
         summary.status = PlanRunStatus::Completed;
         assert!(!summary.status.is_resumable());
         assert!(PlanRunStatus::Failed.is_resumable());
+    }
+
+    #[test]
+    fn reset_step_for_retry_clears_target_and_dependents_only() {
+        let dir = crate::test_support::temp_dir("plan-retry");
+        let mut p = plan();
+        p.steps.push(PlanStep {
+            id: "s2".into(),
+            role: "reviewer".into(),
+            task: "review s1".into(),
+            timeout_ms: None,
+            depends_on: vec!["s1".into()],
+            read_only: false,
+            repair: true,
+            repairs: None,
+        });
+        p.steps.push(PlanStep {
+            id: "s0".into(),
+            role: "implementer".into(),
+            task: "independent".into(),
+            timeout_ms: None,
+            depends_on: Vec::new(),
+            read_only: false,
+            repair: true,
+            repairs: None,
+        });
+        let run = PlanRun::new(&dir, "main", &p, "do it", &DispatchConfig::default());
+        let journal = PlanJournal::create(&dir, run).unwrap();
+        for step in &p.steps {
+            let out = StepOutcome {
+                id: step.id.clone(),
+                role: step.role.clone(),
+                status: "ok".into(),
+                output: "done".into(),
+                is_error: false,
+            };
+            journal
+                .update(|run| run.record_completed(step, &out))
+                .unwrap();
+        }
+        let reset = journal.reset_step_for_retry("s1").unwrap();
+        assert_eq!(reset, vec!["s1", "s2"]);
+        let snap = journal.snapshot();
+        assert_eq!(snap.status, PlanRunStatus::Interrupted);
+        assert!(snap.completed_outcome("s0").is_some());
+        assert!(snap.completed_outcome("s1").is_none());
+        assert!(snap.completed_outcome("s2").is_none());
+        assert_eq!(snap.step("s1").unwrap().status, "pending");
+        assert_eq!(snap.step("s2").unwrap().status, "pending");
+        assert_eq!(snap.step("s0").unwrap().status, "completed");
+        assert!(journal.reset_step_for_retry("missing").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn orchestration_phase_state_machine_enforces_valid_transitions() {
+        assert!(OrchestrationPhase::Planning.can_transition_to(OrchestrationPhase::Validating));
+        assert!(OrchestrationPhase::Validating.can_transition_to(OrchestrationPhase::Repairing));
+        assert!(OrchestrationPhase::Repairing.can_transition_to(OrchestrationPhase::Validating));
+        assert!(
+            OrchestrationPhase::Validating.can_transition_to(OrchestrationPhase::AwaitingApproval)
+        );
+        assert!(
+            OrchestrationPhase::AwaitingApproval.can_transition_to(OrchestrationPhase::Executing)
+        );
+        assert!(OrchestrationPhase::Executing.can_transition_to(OrchestrationPhase::Reviewing));
+        assert!(OrchestrationPhase::Reviewing.can_transition_to(OrchestrationPhase::Synthesizing));
+        assert!(OrchestrationPhase::Synthesizing.can_transition_to(OrchestrationPhase::Completed));
+        assert!(OrchestrationPhase::Completed.is_terminal());
+        assert!(!OrchestrationPhase::Completed.can_transition_to(OrchestrationPhase::Executing));
+        assert!(!OrchestrationPhase::Planning.can_transition_to(OrchestrationPhase::Completed));
+
+        let mut run = PlanRun::new(
+            &PathBuf::from("/tmp/ws"),
+            "main",
+            &plan(),
+            "p",
+            &DispatchConfig::default(),
+        );
+        assert_eq!(run.phase, OrchestrationPhase::Executing);
+        run.transition_phase(OrchestrationPhase::Reviewing).unwrap();
+        assert_eq!(run.phase, OrchestrationPhase::Reviewing);
+        assert!(run.transition_phase(OrchestrationPhase::Planning).is_err());
     }
 }

@@ -184,6 +184,15 @@ fn has_head_commit(root: &Path) -> bool {
 
 /// Snapshot the entire non-ignored working tree into a Git tree object using a
 /// temporary `GIT_INDEX_FILE`, leaving the user's real `.git/index` untouched.
+/// Maximum size of a single untracked file included in an automatic checkpoint
+/// (4 MiB). Prevents hashing gigabytes of untracked ML models, videos, or
+/// build artifacts on every turn.
+const MAX_CHECKPOINT_UNTRACKED_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum total untracked bytes included in an automatic checkpoint (32 MiB).
+const MAX_CHECKPOINT_UNTRACKED_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum number of untracked files staged into an automatic checkpoint.
+const MAX_CHECKPOINT_UNTRACKED_FILES: usize = 1_000;
+
 fn snapshot_working_tree(root: &Path) -> Result<String> {
     let tmp_idx = TempIndexGuard::new();
     if has_head_commit(root) {
@@ -192,11 +201,84 @@ fn snapshot_working_tree(root: &Path) -> Result<String> {
             .env("GIT_INDEX_FILE", tmp_idx.path())
             .args(["read-tree", "HEAD"]);
         let _ = run_git_text(read_tree, "git read-tree HEAD")?;
+
+        // 1. Always stage modifications/deletions to tracked files (fast).
+        let mut add_tracked = git_cmd(root);
+        add_tracked
+            .env("GIT_INDEX_FILE", tmp_idx.path())
+            .args(["add", "-u"]);
+        let _ = run_git_text(add_tracked, "git add -u (temp index)")?;
     }
-    let mut add = git_cmd(root);
-    add.env("GIT_INDEX_FILE", tmp_idx.path())
-        .args(["add", "-A"]);
-    let _ = run_git_text(add, "git add -A (temp index)")?;
+
+    // 2. Stage bounded, small untracked source files only so huge untracked
+    //    directories (ML weights, videos, datasets) never stall dispatch or
+    //    bloat `.git/objects`.
+    let mut ls = git_cmd(root);
+    ls.args(["ls-files", "--others", "--exclude-standard", "-z"]);
+    let ls_out = ls
+        .output()
+        .map_err(|e| RuntimeError::Adapter(format!("git ls-files failed: {e}")))?;
+    if ls_out.status.success() && !ls_out.stdout.is_empty() {
+        let mut staged_paths: Vec<&[u8]> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        for rel_bytes in ls_out.stdout.split(|&b| b == 0) {
+            if rel_bytes.is_empty() {
+                continue;
+            }
+            if staged_paths.len() >= MAX_CHECKPOINT_UNTRACKED_FILES {
+                break;
+            }
+            let Ok(rel_str) = std::str::from_utf8(rel_bytes) else {
+                continue;
+            };
+            let full_path = root.join(rel_str);
+            let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            let size = meta.len();
+            if size > MAX_CHECKPOINT_UNTRACKED_FILE_BYTES {
+                continue;
+            }
+            if total_bytes.saturating_add(size) > MAX_CHECKPOINT_UNTRACKED_TOTAL_BYTES {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(size);
+            staged_paths.push(rel_bytes);
+        }
+
+        if !staged_paths.is_empty() {
+            let mut add_untracked = git_cmd(root);
+            add_untracked
+                .env("GIT_INDEX_FILE", tmp_idx.path())
+                .args(["add", "--pathspec-from-file=-", "--pathspec-file-nul"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = add_untracked.spawn().map_err(|e| {
+                RuntimeError::Adapter(format!("git add untracked spawn failed: {e}"))
+            })?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                for p in staged_paths {
+                    let _ = stdin.write_all(p);
+                    let _ = stdin.write_all(&[0]);
+                }
+            }
+            let out = child.wait_with_output().map_err(|e| {
+                RuntimeError::Adapter(format!("git add untracked wait failed: {e}"))
+            })?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(RuntimeError::Adapter(format!(
+                    "git add untracked (temp index) failed: {}",
+                    stderr.trim()
+                )));
+            }
+        }
+    }
 
     let mut write_tree = git_cmd(root);
     write_tree

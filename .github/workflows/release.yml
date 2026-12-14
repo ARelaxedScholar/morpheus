@@ -5,11 +5,16 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    name: Release Verification Gate
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: ${{ matrix.target }}
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -53,10 +58,42 @@ jobs:
           else
             sha256sum "morpheus-${{ matrix.target }}.tar.gz" > "morpheus-${{ matrix.target }}.tar.gz.sha256"
           fi
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            morpheus-${{ matrix.target }}.tar.gz
+            morpheus-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+      - name: Verify all expected targets are present
+        run: |
+          for target in \
+            x86_64-unknown-linux-gnu \
+            aarch64-unknown-linux-gnu \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin; do
+            test -f "release-assets/morpheus-${target}.tar.gz"
+            test -f "release-assets/morpheus-${target}.tar.gz.sha256"
+          done
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            morpheus-${{ matrix.target }}.tar.gz
-            morpheus-${{ matrix.target }}.tar.gz.sha256
+            release-assets/morpheus-*.tar.gz
+            release-assets/morpheus-*.tar.gz.sha256
           fail_on_unmatched_files: true

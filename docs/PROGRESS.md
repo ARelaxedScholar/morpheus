@@ -934,3 +934,163 @@ reliability, performance and polish work on existing functionality.
 - Live vendor/provider runs remain unavailable in this environment (KI-11);
   every claim above is fixture-verified or driven through the compiled binary
   against the installed harness's own catalog/validation, not a live model turn.
+
+## Release measurements and session retrieval — 2026-12-13
+
+### PERF-001 — Isolate terminal measurements
+- Priority P0. Status VERIFIED_FIXTURE.
+- Objective. Measure Enter to dispatch and provider output to screen independently.
+- Reproduction. The old benchmark reported 0 ms dispatch and left two panes
+  running through their exit timeouts. Git wrote four test checkpoint refs in
+  the enclosing checkout during the investigation.
+- Root cause. Any HTTP request counted as dispatch. Screen polling rounded
+  observations to 20 ms. The benchmark typed `/quit` into an existing draft
+  and into a picker. Git discovery reached the repository above `target/tmp`.
+- Implementation. The PTY wakes on output. The provider timestamps a request
+  containing messages and the first SSE text write. Test workspaces bound Git
+  discovery. The release fixture creates its own Git repository, checks that
+  the checkpoint contains an untracked file, and requires clean pane exits.
+- Tests. `perf::lightspeed_report`, `perf_release::release_metrics`.
+- Verification and limits. See [the release measurements](PERFORMANCE.md).
+  Real terminal and local HTTP traffic cover Morpheus overhead. Vendor latency
+  and a multi-hour idle run remain open.
+
+### RESUME-001 — Open the selected filtered conversation
+- Priority P0. Status VERIFIED_FIXTURE.
+- Objective. Enter and mouse selection must open the row shown in the picker.
+- Reproduction. Typing `agents:true role:reviewer` displayed a child, then
+  Enter returned to the welcome screen. Changing only the harness filter could
+  leave a body hit from another search. A year of `9223372036854775807`
+  overflowed the debug CLI's date calculation.
+- Root cause. Rendering and selection used different filters. Selection also
+  rescored and sorted the entire index on each keystroke. The background
+  search key omitted filters, and transcript checks ran on the UI thread.
+- Implementation. `ResumePicker` uses the same cached indices for keyboard,
+  mouse and rendering. Body searches resolve transcript paths on the worker
+  and cancel on close. Paired transcripts contribute their mtime once.
+  Invalid dates remain search text. CLI JSON reports the effective child scope.
+- Tests. `session_discovery::enter_resumes_the_displayed_row_after_structured_filters`,
+  `session_search_reports_effective_child_filter_even_when_no_rows_match`,
+  `resume_picker_finds_a_session_by_what_was_said_inside_it` and
+  `session_date_filters_reject_overflow_and_impossible_dates_without_losing_text`.
+- Verification and limits. The compiled PTY test failed before the fix and
+  opened the requested reviewer after it. The companion PTY test
+  `click_resumes_the_displayed_row_after_structured_filters` sent a mouse
+  press and release at the displayed row and resumed the same reviewer.
+
+### PERF-002 — Built-in request preparation and tool batches
+- Priority P0. Status VERIFIED_FIXTURE.
+- Objective. Reduce work per tool call and per model request while preserving
+  the granted surface, output filters, request accounting and result order.
+- Reproduction. The release fixture measured 3,751 µs median for eight reads
+  of a warm nine-byte file. Building the first request took 252 µs.
+- Root cause. Each multi-read batch spawned scoped workers even for tiny
+  files. The executor cloned definitions and results. Preparation serialized
+  identical prompts and tool schemas twice with freehand off.
+- Implementation. Share immutable definitions, reuse prompt and tool byte
+  counts, and move result buffers into the next message. Keep small regular
+  reads on the turn thread. A trial that used the caller for only one job
+  gave inconsistent results for two and eight reads and was discarded.
+- Tests. `builtin_hot_path_report`, `read_batch_keeps_errors_in_place_across_chunk_boundaries`
+  and `only_small_granted_regular_reads_without_filters_can_run_inline`.
+- Verification and limits. The eight-read median fell to 213 µs and p95
+  fell from 12,185 to 3,405 µs. Preparation took 181 µs median. Both freehand
+  modes retained their exact preview request hashes. The benchmark covers
+  warm local reads. See [the measurements](PERFORMANCE.md) for the full range.
+
+### RESUME-002 — Show streamed matches promptly
+- Priority P0. Status VERIFIED_FIXTURE.
+- Reproduction. A release run needed 545 ms to show the requested primary
+  after opening the picker. The budget was 500 ms. Three further runs had
+  a median of 525 ms.
+- Root cause. The UI accepted 256 ready rows per frame, re-sorted the
+  growing list and rebuilt the path lookup even for ordered appends.
+  Fuzzy matching also allocated a character vector on substring misses.
+- Implementation. Check the time spent draining the channel every 64 rows.
+  Yield after 2 ms or at most 4,096 rows. Sort when a newer row arrives out
+  of order or an existing row changes timestamp. Stream characters while
+  retaining the original scoring rules.
+- Tests. `session_index_refresh_discovers_newly_created_morpheus_tab`,
+  `fuzzy_matches_harness_slash_model_and_multi_token`,
+  `thousands_of_conversations_keep_children_out_of_the_default_listing`
+  and `perf_release::release_metrics`.
+- Verification. The release gate found the requested primary in 349 ms
+  with the original 500 ms budget. Across seven [paired runs](PERFORMANCE.md)
+  the median fell from 401 to 286 ms. One revised run took 504 ms.
+  KI-10 tracks the variation. The limit on draining the channel excludes
+  sorting, matching and drawing the frame.
+
+### Verification on 2026-12-13
+
+The locked workspace suite passed 878 tests, including all three Edelweiss
+checks. Formatting, Clippy with warnings denied, the acceptance registry and
+the release budget run passed. The five opt-in performance tests ran separately.
+The authenticated app-server test and multi-hour soak remain open.
+
+The CLI fixtures now isolate HOME as well as XDG. Deep doctor probes only
+its temporary harness directory. The cancellation test waits for the real
+worker before opening the monitor once, then waits for the terminal to show
+both cancellation and zero running workers. This avoids a second Alt+A
+closing the monitor while its first frame is still in flight.
+
+### RESUME-003 — Native ACP session reload (KI-5)
+
+- Status VERIFIED_FIXTURE. The picker and interactive startup, including
+  `--tab`, now resume through the same ACP worker. The CLI `sessions`
+  commands only search and inspect records.
+- Discovery uses the Agy conversation directory or Reasonix file stem,
+  dropping the `.events` suffix for the RPC. A completed ACP reply stores
+  `acp_session_id` beside its harness label in the Morpheus transcript.
+  A tab uses that id only when the last turn is a reply from the target
+  harness. A tab name never serves as a native id.
+- The worker tries `session/load` when advertised and holds early prompts
+  until the result arrives. Success shows a native reload confirmation and
+  reuses the loaded session without sealing or sending a duplicate packet.
+  Missing ids, unsupported servers, RPC failures and disconnects show a
+  reason and use the existing sealed handoff on a fresh session. A late
+  startup usage probe can no longer discard a confirmed Agy session.
+- Evidence includes the five PTY cases in `morpheus-cli/tests/acp_resume.rs`
+  and the runtime tests listed under CAP-03 in `acceptance.json`. The fake
+  server records the requested id, working directory and prompt bodies.
+  The tests check local history, queued input, two turns on the loaded id
+  and exactly one handoff on fallback.
+- Formatting and Clippy with warnings denied passed. All 75 targeted tests
+  passed. The first workspace run inherited child dispatch settings and
+  failed eight delegation tests. Running
+  `env -u MORPHEUS_DISPATCH_DEPTH -u MORPHEUS_LIVE_CHILD cargo test --workspace --locked --no-fail-fast`
+  passed 887 tests with six ignored.
+- Live verification remains open for authenticated `agy acp` and
+  `reasonix acp` builds. See [KI-5](KNOWN_ISSUES.md#ki-5--native-acp-session-reload-resolved--verified_fixture).
+
+### RESUME-004 — Record child sessions during delegation
+
+- Status VERIFIED_FIXTURE. The CLI and TUI use the same child transcript
+  header for subprocess plans and built-in dispatch. The parent and root are
+  Morpheus tab IDs. The agent ID is the child tab. A plan adds its journal
+  ID as `run_id` and the exact step ID as `task_id`. Direct dispatch leaves
+  both plan fields absent.
+- A plan gives each run and step a distinct tab. Retries reuse it. The
+  journal retains the root when resuming a plan from a child tab. Metadata
+  stays out of the model prompt, the sight ledger and replayed messages.
+  An otherwise empty child transcript therefore has zero preview messages.
+- Discovery reads the header even when a ledger exists. Default listings
+  hide children. `agents:true` includes them and `role:reviewer` selects
+  reviewers unless `agents:false` is explicit. Search, inspect and the
+  picker show the recorded relationship. Legacy tabs still have suffix
+  detection.
+- The compiled CLI tests compare search and inspect with a real plan
+  journal and exercise in-process dispatch against a local provider. The
+  `tui_plan` PTY fixture accepts a plan, checks two hidden children and
+  opens the filtered reviewer. Runtime tests cover repeated writes,
+  malformed headers, same-role steps and root inheritance after reload.
+  Authenticated vendor sessions were outside this fixture.
+- Verification passed 42 targeted tests and 891 workspace tests with six
+  ignored. Formatting, Clippy and the registry passed. The first external
+  gate run caught an incompatible change to `SessionLineage` literals.
+  Keeping that input type and extending the stored record fixed it. The
+  unchanged gate passed on rerun.
+- All four opt-in CLI performance fixtures passed with release budgets
+  enabled. One local run measured 5 ms from the dispatch tool to the
+  built-in worker request, 1 ms to open the picker, 10,848 KiB idle RSS
+  and zero idle child processes. These measurements do not isolate the
+  cost of the transcript write.

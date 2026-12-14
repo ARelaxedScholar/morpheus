@@ -94,6 +94,25 @@ impl SessionSource {
             Self::Qwen => "qwen-code",
         }
     }
+
+    /// Resolve the searchable file on the scanning thread. Morpheus keeps
+    /// the ledger as its stable ID even when the transcript is available.
+    pub fn search_path<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
+        if *self == Self::MorpheusTab {
+            if let Some(transcript) = transcript_for_log(path).filter(|p| p.is_file()) {
+                return std::borrow::Cow::Owned(transcript);
+            }
+        }
+        if *self == Self::Agy
+            && path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl")
+        {
+            let full = path.with_file_name("transcript_full.jsonl");
+            if full.is_file() {
+                return std::borrow::Cow::Owned(full);
+            }
+        }
+        std::borrow::Cow::Borrowed(path)
+    }
 }
 
 /// Speaker role for a display-only conversation preview entry.
@@ -122,6 +141,10 @@ pub struct PreviewMessage {
     pub role: PreviewRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Opaque native id on a completed ACP reply. Scoped to the harness in
+    /// `label`, never a Morpheus tab name or part of the prompt text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ReplayToolCall>,
@@ -190,29 +213,61 @@ pub fn append_morpheus_transcript_turn_rich(
     footer: Option<&str>,
     thought: Option<&str>,
 ) -> Result<()> {
+    append_morpheus_transcript_message(
+        state_dir,
+        host,
+        tab,
+        PreviewMessage {
+            role,
+            label: label.map(str::to_string),
+            acp_session_id: None,
+            text: text.to_string(),
+            tools: tools.to_vec(),
+            model: None,
+            footer: footer.map(str::to_string),
+            thought: thought.map(str::to_string),
+        },
+    )
+}
+
+/// Append a transcript row, retaining the native session binding when known.
+pub fn append_morpheus_transcript_message(
+    state_dir: &Path,
+    host: &str,
+    tab: &str,
+    mut record: PreviewMessage,
+) -> Result<()> {
+    let PreviewMessage {
+        text,
+        tools,
+        thought,
+        footer,
+        ..
+    } = &mut record;
     let trimmed = text.trim();
-    if trimmed.is_empty() && tools.is_empty() && thought.is_none_or(|t| t.trim().is_empty()) {
+    if trimmed.is_empty()
+        && tools.is_empty()
+        && thought.as_deref().is_none_or(|t| t.trim().is_empty())
+    {
         return Ok(());
     }
     let path = morpheus_transcript_path(state_dir, host, tab);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let record = PreviewMessage {
-        role,
-        label: label.map(str::to_string),
-        text: trimmed.to_string(),
-        tools: tools.to_vec(),
-        model: None,
-        footer: footer
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-            .map(str::to_string),
-        thought: thought
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string),
-    };
+    if trimmed.len() != text.len() {
+        *text = trimmed.to_string();
+    }
+    for field in [footer, thought] {
+        if let Some(value) = field {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                *field = None;
+            } else if trimmed.len() != value.len() {
+                *value = trimmed.to_string();
+            }
+        }
+    }
     // Serialize first, then append under an exclusive lock with one write.
     // Several TUI turns (and several windows sharing a profile) can race here;
     // without the lock their JSON chunks interleave and the line becomes
@@ -228,6 +283,337 @@ pub fn append_morpheus_transcript_turn_rich(
     file.write_all(&line)?;
     file.flush()?;
     Ok(())
+}
+
+/// Durable parent-child lineage metadata for Morpheus-created child sessions.
+///
+/// Replaces permanent reliance on tab-name heuristics (`-reviewer`,
+/// `-implementer`) for new child sessions while keeping heuristics for legacy
+/// transcripts that predate this header.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLineage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The exact plan step id, absent for a direct dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+/// Extended transcript header. Keep the original five-field SessionLineage
+/// literal and record_session_lineage API usable by existing callers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLineageRecord {
+    #[serde(flatten)]
+    pub lineage: SessionLineage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_conversation_id: Option<String>,
+}
+
+impl std::ops::Deref for SessionLineageRecord {
+    type Target = SessionLineage;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lineage
+    }
+}
+
+impl SessionLineageRecord {
+    pub fn delegated(
+        parent: &str,
+        root: Option<&str>,
+        role: &str,
+        step: Option<&str>,
+        run: Option<&str>,
+    ) -> Self {
+        let parent = if parent.trim().is_empty() {
+            "main"
+        } else {
+            parent.trim()
+        };
+        // Step ids are model output, never path components. Keep a stable tab
+        // across retries and resume, distinct across runs and parallel readers.
+        let tab = match step {
+            Some(id) => {
+                let digest =
+                    crate::sha256_hex(format!("{}\0{id}", run.unwrap_or_default()).as_bytes());
+                format!("{parent}-{}-{role}", &digest[..16])
+            }
+            None => format!("{parent}-{role}"),
+        };
+        Self {
+            lineage: SessionLineage {
+                parent_conversation_id: Some(parent.into()),
+                agent_id: Some(tab),
+                task_id: step.map(str::to_owned),
+                run_id: run.map(str::to_owned),
+                role: Some(role.into()),
+            },
+            root_conversation_id: Some(root.unwrap_or(parent).into()),
+        }
+    }
+
+    fn has_parent(&self) -> bool {
+        self.parent_conversation_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+    }
+
+    /// Bind the transport metadata to the actual child before writing. Never
+    /// open a path supplied by the metadata.
+    pub fn record_child(&self, engine: &MorpheusEngine, role: &str) -> Result<()> {
+        if self.has_parent()
+            && self
+                .root_conversation_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+            && self.parent_conversation_id.as_deref() != Some(engine.tab())
+            && self.agent_id.as_deref() == Some(engine.tab())
+            && self.role.as_deref() == Some(role)
+        {
+            write_lineage_record(engine.state_dir(), engine.host(), engine.tab(), self)?;
+        }
+        Ok(())
+    }
+}
+
+fn lineage_header(bytes: &[u8]) -> Option<SessionLineageRecord> {
+    // A legacy tab may already have turns before its first explicit header.
+    bytes.split(|&b| b == b'\n').find_map(|line| {
+        if !bytes_contain(line, b"\"session_lineage\"") {
+            return None;
+        }
+        let row: Value = serde_json::from_slice(line).ok()?;
+        if row["kind"] != "session_lineage" {
+            return None;
+        }
+        serde_json::from_value(row)
+            .ok()
+            .filter(SessionLineageRecord::has_parent)
+    })
+}
+
+/// Only delegation needs to inherit a resumed tab's root. Use the same
+/// bounded header window as paired transcript discovery.
+pub(crate) fn inherited_session_root(state_dir: &Path, host: &str, tab: &str) -> Option<String> {
+    let file = File::open(morpheus_transcript_path(state_dir, host, tab)).ok()?;
+    let mut reader = BufReader::with_capacity(EXCERPT_CHUNK_BYTES, file);
+    let lineage = lineage_header(reader.fill_buf().ok()?)?;
+    lineage
+        .root_conversation_id
+        .filter(|id| !id.trim().is_empty())
+        .or(lineage.lineage.parent_conversation_id)
+}
+
+/// Record durable lineage metadata in a Morpheus tab's transcript so
+/// discovery and `/resume` classify child sessions explicitly without relying
+/// solely on naming conventions.
+pub fn record_session_lineage(
+    state_dir: &Path,
+    host: &str,
+    tab: &str,
+    lineage: &SessionLineage,
+) -> Result<()> {
+    write_lineage_record(
+        state_dir,
+        host,
+        tab,
+        &SessionLineageRecord {
+            lineage: lineage.clone(),
+            root_conversation_id: None,
+        },
+    )
+}
+
+fn write_lineage_record(
+    state_dir: &Path,
+    host: &str,
+    tab: &str,
+    lineage: &SessionLineageRecord,
+) -> Result<()> {
+    let path = morpheus_transcript_path(state_dir, host, tab);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[derive(Serialize)]
+    struct Header<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        lineage: &'a SessionLineageRecord,
+    }
+    let mut line = serde_json::to_vec(&Header {
+        kind: "session_lineage",
+        lineage,
+    })?;
+    line.push(b'\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)?;
+    file.lock()?;
+    // A retry, repair or repeated direct dispatch reuses the same session.
+    // Keep the transcript header unique under the same lock as turn writers.
+    if file.metadata()?.len() != 0 {
+        let mut reader = BufReader::with_capacity(EXCERPT_CHUNK_BYTES, &file);
+        let head = reader.fill_buf()?;
+        if head.starts_with(&line) || lineage_header(head).as_ref() == Some(lineage) {
+            return Ok(());
+        }
+    }
+    file.write_all(&line)?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Structured query parsed from `/resume` or `morpheus sessions search`.
+///
+/// Supports `harness:<name>`, `project:<substr>`, `role:<name>`,
+/// `agents:true|false`, `after:YYYY-MM-DD`, and `before:YYYY-MM-DD`, leaving
+/// all remaining tokens as free text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedSessionQuery {
+    pub text: Option<String>,
+    pub harness: Option<String>,
+    pub project: Option<String>,
+    pub role: Option<String>,
+    pub include_children: Option<bool>,
+    pub after_unix_ms: Option<u64>,
+    pub before_unix_ms: Option<u64>,
+}
+
+fn parse_ymd_unix_ms(raw: &str, end_of_day: bool) -> Option<u64> {
+    let mut parts = raw.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    // Keep malformed dates as ordinary search terms. Bound the year before
+    // converting to Unix milliseconds so pasted integers cannot overflow.
+    if parts.next().is_some() || !(1970..=9999).contains(&y) {
+        return None;
+    }
+    let month_days = match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=month_days).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64) * 86_400 + if end_of_day { 86_399 } else { 0 };
+    Some(secs * 1_000 + if end_of_day { 999 } else { 0 })
+}
+
+impl ParsedSessionQuery {
+    pub fn parse(raw: &str) -> Self {
+        let mut parsed = Self::default();
+        let mut free = Vec::new();
+        for token in raw.split_whitespace() {
+            if let Some((key, value)) = token.split_once(':') {
+                let value = value.trim();
+                if !value.is_empty() {
+                    match key.to_ascii_lowercase().as_str() {
+                        "harness" | "source" => {
+                            parsed.harness = Some(value.to_ascii_lowercase());
+                            continue;
+                        }
+                        "project" | "workspace" => {
+                            parsed.project = Some(value.to_ascii_lowercase());
+                            continue;
+                        }
+                        "role" => {
+                            parsed.role = Some(value.to_ascii_lowercase());
+                            continue;
+                        }
+                        "agents" | "children" | "subagents" => {
+                            match value.to_ascii_lowercase().as_str() {
+                                "true" | "1" | "yes" | "on" => {
+                                    parsed.include_children = Some(true);
+                                    continue;
+                                }
+                                "false" | "0" | "no" | "off" => {
+                                    parsed.include_children = Some(false);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        "after" | "since" => {
+                            if let Some(ms) = parse_ymd_unix_ms(value, false) {
+                                parsed.after_unix_ms = Some(ms);
+                                continue;
+                            }
+                        }
+                        "before" | "until" => {
+                            if let Some(ms) = parse_ymd_unix_ms(value, true) {
+                                parsed.before_unix_ms = Some(ms);
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            free.push(token);
+        }
+        if parsed.role.is_some() && parsed.include_children.is_none() {
+            parsed.include_children = Some(true);
+        }
+        if !free.is_empty() {
+            parsed.text = Some(free.join(" "));
+        }
+        parsed
+    }
+
+    pub fn matches_filters(&self, session: &ResumableSession) -> bool {
+        if let Some(ref harness) = self.harness {
+            if !session.source.prefix().eq_ignore_ascii_case(harness) {
+                return false;
+            }
+        }
+        if let Some(after) = self.after_unix_ms {
+            if session.updated_unix_ms < after {
+                return false;
+            }
+        }
+        if let Some(before) = self.before_unix_ms {
+            if session.updated_unix_ms > before {
+                return false;
+            }
+        }
+        if let Some(ref project) = self.project {
+            let path_lower = session.path.to_string_lossy().to_ascii_lowercase();
+            let label_lower = session.source_label.to_ascii_lowercase();
+            if !path_lower.contains(project) && !label_lower.contains(project) {
+                return false;
+            }
+        }
+        if let Some(ref role) = self.role {
+            if let Some(explicit) = session.lineage.as_ref().and_then(|l| l.role.as_deref()) {
+                return explicit.eq_ignore_ascii_case(role);
+            }
+            return delegated_tab_role(&session.id)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(role));
+        }
+        true
+    }
 }
 
 /// One session the user can resume, from Morpheus or a foreign harness.
@@ -247,6 +633,11 @@ pub struct ResumableSession {
     pub path: PathBuf,
     pub updated_unix_ms: u64,
     pub turns: usize,
+    /// Explicit parent-child lineage when recorded by Morpheus. Boxed so
+    /// primary sessions (the common case) pay one pointer instead of six
+    /// inline `Option<String>`s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<Box<SessionLineageRecord>>,
 }
 
 fn transcript_for_log(path: &Path) -> Option<PathBuf> {
@@ -259,15 +650,34 @@ fn transcript_for_log(path: &Path) -> Option<PathBuf> {
 }
 
 impl ResumableSession {
-    pub fn search_path(&self) -> PathBuf {
-        if self.source == SessionSource::MorpheusTab {
-            // Prefer the visual transcript when it exists; otherwise the
-            // ledger itself is still searchable content for this tab.
-            if let Some(path) = transcript_for_log(&self.path).filter(|path| path.is_file()) {
-                return path;
+    /// Resolve only an id owned by the receiving ACP harness. Agy discovery
+    /// uses the conversation directory, Reasonix the file stem (including
+    /// the optional .events suffix). For a tab, a later unbound turn makes
+    /// any earlier binding stale, so only trust the final reply.
+    pub fn acp_session_id<'a>(
+        &'a self,
+        harness: &str,
+        last: Option<&'a PreviewMessage>,
+    ) -> Option<&'a str> {
+        let id = match self.source {
+            SessionSource::Agy if harness == "agy" => &self.id,
+            SessionSource::Reasonix if harness == "reasonix" => {
+                self.id.strip_suffix(".events").unwrap_or(&self.id)
             }
-        }
-        self.path.clone()
+            SessionSource::MorpheusTab => {
+                let last = last?;
+                if last.role != PreviewRole::Assistant || last.label.as_deref() != Some(harness) {
+                    return None;
+                }
+                last.acp_session_id.as_deref()?
+            }
+            _ => return None,
+        };
+        (!id.trim().is_empty()).then_some(id)
+    }
+
+    pub fn search_path(&self) -> PathBuf {
+        self.source.search_path(&self.path).into_owned()
     }
 
     /// Stable label such as `morpheus/main` or `claude/abc123`.
@@ -314,6 +724,8 @@ impl SessionSearchStop {
 #[derive(Debug, Clone, Default)]
 pub struct SessionSearchReport {
     pub sessions: Vec<ResumableSession>,
+    /// Effective scope after combining structured terms with caller options.
+    pub include_children: bool,
     /// Candidates examined (including rows rejected by a filter).
     pub scanned: usize,
     pub stop: Option<SessionSearchStop>,
@@ -371,6 +783,20 @@ pub fn search_resumable_sessions(
     )
 }
 
+/// [`search_resumable_sessions`] with an explicit home directory. Callers that
+/// own an isolated store (tests, sandboxes, alternate profiles) must not depend
+/// on the process-wide `HOME`.
+pub fn search_resumable_sessions_with_home(
+    workspace_dir: &Path,
+    host: &str,
+    home: Option<&Path>,
+    query: &SessionSearchQuery,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> SessionSearchReport {
+    search_resumable_sessions_in(workspace_dir, host, home, query, limit, cancel)
+}
+
 fn search_resumable_sessions_in(
     workspace_dir: &Path,
     host: &str,
@@ -379,23 +805,34 @@ fn search_resumable_sessions_in(
     limit: usize,
     cancel: &AtomicBool,
 ) -> SessionSearchReport {
-    let mut report = SessionSearchReport::default();
+    let parsed = query
+        .text
+        .as_deref()
+        .map(ParsedSessionQuery::parse)
+        .unwrap_or_default();
+    let include_children = parsed.include_children.unwrap_or(query.include_children);
+    let mut report = SessionSearchReport {
+        include_children,
+        ..Default::default()
+    };
     if limit == 0 {
         report.stop = Some(SessionSearchStop::Limit);
         return report;
     }
-    let needle = query
+    let needle = parsed
         .text
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_ascii_lowercase);
+    let needle_tokens = needle.as_deref().map(search_tokens);
     let harness_filter = query
         .harness
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(str::to_ascii_lowercase)
+        .or_else(|| parsed.harness.clone());
 
     let candidates = collect_candidates(workspace_dir, host, home);
     let total = candidates.len();
@@ -410,33 +847,67 @@ fn search_resumable_sessions_in(
                 continue;
             }
         }
+        if let Some(after) = parsed.after_unix_ms {
+            if candidate.updated_unix_ms < after {
+                continue;
+            }
+        }
+        if let Some(before) = parsed.before_unix_ms {
+            if candidate.updated_unix_ms > before {
+                continue;
+            }
+        }
+        if let Some(ref project) = parsed.project {
+            let path_lower = candidate.path.to_string_lossy().to_ascii_lowercase();
+            let label_lower = candidate.label.to_ascii_lowercase();
+            if !path_lower.contains(project) && !label_lower.contains(project) {
+                continue;
+            }
+        }
         // Path/name-shaped children are known without opening the file. This
         // keeps a store full of delegated sidechains from dominating a default
         // primary listing or search.
-        if !query.include_children && candidate.is_definitely_child() {
+        if !include_children && candidate.is_definitely_child() {
             continue;
         }
-        let Some(session) = candidate.into_resumable() else {
-            report.read_errors += 1;
-            continue;
-        };
-        if !query.include_children && session.is_child {
-            continue;
-        }
-        if let Some(ref needle) = needle {
-            if !session_metadata_matches(&session, needle) {
-                let content = search_session_content(&session.search_path(), needle, cancel);
+        // When a text query is active, stream-search the candidate body BEFORE
+        // building its title/excerpt so non-matching files are scanned in one
+        // bounded pass instead of opened twice for head + tail + body.
+        if let Some(ref tokens) = needle_tokens {
+            let label_lower = candidate.full_label().to_ascii_lowercase();
+            let remaining_query: Vec<&str> = tokens
+                .iter()
+                .map(String::as_str)
+                .filter(|token| !label_lower.contains(token))
+                .collect();
+            if !remaining_query.is_empty() {
+                let content = search_session_content(
+                    &candidate.source.search_path(&candidate.path),
+                    &remaining_query.join(" "),
+                    cancel,
+                );
                 if content.cancelled {
                     report.stop = Some(SessionSearchStop::Cancelled);
                     break;
                 }
                 if content.read_error {
                     report.read_errors += 1;
+                    continue;
                 }
                 if !content.matched {
                     continue;
                 }
             }
+        }
+        let Some(session) = candidate.into_resumable() else {
+            report.read_errors += 1;
+            continue;
+        };
+        if !include_children && session.is_child {
+            continue;
+        }
+        if !parsed.matches_filters(&session) {
+            continue;
         }
         report.sessions.push(session);
         if report.sessions.len() >= limit {
@@ -497,11 +968,212 @@ fn resolve_resumable_session_in(
 }
 
 /// True when a session row matches a lowercased text query in its searchable
-/// metadata. The body is searched separately by
-/// [`search_session_content`].
+/// metadata. Multi-word queries are matched token-by-token (every token must
+/// appear somewhere), so "albatross protocol" finds a row whose title contains
+/// the words in a different order or with intervening text. The body is
+/// searched separately by [`search_session_content`].
 pub fn session_metadata_matches(session: &ResumableSession, needle_lower: &str) -> bool {
-    let haystack = session_search_text(session);
-    haystack.to_ascii_lowercase().contains(needle_lower)
+    let haystack = session_search_text(session).to_ascii_lowercase();
+    search_tokens(needle_lower)
+        .iter()
+        .all(|token| haystack.contains(token))
+}
+
+/// Split a query into lowercase search tokens. Quoted text keeps its quote
+/// characters, which is what makes an escaped-JSON search distinguishable from
+/// the raw serialized row.
+fn search_tokens(needle: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    needle
+        .split_whitespace()
+        .filter_map(|token| {
+            let token = token.to_ascii_lowercase();
+            if token.is_empty() || !seen.insert(token.clone()) {
+                None
+            } else {
+                Some(token)
+            }
+        })
+        .collect()
+}
+
+/// Fast byte-slice substring check. Uses `iter().position()` on the first byte
+/// so both debug and release builds skip non-matching spans quickly with zero
+/// heap allocation.
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let limit = haystack.len() - rest.len();
+    let mut i = 0;
+    while i < limit {
+        let Some(offset) = haystack[i..limit].iter().position(|&b| b == first) else {
+            return false;
+        };
+        let pos = i + offset;
+        if &haystack[pos + 1..pos + 1 + rest.len()] == rest {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+/// True when a JSONL line could possibly produce a non-`None` [`user_text`]
+/// result for `source`. Used to skip `serde_json::Value` DOM parsing on
+/// assistant/tool/reasoning lines during head and tail scans.
+fn line_might_have_user_text(line: &[u8], source: &SessionSource) -> bool {
+    if bytes_contain(line, b"\\u") {
+        return true;
+    }
+    match source {
+        SessionSource::MorpheusTab
+        | SessionSource::Claude
+        | SessionSource::Reasonix
+        | SessionSource::Qwen => bytes_contain(line, b"\"user\""),
+        SessionSource::Pi => {
+            bytes_contain(line, b"\"user\"") && bytes_contain(line, b"\"message\"")
+        }
+        SessionSource::Codex => {
+            bytes_contain(line, b"\"user\"") && bytes_contain(line, b"\"response_item\"")
+        }
+        SessionSource::Agy => bytes_contain(line, b"\"USER_INPUT\""),
+    }
+}
+
+/// True when a JSONL line could affect [`scan_session_head`] (child lineage,
+/// user title/turn count, or Morpheus ledger preview).
+fn line_might_be_relevant_head(line: &[u8], source: &SessionSource) -> bool {
+    match source {
+        // Morpheus logs are small and need `morpheus_preview` for non-user rows.
+        SessionSource::MorpheusTab => true,
+        SessionSource::Codex => {
+            line_might_have_user_text(line, source) || bytes_contain(line, b"\"session_meta\"")
+        }
+        SessionSource::Claude => {
+            line_might_have_user_text(line, source) || bytes_contain(line, b"\"isSidechain\"")
+        }
+        _ => line_might_have_user_text(line, source),
+    }
+}
+
+/// True when a search token contains any byte that JSON string serialization
+/// may escape without `\uXXXX` (quotes, backslashes, slashes, control chars).
+fn token_can_be_json_escaped(token: &[u8]) -> bool {
+    token.iter().any(|&b| {
+        matches!(b, b'"' | b'\\' | b'/' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c) || b >= 0x80
+    })
+}
+
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+/// Decode JSON escape sequences in `src` directly into `out` (ASCII-lowercased)
+/// without building a `serde_json::Value` DOM tree.
+fn unescape_json_into_lower(src: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(src.len());
+    let mut i = 0;
+    let len = src.len();
+    while i < len {
+        let b = src[i];
+        if b == b'\\' && i + 1 < len {
+            match src[i + 1] {
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                    continue;
+                }
+                b'/' => {
+                    out.push(b'/');
+                    i += 2;
+                    continue;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 2;
+                    continue;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 2;
+                    continue;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                    continue;
+                }
+                b'u' if i + 6 <= len => {
+                    if let Some(code) = parse_hex4(&src[i + 2..i + 6]) {
+                        let (ch_opt, advance) = if (0xD800..=0xDBFF).contains(&code)
+                            && i + 12 <= len
+                            && src[i + 6] == b'\\'
+                            && src[i + 7] == b'u'
+                        {
+                            if let Some(low) = parse_hex4(&src[i + 8..i + 12]) {
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let cp = 0x10000
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                    (char::from_u32(cp), 12)
+                                } else {
+                                    (None, 6)
+                                }
+                            } else {
+                                (None, 6)
+                            }
+                        } else {
+                            (char::from_u32(code as u32), 6)
+                        };
+                        if let Some(ch) = ch_opt {
+                            let mut utf8 = [0u8; 4];
+                            let s = ch.encode_utf8(&mut utf8);
+                            for byte in s.as_bytes() {
+                                out.push(byte.to_ascii_lowercase());
+                            }
+                            i += advance;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(b.to_ascii_lowercase());
+        i += 1;
+    }
 }
 
 /// The human-readable metadata both the CLI and TUI match against.
@@ -532,6 +1204,19 @@ where
     stream_resumable_sessions(workspace_dir, host, home_dir().as_deref(), None, on_session);
 }
 
+/// [`discover_resumable_sessions_streaming`] with an explicit home directory,
+/// for isolated stores that must not depend on the process-wide `HOME`.
+pub fn discover_resumable_sessions_streaming_with_home<F>(
+    workspace_dir: &Path,
+    host: &str,
+    home: Option<&Path>,
+    on_session: F,
+) where
+    F: FnMut(ResumableSession) -> bool,
+{
+    stream_resumable_sessions(workspace_dir, host, home, None, on_session);
+}
+
 /// Like [`discover_resumable_sessions_streaming`], but reuses entries from
 /// `cached` whenever a session file's path and `updated_unix_ms` match,
 /// avoiding thousands of redundant file opens and JSON parses on startup.
@@ -552,6 +1237,20 @@ pub fn discover_resumable_sessions_streaming_with_cache<F>(
     );
 }
 
+/// Like [`discover_resumable_sessions_streaming_with_cache`], with an explicit
+/// home directory for hermetic/isolated stores.
+pub fn discover_resumable_sessions_streaming_with_home_and_cache<F>(
+    workspace_dir: &Path,
+    host: &str,
+    home: Option<&Path>,
+    cached: &HashMap<PathBuf, ResumableSession>,
+    on_session: F,
+) where
+    F: FnMut(ResumableSession) -> bool,
+{
+    stream_resumable_sessions(workspace_dir, host, home, Some(cached), on_session);
+}
+
 /// [`discover_resumable_sessions_streaming`] with an explicit home directory.
 fn stream_resumable_sessions<F>(
     workspace_dir: &Path,
@@ -569,10 +1268,10 @@ fn stream_resumable_sessions<F>(
                 .filter(|prev| {
                     prev.updated_unix_ms == candidate.updated_unix_ms
                     && prev.source == candidate.source
-                    // Rows cached before excerpts existed carry no searchable
-                    // tail text; rescan them once instead of matching on titles
-                    // forever.
-                    && !prev.excerpt.is_empty()
+                    // A row cached before lineage detection improved may claim
+                    // a delegated tab is primary. Rescan whenever the path
+                    // itself now proves it is a child.
+                    && (!candidate.is_definitely_child() || prev.is_child)
                 }) {
             hit.clone()
         } else {
@@ -636,25 +1335,40 @@ impl SessionCandidate {
     /// reject delegated rows before opening their files.
     fn is_definitely_child(&self) -> bool {
         match self.source {
-            SessionSource::MorpheusTab => {
-                self.label.ends_with("-implementer") || self.label.ends_with("-reviewer")
-            }
+            SessionSource::MorpheusTab => is_delegated_tab_name(&self.label),
             SessionSource::Claude => self
                 .path
                 .parent()
                 .and_then(Path::file_name)
                 .is_some_and(|name| name == "subagents"),
+            // Codex stores subagent threads under a `subagents/` directory in
+            // some builds even though the parent store is `sessions/`.
+            SessionSource::Codex => self
+                .path
+                .components()
+                .any(|part| part.as_os_str() == "subagents"),
             _ => false,
         }
     }
 
     /// Phase C: read only the head of the file to build a picker row.
     fn into_resumable(self) -> Option<ResumableSession> {
-        let scan = scan_session_head(&self.path, &self.source)?;
+        // A Morpheus tab can have a ledger, a visual transcript, or both. New
+        // tabs get the ledger first, but discovery must still find a tab whose
+        // only durable artifact is its transcript (for example after a ledger
+        // rotation or a crash between the two writes).
+        let scan_path = if self.path.is_file() {
+            self.path.clone()
+        } else if self.source == SessionSource::MorpheusTab {
+            transcript_for_log(&self.path).filter(|path| path.is_file())?
+        } else {
+            return None;
+        };
+        let mut scan = scan_session_head(&scan_path, &self.source)?;
         let (title, turns, excerpt) = match self.source {
             SessionSource::MorpheusTab => {
                 let excerpt = transcript_for_log(&self.path)
-                    .and_then(|path| scan_session_tail(&path, &self.source))
+                    .and_then(|path| scan_tail(&path, &self.source, Some(&mut scan.lineage)))
                     .unwrap_or_default();
                 let title = if excerpt.is_empty() {
                     scan.morpheus_preview
@@ -677,7 +1391,7 @@ impl SessionCandidate {
                 (title, scan.user_turns, excerpt)
             }
         };
-        let is_child = scan.child || self.is_definitely_child();
+        let is_child = scan.lineage.is_some() || scan.child || self.is_definitely_child();
         Some(ResumableSession {
             is_child,
             id: self.label.clone(),
@@ -688,6 +1402,7 @@ impl SessionCandidate {
             path: self.path,
             updated_unix_ms: self.updated_unix_ms,
             turns,
+            lineage: scan.lineage.map(Box::new),
         })
     }
 }
@@ -729,20 +1444,116 @@ fn file_if_regular_mtime_ms(path: &Path) -> Option<u64> {
     Some(mtime)
 }
 
+/// Delegated Morpheus tabs are named `<parent>-<role>` (sometimes with an
+/// optional step/index suffix, e.g. `main-implementer-02`, `main-reviewer-1`,
+/// `main-verifier-s1`, `main-implementer-step1`). `/fork` deliberately
+/// produces user-owned tabs (`<parent>-fork-*`), and a user-owned tab may also
+/// start with a role word (`reviewer-notes`, `verifier-ui-design`). Only a
+/// role segment that follows a non-empty parent is a delegated suffix.
+fn is_delegated_tab_name(label: &str) -> bool {
+    delegated_tab_role(label).is_some()
+}
+
+fn delegated_tab_role(label: &str) -> Option<&str> {
+    let (prefix, last) = label.rsplit_once('-')?;
+    let (parent, role) = if is_step_suffix(last) {
+        prefix.rsplit_once('-')?
+    } else {
+        (prefix, last)
+    };
+    (!parent.is_empty() && matches!(role, "implementer" | "reviewer" | "verifier")).then_some(role)
+}
+
+/// A trailing step/index segment on a delegated tab: `1`, `02`, `s1`,
+/// `step1`. Anything else means the role was not the delegation suffix.
+fn is_step_suffix(segment: &str) -> bool {
+    match segment
+        .strip_prefix("step")
+        .or_else(|| segment.strip_prefix('s'))
+    {
+        Some(digits) => !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
+        None => !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()),
+    }
+}
+
+/// Recognise a delegated-worker preamble from any harness. Foreign subagents
+/// do not carry an `isSidechain` flag on every dialect, but their first user
+/// turn begins with the role preamble Morpheus (or the harness) injected.
+///
+/// The marker must frame the *start* of the turn. A primary conversation that
+/// merely quotes the phrase (for example `what does 'you are a subagent'
+/// mean?`) is not delegated.
+fn is_delegated_preamble(text: &str) -> bool {
+    let lower = text.trim_start().to_ascii_lowercase();
+    [
+        "[morpheus implementer]",
+        "[morpheus reviewer]",
+        "[morpheus verifier]",
+        "you are the morpheus implementer",
+        "you are the morpheus reviewer",
+        "you are the morpheus verifier",
+        "you are a subagent",
+        "you are a delegated worker",
+        "you are the delegated worker",
+        "delegated worker task",
+    ]
+    .iter()
+    .any(|marker| lower.starts_with(marker))
+}
+
 /// `<workspace>/logs/<host>-<tab>.jsonl` -> one candidate per tab.
+///
+/// The visual transcript under `<workspace>/transcripts/` is authoritative for
+/// recency: a tab can be missing its ledger (or the ledger can be older than
+/// the conversation), yet its transcript is what the user actually saw.
 fn collect_morpheus_candidates(
     workspace_dir: &Path,
     host: &str,
     seen: &mut HashSet<PathBuf>,
     candidates: &mut Vec<SessionCandidate>,
 ) {
-    let Ok(entries) = std::fs::read_dir(workspace_dir.join("logs")) else {
+    let logs = workspace_dir.join("logs");
+    let transcripts = workspace_dir.join("transcripts");
+    let prefix = format!("{host}-");
+    if let Ok(entries) = std::fs::read_dir(&logs) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(stripped) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(tab) = stripped.strip_suffix(".jsonl").map(str::to_string) else {
+                continue;
+            };
+            if tab.is_empty() {
+                continue;
+            }
+            let Some(updated_unix_ms) = file_if_regular_mtime_ms(&path) else {
+                continue;
+            };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let transcript = transcripts.join(name);
+            candidates.push(SessionCandidate {
+                updated_unix_ms: updated_unix_ms
+                    .max(file_if_regular_mtime_ms(&transcript).unwrap_or_default()),
+                path,
+                source: SessionSource::MorpheusTab,
+                label: tab,
+            });
+        }
+    }
+    // Transcript-only tabs: the ledger path stays the stable session path (so
+    // handoff/replay helpers can derive the transcript from it), even though
+    // the file does not exist yet.
+    let Ok(entries) = std::fs::read_dir(&transcripts) else {
         return;
     };
-    let prefix = format!("{host}-");
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
         let Some(stripped) = name.strip_prefix(&prefix) else {
@@ -754,19 +1565,18 @@ fn collect_morpheus_candidates(
         if tab.is_empty() {
             continue;
         }
-        let Some(updated_unix_ms) = file_if_regular_mtime_ms(&path) else {
-            continue;
-        };
-        if !seen.insert(path.clone()) {
+        // Paired transcripts already contributed their mtime in the ledger walk.
+        let ledger = logs.join(&name);
+        if seen.contains(&ledger) {
             continue;
         }
+        let Some(updated_unix_ms) = file_if_regular_mtime_ms(&entry.path()) else {
+            continue;
+        };
+        seen.insert(ledger.clone());
         candidates.push(SessionCandidate {
-            updated_unix_ms: updated_unix_ms.max(
-                transcript_for_log(&path)
-                    .and_then(|p| file_if_regular_mtime_ms(&p))
-                    .unwrap_or_default(),
-            ),
-            path,
+            updated_unix_ms,
+            path: ledger,
             source: SessionSource::MorpheusTab,
             label: tab,
         });
@@ -983,6 +1793,7 @@ struct HeadScan {
     first_user: Option<String>,
     last_user: Option<String>,
     morpheus_preview: Option<String>,
+    lineage: Option<SessionLineageRecord>,
 }
 
 /// Read the head of a session file to build the picker row: parse up to
@@ -996,6 +1807,7 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
     let mut record = Vec::new();
     let mut budget = HEAD_PREVIEW_BYTES;
     let mut scan = HeadScan::default();
+    let mut first_line = true;
     loop {
         record.clear();
         let read = reader.read_until(b'\n', &mut record).ok()?;
@@ -1003,11 +1815,14 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
             break;
         }
         let raw_line = record.trim_ascii();
+        let is_first = first_line;
+        first_line = false;
         // Codex embeds instructions in session_meta. It often exceeds the
         // ordinary preview record limit even for a brand new session.
-        if scan.rows == 0
+        if is_first
             && *source == SessionSource::Codex
             && raw_line.len() as u64 > HEAD_MAX_RECORD_BYTES
+            && bytes_contain(raw_line, b"\"session_meta\"")
         {
             if let Ok(value) = serde_json::from_slice::<Value>(raw_line) {
                 scan.child |= value["type"] == "session_meta"
@@ -1028,6 +1843,9 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
             break;
         }
         budget -= raw_line.len() as u64;
+        if !line_might_be_relevant_head(raw_line, source) {
+            continue;
+        }
         let Ok(line) = std::str::from_utf8(raw_line) else {
             continue;
         };
@@ -1035,20 +1853,40 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
             continue;
         };
         scan.rows += 1;
-        if scan.rows == 1 {
-            scan.child |= match source {
-                SessionSource::Codex => {
-                    value["type"] == "session_meta"
-                        && value
-                            .pointer("/payload/source/subagent")
-                            .is_some_and(|v| !v.is_null())
-                }
-                SessionSource::Claude => value["isSidechain"] == true,
-                _ => false,
-            };
+        // Sidechain/subagent flags can appear after the opening row in some
+        // dialects, so inspect every row inside the bounded head window.
+        match source {
+            SessionSource::Codex => {
+                scan.child |= value["type"] == "session_meta"
+                    && value
+                        .pointer("/payload/source/subagent")
+                        .is_some_and(|v| !v.is_null());
+            }
+            SessionSource::Claude => scan.child |= value["isSidechain"] == true,
+            _ => {}
         }
         match source {
             SessionSource::MorpheusTab => {
+                if value.get("kind").and_then(Value::as_str) == Some("session_lineage") {
+                    if let Ok(lineage) = serde_json::from_value::<SessionLineageRecord>(value) {
+                        if lineage.has_parent() {
+                            scan.lineage = Some(lineage);
+                        }
+                    }
+                    // Metadata header, not a user/assistant turn.
+                    scan.rows = scan.rows.saturating_sub(1);
+                    continue;
+                }
+                if value["role"] == "user" {
+                    if let Some(text) = value["text"].as_str() {
+                        // Only the first user turn can be a delegated preamble;
+                        // later turns are ordinary conversation.
+                        if scan.user_turns == 0 {
+                            scan.child |= is_delegated_preamble(text);
+                        }
+                        scan.user_turns += 1;
+                    }
+                }
                 let preview = preview_morpheus_row(&value);
                 if !preview.is_empty() {
                     scan.morpheus_preview = Some(preview);
@@ -1063,10 +1901,13 @@ fn scan_session_head(path: &Path, source: &SessionSource) -> Option<HeadScan> {
                     continue;
                 }
                 scan.user_turns += 1;
+                // Delegated workers carry a role preamble at the start of their
+                // first user turn in every harness. Later turns never decide
+                // lineage: a primary conversation may quote the phrase.
+                if scan.user_turns == 1 {
+                    scan.child |= is_delegated_preamble(text);
+                }
                 if scan.first_user.is_none() {
-                    scan.child |= text
-                        .contains("[MORPHEUS IMPLEMENTER]\nYou are the Morpheus implementer.")
-                        || text.contains("[MORPHEUS REVIEWER]\nYou are the Morpheus reviewer.");
                     scan.first_user = Some(text.to_string());
                 }
                 scan.last_user = Some(text.to_string());
@@ -1091,55 +1932,79 @@ pub struct ContentSearch {
     pub read_error: bool,
 }
 
-/// Case-insensitive, dialect-blind raw-text search across an entire session
+/// Case-insensitive, dialect-blind content search across an entire session
 /// file.
 ///
-/// Text is streamed in fixed-size chunks with only the overlap required to
-/// match a needle across a chunk boundary kept in memory. There is no
-/// fixed-byte cutoff: the middle and end of a large conversation are as
-/// reachable as its opening. `cancel` is polled before every read so a closing
-/// picker or a superseded query stops promptly.
+/// A query is split into whitespace tokens; every token must appear somewhere
+/// in the file, not necessarily next to its neighbours. This covers terms
+/// spoken in different messages (a user prompt and a later assistant reply).
+/// Each line is searched once as raw UTF-8 and, when needed, once more after
+/// JSON decoding so escaped text (`\"`, `\n`, `\\`) is matchable exactly as the
+/// user typed it.
+///
+/// `cancel` is polled before every read so a closing picker or a superseded
+/// query stops promptly. There is no fixed-byte cutoff: the middle and end of a
+/// large conversation are as reachable as its opening.
 pub fn search_session_content(path: &Path, needle: &str, cancel: &AtomicBool) -> ContentSearch {
-    let needle = needle.as_bytes();
-    if needle.is_empty() {
+    let tokens = search_tokens(needle);
+    if tokens.is_empty() {
         return ContentSearch {
             complete: true,
             ..ContentSearch::default()
         };
     }
     let mut outcome = ContentSearch::default();
-    let Ok(file) = File::open(path) else {
+    let Ok(mut file) = File::open(path) else {
         outcome.read_error = true;
         return outcome;
     };
-    let mut reader = BufReader::with_capacity(SEARCH_CHUNK_BYTES, file);
+    let max_token_len = tokens.iter().map(String::len).max().unwrap_or(0);
+    let overlap = max_token_len
+        .saturating_mul(6)
+        .clamp(16, SEARCH_CHUNK_BYTES / 2);
+    let mut remaining: Vec<String> = tokens;
     let mut chunk = vec![0u8; SEARCH_CHUNK_BYTES];
-    let overlap = needle.len().saturating_sub(1);
     let mut pending: Vec<u8> = Vec::with_capacity(SEARCH_CHUNK_BYTES + overlap);
+    let mut lower_buf: Vec<u8> = Vec::with_capacity(SEARCH_CHUNK_BYTES + overlap);
+    let mut decoded_buf: Vec<u8> = Vec::new();
     loop {
         if cancel.load(Ordering::Relaxed) {
             outcome.cancelled = true;
             return outcome;
         }
-        match reader.read(&mut chunk) {
+        match file.read(&mut chunk) {
             Ok(0) => {
                 outcome.complete = true;
+                outcome.matched = remaining.is_empty();
                 return outcome;
             }
             Ok(read) => {
                 outcome.scanned_bytes += read as u64;
                 pending.extend_from_slice(&chunk[..read]);
-                if pending.len() >= needle.len()
-                    && pending
-                        .windows(needle.len())
-                        .any(|window| window.eq_ignore_ascii_case(needle))
-                {
+                lower_buf.clear();
+                lower_buf.extend(pending.iter().map(u8::to_ascii_lowercase));
+                remaining.retain(|token| !bytes_contain(&lower_buf, token.as_bytes()));
+                if remaining.is_empty() {
                     outcome.matched = true;
                     outcome.complete = true;
                     return outcome;
                 }
-                // Keep only the suffix that can participate in a match that
-                // straddles the next chunk boundary.
+                if pending.contains(&b'\\')
+                    && (bytes_contain(&pending, b"\\u")
+                        || remaining
+                            .iter()
+                            .any(|token| token_can_be_json_escaped(token.as_bytes())))
+                {
+                    unescape_json_into_lower(&pending, &mut decoded_buf);
+                    remaining.retain(|token| !bytes_contain(&decoded_buf, token.as_bytes()));
+                    if remaining.is_empty() {
+                        outcome.matched = true;
+                        outcome.complete = true;
+                        return outcome;
+                    }
+                }
+                // Keep only the suffix that can participate in a match (raw or
+                // JSON-escaped) straddling the next chunk boundary.
                 if pending.len() > overlap {
                     let discard = pending.len() - overlap;
                     pending.drain(..discard);
@@ -1168,8 +2033,11 @@ pub fn session_contains(path: &Path, needle: &str, _max_bytes: u64) -> bool {
 /// fixed chunk and one ring buffer, so memory stays bounded even for a
 /// multi-hundred-MiB journal. A record split across chunks is reassembled; if
 /// the budget ends inside a record, that partial record is not visited.
-fn for_each_line_reverse<F>(path: &Path, mut visit: F)
-where
+fn for_each_line_reverse<F>(
+    path: &Path,
+    lineage: Option<&mut Option<SessionLineageRecord>>,
+    mut visit: F,
+) where
     F: FnMut(&[u8]) -> bool,
 {
     let Ok(mut file) = File::open(path) else {
@@ -1182,6 +2050,17 @@ where
     let mut scanned = 0u64;
     let mut tail: VecDeque<u8> = VecDeque::new();
     let mut chunk = vec![0u8; EXCERPT_CHUNK_BYTES];
+    let mut record = Vec::new();
+    // A paired ledger supplies the turn count and preview, but the lineage
+    // header lives in the transcript. Reuse the excerpt read for small files.
+    let mut header = lineage.filter(|slot| slot.is_none());
+    if len > EXCERPT_CHUNK_BYTES as u64 {
+        if let Some(slot) = header.take() {
+            if file.read_exact(&mut chunk).is_ok() {
+                *slot = lineage_header(&chunk);
+            }
+        }
+    }
     loop {
         if pos == 0 {
             if !tail.is_empty() {
@@ -1204,18 +2083,28 @@ where
         {
             return;
         }
+        if let Some(slot) = header.take() {
+            *slot = lineage_header(&chunk[..take]);
+        }
         let mut end = take;
         while let Some(newline) = chunk[..end].iter().rposition(|byte| *byte == b'\n') {
             // `start` is the earliest known part of this record; `tail` holds
             // its later bytes from chunks already read.
             let start = &chunk[newline + 1..end];
-            let mut record = Vec::with_capacity(start.len() + tail.len());
-            record.extend_from_slice(start);
-            record.extend(tail.iter().copied());
-            if !record.is_empty() && !visit(&record) {
-                return;
+            if tail.is_empty() {
+                if !start.is_empty() && !visit(start) {
+                    return;
+                }
+            } else {
+                record.clear();
+                record.reserve(start.len() + tail.len());
+                record.extend_from_slice(start);
+                record.extend(tail.iter().copied());
+                if !record.is_empty() && !visit(&record) {
+                    return;
+                }
+                tail.clear();
             }
-            tail.clear();
             end = newline;
         }
         if end > 0 {
@@ -1243,10 +2132,21 @@ where
 /// message: a newest message larger than the excerpt budget contributes its
 /// tail, and older turns are prepended only while room remains.
 fn scan_session_tail(path: &Path, source: &SessionSource) -> Option<String> {
+    scan_tail(path, source, None)
+}
+
+fn scan_tail(
+    path: &Path,
+    source: &SessionSource,
+    lineage: Option<&mut Option<SessionLineageRecord>>,
+) -> Option<String> {
     let mut selected: VecDeque<String> = VecDeque::new();
     let mut used = 0usize;
     let mut found = false;
-    for_each_line_reverse(path, |line| {
+    for_each_line_reverse(path, lineage, |line| {
+        if !line_might_have_user_text(line, source) {
+            return true;
+        }
         let Ok(value) = serde_json::from_slice::<Value>(line) else {
             return true;
         };
@@ -1713,6 +2613,7 @@ impl ReplayAccumulator {
         self.turns.push(PreviewMessage {
             role: PreviewRole::User,
             label: None,
+            acp_session_id: None,
             text: trimmed.to_string(),
             tools: Vec::new(),
             model: None,
@@ -1760,6 +2661,7 @@ impl ReplayAccumulator {
             self.turns.push(PreviewMessage {
                 role: PreviewRole::Assistant,
                 label: Some(self.default_label.clone()),
+                acp_session_id: None,
                 text: String::new(),
                 tools: Vec::new(),
                 model: resolved_model.clone(),
@@ -2567,10 +3469,35 @@ fn clamp_preview_message(text: &str, max_chars: usize) -> String {
     format!("{}{marker}{}", head.trim_end(), tail.trim_start())
 }
 
-/// A Morpheus ledger has no user prompt text, so carry the last six ledger
-/// actions instead. This keeps resume useful for a local tab without inventing
-/// transcript content.
+/// A resumed Morpheus tab carries the user's actual turns from its visual
+/// transcript. The ledger is only a compact action log and often has no prompt
+/// text at all, so reading it first produced empty handoffs for short
+/// conversations. Fall back to the ledger actions only when no transcript
+/// exists.
 fn extract_morpheus_intent(path: &Path) -> Result<String> {
+    if let Some(transcript) = transcript_for_log(path).filter(|path| path.is_file()) {
+        let replay = extract_morpheus_transcript_replay(&transcript)?;
+        let mut recent: VecDeque<String> = VecDeque::new();
+        for message in replay.messages {
+            if message.role != PreviewRole::User {
+                continue;
+            }
+            let text = message.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if recent.len() == MAX_USER_MESSAGES {
+                recent.pop_front();
+            }
+            recent.push_back(text.to_string());
+        }
+        if !recent.is_empty() {
+            return Ok(clamp_intent(
+                recent.into_iter().collect::<Vec<_>>().join("\n\n"),
+            ));
+        }
+    }
+
     let text = read_bounded_session_text(path)?;
     let mut recent: VecDeque<String> = VecDeque::new();
     for line in text.lines() {
@@ -2785,6 +3712,136 @@ fn verbatim_messages(path: &Path, source: SessionSource) -> Vec<HandoffMessage> 
 mod tests {
     use super::*;
     use crate::engine::MorpheusEngine;
+
+    #[test]
+    fn acp_resume_ids_are_bound_to_the_last_reply_and_matching_harness() {
+        let root = crate::test_support::temp_dir("acp-resume-id");
+        let state = root.join("state");
+        let home = root.join("home");
+        let reasonix = home.join(".reasonix/sessions/abc.events.jsonl");
+        std::fs::create_dir_all(reasonix.parent().unwrap()).unwrap();
+        std::fs::write(reasonix, r#"{"role":"user","content":"remember"}"#).unwrap();
+        let reply: PreviewMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant", "label": "agy", "text": "saved", "acp_session_id": "opaque-7"
+        }))
+        .unwrap();
+        append_morpheus_transcript_message(&state, "host", "main", reply).unwrap();
+        let sessions = discover_resumable_sessions_in(&state, "host", &home);
+        let rx = sessions
+            .iter()
+            .find(|s| s.source == SessionSource::Reasonix)
+            .unwrap();
+        assert_eq!(rx.full_label(), "reasonix/abc.events");
+        assert_eq!(rx.acp_session_id("reasonix", None), Some("abc"));
+        assert_eq!(rx.acp_session_id("agy", None), None);
+        let tab = sessions
+            .iter()
+            .find(|s| s.source == SessionSource::MorpheusTab)
+            .unwrap();
+        let replay = extract_conversation_replay(&tab.path, tab.source.clone()).unwrap();
+        assert_eq!(
+            tab.acp_session_id("agy", replay.messages.last()),
+            Some("opaque-7")
+        );
+        assert_eq!(tab.acp_session_id("reasonix", replay.messages.last()), None);
+        // A newer, unacknowledged prompt must not be lost by reloading the
+        // preceding reply's session. Old transcripts have no binding either.
+        append_morpheus_transcript_turn(&state, "host", "main", PreviewRole::User, None, "later")
+            .unwrap();
+        let replay = extract_conversation_replay(&tab.path, tab.source.clone()).unwrap();
+        assert_eq!(tab.acp_session_id("agy", replay.messages.last()), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn session_date_filters_reject_overflow_and_impossible_dates_without_losing_text() {
+        for raw in [
+            "after:9223372036854775807-12-31",
+            "before:2100-02-29",
+            "after:2026-04-31",
+        ] {
+            assert_eq!(ParsedSessionQuery::parse(raw).text.as_deref(), Some(raw));
+        }
+        let epoch = ParsedSessionQuery::parse("after:1970-01-01 before:1970-01-01");
+        assert_eq!(epoch.after_unix_ms, Some(0));
+        assert_eq!(epoch.before_unix_ms, Some(86_399_999));
+        assert_eq!(
+            parse_ymd_unix_ms("2000-02-29", false),
+            Some(951_782_400_000)
+        );
+    }
+
+    #[test]
+    fn paired_transcript_lineage_survives_retries_and_overrides_role_in_tab_name() {
+        let state = crate::test_support::temp_dir("paired-lineage");
+        let child =
+            SessionLineageRecord::delegated("team-reviewer", None, "implementer", None, None);
+        let tab = child.agent_id.as_deref().unwrap();
+        let engine = MorpheusEngine::open(&state, "host", tab).unwrap();
+        child.record_child(&engine, "implementer").unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            tab,
+            PreviewRole::User,
+            None,
+            &"long conversation ".repeat(1000),
+        )
+        .unwrap();
+        child.record_child(&engine, "implementer").unwrap();
+        let path = morpheus_transcript_path(&state, "host", tab);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        std::fs::write(state.join(format!("logs/host-{tab}.jsonl")), "{}\n").unwrap();
+        let rows = discover_resumable_sessions_in(&state, "host", &state);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].lineage.as_deref(), Some(&child));
+        assert!(rows[0].is_child);
+        assert!(ParsedSessionQuery::parse("role:implementer").matches_filters(&rows[0]));
+        assert!(!ParsedSessionQuery::parse("role:reviewer").matches_filters(&rows[0]));
+        assert_eq!(
+            extract_morpheus_transcript_replay(&path)
+                .unwrap()
+                .total_messages,
+            1
+        );
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn invalid_or_absent_lineage_does_not_hide_primary_sessions() {
+        let state = crate::test_support::temp_dir("invalid-lineage");
+        std::fs::create_dir_all(state.join("transcripts")).unwrap();
+        for (tab, header) in [
+            ("missing", ""),
+            (
+                "broken",
+                r#"{"kind":"session_lineage","parent_conversation_id":"#,
+            ),
+            (
+                "empty",
+                r#"{"kind":"session_lineage","parent_conversation_id":" ","role":"reviewer"}"#,
+            ),
+            (
+                "wrong",
+                r#"{"kind":"session_lineage","parent_conversation_id":42}"#,
+            ),
+        ] {
+            std::fs::write(
+                morpheus_transcript_path(&state, "host", tab),
+                format!("{header}\n{{\"role\":\"user\",\"text\":\"ordinary prompt\"}}\n"),
+            )
+            .unwrap();
+            assert_eq!(inherited_session_root(&state, "host", tab), None);
+        }
+        let rows = discover_resumable_sessions_in(&state, "host", &state);
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            assert!(!row.is_child && row.lineage.is_none(), "{row:?}");
+            assert_eq!(row.title, "ordinary prompt");
+            assert_eq!(row.turns, 1);
+        }
+        let _ = std::fs::remove_dir_all(state);
+    }
 
     #[test]
     fn indexes_visual_transcripts_and_classifies_children() {
@@ -3045,6 +4102,8 @@ mod tests {
         assert_eq!(agy_sessions.len(), 1, "decoys are not discovered");
         let agy = agy_sessions[0];
         assert_eq!(agy.id, conversation);
+        assert_eq!(agy.acp_session_id("agy", None), Some(conversation));
+        assert_eq!(agy.acp_session_id("reasonix", None), None);
         assert_eq!(agy.source_label, conversation);
         assert_eq!(agy.full_label(), format!("agy/{conversation}"));
         assert_eq!(agy.path, transcript);
@@ -3947,5 +5006,52 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delegated_tab_names_require_a_parent_and_role_suffix() {
+        for label in [
+            "main-reviewer",
+            "main-implementer-1",
+            "plan-s2-verifier",
+            "main-implementer-02",
+            "main-verifier-s1",
+            "main-implementer-step1",
+            "old-primary-implementer-00",
+        ] {
+            assert!(is_delegated_tab_name(label), "{label} is delegated");
+        }
+        for label in [
+            "reviewer-notes",
+            "verifier-ui-design",
+            "reviewer",
+            "implementer",
+            "verifier",
+            "main",
+            "reviewer-dashboard",
+            "user-verifier-ui",
+            "main-reviewer-notes",
+        ] {
+            assert!(!is_delegated_tab_name(label), "{label} is user-owned");
+        }
+    }
+
+    #[test]
+    fn delegated_preamble_requires_turn_start_framing() {
+        for text in [
+            "[MORPHEUS IMPLEMENTER] do the task",
+            "You are a subagent. Read the plan.",
+            "  you are the delegated worker: fix it",
+            "Delegated worker task: verify the slice",
+        ] {
+            assert!(is_delegated_preamble(text), "{text:?} is a preamble");
+        }
+        for text in [
+            "what does 'you are a subagent' mean?",
+            "please explain 'you are a delegated worker'",
+            "I said you are a subagent earlier",
+        ] {
+            assert!(!is_delegated_preamble(text), "{text:?} is a quote");
+        }
     }
 }

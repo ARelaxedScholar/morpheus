@@ -58,6 +58,266 @@ fn open_resume(tui: &mut PtySession) {
 }
 
 #[test]
+fn resume_finds_mid_conversation_terms_and_badges_sub_sessions_when_revealed() {
+    let ws = TestWorkspace::new("sessions-search");
+    ws.init();
+    let state = state_dir(&ws);
+    let host = "testhost";
+
+    // The target conversation is old, so it is off the first page by default
+    // and can only appear because content search found a mid-conversation term.
+    write_session(&state, host, "harbour-log", "opening the harbour ledger", 1);
+    let target = state
+        .join("transcripts")
+        .join(format!("{host}-harbour-log.jsonl"));
+    let rows = [
+        serde_json::json!({"role": "user", "text": "opening the harbour ledger"}),
+        serde_json::json!({
+            "role": "assistant",
+            "text": "the manifest mentions the cobalt lantern"
+        }),
+        serde_json::json!({"role": "user", "text": "confirm before shipping"}),
+        serde_json::json!({
+            "role": "assistant",
+            "text": "He said \"ship it\"\nand then closed the ledger."
+        }),
+    ];
+    let text = rows
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&target, text).expect("target transcript");
+    let target_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(target_time)
+        .unwrap();
+
+    // Many newer primary and delegated sessions would push the target away (or
+    // crowd it out entirely) if recency alone decided the listing.
+    for index in 0..30u64 {
+        write_session(
+            &state,
+            host,
+            &format!("noise-{index:02}"),
+            &format!("NOISE-PRIMARY-{index:02} unrelated topic"),
+            10 + index,
+        );
+        write_session(
+            &state,
+            host,
+            &format!("noise-{index:02}-implementer"),
+            &format!("CHILD-ONLY-{index:02} cobalt lantern delegated task"),
+            100 + index,
+        );
+    }
+
+    // A foreign harness session whose escaped assistant text carries a term
+    // that is not in the opening prompt.
+    let claude = ws
+        .home
+        .join(".claude")
+        .join("projects")
+        .join("project")
+        .join("claude-abc.jsonl");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    let claude_rows = [
+        r#"{"type":"user","message":{"role":"user","content":"foreign opening prompt"}}"#
+            .to_string(),
+        format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":{}}}}}",
+            serde_json::to_string("FOREIGN-COBALT-LANTERN and he wrote \"ship it\" in the margin")
+                .unwrap()
+        ),
+    ];
+    std::fs::write(&claude, claude_rows.join("\n") + "\n").expect("claude fixture");
+    let foreign_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_500);
+    std::fs::File::options()
+        .write(true)
+        .open(&claude)
+        .unwrap()
+        .set_modified(foreign_time)
+        .unwrap();
+
+    let mut tui = ws.spawn_pane_with_env(
+        &[
+            "--role",
+            "free",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "ollama",
+        ],
+        40,
+        140,
+        &[("HOSTNAME", host.to_string())],
+    );
+    tui.wait_for_text("Ctrl+C quit", START);
+    open_resume(&mut tui);
+    tui.wait_for_text("◆ resume", Duration::from_secs(20));
+
+    // Default: primaries only, no sub-session badge, no delegated row.
+    tui.wait_for_text("NOISE-PRIMARY-29", Duration::from_secs(20));
+    assert!(
+        !tui.screen_contains("CHILD-ONLY-"),
+        "delegated sub-sessions crowded the default listing\n{}",
+        tui.dump()
+    );
+    assert!(
+        !tui.screen_contains("[sub]"),
+        "sub-session badge leaked into the default listing\n{}",
+        tui.dump()
+    );
+
+    // Multi-word term spoken mid-conversation (assistant turn) finds the old
+    // primary even though its title never mentions it.
+    tui.write_text("cobalt lantern").expect("type query");
+    tui.wait_for_text("harbour-log", Duration::from_secs(20));
+    assert!(
+        !tui.screen_contains("CHILD-ONLY-"),
+        "a hidden child matched and displaced the primary\n{}",
+        tui.dump()
+    );
+    for _ in 0.."cobalt lantern".chars().count() {
+        tui.write_bytes(b"\x7f").expect("backspace");
+    }
+
+    // JSON-escaped assistant text: the raw row contains `\"ship it\"`, while
+    // the query is the decoded `"ship it"`.
+    tui.write_text("\"ship it\"").expect("type escaped query");
+    tui.wait_for_text("harbour-log", Duration::from_secs(20));
+    for _ in 0.."\"ship it\"".chars().count() {
+        tui.write_bytes(b"\x7f").expect("backspace");
+    }
+
+    // Foreign harness assistant text is searched too.
+    tui.write_text("foreign-cobalt")
+        .expect("type foreign query");
+    tui.wait_for_text("claude/claude-abc", Duration::from_secs(20));
+    for _ in 0.."foreign-cobalt".chars().count() {
+        tui.write_bytes(b"\x7f").expect("backspace");
+    }
+
+    // Ctrl+T reveals sub-sessions, each visibly badged and sorted after the
+    // primaries. Search for a delegated row while revealed.
+    tui.write_bytes(b"\x14").expect("reveal sub-sessions");
+    tui.wait_for_text("NOISE-PRIMARY-29", Duration::from_secs(10));
+    assert!(
+        !tui.screen_contains("CHILD-ONLY-"),
+        "revealed sub-sessions displaced primary conversations\n{}",
+        tui.dump()
+    );
+    tui.write_text("CHILD-ONLY-29").expect("type child query");
+    tui.wait_for_text("CHILD-ONLY-29", Duration::from_secs(20));
+    assert!(
+        tui.screen_contains("[sub]"),
+        "revealed sub-sessions must carry a distinct badge\n{}",
+        tui.dump()
+    );
+
+    tui.escape().expect("close picker");
+    tui.wait_for_text("Ctrl+C quit", Duration::from_secs(5));
+    tui.write_text("/quit").expect("type quit");
+    tui.enter().expect("enter");
+    let code = tui
+        .wait_for_exit(Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("TUI did not exit\n{}", tui.dump()));
+    assert_eq!(code, 0, "clean exit\n{}", tui.dump());
+}
+
+#[test]
+fn resume_keeps_role_prefixed_user_tabs_primary_and_hides_delegated_suffixes() {
+    let ws = TestWorkspace::new("sessions-role-tabs");
+    ws.init();
+    let state = state_dir(&ws);
+    let host = "testhost";
+
+    // User-owned tabs begin with a role word; delegated tabs end with one.
+    write_session(&state, host, "main", "MAIN-PRIMARY parent conversation", 1);
+    write_session(
+        &state,
+        host,
+        "reviewer-notes",
+        "NOTES-PRIMARY reviewer checklist",
+        2,
+    );
+    write_session(
+        &state,
+        host,
+        "verifier-ui-design",
+        "UI-PRIMARY verify the design tokens",
+        3,
+    );
+    // Newer delegated children must never appear in the default listing.
+    write_session(
+        &state,
+        host,
+        "main-reviewer",
+        "REVIEWER-CHILD delegated review",
+        100,
+    );
+    write_session(
+        &state,
+        host,
+        "main-implementer-1",
+        "IMPLEMENTER-CHILD delegated implementation",
+        101,
+    );
+
+    let mut tui = ws.spawn_pane_with_env(
+        &[
+            "--role",
+            "free",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "ollama",
+        ],
+        40,
+        140,
+        &[("HOSTNAME", host.to_string())],
+    );
+    tui.wait_for_text("Ctrl+C quit", START);
+    open_resume(&mut tui);
+    tui.wait_for_text("◆ resume", Duration::from_secs(20));
+
+    tui.wait_for_text("NOTES-PRIMARY", Duration::from_secs(20));
+    tui.wait_for_text("UI-PRIMARY", Duration::from_secs(20));
+    assert!(
+        !tui.screen_contains("REVIEWER-CHILD") && !tui.screen_contains("IMPLEMENTER-CHILD"),
+        "delegated role-suffix tabs leaked into the default listing\n{}",
+        tui.dump()
+    );
+    assert!(
+        !tui.screen_contains("[sub]"),
+        "no sub-session badge belongs in the default listing\n{}",
+        tui.dump()
+    );
+
+    // The role-prefixed primary is still searchable by default.
+    tui.write_text("reviewer checklist").expect("type query");
+    tui.wait_for_text("NOTES-PRIMARY", Duration::from_secs(20));
+    assert!(
+        !tui.screen_contains("REVIEWER-CHILD"),
+        "a hidden delegated child displaced the primary\n{}",
+        tui.dump()
+    );
+
+    tui.escape().expect("close picker");
+    tui.wait_for_text("Ctrl+C quit", Duration::from_secs(5));
+    tui.write_text("/quit").expect("type quit");
+    tui.enter().expect("enter");
+    let code = tui
+        .wait_for_exit(Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("TUI did not exit\n{}", tui.dump()));
+    assert_eq!(code, 0, "clean exit\n{}", tui.dump());
+}
+
+#[test]
 fn thousands_of_conversations_keep_children_out_of_the_default_listing() {
     let ws = TestWorkspace::new("sessions-scale");
     ws.init();
@@ -120,7 +380,9 @@ fn thousands_of_conversations_keep_children_out_of_the_default_listing() {
         tui.dump()
     );
 
-    // Typing a child title reaches the child and remains responsive.
+    // Sub-sessions are hidden by default even for an explicit query. The
+    // footer advertises Ctrl+T; reveal them, then the delegated row is found.
+    tui.write_bytes(b"\x14").expect("reveal sub-sessions");
     let typed_at = Instant::now();
     for ch in "child-only-042".chars() {
         tui.write_text(&ch.to_string()).expect("type query");
@@ -130,6 +392,24 @@ fn thousands_of_conversations_keep_children_out_of_the_default_listing() {
     assert!(
         search_time < Duration::from_secs(5),
         "content search took {search_time:?}"
+    );
+    assert!(
+        tui.screen_contains("[sub]"),
+        "a revealed sub-session must be visibly badged\n{}",
+        tui.dump()
+    );
+
+    // Hiding them again removes the child without clearing the query.
+    tui.write_bytes(b"\x14").expect("hide sub-sessions");
+    let hide_at = Instant::now();
+    tui.wait_until(Duration::from_secs(10), |screen| {
+        !screen.contains("CHILD-ONLY-042")
+    })
+    .unwrap_or_else(|| panic!("child stayed visible after hiding subs\n{}", tui.dump()));
+    assert!(
+        hide_at.elapsed() < Duration::from_secs(5),
+        "hide toggle took {:?}",
+        hide_at.elapsed()
     );
 
     // Clearing the query returns to the primary-only listing.
@@ -157,4 +437,87 @@ fn thousands_of_conversations_keep_children_out_of_the_default_listing() {
         .wait_for_exit(Duration::from_secs(20))
         .unwrap_or_else(|| panic!("TUI did not exit\n{}", tui.dump()));
     assert_eq!(code, 0, "clean exit\n{}", tui.dump());
+}
+
+#[test]
+fn session_search_reports_effective_child_filter_even_when_no_rows_match() {
+    let ws = TestWorkspace::new("child-filter-json");
+    ws.init();
+    write_session(&state_dir(&ws), "testhost", "main-reviewer", "lantern", 1);
+    let search = |query: &str| {
+        let output = ws
+            .command()
+            .env("HOSTNAME", "testhost")
+            .args(["--json", "sessions", "search", query])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        support::json_stdout(&output)
+    };
+    let included = search("agents:true role:reviewer");
+    assert_eq!(included["include_children"], true);
+    assert_eq!(included["sessions"][0]["id"], "main-reviewer");
+    assert_eq!(
+        search("agents:true role:implementer")["include_children"],
+        true
+    );
+    let hidden = search("agents:false role:reviewer");
+    assert_eq!(hidden["include_children"], false);
+    assert_eq!(hidden["total"], 0);
+}
+
+#[test]
+fn enter_resumes_the_displayed_row_after_structured_filters() {
+    resume_filtered_reviewer(false);
+}
+
+#[test]
+fn click_resumes_the_displayed_row_after_structured_filters() {
+    resume_filtered_reviewer(true);
+}
+
+fn resume_filtered_reviewer(by_mouse: bool) {
+    let ws = TestWorkspace::new("resume-filter-selection");
+    ws.init();
+    let state = state_dir(&ws);
+    write_session(&state, "testhost", "main", "primary conversation", 2);
+    write_session(
+        &state,
+        "testhost",
+        "main-reviewer",
+        "review of the lantern",
+        1,
+    );
+    let mut tui = ws.spawn_pane(
+        &[
+            "--role",
+            "free",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "ollama",
+        ],
+        40,
+        140,
+    );
+    tui.wait_for_text("Ctrl+C quit", START);
+    open_resume(&mut tui);
+    tui.wait_for_text("primary conversation", START);
+    tui.write_text("agents:true role:reviewer").unwrap();
+    tui.wait_for_text("[sub] morpheus/main-reviewer", START);
+    if by_mouse {
+        let row = tui
+            .screen_text()
+            .lines()
+            .position(|line| line.contains("[sub] morpheus/main-reviewer"))
+            .unwrap()
+            + 1;
+        tui.write_text(&format!("\x1b[<0;50;{row}M\x1b[<0;50;{row}m"))
+            .unwrap();
+    } else {
+        tui.enter().unwrap();
+    }
+    tui.wait_for_text("resumed morpheus/main-reviewer", Duration::from_secs(5));
+    tui.ctrl('d').unwrap();
+    assert_eq!(tui.wait_for_exit(START), Some(0));
 }

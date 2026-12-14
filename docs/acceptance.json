@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-12",
+  "updated": "2026-12-13",
   "states": [
     "todo",
     "investigating",
@@ -40,9 +40,19 @@
       "status": "verified_fixture",
       "live": false,
       "tests": [
-        "tests/conversation.rs::a_conversation_survives_exit_and_is_found_by_its_content"
+        "tests/conversation.rs::a_conversation_survives_exit_and_is_found_by_its_content",
+        "tests/resume_handoff.rs::restart_delivers_the_full_four_message_handoff_on_the_next_prompt",
+        "tests/acp_resume.rs::restart_loads_the_id_saved_by_a_completed_acp_turn",
+        "tests/acp_resume.rs::picker_loads_the_native_id_and_sends_only_new_prompts",
+        "tests/acp_resume.rs::tab_picker_holds_an_early_prompt_until_load_is_confirmed",
+        "tests/acp_resume.rs::unsupported_or_failed_load_hands_off_once_into_a_fresh_session",
+        "tests/acp_resume.rs::a_legacy_tab_without_an_id_uses_handoff_without_trying_its_tab_name"
       ],
-      "limitations": "Same profile store and tab; cross-profile resume is not claimed."
+      "runtime_tests": [
+        "morpheus-runtime/src/acp.rs::acp_resume_only_attaches_on_a_confirmed_load",
+        "morpheus-runtime/src/sessions.rs::acp_resume_ids_are_bound_to_the_last_reply_and_matching_harness"
+      ],
+      "limitations": "Tab restart uses the same profile store. Native ACP reload requires a matching harness, a saved id and a server that accepts session/load. The fallback uses a sealed handoff. Live vendor verification is pending."
     },
     {
       "id": "CAP-04",
@@ -53,9 +63,15 @@
         "tests/conversation.rs::a_conversation_survives_exit_and_is_found_by_its_content",
         "tests/session_discovery.rs::thousands_of_conversations_keep_children_out_of_the_default_listing",
         "tests/fault_matrix.rs::content_search_spans_the_whole_large_session_and_excerpt_keeps_the_latest_message",
-        "tests/fault_matrix.rs::result_limits_apply_after_filtering_and_incomplete_searches_say_so"
+        "tests/fault_matrix.rs::result_limits_apply_after_filtering_and_incomplete_searches_say_so",
+        "tests/session_discovery.rs::resume_finds_mid_conversation_terms_and_badges_sub_sessions_when_revealed",
+        "tests/resume_handoff.rs::resume_of_a_foreign_session_delivers_all_four_turns_across_harnesses"
       ],
-      "limitations": "Deep search streams the whole session body with caller cancellation and fixed-size chunks; there is no per-file byte ceiling. A limited or unreadable walk reports `complete:false` plus a stop reason instead of claiming completeness. Excerpts are bounded display text, not a ranked full-text index, but they retain the newest turn (ending included when that turn exceeds the excerpt budget)."
+      "limitations": "Deep search streams the whole session body with caller cancellation and fixed-size chunks; there is no per-file byte ceiling. A limited or unreadable walk reports `complete:false` plus a stop reason instead of claiming completeness. Excerpts are bounded display text, not a ranked full-text index, but they retain the newest turn (ending included when that turn exceeds the excerpt budget).",
+      "runtime_tests": [
+        "morpheus-runtime/tests/session_resume.rs::search_finds_recent_conversations_by_any_user_or_assistant_terms",
+        "morpheus-runtime/src/sessions.rs::session_date_filters_reject_overflow_and_impossible_dates_without_losing_text"
+      ]
     },
     {
       "id": "CAP-05",
@@ -65,13 +81,19 @@
       "tests": [
         "tests/session_discovery.rs::thousands_of_conversations_keep_children_out_of_the_default_listing",
         "tests/fault_matrix.rs::ten_thousand_newer_sidechains_never_hide_the_oldest_primary_session",
-        "tests/fault_matrix.rs::result_limits_apply_after_filtering_and_incomplete_searches_say_so"
+        "tests/fault_matrix.rs::result_limits_apply_after_filtering_and_incomplete_searches_say_so",
+        "tests/session_discovery.rs::resume_finds_mid_conversation_terms_and_badges_sub_sessions_when_revealed",
+        "tests/session_discovery.rs::enter_resumes_the_displayed_row_after_structured_filters",
+        "tests/session_discovery.rs::click_resumes_the_displayed_row_after_structured_filters",
+        "tests/session_discovery.rs::session_search_reports_effective_child_filter_even_when_no_rows_match"
       ],
       "runtime_tests": [
         "morpheus-runtime/src/sessions.rs::thousands_of_primaries_and_hundreds_of_children_stay_separated_and_searchable",
-        "morpheus-runtime/src/sessions.rs::exact_resolution_and_search_ignore_recency_and_report_limits"
+        "morpheus-runtime/src/sessions.rs::exact_resolution_and_search_ignore_recency_and_report_limits",
+        "morpheus-runtime/tests/session_resume.rs::children_stay_out_of_the_default_search_and_recent_activity_sorts_first",
+        "morpheus-runtime/tests/session_resume.rs::transcript_only_tab_is_discoverable_and_short_conversation_round_trips_verbatim"
       ],
-      "limitations": "Legacy children are classified by tab-name heuristic; explicit lineage metadata is used when present. Child filtering happens before the result limit, including a path/name fast path that avoids opening known sidechains."
+      "limitations": "Children are hidden by default in `/resume` (Ctrl+T reveals them with a `[sub]` badge and primaries first). Legacy children are classified by path/tab-name heuristics and delegated-role preambles; explicit lineage metadata is used when present. Child filtering happens before the result limit, including a path/name fast path that avoids opening known sidechains."
     },
     {
       "id": "CAP-06",
@@ -195,9 +217,16 @@
       "live": false,
       "tests": [
         "tests/perf.rs::lightspeed_report",
-        "tests/perf_release.rs::release_metrics"
+        "tests/perf_release.rs::release_metrics",
+        "tests/perf_release.rs::worker_and_harness_switch",
+        "tests/perf_release.rs::primary_session_body_search"
       ],
-      "limitations": "Ignored by default; run explicitly against a release binary."
+      "runtime_tests": [
+        "morpheus-runtime/src/builtin_loop.rs::builtin_hot_path_report",
+        "morpheus-runtime/src/builtin_loop.rs::read_batch_keeps_errors_in_place_across_chunk_boundaries",
+        "morpheus-runtime/src/tools.rs::only_small_granted_regular_reads_without_filters_can_run_inline"
+      ],
+      "limitations": "Timing reports run explicitly in release mode. Local provider fixtures and a small Git repository isolate the terminal path. The idle CPU sample covers 1.5 seconds on Linux."
     },
     {
       "id": "CAP-17",

@@ -75,9 +75,9 @@ fn deep_checks_probe_versions_and_the_full_chain() {
         "#!/bin/sh\n[ \"$1\" = \"--version\" ] && { echo 'fake-claude 1.0.0'; exit 0; }\nexit 0\n";
     write_executable(&ws.bin, "claude", script);
 
-    let mut command = ws.command();
-    ws.with_bin_on_path(&mut command);
-    let output = command
+    let output = ws
+        .command()
+        .env("PATH", &ws.bin)
         .args(["--json", "doctor", "--deep"])
         .output()
         .expect("spawn doctor");

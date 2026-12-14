@@ -3,8 +3,9 @@
 //! narrows inputs, calls the runtime, and renders the unified chrome.
 
 use crate::cli::{
-    CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd, McpAddArgs, McpCmd, ModelsCmd, PlanCmd,
-    ProfilesCmd, PromoteArgs, RunArgs, SecretsCmd, SwapArgs, UnlearnArgs, UpdateArgs, VerifyCmd,
+    ArtifactsCmd, CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd, McpAddArgs, McpCmd,
+    ModelsCmd, PlanCmd, ProfilesCmd, PromoteArgs, RunArgs, RunsCmd, SecretsCmd, SwapArgs, TasksCmd,
+    UnlearnArgs, UpdateArgs, VerifyCmd,
 };
 use crate::pane;
 use crate::plan_turn::{
@@ -192,6 +193,9 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Trust { path, revoke, list }) => cmd_trust(app, path, revoke, list),
         Some(Command::Run(args)) => cmd_run(app, args),
         Some(Command::Plan { action }) => cmd_plan(app, action),
+        Some(Command::Runs { action }) => cmd_runs(app, action),
+        Some(Command::Tasks { action }) => cmd_tasks(app, action),
+        Some(Command::Artifacts { action }) => cmd_artifacts(app, action),
         Some(Command::Swap(args)) => cmd_swap(app, args),
         Some(Command::Verify { action }) => cmd_verify(app, action),
         Some(Command::Learn(args)) => cmd_learn(app, args),
@@ -1868,6 +1872,14 @@ impl RunSpec {
 
 fn cmd_run(app: &App, args: RunArgs) -> Result<i32, CliError> {
     let engine = app.engine()?;
+    if let Some(raw) = &args.session_lineage {
+        if !args.dry_run && std::env::var("MORPHEUS_DISPATCH_DEPTH").as_deref() == Ok("1") {
+            if let Ok(lineage) = serde_json::from_str::<morpheus_runtime::SessionLineageRecord>(raw)
+            {
+                lineage.record_child(&engine, &args.role)?;
+            }
+        }
+    }
     execute_run(app, &engine, &RunSpec::from_args(args))
 }
 
@@ -1939,6 +1951,426 @@ fn cmd_plan(app: &App, action: Option<PlanCmd>) -> Result<i32, CliError> {
             Ok(0)
         }
         PlanCmd::Resume { id } => cmd_plan_resume(app, &engine, id.as_deref()),
+    }
+}
+
+fn cmd_runs(app: &App, action: Option<RunsCmd>) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    match action.unwrap_or(RunsCmd::List) {
+        RunsCmd::List => {
+            let runs = PlanJournal::list(engine.state_dir())?;
+            if app.json {
+                app.emit(
+                    "",
+                    json!({
+                        "version": "morpheus-runs/v1",
+                        "status": "ok",
+                        "runs": runs,
+                    }),
+                );
+            } else if runs.is_empty() {
+                println!("no durable runs");
+            } else {
+                for run in runs {
+                    println!(
+                        "{}  {:<11} {}/{} steps  {} attempt(s)  {}",
+                        run.id,
+                        run.status.label(),
+                        run.completed,
+                        run.steps,
+                        run.attempts,
+                        run.goal.lines().next().unwrap_or("")
+                    );
+                }
+            }
+            Ok(0)
+        }
+        RunsCmd::Inspect { id } => {
+            let journal = PlanJournal::load(engine.state_dir(), &id)?;
+            let run = journal.snapshot();
+            if app.json {
+                app.emit(
+                    "",
+                    json!({
+                        "version": "morpheus-run-inspect/v1",
+                        "status": "ok",
+                        "run": run,
+                    }),
+                );
+            } else {
+                println!("run       {}", run.id);
+                println!("status    {}", run.status.label());
+                println!("workspace {}", run.workspace);
+                println!("goal      {}", run.plan.goal);
+                for step in &run.steps {
+                    println!(
+                        "- {:<12} {:<12} {:<10} {} attempt(s)",
+                        step.id,
+                        step.role,
+                        step.status,
+                        step.attempts.len()
+                    );
+                }
+            }
+            Ok(0)
+        }
+        RunsCmd::Resume { id } => cmd_plan_resume(app, &engine, id.as_deref()),
+    }
+}
+
+/// Resolve a task reference (`<run_id>:<step_id>` or `<step_id>` + optional `--run`)
+/// against durable plan journals under `state_dir`.
+fn resolve_task_journal(
+    state_dir: &Path,
+    raw_id: &str,
+    explicit_run: Option<&str>,
+) -> Result<(PlanJournal, String), CliError> {
+    if let Some((run_id, step_id)) = raw_id.split_once(':') {
+        let journal = PlanJournal::load(state_dir, run_id)?;
+        let snap = journal.snapshot();
+        if !snap.plan.steps.iter().any(|s| s.id == step_id) {
+            return Err(CliError::Message(format!(
+                "task {step_id:?} not found in run {run_id}"
+            )));
+        }
+        return Ok((journal, step_id.to_string()));
+    }
+    if let Some(run_id) = explicit_run {
+        let journal = PlanJournal::load(state_dir, run_id)?;
+        let snap = journal.snapshot();
+        if !snap.plan.steps.iter().any(|s| s.id == raw_id) {
+            return Err(CliError::Message(format!(
+                "task {raw_id:?} not found in run {run_id}"
+            )));
+        }
+        return Ok((journal, raw_id.to_string()));
+    }
+    let runs = PlanJournal::list(state_dir)?;
+    let mut matches = Vec::new();
+    for summary in runs {
+        if let Ok(journal) = PlanJournal::load(state_dir, &summary.id) {
+            if journal
+                .snapshot()
+                .plan
+                .steps
+                .iter()
+                .any(|step| step.id == raw_id)
+            {
+                matches.push(journal);
+            }
+        }
+    }
+    match matches.len() {
+        0 => Err(CliError::Message(format!(
+            "task {raw_id:?} not found in any durable run"
+        ))),
+        1 => Ok((matches.into_iter().next().expect("one"), raw_id.to_string())),
+        count => Err(CliError::Message(format!(
+            "task {raw_id:?} matches {count} runs; qualify as <run_id>:{raw_id} or pass --run <run_id>"
+        ))),
+    }
+}
+
+fn cmd_tasks(app: &App, action: Option<TasksCmd>) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    match action.unwrap_or(TasksCmd::List { run: None }) {
+        TasksCmd::List { run } => {
+            let journals: Vec<PlanJournal> = if let Some(ref run_id) = run {
+                vec![PlanJournal::load(engine.state_dir(), run_id)?]
+            } else {
+                PlanJournal::list(engine.state_dir())?
+                    .into_iter()
+                    .filter_map(|summary| PlanJournal::load(engine.state_dir(), &summary.id).ok())
+                    .collect()
+            };
+            let mut tasks = Vec::new();
+            for journal in journals {
+                let snap = journal.snapshot();
+                for step in &snap.plan.steps {
+                    let run_step = snap.step(&step.id);
+                    let status = run_step
+                        .map(|s| s.status.as_str())
+                        .unwrap_or("pending")
+                        .to_string();
+                    let attempts = run_step.map(|s| s.attempts.len()).unwrap_or(0);
+                    let last = run_step.and_then(|s| s.attempts.last());
+                    tasks.push(json!({
+                        "id": format!("{}:{}", snap.id, step.id),
+                        "run_id": snap.id,
+                        "step_id": step.id,
+                        "role": step.role,
+                        "status": status,
+                        "read_only": step.read_only,
+                        "depends_on": step.depends_on,
+                        "attempts": attempts,
+                        "last_duration_ms": last.map(|a| a.duration_ms),
+                        "last_is_error": last.map(|a| a.is_error),
+                    }));
+                }
+            }
+            if app.json {
+                app.emit(
+                    "",
+                    json!({
+                        "version": "morpheus-tasks/v1",
+                        "status": "ok",
+                        "tasks": tasks,
+                    }),
+                );
+            } else if tasks.is_empty() {
+                println!("no tasks recorded");
+            } else {
+                for task in &tasks {
+                    println!(
+                        "{}  {:<12} {:<10} {} attempt(s)",
+                        task["id"].as_str().unwrap_or(""),
+                        task["role"].as_str().unwrap_or(""),
+                        task["status"].as_str().unwrap_or(""),
+                        task["attempts"].as_u64().unwrap_or(0),
+                    );
+                }
+            }
+            Ok(0)
+        }
+        TasksCmd::Inspect { id, run } => {
+            let (journal, step_id) = resolve_task_journal(engine.state_dir(), &id, run.as_deref())?;
+            let snap = journal.snapshot();
+            let def = snap
+                .plan
+                .steps
+                .iter()
+                .find(|s| s.id == step_id)
+                .expect("resolved step");
+            let state = snap.step(&step_id).cloned();
+            let completed = snap.completed_outcome(&step_id);
+            if app.json {
+                app.emit(
+                    "",
+                    json!({
+                        "version": "morpheus-task-inspect/v1",
+                        "status": "ok",
+                        "id": format!("{}:{}", snap.id, step_id),
+                        "run_id": snap.id,
+                        "run_status": snap.status.label(),
+                        "step": def,
+                        "state": state,
+                        "completed_outcome": completed,
+                    }),
+                );
+            } else {
+                println!("task   {}:{}", snap.id, step_id);
+                println!("role   {}", def.role);
+                println!(
+                    "status {}",
+                    state
+                        .as_ref()
+                        .map(|s| s.status.as_str())
+                        .unwrap_or("pending")
+                );
+                if !def.depends_on.is_empty() {
+                    println!("deps   {}", def.depends_on.join(", "));
+                }
+                println!("prompt {}", def.task);
+                if let Some(ref st) = state {
+                    println!("attempts {}", st.attempts.len());
+                }
+            }
+            Ok(0)
+        }
+        TasksCmd::Retry { id, run } => {
+            let (journal, step_id) = resolve_task_journal(engine.state_dir(), &id, run.as_deref())?;
+            let run_id = journal.run_id();
+            let _reset = journal.reset_step_for_retry(&step_id)?;
+            cmd_plan_resume(app, &engine, Some(&run_id))
+        }
+    }
+}
+
+fn cmd_artifacts(app: &App, action: Option<ArtifactsCmd>) -> Result<i32, CliError> {
+    let engine = app.engine()?;
+    match action.unwrap_or(ArtifactsCmd::List { kind: None }) {
+        ArtifactsCmd::List { kind } => {
+            let kind_filter = kind.as_deref().map(str::to_ascii_lowercase);
+            let want = |k: &str| kind_filter.as_deref().is_none_or(|f| f == k);
+            let mut items: Vec<Value> = Vec::new();
+
+            if want("handle") {
+                let dir = engine.memory().handles_dir();
+                if dir.is_dir() {
+                    let mut blobs = Vec::new();
+                    for entry in std::fs::read_dir(&dir)? {
+                        let path = entry?.path();
+                        if path.extension().and_then(|e| e.to_str()) != Some("blob") {
+                            continue;
+                        }
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            blobs.push((format!("sha256:{stem}"), bytes, path));
+                        }
+                    }
+                    blobs.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (handle, bytes, path) in blobs {
+                        items.push(json!({
+                            "id": handle,
+                            "kind": "handle",
+                            "bytes": bytes,
+                            "preview": preview_blob(&path),
+                        }));
+                    }
+                }
+            }
+
+            if want("mark") {
+                if let Ok(rows) = engine.ledger().rows() {
+                    for row in rows {
+                        if let Some(mark) = row.mark {
+                            items.push(json!({
+                                "id": row.row_sha256,
+                                "kind": "mark",
+                                "task_id": mark.task_id,
+                                "artifact_ref": mark.artifact_ref,
+                                "artifact_sha256": mark.artifact_sha256,
+                                "verifier": mark.verifier,
+                                "mark_state": mark.mark_state,
+                                "claim": mark.claim,
+                            }));
+                        }
+                    }
+                }
+            }
+
+            if want("step_output") {
+                if let Ok(runs) = PlanJournal::list(engine.state_dir()) {
+                    for summary in runs {
+                        if let Ok(journal) = PlanJournal::load(engine.state_dir(), &summary.id) {
+                            let snap = journal.snapshot();
+                            for done in &snap.completed_steps {
+                                items.push(json!({
+                                    "id": format!("{}:{}", snap.id, done.id),
+                                    "kind": "step_output",
+                                    "run_id": snap.id,
+                                    "step_id": done.id,
+                                    "role": done.role,
+                                    "status": done.status,
+                                    "bytes": done.output.len(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if app.json {
+                app.emit(
+                    "",
+                    json!({
+                        "version": "morpheus-artifacts/v1",
+                        "status": "ok",
+                        "artifacts": items,
+                    }),
+                );
+            } else if items.is_empty() {
+                println!("no artifacts stored");
+            } else {
+                for item in &items {
+                    println!(
+                        "{:<12}  {}",
+                        item["kind"].as_str().unwrap_or(""),
+                        item["id"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            Ok(0)
+        }
+        ArtifactsCmd::Inspect { id } => {
+            // 1. Receipt handle (`sha256:...`).
+            if id.starts_with("sha256:") {
+                if let Ok(bytes) = engine.memory().read_handle(&id) {
+                    let content = String::from_utf8_lossy(&bytes).into_owned();
+                    if app.json {
+                        app.emit(
+                            "",
+                            json!({
+                                "version": "morpheus-artifact-inspect/v1",
+                                "status": "ok",
+                                "id": id,
+                                "kind": "handle",
+                                "bytes": bytes.len(),
+                                "content": content,
+                            }),
+                        );
+                    } else {
+                        print!("{content}");
+                    }
+                    return Ok(0);
+                }
+            }
+            // 2. Plan step output (`<run_id>:<step_id>`).
+            if let Some((run_id, step_id)) = id.split_once(':') {
+                if let Ok(journal) = PlanJournal::load(engine.state_dir(), run_id) {
+                    let snap = journal.snapshot();
+                    if let Some(done) = snap.completed_outcome(step_id) {
+                        if app.json {
+                            app.emit(
+                                "",
+                                json!({
+                                    "version": "morpheus-artifact-inspect/v1",
+                                    "status": "ok",
+                                    "id": id,
+                                    "kind": "step_output",
+                                    "run_id": run_id,
+                                    "step_id": step_id,
+                                    "role": done.role,
+                                    "step_status": done.status,
+                                    "bytes": done.output.len(),
+                                    "content": done.output,
+                                }),
+                            );
+                        } else {
+                            println!("{}", done.output);
+                        }
+                        return Ok(0);
+                    }
+                }
+            }
+            // 3. Verified Mark by ledger row hash, artifact hash, or task id.
+            if let Ok(rows) = engine.ledger().rows() {
+                if let Some(row) = rows.into_iter().find(|r| {
+                    r.mark.is_some()
+                        && (r.row_sha256 == id
+                            || r.mark
+                                .as_ref()
+                                .is_some_and(|m| m.artifact_sha256 == id || m.task_id == id))
+                }) {
+                    let mark = row.mark.expect("checked");
+                    if app.json {
+                        app.emit(
+                            "",
+                            json!({
+                                "version": "morpheus-artifact-inspect/v1",
+                                "status": "ok",
+                                "id": row.row_sha256,
+                                "kind": "mark",
+                                "task_id": mark.task_id,
+                                "artifact_ref": mark.artifact_ref,
+                                "artifact_sha256": mark.artifact_sha256,
+                                "verifier": mark.verifier,
+                                "mark_state": mark.mark_state,
+                                "claim": mark.claim,
+                            }),
+                        );
+                    } else {
+                        println!("mark     {}", row.row_sha256);
+                        println!("task     {}", mark.task_id);
+                        println!("artifact {} ({})", mark.artifact_ref, mark.artifact_sha256);
+                        println!("verifier {}", mark.verifier);
+                        println!("claim    {}", mark.claim);
+                    }
+                    return Ok(0);
+                }
+            }
+            Err(CliError::Message(format!("artifact {id:?} not found")))
+        }
     }
 }
 
@@ -2658,8 +3090,11 @@ fn run_builtin(
     let mut request = BuiltinLoopRequest::new(profile, builtin_ctx, grant, spec.prompt.clone())
         .with_read_only(spec.read_only);
     if !spec.read_only {
-        request =
-            request.with_dispatch(Some(dispatch_config_for(engine, &app.tab, ctx.permission)));
+        request = request.with_dispatch(Some(dispatch_config_for(
+            engine,
+            engine.tab(),
+            ctx.permission,
+        )));
     }
     if let Some(max_tokens) = spec.max_output_tokens {
         request = request.with_max_output_tokens(max_tokens);
@@ -3331,11 +3766,21 @@ fn emit_native_turn(
                 serde_json::to_string_pretty(&value)?,
                 Some(json!({"enforced": true, "accepted": true})),
             ),
-            Err(error) => {
+            Err(error) if exit_ok => {
                 if error.refusal_reason().is_some() {
                     return refuse_run(app, engine, ctx, error);
                 }
                 return Err(error.into());
+            }
+            Err(_) => {
+                // A crashed harness is a transport failure, not a malformed
+                // verdict. Refusing its empty/partial stdout as a barricade
+                // artifact would mask the real error and invite a pointless
+                // verdict repair.
+                (
+                    theme::normalize_harness_output(&ctx.harness, &result.stdout),
+                    None,
+                )
             }
         }
     } else {
@@ -3447,7 +3892,7 @@ fn run_plan_live(
     allowed_tools: &[String],
     spec: &RunSpec,
 ) -> Result<i32, CliError> {
-    let config = plan_dispatch_config_for(engine, &app.tab, ctx.permission);
+    let config = plan_dispatch_config_for(engine, engine.tab(), ctx.permission);
     let preamble = orchestrator_preamble(
         "orchestrator",
         &ctx.harness,
@@ -5180,7 +5625,7 @@ struct HarnessStatus {
 
 fn cmd_sessions(app: &App, action: Option<crate::cli::SessionsCmd>) -> Result<i32, CliError> {
     use crate::cli::SessionsCmd;
-    let host = crate::host_name();
+    let host = crate::sanitize_segment(&crate::host_name(), "local");
     let (_, state_dir) = crate::tui::resolve_cli_profile_state_dir(&app.dir);
 
     match action {
@@ -5211,12 +5656,30 @@ fn session_json(session: &morpheus_runtime::ResumableSession) -> Value {
         "label": session.full_label(),
         "source": session.source.prefix(),
         "is_child": session.is_child,
+        "lineage": session.lineage,
         "title": session.title,
         "excerpt": session.excerpt,
         "turns": session.turns,
         "updated_unix_ms": session.updated_unix_ms,
         "path": display_path(&session.path),
     })
+}
+
+pub(crate) fn lineage_label(lineage: &morpheus_runtime::SessionLineageRecord) -> String {
+    let mut label = lineage.role.as_deref().unwrap_or("agent").to_owned();
+    for (key, value) in [
+        ("step", &lineage.task_id),
+        ("parent", &lineage.parent_conversation_id),
+        ("root", &lineage.root_conversation_id),
+        ("run", &lineage.run_id),
+    ] {
+        if let Some(value) = value {
+            let _ = write!(label, " · {key} {value}");
+        }
+    }
+    // Step ids and imported transcript metadata may contain control characters.
+    label.retain(|c| !c.is_control());
+    label
 }
 
 fn cmd_sessions_search(
@@ -5244,7 +5707,7 @@ fn cmd_sessions_search(
         let payload = json!({
             "schema": "morpheus-sessions/v1",
             "total": items.len(),
-            "include_children": include_children,
+            "include_children": report.include_children,
             "scanned": report.scanned,
             "complete": report.complete(),
             "truncated": !report.complete(),
@@ -5270,6 +5733,9 @@ fn cmd_sessions_search(
             session.turns,
             session.title
         );
+        if let Some(lineage) = session.lineage.as_deref() {
+            println!("  {}", lineage_label(lineage));
+        }
     }
     if let Some(reason) = report.stop_reason() {
         println!(
@@ -5334,6 +5800,9 @@ fn cmd_sessions_inspect(
         preview.total_messages,
         if preview.truncated { ", truncated" } else { "" }
     );
+    if let Some(lineage) = chosen.lineage.as_deref() {
+        println!("{}", lineage_label(lineage));
+    }
     for msg in &preview.messages {
         let role = match msg.role {
             morpheus_runtime::PreviewRole::User => "user",
