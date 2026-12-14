@@ -2060,13 +2060,15 @@ fn resolve_task_journal(
             }
         }
     }
-    match matches.len() {
-        0 => Err(CliError::Message(format!(
+    let mut iter = matches.into_iter();
+    match (iter.next(), iter.len()) {
+        (None, _) => Err(CliError::Message(format!(
             "task {raw_id:?} not found in any durable run"
         ))),
-        1 => Ok((matches.into_iter().next().expect("one"), raw_id.to_string())),
-        count => Err(CliError::Message(format!(
-            "task {raw_id:?} matches {count} runs; qualify as <run_id>:{raw_id} or pass --run <run_id>"
+        (Some(journal), 0) => Ok((journal, raw_id.to_string())),
+        (Some(_), rest) => Err(CliError::Message(format!(
+            "task {raw_id:?} matches {} runs; qualify as <run_id>:{raw_id} or pass --run <run_id>",
+            rest + 1
         ))),
     }
 }
@@ -2140,7 +2142,9 @@ fn cmd_tasks(app: &App, action: Option<TasksCmd>) -> Result<i32, CliError> {
                 .steps
                 .iter()
                 .find(|s| s.id == step_id)
-                .expect("resolved step");
+                .ok_or_else(|| {
+                    CliError::Message(format!("step {step_id:?} not found in run {}", snap.id))
+                })?;
             let state = snap.step(&step_id).cloned();
             let completed = snap.completed_outcome(&step_id);
             if app.json {
@@ -2335,21 +2339,22 @@ fn cmd_artifacts(app: &App, action: Option<ArtifactsCmd>) -> Result<i32, CliErro
             }
             // 3. Verified Mark by ledger row hash, artifact hash, or task id.
             if let Ok(rows) = engine.ledger().rows() {
-                if let Some(row) = rows.into_iter().find(|r| {
-                    r.mark.is_some()
-                        && (r.row_sha256 == id
-                            || r.mark
-                                .as_ref()
-                                .is_some_and(|m| m.artifact_sha256 == id || m.task_id == id))
+                if let Some((row_sha256, mark)) = rows.into_iter().find_map(|r| {
+                    let row_sha256 = r.row_sha256;
+                    let mark = r.mark?;
+                    if row_sha256 == id || mark.artifact_sha256 == id || mark.task_id == id {
+                        Some((row_sha256, mark))
+                    } else {
+                        None
+                    }
                 }) {
-                    let mark = row.mark.expect("checked");
                     if app.json {
                         app.emit(
                             "",
                             json!({
                                 "version": "morpheus-artifact-inspect/v1",
                                 "status": "ok",
-                                "id": row.row_sha256,
+                                "id": row_sha256,
                                 "kind": "mark",
                                 "task_id": mark.task_id,
                                 "artifact_ref": mark.artifact_ref,
@@ -2360,7 +2365,7 @@ fn cmd_artifacts(app: &App, action: Option<ArtifactsCmd>) -> Result<i32, CliErro
                             }),
                         );
                     } else {
-                        println!("mark     {}", row.row_sha256);
+                        println!("mark     {row_sha256}");
                         println!("task     {}", mark.task_id);
                         println!("artifact {} ({})", mark.artifact_ref, mark.artifact_sha256);
                         println!("verifier {}", mark.verifier);
@@ -3407,6 +3412,20 @@ impl EventSink for BuiltinCliSink<'_> {
                     theme.dim(morpheus_runtime::ledger::refusal_reason_str(*reason)),
                     theme.dim(detail),
                 );
+            }
+            BuiltinEvent::Steered {
+                preempted_stream,
+                skipped_tools,
+                ..
+            } => {
+                let detail = if *preempted_stream {
+                    "pivoted mid-stream".to_string()
+                } else if *skipped_tools > 0 {
+                    format!("skipped {skipped_tools} queued tool(s)")
+                } else {
+                    "applied before next step".to_string()
+                };
+                println!("  {} {}", theme.amber("steered"), theme.dim(detail));
             }
         }
     }

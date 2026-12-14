@@ -130,6 +130,13 @@ pub enum BuiltinEvent {
         reason: RefusalReason,
         detail: String,
     },
+    /// An operator steer was applied in-place, optionally preempting an active
+    /// assistant stream or skipping remaining unexecuted tools in the batch.
+    Steered {
+        turn: u64,
+        preempted_stream: bool,
+        skipped_tools: usize,
+    },
 }
 
 /// A sink for live loop events. Implementations must not panic.
@@ -940,6 +947,16 @@ impl<'a> LoopState<'a> {
         })
     }
 
+    /// True when at least one non-blank operator steer is waiting in the
+    /// mailbox. Used to preempt an active SSE stream or remaining tools in a
+    /// batch without waiting for the whole step to finish.
+    fn has_steers(&self) -> bool {
+        self.steer.as_ref().is_some_and(|mailbox| {
+            let pending = mailbox.lock().unwrap_or_else(|poison| poison.into_inner());
+            pending.iter().any(|text| !text.trim().is_empty())
+        })
+    }
+
     /// Take every message the operator steered in since the last boundary.
     /// A poisoned lock is recovered, not swallowed: the messages are still
     /// there and dropping them would lose operator intent.
@@ -1177,16 +1194,58 @@ pub fn run_builtin_loop(
             remaining_fuel: state.remaining_fuel,
         });
 
-        let response = provider.complete_streaming_cancellable(
+        let mut streamed_partial = String::new();
+        let stream_result = provider.complete_streaming_until(
             &plan.request,
-            state.cancel.as_deref(),
+            &|| is_cancelled(state.cancel.as_ref()) || state.has_steers(),
             &mut |delta| {
+                streamed_partial.push_str(delta);
                 sink.emit(&BuiltinEvent::AssistantDelta {
                     turn,
                     text: delta.to_string(),
                 });
             },
-        )?;
+        );
+        let response = match stream_result {
+            Ok(response) => response,
+            Err(RuntimeError::Cancelled) if !is_cancelled(state.cancel.as_ref()) => {
+                let steered = state.take_steers();
+                if steered.is_empty() {
+                    return Err(RuntimeError::Cancelled);
+                }
+                if !state.delivered {
+                    state
+                        .engine
+                        .memory()
+                        .commit_delivery(&state.pending_delivery);
+                    state.delivered = true;
+                }
+                drop(plan);
+                let partial_stub = if streamed_partial.trim().is_empty() {
+                    "[interrupted by user before visible output]".to_string()
+                } else {
+                    format!("{streamed_partial}\n\n[interrupted by user]")
+                };
+                Arc::make_mut(&mut state.messages).push(Message::assistant_text(partial_stub));
+                state.push_steered(steered);
+                sink.emit(&BuiltinEvent::Steered {
+                    turn,
+                    preempted_stream: true,
+                    skipped_tools: 0,
+                });
+                crate::diagnostics::record(
+                    crate::diagnostics::DiagnosticEventKind::Phase,
+                    Some("builtin"),
+                    format!(
+                        "turn {turn} preempted mid-stream for steer (partial_bytes={})",
+                        streamed_partial.len()
+                    ),
+                );
+                consecutive_truncations = 0;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if is_cancelled(state.cancel.as_ref()) {
             return Err(RuntimeError::Cancelled);
         }
@@ -1299,7 +1358,13 @@ pub fn run_builtin_loop(
                     response.text.as_str()
                 };
                 Arc::make_mut(&mut state.messages).push(Message::assistant_text(assistant_stub));
-                state.push_steered(steered);
+                if state.push_steered(steered) {
+                    sink.emit(&BuiltinEvent::Steered {
+                        turn,
+                        preempted_stream: false,
+                        skipped_tools: 0,
+                    });
+                }
                 consecutive_truncations = 0;
                 continue;
             }
@@ -1353,9 +1418,36 @@ pub fn run_builtin_loop(
         let mut tool_images: Vec<ImagePart> = Vec::new();
         let calls = &response.tool_calls;
         let mut idx = 0usize;
+        let mut skipped_tools = 0usize;
         while idx < calls.len() {
             if is_cancelled(state.cancel.as_ref()) {
                 return Err(RuntimeError::Cancelled);
+            }
+            if state.has_steers() {
+                // Preempt remaining unexecuted tool calls in this turn so the
+                // operator's redirect lands immediately without waiting for the
+                // rest of the batch. Every tool_call still receives a
+                // schema-valid tool_result stub so provider pairing holds.
+                for call in &calls[idx..] {
+                    skipped_tools += 1;
+                    let stub = format!("skipped: user steered mid-turn before `{}` ran", call.name);
+                    sink.emit(&BuiltinEvent::ToolResult {
+                        turn,
+                        call_id: call.id.clone(),
+                        tool: call.name.clone(),
+                        bytes: stub.len(),
+                        is_error: true,
+                        elided: None,
+                        preview: preview_text(&stub),
+                    });
+                    crate::diagnostics::record(
+                        crate::diagnostics::DiagnosticEventKind::ToolResult,
+                        Some("builtin"),
+                        format!("turn {turn} tool {} skipped_for_steer", call.name),
+                    );
+                    results.push(ContentBlock::tool_result(call.id.clone(), stub, true));
+                }
+                break;
             }
             let run_end = if state.executor.is_parallel_safe(&calls[idx]) {
                 let mut end = idx + 1;
@@ -1423,7 +1515,13 @@ pub fn run_builtin_loop(
         // Injecting mid-batch would break the protocol rule that an assistant
         // turn with `tool_calls` is followed immediately by its results.
         let steered = state.take_steers();
-        state.push_steered(steered);
+        if state.push_steered(steered) {
+            sink.emit(&BuiltinEvent::Steered {
+                turn,
+                preempted_stream: false,
+                skipped_tools,
+            });
+        }
     }
 }
 
@@ -1521,8 +1619,11 @@ fn run_in_process_dispatch(
     let root = inherited_session_root(parent_engine.state_dir(), parent_engine.host(), parent_tab);
     let lineage =
         SessionLineageRecord::delegated(parent_tab, root.as_deref(), role_name, None, None);
-    let child_engine =
-        parent_engine.fork_tab(lineage.agent_id.as_deref().expect("delegated tab"))?;
+    let agent_id = lineage
+        .agent_id
+        .as_deref()
+        .ok_or_else(|| RuntimeError::Integrity("delegated lineage missing agent_id".into()))?;
+    let child_engine = parent_engine.fork_tab(agent_id)?;
     lineage.record_child(&child_engine, role_name)?;
     let child_profile = child_engine.profile(role_name)?.clone();
     let provider_name = target
@@ -2949,6 +3050,399 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                 "{freehand:?} mode dropped the card: {system}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn steer_preempts_active_stream_and_preserves_prefix() {
+        use crate::providers::{Provider, ProviderRequest, ProviderResponse};
+        use std::sync::atomic::AtomicU64;
+
+        fn msg_text(m: &Message) -> String {
+            m.content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        }
+
+        struct ChunkedProvider {
+            requests: Mutex<Vec<ProviderRequest>>,
+            chunks_sent_turn1: AtomicU64,
+        }
+        impl Provider for ChunkedProvider {
+            fn name(&self) -> &str {
+                "chunked"
+            }
+            fn complete(&self, _request: &ProviderRequest) -> Result<ProviderResponse> {
+                unreachable!("builtin loop uses streaming")
+            }
+            fn complete_streaming_until(
+                &self,
+                request: &ProviderRequest,
+                should_stop: &dyn Fn() -> bool,
+                on_delta: &mut dyn FnMut(&str),
+            ) -> Result<ProviderResponse> {
+                let call_idx = {
+                    let mut reqs = self.requests.lock().unwrap();
+                    reqs.push(request.clone());
+                    reqs.len()
+                };
+                if call_idx == 1 {
+                    for chunk in ["Working on parser...", " still going", " never seen"] {
+                        if should_stop() {
+                            return Err(RuntimeError::Cancelled);
+                        }
+                        self.chunks_sent_turn1.fetch_add(1, Ordering::SeqCst);
+                        on_delta(chunk);
+                        if should_stop() {
+                            return Err(RuntimeError::Cancelled);
+                        }
+                    }
+                    Ok(ProviderResponse::final_text(
+                        "Working on parser... still going never seen",
+                        10,
+                        5,
+                    ))
+                } else {
+                    on_delta("Switched to lexer.");
+                    Ok(ProviderResponse::final_text("Switched to lexer.", 12, 4))
+                }
+            }
+        }
+
+        struct SteerOnFirstDelta {
+            mailbox: SteerMailbox,
+            steered: bool,
+            events: Vec<BuiltinEvent>,
+        }
+        impl EventSink for SteerOnFirstDelta {
+            fn emit(&mut self, event: &BuiltinEvent) {
+                self.events.push(event.clone());
+                if !self.steered && matches!(event, BuiltinEvent::AssistantDelta { .. }) {
+                    self.steered = true;
+                    self.mailbox
+                        .lock()
+                        .unwrap()
+                        .push("switch to the lexer instead".into());
+                }
+            }
+        }
+
+        let dir = crate::test_support::temp_dir("builtin-steer-stream");
+        let engine = MorpheusEngine::open(&dir, "test-host", "steer-stream").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine
+            .context_for_role("req_steer_stream", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        let mailbox: SteerMailbox = Arc::new(Mutex::new(Vec::new()));
+        let provider = ChunkedProvider {
+            requests: Mutex::new(Vec::new()),
+            chunks_sent_turn1: AtomicU64::new(0),
+        };
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "refactor the parser")
+            .with_steer(Arc::clone(&mailbox));
+        let mut sink = SteerOnFirstDelta {
+            mailbox,
+            steered: false,
+            events: Vec::new(),
+        };
+
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(run.final_text, "Switched to lexer.");
+        assert_eq!(
+            provider.chunks_sent_turn1.load(Ordering::SeqCst),
+            1,
+            "stream must abort immediately after first delta once steer arrives"
+        );
+        assert!(
+            sink.events.iter().any(|e| matches!(
+                e,
+                BuiltinEvent::Steered {
+                    preempted_stream: true,
+                    skipped_tools: 0,
+                    ..
+                }
+            )),
+            "expected Steered(preempted_stream=true), got {:?}",
+            sink.events
+        );
+
+        let reqs = provider.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0].system, reqs[1].system,
+            "system prompt prefix must stay identical for KV-cache hits"
+        );
+        assert_eq!(
+            reqs[0].messages[0], reqs[1].messages[0],
+            "initial user message prefix must stay identical for KV-cache hits"
+        );
+        assert_eq!(reqs[1].messages.len(), 3);
+        assert_eq!(reqs[1].messages[1].role, MessageRole::Assistant);
+        assert!(
+            msg_text(&reqs[1].messages[1]).contains("Working on parser..."),
+            "partial assistant output must be preserved: {:?}",
+            reqs[1].messages[1]
+        );
+        assert!(
+            msg_text(&reqs[1].messages[1]).contains("[interrupted by user]"),
+            "partial assistant output must mark interruption"
+        );
+        assert_eq!(reqs[1].messages[2].role, MessageRole::User);
+        assert_eq!(
+            msg_text(&reqs[1].messages[2]),
+            "switch to the lexer instead"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn steer_preempts_remaining_tools_in_batch_with_valid_stubs() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use serde_json::json;
+
+        struct SteerAfterFirstTool {
+            mailbox: SteerMailbox,
+            steered: bool,
+            events: Vec<BuiltinEvent>,
+        }
+        impl EventSink for SteerAfterFirstTool {
+            fn emit(&mut self, event: &BuiltinEvent) {
+                self.events.push(event.clone());
+                if !self.steered && matches!(event, BuiltinEvent::ToolResult { .. }) {
+                    self.steered = true;
+                    self.mailbox
+                        .lock()
+                        .unwrap()
+                        .push("do not write second.txt".into());
+                }
+            }
+        }
+
+        let dir = crate::test_support::temp_dir("builtin-steer-tools");
+        let engine = MorpheusEngine::open(&dir, "test-host", "steer-tools").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine
+            .context_for_role("req_steer_tools", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse::tool_use(
+                    "writing both files",
+                    vec![
+                        ToolCall::new(
+                            "w1",
+                            "write",
+                            json!({"path": "first.txt", "content": "one"}),
+                        ),
+                        ToolCall::new(
+                            "w2",
+                            "write",
+                            json!({"path": "second.txt", "content": "two"}),
+                        ),
+                    ],
+                    10,
+                    5,
+                ),
+                ProviderResponse::final_text("stopped after first.txt", 12, 4),
+            ],
+        );
+
+        let mailbox: SteerMailbox = Arc::new(Mutex::new(Vec::new()));
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "write two files")
+            .with_steer(Arc::clone(&mailbox));
+        let mut sink = SteerAfterFirstTool {
+            mailbox,
+            steered: false,
+            events: Vec::new(),
+        };
+
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(run.final_text, "stopped after first.txt");
+        assert!(dir.join("first.txt").is_file(), "first tool must have run");
+        assert!(
+            !dir.join("second.txt").exists(),
+            "second tool must be skipped once steer arrived"
+        );
+        assert!(sink.events.iter().any(|e| matches!(
+            e,
+            BuiltinEvent::Steered {
+                preempted_stream: false,
+                skipped_tools: 1,
+                ..
+            }
+        )));
+
+        // Verify Anthropic/OpenAI/Gemini protocol invariant: every tool_call id
+        // has a matching tool_result block before the steered user message.
+        let second_req = &provider.requests()[1];
+        let tool_msg = second_req
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::Tool)
+            .expect("tool result message");
+        let ids: Vec<&str> = tool_msg
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["w1", "w2"]);
+        assert_eq!(
+            second_req.messages.last().map(|m| m.role),
+            Some(MessageRole::User)
+        );
+        let last_text: String = second_req
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(last_text, "do not write second.txt");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn steer_mid_stream_pivot_over_real_http_sse() {
+        use crate::providers::{HttpProvider, ProviderConfig, ProviderKind};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicU64;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_stream_chunks_written = Arc::new(AtomicU64::new(0));
+        let chunks_counter = Arc::clone(&first_stream_chunks_written);
+
+        let server = std::thread::spawn(move || {
+            for req_idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.flush();
+                if req_idx == 0 {
+                    // Stream 40 chunks spaced 5ms apart (200ms total if uninterrupted).
+                    for i in 0..40 {
+                        let chunk = format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"tok{i} \"}}}}]}}\n\n"
+                        );
+                        if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                            break;
+                        }
+                        chunks_counter.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let _ = stream.write_all(b"data: [DONE]\n\n");
+                } else {
+                    let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"pivoted-ok\"}}]}\n\ndata: [DONE]\n\n";
+                    let _ = stream.write_all(chunk.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        struct TimingSteerSink {
+            mailbox: SteerMailbox,
+            steered_at: Option<Instant>,
+            first_redirected_delta_ms: Option<f64>,
+            saw_steer_event: bool,
+        }
+        impl EventSink for TimingSteerSink {
+            fn emit(&mut self, event: &BuiltinEvent) {
+                match event {
+                    BuiltinEvent::AssistantDelta { text, .. } => {
+                        if self.steered_at.is_none() && text.contains("tok0") {
+                            self.steered_at = Some(Instant::now());
+                            self.mailbox.lock().unwrap().push("pivot now".into());
+                        } else if self.saw_steer_event
+                            && self.first_redirected_delta_ms.is_none()
+                            && text.contains("pivoted-ok")
+                        {
+                            self.first_redirected_delta_ms = self
+                                .steered_at
+                                .map(|t| t.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                    BuiltinEvent::Steered {
+                        preempted_stream: true,
+                        ..
+                    } => {
+                        self.saw_steer_event = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let dir = crate::test_support::temp_dir("builtin-steer-http-sse");
+        let engine = MorpheusEngine::open(&dir, "test-host", "steer-sse").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine
+            .context_for_role("req_steer_sse", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        let provider = HttpProvider::new(ProviderConfig {
+            name: "local-sse".into(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: format!("http://{addr}/v1"),
+            api_key_env: "MORPHEUS_TEST_KEY".into(),
+            key_optional: true,
+        })
+        .unwrap();
+        let mailbox: SteerMailbox = Arc::new(Mutex::new(Vec::new()));
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "stream slowly")
+            .with_steer(Arc::clone(&mailbox));
+        let mut sink = TimingSteerSink {
+            mailbox,
+            steered_at: None,
+            first_redirected_delta_ms: None,
+            saw_steer_event: false,
+        };
+
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        let _ = server.join();
+        assert_eq!(run.final_text, "pivoted-ok");
+        assert!(sink.saw_steer_event, "must emit Steered(preempted_stream=true)");
+        let pivot_ms = sink
+            .first_redirected_delta_ms
+            .expect("must observe redirected delta");
+        eprintln!(
+            "[steer_mid_stream_pivot_over_real_http_sse] pivot_to_first_redirected_delta_ms={pivot_ms:.2}, chunks_written_before_abort={}",
+            first_stream_chunks_written.load(Ordering::SeqCst)
+        );
+        assert!(
+            first_stream_chunks_written.load(Ordering::SeqCst) < 10,
+            "must abort long stream early instead of waiting for all 40 chunks"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

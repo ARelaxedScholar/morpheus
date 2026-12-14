@@ -8,6 +8,7 @@ use crate::error::{Result, RuntimeError};
 use crate::hash::sha256_hex;
 use morpheus_core::MarkState;
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 /// Character budget for the verbatim turns that travel on the wire with a
 /// handoff. Turns older than the budget are not dropped: they fold into the
@@ -75,10 +76,24 @@ pub struct HandoffPacket {
     /// stored it. This is a real `read_handle` target, unlike the packet hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packet_receipt: Option<String>,
+    /// Directory holding persisted `<sha256>.blob` receipt files, when
+    /// sealed through a `MorpheusEngine` / `MemoryStore`. Used so external
+    /// harnesses receive real readable file paths instead of `read_handle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles_dir: Option<String>,
     pub source_harness: String,
     pub target_harness: String,
     pub created_at_unix_ms: u64,
     pub packet_sha256: String,
+}
+
+/// True when `target` refers to Morpheus's built-in loop (the only target that
+/// exposes the internal `read_handle` tool).
+pub fn is_builtin_loop_target(target: &str) -> bool {
+    matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "morpheus" | "builtin"
+    )
 }
 
 /// Ledger-safe string form of a Mark state.
@@ -105,6 +120,7 @@ impl HandoffPacket {
             recent_messages: Vec::new(),
             earlier_messages: Vec::new(),
             packet_receipt: None,
+            handles_dir: None,
             source_harness: source_harness.into(),
             target_harness: target_harness.into(),
             created_at_unix_ms: crate::now_unix_ms(),
@@ -153,6 +169,24 @@ impl HandoffPacket {
     pub fn set_packet_receipt(&mut self, handle: impl Into<String>) {
         self.packet_receipt = Some(handle.into());
         self.seal();
+    }
+
+    /// Record the directory holding `<sha256>.blob` receipt files and reseal
+    /// the packet over it.
+    pub fn set_handles_dir(&mut self, dir: impl AsRef<Path>) {
+        self.handles_dir = Some(dir.as_ref().display().to_string());
+        self.seal();
+    }
+
+    /// Resolve a `sha256:` handle to its persisted `<sha256>.blob` path when
+    /// `handles_dir` is set and non-empty.
+    pub fn receipt_blob_path(&self, handle: &str) -> Option<PathBuf> {
+        let dir = self.handles_dir.as_deref()?;
+        if dir.trim().is_empty() {
+            return None;
+        }
+        let hex = crate::hash::parse_handle(handle)?.to_ascii_lowercase();
+        Some(PathBuf::from(dir).join(format!("{hex}.blob")))
     }
 
     /// The plain-text document persisted as `packet_receipt`: everything the
@@ -240,11 +274,24 @@ impl HandoffPacket {
                 self.earlier_messages.len()
             ));
         }
+        let builtin_target = is_builtin_loop_target(&self.target_harness);
         match self.packet_receipt.as_deref() {
-            Some(handle) => {
+            Some(handle) if builtin_target => {
                 out.push_str(&format!(
                     "- packet reference: {handle} (retrieve with read_handle)\n"
                 ));
+            }
+            Some(handle) => {
+                if let Some(path) = self.receipt_blob_path(handle) {
+                    out.push_str(&format!(
+                        "- packet reference: {handle} (read file {} or run `morpheus handles get {handle}`)\n",
+                        path.display()
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "- packet reference: {handle} (retrieve via `morpheus handles get {handle}`)\n"
+                    ));
+                }
             }
             None => {
                 out.push_str(&format!(
@@ -256,10 +303,24 @@ impl HandoffPacket {
         out.push_str(&format!("- latest mark: {}\n", self.latest_mark_state));
         if self.memory_and_artifact_handles.is_empty() {
             out.push_str("- handles: none\n");
-        } else {
+        } else if builtin_target {
             out.push_str("- handles (retrieve with read_handle):\n");
             for handle in &self.memory_and_artifact_handles {
                 out.push_str(&format!("  - {handle}\n"));
+            }
+        } else {
+            out.push_str("- handles (read file path or run `morpheus handles get <handle>`):\n");
+            for handle in &self.memory_and_artifact_handles {
+                if let Some(path) = self.receipt_blob_path(handle) {
+                    out.push_str(&format!(
+                        "  - {handle} (file: {}, or `morpheus handles get {handle}`)\n",
+                        path.display()
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  - {handle} (retrieve via `morpheus handles get {handle}`)\n"
+                    ));
+                }
             }
         }
         let intent = self.verbatim_user_intent_and_rules.trim();
@@ -390,7 +451,8 @@ mod tests {
         assert!(block.contains("The last 7 messages are reproduced verbatim"));
         assert!(block.contains("ASSISTANT:\nmessage 2"));
         assert!(block.contains(&format!("packet sha256:{}", packet.packet_sha256)));
-        assert!(block.contains("read_handle"));
+        assert!(!block.contains("read_handle"));
+        assert!(block.contains("morpheus handles get sha256:ab"));
         assert!(block.contains("Earlier verbatim user intent and rules"));
 
         // A persisted reference is advertised by its real receipt handle.
@@ -400,12 +462,141 @@ mod tests {
             .verify()
             .expect("receipt handle is covered by the seal");
         let block = packet.render_prompt_block(None);
-        assert!(block.contains("packet reference: sha256:feed (retrieve with read_handle)"));
+        assert!(
+            block.contains("packet reference: sha256:feed (retrieve via `morpheus handles get sha256:feed`)")
+        );
+        assert!(!block.contains("read_handle"));
         assert!(!block.contains("the reference document was not persisted"));
+
+        // When target_harness is the built-in loop, read_handle remains enabled.
+        let mut builtin_packet = HandoffPacket::new(
+            "Implement the phase and never edit morpheus-core.",
+            vec!["sha256:ab".into()],
+            MarkState::Pending,
+            "pi",
+            "morpheus",
+        );
+        builtin_packet.set_packet_receipt("sha256:feed");
+        let builtin_block = builtin_packet.render_prompt_block(None);
+        assert!(builtin_block.contains("packet reference: sha256:feed (retrieve with read_handle)"));
+        assert!(builtin_block.contains("- handles (retrieve with read_handle):"));
 
         let long = HandoffMessage::new("user", "x".repeat(HANDOFF_MAX_MESSAGE_CHARS + 256));
         assert!(long.text.chars().count() <= HANDOFF_MAX_MESSAGE_CHARS);
         assert!(long.text.contains('…'));
+    }
+
+    #[test]
+    fn builtin_target_classification_and_external_contract() {
+        assert!(is_builtin_loop_target("morpheus"));
+        assert!(is_builtin_loop_target("  MORPHEUS "));
+        assert!(is_builtin_loop_target("builtin"));
+        assert!(is_builtin_loop_target("Builtin"));
+        for external in [
+            "opencode",
+            "agy",
+            "claude",
+            "codex",
+            "pi",
+            "reasonix",
+            "custom-agent",
+            "",
+        ] {
+            assert!(
+                !is_builtin_loop_target(external),
+                "{external:?} must not be classified as built-in"
+            );
+        }
+
+        let receipt_hex = "a".repeat(64);
+        let receipt_handle = format!("sha256:{receipt_hex}");
+        let artifact_hex = "b".repeat(64);
+        let artifact_handle = format!("sha256:{artifact_hex}");
+
+        for target in ["opencode", "agy", "claude", "codex", "pi", "reasonix", "custom"] {
+            let mut packet = HandoffPacket::new(
+                "Keep external handoffs self-sufficient.",
+                vec![artifact_handle.clone()],
+                MarkState::Marked,
+                "morpheus",
+                target,
+            );
+            packet.set_packet_receipt(receipt_handle.clone());
+            packet.set_handles_dir("/tmp/morpheus-state/handles");
+            packet.verify().expect("set_handles_dir reseals packet");
+
+            let block = packet.render_prompt_block(None);
+            assert!(
+                !block.contains("read_handle"),
+                "{target} must never receive read_handle:\n{block}"
+            );
+            assert!(
+                block.contains(&format!(
+                    "/tmp/morpheus-state/handles/{receipt_hex}.blob"
+                )),
+                "{target} missing receipt blob path:\n{block}"
+            );
+            assert!(
+                block.contains(&format!(
+                    "/tmp/morpheus-state/handles/{artifact_hex}.blob"
+                )),
+                "{target} missing artifact blob path:\n{block}"
+            );
+            assert!(
+                block.contains(&format!("morpheus handles get {receipt_handle}")),
+                "{target} missing CLI command for receipt:\n{block}"
+            );
+            assert!(
+                block.contains(&format!("morpheus handles get {artifact_handle}")),
+                "{target} missing CLI command for artifact:\n{block}"
+            );
+        }
+
+        for target in ["morpheus", "builtin"] {
+            let mut packet = HandoffPacket::new(
+                "Keep built-in handoffs using read_handle.",
+                vec![artifact_handle.clone()],
+                MarkState::Marked,
+                "claude",
+                target,
+            );
+            packet.set_packet_receipt(receipt_handle.clone());
+            packet.set_handles_dir("/tmp/morpheus-state/handles");
+            packet.verify().unwrap();
+            let block = packet.render_prompt_block(None);
+            assert!(block.contains("retrieve with read_handle"));
+        }
+    }
+
+    #[test]
+    fn handles_dir_guards_and_backward_compat_serialization() {
+        let mut packet = HandoffPacket::new(
+            "intent",
+            Vec::new(),
+            MarkState::Pending,
+            "pi",
+            "claude",
+        );
+        let json = packet.to_json().unwrap();
+        assert!(
+            !json.contains("handles_dir"),
+            "None handles_dir is omitted for wire compat: {json}"
+        );
+
+        let valid_handle = format!("sha256:{}", "c".repeat(64));
+        assert!(packet.receipt_blob_path(&valid_handle).is_none());
+
+        packet.set_handles_dir("   ");
+        assert!(packet.receipt_blob_path(&valid_handle).is_none());
+
+        packet.set_handles_dir("/var/tmp/handles");
+        packet.verify().unwrap();
+        assert_eq!(
+            packet.receipt_blob_path(&valid_handle),
+            Some(PathBuf::from(format!("/var/tmp/handles/{}.blob", "c".repeat(64))))
+        );
+        assert!(packet.receipt_blob_path("sha256:short").is_none());
+        assert!(packet.receipt_blob_path("not-a-handle").is_none());
     }
 
     #[test]

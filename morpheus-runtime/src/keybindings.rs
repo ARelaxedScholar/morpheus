@@ -326,7 +326,9 @@ pub fn parse_chord(raw: &str) -> std::result::Result<Chord, String> {
     if parts.iter().any(|part| part.is_empty()) {
         return Err(format!("invalid chord {raw:?}"));
     }
-    let (key_part, modifiers) = parts.split_last().expect("non-empty split");
+    let Some((key_part, modifiers)) = parts.split_last() else {
+        return Err("empty key".into());
+    };
     let mut chord = Chord {
         key: normalize_key(key_part)?,
         ctrl: false,
@@ -648,6 +650,23 @@ mod tests {
             let _ = parse_chord(&raw);
             let _ = parse_when(&raw);
         }
+    }
+
+    #[test]
+    fn parse_chord_rejects_empty_and_malformed_inputs() {
+        for bad in ["", "   ", "+", "ctrl+", "+a", "ctrl++a", "unknown+a"] {
+            assert!(
+                parse_chord(bad).is_err(),
+                "expected parse_chord({bad:?}) to fail"
+            );
+        }
+        let plus = parse_chord("ctrl++").unwrap_or_else(|_| {
+            // Note: "ctrl++" has trailing empty segment after '+', so it's rejected;
+            // explicit "ctrl+plus" parses as '+'.
+            parse_chord("ctrl+plus").unwrap()
+        });
+        assert!(plus.ctrl);
+        assert_eq!(plus.key, "+");
     }
 
     #[test]

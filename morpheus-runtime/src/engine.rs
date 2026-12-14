@@ -858,13 +858,15 @@ impl MorpheusEngine {
         source_harness: impl Into<String>,
         target_harness: impl Into<String>,
     ) -> HandoffPacket {
-        HandoffPacket::new(
+        let mut packet = HandoffPacket::new(
             verbatim_user_intent_and_rules,
             memory_and_artifact_handles,
             latest_mark_state,
             source_harness,
             target_harness,
-        )
+        );
+        packet.set_handles_dir(self.memory().handles_dir());
+        packet
     }
 
     /// Seal a handoff packet that also carries the conversation, so the target
@@ -880,20 +882,29 @@ impl MorpheusEngine {
         target_harness: impl Into<String>,
         messages: Vec<HandoffMessage>,
     ) -> HandoffPacket {
-        HandoffPacket::new(
+        let mut packet = HandoffPacket::new(
             verbatim_user_intent_and_rules,
             memory_and_artifact_handles,
             latest_mark_state,
             source_harness,
             target_harness,
         )
-        .with_conversation(messages)
+        .with_conversation(messages);
+        packet.set_handles_dir(self.memory().handles_dir());
+        packet
     }
 
     /// Persist the packet's reference document as a receipt and record the
     /// resolvable handle on the packet. The reference document is a plain-text
     /// copy of what the receiving agent may want to retrieve later.
     pub fn seal_handoff_reference(&self, packet: &mut HandoffPacket) -> Result<()> {
+        if packet
+            .handles_dir
+            .as_deref()
+            .is_none_or(|dir| dir.trim().is_empty())
+        {
+            packet.set_handles_dir(self.memory().handles_dir());
+        }
         if packet.packet_receipt.is_some() {
             return Ok(());
         }
@@ -1112,6 +1123,54 @@ enum = ["bus", "transformer", "breaker"]
             oa["function"]["parameters"]["properties"]["kind"]["enum"],
             serde_json::json!(["bus", "transformer", "breaker"])
         );
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_handoff_and_seal_populate_handles_dir_and_verify() {
+        let workspace = crate::test_support::temp_dir("engine-handoff-ws");
+        let state = crate::test_support::temp_dir("engine-handoff-state");
+        let engine =
+            MorpheusEngine::open_with_state_dir(&workspace, &state, "host-a", "tab-1").unwrap();
+        let expected_dir = engine.memory().handles_dir().display().to_string();
+
+        let p1 = engine.handoff("keep rules", Vec::new(), MarkState::Pending, "morpheus", "claude");
+        assert_eq!(p1.handles_dir.as_deref(), Some(expected_dir.as_str()));
+        p1.verify().unwrap();
+
+        let p2 = engine.handoff_with_conversation(
+            "keep rules",
+            Vec::new(),
+            MarkState::Pending,
+            "morpheus",
+            "opencode",
+            vec![HandoffMessage::new("user", "hello")],
+        );
+        assert_eq!(p2.handles_dir.as_deref(), Some(expected_dir.as_str()));
+        p2.verify().unwrap();
+
+        // A raw packet without handles_dir gets handles_dir populated on seal_handoff_reference,
+        // even if packet_receipt was already set.
+        let mut p3 = HandoffPacket::new("keep rules", Vec::new(), MarkState::Pending, "pi", "codex");
+        engine.seal_handoff_reference(&mut p3).unwrap();
+        assert_eq!(p3.handles_dir.as_deref(), Some(expected_dir.as_str()));
+        p3.verify().unwrap();
+
+        let receipt_handle = p3.packet_receipt.as_deref().unwrap();
+        let blob_path = p3.receipt_blob_path(receipt_handle).unwrap();
+        assert!(blob_path.is_file());
+        let block = p3.render_prompt_block(None);
+        assert!(!block.contains("read_handle"));
+        assert!(block.contains(&blob_path.display().to_string()));
+
+        let mut p4 = HandoffPacket::new("keep rules", Vec::new(), MarkState::Pending, "pi", "agy");
+        p4.set_packet_receipt(receipt_handle);
+        assert!(p4.handles_dir.is_none());
+        engine.seal_handoff_reference(&mut p4).unwrap();
+        assert_eq!(p4.handles_dir.as_deref(), Some(expected_dir.as_str()));
+        p4.verify().unwrap();
 
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&state);

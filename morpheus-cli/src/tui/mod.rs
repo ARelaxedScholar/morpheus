@@ -93,7 +93,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1469,6 +1469,7 @@ struct WarmAcp {
     needs_model: bool,
     effort: Option<String>,
     permission: PermissionPosture,
+    auth_epoch: u64,
     session: AcpSession,
 }
 
@@ -1478,13 +1479,16 @@ impl WarmAcp {
         harness: String,
         model: String,
         permission: PermissionPosture,
+        auth_epoch_path: Option<&Path>,
         dir: &Path,
         id: &str,
     ) -> Result<(Self, AcpResume), RuntimeError> {
+        let current_epoch = read_harness_auth_epoch(auth_epoch_path, &harness);
         if let Some(mut warm) = previous {
             if warm.harness == harness
                 && warm.model == model
                 && warm.permission == permission
+                && warm.auth_epoch == current_epoch
                 && warm.session.is_alive()
             {
                 let outcome = warm.session.resume_or_new(id, dir)?;
@@ -1493,6 +1497,7 @@ impl WarmAcp {
                 return Ok((warm, outcome));
             }
         }
+        let spawn_epoch = read_harness_auth_epoch(auth_epoch_path, &harness);
         let (program, args) = acp_launch(&harness, permission, &model);
         let (session, outcome) = AcpSession::spawn_resuming(program, &args, dir, id)?;
         Ok((
@@ -1502,6 +1507,7 @@ impl WarmAcp {
                 needs_model: outcome != AcpResume::Loaded,
                 effort: None,
                 permission,
+                auth_epoch: spawn_epoch,
                 session,
             },
             outcome,
@@ -1514,6 +1520,7 @@ struct WarmCodex {
     model: String,
     effort: Option<String>,
     permission: PermissionPosture,
+    auth_epoch: u64,
     session: CodexSession,
 }
 
@@ -3828,6 +3835,148 @@ struct PendingForegroundAction {
     reopen_auth_modal: bool,
 }
 
+static AUTH_EPOCH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct AuthEpochStore {
+    #[serde(default)]
+    epochs: BTreeMap<String, u64>,
+}
+
+fn default_auth_epoch_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(
+                PathBuf::from(trimmed)
+                    .join("morpheus")
+                    .join("auth_epochs.json"),
+            );
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(
+                PathBuf::from(trimmed)
+                    .join(".config")
+                    .join("morpheus")
+                    .join("auth_epochs.json"),
+            );
+        }
+    }
+    None
+}
+
+fn canonical_auth_harness(harness: &str) -> String {
+    morpheus_runtime::harness_spec(harness)
+        .map(|s| s.name.to_string())
+        .unwrap_or_else(|| harness.trim().to_ascii_lowercase())
+}
+
+fn read_auth_epoch_store(path: &Path) -> AuthEpochStore {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return AuthEpochStore::default();
+    };
+    serde_json::from_str::<AuthEpochStore>(&raw).unwrap_or_default()
+}
+
+fn read_harness_auth_epoch(path: Option<&Path>, harness: &str) -> u64 {
+    let Some(path) = path else {
+        return 0;
+    };
+    let key = canonical_auth_harness(harness);
+    read_auth_epoch_store(path)
+        .epochs
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_harness_auth_epoch(path: Option<&Path>, harness: &str) -> u64 {
+    let Some(path) = path else {
+        return 0;
+    };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(parent) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                if builder.create(parent).is_err() {
+                    return 0;
+                }
+            }
+            Err(_) => return 0,
+            Ok(_) => match std::fs::metadata(parent) {
+                Ok(meta) if meta.is_dir() => {}
+                _ => return 0,
+            },
+        }
+    }
+    let lock_path = path.with_file_name("auth_epochs.lock");
+    let lock_file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let Ok(file) = opts.open(&lock_path) else {
+            return 0;
+        };
+        file
+    };
+    if lock_file.lock().is_err() {
+        return 0;
+    }
+
+    let key = canonical_auth_harness(harness);
+    let mut store = read_auth_epoch_store(path);
+    let next = store.epochs.get(&key).copied().unwrap_or(0).saturating_add(1);
+    store.epochs.insert(key, next);
+    let Ok(bytes) = serde_json::to_vec_pretty(&store) else {
+        return 0;
+    };
+
+    let seq = AUTH_EPOCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".auth_epochs.{}.{}.tmp", std::process::id(), seq));
+    let mut tmp_opts = std::fs::OpenOptions::new();
+    tmp_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        tmp_opts.mode(0o600);
+    }
+    let Ok(mut tmp_file) = tmp_opts.open(&tmp_path) else {
+        return 0;
+    };
+    if tmp_file.write_all(&bytes).is_err() || tmp_file.sync_all().is_err() {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return 0;
+    }
+    drop(tmp_file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return 0;
+        }
+    }
+    if std::fs::rename(&tmp_path, path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return 0;
+    }
+    next
+}
+
 enum AuthHubMsg {
     Entry(HarnessAuthEntry),
     ActionDone {
@@ -3841,6 +3990,8 @@ enum AuthHubMsg {
 
 struct AuthHub {
     entries: Vec<HarnessAuthEntry>,
+    last_settled: BTreeMap<String, (AuthStatusKind, String, String)>,
+    bumped_for_probe: BTreeSet<String>,
     probing: bool,
     startup_notified: bool,
     tx: Sender<AuthHubMsg>,
@@ -3856,11 +4007,21 @@ impl AuthHub {
             .collect();
         Self {
             entries,
+            last_settled: BTreeMap::new(),
+            bumped_for_probe: BTreeSet::new(),
             probing: false,
             startup_notified: false,
             tx,
             rx,
         }
+    }
+
+    fn mark_bumped_for_probe(&mut self, harness: &str) {
+        self.bumped_for_probe.insert(canonical_auth_harness(harness));
+    }
+
+    fn consume_bumped_probe(&mut self, canonical_harness: &str) -> bool {
+        self.bumped_for_probe.remove(canonical_harness)
     }
 
     fn entry(&self, harness: &str) -> Option<&HarnessAuthEntry> {
@@ -4074,6 +4235,7 @@ struct TuiState {
     /// Diagnostic issue review pane (`/bug`, `/git_issue`).
     report_pane: Option<ReportPane>,
     auth_hub: AuthHub,
+    auth_epoch_path: Option<PathBuf>,
     branches: Vec<SavedBranch>,
     pending_foreground: Option<PendingForegroundAction>,
     /// `/team edit` target: suspend, run $EDITOR, reload on return.
@@ -4184,7 +4346,7 @@ struct TuiState {
     /// the running turn drains it at its next tool boundary; anything left when
     /// the turn ends is sent as the next prompt, so a steer is never dropped.
     steer_mailbox: Arc<Mutex<Vec<String>>>,
-    cli_session: Arc<Mutex<Option<(String, String)>>>,
+    cli_session: Arc<Mutex<Option<(String, String, u64)>>>,
     next_turn_id: u64,
     input: String,
     /// Highlighted row in the live slash-command palette. Reset whenever the
@@ -4497,6 +4659,7 @@ impl TuiState {
             team_modal: None,
             report_pane: None,
             auth_hub: AuthHub::new(),
+            auth_epoch_path: default_auth_epoch_path(),
             branches: Vec::new(),
             pending_foreground: None,
             pending_team_edit: None,
@@ -5352,7 +5515,11 @@ impl TuiState {
     }
 
     /// Interrupt any active turn and immediately dispatch either the current
-    /// composer text or the front queued prompt.
+    /// composer text or the front queued prompt. On the built-in loop, the
+    /// first force-send pivots in-place via the steering mailbox (preempting
+    /// any active SSE stream or remaining tool batch while preserving KV-cache
+    /// prefix continuity); a second force-send while a steer is already
+    /// pending hard-interrupts the turn.
     fn force_send(&mut self) {
         let Some(msg) = self.take_outbound() else {
             self.role_toast =
@@ -5360,6 +5527,20 @@ impl TuiState {
             return;
         };
         if self.is_busy() {
+            let builtin_running = matches!(
+                self.active_cancel
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .as_ref(),
+                Some(ActiveCancel::Builtin { .. })
+            ) && self
+                .plan_thread
+                .as_ref()
+                .is_none_or(|handle| handle.is_finished());
+            if builtin_running && msg.images.is_empty() && self.steers().is_empty() {
+                self.steer_prompt(msg.display, msg.text, msg.images);
+                return;
+            }
             self.cancel_active_turn(true, "steered");
             if !morpheus_runtime::turn_machine::can_dispatch_immediately_after_cancel(
                 self.is_busy(),
@@ -5474,7 +5655,7 @@ impl TuiState {
                     text: display,
                     expanded,
                 });
-                self.role_toast = Some("steered · the agent sees it before its next step".into());
+                self.role_toast = Some("steered · pivoting mid-turn".into());
                 self.toast_seen = None;
                 return;
             }
@@ -6125,6 +6306,33 @@ impl TuiState {
         });
     }
 
+    fn current_auth_epoch(&self, harness: &str) -> u64 {
+        read_harness_auth_epoch(self.auth_epoch_path.as_deref(), harness)
+    }
+
+    fn bump_auth_epoch(&self, harness: &str) -> u64 {
+        bump_harness_auth_epoch(self.auth_epoch_path.as_deref(), harness)
+    }
+
+    fn has_session_for(&self, canonical_harness: &str) -> bool {
+        if is_acp_harness(canonical_harness) {
+            return self.warm_acp.try_lock().ok().is_some_and(|g| {
+                g.as_ref()
+                    .is_some_and(|w| canonical_auth_harness(&w.harness) == canonical_harness)
+            });
+        }
+        if canonical_harness == "codex" {
+            return self.warm_codex.try_lock().ok().is_some_and(|g| {
+                g.as_ref()
+                    .is_some_and(|w| canonical_auth_harness(&w.harness) == canonical_harness)
+            });
+        }
+        self.cli_session.try_lock().ok().is_some_and(|g| {
+            g.as_ref()
+                .is_some_and(|(h, _, _)| canonical_auth_harness(h) == canonical_harness)
+        })
+    }
+
     fn reset_cli_session(&self) {
         if let Ok(mut guard) = self.cli_session.lock() {
             *guard = None;
@@ -6132,8 +6340,10 @@ impl TuiState {
     }
 
     fn set_cli_session(&self, harness: &str, session_id: &str) {
+        let key = canonical_auth_harness(harness);
+        let epoch = self.current_auth_epoch(&key);
         if let Ok(mut guard) = self.cli_session.lock() {
-            *guard = Some((harness.to_string(), session_id.to_string()));
+            *guard = Some((key, session_id.to_string(), epoch));
         }
     }
 
@@ -6301,7 +6511,9 @@ impl TuiState {
         let effort = self.thinking_level.clone();
         let dir = self.dir.clone();
         let permission = self.permission;
+        let auth_epoch_path = self.auth_epoch_path.clone();
         std::thread::spawn(move || {
+            let spawn_epoch = read_harness_auth_epoch(auth_epoch_path.as_deref(), &harness);
             // Brief check without holding the mutex across `AcpSession::spawn()`,
             // so the UI thread and replacement turns never stall on cold spawn.
             if let Ok(mut guard) = warm_acp.try_lock() {
@@ -6309,6 +6521,7 @@ impl TuiState {
                     w.harness == harness
                         && w.model == model
                         && w.permission == permission
+                        && w.auth_epoch == spawn_epoch
                         && w.session.is_alive()
                 });
                 if already_warm {
@@ -6319,7 +6532,9 @@ impl TuiState {
             let Ok(mut session) = AcpSession::spawn(program, &args, &dir) else {
                 return;
             };
-            if warm_acp_gen.load(Ordering::Acquire) != my_gen {
+            if warm_acp_gen.load(Ordering::Acquire) != my_gen
+                || read_harness_auth_epoch(auth_epoch_path.as_deref(), &harness) != spawn_epoch
+            {
                 drop(session);
                 return;
             }
@@ -6331,7 +6546,9 @@ impl TuiState {
                     let _ = session.set_model(&model);
                 }
             }
-            if warm_acp_gen.load(Ordering::Acquire) != my_gen {
+            if warm_acp_gen.load(Ordering::Acquire) != my_gen
+                || read_harness_auth_epoch(auth_epoch_path.as_deref(), &harness) != spawn_epoch
+            {
                 drop(session);
                 return;
             }
@@ -6340,15 +6557,21 @@ impl TuiState {
                     w.harness == harness
                         && w.model == model
                         && w.permission == permission
+                        && w.auth_epoch == spawn_epoch
                         && w.session.is_alive()
                 });
-                if !already_warm && warm_acp_gen.load(Ordering::Acquire) == my_gen {
+                if !already_warm
+                    && warm_acp_gen.load(Ordering::Acquire) == my_gen
+                    && read_harness_auth_epoch(auth_epoch_path.as_deref(), &harness)
+                        == spawn_epoch
+                {
                     *guard = Some(WarmAcp {
                         harness,
                         model,
                         needs_model: false,
                         effort,
                         permission,
+                        auth_epoch: spawn_epoch,
                         session,
                     });
                 }
@@ -7019,7 +7242,10 @@ impl TuiState {
             match msg {
                 AuthHubMsg::Entry(entry) => {
                     let harness_name = entry.harness.clone();
+                    let canonical_key = canonical_auth_harness(&harness_name);
                     let status = entry.status;
+                    let account = entry.account.clone();
+                    let detail = entry.detail.clone();
                     let buckets = entry.quota_buckets.clone();
                     if let Some(slot) = self
                         .auth_hub
@@ -7028,6 +7254,55 @@ impl TuiState {
                         .find(|e| e.harness == harness_name)
                     {
                         *slot = entry;
+                    }
+                    let settled_transition = if status != AuthStatusKind::Checking {
+                        let prev = self.auth_hub.last_settled.get(&canonical_key);
+                        let changed_auth = match prev {
+                            Some((prev_status, prev_account, prev_detail)) => {
+                                let signed_out = matches!(
+                                    prev_status,
+                                    AuthStatusKind::SignedIn
+                                        | AuthStatusKind::QuotaExhausted
+                                        | AuthStatusKind::ApiKeyReady
+                                ) && matches!(
+                                    status,
+                                    AuthStatusKind::SignedOut | AuthStatusKind::ApiKeyMissing
+                                );
+                                let account_changed = canonical_key != "agy"
+                                    && *prev_status == AuthStatusKind::SignedIn
+                                    && status == AuthStatusKind::SignedIn
+                                    && (prev_account != &account || prev_detail != &detail);
+                                let signed_in_over_warm = matches!(
+                                    prev_status,
+                                    AuthStatusKind::SignedOut | AuthStatusKind::ApiKeyMissing
+                                ) && matches!(
+                                    status,
+                                    AuthStatusKind::SignedIn
+                                        | AuthStatusKind::QuotaExhausted
+                                        | AuthStatusKind::ApiKeyReady
+                                ) && (canonical_key != "agy"
+                                    || self.has_session_for(&canonical_key));
+                                signed_out || account_changed || signed_in_over_warm
+                            }
+                            None => false,
+                        };
+                        self.auth_hub
+                            .last_settled
+                            .insert(canonical_key.clone(), (status, account, detail));
+                        let already_bumped =
+                            self.auth_hub.consume_bumped_probe(&canonical_key);
+                        changed_auth && !already_bumped
+                    } else {
+                        false
+                    };
+                    if settled_transition {
+                        self.bump_auth_epoch(&canonical_key);
+                        if canonical_key == canonical_auth_harness(&self.harness) {
+                            let harness = self.harness.clone();
+                            self.ensure_handoff_before_respawn(&harness, &harness);
+                            self.reset_cli_session();
+                            self.reset_warm_acp();
+                        }
                     }
                     if harness_name == self.harness {
                         if harness_name == "agy" {
@@ -7103,12 +7378,18 @@ impl TuiState {
                         modal.busy_label = None;
                         modal.status_line = Some((message.clone(), ok));
                     }
-                    if matches!(action, AuthAction::Logout | AuthAction::SwitchAccount)
-                        && harness == self.harness
-                    {
-                        self.ensure_handoff_before_respawn(&harness, &harness);
-                        self.reset_cli_session();
-                        self.reset_warm_acp();
+                    if matches!(action, AuthAction::Logout | AuthAction::SwitchAccount) {
+                        if ok || follow_up_login.is_some() {
+                            self.bump_auth_epoch(&harness);
+                            self.auth_hub.mark_bumped_for_probe(&harness);
+                        }
+                        if canonical_auth_harness(&harness)
+                            == canonical_auth_harness(&self.harness)
+                        {
+                            self.ensure_handoff_before_respawn(&harness, &harness);
+                            self.reset_cli_session();
+                            self.reset_warm_acp();
+                        }
                     }
                     if let Some(next) = follow_up_login {
                         follow_ups.push(next);
@@ -7298,7 +7579,11 @@ impl TuiState {
             }
         };
 
-        if login.harness == self.harness {
+        if ok {
+            self.bump_auth_epoch(&login.harness);
+            self.auth_hub.mark_bumped_for_probe(&login.harness);
+        }
+        if canonical_auth_harness(&login.harness) == canonical_auth_harness(&self.harness) {
             self.ensure_handoff_before_respawn(&login.harness, &login.harness);
             self.reset_cli_session();
             self.reset_warm_acp();
@@ -7347,6 +7632,26 @@ impl TuiState {
         reopen_modal: bool,
         follow_up_login: bool,
     ) {
+        if harness == "morpheus" {
+            let msg = "built-in morpheus uses API keys from env (e.g. ANTHROPIC_API_KEY / DEEPSEEK_API_KEY) — nothing to log out".to_string();
+            if let Some(m) = self.auth_modal.as_mut() {
+                m.status_line = Some((msg, false));
+            } else {
+                self.push_system("logout", msg, SystemTone::Warning);
+            }
+            return;
+        }
+
+        // Bump the shared per-harness auth epoch and drop any warm ACP / CLI
+        // session for this harness before any early return (including opencode).
+        self.bump_auth_epoch(harness);
+        self.auth_hub.mark_bumped_for_probe(harness);
+        if canonical_auth_harness(harness) == canonical_auth_harness(&self.harness) {
+            self.ensure_handoff_before_respawn(harness, harness);
+            self.reset_cli_session();
+            self.reset_warm_acp();
+        }
+
         if harness == "opencode" {
             let args = if follow_up_login {
                 vec!["auth".into(), "switch".into()]
@@ -7372,28 +7677,11 @@ impl TuiState {
             return;
         }
 
-        if harness == "morpheus" {
-            let msg = "built-in morpheus uses API keys from env (e.g. ANTHROPIC_API_KEY / DEEPSEEK_API_KEY) — nothing to log out".to_string();
-            if let Some(m) = self.auth_modal.as_mut() {
-                m.status_line = Some((msg, false));
-            } else {
-                self.push_system("logout", msg, SystemTone::Warning);
-            }
-            return;
-        }
-
         let resolved_prov = if harness == "pi" {
             Some(self.selected_pi_provider(pi_provider))
         } else {
             self.provider.clone()
         };
-
-        // Immediately drop any warm ACP / CLI session for this harness.
-        if harness == self.harness {
-            self.ensure_handoff_before_respawn(harness, harness);
-            self.reset_cli_session();
-            self.reset_warm_acp();
-        }
 
         let follow_up = if follow_up_login {
             login_command_for_harness(harness, resolved_prov.as_deref()).map(|(program, args)| {
@@ -7496,6 +7784,7 @@ impl TuiState {
         let mut disconnected = false;
         let mut changed = false;
         let mut pending_cmds: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let mut pivoted_partials: Vec<EntryKind> = Vec::new();
         let mut plan_done: Option<Box<PlanCompletion>> = None;
         let mut plan_blocked: Option<String> = None;
 
@@ -7574,6 +7863,37 @@ impl TuiState {
                                 self.live_status = Some(format!(
                                     "turn {turn} truncated ({stop_reason}) · continuing {retry}/{max_retries}"
                                 ));
+                            }
+                            BuiltinEvent::Steered {
+                                turn,
+                                preempted_stream,
+                                skipped_tools,
+                            } => {
+                                if preempted_stream
+                                    && (!self.live_text.trim().is_empty()
+                                        || !self.live_tools.is_empty())
+                                {
+                                    let partial = std::mem::take(&mut self.live_text);
+                                    let tools = std::mem::take(&mut self.live_tools);
+                                    pivoted_partials.push(EntryKind::Assistant {
+                                        harness: self.harness.clone(),
+                                        text: partial,
+                                        tools,
+                                        footer: "steered · pivoted mid-stream".into(),
+                                        thought: None,
+                                    });
+                                    self.live_text_version = self.live_text_version.wrapping_add(1);
+                                }
+                                self.live_status = Some(if preempted_stream {
+                                    format!("turn {turn} · pivoted mid-stream")
+                                } else if skipped_tools > 0 {
+                                    format!(
+                                        "turn {turn} · steered (skipped {skipped_tools} tool{})",
+                                        if skipped_tools == 1 { "" } else { "s" }
+                                    )
+                                } else {
+                                    format!("turn {turn} · applying steer")
+                                });
                             }
                             BuiltinEvent::AssistantText { .. } | BuiltinEvent::Refused { .. } => {}
                         }
@@ -7748,6 +8068,27 @@ impl TuiState {
 
         for (h, cmds) in pending_cmds {
             self.merge_acp_commands(&h, cmds);
+        }
+
+        for partial_entry in pivoted_partials {
+            let trailing_user = if matches!(self.entries.last(), Some(EntryKind::User { .. })) {
+                self.entries.pop().map(|entry| {
+                    self.transcript_bytes =
+                        self.transcript_bytes.saturating_sub(entry_size(&entry));
+                    let rendered = self.rendered_entries.pop().flatten();
+                    let height = self.rendered_entry_heights.pop();
+                    (entry, rendered, height)
+                })
+            } else {
+                None
+            };
+            self.push_entry(partial_entry);
+            if let Some((entry, rendered, height)) = trailing_user {
+                self.transcript_bytes = self.transcript_bytes.saturating_add(entry_size(&entry));
+                self.entries.push(entry);
+                self.rendered_entries.push(rendered);
+                self.rendered_entry_heights.push(height.unwrap_or((0, 0)));
+            }
         }
 
         if let Some(completion) = plan_done {
@@ -11210,15 +11551,17 @@ impl TuiState {
     }
 
     /// True when an existing warm ACP or Codex child exited unexpectedly or
-    /// drifted in harness/model/permission, meaning the next turn will respawn
-    /// a fresh `session/new`.
+    /// drifted in harness/model/permission/auth_epoch, or a native CLI session
+    /// belongs to an older auth_epoch, meaning the next turn will respawn fresh.
     fn warm_session_needs_respawn(&self) -> bool {
+        let current_epoch = self.current_auth_epoch(&self.harness);
         if is_acp_harness(&self.harness) {
             if let Ok(mut guard) = self.warm_acp.try_lock() {
                 return guard.as_mut().is_some_and(|w| {
                     w.harness != self.harness
                         || w.model != self.model
                         || w.permission != self.permission
+                        || w.auth_epoch != current_epoch
                         || !w.session.is_alive()
                 });
             }
@@ -11231,10 +11574,17 @@ impl TuiState {
                         || w.model != self.model
                         || w.effort != self.thinking_level
                         || w.permission != self.permission
+                        || w.auth_epoch != current_epoch
                         || !w.session.is_alive()
                 });
             }
             return false;
+        }
+        if let Ok(guard) = self.cli_session.try_lock() {
+            return guard.as_ref().is_some_and(|(h, _, epoch)| {
+                canonical_auth_harness(h) == canonical_auth_harness(&self.harness)
+                    && *epoch != current_epoch
+            });
         }
         false
     }
@@ -11971,6 +12321,7 @@ impl TuiState {
         let harness = self.harness.clone();
         let model = self.model.clone();
         let permission = self.permission;
+        let auth_epoch_path = self.auth_epoch_path.clone();
         let dir = self.dir.clone();
         self.acp_resume = Some(Box::new(PendingAcpResume {
             session,
@@ -11984,9 +12335,17 @@ impl TuiState {
         self.busy_since = Some(Instant::now());
         self.live_status = Some(format!("{harness} · loading native ACP session…"));
         std::thread::spawn(move || {
-            let result = WarmAcp::resume(previous, harness, model, permission, &dir, &id)
-                .map(Box::new)
-                .map_err(|err| err.to_string());
+            let result = WarmAcp::resume(
+                previous,
+                harness,
+                model,
+                permission,
+                auth_epoch_path.as_deref(),
+                &dir,
+                &id,
+            )
+            .map(Box::new)
+            .map_err(|err| err.to_string());
             let _ = tx.send(WorkerMsg::Finished(Box::new(WorkerResult::AcpResume(
                 result,
             ))));
@@ -12013,15 +12372,22 @@ impl TuiState {
         let outcome = match result {
             Ok(pair) => {
                 let (warm, outcome) = *pair;
+                let current_epoch = self.current_auth_epoch(&harness);
                 if warm.model == self.model
                     && warm.permission == self.permission
+                    && warm.auth_epoch == current_epoch
                     && self.warm_acp_gen.load(Ordering::Acquire) == generation
                 {
                     self.warm_acp = Arc::new(Mutex::new(Some(warm)));
                     outcome
                 } else {
+                    let msg = if warm.auth_epoch != current_epoch {
+                        "auth changed"
+                    } else {
+                        "target settings changed"
+                    };
                     std::thread::spawn(move || drop(warm));
-                    AcpResume::Failed("target settings changed".into())
+                    AcpResume::Failed(msg.into())
                 }
             }
             Err(err) => AcpResume::Failed(format!("session/load failed · {err}")),
@@ -12988,13 +13354,27 @@ impl TuiState {
             internal,
         });
         if !internal {
-            // If the warm ACP or Codex child died unexpectedly before this turn
-            // (so the worker will spawn a fresh `session/new`), queue a fresh
-            // sealed handoff from the existing conversation entries BEFORE
-            // appending the new user prompt.
+            // If the warm ACP or Codex child died unexpectedly (or the shared
+            // auth epoch changed in another pane) before this turn (so the
+            // worker will spawn a fresh session), queue a fresh sealed handoff
+            // from the existing conversation entries BEFORE appending the new
+            // user prompt.
             if self.resumed_context.is_none() && self.warm_session_needs_respawn() {
                 let harness = self.harness.clone();
                 self.ensure_handoff_before_respawn(&harness, &harness);
+            }
+            // Unconditionally clear any stale CLI session whose recorded auth
+            // epoch differs from the current shared epoch (even if
+            // `resumed_context` was already armed, e.g. by
+            // `apply_resume_session`), after handoff generation above.
+            let current_epoch = self.current_auth_epoch(&self.harness);
+            if let Ok(mut guard) = self.cli_session.lock() {
+                if guard.as_ref().is_some_and(|(h, _, epoch)| {
+                    canonical_auth_harness(h) == canonical_auth_harness(&self.harness)
+                        && *epoch != current_epoch
+                }) {
+                    *guard = None;
+                }
             }
             self.last_prompt = Some(prompt.clone());
             self.last_prompt_images = images.clone();
@@ -13153,6 +13533,7 @@ impl TuiState {
         let active_cancel = Arc::clone(&self.active_cancel);
         let steer_mailbox = Arc::clone(&self.steer_mailbox);
         let cli_session = Arc::clone(&self.cli_session);
+        let auth_epoch_path = self.auth_epoch_path.clone();
 
         let checkpoint_label = prompt.clone();
         std::thread::spawn(move || {
@@ -13190,6 +13571,7 @@ impl TuiState {
                 Arc::clone(&active_cancel),
                 steer_mailbox,
                 cli_session,
+                auth_epoch_path,
                 turn.clone(),
                 tx.clone(),
             );
@@ -13238,7 +13620,8 @@ fn execute_worker(
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
     active_cancel: Arc<Mutex<Option<ActiveCancel>>>,
     steer_mailbox: SteerMailbox,
-    cli_session: Arc<Mutex<Option<(String, String)>>>,
+    cli_session: Arc<Mutex<Option<(String, String, u64)>>>,
+    auth_epoch_path: Option<PathBuf>,
     turn: TurnToken,
     tx: Sender<WorkerMsg>,
 ) -> WorkerResult {
@@ -13491,18 +13874,21 @@ fn execute_worker(
             Ok(guard) => guard,
             Err(error) => return WorkerResult::Error(format!("warm codex lock poisoned: {error}")),
         };
+        let current_auth_epoch = read_harness_auth_epoch(auth_epoch_path.as_deref(), spec.name);
         let needs_spawn = match guard.as_mut() {
             Some(warm) => {
                 warm.harness != spec.name
                     || warm.model != ctx.model
                     || warm.effort != ctx.thinking_effort
                     || warm.permission != ctx.permission
+                    || warm.auth_epoch != current_auth_epoch
                     || !warm.session.is_alive()
             }
             None => true,
         };
         let warm_label = if needs_spawn { "cold->warm" } else { "warm" };
         if needs_spawn {
+            let spawn_epoch = read_harness_auth_epoch(auth_epoch_path.as_deref(), spec.name);
             let _ = tx.send(WorkerMsg::Status(format!(
                 "warming {} app-server…",
                 spec.name
@@ -13514,6 +13900,7 @@ fn execute_worker(
                         model: ctx.model.clone(),
                         effort: ctx.thinking_effort.clone(),
                         permission: ctx.permission,
+                        auth_epoch: spawn_epoch,
                         session,
                     });
                 }
@@ -13684,17 +14071,20 @@ fn execute_worker(
                 }
             }
         };
+        let current_auth_epoch = read_harness_auth_epoch(auth_epoch_path.as_deref(), spec.name);
         let needs_spawn = match guard.as_mut() {
             Some(w) => {
                 w.harness != spec.name
                     || w.model != ctx.model
                     || w.permission != ctx.permission
+                    || w.auth_epoch != current_auth_epoch
                     || !w.session.is_alive()
             }
             None => true,
         };
         let warm_label = if needs_spawn { "cold->warm" } else { "warm" };
         if needs_spawn {
+            let spawn_epoch = read_harness_auth_epoch(auth_epoch_path.as_deref(), spec.name);
             let _ = tx.send(WorkerMsg::Status(format!("warming {} acp…", spec.name)));
             let (program, args) = acp_launch(spec.name, ctx.permission, &ctx.model);
             match AcpSession::spawn(program, &args, dir) {
@@ -13705,6 +14095,7 @@ fn execute_worker(
                         needs_model: true,
                         effort: None,
                         permission: ctx.permission,
+                        auth_epoch: spawn_epoch,
                         session,
                     });
                 }
@@ -13856,10 +14247,16 @@ fn execute_worker(
         }
     }
 
-    let existing_sid = cli_session.lock().ok().and_then(|g| {
+    let spawn_epoch = read_harness_auth_epoch(auth_epoch_path.as_deref(), spec.name);
+    let existing_sid = cli_session.lock().ok().and_then(|mut g| {
+        if g.as_ref()
+            .is_some_and(|(h, _, epoch)| h == spec.name && *epoch != spawn_epoch)
+        {
+            *g = None;
+        }
         g.as_ref()
-            .filter(|(h, _)| h == spec.name)
-            .map(|(_, id)| id.clone())
+            .filter(|(h, _, epoch)| h == spec.name && *epoch == spawn_epoch)
+            .map(|(_, id, _)| id.clone())
     });
     let started = Instant::now();
     let stream_tx = tx.clone();
@@ -13885,7 +14282,7 @@ fn execute_worker(
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
                     if let Some(sid) = extract_cli_session_id_val(&val) {
                         if let Ok(mut g) = sid_store.lock() {
-                            *g = Some((harness_owned.clone(), sid));
+                            *g = Some((harness_owned.clone(), sid, spawn_epoch));
                         }
                     }
                     for ev in extract_cli_live_events_val(&val) {
@@ -14015,7 +14412,11 @@ pub fn run(
                 active_mouse_capture,
                 Some(&action.banner),
             )?;
-            if action.harness == state.harness {
+            if outcome.1 {
+                state.bump_auth_epoch(&action.harness);
+                state.auth_hub.mark_bumped_for_probe(&action.harness);
+            }
+            if canonical_auth_harness(&action.harness) == canonical_auth_harness(&state.harness) {
                 state.ensure_handoff_before_respawn(&action.harness, &action.harness);
                 state.reset_cli_session();
                 state.reset_warm_acp();
@@ -22093,6 +22494,8 @@ fn handle_auth_key(state: &mut TuiState, key: KeyEvent) {
                         }
                     } else {
                         std::env::set_var(env_key, trimmed);
+                        state.bump_auth_epoch("morpheus");
+                        state.auth_hub.mark_bumped_for_probe("morpheus");
                         state.auth_hub.probe_one(
                             "morpheus",
                             state.provider.clone(),
@@ -24786,13 +25189,22 @@ fn render_agent_output<'a>(
         .as_ref()
         .is_some_and(|cache| cache.output_version == agent.output_version && cache.width == width);
     if !fresh {
+        agent.render_cache = None;
+        #[cfg(test)]
+        {
+            agent.render_builds = agent.render_builds.saturating_add(1);
+        }
+    }
+    let output_version = agent.output_version;
+    let raw_output = &agent.output;
+    agent.render_cache.get_or_insert_with(|| {
         let mut lines: Vec<Line<'static>> = Vec::new();
         Markdown {
             palette: p,
             width,
             details: false,
         }
-        .render(&mut lines, &agent.output);
+        .render(&mut lines, raw_output);
 
         // Bound the retained render to the wrapped equivalent of the raw
         // output cap. A pathological stream of one-word lines can therefore
@@ -24816,21 +25228,13 @@ fn render_agent_output<'a>(
         if drop_to > 0 {
             lines.drain(..drop_to);
         }
-        #[cfg(test)]
-        {
-            agent.render_builds = agent.render_builds.saturating_add(1);
-        }
-        agent.render_cache = Some(RenderedAgentOutput {
-            output_version: agent.output_version,
+        RenderedAgentOutput {
+            output_version,
             width,
             total_rows,
             lines,
-        });
-    }
-    agent
-        .render_cache
-        .as_ref()
-        .expect("the render cache was filled above")
+        }
+    })
 }
 
 fn draw_agents_inspector(frame: &mut Frame, area: Rect, agent: &mut AgentView, p: &TuiPalette) {
@@ -24938,10 +25342,9 @@ fn draw_agents_inspector(frame: &mut Frame, area: Rect, agent: &mut AgentView, p
     // Borrow the cached lines instead of cloning their span strings, then let
     // `Paragraph` soft-wrap at the inspector width. `scroll` is already in
     // wrapped visual rows, matching the indicator above.
-    let cached = agent
-        .render_cache
-        .as_ref()
-        .expect("the render cache was filled above");
+    let Some(cached) = agent.render_cache.as_ref() else {
+        return;
+    };
     let borrowed: Vec<Line<'_>> = cached.lines.iter().map(borrow_line).collect();
     frame.render_widget(
         Paragraph::new(borrowed)

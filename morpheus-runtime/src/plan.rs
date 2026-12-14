@@ -1712,10 +1712,13 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
             for (index, task, timeout, isolated, wt_id) in chunk.iter_mut() {
                 let idx = *index;
                 let step = &plan.steps[idx];
+                let step_id = step.id.clone();
+                let step_role = step.role.clone();
                 let task_ref = task.as_str();
                 let step_timeout = *timeout;
                 let wt_clone = wt_id.clone();
-                handles.push(scope.spawn(move || {
+                let wt_for_panic = wt_id.clone();
+                let handle = scope.spawn(move || {
                     let out = match isolated.dispatch_step(step, task_ref, step_timeout) {
                         Ok(result) => StepOutcome {
                             id: step.id.clone(),
@@ -1733,11 +1736,25 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
                         },
                     };
                     (idx, out, wt_clone)
-                }));
+                });
+                handles.push((idx, step_id, step_role, wt_for_panic, handle));
             }
             handles
                 .into_iter()
-                .map(|h| h.join().expect("worktree worker thread"))
+                .map(|(idx, step_id, step_role, wt_clone, h)| match h.join() {
+                    Ok(res) => res,
+                    Err(_) => (
+                        idx,
+                        StepOutcome {
+                            id: step_id,
+                            role: step_role,
+                            status: "error".to_string(),
+                            output: "worktree worker thread panicked".to_string(),
+                            is_error: true,
+                        },
+                        wt_clone,
+                    ),
+                })
                 .collect()
         });
 

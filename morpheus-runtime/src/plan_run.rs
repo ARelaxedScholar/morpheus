@@ -411,28 +411,27 @@ impl PlanRun {
         is_error: bool,
         duration_ms: u64,
     ) {
-        let step = if let Some(step) = self.steps.iter_mut().find(|step| step.id == id) {
-            step
-        } else {
-            self.steps.push(PlanRunStep {
-                id: id.to_string(),
-                role: role.to_string(),
-                status: "pending".to_string(),
-                attempts: Vec::new(),
-            });
-            self.steps.last_mut().expect("just pushed")
-        };
-        step.status = status.to_string();
-        step.attempts.push(PlanAttempt {
+        let attempt = PlanAttempt {
             started_at_unix_ms,
             duration_ms,
             status: status.to_string(),
             is_error,
             output: truncate_attempt_output(output),
-        });
-        if step.attempts.len() > MAX_STEP_ATTEMPTS {
-            let drop = step.attempts.len() - MAX_STEP_ATTEMPTS;
-            step.attempts.drain(..drop);
+        };
+        if let Some(step) = self.steps.iter_mut().find(|step| step.id == id) {
+            step.status = status.to_string();
+            step.attempts.push(attempt);
+            if step.attempts.len() > MAX_STEP_ATTEMPTS {
+                let drop = step.attempts.len() - MAX_STEP_ATTEMPTS;
+                step.attempts.drain(..drop);
+            }
+        } else {
+            self.steps.push(PlanRunStep {
+                id: id.to_string(),
+                role: role.to_string(),
+                status: status.to_string(),
+                attempts: vec![attempt],
+            });
         }
         self.touch();
     }

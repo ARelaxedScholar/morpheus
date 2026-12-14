@@ -134,6 +134,24 @@ fn transcript_only_tab_is_discoverable_and_short_conversation_round_trips_verbat
         );
     }
     assert!(block.contains("The last 4 messages are reproduced verbatim"));
+    assert!(
+        !block.contains("read_handle"),
+        "external target claude must not receive read_handle:\n{block}"
+    );
+    let receipt_handle = packet
+        .packet_receipt
+        .as_deref()
+        .expect("resume_foreign_session seals a packet receipt");
+    let receipt_blob = packet
+        .receipt_blob_path(receipt_handle)
+        .expect("handles_dir resolves receipt blob path");
+    assert!(
+        receipt_blob.is_file(),
+        "receipt blob must exist on disk: {}",
+        receipt_blob.display()
+    );
+    assert!(block.contains(&receipt_blob.display().to_string()));
+    assert!(block.contains(&format!("morpheus handles get {receipt_handle}")));
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -671,6 +689,86 @@ fn explicit_lineage_and_structured_filters_work_without_naming_heuristics() {
             .and_then(|l| l.parent_conversation_id.as_deref()),
         Some("main")
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn external_harness_handoff_omits_read_handle_and_provides_real_paths() {
+    let root = temp_dir("external-handoff-contract");
+    let state = root.join("state");
+    let home = root.join("home");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let host = "host";
+
+    let rows = vec![
+        transcript_row("user", "Fix the auth switch bug without losing history."),
+        transcript_row("assistant", "Investigating the session lifecycle."),
+    ];
+    let transcript = write_transcript(&state, host, "main", &rows);
+    set_mtime(&transcript, 1_700_000_000_500);
+
+    let engine = morpheus_runtime::MorpheusEngine::open(&state, host, "main").unwrap();
+    let artifact_receipt = engine.put_receipt(b"persisted artifact payload").unwrap();
+
+    let mut found = Vec::new();
+    discover_resumable_sessions_streaming_with_home(&state, host, Some(&home), |session| {
+        found.push(session);
+        true
+    });
+    let main = find_session(&found, "main");
+
+    for external in [
+        "opencode",
+        "agy",
+        "claude",
+        "codex",
+        "pi",
+        "reasonix",
+        "custom-external",
+    ] {
+        let packet = resume_foreign_session(&engine, main, external).expect("sealed packet");
+        packet.verify().expect("packet verifies");
+        assert!(packet
+            .memory_and_artifact_handles
+            .contains(&artifact_receipt.handle));
+        let receipt_handle = packet
+            .packet_receipt
+            .as_deref()
+            .expect("packet receipt present");
+        let receipt_blob = packet
+            .receipt_blob_path(receipt_handle)
+            .expect("receipt blob path present");
+        let artifact_blob = packet
+            .receipt_blob_path(&artifact_receipt.handle)
+            .expect("artifact blob path present");
+        assert!(receipt_blob.is_file());
+        assert!(artifact_blob.is_file());
+
+        let block = packet.render_prompt_block(Some(&transcript.display().to_string()));
+        assert!(
+            !block.contains("read_handle"),
+            "{external} handoff leaked read_handle:\n{block}"
+        );
+        assert!(block.contains(&receipt_blob.display().to_string()));
+        assert!(block.contains(&artifact_blob.display().to_string()));
+        assert!(block.contains(&format!("morpheus handles get {receipt_handle}")));
+        assert!(block.contains(&format!(
+            "morpheus handles get {}",
+            artifact_receipt.handle
+        )));
+    }
+
+    for builtin in ["morpheus", "builtin"] {
+        let packet = resume_foreign_session(&engine, main, builtin).expect("sealed packet");
+        packet.verify().expect("packet verifies");
+        let block = packet.render_prompt_block(Some(&transcript.display().to_string()));
+        assert!(
+            block.contains("retrieve with read_handle"),
+            "{builtin} handoff should advertise read_handle:\n{block}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -90,9 +90,11 @@ impl SecretStore {
         };
         let text = toml::to_string_pretty(&file)
             .map_err(|error| RuntimeError::InvalidProfile(format!("secrets: {error}")))?;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        restrict_dir(parent);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        create_secret_dir(parent)?;
         // Never follow a symlink planted at the destination: truncating through
         // it would overwrite an arbitrary user file.
         if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -116,7 +118,7 @@ impl SecretStore {
             let _ = std::fs::remove_file(&tmp);
             return Err(error.into());
         }
-        restrict_file(path);
+        restrict_file(path)?;
         Ok(())
     }
 }
@@ -205,28 +207,74 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn restrict_file(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
+fn create_secret_dir(parent: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(parent) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = std::fs::metadata(parent)?;
+                if meta.permissions().mode() & 0o777 != 0o700 {
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+        Ok(_) => {
+            let meta = std::fs::metadata(parent)?;
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("secrets parent is not a directory: {}", parent.display()),
+                )
+                .into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().readonly() || (meta.permissions().mode() & 0o200 == 0) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("secrets directory is read-only: {}", parent.display()),
+                    )
+                    .into());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if meta.permissions().readonly() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("secrets directory is read-only: {}", parent.display()),
+                    )
+                    .into());
+                }
+            }
+            Ok(())
+        }
     }
 }
 
-fn restrict_dir(path: &Path) {
+fn restrict_file(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(not(unix))]
     {
         let _ = path;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -314,9 +362,73 @@ mod tests {
         let dir = temp_dir("perms");
         let path = dir.join("secrets.toml");
         write_private(&path, b"x").unwrap();
-        restrict_file(&path);
+        restrict_file(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_nested_dir_is_created_with_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir("nested-0700");
+        let nested = base.join("config").join("morpheus");
+        let path = nested.join("secrets.toml");
+        let mut store = SecretStore::default();
+        store.set("API_KEY", "secret-value").unwrap();
+        store.save_to(&path).unwrap();
+
+        let dir_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let parent_mode = std::fs::metadata(base.join("config"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, 0o700);
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn readonly_parent_dir_fails_closed_without_mutating_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir("readonly-dir");
+        let ro_dir = base.join("morpheus");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let path = ro_dir.join("secrets.toml");
+        let mut store = SecretStore::default();
+        store.set("API_KEY", "secret-value").unwrap();
+        let err = store.save_to(&path).unwrap_err();
+        match err {
+            RuntimeError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("expected PermissionDenied io error, got {other:?}"),
+        }
+
+        let mode = std::fs::metadata(&ro_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555, "read-only directory mode must never be mutated");
+        assert!(!path.exists(), "no partial secrets file should exist");
+
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn restrict_file_propagates_errors() {
+        let dir = temp_dir("restrict-err");
+        let missing = dir.join("does-not-exist.toml");
+        #[cfg(unix)]
+        {
+            let err = restrict_file(&missing).unwrap_err();
+            assert!(matches!(err, RuntimeError::Io(_)));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

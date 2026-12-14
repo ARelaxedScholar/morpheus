@@ -4709,3 +4709,466 @@ fn native_acp_reload_boundary_still_arms_sealed_handoff() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn spawn_mock_acp_for_epoch_test(dir: &Path, name: &str) -> AcpSession {
+    let script = dir.join(format!("{name}.py"));
+    let body = r#"import json, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess_epoch"}})
+"#;
+    std::fs::write(&script, body).unwrap();
+    AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], dir).unwrap()
+}
+
+fn spawn_mock_codex_for_epoch_test(dir: &Path, name: &str) -> CodexSession {
+    let script = dir.join(format!("{name}.py"));
+    let body = r#"import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    m = json.loads(line)
+    meth = m.get("method")
+    if meth == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+    elif meth == "thread/start":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"thread": {"id": "th_epoch"}}})
+"#;
+    std::fs::write(&script, body).unwrap();
+    let arg = script.to_string_lossy().into_owned();
+    CodexSession::spawn_with("python3", &[&arg], dir).unwrap()
+}
+
+#[test]
+fn cross_pane_epoch_invalidation_for_warm_acp_preserves_handoff() {
+    let (dir_a, mut pane_a) = make_paste_test_state("epoch-acp-a");
+    let (dir_b, mut pane_b) = make_paste_test_state("epoch-acp-b");
+    let epoch_path = dir_a.join("xdg").join("morpheus").join("auth_epochs.json");
+    pane_a.auth_epoch_path = Some(epoch_path.clone());
+    pane_b.auth_epoch_path = Some(epoch_path.clone());
+
+    pane_b.harness = "agy".into();
+    pane_b.model = "gemini-2.5-pro".into();
+    pane_b.permission = PermissionPosture::Ask;
+    let session = spawn_mock_acp_for_epoch_test(&dir_b, "mock_acp");
+    *pane_b.warm_acp.lock().unwrap() = Some(WarmAcp {
+        harness: "agy".into(),
+        model: "gemini-2.5-pro".into(),
+        needs_model: false,
+        effort: None,
+        permission: PermissionPosture::Ask,
+        auth_epoch: 0,
+        session,
+    });
+    pane_b.entries.push(EntryKind::User {
+        text: "remember SECRET_TOKEN_ALPHA".into(),
+        expanded: None,
+    });
+    pane_b.entries.push(EntryKind::Assistant {
+        harness: "agy".into(),
+        text: "acknowledged SECRET_TOKEN_ALPHA".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+
+    assert!(
+        !pane_b.warm_session_needs_respawn(),
+        "matching epoch 0 must keep warm ACP session"
+    );
+
+    let bumped = pane_a.bump_auth_epoch("agy");
+    assert_eq!(bumped, 1);
+    assert!(
+        pane_b.warm_session_needs_respawn(),
+        "cross-pane epoch bump must mark Pane B warm ACP session for respawn"
+    );
+
+    pane_b.dispatch_prompt_with_images("next question".into(), "next question".into(), Vec::new());
+    let handoff = pane_b
+        .pending_handoff
+        .as_deref()
+        .expect("pre-dispatch must arm handoff before appending new prompt");
+    assert!(handoff.contains("[MORPHEUS HANDOFF"), "got: {handoff}");
+    assert!(handoff.contains("SECRET_TOKEN_ALPHA"), "got: {handoff}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent_mode = std::fs::metadata(epoch_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&epoch_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    pane_b.reset_warm_acp();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn cross_pane_epoch_invalidation_for_warm_codex_preserves_handoff() {
+    let (dir_a, mut pane_a) = make_paste_test_state("epoch-codex-a");
+    let (dir_b, mut pane_b) = make_paste_test_state("epoch-codex-b");
+    let epoch_path = dir_a.join("xdg").join("morpheus").join("auth_epochs.json");
+    pane_a.auth_epoch_path = Some(epoch_path.clone());
+    pane_b.auth_epoch_path = Some(epoch_path);
+
+    pane_b.harness = "codex".into();
+    pane_b.model = "gpt-5".into();
+    pane_b.permission = PermissionPosture::Ask;
+    let session = spawn_mock_codex_for_epoch_test(&dir_b, "mock_codex");
+    *pane_b.warm_codex.lock().unwrap() = Some(WarmCodex {
+        harness: "codex".into(),
+        model: "gpt-5".into(),
+        effort: None,
+        permission: PermissionPosture::Ask,
+        auth_epoch: 0,
+        session,
+    });
+    pane_b.entries.push(EntryKind::User {
+        text: "remember SECRET_TOKEN_CODEX".into(),
+        expanded: None,
+    });
+    pane_b.entries.push(EntryKind::Assistant {
+        harness: "codex".into(),
+        text: "noted SECRET_TOKEN_CODEX".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+
+    assert!(!pane_b.warm_session_needs_respawn());
+    assert_eq!(pane_a.bump_auth_epoch("codex"), 1);
+    assert!(pane_b.warm_session_needs_respawn());
+
+    pane_b.dispatch_prompt_with_images("continue".into(), "continue".into(), Vec::new());
+    let handoff = pane_b
+        .pending_handoff
+        .as_deref()
+        .expect("pre-dispatch must arm handoff for stale WarmCodex");
+    assert!(handoff.contains("[MORPHEUS HANDOFF"), "got: {handoff}");
+    assert!(handoff.contains("SECRET_TOKEN_CODEX"), "got: {handoff}");
+
+    pane_b.reset_warm_acp();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn cross_pane_epoch_invalidation_for_cli_session_clears_sid_and_preserves_handoff() {
+    let (dir_a, mut pane_a) = make_paste_test_state("epoch-cli-a");
+    let (dir_b, mut pane_b) = make_paste_test_state("epoch-cli-b");
+    let epoch_path = dir_a.join("xdg").join("morpheus").join("auth_epochs.json");
+    pane_a.auth_epoch_path = Some(epoch_path.clone());
+    pane_b.auth_epoch_path = Some(epoch_path);
+
+    pane_b.harness = "claude".into();
+    pane_b.set_cli_session("claude", "sid-old-0");
+    pane_b.entries.push(EntryKind::User {
+        text: "remember SECRET_TOKEN_CLAUDE".into(),
+        expanded: None,
+    });
+    pane_b.entries.push(EntryKind::Assistant {
+        harness: "claude".into(),
+        text: "noted SECRET_TOKEN_CLAUDE".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+
+    assert!(!pane_b.warm_session_needs_respawn());
+    assert_eq!(pane_a.bump_auth_epoch("claude"), 1);
+    assert!(pane_b.warm_session_needs_respawn());
+
+    // Case 1: `resumed_context` is None -> pre-dispatch arms handoff AND clears stale `cli_session`.
+    pane_b.dispatch_prompt_with_images("next".into(), "next".into(), Vec::new());
+    let handoff = pane_b
+        .pending_handoff
+        .as_deref()
+        .expect("stale cli_session must arm handoff before dispatch");
+    assert!(handoff.contains("SECRET_TOKEN_CLAUDE"), "got: {handoff}");
+    assert!(
+        pane_b.cli_session.lock().unwrap().is_none(),
+        "stale cli_session must be cleared before dispatch"
+    );
+
+    // Case 2: even when `resumed_context` is already armed (e.g. via `apply_resume_session`),
+    // a stale `cli_session` is still unconditionally cleared.
+    pane_b.set_cli_session("claude", "sid-armed-1");
+    pane_b.resumed_context = Some("ALREADY_ARMED_HANDOFF".into());
+    assert_eq!(pane_a.bump_auth_epoch("claude"), 2);
+    pane_b.dispatch_prompt_with_images("again".into(), "again".into(), Vec::new());
+    assert!(
+        pane_b.cli_session.lock().unwrap().is_none(),
+        "stale cli_session must be cleared even when resumed_context was already armed"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn trigger_auth_logout_for_opencode_and_claude_bumps_epoch_and_preserves_handoff() {
+    let (dir_oc, mut state_oc) = make_paste_test_state("logout-opencode");
+    let epoch_path = dir_oc.join("xdg").join("morpheus").join("auth_epochs.json");
+    state_oc.auth_epoch_path = Some(epoch_path.clone());
+    state_oc.harness = "opencode".into();
+    state_oc.set_cli_session("opencode", "oc-sid-1");
+    state_oc.entries.push(EntryKind::User {
+        text: "preserve OPENCODE_CTX_99".into(),
+        expanded: None,
+    });
+    state_oc.entries.push(EntryKind::Assistant {
+        harness: "opencode".into(),
+        text: "ack OPENCODE_CTX_99".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+
+    state_oc.trigger_auth_logout("opencode", None, false, true);
+    assert_eq!(state_oc.current_auth_epoch("opencode"), 1);
+    assert!(state_oc.cli_session.lock().unwrap().is_none());
+    let oc_handoff = state_oc
+        .resumed_context
+        .as_deref()
+        .expect("opencode logout/switch must preserve handoff before early return");
+    assert!(oc_handoff.contains("OPENCODE_CTX_99"), "got: {oc_handoff}");
+    state_oc.cancel_active_auth_login();
+
+    let (dir_cl, mut state_cl) = make_paste_test_state("logout-claude");
+    state_cl.auth_epoch_path = Some(epoch_path);
+    state_cl.harness = "claude".into();
+    state_cl.set_cli_session("claude", "cl-sid-1");
+    state_cl.entries.push(EntryKind::User {
+        text: "preserve CLAUDE_CTX_88".into(),
+        expanded: None,
+    });
+    state_cl.entries.push(EntryKind::Assistant {
+        harness: "claude".into(),
+        text: "ack CLAUDE_CTX_88".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+
+    state_cl.trigger_auth_logout("claude", None, false, false);
+    assert_eq!(state_cl.current_auth_epoch("claude"), 1);
+    assert!(state_cl.cli_session.lock().unwrap().is_none());
+    let cl_handoff = state_cl
+        .resumed_context
+        .as_deref()
+        .expect("claude logout must preserve handoff");
+    assert!(cl_handoff.contains("CLAUDE_CTX_88"), "got: {cl_handoff}");
+
+    let _ = std::fs::remove_dir_all(&dir_oc);
+    let _ = std::fs::remove_dir_all(&dir_cl);
+}
+
+#[test]
+fn poll_auth_hub_settled_transitions_bump_epoch_and_ignore_agy_quota_pct() {
+    let (dir, mut state) = make_paste_test_state("auth-hub-settled");
+    let epoch_path = dir.join("xdg").join("morpheus").join("auth_epochs.json");
+    state.auth_epoch_path = Some(epoch_path);
+    state.harness = "claude".into();
+    state.set_cli_session("claude", "cl-sid-settled");
+    state.entries.push(EntryKind::User {
+        text: "keep HUB_CTX_77".into(),
+        expanded: None,
+    });
+    state.entries.push(EntryKind::Assistant {
+        harness: "claude".into(),
+        text: "noted HUB_CTX_77".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+
+    // Drain any initial background probe queued by TuiState::new, and seed clean entries.
+    while state.auth_hub.rx.try_recv().is_ok() {}
+
+    // 1. Initial settled observation for agy & claude must NOT bump epoch.
+    let mut agy_ok = HarnessAuthEntry::placeholder("agy");
+    agy_ok.installed = true;
+    agy_ok.status = AuthStatusKind::SignedIn;
+    agy_ok.account = "Gemini 100% · Claude/GPT 80%".into();
+    agy_ok.detail = "Google account".into();
+
+    let mut claude_a = HarnessAuthEntry::placeholder("claude");
+    claude_a.installed = true;
+    claude_a.status = AuthStatusKind::SignedIn;
+    claude_a.account = "alice@example.com".into();
+    claude_a.detail = "oauth".into();
+
+    state
+        .auth_hub
+        .tx
+        .send(AuthHubMsg::Entry(agy_ok))
+        .unwrap();
+    state
+        .auth_hub
+        .tx
+        .send(AuthHubMsg::Entry(claude_a))
+        .unwrap();
+    assert!(state.poll_auth_hub());
+    assert_eq!(state.current_auth_epoch("agy"), 0);
+    assert_eq!(state.current_auth_epoch("claude"), 0);
+
+    // 2. agy quota percentage change must NOT be treated as an account switch.
+    let mut agy_low = HarnessAuthEntry::placeholder("agy");
+    agy_low.installed = true;
+    agy_low.status = AuthStatusKind::QuotaExhausted;
+    agy_low.account = "Gemini 0% · Claude/GPT 40%".into();
+    agy_low.detail = "resets soon".into();
+    state
+        .auth_hub
+        .tx
+        .send(AuthHubMsg::Entry(agy_low))
+        .unwrap();
+    assert!(state.poll_auth_hub());
+    assert_eq!(state.current_auth_epoch("agy"), 0);
+
+    // 3. Simulating probe_one setting entries[*].status = Checking must NOT wipe last_settled,
+    //    so a subsequent SignedIn with a new account on claude bumps the epoch and arms handoff.
+    if let Some(slot) = state
+        .auth_hub
+        .entries
+        .iter_mut()
+        .find(|e| e.harness == "claude")
+    {
+        slot.status = AuthStatusKind::Checking;
+        slot.account = "checking…".into();
+    }
+    let mut claude_b = HarnessAuthEntry::placeholder("claude");
+    claude_b.installed = true;
+    claude_b.status = AuthStatusKind::SignedIn;
+    claude_b.account = "bob@example.com".into();
+    claude_b.detail = "oauth".into();
+    state
+        .auth_hub
+        .tx
+        .send(AuthHubMsg::Entry(claude_b))
+        .unwrap();
+    assert!(state.poll_auth_hub());
+    assert_eq!(state.current_auth_epoch("claude"), 1);
+    assert!(state.cli_session.lock().unwrap().is_none());
+    let handoff = state
+        .resumed_context
+        .as_deref()
+        .expect("settled account change must arm handoff");
+    assert!(handoff.contains("HUB_CTX_77"), "got: {handoff}");
+
+    // 4. agy SignedIn/QuotaExhausted -> SignedOut DOES bump epoch.
+    let mut agy_out = HarnessAuthEntry::placeholder("agy");
+    agy_out.installed = true;
+    agy_out.status = AuthStatusKind::SignedOut;
+    agy_out.account = "not signed in".into();
+    state
+        .auth_hub
+        .tx
+        .send(AuthHubMsg::Entry(agy_out))
+        .unwrap();
+    assert!(state.poll_auth_hub());
+    assert_eq!(state.current_auth_epoch("agy"), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn force_send_pivots_in_place_on_builtin_and_preserves_partial_before_steer() {
+    let dir = std::env::temp_dir().join(format!("morpheus-pivot-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App {
+        dir: dir.clone(),
+        tab: "main".into(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: None,
+    };
+    let engine = MorpheusEngine::open(&dir, "testhost", "main").unwrap();
+    let mut state =
+        TuiState::new(&app, &engine, Some("free".to_string()), None, None, None).unwrap();
+    state.harness = "morpheus".into();
+
+    let (tx, rx) = mpsc::channel();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    state.worker_rx = Some(rx);
+    *state.active_cancel.lock().unwrap() = Some(ActiveCancel::Builtin {
+        flag: Arc::clone(&cancel_flag),
+        token: TurnToken::new(1),
+    });
+    state.live_text = "partial streamed answer".into();
+
+    // First force_send (Alt+Enter / Ctrl+S) pivots in-place via steer mailbox
+    // instead of hard-cancelling the built-in loop.
+    state.input = "switch to lexer".into();
+    state.cursor = state.input.len();
+    state.force_send();
+    assert!(
+        !cancel_flag.load(Ordering::SeqCst),
+        "first force_send on built-in loop must pivot in-place, not hard-cancel"
+    );
+    assert_eq!(state.steers().as_slice(), ["switch to lexer"]);
+
+    // When BuiltinEvent::Steered(preempted_stream=true) arrives, the partial
+    // assistant text is committed BEFORE the user's steer entry and live_text clears.
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::Steered {
+        turn: 1,
+        preempted_stream: true,
+        skipped_tools: 0,
+    }))
+    .unwrap();
+    assert!(state.poll_worker());
+    assert!(state.live_text.is_empty());
+    let len = state.entries.len();
+    assert!(len >= 2);
+    assert!(
+        matches!(
+            &state.entries[len - 2],
+            EntryKind::Assistant { text, footer, .. }
+                if text == "partial streamed answer" && footer == "steered · pivoted mid-stream"
+        ),
+        "partial assistant text must precede the user steer bubble: {:?}",
+        &state.entries[len - 2..]
+    );
+    assert!(
+        matches!(
+            &state.entries[len - 1],
+            EntryKind::User { text, .. } if text == "switch to lexer"
+        ),
+        "user steer bubble must follow the partial assistant entry"
+    );
+
+    // Second force_send while a steer is already pending falls through to hard cancel.
+    state.dry_run = true;
+    state.input = "hard stop now".into();
+    state.cursor = state.input.len();
+    state.force_send();
+    assert!(
+        cancel_flag.load(Ordering::SeqCst),
+        "second force_send with a pending steer must hard-cancel"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

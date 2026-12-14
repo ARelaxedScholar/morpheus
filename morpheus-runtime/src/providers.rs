@@ -417,7 +417,20 @@ pub trait Provider: Send + Sync {
         cancel: Option<&AtomicBool>,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<ProviderResponse> {
-        if is_cancelled(cancel) {
+        self.complete_streaming_until(request, &|| is_cancelled(cancel), on_delta)
+    }
+
+    /// Complete a turn while forwarding assistant text deltas and checking a
+    /// cooperative stop predicate before sending and between streamed chunks.
+    /// Returning `true` from `should_stop` aborts the stream immediately with
+    /// [`RuntimeError::Cancelled`].
+    fn complete_streaming_until(
+        &self,
+        request: &ProviderRequest,
+        should_stop: &dyn Fn() -> bool,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ProviderResponse> {
+        if should_stop() {
             return Err(RuntimeError::Cancelled);
         }
         self.complete_streaming(request, on_delta)
@@ -916,14 +929,14 @@ impl HttpProvider {
     }
 
     fn post_json(&self, body: &Value) -> Result<Value> {
-        self.post_json_cancellable(body, None)
+        self.post_json_until(body, &|| false)
     }
 
-    fn post_json_cancellable(&self, body: &Value, cancel: Option<&AtomicBool>) -> Result<Value> {
+    fn post_json_until(&self, body: &Value, should_stop: &dyn Fn() -> bool) -> Result<Value> {
         let endpoint = self.config.endpoint();
         let total_attempts = self.max_retries.saturating_add(1);
         for attempt in 0..total_attempts {
-            if is_cancelled(cancel) {
+            if should_stop() {
                 return Err(RuntimeError::Cancelled);
             }
             match self.post_json_once(&endpoint, body) {
@@ -933,7 +946,7 @@ impl HttpProvider {
                         let delay = err
                             .retry_after
                             .unwrap_or_else(|| backoff_delay(self.retry_base_delay, attempt));
-                        if !delay.is_zero() && !sleep_cancellable(delay, cancel) {
+                        if !delay.is_zero() && !sleep_until(delay, should_stop) {
                             return Err(RuntimeError::Cancelled);
                         }
                         continue;
@@ -954,24 +967,20 @@ impl HttpProvider {
     }
 }
 
-/// Sleep for `delay`, waking every 25ms to observe `cancel`. Returns `false`
-/// if cancelled before the delay completed.
-fn sleep_cancellable(delay: Duration, cancel: Option<&AtomicBool>) -> bool {
-    let Some(flag) = cancel else {
-        std::thread::sleep(delay);
-        return true;
-    };
+/// Sleep for `delay`, waking every 25ms to observe `should_stop`. Returns
+/// `false` if stopped before the delay completed.
+fn sleep_until(delay: Duration, should_stop: &dyn Fn() -> bool) -> bool {
     const SLICE: Duration = Duration::from_millis(25);
     let mut remaining = delay;
     while !remaining.is_zero() {
-        if flag.load(Ordering::Relaxed) {
+        if should_stop() {
             return false;
         }
         let step = remaining.min(SLICE);
         std::thread::sleep(step);
         remaining = remaining.saturating_sub(step);
     }
-    !flag.load(Ordering::Relaxed)
+    !should_stop()
 }
 
 struct HttpAttemptError {
@@ -1008,13 +1017,13 @@ impl Provider for HttpProvider {
         self.complete_streaming_cancellable(request, None, on_delta)
     }
 
-    fn complete_streaming_cancellable(
+    fn complete_streaming_until(
         &self,
         request: &ProviderRequest,
-        cancel: Option<&AtomicBool>,
+        should_stop: &dyn Fn() -> bool,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<ProviderResponse> {
-        if is_cancelled(cancel) {
+        if should_stop() {
             return Err(RuntimeError::Cancelled);
         }
         let endpoint = self.config.endpoint();
@@ -1060,20 +1069,20 @@ impl Provider for HttpProvider {
             }
             Err(error) => {
                 // A streaming request that never started is safe to retry as a
-                // normal completion unless the caller already cancelled.
+                // normal completion unless the caller already stopped.
                 let _ = error;
-                if is_cancelled(cancel) {
+                if should_stop() {
                     return Err(RuntimeError::Cancelled);
                 }
                 return match self.config.kind {
                     ProviderKind::OpenAiCompatible => {
                         let body = openai_body(request);
-                        let value = self.post_json_cancellable(&body, cancel)?;
+                        let value = self.post_json_until(&body, should_stop)?;
                         parse_openai_response(&value)
                     }
                     ProviderKind::Anthropic => {
                         let body = anthropic_body(request);
-                        let value = self.post_json_cancellable(&body, cancel)?;
+                        let value = self.post_json_until(&body, should_stop)?;
                         parse_anthropic_response(&value)
                     }
                 };
@@ -1082,9 +1091,9 @@ impl Provider for HttpProvider {
         let reader = BufReader::new(response.into_reader());
         match self.config.kind {
             ProviderKind::OpenAiCompatible => {
-                parse_openai_stream_cancellable(reader, cancel, on_delta)
+                parse_openai_stream_until(reader, should_stop, on_delta)
             }
-            ProviderKind::Anthropic => parse_anthropic_stream_cancellable(reader, cancel, on_delta),
+            ProviderKind::Anthropic => parse_anthropic_stream_until(reader, should_stop, on_delta),
         }
     }
 }
@@ -1291,16 +1300,17 @@ fn openai_body(request: &ProviderRequest) -> Value {
 
 /// Iterate Server-Sent Events, calling `on_event(event_name, data)` for each
 /// complete event. Handles multi-line `data:` fields and a trailing event,
-/// aborting immediately with [`RuntimeError::Cancelled`] when `cancel` is set.
-fn read_sse_events_cancellable<R: BufRead>(
+/// aborting immediately with [`RuntimeError::Cancelled`] when `should_stop`
+/// returns `true`.
+fn read_sse_events_until<R: BufRead>(
     reader: R,
-    cancel: Option<&AtomicBool>,
+    should_stop: &dyn Fn() -> bool,
     mut on_event: impl FnMut(Option<&str>, &str) -> Result<bool>,
 ) -> Result<()> {
     let mut event_name: Option<String> = None;
     let mut data = String::new();
     for line in reader.lines() {
-        if is_cancelled(cancel) {
+        if should_stop() {
             return Err(RuntimeError::Cancelled);
         }
         let line = line
@@ -1308,11 +1318,14 @@ fn read_sse_events_cancellable<R: BufRead>(
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
             if !data.is_empty() {
-                if is_cancelled(cancel) {
+                if should_stop() {
                     return Err(RuntimeError::Cancelled);
                 }
                 let keep_going = on_event(event_name.take().as_deref(), &data)?;
                 data.clear();
+                if should_stop() {
+                    return Err(RuntimeError::Cancelled);
+                }
                 if !keep_going {
                     return Ok(());
                 }
@@ -1329,7 +1342,7 @@ fn read_sse_events_cancellable<R: BufRead>(
             data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
         }
     }
-    if is_cancelled(cancel) {
+    if should_stop() {
         return Err(RuntimeError::Cancelled);
     }
     if !data.is_empty() {
@@ -1354,12 +1367,21 @@ fn parse_openai_stream<R: BufRead>(
     reader: R,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<ProviderResponse> {
-    parse_openai_stream_cancellable(reader, None, on_delta)
+    parse_openai_stream_until(reader, &|| false, on_delta)
 }
 
+#[cfg(test)]
 fn parse_openai_stream_cancellable<R: BufRead>(
     reader: R,
     cancel: Option<&AtomicBool>,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<ProviderResponse> {
+    parse_openai_stream_until(reader, &|| is_cancelled(cancel), on_delta)
+}
+
+fn parse_openai_stream_until<R: BufRead>(
+    reader: R,
+    should_stop: &dyn Fn() -> bool,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<ProviderResponse> {
     let mut text = String::new();
@@ -1369,7 +1391,7 @@ fn parse_openai_stream_cancellable<R: BufRead>(
     let mut stop_reason = None;
     let mut done = false;
 
-    read_sse_events_cancellable(reader, cancel, |_event, data| {
+    read_sse_events_until(reader, should_stop, |_event, data| {
         let data = data.trim();
         if data.is_empty() {
             return Ok(true);
@@ -1453,12 +1475,21 @@ fn parse_anthropic_stream<R: BufRead>(
     reader: R,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<ProviderResponse> {
-    parse_anthropic_stream_cancellable(reader, None, on_delta)
+    parse_anthropic_stream_until(reader, &|| false, on_delta)
 }
 
+#[cfg(test)]
 fn parse_anthropic_stream_cancellable<R: BufRead>(
     reader: R,
     cancel: Option<&AtomicBool>,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<ProviderResponse> {
+    parse_anthropic_stream_until(reader, &|| is_cancelled(cancel), on_delta)
+}
+
+fn parse_anthropic_stream_until<R: BufRead>(
+    reader: R,
+    should_stop: &dyn Fn() -> bool,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<ProviderResponse> {
     let mut text = String::new();
@@ -1467,7 +1498,7 @@ fn parse_anthropic_stream_cancellable<R: BufRead>(
     let mut output_tokens = 0u64;
     let mut stop_reason = None;
 
-    read_sse_events_cancellable(reader, cancel, |event, data| {
+    read_sse_events_until(reader, should_stop, |event, data| {
         let data = data.trim();
         if data.is_empty() {
             return Ok(true);

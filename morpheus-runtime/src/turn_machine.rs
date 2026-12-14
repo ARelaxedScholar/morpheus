@@ -350,7 +350,9 @@ impl TurnMachine {
                 if !is_active {
                     return effects;
                 }
-                let finished = self.active_turn.take().unwrap();
+                let Some(finished) = self.active_turn.take() else {
+                    return effects;
+                };
                 if finished.cancelling {
                     self.restore_pending_handoff();
                     self.mark_running_workers_cancelled("cancelled", &mut effects);
@@ -376,7 +378,9 @@ impl TurnMachine {
                 if !is_active {
                     return effects;
                 }
-                let failed = self.active_turn.take().unwrap();
+                let Some(failed) = self.active_turn.take() else {
+                    return effects;
+                };
                 self.restore_pending_handoff();
                 self.mark_running_workers_cancelled("failed", &mut effects);
                 self.requeue_steers(failed.kind);
@@ -638,6 +642,28 @@ mod tests {
             kind: TurnKind::Acp,
         });
         assert_eq!(dispatched_prompts(&e)[0].1, "fresh");
+    }
+
+    #[test]
+    fn mismatched_turn_finish_and_fail_are_ignored_without_panicking() {
+        let mut tm = TurnMachine::new();
+        // Idle: mismatched turn events produce no effects and do not panic.
+        assert!(tm.step(TurnEvent::TurnFinished { turn_id: 99 }).is_empty());
+        assert!(tm.step(TurnEvent::TurnFailed { turn_id: 99 }).is_empty());
+
+        // Active turn 1: events for turn 99 leave active turn intact.
+        let e = tm.step(TurnEvent::SubmitPrompt {
+            text: "hello".into(),
+            kind: TurnKind::Acp,
+        });
+        assert_eq!(dispatched_prompts(&e)[0].0, 1);
+        assert!(tm.step(TurnEvent::TurnFinished { turn_id: 99 }).is_empty());
+        assert!(tm.step(TurnEvent::TurnFailed { turn_id: 99 }).is_empty());
+        assert_eq!(tm.active_turn.as_ref().map(|t| t.id), Some(1));
+
+        // Matching turn_id finishes cleanly.
+        assert!(tm.step(TurnEvent::TurnFinished { turn_id: 1 }).is_empty());
+        assert!(tm.active_turn.is_none());
     }
 
     #[test]

@@ -950,18 +950,18 @@ fn resolve_resumable_session_in(
     }
     let exact_hit = !exact.is_empty();
     let matches = if exact_hit { exact } else { prefix };
-    match matches.len() {
-        0 => SessionResolution::NotFound,
-        1 => {
-            let candidate = matches.into_iter().next().expect("one candidate");
+    let mut iter = matches.into_iter();
+    match (iter.next(), iter.len()) {
+        (None, _) => SessionResolution::NotFound,
+        (Some(candidate), 0) => {
             let path = candidate.path.clone();
             match candidate.into_resumable() {
                 Some(session) => SessionResolution::Found(session),
                 None => SessionResolution::Unreadable(path),
             }
         }
-        count => SessionResolution::Ambiguous {
-            matches: count,
+        (Some(_), rest) => SessionResolution::Ambiguous {
+            matches: rest + 1,
             exact: exact_hit,
         },
     }

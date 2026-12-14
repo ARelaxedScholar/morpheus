@@ -277,31 +277,37 @@ impl LedgerRow {
         row
     }
 
-    /// SHA-256 over the row with `row_sha256` blanked, including the `prev` link.
-    pub fn compute_sha256(&self) -> String {
+    /// Compute the SHA-256 over the row with `row_sha256` blanked, including the `prev` link.
+    pub fn try_compute_sha256(&self) -> Result<String> {
         if self.row_sha256.is_empty() {
-            let bytes = serde_json::to_vec(self).expect("ledger row is serializable");
-            return sha256_hex(&bytes);
+            let bytes = serde_json::to_vec(self)?;
+            return Ok(sha256_hex(&bytes));
         }
         let mut clone = self.clone();
         clone.row_sha256.clear();
-        let bytes = serde_json::to_vec(&clone).expect("ledger row is serializable");
-        sha256_hex(&bytes)
+        let bytes = serde_json::to_vec(&clone)?;
+        Ok(sha256_hex(&bytes))
     }
 
-    fn compute_sha256_mut(&mut self) -> String {
+    /// SHA-256 over the row with `row_sha256` blanked, including the `prev` link.
+    pub fn compute_sha256(&self) -> String {
+        self.try_compute_sha256().unwrap_or_default()
+    }
+
+    fn compute_sha256_mut(&mut self) -> Result<String> {
         let saved = std::mem::take(&mut self.row_sha256);
-        let bytes = serde_json::to_vec(self).expect("ledger row is serializable");
+        let bytes = serde_json::to_vec(self);
         self.row_sha256 = saved;
-        sha256_hex(&bytes)
+        let bytes = bytes?;
+        Ok(sha256_hex(&bytes))
     }
 
-    fn seal(mut self, seq: u64, prev_row_sha256: String) -> Self {
+    fn seal(mut self, seq: u64, prev_row_sha256: String) -> Result<Self> {
         self.seq = seq;
         self.prev_row_sha256 = prev_row_sha256;
         self.row_sha256.clear();
-        self.row_sha256 = self.compute_sha256();
-        self
+        self.row_sha256 = self.try_compute_sha256()?;
+        Ok(self)
     }
 }
 
@@ -394,7 +400,7 @@ impl SightLedger {
             Some(last) => (last.seq + 1, last.row_sha256),
             None => (1, GENESIS_SHA256.to_string()),
         };
-        let sealed = row.seal(seq, prev);
+        let sealed = row.seal(seq, prev)?;
         let mut line = serde_json::to_vec(&sealed)?;
         line.push(b'\n');
         file.write_all(&line)?;
@@ -630,7 +636,7 @@ impl SightLedger {
                     detail: "prev_row_sha256 does not match the previous row".into(),
                 });
             }
-            let recomputed = row.compute_sha256_mut();
+            let recomputed = row.compute_sha256_mut()?;
             if recomputed != row.row_sha256 {
                 return Err(RuntimeError::ChainBroken {
                     seq: row.seq,
@@ -944,6 +950,27 @@ mod tests {
                 (31, RowKind::DeliveryRefused),
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_compute_sha256_matches_compute_sha256_and_sealed_hash() {
+        let dir = crate::test_support::temp_dir("ledger-try-sha");
+        let ledger = SightLedger::open(&dir, "host-sha", "tab-1").unwrap();
+        let unsealed = sample_request_row("req_sha");
+        assert_eq!(
+            unsealed.try_compute_sha256().unwrap(),
+            unsealed.compute_sha256()
+        );
+
+        let sealed = ledger.append(unsealed).unwrap();
+        assert!(!sealed.row_sha256.is_empty());
+        assert_eq!(sealed.try_compute_sha256().unwrap(), sealed.row_sha256);
+        assert_eq!(sealed.compute_sha256(), sealed.row_sha256);
+
+        let report = ledger.verify_chain().unwrap();
+        assert!(report.verified);
+        assert_eq!(report.head_sha256, sealed.row_sha256);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
