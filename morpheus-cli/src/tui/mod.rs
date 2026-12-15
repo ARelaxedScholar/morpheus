@@ -78,14 +78,15 @@ use morpheus_runtime::sessions::{
 use morpheus_runtime::team as team_config;
 use morpheus_runtime::{
     acp_command_for, acp_permission_args_for, adapter_for, all_harness_specs,
-    detect_image_media_type, encode_base64, image_extension_for_mime, is_acp_harness,
-    read_only_native_tools, reload_custom_harnesses, run_acp_logout, save_user_harness_manifest,
-    AcpCancelHandle, AcpEvent, AcpPermissionAnswer, AcpPermissionRequest, AcpSession,
-    AgentSteerMap, CodexCancelHandle, CodexSession, ContextUsage, DispatchConfig, DispatchEvent,
-    DispatchTarget, HandoffMessage, HarnessManifest, HarnessPermissionsManifest, ImagePart,
-    McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine,
-    PermissionPosture, PlanJournal, PlanRun, PlanRunStatus, RowKind, RuntimeError, ShapeAccounting,
-    MAX_IMAGE_ATTACHMENT_BYTES,
+    detect_image_media_type, encode_base64, format_compact_tokens, image_extension_for_mime,
+    input_accounting_for_harness, is_acp_harness, read_only_native_tools, reload_custom_harnesses,
+    run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent, AcpPermissionAnswer,
+    AcpPermissionRequest, AcpSession, AgentSteerMap, CodexCancelHandle, CodexSession, ContextUsage,
+    DispatchConfig, DispatchEvent, DispatchTarget, HandoffAudit, HandoffMessage, HandoffPacket,
+    HarnessManifest, HarnessPermissionsManifest, ImagePart, McpConfigFile, McpManager, McpRegistry,
+    McpServer, McpTransport, MorpheusEngine, PermissionPosture, PlanJournal, PlanRun,
+    PlanRunStatus, RowKind, RuntimeError, SessionUsageLedger, ShapeAccounting, TokenTotals,
+    TurnUsage, TurnUsageAccumulator, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -135,7 +136,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/name", "<name>  rename the current session tab"),
     ("/settings", "interactive TUI settings editor"),
     ("/mouse", "[on|off]  toggle terminal mouse capture (on by default; off = native text select/copy)"),
-    ("/permission", "[reject|ask|allow]  tool authority posture (allow = YOLO auto-approve)"),
+    ("/permission", "[reject|ask|allow]  tool & plan authority posture (allow = YOLO auto-approve)"),
+    ("/yolo", "[on|off]  toggle YOLO mode (auto-approve tools and orchestrator plans)"),
     ("/profile", "[name]  switch or create an isolated memory profile (remembered per dir)"),
     ("/team", "[slot] [harness/model|clear]  configure orchestrator team in modal (Ctrl+G / Alt+T)"),
     ("/skills", "[query] · show <name> · use <name> · clear  list/borrow harness skills"),
@@ -158,6 +160,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/theme", "[name]  list or hot-swap color theme"),
     ("/keybindings", "[reload]  show or reload global keybindings"),
     ("/swap", "<harness>  switch harness (seals HandoffPacket mid-thread)"),
+    ("/handoff", "[raw]  inspect last handoff receipt (carried vs. folded vs. dropped)"),
+    ("/usage", "cumulative token accounting by harness, model & handoff overhead"),
     ("/inspect", "toggle right-side Grant/Ledger/Models inspector"),
     ("/agents", "open the live sub-agent monitor (Alt+A)"),
     ("/plan", "[runs|list|resume [id]] review a pending plan, list durable runs, or resume one"),
@@ -608,6 +612,13 @@ impl AgentView {
 #[derive(Debug, Clone, Default)]
 struct AgentsPane {
     open: bool,
+    /// True when Morpheus opened the pane automatically for an active
+    /// delegation/plan run, so it can close cleanly once execution finishes
+    /// unless the operator took ownership of it.
+    auto_opened: bool,
+    /// True after the operator manually closes the pane during the current
+    /// run so subsequent step/dispatch starts do not pop it back open.
+    auto_open_dismissed: bool,
     agents: Vec<AgentView>,
     selected: usize,
     steering: Option<InlineEditor>,
@@ -621,6 +632,41 @@ impl AgentsPane {
         self.agents.clear();
         self.selected = 0;
         self.steering = None;
+        self.auto_open_dismissed = false;
+        if self.auto_opened {
+            self.open = false;
+            self.auto_opened = false;
+        }
+    }
+
+    fn auto_open(&mut self) {
+        if !self.open && !self.auto_open_dismissed && !self.agents.is_empty() {
+            self.open = true;
+            self.auto_opened = true;
+        }
+    }
+
+    fn open_manual(&mut self) {
+        self.open = true;
+        self.auto_opened = false;
+        self.auto_open_dismissed = false;
+    }
+
+    fn dismiss(&mut self) {
+        self.open = false;
+        self.auto_opened = false;
+        self.auto_open_dismissed = true;
+    }
+
+    fn pin(&mut self) {
+        self.auto_opened = false;
+    }
+
+    fn close_if_auto_opened(&mut self) {
+        if self.open && self.auto_opened {
+            self.open = false;
+            self.auto_opened = false;
+        }
     }
 
     /// Palette-derived spans are baked into the rendered cache; drop every
@@ -635,8 +681,10 @@ impl AgentsPane {
     /// state. Called when a validated plan is accepted.
     fn load_plan(&mut self, plan: &TeamPlan) {
         let open = self.open;
+        let auto_opened = self.auto_opened;
         self.clear();
         self.open = open;
+        self.auto_opened = auto_opened;
         self.agents = plan
             .steps
             .iter()
@@ -818,7 +866,11 @@ impl AgentsPane {
                 // their scroll and follow state.
                 agent.scroll = 0;
                 agent.follow = true;
-                if first_tab {
+                let selected_inactive = self
+                    .agents
+                    .get(self.selected)
+                    .is_some_and(|current| !current.state.is_running());
+                if first_tab || (self.auto_opened && selected_inactive) {
                     self.selected = index;
                 }
             }
@@ -895,6 +947,10 @@ impl AgentsPane {
                 if clamp_agent_output(&mut agent.output) {
                     agent.output_version = agent.output_version.saturating_add(1);
                 }
+            }
+            DispatchEvent::Waiting { .. } => {
+                // Informational heartbeat from the quiet-child watchdog: do
+                // not alter running or terminal state.
             }
             DispatchEvent::Finished {
                 id,
@@ -1471,6 +1527,7 @@ struct WarmAcp {
     permission: PermissionPosture,
     auth_epoch: u64,
     session: AcpSession,
+    last_thread_total: TokenTotals,
 }
 
 impl WarmAcp {
@@ -1494,6 +1551,7 @@ impl WarmAcp {
                 let outcome = warm.session.resume_or_new(id, dir)?;
                 warm.needs_model = outcome != AcpResume::Loaded;
                 warm.effort = None;
+                warm.last_thread_total = TokenTotals::default();
                 return Ok((warm, outcome));
             }
         }
@@ -1509,6 +1567,7 @@ impl WarmAcp {
                 permission,
                 auth_epoch: spawn_epoch,
                 session,
+                last_thread_total: TokenTotals::default(),
             },
             outcome,
         ))
@@ -1522,6 +1581,16 @@ struct WarmCodex {
     permission: PermissionPosture,
     auth_epoch: u64,
     session: CodexSession,
+    last_thread_total: TokenTotals,
+}
+
+#[derive(Debug, Clone)]
+struct HandoffSnapshot {
+    packet: HandoffPacket,
+    audit: HandoffAudit,
+    target_model: String,
+    delivered: bool,
+    recorded_in_usage: bool,
 }
 
 /// Identity and lifecycle of one dispatched turn.
@@ -1610,6 +1679,7 @@ enum WorkerResult {
         tools: Vec<ToolPill>,
         footer: String,
         next_fuel: Option<u64>,
+        usage: Option<TurnUsage>,
     },
     DryRun {
         title: String,
@@ -1978,6 +2048,9 @@ struct SavedBranch {
     tab: String,
     entries: Vec<EntryKind>,
     archived_turns: usize,
+    usage_ledger: SessionUsageLedger,
+    context_usage: Option<ContextUsage>,
+    last_handoff: Option<HandoffSnapshot>,
 }
 
 struct TreeModal {
@@ -3938,7 +4011,12 @@ fn bump_harness_auth_epoch(path: Option<&Path>, harness: &str) -> u64 {
 
     let key = canonical_auth_harness(harness);
     let mut store = read_auth_epoch_store(path);
-    let next = store.epochs.get(&key).copied().unwrap_or(0).saturating_add(1);
+    let next = store
+        .epochs
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
     store.epochs.insert(key, next);
     let Ok(bytes) = serde_json::to_vec_pretty(&store) else {
         return 0;
@@ -4017,7 +4095,8 @@ impl AuthHub {
     }
 
     fn mark_bumped_for_probe(&mut self, harness: &str) {
-        self.bumped_for_probe.insert(canonical_auth_harness(harness));
+        self.bumped_for_probe
+            .insert(canonical_auth_harness(harness));
     }
 
     fn consume_bumped_probe(&mut self, canonical_harness: &str) -> bool {
@@ -4089,6 +4168,7 @@ struct UiHitMap {
     auth_action_buttons: Vec<(Rect, AuthAction)>,
     team_action_buttons: Vec<(Rect, TeamAction)>,
     orchestrator_strip_slots: Vec<(Rect, Option<TeamSlot>)>,
+    orchestrator_strip_agents_pill: Option<Rect>,
     top_bar_team_pill: Option<Rect>,
     top_bar_auth_pill: Option<Rect>,
 }
@@ -4332,6 +4412,10 @@ struct TuiState {
     live_status: Option<String>,
     /// Last reported context-window usage for the active harness.
     context_usage: Option<ContextUsage>,
+    /// Cumulative token accounting across all turns, harnesses, models, and switches.
+    usage_ledger: SessionUsageLedger,
+    /// Last sealed handoff packet and its transparency audit, for `/handoff` and X-Ray.
+    last_handoff: Option<HandoffSnapshot>,
     /// User keybindings; defaults mirror the historical ctrl chords.
     keymap: Keymap,
     keymap_source: Option<PathBuf>,
@@ -4720,6 +4804,8 @@ impl TuiState {
             live_phase_thought: false,
             live_status: None,
             context_usage: None,
+            usage_ledger: SessionUsageLedger::new(),
+            last_handoff: None,
             keymap,
             keymap_source,
             keymap_warnings,
@@ -4834,7 +4920,11 @@ impl TuiState {
             {
                 let from = self.harness.clone();
                 if let Ok(engine) = self.open_engine() {
-                    self.queue_switch_handoff(&engine, &from, spec.name);
+                    self.queue_switch_handoff(&engine, &from, spec.name, Some(&binding.model));
+                }
+            } else if let Some(handoff) = &mut self.last_handoff {
+                if !handoff.delivered && handoff.audit.target_harness == spec.name {
+                    handoff.target_model = binding.model.clone();
                 }
             }
             let changed = harness_changed || model_changed;
@@ -5309,6 +5399,14 @@ impl TuiState {
                 changed = true;
             }
         }
+        if let Some(handoff) = &mut self.last_handoff {
+            handoff.delivered = true;
+            if !handoff.recorded_in_usage {
+                self.usage_ledger
+                    .record_handoff(&handoff.audit, &handoff.target_model);
+                handoff.recorded_in_usage = true;
+            }
+        }
         for entry in &mut self.entries {
             if let EntryKind::ContextBoundary { delivered, .. } = entry {
                 if !*delivered {
@@ -5335,10 +5433,14 @@ impl TuiState {
         self.auto_scroll = true;
     }
 
-    /// Clear every pending resume/swap artifact when the session scope changes.
+    /// Clear every pending resume/swap artifact and session-scoped usage
+    /// counters when the session scope changes.
     fn reset_pending_session_context(&mut self) {
         self.resumed_context = None;
         self.pending_handoff = None;
+        self.last_handoff = None;
+        self.context_usage = None;
+        self.usage_ledger = SessionUsageLedger::new();
         self.pending_skill = None;
         self.skill_for_turn = None;
         self.last_prompt = None;
@@ -5346,10 +5448,24 @@ impl TuiState {
         self.queued_prompts.clear();
     }
 
+    fn clear_undelivered_handoff(&mut self) -> bool {
+        if self.last_handoff.as_ref().is_some_and(|h| !h.delivered) {
+            self.last_handoff = None;
+            true
+        } else {
+            false
+        }
+    }
+
     fn restore_pending_handoff(&mut self) {
         if let Some(context) = self.pending_handoff.take() {
             if self.resumed_context.is_none() {
                 self.resumed_context = Some(context);
+            }
+        }
+        if let Some(handoff) = &mut self.last_handoff {
+            if !handoff.recorded_in_usage {
+                handoff.delivered = false;
             }
         }
         if let Some(skill) = self.skill_for_turn.take() {
@@ -6140,7 +6256,30 @@ impl TuiState {
                 Some("no sub-agents yet · run an orchestrator plan or dispatch".into());
             return;
         }
-        self.agents_pane.open = !self.agents_pane.open;
+        if self.agents_pane.open {
+            if self.agents_pane.auto_opened {
+                self.agents_pane.pin();
+            } else {
+                self.agents_pane.dismiss();
+            }
+        } else {
+            self.agents_pane.open_manual();
+        }
+    }
+
+    fn maybe_auto_open_agents_pane(&mut self) {
+        let other_modal_open = self.approval_modal.is_some()
+            || self.auth_modal.is_some()
+            || self.team_modal.is_some()
+            || self.model_picker.is_some()
+            || self.resume_picker.is_some()
+            || self.tree_modal.is_some()
+            || self.settings_modal.is_some()
+            || self.plan_pane.is_some()
+            || self.report_pane.is_some();
+        if !other_modal_open {
+            self.agents_pane.auto_open();
+        }
     }
 
     /// Queue an operator steer for the selected sub-agent. The shared mailbox
@@ -6388,37 +6527,37 @@ impl TuiState {
             .map(|prompt| (prompt, false, self.last_prompt_images.clone()))
     }
 
-    fn try_quota_failover(&mut self, failed_harness: &str) -> bool {
+    fn prepare_quota_failover_to(
+        &mut self,
+        failed_harness: &str,
+        next_harness: &str,
+    ) -> Option<(String, bool, Vec<AttachedImage>)> {
         if !self.auto_failover || self.failover_used_for_turn {
-            return false;
+            return None;
         }
-        let Some((prompt, internal, images)) = self.failover_dispatch() else {
-            return false;
-        };
-        let candidates: Vec<&'static str> = all_harness_specs()
-            .into_iter()
-            .filter(|h| {
-                h.name != "hashmal-py" && h.name != failed_harness && harness_is_available(h.name)
-            })
-            .map(|h| h.name)
-            .collect();
-        let Some(&next_harness) = candidates.first() else {
-            return false;
-        };
+        let dispatch = self.failover_dispatch()?;
         let Ok(spec) = adapter_for(next_harness) else {
-            return false;
+            return None;
         };
         self.failover_used_for_turn = true;
+        let next_model = default_model_for_harness(spec.name);
         if self.naked_mode {
+            let cleared_undelivered = self.clear_undelivered_handoff();
             if let Some((dump, _)) = self.build_full_context_dump(failed_harness, spec.name) {
                 self.resumed_context = Some(dump);
+            } else if cleared_undelivered {
+                self.resumed_context = None;
             }
         } else {
-            self.ensure_handoff_before_respawn(failed_harness, spec.name);
+            self.ensure_handoff_before_respawn_with_model(
+                failed_harness,
+                spec.name,
+                next_model.as_ref().map(|m| m.id.as_str()),
+            );
         }
         self.harness = spec.name.to_string();
         self.adapter_tier = spec.tier;
-        if let Some(m) = default_model_for_harness(spec.name) {
+        if let Some(m) = next_model {
             self.model = m.id;
             self.model_tier = m.tier;
             self.model_auto = true;
@@ -6448,6 +6587,28 @@ impl TuiState {
             ),
             SystemTone::Warning,
         );
+        Some(dispatch)
+    }
+
+    fn try_quota_failover(&mut self, failed_harness: &str) -> bool {
+        if !self.auto_failover || self.failover_used_for_turn {
+            return false;
+        }
+        let candidates: Vec<&'static str> = all_harness_specs()
+            .into_iter()
+            .filter(|h| {
+                h.name != "hashmal-py" && h.name != failed_harness && harness_is_available(h.name)
+            })
+            .map(|h| h.name)
+            .collect();
+        let Some(&next_harness) = candidates.first() else {
+            return false;
+        };
+        let Some((prompt, internal, images)) =
+            self.prepare_quota_failover_to(failed_harness, next_harness)
+        else {
+            return false;
+        };
         if internal {
             self.dispatch_internal_prompt(prompt);
         } else {
@@ -6562,8 +6723,7 @@ impl TuiState {
                 });
                 if !already_warm
                     && warm_acp_gen.load(Ordering::Acquire) == my_gen
-                    && read_harness_auth_epoch(auth_epoch_path.as_deref(), &harness)
-                        == spawn_epoch
+                    && read_harness_auth_epoch(auth_epoch_path.as_deref(), &harness) == spawn_epoch
                 {
                     *guard = Some(WarmAcp {
                         harness,
@@ -6573,6 +6733,7 @@ impl TuiState {
                         permission,
                         auth_epoch: spawn_epoch,
                         session,
+                        last_thread_total: TokenTotals::default(),
                     });
                 }
             }
@@ -7289,8 +7450,7 @@ impl TuiState {
                         self.auth_hub
                             .last_settled
                             .insert(canonical_key.clone(), (status, account, detail));
-                        let already_bumped =
-                            self.auth_hub.consume_bumped_probe(&canonical_key);
+                        let already_bumped = self.auth_hub.consume_bumped_probe(&canonical_key);
                         changed_auth && !already_bumped
                     } else {
                         false
@@ -7383,8 +7543,7 @@ impl TuiState {
                             self.bump_auth_epoch(&harness);
                             self.auth_hub.mark_bumped_for_probe(&harness);
                         }
-                        if canonical_auth_harness(&harness)
-                            == canonical_auth_harness(&self.harness)
+                        if canonical_auth_harness(&harness) == canonical_auth_harness(&self.harness)
                         {
                             self.ensure_handoff_before_respawn(&harness, &harness);
                             self.reset_cli_session();
@@ -7787,6 +7946,7 @@ impl TuiState {
         let mut pivoted_partials: Vec<EntryKind> = Vec::new();
         let mut plan_done: Option<Box<PlanCompletion>> = None;
         let mut plan_blocked: Option<String> = None;
+        let mut auto_open_agents = false;
 
         if let Some(rx) = &self.worker_rx {
             loop {
@@ -7895,7 +8055,9 @@ impl TuiState {
                                     format!("turn {turn} · applying steer")
                                 });
                             }
-                            BuiltinEvent::AssistantText { .. } | BuiltinEvent::Refused { .. } => {}
+                            BuiltinEvent::AssistantText { .. }
+                            | BuiltinEvent::Refused { .. }
+                            | BuiltinEvent::Compacted(_) => {}
                         }
                     }
                     Ok(WorkerMsg::Status(status)) => {
@@ -8008,7 +8170,11 @@ impl TuiState {
                     Ok(WorkerMsg::HarnessCommands { harness, commands }) => {
                         pending_cmds.push((harness, commands));
                     }
-                    Ok(WorkerMsg::Usage(usage)) => {
+                    Ok(WorkerMsg::Usage(mut usage)) => {
+                        if usage.window_tokens.is_none() {
+                            usage.window_tokens =
+                                self.context_usage.and_then(|prev| prev.window_tokens);
+                        }
                         self.context_usage = Some(usage);
                         changed = true;
                     }
@@ -8032,7 +8198,12 @@ impl TuiState {
                         changed = true;
                     }
                     Ok(WorkerMsg::DispatchEvent(event)) => {
+                        let started = matches!(event, DispatchEvent::Started { .. });
+                        self.live_last_event_at = Some(Instant::now());
                         self.agents_pane.apply(event);
+                        if started {
+                            auto_open_agents = true;
+                        }
                         changed = true;
                     }
                     Ok(WorkerMsg::PlanDone(completion)) => {
@@ -8066,6 +8237,9 @@ impl TuiState {
             }
         }
 
+        if auto_open_agents {
+            self.maybe_auto_open_agents_pane();
+        }
         for (h, cmds) in pending_cmds {
             self.merge_acp_commands(&h, cmds);
         }
@@ -8112,6 +8286,7 @@ impl TuiState {
                 result_block,
             } = *completion;
             self.agents_pane.finish_plan(&outcome, cancelled);
+            self.agents_pane.close_if_auto_opened();
             self.agent_steers
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
@@ -8194,6 +8369,7 @@ impl TuiState {
             self.restore_pending_handoff();
             self.plan_mode = PlanMode::Off;
             self.agents_pane.finish_blocked(&reason);
+            self.agents_pane.close_if_auto_opened();
             self.agent_steers
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
@@ -8243,6 +8419,7 @@ impl TuiState {
             self.busy_since = None;
             self.live_status = None;
             self.approval_modal = None;
+            self.agents_pane.close_if_auto_opened();
             // Take the reasoning before the live buffers are cleared: the
             // finished turn must keep it, collapsed, in its entry.
             let turn_thought = self.take_turn_thought();
@@ -8265,9 +8442,13 @@ impl TuiState {
                     tools,
                     footer,
                     next_fuel,
+                    usage,
                 } => {
                     if let Some(f) = next_fuel {
                         self.fuel = f;
+                    }
+                    if !harness.starts_with("$ ") {
+                        self.usage_ledger.record_turn(&harness, &self.model, usage);
                     }
                     let footer_failed =
                         footer.starts_with("exit ") || footer.starts_with("terminated");
@@ -8332,9 +8513,15 @@ impl TuiState {
                         }
                         None => display_text.clone(),
                     };
-                    self.pending_handoff = None;
-                    self.skill_for_turn = None;
-                    self.mark_resumed_handoff_delivered();
+                    if footer_failed {
+                        self.restore_pending_handoff();
+                    } else if !check_harness.starts_with("$ ")
+                        && self.plan_inflight.as_ref().is_none_or(|p| !p.internal)
+                    {
+                        self.pending_handoff = None;
+                        self.skill_for_turn = None;
+                        self.mark_resumed_handoff_delivered();
+                    }
                     if !check_harness.starts_with("$ ") {
                         if !transcript_text.trim().is_empty() || !transcript_tools.is_empty() {
                             self.record_visual_transcript(
@@ -8496,15 +8683,9 @@ impl TuiState {
                         && (is_acp_harness(&self.harness) || self.harness == "codex")
                     {
                         let slot_empty = if is_acp_harness(&self.harness) {
-                            self.warm_acp
-                                .try_lock()
-                                .ok()
-                                .is_some_and(|g| g.is_none())
+                            self.warm_acp.try_lock().ok().is_some_and(|g| g.is_none())
                         } else {
-                            self.warm_codex
-                                .try_lock()
-                                .ok()
-                                .is_some_and(|g| g.is_none())
+                            self.warm_codex.try_lock().ok().is_some_and(|g| g.is_none())
                         };
                         if slot_empty {
                             let harness = self.harness.clone();
@@ -8564,6 +8745,7 @@ impl TuiState {
             self.live_status = None;
             self.plan_mode = PlanMode::Off;
             self.approval_modal = None;
+            self.agents_pane.close_if_auto_opened();
             self.reset_live_stream();
             self.live_tools.clear();
             self.restore_pending_handoff();
@@ -8819,7 +9001,7 @@ impl TuiState {
         self.finish_rewind(index);
         Ok(format!(
             "files      restored to {} ({} newer file(s) removed)\ntranscript dropped {dropped} entr{} (turn #{} onwards)\nsafety     {}",
-            &outcome.restored.commit_oid[..8.min(outcome.restored.commit_oid.len())],
+            outcome.restored.commit_oid.chars().take(8).collect::<String>(),
             outcome.files_removed,
             if dropped == 1 { "y" } else { "ies" },
             index + 1,
@@ -8986,6 +9168,7 @@ impl TuiState {
         self.stash_current_draft();
         self.dir = next_dir;
         self.tab = next_tab;
+        self.reset_pending_session_context();
         self.load_draft_for_current_tab();
         self.reset_cli_session();
         self.reset_warm_acp();
@@ -9673,11 +9856,7 @@ impl TuiState {
                 self.stash_current_draft();
                 self.tab = next_tab;
                 self.clear_entries();
-                self.resumed_context = None;
-                self.pending_handoff = None;
-                self.last_prompt = None;
-                self.last_prompt_images.clear();
-                self.queued_prompts.clear();
+                self.reset_pending_session_context();
                 let _ = self.take_steers();
                 self.reset_cli_session();
                 self.reset_warm_acp();
@@ -9706,6 +9885,9 @@ impl TuiState {
                     tab: self.tab.clone(),
                     entries: self.entries.clone(),
                     archived_turns: self.archived_turns,
+                    usage_ledger: std::mem::take(&mut self.usage_ledger),
+                    context_usage: self.context_usage.take(),
+                    last_handoff: self.last_handoff.take(),
                 });
                 let old_tab = self.tab.clone();
                 self.stash_current_draft();
@@ -9768,7 +9950,7 @@ impl TuiState {
                     self.push_system(
                         "permission",
                         format!(
-                            "current  {}\n\nreject  read-only; approvals are refused\nask     surface approval cards where the harness supports them; native CLIs fail closed\nallow   YOLO: auto-approve tools and pass harness bypass flags; agent ask-questions still surface a card\n\nUse /permission reject|ask|allow",
+                            "current  {}\n\nreject  read-only; approvals are refused\nask     surface approval cards where the harness supports them; native CLIs fail closed\nallow   YOLO: auto-approve tools, harness bypass flags, and orchestrator plans; agent ask-questions still surface a card\n\nUse /permission reject|ask|allow (or /yolo)",
                             self.permission.label()
                         ),
                         SystemTone::Accent,
@@ -9784,7 +9966,7 @@ impl TuiState {
                                 "set to {}{}",
                                 next.label(),
                                 if next == PermissionPosture::Allow {
-                                    "  (YOLO · tools auto-approve; ask-questions still surface)"
+                                    "  (YOLO · tools & orchestrator plans auto-approve; ask-questions still surface)"
                                 } else {
                                     ""
                                 }
@@ -9802,6 +9984,42 @@ impl TuiState {
                         SystemTone::Warning,
                     ),
                 }
+            }
+            "yolo" => {
+                let next = match rest
+                    .first()
+                    .copied()
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    None => {
+                        if self.permission == PermissionPosture::Allow {
+                            PermissionPosture::Ask
+                        } else {
+                            PermissionPosture::Allow
+                        }
+                    }
+                    Some("on" | "1" | "true" | "allow" | "yes") => PermissionPosture::Allow,
+                    Some("off" | "0" | "false" | "ask" | "no") => PermissionPosture::Ask,
+                    Some(_) => {
+                        self.push_system("yolo", "usage: /yolo [on|off]", SystemTone::Warning);
+                        return;
+                    }
+                };
+                self.set_permission(next);
+                self.push_system(
+                    "yolo",
+                    if next == PermissionPosture::Allow {
+                        "on · tools and orchestrator plans will auto-approve (ask-questions still surface)"
+                    } else {
+                        "off · permission posture returned to ask"
+                    },
+                    if next == PermissionPosture::Allow {
+                        SystemTone::Warning
+                    } else {
+                        SystemTone::Success
+                    },
+                );
             }
             "profile" | "mem" => {
                 let raw_name = rest.join("-");
@@ -10731,10 +10949,19 @@ impl TuiState {
                 let next_model = default_model_for_harness(spec.name);
 
                 let handoff_note = match self.open_engine() {
-                    Ok(engine) => self.queue_switch_handoff(&engine, &from, spec.name),
+                    Ok(engine) => self.queue_switch_handoff(
+                        &engine,
+                        &from,
+                        spec.name,
+                        next_model.as_ref().map(|m| m.id.as_str()),
+                    ),
                     Err(_) => String::new(),
                 };
-                self.ensure_handoff_before_respawn(&from, spec.name);
+                self.ensure_handoff_before_respawn_with_model(
+                    &from,
+                    spec.name,
+                    next_model.as_ref().map(|m| m.id.as_str()),
+                );
 
                 let naked_note = if self.naked_mode && from != spec.name {
                     if let Some((dump, turns)) = self.build_full_context_dump(&from, spec.name) {
@@ -10750,6 +10977,7 @@ impl TuiState {
                             String::new()
                         };
                         self.resumed_context = Some(dump);
+                        self.clear_undelivered_handoff();
                         format!(
                             "\nnaked   full context queued ({turns} turns verbatim{receipt_note})"
                         )
@@ -10974,6 +11202,36 @@ impl TuiState {
                 self.prewarm_provider_origin();
                 self.push_system("base-url", format!("set to {url}"), SystemTone::Success);
             }
+            "usage" | "tokens" => {
+                self.push_system(
+                    "token usage",
+                    self.usage_ledger.format_report(),
+                    SystemTone::Accent,
+                );
+            }
+            "handoff" => {
+                let sub = rest.first().copied().unwrap_or("").trim();
+                match &self.last_handoff {
+                    Some(snap) if matches!(sub, "raw" | "payload" | "wire") => {
+                        let raw = snap.packet.render_prompt_block(None);
+                        self.push_system("handoff wire payload", raw, SystemTone::Accent);
+                    }
+                    Some(snap) => {
+                        self.push_system(
+                            "handoff receipt",
+                            snap.audit.detailed_report(snap.delivered),
+                            SystemTone::Accent,
+                        );
+                    }
+                    None => {
+                        self.push_system(
+                            "handoff receipt",
+                            "No handoff packet sealed in this session yet. Switch harnesses with `/swap <harness>` or pick another harness in Ctrl+P.",
+                            SystemTone::Warning,
+                        );
+                    }
+                }
+            }
             "status" => {
                 if let Ok(engine) = self.open_engine() {
                     let chain = engine.ledger().verify_chain();
@@ -10982,16 +11240,21 @@ impl TuiState {
                         Ok(report) => format!("ok ({} rows)", report.rows),
                         Err(e) => format!("BROKEN ({e})"),
                     };
+                    let tokens_str = self
+                        .usage_ledger
+                        .format_compact_summary()
+                        .unwrap_or_else(|| "none yet".to_string());
                     self.push_system(
                         "status",
                         format!(
-                            "workspace {}\nrole      {} · harness {} ({})\nmodel     {} ({})\nfuel      {}/{}\nledger    {} · tab {}\ncards     {} · latest mark {}",
+                            "workspace {}\nrole      {} · harness {} ({})\nmodel     {} ({})\ntokens    {}\nfuel      {}/{}\nledger    {} · tab {}\ncards     {} · latest mark {}",
                             self.dir.display(),
                             self.role,
                             theme::harness_display(&self.harness),
                             execution_mode_label(&self.harness),
                             self.model,
                             theme::model_tier_label(self.model_tier),
+                            tokens_str,
                             self.fuel,
                             self.max_fuel,
                             chain_str,
@@ -11507,6 +11770,7 @@ impl TuiState {
                 tools: Vec::new(),
                 footer,
                 next_fuel: None,
+                usage: None,
             })));
         });
     }
@@ -11533,18 +11797,53 @@ impl TuiState {
     /// Preserve an already-armed handoff or queue a fresh sealed handoff from
     /// active/replayed entries before killing or respawning a warm substrate.
     fn ensure_handoff_before_respawn(&mut self, from_harness: &str, to_harness: &str) {
-        if self.resumed_context.is_some() || self.acp_resume.is_some() {
+        let same_model = (from_harness == to_harness).then(|| self.model.clone());
+        self.ensure_handoff_before_respawn_with_model(
+            from_harness,
+            to_harness,
+            same_model.as_deref(),
+        );
+    }
+
+    fn ensure_handoff_before_respawn_with_model(
+        &mut self,
+        from_harness: &str,
+        to_harness: &str,
+        target_model: Option<&str>,
+    ) {
+        if self.acp_resume.is_some() {
             return;
         }
+        let normalized_target_model = target_model.map(str::trim).filter(|m| !m.is_empty());
+        let stale_handoff = self.last_handoff.as_ref().is_some_and(|h| {
+            !h.delivered
+                && (h.audit.target_harness != to_harness
+                    || normalized_target_model.is_some_and(|model| h.target_model != model))
+        });
+        if self.resumed_context.is_some() && !stale_handoff {
+            return;
+        }
+        let effective_from = self
+            .last_handoff
+            .as_ref()
+            .filter(|h| !h.delivered)
+            .map(|h| h.audit.source_harness.clone());
         let messages = handoff_messages_from_entries(&self.entries);
-        if messages.is_empty() {
+        if messages.is_empty() && !stale_handoff {
             return;
         }
+        let mut requeued = false;
         if let Ok(engine) = self.open_engine() {
-            let _ = self.queue_switch_handoff(&engine, from_harness, to_harness);
+            let note = self.queue_switch_handoff(&engine, from_harness, to_harness, target_model);
+            requeued = !note.is_empty();
+        }
+        if stale_handoff && !requeued {
+            self.last_handoff = None;
+            self.resumed_context = None;
         }
         if self.resumed_context.is_none() {
-            if let Some(fallback) = self.build_unsealed_resume_handoff(from_harness, to_harness) {
+            let fallback_from = effective_from.as_deref().unwrap_or(from_harness);
+            if let Some(fallback) = self.build_unsealed_resume_handoff(fallback_from, to_harness) {
                 self.resumed_context = Some(fallback);
             }
         }
@@ -11592,7 +11891,13 @@ impl TuiState {
     /// Seal a handoff for a harness switch, queue its wire block for the next
     /// prompt, and return a one-line display note. Empty when there is nothing
     /// to hand off yet.
-    fn queue_switch_handoff(&mut self, engine: &MorpheusEngine, from: &str, to: &str) -> String {
+    fn queue_switch_handoff(
+        &mut self,
+        engine: &MorpheusEngine,
+        from: &str,
+        to: &str,
+        target_model: Option<&str>,
+    ) -> String {
         let messages = handoff_messages_from_entries(&self.entries);
         let intent = self
             .last_prompt
@@ -11608,23 +11913,37 @@ impl TuiState {
         if intent.trim().is_empty() && messages.is_empty() {
             return String::new();
         }
+        let effective_from = self
+            .last_handoff
+            .as_ref()
+            .filter(|h| !h.delivered)
+            .map(|h| h.audit.source_harness.clone());
+        let from_harness = effective_from.as_deref().unwrap_or(from);
         let handles = recent_handles(engine);
-        match commands::handoff_packet(engine, from, to, &intent, handles, messages) {
+        match commands::handoff_packet(engine, from_harness, to, &intent, handles, messages) {
             Ok(packet) => {
-                let folded = packet.earlier_messages.len();
-                let note = format!(
-                    "\npacket  sha256:{} · {} handles · mark {} · {} verbatim msgs{}",
-                    theme::short_hash(&packet.packet_sha256),
-                    packet.memory_and_artifact_handles.len(),
-                    packet.latest_mark_state,
-                    packet.recent_messages.len(),
-                    if folded > 0 {
-                        format!(" · {folded} older by handle")
-                    } else {
-                        String::new()
-                    },
-                );
+                let audit = packet.audit(None);
+                let note = format!("\n{}", audit.compact_receipt());
+                let resolved_model = target_model
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        if from == to && !self.model.trim().is_empty() {
+                            Some(self.model.clone())
+                        } else {
+                            default_model_for_harness(to).map(|m| m.id)
+                        }
+                    })
+                    .unwrap_or_else(|| self.model.clone());
                 self.resumed_context = Some(packet.render_prompt_block(None));
+                self.last_handoff = Some(HandoffSnapshot {
+                    packet,
+                    audit,
+                    target_model: resolved_model,
+                    delivered: false,
+                    recorded_in_usage: false,
+                });
                 note
             }
             Err(_) => String::new(),
@@ -11653,12 +11972,26 @@ impl TuiState {
             || (self.model != choice.model_id && harness_restarts_on_model_change(&from_harness));
         let handoff_note = if context_restarts {
             let note = match self.open_engine() {
-                Ok(engine) => self.queue_switch_handoff(&engine, &from_harness, &choice.harness),
+                Ok(engine) => self.queue_switch_handoff(
+                    &engine,
+                    &from_harness,
+                    &choice.harness,
+                    Some(&choice.model_id),
+                ),
                 Err(_) => String::new(),
             };
-            self.ensure_handoff_before_respawn(&from_harness, &choice.harness);
+            self.ensure_handoff_before_respawn_with_model(
+                &from_harness,
+                &choice.harness,
+                Some(&choice.model_id),
+            );
             note
         } else {
+            if let Some(handoff) = &mut self.last_handoff {
+                if !handoff.delivered && handoff.audit.target_harness == choice.harness {
+                    handoff.target_model = choice.model_id.clone();
+                }
+            }
             String::new()
         };
 
@@ -11676,6 +12009,7 @@ impl TuiState {
                     String::new()
                 };
                 self.resumed_context = Some(dump);
+                self.clear_undelivered_handoff();
                 format!("\nnaked   full context queued ({turns} turns verbatim{receipt_note})")
             } else {
                 String::new()
@@ -12664,6 +12998,23 @@ impl TuiState {
             );
             return self.start_plan_execution(plan);
         }
+        if self.permission == PermissionPosture::Allow && self.queued_prompts.is_empty() {
+            self.push_entry(EntryKind::Plan {
+                plan: plan.clone(),
+                state: PlanCardState::Accepted,
+            });
+            let entry_index = self.entries.len().saturating_sub(1);
+            self.push_system(
+                "yolo · plan auto-approved",
+                format!("{} step(s) · {}", plan.steps.len(), plan.goal),
+                SystemTone::Warning,
+            );
+            let started = self.start_plan_execution(plan);
+            if !started {
+                self.set_plan_entry_state(entry_index, PlanCardState::Refused);
+            }
+            return started;
+        }
         self.decisions.revoke();
         self.push_entry(EntryKind::Plan {
             plan: plan.clone(),
@@ -13118,6 +13469,7 @@ impl TuiState {
         } else {
             self.agents_pane.load_plan(&plan);
         }
+        self.maybe_auto_open_agents_pane();
         if let Some(journal) = journal.as_ref() {
             let _ = journal.update(|run| run.status = PlanRunStatus::Running);
         }
@@ -13172,6 +13524,7 @@ impl TuiState {
                     total_steps,
                     state_dir: None,
                     journal,
+                    worktree_wave: Arc::new(Mutex::new(None)),
                 };
                 let outcome = execute_plan(&plan, &mut runner, timeout_ms);
                 let cancelled = cancel.load(Ordering::SeqCst)
@@ -13763,18 +14116,30 @@ fn execute_worker(
             .with_steer(steer_mailbox);
         let mut sink = ChannelSink { tx };
         let started = Instant::now();
+        let builtin_accounting = match cfg.kind {
+            morpheus_runtime::ProviderKind::Anthropic => {
+                morpheus_runtime::InputTokenAccounting::UncachedOnly
+            }
+            _ => morpheus_runtime::InputTokenAccounting::CacheInclusive,
+        };
         match run_builtin_loop(&engine, req, provider.as_ref(), &mut sink) {
             Ok(res) => {
                 let elapsed = started.elapsed().as_secs_f64();
                 let seq = last_seq(&engine);
+                let tokens = TokenTotals {
+                    input_tokens: res.total_input_tokens,
+                    output_tokens: res.total_output_tokens,
+                    cached_input_tokens: res.total_cache_read_tokens,
+                    cache_creation_input_tokens: res.total_cache_creation_tokens,
+                };
+                let eff_in = tokens.effective_input_with(builtin_accounting);
+                let in_label = match tokens.cached_percent_with(builtin_accounting) {
+                    Some(pct) => format!("{eff_in} in ({pct}% cached)"),
+                    None => format!("{eff_in} in"),
+                };
                 let footer = format!(
-                    "ok · {:.1}s · {} turns · {} in · {} out · fuel {} · seq {}",
-                    elapsed,
-                    res.turns,
-                    res.total_input_tokens,
-                    res.total_output_tokens,
-                    res.remaining_fuel,
-                    seq,
+                    "ok · {:.1}s · {} turns · {} · {} out · fuel {} · seq {}",
+                    elapsed, res.turns, in_label, res.total_output_tokens, res.remaining_fuel, seq,
                 );
                 return WorkerResult::Assistant {
                     harness: "morpheus".into(),
@@ -13783,6 +14148,12 @@ fn execute_worker(
                     tools: Vec::new(),
                     footer,
                     next_fuel: Some(res.remaining_fuel),
+                    usage: Some(TurnUsage {
+                        tokens,
+                        context_used: None,
+                        window_tokens: None,
+                        accounting: Some(builtin_accounting),
+                    }),
                 };
             }
             Err(e) => return map_runtime_error(&engine, e),
@@ -13902,6 +14273,7 @@ fn execute_worker(
                         permission: ctx.permission,
                         auth_epoch: spawn_epoch,
                         session,
+                        last_thread_total: TokenTotals::default(),
                     });
                 }
                 Err(error) => return WorkerResult::Error(error.to_string()),
@@ -13923,7 +14295,7 @@ fn execute_worker(
         let codex_effort = ctx.thinking_effort.clone();
         let codex_prompt = append_image_file_refs(prompt, images);
         let _ = tx.send(WorkerMsg::Status("codex thinking…".into()));
-        let mut turn_usage: Option<ContextUsage> = None;
+        let mut usage_acc = TurnUsageAccumulator::default();
         match warm.session.prompt_streaming_answering(
             dir,
             &codex_model,
@@ -13956,7 +14328,7 @@ fn execute_worker(
                     });
                 }
                 AcpEvent::Usage(usage) => {
-                    turn_usage = Some(usage);
+                    usage_acc.push(usage);
                     let _ = stream_tx.send(WorkerMsg::Usage(usage));
                 }
             },
@@ -13989,9 +14361,15 @@ fn execute_worker(
                     metrics.next_fuel,
                     seq,
                 );
-                if let Some(usage) = turn_usage {
-                    footer.push_str(&format!(" · {}", format_context_usage(&usage)));
+                let accounting = input_accounting_for_harness(spec.name);
+                if let Some(usage) = usage_acc.latest() {
+                    footer.push_str(&format!(
+                        " · {}",
+                        format_context_usage_with(&usage, accounting)
+                    ));
                 }
+                let recorded_usage =
+                    usage_acc.finish(Some(&mut warm.last_thread_total), accounting);
                 turn.finish();
                 return WorkerResult::Assistant {
                     harness: spec.name.to_string(),
@@ -14004,6 +14382,7 @@ fn execute_worker(
                     tools: Vec::new(),
                     footer,
                     next_fuel: Some(metrics.next_fuel),
+                    usage: recorded_usage,
                 };
             }
             Err(e) => {
@@ -14097,6 +14476,7 @@ fn execute_worker(
                         permission: ctx.permission,
                         auth_epoch: spawn_epoch,
                         session,
+                        last_thread_total: TokenTotals::default(),
                     });
                 }
                 Err(e) => return WorkerResult::Error(e.to_string()),
@@ -14142,6 +14522,7 @@ fn execute_worker(
             } else {
                 (prompt.to_string(), &image_parts)
             };
+        let mut usage_acc = TurnUsageAccumulator::default();
         match warm.session.prompt_events_with_images_answering(
             &acp_prompt,
             acp_images,
@@ -14173,6 +14554,7 @@ fn execute_worker(
                     });
                 }
                 AcpEvent::Usage(usage) => {
+                    usage_acc.push(usage);
                     let _ = stream_tx.send(WorkerMsg::Usage(usage));
                 }
             },
@@ -14210,10 +14592,19 @@ fn execute_worker(
                     metrics.next_fuel,
                     seq,
                 );
+                let accounting = input_accounting_for_harness(spec.name);
+                if let Some(usage) = usage_acc.latest() {
+                    footer.push_str(&format!(
+                        " · {}",
+                        format_context_usage_with(&usage, accounting)
+                    ));
+                }
                 if let Some(note) = agy_model_note {
                     footer.push_str(" · ");
                     footer.push_str(note);
                 }
+                let recorded_usage =
+                    usage_acc.finish(Some(&mut warm.last_thread_total), accounting);
                 let final_text = if text.trim().is_empty() {
                     "(no output)".to_string()
                 } else {
@@ -14230,6 +14621,7 @@ fn execute_worker(
                     tools: Vec::new(),
                     footer,
                     next_fuel: Some(metrics.next_fuel),
+                    usage: recorded_usage,
                 };
             }
             Err(e) => {
@@ -14300,7 +14692,7 @@ fn execute_worker(
         },
     ) {
         Ok(res) => {
-            let stats = theme::parse_run_stats(&res.stdout);
+            let stats = theme::parse_run_stats_for_harness(spec.name, &res.stdout);
             let normalized = theme::normalize_harness_output(spec.name, &res.stdout);
             let text = if normalized.trim().is_empty() && !res.stderr.trim().is_empty() {
                 res.stderr.trim().to_string()
@@ -14317,6 +14709,24 @@ fn execute_worker(
                 res.metrics.next_fuel,
                 seq,
             );
+            let recorded_usage = stats.as_ref().and_then(|s| {
+                let tokens = TokenTotals {
+                    input_tokens: s.input_tokens.unwrap_or(0),
+                    output_tokens: s.output_tokens.unwrap_or(0),
+                    cached_input_tokens: s.cache_read_input_tokens.unwrap_or(0),
+                    cache_creation_input_tokens: s.cache_creation_input_tokens.unwrap_or(0),
+                };
+                if tokens.is_zero() {
+                    None
+                } else {
+                    Some(TurnUsage {
+                        tokens,
+                        context_used: None,
+                        window_tokens: None,
+                        accounting: Some(s.input_accounting),
+                    })
+                }
+            });
             WorkerResult::Assistant {
                 harness: spec.name.to_string(),
                 acp_session_id: None,
@@ -14324,6 +14734,7 @@ fn execute_worker(
                 tools: Vec::new(),
                 footer,
                 next_fuel: Some(res.metrics.next_fuel),
+                usage: recorded_usage,
             }
         }
         Err(e) => map_runtime_error(&engine, e),
@@ -14820,7 +15231,7 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             if state.agents_pane.open {
                 if let Some(modal_rect) = state.hit_map.modal_rect {
                     if !rect_contains(modal_rect, col, row) {
-                        state.agents_pane.open = false;
+                        state.agents_pane.dismiss();
                         return true;
                     }
                 }
@@ -15083,6 +15494,12 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             }
 
             // Click on persistent orchestrator team strip above composer.
+            if let Some(agents_rect) = state.hit_map.orchestrator_strip_agents_pill {
+                if rect_contains(agents_rect, col, row) {
+                    state.toggle_agents_pane();
+                    return true;
+                }
+            }
             for (slot_rect, target_slot) in state.hit_map.orchestrator_strip_slots.clone() {
                 if rect_contains(slot_rect, col, row) {
                     match target_slot {
@@ -15928,13 +16345,15 @@ fn handle_agents_key(state: &mut TuiState, key: KeyEvent) {
                     state.cancel_active_turn(true, "cancelled");
                     state.push_system("cancelled", "cancelled active request", SystemTone::Warning);
                 } else {
-                    state.agents_pane.open = false;
+                    state.agents_pane.dismiss();
                 }
             }
             KeyCode::Char('u') => {
+                state.agents_pane.pin();
                 state.agents_pane.scroll_selected(-10);
             }
             KeyCode::Char('d') => {
+                state.agents_pane.pin();
                 state.agents_pane.scroll_selected(10);
             }
             _ => {}
@@ -15942,42 +16361,59 @@ fn handle_agents_key(state: &mut TuiState, key: KeyEvent) {
         return;
     }
     if alt && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A')) {
-        state.agents_pane.open = false;
+        if state.agents_pane.auto_opened {
+            state.agents_pane.pin();
+        } else {
+            state.agents_pane.dismiss();
+        }
         return;
     }
     match key.code {
-        KeyCode::Esc => state.agents_pane.open = false,
-        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => state.agents_pane.select_next(true),
+        KeyCode::Esc => state.agents_pane.dismiss(),
+        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+            state.agents_pane.pin();
+            state.agents_pane.select_next(true);
+        }
         KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
-            state.agents_pane.select_next(false)
+            state.agents_pane.pin();
+            state.agents_pane.select_next(false);
         }
         KeyCode::Char(ch @ '1'..='9') => {
             let index = ch as usize - '1' as usize;
+            state.agents_pane.pin();
             state.agents_pane.select(index);
         }
         KeyCode::Up | KeyCode::Char('k') => {
+            state.agents_pane.pin();
             state.agents_pane.scroll_selected(-3);
         }
         KeyCode::Down | KeyCode::Char('j') => {
+            state.agents_pane.pin();
             state.agents_pane.scroll_selected(3);
         }
         KeyCode::PageUp => {
+            state.agents_pane.pin();
             state.agents_pane.scroll_selected(-20);
         }
         KeyCode::PageDown => {
+            state.agents_pane.pin();
             state.agents_pane.scroll_selected(20);
         }
         KeyCode::Home => {
+            state.agents_pane.pin();
             state.agents_pane.jump_selected_top();
         }
         KeyCode::End => {
+            state.agents_pane.pin();
             state.agents_pane.follow_selected(true);
         }
         KeyCode::Char('i') | KeyCode::Char('I') => {
+            state.agents_pane.pin();
             state.agents_pane.steering = Some(InlineEditor::default());
             state.agents_pane.follow_selected(true);
         }
         KeyCode::Char('f') | KeyCode::Char('F') => {
+            state.agents_pane.pin();
             state.agents_pane.toggle_selected_follow();
         }
         _ => {}
@@ -16670,6 +17106,16 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
         ));
         left.push(Span::styled(" ", Style::default().bg(p.surface)));
     }
+    if state.permission == PermissionPosture::Allow {
+        left.push(Span::styled(
+            " ⚡ YOLO ",
+            Style::default()
+                .fg(p.bg)
+                .bg(p.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+    }
     if !state.queued_prompts.is_empty() {
         left.push(Span::styled(
             format!(" queued ({}) ", state.queued_prompts.len()),
@@ -16733,43 +17179,86 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
         left.push(Span::styled(" ", Style::default().bg(p.surface)));
     }
 
-    let right_text = format!(
-        "fuel {}/{} · {} {} · {} ",
-        state.fuel,
-        state.max_fuel,
-        mark_glyph,
-        theme::mark_label(state.mark),
-        p.name,
-    );
+    if let Some(snap) = &state.last_handoff {
+        if !snap.delivered {
+            left.push(Span::styled(
+                format!(" ↪ handoff ~{} tok ", snap.audit.wire_tokens_est),
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.accent_alt)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left.push(Span::styled(" ", Style::default().bg(p.surface)));
+        }
+    }
 
-    let left_len: usize = left.iter().map(|s| s.content.chars().count()).sum();
-    let pad = (area.width as usize).saturating_sub(left_len + right_text.chars().count());
+    let mut right_items: Vec<(String, Style)> = Vec::new();
+    if let Some(ctx) = state.context_usage {
+        let accounting = input_accounting_for_harness(&state.harness);
+        let ctx_color = match ctx.window_tokens.filter(|w| *w > 0) {
+            Some(window) => {
+                let pct = (ctx.used_tokens_with(accounting).saturating_mul(100)) / window;
+                if pct >= 85 {
+                    p.error
+                } else if pct >= 65 {
+                    p.warning
+                } else {
+                    p.text_dim
+                }
+            }
+            None => p.text_dim,
+        };
+        right_items.push((
+            format_context_usage_with(&ctx, accounting),
+            Style::default().fg(ctx_color).bg(p.surface),
+        ));
+    }
+    let session_tok = state.usage_ledger.total_tokens();
+    if session_tok > 0 {
+        right_items.push((
+            format!("{} tok", format_compact_tokens(session_tok)),
+            Style::default().fg(p.text_dim).bg(p.surface),
+        ));
+    }
+    right_items.push((
+        format!("fuel {}/{}", state.fuel, state.max_fuel),
+        Style::default().fg(p.text_dim).bg(p.surface),
+    ));
+    right_items.push((
+        format!("{mark_glyph} {}", theme::mark_label(state.mark)),
+        Style::default().fg(mark_color).bg(p.surface),
+    ));
+    right_items.push((
+        p.name.to_string(),
+        Style::default().fg(p.muted).bg(p.surface),
+    ));
+
+    let mut right_spans: Vec<Span<'static>> = Vec::with_capacity(right_items.len() * 2);
+    for (idx, (text, style)) in right_items.into_iter().enumerate() {
+        if idx > 0 {
+            right_spans.push(Span::styled(
+                "· ",
+                Style::default().fg(p.muted).bg(p.surface),
+            ));
+        }
+        right_spans.push(Span::styled(format!("{text} "), style));
+    }
+    let right_len: usize = right_spans
+        .iter()
+        .map(|s| str_display_width(s.content.as_ref()))
+        .sum();
+    let left_len: usize = left
+        .iter()
+        .map(|s| str_display_width(s.content.as_ref()))
+        .sum();
+    let pad = (area.width as usize).saturating_sub(left_len + right_len);
 
     let mut spans = left;
     spans.push(Span::styled(
         " ".repeat(pad),
         Style::default().bg(p.surface),
     ));
-    spans.push(Span::styled(
-        format!("fuel {}/{} ", state.fuel, state.max_fuel),
-        Style::default().fg(p.text_dim).bg(p.surface),
-    ));
-    spans.push(Span::styled(
-        "· ",
-        Style::default().fg(p.muted).bg(p.surface),
-    ));
-    spans.push(Span::styled(
-        format!("{mark_glyph} {} ", theme::mark_label(state.mark)),
-        Style::default().fg(mark_color).bg(p.surface),
-    ));
-    spans.push(Span::styled(
-        "· ",
-        Style::default().fg(p.muted).bg(p.surface),
-    ));
-    spans.push(Span::styled(
-        format!("{} ", p.name),
-        Style::default().fg(p.muted).bg(p.surface),
-    ));
+    spans.extend(right_spans);
 
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(p.surface)),
@@ -17306,6 +17795,15 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                     live_pre_lines.push(render_tool_pill(tool, p, spin_tick, Some(max_w)));
                 }
             }
+        }
+        if !state.agents_pane.agents.is_empty() {
+            live_pre_lines.extend(render_inline_agents_lines(
+                &state.agents_pane,
+                state.expand_tools,
+                p,
+                spin_tick,
+                max_w,
+            ));
         }
         let recently_active = state
             .live_last_event_at
@@ -18485,6 +18983,159 @@ fn summarize_tool_counts(tools: &[&ToolPill]) -> String {
 /// Partition live tools into `(hidden, visible)` while preserving chronological
 /// order. Active (`running`) tools always stay visible, then the most recent
 /// errors and trailing completed calls fill up to `window` visible rows.
+fn render_inline_agents_lines(
+    pane: &AgentsPane,
+    expanded: bool,
+    p: &TuiPalette,
+    spin_tick: usize,
+    max_w: usize,
+) -> Vec<Line<'static>> {
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let total = pane.agents.len();
+    let running = pane.agents.iter().filter(|a| a.state.is_running()).count();
+    let done = pane
+        .agents
+        .iter()
+        .filter(|a| matches!(a.state, AgentRunState::Done { .. }))
+        .count();
+    let mut lines = Vec::new();
+    let mut hdr = vec![
+        Span::styled("▎ ", Style::default().fg(p.accent)),
+        Span::styled(
+            "sub-agents",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {done}/{total} done"),
+            Style::default().fg(p.text_dim),
+        ),
+    ];
+    if running > 0 {
+        hdr.push(Span::styled(
+            format!(" · {running} running"),
+            Style::default().fg(p.accent_alt),
+        ));
+    }
+    hdr.push(Span::styled(
+        if expanded {
+            " · Alt+A monitor"
+        } else {
+            " · Alt+A monitor · Ctrl+O details"
+        },
+        Style::default().fg(p.muted),
+    ));
+    lines.push(Line::from(hdr));
+
+    let detail_budget = max_w.saturating_sub(6).max(16);
+    for agent in &pane.agents {
+        let (glyph, glyph_color, timing) = match &agent.state {
+            AgentRunState::Starting { started } | AgentRunState::Running { started } => (
+                SPINNER[spin_tick % SPINNER.len()],
+                p.accent,
+                format!("{}s", started.elapsed().as_secs()),
+            ),
+            AgentRunState::Done {
+                is_error: false,
+                duration_ms,
+                ..
+            } => ("✓", p.success, format_duration_ms(*duration_ms)),
+            AgentRunState::Done {
+                is_error: true,
+                duration_ms,
+                ..
+            } => ("✗", p.error, format_duration_ms(*duration_ms)),
+            AgentRunState::Pending => ("·", p.muted, "queued".to_string()),
+            AgentRunState::Skipped { .. } => ("–", p.warning, "skipped".to_string()),
+        };
+        let label = if agent.role.is_empty() {
+            agent.id.clone()
+        } else if agent.id.is_empty() || agent.id == agent.role {
+            agent.role.clone()
+        } else {
+            format!("{} ({})", agent.role, agent.id)
+        };
+        let mut row = vec![
+            Span::styled("  ", Style::default().fg(p.muted)),
+            Span::styled(format!("{glyph} "), Style::default().fg(glyph_color)),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(if agent.state.is_running() {
+                        p.text
+                    } else {
+                        p.text_dim
+                    })
+                    .add_modifier(if agent.state.is_running() {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+        ];
+        if !agent.harness.is_empty() {
+            let target_str = if agent.model.is_empty() {
+                agent.harness.clone()
+            } else {
+                format!("{}/{}", agent.harness, agent.model)
+            };
+            row.push(Span::styled(
+                format!(" · {}", truncate_single_line(&target_str, 28)),
+                Style::default().fg(p.muted),
+            ));
+        }
+        row.push(Span::styled(
+            format!(" · {timing}"),
+            Style::default().fg(p.muted),
+        ));
+        if let Some(active_tool) = agent.tools.iter().rev().find(|t| t.running) {
+            let tool_text = if active_tool.summary.is_empty() {
+                active_tool.tool.clone()
+            } else {
+                format!("{} {}", active_tool.tool, active_tool.summary)
+            };
+            row.push(Span::styled(
+                format!(" · ▸ {}", truncate_single_line(&tool_text, 32)),
+                Style::default().fg(p.accent_alt),
+            ));
+        } else if !agent.tools.is_empty() {
+            let errors = agent.tools.iter().filter(|t| t.is_error).count();
+            let suffix = if errors > 0 {
+                format!(" · {} tools ({errors} err)", agent.tools.len())
+            } else {
+                format!(" · {} tools", agent.tools.len())
+            };
+            row.push(Span::styled(suffix, Style::default().fg(p.muted)));
+        }
+        lines.push(Line::from(row));
+
+        if agent.state.is_running() || expanded {
+            let preview = agent
+                .output
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string())
+                .unwrap_or_else(|| {
+                    if agent.state.is_running() {
+                        agent.activity()
+                    } else {
+                        agent.task.trim().to_string()
+                    }
+                });
+            if !preview.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled("    ", Style::default().fg(p.muted)),
+                    Span::styled(
+                        truncate_single_line(&preview, detail_budget),
+                        Style::default().fg(p.text_dim),
+                    ),
+                ]));
+            }
+        }
+    }
+    lines
+}
+
 fn select_live_tools(tools: &[ToolPill], window: usize) -> (Vec<&ToolPill>, Vec<&ToolPill>) {
     if tools.len() <= window {
         return (Vec::new(), tools.iter().collect());
@@ -18785,6 +19436,94 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
             },
             p,
         ));
+        lines.push(Line::default());
+    }
+
+    if let Some(snap) = &state.last_handoff {
+        lines.push(Line::from(Span::styled(
+            "HANDOFF RECEIPT",
+            Style::default()
+                .fg(p.accent_alt)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(kv_line(
+            "route",
+            &format!(
+                "{} -> {} ({})",
+                snap.audit.source_harness,
+                snap.audit.target_harness,
+                if snap.delivered { "sent" } else { "queued" }
+            ),
+            p,
+        ));
+        lines.push(kv_line(
+            "wire",
+            &format!(
+                "{} msgs · ~{} tok",
+                snap.audit.verbatim_messages,
+                format_compact_tokens(snap.audit.wire_tokens_est)
+            ),
+            p,
+        ));
+        if snap.audit.folded_messages > 0 {
+            lines.push(kv_line(
+                "folded",
+                &format!(
+                    "{} msgs · ~{} tok",
+                    snap.audit.folded_messages,
+                    format_compact_tokens(snap.audit.folded_tokens_est)
+                ),
+                p,
+            ));
+        }
+        if snap.audit.truncated_messages > 0 {
+            lines.push(kv_line(
+                "clamped",
+                &format!(
+                    "{} msgs ({} chars)",
+                    snap.audit.truncated_messages, snap.audit.truncated_chars
+                ),
+                p,
+            ));
+        }
+        lines.push(Line::default());
+    }
+
+    if !state.usage_ledger.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "TOKEN USAGE",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )));
+        let totals = state.usage_ledger.totals();
+        let eff_in = state.usage_ledger.total_effective_input_tokens();
+        let mut in_str = format!("{} in", format_compact_tokens(eff_in));
+        if let Some(pct) = state.usage_ledger.total_cached_percent() {
+            in_str.push_str(&format!(" ({pct}% cached)"));
+        }
+        lines.push(kv_line("input", &in_str, p));
+        lines.push(kv_line(
+            "output",
+            &format!("{} out", format_compact_tokens(totals.output_tokens)),
+            p,
+        ));
+        if state.usage_ledger.switch_count() > 0 {
+            lines.push(kv_line(
+                "handoffs",
+                &format!(
+                    "{} · ~{} tok",
+                    state.usage_ledger.switch_count(),
+                    format_compact_tokens(state.usage_ledger.total_handoff_wire_tokens_est())
+                ),
+                p,
+            ));
+        }
+        if state.usage_ledger.total_unreported_turns() > 0 {
+            lines.push(kv_line(
+                "unreported",
+                &format!("{} turns", state.usage_ledger.total_unreported_turns()),
+                p,
+            ));
+        }
         lines.push(Line::default());
     }
 
@@ -19766,7 +20505,10 @@ fn compact_tool_args(tool: &str, args: &serde_json::Value) -> String {
 
 /// Compact context meter: `ctx 19.0k/128.0k`, or `ctx 19.0k` when the harness
 /// does not report a window. Never invents a denominator.
-fn format_context_usage(usage: &ContextUsage) -> String {
+fn format_context_usage_with(
+    usage: &ContextUsage,
+    accounting: morpheus_runtime::InputTokenAccounting,
+) -> String {
     fn short(tokens: u64) -> String {
         if tokens >= 1000 {
             format!("{:.1}k", tokens as f64 / 1000.0)
@@ -19774,9 +20516,10 @@ fn format_context_usage(usage: &ContextUsage) -> String {
             tokens.to_string()
         }
     }
+    let used = usage.used_tokens_with(accounting);
     match usage.window_tokens.filter(|window| *window > 0) {
-        Some(window) => format!("ctx {}/{}", short(usage.used_tokens()), short(window)),
-        None => format!("ctx {}", short(usage.used_tokens())),
+        Some(window) => format!("ctx {}/{}", short(used), short(window)),
+        None => format!("ctx {}", short(used)),
     }
 }
 
@@ -19788,8 +20531,9 @@ fn format_footer(
     seq: u64,
 ) -> String {
     let status = match exit_code {
-        Some(0) | None => "ok".to_string(),
+        Some(0) => "ok".to_string(),
         Some(code) => format!("exit {code}"),
+        None => "exit ?".to_string(),
     };
     let secs = stats
         .and_then(|s| s.duration_ms)
@@ -19798,9 +20542,8 @@ fn format_footer(
 
     let mut parts = vec![status, format!("{secs:.1}s")];
     if let Some(s) = stats {
-        if let Some(inp) = s.input_tokens {
-            if let Some(cached) = s.cache_read_input_tokens.filter(|_| inp > 0) {
-                let pct = (cached.saturating_mul(100)) / inp;
+        if let Some(inp) = s.effective_input_tokens() {
+            if let Some(pct) = s.cached_percent() {
                 parts.push(format!("{inp} in ({pct}% cached)"));
             } else {
                 parts.push(format!("{inp} in"));
@@ -21509,6 +22252,9 @@ fn branch_tree_at(state: &mut TuiState, entry_idx: usize) {
         tab: state.tab.clone(),
         entries: state.entries.clone(),
         archived_turns: state.archived_turns,
+        usage_ledger: std::mem::take(&mut state.usage_ledger),
+        context_usage: state.context_usage.take(),
+        last_handoff: state.last_handoff.take(),
     });
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -21542,10 +22288,16 @@ fn switch_tree_branch(state: &mut TuiState, branch_idx: usize) {
         tab: state.tab.clone(),
         entries: state.entries.clone(),
         archived_turns: state.archived_turns,
+        usage_ledger: std::mem::take(&mut state.usage_ledger),
+        context_usage: state.context_usage.take(),
+        last_handoff: state.last_handoff.take(),
     });
     state.tab = target.tab;
     state.entries = target.entries;
     state.archived_turns = target.archived_turns;
+    state.usage_ledger = target.usage_ledger;
+    state.context_usage = target.context_usage;
+    state.last_handoff = target.last_handoff;
     state.pending_handoff = None;
     state.rebuild_rendered_entries();
     if let Some((dump, _)) = state.build_full_context_dump(&state.harness, &state.harness) {
@@ -23737,11 +24489,31 @@ fn draw_orchestrator_team_strip(
     } else {
         " Ctrl+G setup team "
     };
+    let agents_total = state.agents_pane.agents.len();
+    let agents_running = state
+        .agents_pane
+        .agents
+        .iter()
+        .filter(|a| a.state.is_running())
+        .count();
+    let agents_pill = if agents_total > 0 {
+        if agents_running > 0 {
+            Some(format!(" Alt+A monitor {agents_running}/{agents_total} "))
+        } else {
+            Some(format!(" Alt+A agents ({agents_total}) "))
+        }
+    } else {
+        None
+    };
 
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut cur_x = area.x;
     let max_x = area.x.saturating_add(area.width);
     let action_w = str_display_width(action_text) as u16;
+    let agents_pill_w = agents_pill
+        .as_deref()
+        .map(|s| str_display_width(s) as u16 + 1)
+        .unwrap_or(0);
 
     // Leading orchestrator badge (clickable to open team modal).
     let badge_w = str_display_width(badge_text) as u16;
@@ -23765,8 +24537,9 @@ fn draw_orchestrator_team_strip(
         cur_x = cur_x.saturating_add(badge_w);
     }
 
-    // Reserve space for the trailing `[Ctrl+G edit]` button.
-    let slots_limit_x = max_x.saturating_sub(action_w.saturating_add(1));
+    // Reserve space for the trailing `[Alt+A monitor]` and `[Ctrl+G edit]` buttons.
+    let slots_limit_x =
+        max_x.saturating_sub(action_w.saturating_add(agents_pill_w).saturating_add(1));
     let slot_specs: [(TeamSlot, &str); 3] = [
         (TeamSlot::Supervisor, "sup"),
         (TeamSlot::Implementer, "imp"),
@@ -23774,6 +24547,8 @@ fn draw_orchestrator_team_strip(
     ];
     let remaining_for_slots = slots_limit_x.saturating_sub(cur_x) as usize;
     let per_slot_budget = (remaining_for_slots / 3).saturating_sub(8).clamp(8, 28);
+    let spin_tick = (state.started_at.elapsed().as_millis() as usize) / 80;
+    const STRIP_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
     for (slot, short_name) in slot_specs {
         let (val, is_set) = match state.orchestrator_team.get(slot) {
@@ -23787,8 +24562,28 @@ fn draw_orchestrator_team_strip(
             ),
             None => ("unset".to_string(), false),
         };
+        let slot_active = match slot {
+            TeamSlot::Implementer => state
+                .agents_pane
+                .agents
+                .iter()
+                .any(|a| a.state.is_running() && a.role == "implementer"),
+            TeamSlot::Reviewer => state
+                .agents_pane
+                .agents
+                .iter()
+                .any(|a| a.state.is_running() && a.role == "reviewer"),
+            TeamSlot::Supervisor => state.is_busy() && agents_running == 0,
+        };
         let sep = " · ";
-        let chip = format!("{short_name}:{val}");
+        let chip = if slot_active {
+            format!(
+                "{} {short_name}:{val}",
+                STRIP_SPINNER[spin_tick % STRIP_SPINNER.len()]
+            )
+        } else {
+            format!("{short_name}:{val}")
+        };
         let sep_w = str_display_width(sep) as u16;
         let chip_w = str_display_width(&chip) as u16;
         if cur_x.saturating_add(sep_w).saturating_add(chip_w) > slots_limit_x {
@@ -23800,7 +24595,9 @@ fn draw_orchestrator_team_strip(
         ));
         cur_x = cur_x.saturating_add(sep_w);
 
-        let chip_fg = if is_set {
+        let chip_fg = if slot_active {
+            p.accent
+        } else if is_set {
             p.accent_alt
         } else if slot == TeamSlot::Supervisor {
             p.text_dim
@@ -23812,7 +24609,7 @@ fn draw_orchestrator_team_strip(
             Style::default()
                 .fg(chip_fg)
                 .bg(p.surface_alt)
-                .add_modifier(if is_set {
+                .add_modifier(if is_set || slot_active {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
@@ -23830,14 +24627,38 @@ fn draw_orchestrator_team_strip(
         cur_x = cur_x.saturating_add(chip_w);
     }
 
-    if cur_x.saturating_add(action_w) <= max_x {
-        let pad = max_x.saturating_sub(cur_x.saturating_add(action_w)) as usize;
+    let trailing_w = action_w.saturating_add(agents_pill_w);
+    if cur_x.saturating_add(trailing_w) <= max_x {
+        let pad = max_x.saturating_sub(cur_x.saturating_add(trailing_w)) as usize;
         if pad > 0 {
             spans.push(Span::styled(
                 " ".repeat(pad),
                 Style::default().bg(p.surface_alt),
             ));
             cur_x = cur_x.saturating_add(pad as u16);
+        }
+        if let Some(pill) = agents_pill {
+            let pill_w = str_display_width(&pill) as u16;
+            spans.push(Span::styled(
+                pill,
+                Style::default()
+                    .fg(if agents_running > 0 { p.bg } else { p.text_dim })
+                    .bg(if agents_running > 0 {
+                        p.accent
+                    } else {
+                        p.surface
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ));
+            state.hit_map.orchestrator_strip_agents_pill = Some(Rect {
+                x: cur_x,
+                y: area.y,
+                width: pill_w,
+                height: 1,
+            });
+            cur_x = cur_x.saturating_add(pill_w);
+            spans.push(Span::styled(" ", Style::default().bg(p.surface_alt)));
+            cur_x = cur_x.saturating_add(1);
         }
         spans.push(Span::styled(
             action_text.to_string(),

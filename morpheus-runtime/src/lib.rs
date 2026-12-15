@@ -11,6 +11,7 @@
 
 pub mod acp;
 pub mod adapters;
+pub mod agents;
 pub mod barricade;
 pub mod builtin_loop;
 pub mod codex;
@@ -38,11 +39,14 @@ pub mod profiles;
 pub mod providers;
 pub mod secrets;
 pub mod sessions;
+pub mod skill_dag;
+pub mod skill_mine;
 pub mod skills;
 pub mod team;
 pub mod tools;
 pub mod trust;
 pub mod turn_machine;
+pub mod usage;
 
 pub use acp::{
     run_acp_logout, run_acp_prompt, AcpCancelHandle, AcpEvent, AcpPermissionAnswer,
@@ -51,15 +55,24 @@ pub use acp::{
 pub use adapters::{
     acp_command_for, acp_permission_args, acp_permission_args_for, adapter_for, all_harness_specs,
     cli_permission_args, cli_permission_args_for, custom_harness_manifest,
-    discover_custom_harnesses, harness_capabilities, harness_names, harness_spec, is_acp_harness,
-    map_toolsets_to_native_tools, read_only_native_tools, register_custom_harness_manifest,
-    reload_custom_harnesses, resolve_unenforced_axes, save_user_harness_manifest,
-    supports_native_read_only, user_harnesses_dir, CallContext, CliPrompt, HarnessCapabilities,
-    HarnessManifest, HarnessPermissionsManifest, HarnessSpec, NativeCli, NativeCliPreview,
-    NativeCliResult, NativeCliSpec, ObservedResponse, PermissionPosture, ResolvedAxes,
-    ShapedRequest, Support, WireOverlay, HARNESS_REGISTRY, RECEIPT_ELISION_THRESHOLD_BYTES,
+    discover_custom_harnesses, extract_native_session_id, harness_capabilities, harness_names,
+    harness_spec, is_acp_harness, map_toolsets_to_native_tools, read_only_native_tools,
+    register_custom_harness_manifest, reload_custom_harnesses, resolve_unenforced_axes,
+    save_user_harness_manifest, supports_interrupt_resume_steering, supports_native_read_only,
+    supports_native_structured_output, user_harnesses_dir, CallContext, CliPrompt,
+    HarnessCapabilities, HarnessManifest, HarnessPermissionsManifest, HarnessSpec, NativeCli,
+    NativeCliPreview, NativeCliResult, NativeCliSpec, ObservedResponse, PermissionPosture,
+    ResolvedAxes, SchemaFileGuard, ShapedRequest, StructuredOutputSpec, Support, WireOverlay,
+    HARNESS_REGISTRY, RECEIPT_ELISION_THRESHOLD_BYTES,
 };
-pub use barricade::{BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
+pub use agents::{
+    Agent, AgentMessage, AgentMessageDraft, AgentMessageKind, AgentStore, NativeSubagentTracker,
+    AGENT_MESSAGE_INBOX_LIMIT, AGENT_MESSAGE_INLINE_LIMIT_BYTES, AGENT_MESSAGE_MAX_ARTIFACT_REFS,
+    AGENT_MESSAGE_MAX_BODY_BYTES, AGENT_MESSAGE_MAX_REF_BYTES, AGENT_MESSAGE_MAX_SUMMARY_BYTES,
+    MAX_NATIVE_SUBAGENTS_PER_PARENT,
+};
+pub use barricade::{reviewer_verdict_schema, BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
+pub use builtin_loop::{CompactionDecision, CompactionKind, DEDUP_TOOL_OUTPUT_MIN_BYTES};
 pub use codex::{CodexCancelHandle, CodexSession};
 pub use custom_commands::{
     discover as discover_custom_commands, expand as expand_custom_command,
@@ -77,10 +90,11 @@ pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
 pub use git_safety::{
     checkpoint_label, create_checkpoint, create_worktree, git_branch_label, git_diff,
-    git_repo_root, list_checkpoints, list_worktrees, remove_worktree, resolve_worktree,
-    restore_checkpoint, DiffMode, DiffReport, GitCheckpoint, RestoreOutcome, WorktreeInfo,
+    git_repo_root, has_git_head, list_checkpoints, list_worktrees, remove_worktree,
+    resolve_worktree, restore_checkpoint, DiffMode, DiffReport, GitCheckpoint, RestoreOutcome,
+    WorktreeInfo, WorktreeIntegrationOutcome, WorktreeWave,
 };
-pub use handoff::{HandoffMessage, HandoffPacket};
+pub use handoff::{HandoffAudit, HandoffMessage, HandoffPacket};
 pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
 pub use http::{http_get, HttpGetResponse, DEFAULT_MAX_HTTP_BYTES};
 pub use instructions::{
@@ -110,12 +124,13 @@ pub use models::{
     infer_model_tier, resolve_model_tier, DiscoveredModel,
 };
 pub use plan::{
-    execute_plan, extract_plan, parse_structured_plan_args, plan_has_error, plan_tool_schema,
-    render_results_block, step_timeout_ms, strip_plan_blocks, validate_plan, verdict_repair_suffix,
-    PlanOutcome, PlanParse, PlanRunner, PlanStep, StepOutcome, TeamPlan, DEFAULT_PLAN_MAX_PARALLEL,
-    DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_GOAL_BYTES, MAX_PLAN_PARALLEL, MAX_PLAN_RESULT_BYTES,
-    MAX_PLAN_STEPS, MAX_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_TASK_BYTES, MAX_VERDICT_REPAIRS,
-    PLAN_PROTOCOL_PROMPT, READ_ONLY_REPAIR_STOP,
+    apply_mutation, execute_plan, extract_plan, parse_structured_plan_args, plan_has_error,
+    plan_tool_schema, render_results_block, step_timeout_ms, strip_plan_blocks, validate_mutation,
+    validate_plan, verdict_repair_suffix, GraphMutation, GraphSnapshot, GraphState, PlanOutcome,
+    PlanParse, PlanRunner, PlanStep, StepOutcome, TeamPlan, DEFAULT_PLAN_MAX_PARALLEL,
+    DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_GOAL_BYTES, MAX_PLAN_MUTATIONS, MAX_PLAN_PARALLEL,
+    MAX_PLAN_RESULT_BYTES, MAX_PLAN_STEPS, MAX_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_TASK_BYTES,
+    MAX_VERDICT_REPAIRS, PLAN_PROTOCOL_PROMPT, READ_ONLY_REPAIR_STOP,
 };
 pub use plan_run::{
     normalize_workspace, OrchestrationPhase, PlanAttempt, PlanJournal, PlanRun, PlanRunRoster,
@@ -132,8 +147,9 @@ pub use profiles::{
 };
 pub use providers::{
     decode_base64, detect_image_media_type, encode_base64, image_extension_for_mime,
-    origin_from_url, prewarm_provider_origin, shared_http_agent, ContentBlock, ImagePart, Message,
-    MessageRole, MAX_IMAGE_ATTACHMENT_BYTES,
+    origin_from_url, prewarm_provider_origin, probe_provider_auth, shared_http_agent,
+    AuthProbeOutcome, ContentBlock, ImagePart, Message, MessageRole, ProviderKind,
+    MAX_IMAGE_ATTACHMENT_BYTES,
 };
 pub use secrets::{has_key, SecretStore};
 pub use sessions::{
@@ -149,7 +165,19 @@ pub use sessions::{
     ResumableSession, SessionLineage, SessionLineageRecord, SessionResolution, SessionSearchQuery,
     SessionSearchReport, SessionSearchStop, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
-pub use skills::{Skill, SkillRegistry};
+pub use skill_dag::{
+    evaluate_guard, execute_compiled_skill, parse_compiled_skill, parse_step_out, render_template,
+    validate_compiled_skill, CompiledSkill, EdgeGuard, ExecResult, LlmNodeResult, LocalSkillRunner,
+    PlanRunnerSkillAdapter, SkillGrantDecl, SkillNode, SkillNodeOutcome, SkillRunOutcome,
+    SkillRunner, StepKind, VerifyResult, COMPILED_SKILL_VERSION, DEFAULT_SKILL_MAX_ROUNDS,
+    HARD_MAX_SKILL_ROUNDS, MAX_ESCALATION_EXCERPT_BYTES, MAX_EXEC_OUTPUT_BYTES, MAX_SKILL_NODES,
+    STEP_OUT_MARKER,
+};
+pub use skill_mine::{
+    extract_safe_commands, mine_skills_from_sequences, mine_skills_from_state_dir, parse_safe_argv,
+    MinedSkillCandidate, MAX_MINED_STEPS, MIN_MINED_STEPS,
+};
+pub use skills::{Skill, SkillRegistry, COMPILED_SKILL_FILE};
 pub use team::{
     load as load_team, promote_to_workspace as promote_team_to_workspace, save as save_team,
     save_target as team_save_target, save_user as save_user_team,
@@ -157,10 +185,17 @@ pub use team::{
     TeamLoad, TeamMember, TeamSlot, TEAM_FILE_NAME,
 };
 pub use tools::{
-    AgentEvent, AgentEventKind, AgentSteerMap, DispatchConfig, DispatchEvent, DispatchMonitor,
-    DispatchTarget, InProcessDispatchResult, SteeringState,
+    quiet_watchdog_threshold, slice_receipt_text, AgentEvent, AgentEventKind, AgentSteerMap,
+    DispatchConfig, DispatchEvent, DispatchMonitor, DispatchTarget, InProcessDispatchResult,
+    ReceiptSlice, ReceiptSliceOptions, SteeringState, DEFAULT_QUIET_WATCHDOG_MS,
+    DEFAULT_RECEIPT_SLICE_MAX_MATCHES, MAX_RECEIPT_SLICE_MATCHES, MIN_QUIET_WATCHDOG_MS,
 };
 pub use trust::{is_workspace_trusted, trust_workspace, trusted_workspaces, untrust_workspace};
+pub use usage::{
+    format_compact_tokens, format_grouped, input_accounting_for_harness, thread_total_delta,
+    HandoffAccountingRecord, HarnessUsageBucket, InputTokenAccounting, SessionUsageLedger,
+    TokenTotals, TurnUsage, TurnUsageAccumulator,
+};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

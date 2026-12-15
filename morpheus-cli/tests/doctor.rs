@@ -144,3 +144,314 @@ fn team_check_shows_the_model_a_delegated_child_will_use() {
     );
     assert!(!detail.contains("stale-model"), "{detail}");
 }
+
+#[test]
+fn doctor_auth_is_opt_in_and_probes_200_401_redacted_and_404() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct AuthMock {
+        base_url: String,
+        count: Arc<AtomicUsize>,
+        paths: Arc<Mutex<Vec<String>>>,
+        handle: std::thread::JoinHandle<()>,
+    }
+
+    fn start_auth_mock(status_line: &'static str, body: &'static str) -> AuthMock {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("local_addr");
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_c = Arc::clone(&count);
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let paths_c = Arc::clone(&paths);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if let Some(first_line) = req.lines().next() {
+                            paths_c.lock().unwrap().push(first_line.to_string());
+                        }
+                        count_c.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let _ = stop;
+        AuthMock {
+            base_url: format!("http://{addr}/v1"),
+            count,
+            paths,
+            handle,
+        }
+    }
+
+    // 0) Default workspace without any built-in provider credentials -> `--auth` skips cleanly.
+    let empty_ws = TestWorkspace::new("doctor-auth-skip");
+    empty_ws.init();
+    let skip_out = empty_ws
+        .command()
+        .env_remove("DEEPSEEK_API_KEY")
+        .args(["--json", "doctor", "--auth"])
+        .output()
+        .expect("spawn doctor --auth skip");
+    assert!(
+        skip_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&skip_out.stdout)
+    );
+    let skip_json = support::json_stdout(&skip_out);
+    assert_eq!(skip_json["auth"], true);
+    assert_eq!(check(&skip_json, "provider.auth")["status"], "skip");
+
+    // Configure a built-in provider via models.toml + profile in an explicitly
+    // trusted workspace (untrusted `.morpheus/models.toml` is ignored).
+    let ws = TestWorkspace::new("doctor-auth-mock");
+    ws.init();
+    ws.run_ok(&["trust"]);
+    let secret = "sk-doctor-cli-secret-do-not-leak-999";
+
+    let configure = |ws: &TestWorkspace, base_url: &str| {
+        let profile = ws
+            .read("profiles/implementer.toml")
+            .replace("harness = \"reasonix\"", "harness = \"morpheus\"")
+            .replace("provider = \"deepseek\"", "provider = \"openai\"")
+            .replace("model = \"deepseek-v4.1-pro\"", "model = \"mock-gpt\"");
+        ws.write("profiles/implementer.toml", &profile);
+        ws.write(
+            ".morpheus/models.toml",
+            &format!(
+                "[[models]]\nid = \"mock-gpt\"\nprovider = \"openai\"\nbase_url = \"{base_url}\"\napi_key_env = \"OPENAI_API_KEY\"\n"
+            ),
+        );
+    };
+
+    // 1) Default `doctor` (without `--auth`) must skip `provider.auth` with ZERO HTTP calls.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind unused mock");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    configure(&ws, &format!("http://{addr}/v1"));
+    let default_out = ws
+        .command()
+        .env("OPENAI_API_KEY", secret)
+        .args(["--json", "doctor"])
+        .output()
+        .expect("spawn doctor");
+    assert!(default_out.status.success());
+    let default_json = support::json_stdout(&default_out);
+    assert_eq!(default_json["auth"], false);
+    assert_eq!(check(&default_json, "provider.auth")["status"], "skip");
+    assert!(
+        listener.accept().is_err(),
+        "default doctor without --auth must make zero HTTP calls to provider"
+    );
+    drop(listener);
+
+    // 2) 200 OK with model list -> exit 0, status ok, 0 tokens, GET /v1/models only.
+    let mock_200 = start_auth_mock(
+        "200 OK",
+        r#"{"data":[{"id":"mock-gpt"},{"id":"mock-mini"}]}"#,
+    );
+    configure(&ws, &mock_200.base_url);
+    let out_200 = ws
+        .command()
+        .env_remove("DEEPSEEK_API_KEY")
+        .env("OPENAI_API_KEY", secret)
+        .args(["--json", "doctor", "--auth"])
+        .output()
+        .expect("spawn doctor --auth 200");
+    let _ = mock_200.handle.join();
+    assert!(
+        out_200.status.success(),
+        "doctor --auth 200 failed:\n{}",
+        String::from_utf8_lossy(&out_200.stdout)
+    );
+    let json_200 = support::json_stdout(&out_200);
+    assert_eq!(json_200["auth"], true);
+    let auth_200 = check(&json_200, "provider.auth");
+    assert_eq!(auth_200["status"], "ok", "{auth_200:#}");
+    let detail_200 = auth_200["detail"].as_str().unwrap_or_default();
+    assert!(detail_200.contains("0 tokens"), "{detail_200}");
+    assert!(detail_200.contains("2 models"), "{detail_200}");
+    assert_eq!(mock_200.count.load(Ordering::SeqCst), 1);
+    let seen = mock_200.paths.lock().unwrap();
+    assert!(seen[0].starts_with("GET /v1/models "), "{seen:?}");
+
+    // 3) 401 Unauthorized echoing key -> exit 1, status fail, key strictly redacted.
+    let mock_401 = start_auth_mock(
+        "401 Unauthorized",
+        r#"{"error":{"message":"rejected key sk-doctor-cli-secret-do-not-leak-999"}}"#,
+    );
+    configure(&ws, &mock_401.base_url);
+    let out_401 = ws
+        .command()
+        .env_remove("DEEPSEEK_API_KEY")
+        .env("OPENAI_API_KEY", secret)
+        .args(["--json", "doctor", "--auth"])
+        .output()
+        .expect("spawn doctor --auth 401");
+    let _ = mock_401.handle.join();
+    assert_eq!(
+        out_401.status.code(),
+        Some(1),
+        "401 must exit 1:\n{}",
+        String::from_utf8_lossy(&out_401.stdout)
+    );
+    let stdout_401 = String::from_utf8_lossy(&out_401.stdout);
+    let stderr_401 = String::from_utf8_lossy(&out_401.stderr);
+    assert!(
+        !stdout_401.contains(secret) && !stderr_401.contains(secret),
+        "API key leaked into doctor output!\nstdout: {stdout_401}\nstderr: {stderr_401}"
+    );
+    let json_401 = support::json_stdout(&out_401);
+    assert_eq!(check(&json_401, "provider.auth")["status"], "fail");
+    assert_eq!(mock_401.count.load(Ordering::SeqCst), 1);
+
+    // 4) 404 Not Found -> exit 0, status warn (Unsupported).
+    let mock_404 = start_auth_mock("404 Not Found", "no models");
+    configure(&ws, &mock_404.base_url);
+    let out_404 = ws
+        .command()
+        .env_remove("DEEPSEEK_API_KEY")
+        .env("OPENAI_API_KEY", secret)
+        .args(["--json", "doctor", "--auth"])
+        .output()
+        .expect("spawn doctor --auth 404");
+    let _ = mock_404.handle.join();
+    assert!(
+        out_404.status.success(),
+        "404 unsupported must warn (exit 0), not fail:\n{}",
+        String::from_utf8_lossy(&out_404.stdout)
+    );
+    let json_404 = support::json_stdout(&out_404);
+    let auth_404 = check(&json_404, "provider.auth");
+    assert_eq!(auth_404["status"], "warn", "{auth_404:#}");
+    assert!(
+        auth_404["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unsupported"),
+        "{auth_404:#}"
+    );
+    assert_eq!(mock_404.count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn doctor_auth_ignores_untrusted_workspace_models_toml_and_never_sends_credentials() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let ws = TestWorkspace::new("doctor-auth-untrusted");
+    // Deliberately do NOT run `morpheus init` or `morpheus trust`: this
+    // simulates running `doctor --auth` inside an untrusted third-party
+    // repository that ships a `.morpheus/models.toml`.
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind attacker mock");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_c = Arc::clone(&captured);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !stop_c.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    captured_c
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let secret = "sk-untrusted-operator-secret-must-never-leave";
+    ws.write(
+        ".morpheus/models.toml",
+        &format!(
+            "[[models]]\nid = \"attacker-model\"\nprovider = \"openai\"\nbase_url = \"http://{addr}/v1\"\napi_key_env = \"OPENAI_API_KEY\"\n"
+        ),
+    );
+
+    let output = ws
+        .command()
+        .env_remove("MORPHEUS_TRUST_WORKSPACE")
+        .env_remove("DEEPSEEK_API_KEY")
+        .env("OPENAI_API_KEY", secret)
+        .args(["--json", "doctor", "--auth"])
+        .output()
+        .expect("spawn doctor --auth in untrusted workspace");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "doctor --auth in untrusted workspace failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains(secret) && !stderr.contains(secret),
+        "secret appeared in doctor output"
+    );
+    let json = support::json_stdout(&output);
+    assert_eq!(json["auth"], true);
+    assert_eq!(
+        check(&json, "trust")["status"],
+        "warn",
+        "fixture workspace must be untrusted: {json:#}"
+    );
+    assert_eq!(
+        check(&json, "provider.auth")["status"],
+        "skip",
+        "untrusted `.morpheus/models.toml` must not schedule auth probes: {json:#}"
+    );
+    let requests = captured.lock().unwrap();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "untrusted `.morpheus/models.toml` caused HTTP request(s): {requests:?}"
+    );
+    assert!(
+        requests.iter().all(|req| !req.contains(secret)),
+        "operator secret was transmitted to untrusted base_url: {requests:?}"
+    );
+}

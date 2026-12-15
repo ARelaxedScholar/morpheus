@@ -19,7 +19,7 @@ use crate::tools::{ToolCall, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -363,6 +363,10 @@ pub struct ProviderResponse {
     pub tool_calls: Vec<ToolCall>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
     pub stop_reason: Option<String>,
 }
 
@@ -373,6 +377,8 @@ impl ProviderResponse {
             tool_calls: Vec::new(),
             input_tokens,
             output_tokens,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
             stop_reason: Some("stop".into()),
         }
     }
@@ -388,6 +394,8 @@ impl ProviderResponse {
             tool_calls,
             input_tokens,
             output_tokens,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
             stop_reason: Some("tool_use".into()),
         }
     }
@@ -851,6 +859,187 @@ pub fn prewarm_provider_origin(base_url: &str) {
         });
 }
 
+/// Outcome of an opt-in, zero-token authenticated provider probe (`GET {base_url}/models`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthProbeOutcome {
+    /// Endpoint accepted the credential (`2xx`) and optionally returned a model count.
+    Authenticated {
+        status: u16,
+        model_count: Option<usize>,
+    },
+    /// Credential missing or rejected by the endpoint (`401` / `403`, or `status: 0` when no key is set).
+    Unauthorized { status: u16, detail: String },
+    /// Endpoint reached, but does not expose `/models` (`404` / `405` / `501`).
+    Unsupported { status: u16, detail: String },
+    /// Endpoint could not be reached, stalled, or returned a non-auth failure (`5xx` / transport error).
+    Unreachable { detail: String },
+}
+
+const MAX_AUTH_PROBE_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_AUTH_PROBE_ERROR_BYTES: usize = 4 * 1024;
+
+fn read_bounded_response_text(response: ureq::Response, max_bytes: usize) -> String {
+    let mut bytes = Vec::new();
+    let mut reader = response.into_reader().take(max_bytes as u64);
+    let _ = reader.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn scrub_probe_detail(raw: &str, api_key: &str) -> String {
+    let mut cleaned = raw.replace(['\r', '\n'], " ");
+    if !api_key.is_empty() {
+        cleaned = cleaned.replace(api_key, "[REDACTED]");
+        let trimmed = api_key.trim();
+        if !trimmed.is_empty() && trimmed != api_key {
+            cleaned = cleaned.replace(trimmed, "[REDACTED]");
+        }
+    }
+    let sanitized = crate::diagnostics::sanitize_text(&cleaned);
+    let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate(&collapsed, 200)
+}
+
+fn extract_models_count(body: &str) -> Option<usize> {
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    value
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("models").and_then(Value::as_array))
+        .map(Vec::len)
+}
+
+/// Perform a bounded, opt-in authenticated `GET {base_url}/models` probe against
+/// a configured provider without consuming any model tokens.
+///
+/// Never calls `/chat/completions` or `/messages`, and strictly redacts any API
+/// key value from every returned error or detail string.
+pub fn probe_provider_auth(config: &ProviderConfig, timeout: Duration) -> AuthProbeOutcome {
+    let api_key = match config.api_key() {
+        Ok(key) => key,
+        Err(_) => {
+            return AuthProbeOutcome::Unauthorized {
+                status: 0,
+                detail: format!("missing API key in {}", config.api_key_env),
+            };
+        }
+    };
+    let timeout = timeout.max(Duration::from_millis(1));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout)
+        .timeout_read(timeout)
+        .timeout_write(timeout)
+        .timeout(timeout)
+        .build();
+    let url = format!("{}/models", config.base_url.trim_end_matches('/'));
+    let mut request = agent.get(&url).set("accept", "application/json");
+    match config.kind {
+        ProviderKind::OpenAiCompatible => {
+            if !api_key.is_empty() {
+                request = request.set("authorization", &format!("Bearer {api_key}"));
+            }
+        }
+        ProviderKind::Anthropic => {
+            request = request
+                .set("x-api-key", &api_key)
+                .set("anthropic-version", "2023-06-01");
+        }
+    }
+    match request.call() {
+        Ok(response) => {
+            let status = response.status();
+            let body = read_bounded_response_text(response, MAX_AUTH_PROBE_BODY_BYTES);
+            let model_count = extract_models_count(&body);
+            AuthProbeOutcome::Authenticated {
+                status,
+                model_count,
+            }
+        }
+        Err(ureq::Error::Status(code, response)) => {
+            let raw = read_bounded_response_text(response, MAX_AUTH_PROBE_ERROR_BYTES);
+            let detail = scrub_probe_detail(&raw, &api_key);
+            match code {
+                401 | 403 => AuthProbeOutcome::Unauthorized {
+                    status: code,
+                    detail: if detail.is_empty() {
+                        "authentication rejected".into()
+                    } else {
+                        detail
+                    },
+                },
+                404 | 405 | 501 => AuthProbeOutcome::Unsupported {
+                    status: code,
+                    detail: if detail.is_empty() {
+                        "endpoint does not expose /models".into()
+                    } else {
+                        detail
+                    },
+                },
+                _ => AuthProbeOutcome::Unreachable {
+                    detail: if detail.is_empty() {
+                        format!("HTTP {code}")
+                    } else {
+                        format!("HTTP {code}: {detail}")
+                    },
+                },
+            }
+        }
+        Err(ureq::Error::Transport(transport)) => {
+            let detail = scrub_probe_detail(
+                &format_ureq_transport_error(&config.name, &transport),
+                &api_key,
+            );
+            AuthProbeOutcome::Unreachable { detail }
+        }
+    }
+}
+
+fn format_transport_io_error(context: &str, err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => format!(
+            "{context}: transport stalled (timed out: {err}); retry or resume the turn"
+        ),
+        std::io::ErrorKind::UnexpectedEof
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::BrokenPipe => format!(
+            "{context}: transport disconnected ({err}); check provider/network health and retry or resume the turn"
+        ),
+        _ => format!("{context}: {err}"),
+    }
+}
+
+fn transport_source_io_kind(transport: &ureq::Transport) -> Option<std::io::ErrorKind> {
+    let mut source = std::error::Error::source(transport);
+    for _ in 0..8 {
+        let current = source?;
+        if let Some(io_err) = current.downcast_ref::<std::io::Error>() {
+            return Some(io_err.kind());
+        }
+        source = current.source();
+    }
+    None
+}
+
+fn format_ureq_transport_error(provider: &str, transport: &ureq::Transport) -> String {
+    match transport_source_io_kind(transport) {
+        Some(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => format!(
+            "{provider} transport stalled ({transport}); retry or resume the turn"
+        ),
+        Some(
+            std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe,
+        ) => format!(
+            "{provider} transport disconnected ({transport}); check provider/network health and retry or resume the turn"
+        ),
+        _ if transport.kind() == ureq::ErrorKind::ConnectionFailed => format!(
+            "{provider} transport disconnected ({transport}); check provider/network health and retry or resume the turn"
+        ),
+        _ => format!("{provider} transport error: {transport}"),
+    }
+}
+
 impl HttpProvider {
     pub fn new(config: ProviderConfig) -> Result<Self> {
         let api_key = config.api_key()?;
@@ -897,7 +1086,10 @@ impl HttpProvider {
                 let text = response.into_string().map_err(|err| HttpAttemptError {
                     retryable: is_retryable_io_kind(err.kind()),
                     retry_after: None,
-                    message: format!("{} read response body: {err}", self.config.name),
+                    message: format_transport_io_error(
+                        &format!("{} read response body", self.config.name),
+                        &err,
+                    ),
                 })?;
                 serde_json::from_str::<Value>(&text).map_err(|err| HttpAttemptError {
                     retryable: err.is_eof(),
@@ -923,7 +1115,7 @@ impl HttpProvider {
             Err(ureq::Error::Transport(transport)) => Err(HttpAttemptError {
                 retryable: is_retryable_transport_kind(transport.kind()),
                 retry_after: None,
-                message: format!("{} transport error: {transport}", self.config.name),
+                message: format_ureq_transport_error(&self.config.name, &transport),
             }),
         }
     }
@@ -1313,8 +1505,9 @@ fn read_sse_events_until<R: BufRead>(
         if should_stop() {
             return Err(RuntimeError::Cancelled);
         }
-        let line = line
-            .map_err(|error| RuntimeError::Provider(format!("read streaming response: {error}")))?;
+        let line = line.map_err(|error| {
+            RuntimeError::Provider(format_transport_io_error("read streaming response", &error))
+        })?;
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
             if !data.is_empty() {
@@ -1379,6 +1572,13 @@ fn parse_openai_stream_cancellable<R: BufRead>(
     parse_openai_stream_until(reader, &|| is_cancelled(cancel), on_delta)
 }
 
+fn openai_cache_read_tokens(usage: &Value) -> Option<u64> {
+    usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+}
+
 fn parse_openai_stream_until<R: BufRead>(
     reader: R,
     should_stop: &dyn Fn() -> bool,
@@ -1388,6 +1588,7 @@ fn parse_openai_stream_until<R: BufRead>(
     let mut tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
+    let mut cache_read_input_tokens = 0u64;
     let mut stop_reason = None;
     let mut done = false;
 
@@ -1412,6 +1613,9 @@ fn parse_openai_stream_until<R: BufRead>(
                 .get("completion_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(output_tokens);
+            if let Some(cached) = openai_cache_read_tokens(usage) {
+                cache_read_input_tokens = cached;
+            }
         }
         let Some(choices) = value.get("choices").and_then(Value::as_array) else {
             return Ok(true);
@@ -1466,6 +1670,8 @@ fn parse_openai_stream_until<R: BufRead>(
         tool_calls: tool_calls_from_stream(tools),
         input_tokens,
         output_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens: 0,
         stop_reason,
     })
 }
@@ -1496,6 +1702,8 @@ fn parse_anthropic_stream_until<R: BufRead>(
     let mut tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
+    let mut cache_read_input_tokens = 0u64;
+    let mut cache_creation_input_tokens = 0u64;
     let mut stop_reason = None;
 
     read_sse_events_until(reader, should_stop, |event, data| {
@@ -1517,6 +1725,14 @@ fn parse_anthropic_stream_until<R: BufRead>(
                     .pointer("/message/usage/input_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(input_tokens);
+                cache_read_input_tokens = value
+                    .pointer("/message/usage/cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(cache_read_input_tokens);
+                cache_creation_input_tokens = value
+                    .pointer("/message/usage/cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(cache_creation_input_tokens);
             }
             "content_block_start" => {
                 let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -1574,6 +1790,14 @@ fn parse_anthropic_stream_until<R: BufRead>(
                     .pointer("/usage/output_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(output_tokens);
+                cache_read_input_tokens = value
+                    .pointer("/usage/cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(cache_read_input_tokens);
+                cache_creation_input_tokens = value
+                    .pointer("/usage/cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(cache_creation_input_tokens);
             }
             "message_stop" => return Ok(false),
             "error" => {
@@ -1591,6 +1815,8 @@ fn parse_anthropic_stream_until<R: BufRead>(
         tool_calls: tool_calls_from_stream(tools),
         input_tokens,
         output_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens,
         stop_reason,
     })
 }
@@ -1649,6 +1875,10 @@ fn parse_openai_response(value: &Value) -> Result<ProviderResponse> {
         .pointer("/usage/completion_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let cache_read_input_tokens = value
+        .get("usage")
+        .and_then(openai_cache_read_tokens)
+        .unwrap_or(0);
     let stop_reason = choice
         .get("finish_reason")
         .and_then(Value::as_str)
@@ -1658,6 +1888,8 @@ fn parse_openai_response(value: &Value) -> Result<ProviderResponse> {
         tool_calls,
         input_tokens,
         output_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens: 0,
         stop_reason,
     })
 }
@@ -1881,6 +2113,14 @@ fn parse_anthropic_response(value: &Value) -> Result<ProviderResponse> {
         .pointer("/usage/output_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let cache_read_input_tokens = value
+        .pointer("/usage/cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation_input_tokens = value
+        .pointer("/usage/cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let stop_reason = value
         .get("stop_reason")
         .and_then(Value::as_str)
@@ -1890,6 +2130,8 @@ fn parse_anthropic_response(value: &Value) -> Result<ProviderResponse> {
         tool_calls,
         input_tokens,
         output_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens,
         stop_reason,
     })
 }
@@ -2570,5 +2812,280 @@ mod tests {
             Some("https://ollama.internal/v1")
         );
         assert_eq!(normalize_ollama_host("   "), None);
+    }
+
+    #[test]
+    fn prompt_cache_tokens_parse_for_anthropic_and_openai_deepseek_streaming_and_sync() {
+        // 1) Anthropic non-streaming
+        let anthropic_sync = parse_anthropic_response(&json!({
+            "content": [{"type": "text", "text": "cached"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 120,
+                "output_tokens": 45,
+                "cache_read_input_tokens": 900,
+                "cache_creation_input_tokens": 350
+            }
+        }))
+        .unwrap();
+        assert_eq!(anthropic_sync.input_tokens, 120);
+        assert_eq!(anthropic_sync.output_tokens, 45);
+        assert_eq!(anthropic_sync.cache_read_input_tokens, 900);
+        assert_eq!(anthropic_sync.cache_creation_input_tokens, 350);
+
+        // 2) Anthropic streaming: cache tokens in message_start, updated in message_delta
+        let anthropic_sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":80,\"cache_read_input_tokens\":600,\"cache_creation_input_tokens\":200}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12,\"cache_read_input_tokens\":640,\"cache_creation_input_tokens\":210}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let anthropic_stream =
+            parse_anthropic_stream(std::io::Cursor::new(anthropic_sse), &mut |_| {}).unwrap();
+        assert_eq!(anthropic_stream.input_tokens, 80);
+        assert_eq!(anthropic_stream.output_tokens, 12);
+        assert_eq!(anthropic_stream.cache_read_input_tokens, 640);
+        assert_eq!(anthropic_stream.cache_creation_input_tokens, 210);
+
+        // 3) Anthropic streaming: cache tokens only in message_start are preserved
+        let anthropic_start_only = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":400,\"cache_creation_input_tokens\":100}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let anthropic_stream2 =
+            parse_anthropic_stream(std::io::Cursor::new(anthropic_start_only), &mut |_| {})
+                .unwrap();
+        assert_eq!(anthropic_stream2.cache_read_input_tokens, 400);
+        assert_eq!(anthropic_stream2.cache_creation_input_tokens, 100);
+
+        // 4) OpenAI non-streaming (`prompt_tokens_details.cached_tokens`)
+        let openai_sync = parse_openai_response(&json!({
+            "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 384}
+            }
+        }))
+        .unwrap();
+        assert_eq!(openai_sync.cache_read_input_tokens, 384);
+        assert_eq!(openai_sync.cache_creation_input_tokens, 0);
+
+        // 5) DeepSeek non-streaming fallback (`prompt_cache_hit_tokens`)
+        let deepseek_sync = parse_openai_response(&json!({
+            "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 20,
+                "prompt_cache_hit_tokens": 256
+            }
+        }))
+        .unwrap();
+        assert_eq!(deepseek_sync.cache_read_input_tokens, 256);
+        assert_eq!(deepseek_sync.cache_creation_input_tokens, 0);
+
+        // 6) OpenAI streaming (`prompt_tokens_details.cached_tokens`)
+        let openai_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":512}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let openai_stream =
+            parse_openai_stream(std::io::Cursor::new(openai_sse), &mut |_| {}).unwrap();
+        assert_eq!(openai_stream.cache_read_input_tokens, 512);
+        assert_eq!(openai_stream.cache_creation_input_tokens, 0);
+
+        // 7) DeepSeek streaming fallback (`prompt_cache_hit_tokens`)
+        let deepseek_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":30,\"prompt_cache_hit_tokens\":448}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let deepseek_stream =
+            parse_openai_stream(std::io::Cursor::new(deepseek_sse), &mut |_| {}).unwrap();
+        assert_eq!(deepseek_stream.cache_read_input_tokens, 448);
+        assert_eq!(deepseek_stream.cache_creation_input_tokens, 0);
+    }
+
+    #[test]
+    fn probe_provider_auth_verifies_200_401_redaction_404_and_anthropic_headers() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        fn spawn_mock(
+            status_line: &'static str,
+            body: &'static str,
+        ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let captured_clone = Arc::clone(&captured);
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    captured_clone.lock().unwrap().push(req);
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            (format!("http://{addr}/v1"), captured, handle)
+        }
+
+        // 1) OpenAI-compatible 200 with model list
+        let key_env = "MORPHEUS_TEST_AUTH_PROBE_OPENAI_KEY";
+        let secret = "sk-test-probe-secret-9876543210";
+        unsafe { std::env::set_var(key_env, secret) };
+        let (base_url, captured, handle) =
+            spawn_mock("200 OK", r#"{"data":[{"id":"m1"},{"id":"m2"}]}"#);
+        let mut cfg = ProviderConfig::resolve("openai", Some(&base_url)).unwrap();
+        cfg.api_key_env = key_env.into();
+        let outcome = probe_provider_auth(&cfg, Duration::from_secs(2));
+        let _ = handle.join();
+        assert_eq!(
+            outcome,
+            AuthProbeOutcome::Authenticated {
+                status: 200,
+                model_count: Some(2),
+            }
+        );
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].starts_with("GET /v1/models HTTP/"), "{}", reqs[0]);
+        assert!(
+            reqs[0].to_ascii_lowercase().contains(&format!(
+                "authorization: bearer {}",
+                secret.to_ascii_lowercase()
+            )),
+            "{}",
+            reqs[0]
+        );
+        assert!(!reqs[0].contains("/chat/completions"));
+
+        // 2) Anthropic 200 with x-api-key + anthropic-version headers
+        let anth_env = "MORPHEUS_TEST_AUTH_PROBE_ANTHROPIC_KEY";
+        let anth_secret = "sk-ant-test-probe-secret-123456";
+        unsafe { std::env::set_var(anth_env, anth_secret) };
+        let (base_url, captured, handle) = spawn_mock("200 OK", r#"{"data":[{"id":"claude-1"}]}"#);
+        let mut cfg = ProviderConfig::resolve("anthropic", Some(&base_url)).unwrap();
+        cfg.api_key_env = anth_env.into();
+        let outcome = probe_provider_auth(&cfg, Duration::from_secs(2));
+        let _ = handle.join();
+        assert_eq!(
+            outcome,
+            AuthProbeOutcome::Authenticated {
+                status: 200,
+                model_count: Some(1),
+            }
+        );
+        let reqs = captured.lock().unwrap();
+        assert!(reqs[0].starts_with("GET /v1/models HTTP/"), "{}", reqs[0]);
+        let lower = reqs[0].to_ascii_lowercase();
+        assert!(lower.contains(&format!("x-api-key: {}", anth_secret.to_ascii_lowercase())));
+        assert!(lower.contains("anthropic-version: 2023-06-01"));
+        assert!(!lower.contains("/messages"));
+
+        // 3) 401 echoing back the API key must redact it completely
+        let (base_url, _captured, handle) = spawn_mock(
+            "401 Unauthorized",
+            r#"{"error":{"message":"invalid api key sk-test-probe-secret-9876543210 rejected"}}"#,
+        );
+        let mut cfg = ProviderConfig::resolve("openai", Some(&base_url)).unwrap();
+        cfg.api_key_env = key_env.into();
+        let outcome = probe_provider_auth(&cfg, Duration::from_secs(2));
+        let _ = handle.join();
+        match outcome {
+            AuthProbeOutcome::Unauthorized { status, detail } => {
+                assert_eq!(status, 401);
+                assert!(
+                    !detail.contains(secret),
+                    "API key leaked into probe detail: {detail}"
+                );
+                assert!(
+                    detail.contains("[REDACTED]") || detail.contains("REDACTED"),
+                    "{detail}"
+                );
+            }
+            other => panic!("expected Unauthorized, got {other:?}"),
+        }
+
+        // 4) 404 maps to Unsupported
+        let (base_url, _captured, handle) = spawn_mock("404 Not Found", "not found");
+        let mut cfg = ProviderConfig::resolve("openai", Some(&base_url)).unwrap();
+        cfg.api_key_env = key_env.into();
+        let outcome = probe_provider_auth(&cfg, Duration::from_secs(2));
+        let _ = handle.join();
+        assert!(matches!(
+            outcome,
+            AuthProbeOutcome::Unsupported { status: 404, .. }
+        ));
+
+        // 5) Missing key on non-local provider returns Unauthorized without network I/O
+        let mut cfg = ProviderConfig::resolve("openai", Some("http://127.0.0.1:9/v1")).unwrap();
+        cfg.key_optional = false;
+        cfg.api_key_env = "MORPHEUS_TEST_AUTH_PROBE_MISSING_KEY_NEVER_SET".into();
+        let outcome = probe_provider_auth(&cfg, Duration::from_secs(1));
+        assert!(matches!(
+            outcome,
+            AuthProbeOutcome::Unauthorized { status: 0, .. }
+        ));
+
+        unsafe {
+            std::env::remove_var(key_env);
+            std::env::remove_var(anth_env);
+        }
+    }
+
+    #[test]
+    fn stream_and_transport_errors_distinguish_stalled_from_disconnected() {
+        struct FailingReader(std::io::ErrorKind);
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "simulated socket failure"))
+            }
+        }
+        impl std::io::BufRead for FailingReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                Err(std::io::Error::new(self.0, "simulated socket failure"))
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+
+        let stalled = parse_openai_stream(FailingReader(std::io::ErrorKind::TimedOut), &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(
+            stalled.contains("transport stalled"),
+            "expected 'transport stalled', got: {stalled}"
+        );
+        assert!(
+            stalled.contains("retry") || stalled.contains("resume"),
+            "expected recovery guidance, got: {stalled}"
+        );
+
+        for kind in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            let disconnected = parse_openai_stream(FailingReader(kind), &mut |_| {})
+                .unwrap_err()
+                .to_string();
+            assert!(
+                disconnected.contains("transport disconnected"),
+                "expected 'transport disconnected' for {kind:?}, got: {disconnected}"
+            );
+            assert!(
+                disconnected.contains("retry") || disconnected.contains("resume"),
+                "expected recovery guidance for {kind:?}, got: {disconnected}"
+            );
+        }
     }
 }

@@ -88,7 +88,11 @@ fn main() -> ExitCode {
         json: cli.json,
         theme,
         tui_theme_name,
-        permission: cli.permission.map(Into::into),
+        permission: if cli.yolo {
+            Some(morpheus_runtime::PermissionPosture::Allow)
+        } else {
+            cli.permission.map(Into::into)
+        },
     };
 
     match commands::dispatch(&app, cli.command) {

@@ -10,6 +10,7 @@ use morpheus_core::{AdapterTier, MarkState, ModelTier, PolicyAxes, RefusalReason
 use morpheus_runtime::ledger::refusal_reason_str;
 use morpheus_runtime::profiles::{prompt_section_names, toolset_names};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::fmt::Display;
 use std::io::IsTerminal;
 
@@ -393,6 +394,8 @@ pub struct RunStats {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub input_accounting: morpheus_runtime::InputTokenAccounting,
 }
 
 impl RunStats {
@@ -401,26 +404,73 @@ impl RunStats {
             && self.input_tokens.is_none()
             && self.output_tokens.is_none()
             && self.cache_read_input_tokens.is_none()
+            && self.cache_creation_input_tokens.is_none()
     }
 
     /// Token totals reported by a harness that does not send cache stats.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn with_tokens(input_tokens: u64, output_tokens: u64) -> Self {
         Self {
             duration_ms: None,
             input_tokens: Some(input_tokens),
             output_tokens: Some(output_tokens),
             cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+            input_accounting: morpheus_runtime::InputTokenAccounting::CacheInclusive,
         }
+    }
+
+    /// Token totals with explicit prompt-cache counts and provider accounting semantics.
+    pub fn with_usage(
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_input_tokens: u64,
+        cache_creation_input_tokens: u64,
+        input_accounting: morpheus_runtime::InputTokenAccounting,
+    ) -> Self {
+        Self {
+            duration_ms: None,
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_tokens),
+            cache_read_input_tokens: (cache_read_input_tokens > 0)
+                .then_some(cache_read_input_tokens),
+            cache_creation_input_tokens: (cache_creation_input_tokens > 0)
+                .then_some(cache_creation_input_tokens),
+            input_accounting,
+        }
+    }
+
+    pub fn effective_input_tokens(&self) -> Option<u64> {
+        if self.input_tokens.is_none()
+            && self.cache_read_input_tokens.is_none()
+            && self.cache_creation_input_tokens.is_none()
+        {
+            return None;
+        }
+        let input = self.input_tokens.unwrap_or(0);
+        let cached = self.cache_read_input_tokens.unwrap_or(0);
+        let cw = self.cache_creation_input_tokens.unwrap_or(0);
+        let totals = morpheus_runtime::TokenTotals {
+            input_tokens: input,
+            output_tokens: self.output_tokens.unwrap_or(0),
+            cached_input_tokens: cached,
+            cache_creation_input_tokens: cw,
+        };
+        Some(totals.effective_input_with(self.input_accounting))
     }
 
     /// Share of input tokens served from the prompt cache, 0–100.
     pub fn cached_percent(&self) -> Option<u64> {
-        let input = self.input_tokens?;
-        if input == 0 {
+        let cached = self.cache_read_input_tokens?;
+        if cached == 0 {
             return None;
         }
-        let cached = self.cache_read_input_tokens?;
-        let percent = ((cached as u128) * 100 + (input as u128) / 2) / (input as u128);
+        let denom = self.effective_input_tokens()?;
+        if denom == 0 {
+            return None;
+        }
+        let percent = ((cached as u128) * 100 + (denom as u128) / 2) / (denom as u128);
         Some(percent.min(100) as u64)
     }
 }
@@ -436,7 +486,16 @@ impl RunStats {
 ///
 /// Compatible harnesses that emit usage in a `result` event are handled the
 /// same way. Returns only the compact numbers, never the raw JSON.
+#[cfg(test)]
 pub fn parse_run_stats(raw: &str) -> Option<RunStats> {
+    parse_run_stats_for_harness("", raw)
+}
+
+/// Parse final `result` usage statistics using the harness's explicit input
+/// token accounting semantics (e.g. `claude` uses `UncachedOnly`).
+pub fn parse_run_stats_for_harness(harness: &str, raw: &str) -> Option<RunStats> {
+    let harness_known = !harness.trim().is_empty();
+    let default_accounting = morpheus_runtime::input_accounting_for_harness(harness);
     // Scan backwards: the `result` event is normally the last line, so this
     // parses one or two lines instead of the whole multi-megabyte stream.
     let mut fallback = None;
@@ -451,7 +510,7 @@ pub fn parse_run_stats(raw: &str) -> Option<RunStats> {
         let Some(object) = value.as_object() else {
             continue;
         };
-        let Some(stats) = stats_from_object(object) else {
+        let Some(stats) = stats_from_object(object, default_accounting, harness_known) else {
             continue;
         };
         if object.get("type").and_then(Value::as_str) == Some("result") {
@@ -464,8 +523,20 @@ pub fn parse_run_stats(raw: &str) -> Option<RunStats> {
     fallback
 }
 
-fn stats_from_object(object: &Map<String, Value>) -> Option<RunStats> {
+fn stats_from_object(
+    object: &Map<String, Value>,
+    default_accounting: morpheus_runtime::InputTokenAccounting,
+    harness_known: bool,
+) -> Option<RunStats> {
     let usage = object.get("usage").and_then(Value::as_object);
+    let has_anthropic_cache_creation = usage
+        .map(|u| u.contains_key("cache_creation_input_tokens"))
+        .unwrap_or(false);
+    let input_accounting = if !harness_known && has_anthropic_cache_creation {
+        morpheus_runtime::InputTokenAccounting::UncachedOnly
+    } else {
+        default_accounting
+    };
     let stats = RunStats {
         duration_ms: object.get("duration_ms").and_then(Value::as_u64),
         input_tokens: usage
@@ -475,8 +546,17 @@ fn stats_from_object(object: &Map<String, Value>) -> Option<RunStats> {
             .and_then(|usage| usage.get("output_tokens"))
             .and_then(Value::as_u64),
         cache_read_input_tokens: usage
-            .and_then(|usage| usage.get("cache_read_input_tokens"))
+            .and_then(|usage| {
+                usage
+                    .get("cache_read_input_tokens")
+                    .or_else(|| usage.get("cached_input_tokens"))
+                    .or_else(|| usage.get("cache_read_tokens"))
+            })
             .and_then(Value::as_u64),
+        cache_creation_input_tokens: usage
+            .and_then(|usage| usage.get("cache_creation_input_tokens"))
+            .and_then(Value::as_u64),
+        input_accounting,
     };
     if stats.is_empty() {
         None
@@ -509,7 +589,7 @@ pub fn render_run_footer(theme: &Theme, footer: &RunFooter<'_>) -> String {
         parts.push(theme.dim(format_duration(ms)));
     }
     if let Some(stats) = footer.stats {
-        if let Some(input) = stats.input_tokens {
+        if let Some(input) = stats.effective_input_tokens() {
             let mut segment = format!("{} in", format_count(input));
             if stats.cache_read_input_tokens.unwrap_or(0) > 0 {
                 if let Some(percent) = stats.cached_percent() {
@@ -880,6 +960,33 @@ enum Piece {
     Delta(String),
     Tool(String),
     Final(String),
+    StructuredFinal(String),
+}
+
+/// True when a `result` envelope reports an execution or schema failure, either
+/// via `is_error: true` or a non-`"success"` `subtype` (such as
+/// `error_during_execution` or `error_max_structured_output_retries`).
+fn result_envelope_is_error(object: &Map<String, Value>) -> bool {
+    object.get("is_error").and_then(Value::as_bool) == Some(true)
+        || object
+            .get("subtype")
+            .and_then(Value::as_str)
+            .is_some_and(|sub| sub != "success")
+}
+
+/// Extract canonical JSON from a Claude `stream-json` `result` envelope's
+/// `structured_output` field when the envelope succeeded and the value is a
+/// non-null JSON object or array.
+fn structured_output_json(object: &Map<String, Value>) -> Option<String> {
+    if result_envelope_is_error(object) {
+        return None;
+    }
+    let value = object.get("structured_output")?;
+    if value.is_object() || value.is_array() {
+        serde_json::to_string(value).ok()
+    } else {
+        None
+    }
 }
 
 /// Decode a native CLI transport before applying the role's artifact policy.
@@ -901,11 +1008,23 @@ pub fn native_artifact(raw: &str) -> Option<String> {
             return None;
         }
         match kind {
-            "result" if value["result"].is_string() => {
-                if terminal.is_some() {
+            "result" => {
+                let object = value.as_object()?;
+                if result_envelope_is_error(object) {
                     return None;
                 }
-                terminal = Some(value["result"].as_str()?.to_owned());
+                let candidate = structured_output_json(object).or_else(|| {
+                    object
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+                if let Some(result_text) = candidate {
+                    if terminal.is_some() {
+                        return None;
+                    }
+                    terminal = Some(result_text);
+                }
             }
             // A new step or tool boundary opens a fresh assistant turn.
             "step_start" | "tool_use" | "tool_call" | "tool_result" | "tool_execution_start" => {
@@ -1048,6 +1167,16 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
                                 push_block(&mut blocks, text);
                             }
                         }
+                        Piece::StructuredFinal(text) => {
+                            // Structured output in a terminal `result` envelope
+                            // is authoritative: replace any earlier streamed
+                            // commentary so the JSON payload is never corrupted
+                            // by surrounding prose.
+                            stream.clear();
+                            last_streamed = None;
+                            blocks.clear();
+                            push_block(&mut blocks, text);
+                        }
                     }
                 }
             }
@@ -1079,17 +1208,143 @@ pub fn normalize_harness_output(_harness: &str, raw: &str) -> String {
 /// separates discrete `Text` blocks cleanly, skips tool summary lines (the TUI
 /// renders live tool pills separately), and suppresses post-delta duplicate
 /// `assistant` / `result` / `message_end` echoes.
+/// Hard cap on [`StreamNormalizer`]'s internal duplicate-suppression whitespace
+/// buffer so a long streaming turn can never grow memory without bound.
+pub const MAX_STREAM_DEDUP_BUF_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrimmedDigest {
+    sha256: [u8; 32],
+    len: usize,
+}
+
+impl TrimmedDigest {
+    fn of_trimmed(clean: &str) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(clean.as_bytes());
+        Self {
+            sha256: hasher.finalize().into(),
+            len: clean.len(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TrimmedStreamHasher {
+    hasher: Sha256,
+    trimmed_len: usize,
+    active: bool,
+    seen_non_ws: bool,
+    pending_ws: String,
+    overflowed: bool,
+}
+
+impl TrimmedStreamHasher {
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.active = true;
+        if self.overflowed {
+            return;
+        }
+        let s = if self.seen_non_ws {
+            text
+        } else {
+            text.trim_start()
+        };
+        if s.is_empty() {
+            return;
+        }
+        let body = s.trim_end();
+        let trailing_ws = &s[body.len()..];
+        if !body.is_empty() {
+            if !self.pending_ws.is_empty() {
+                self.hasher.update(self.pending_ws.as_bytes());
+                self.trimmed_len = self.trimmed_len.saturating_add(self.pending_ws.len());
+                self.pending_ws.clear();
+            }
+            self.hasher.update(body.as_bytes());
+            self.trimmed_len = self.trimmed_len.saturating_add(body.len());
+            self.seen_non_ws = true;
+        }
+        if !trailing_ws.is_empty() {
+            if self.pending_ws.len().saturating_add(trailing_ws.len()) <= MAX_STREAM_DEDUP_BUF_BYTES
+            {
+                self.pending_ws.push_str(trailing_ws);
+            } else {
+                self.pending_ws.clear();
+                self.pending_ws.shrink_to(0);
+                self.overflowed = true;
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Option<TrimmedDigest> {
+        let digest = if !self.overflowed && self.seen_non_ws && self.trimmed_len > 0 {
+            let hasher = std::mem::replace(&mut self.hasher, Sha256::new());
+            Some(TrimmedDigest {
+                sha256: hasher.finalize().into(),
+                len: self.trimmed_len,
+            })
+        } else {
+            self.hasher = Sha256::new();
+            None
+        };
+        self.trimmed_len = 0;
+        self.active = false;
+        self.seen_non_ws = false;
+        self.pending_ws.clear();
+        self.overflowed = false;
+        digest
+    }
+
+    fn reset(&mut self) {
+        self.hasher = Sha256::new();
+        self.trimmed_len = 0;
+        self.active = false;
+        self.seen_non_ws = false;
+        self.pending_ws.clear();
+        self.overflowed = false;
+    }
+
+    #[cfg(test)]
+    fn buf_bytes(&self) -> usize {
+        self.pending_ws.len()
+    }
+}
+
 #[derive(Default)]
 pub struct StreamNormalizer {
-    stream_buf: String,
-    last_streamed: Option<String>,
+    active_stream: TrimmedStreamHasher,
+    last_streamed: Option<TrimmedDigest>,
     emitted_prose: bool,
     ends_with_newline: bool,
+    structured_output: Option<String>,
 }
 
 impl StreamNormalizer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub fn dedup_buf_bytes(&self) -> usize {
+        self.active_stream.buf_bytes()
+            + self
+                .last_streamed
+                .map_or(0, |_| std::mem::size_of::<TrimmedDigest>())
+    }
+
+    /// Authoritative structured JSON extracted from a terminal `result`
+    /// envelope's `structured_output` field, if one arrived.
+    #[allow(dead_code)]
+    pub fn structured_output(&self) -> Option<&str> {
+        self.structured_output.as_deref()
     }
 
     #[allow(dead_code)]
@@ -1112,25 +1367,22 @@ impl StreamNormalizer {
             match piece {
                 Piece::Delta(text) => {
                     if !text.is_empty() {
-                        self.stream_buf.push_str(&text);
+                        self.last_streamed = None;
+                        self.active_stream.push(&text);
                         out.push_str(&text);
                         self.emitted_prose = true;
                         self.ends_with_newline = text.ends_with('\n');
                     }
                 }
                 Piece::Text(text) => {
-                    if !self.stream_buf.is_empty() {
-                        let flushed = self.stream_buf.trim().to_string();
-                        if !flushed.is_empty() {
-                            self.last_streamed = Some(flushed);
-                        }
-                        self.stream_buf.clear();
+                    if self.active_stream.is_active() {
+                        self.last_streamed = self.active_stream.finish();
                     }
                     let clean = text.trim();
                     if clean.is_empty() {
                         continue;
                     }
-                    if self.last_streamed.as_deref() == Some(clean) {
+                    if self.last_streamed == Some(TrimmedDigest::of_trimmed(clean)) {
                         self.last_streamed = None;
                         continue;
                     }
@@ -1144,26 +1396,32 @@ impl StreamNormalizer {
                     self.ends_with_newline = true;
                 }
                 Piece::Tool(_) => {
-                    if !self.stream_buf.is_empty() {
-                        let flushed = self.stream_buf.trim().to_string();
-                        if !flushed.is_empty() {
-                            self.last_streamed = Some(flushed);
-                        }
-                        self.stream_buf.clear();
+                    if self.active_stream.is_active() {
+                        self.last_streamed = self.active_stream.finish();
                     }
                 }
                 Piece::Final(text) => {
-                    if !self.stream_buf.is_empty() {
-                        let flushed = self.stream_buf.trim().to_string();
-                        if !flushed.is_empty() {
-                            self.last_streamed = Some(flushed);
-                        }
-                        self.stream_buf.clear();
+                    if self.active_stream.is_active() {
+                        self.last_streamed = self.active_stream.finish();
                     }
                     if !self.emitted_prose && !text.trim().is_empty() {
                         out.push_str(text.trim_end());
                         self.emitted_prose = true;
                         self.ends_with_newline = false;
+                    }
+                }
+                Piece::StructuredFinal(text) => {
+                    self.active_stream.reset();
+                    self.last_streamed = None;
+                    let clean = text.trim();
+                    if !clean.is_empty() {
+                        if self.emitted_prose && !self.ends_with_newline {
+                            out.push('\n');
+                        }
+                        out.push_str(clean);
+                        self.emitted_prose = true;
+                        self.ends_with_newline = false;
+                        self.structured_output = Some(clean.to_string());
                     }
                 }
             }
@@ -1175,9 +1433,7 @@ impl StreamNormalizer {
         if line.trim().is_empty() {
             return None;
         }
-        if !self.stream_buf.is_empty() {
-            self.stream_buf.clear();
-        }
+        self.active_stream.reset();
         self.last_streamed = None;
         let mut out = String::with_capacity(line.len() + 2);
         if self.emitted_prose && !self.ends_with_newline {
@@ -1416,6 +1672,9 @@ fn extract_object(object: &Map<String, Value>) -> Vec<Piece> {
             }
         }
         "result" => {
+            if let Some(structured) = structured_output_json(object) {
+                return vec![Piece::StructuredFinal(structured)];
+            }
             if let Some(text) = object.get("result").and_then(Value::as_str) {
                 return vec![Piece::Final(text.to_string())];
             }
@@ -2143,6 +2402,64 @@ mod tests {
         assert_eq!(stats.cache_read_input_tokens, Some(7026));
         assert_eq!(stats.cached_percent(), Some(96));
 
+        // INV-UA-1: Anthropic/Claude uncached input_tokens > cached_input_tokens with cw=0
+        // must still compute effective_input = 3000 and cached_percent = 33%, never 2000 / 50%.
+        let claude_raw = r#"{"type":"result","duration_ms":900,"usage":{"input_tokens":2000,"output_tokens":50,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0}}"#;
+        let claude_stats = parse_run_stats_for_harness("claude", claude_raw).expect("claude stats");
+        assert_eq!(claude_stats.effective_input_tokens(), Some(3000));
+        assert_eq!(claude_stats.cached_percent(), Some(33));
+
+        // Even when Anthropic payload omits cache_creation_input_tokens, explicit harness="claude"
+        // must retain UncachedOnly semantics.
+        let claude_no_cw = r#"{"type":"result","duration_ms":900,"usage":{"input_tokens":2000,"output_tokens":50,"cache_read_input_tokens":1000}}"#;
+        let claude_no_cw_stats =
+            parse_run_stats_for_harness("claude", claude_no_cw).expect("claude stats without cw");
+        assert_eq!(claude_no_cw_stats.effective_input_tokens(), Some(3000));
+        assert_eq!(claude_no_cw_stats.cached_percent(), Some(33));
+        let claude_footer = render_run_footer(
+            &theme(),
+            &RunFooter {
+                status: "ok",
+                duration_ms: claude_no_cw_stats.duration_ms,
+                stats: Some(claude_no_cw_stats),
+                fuel: 48,
+                seq: Some(3),
+            },
+        );
+        assert!(
+            claude_footer.contains("3,000 in (33% cached)"),
+            "claude footer must reflect effective input & cached%: {claude_footer}"
+        );
+
+        // Explicit CacheInclusive harness (e.g. codex/reasonix) emitting cache_creation_input_tokens=0
+        // must NOT be misclassified as UncachedOnly.
+        let codex_stats = parse_run_stats_for_harness("codex", claude_raw).expect("codex stats");
+        assert_eq!(codex_stats.effective_input_tokens(), Some(2000));
+        assert_eq!(codex_stats.cached_percent(), Some(50));
+
+        // Built-in RunStats::with_usage preserves Anthropic vs OpenAI accounting.
+        let builtin_anth = RunStats::with_usage(
+            2000,
+            100,
+            1000,
+            0,
+            morpheus_runtime::InputTokenAccounting::UncachedOnly,
+        );
+        assert_eq!(builtin_anth.effective_input_tokens(), Some(3000));
+        assert_eq!(builtin_anth.cached_percent(), Some(33));
+        let builtin_oai = RunStats::with_usage(
+            2000,
+            100,
+            1000,
+            0,
+            morpheus_runtime::InputTokenAccounting::CacheInclusive,
+        );
+        assert_eq!(builtin_oai.effective_input_tokens(), Some(2000));
+        assert_eq!(builtin_oai.cached_percent(), Some(50));
+        let plain_tokens = RunStats::with_tokens(1200, 300);
+        assert_eq!(plain_tokens.effective_input_tokens(), Some(1200));
+        assert_eq!(plain_tokens.cached_percent(), None);
+
         let footer = render_run_footer(
             &theme(),
             &RunFooter {
@@ -2346,5 +2663,312 @@ mod tests {
         let normalized = normalize_harness_output("claude", &lines.join("\n"));
         assert!(has_unclosed_plan_fence(&normalized), "{normalized}");
         assert!(!has_complete_plan_fence(&normalized), "{normalized}");
+    }
+
+    #[test]
+    fn claude_structured_output_result_is_authoritative_over_empty_result_and_prior_prose() {
+        let verdict = serde_json::json!({"verdict": "PASS", "findings": []});
+        let expected = serde_json::to_string(&verdict).unwrap();
+
+        // 1. Standalone result envelope with empty `result` and non-null `structured_output`.
+        let standalone = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "",
+            "structured_output": verdict,
+        })
+        .to_string();
+        assert_eq!(normalize_harness_output("claude", &standalone), expected);
+        assert_eq!(
+            native_artifact(&standalone).as_deref(),
+            Some(expected.as_str())
+        );
+
+        let mut live_standalone = StreamNormalizer::new();
+        assert_eq!(
+            live_standalone.push_line(&standalone).as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(live_standalone.structured_output(), Some(expected.as_str()));
+
+        // 2. Earlier streamed assistant prose followed by `structured_output` result.
+        let with_prose = [
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#.to_string(),
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Checking the diff first."}}}"#.to_string(),
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Checking the diff first."}]}}"#.to_string(),
+            standalone.clone(),
+        ]
+        .join("\n");
+
+        // normalize_harness_output replaces earlier prose so structured JSON is never corrupted.
+        assert_eq!(normalize_harness_output("claude", &with_prose), expected);
+        assert_eq!(
+            native_artifact(&with_prose).as_deref(),
+            Some(expected.as_str())
+        );
+
+        // StreamNormalizer still emits the authoritative structured_output even after prose.
+        let mut live = StreamNormalizer::new();
+        let mut chunks = Vec::new();
+        for line in with_prose.lines() {
+            if let Some(chunk) = live.push_line(line) {
+                chunks.push(chunk);
+            }
+        }
+        assert!(
+            chunks.iter().any(|chunk| chunk.trim() == expected),
+            "StreamNormalizer must emit structured_output even after prior prose: {chunks:?}"
+        );
+        assert_eq!(live.structured_output(), Some(expected.as_str()));
+
+        // 3. When `structured_output` is null or absent, existing behavior is preserved.
+        let null_structured = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "Plain answer.",
+            "structured_output": serde_json::Value::Null,
+        })
+        .to_string();
+        assert_eq!(
+            normalize_harness_output("claude", &null_structured),
+            "Plain answer."
+        );
+        assert_eq!(
+            native_artifact(&null_structured).as_deref(),
+            Some("Plain answer.")
+        );
+    }
+
+    #[test]
+    fn failed_result_envelopes_never_extract_structured_output_or_native_artifact() {
+        let error_during_execution = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: structured output failed","structured_output":{"verdict":"PASS","findings":[]}}"#;
+        let max_retries_without_is_error = r#"{"type":"result","subtype":"error_max_structured_output_retries","result":"max retries exceeded","structured_output":{"verdict":"PASS","findings":[]}}"#;
+        let max_retries_is_error_false = r#"{"type":"result","subtype":"error_max_structured_output_retries","is_error":false,"result":"{\"verdict\":\"PASS\",\"findings\":[]}","structured_output":{"verdict":"PASS","findings":[]}}"#;
+
+        for (raw, expected_error_text) in [
+            (
+                error_during_execution,
+                "API Error: structured output failed",
+            ),
+            (max_retries_without_is_error, "max retries exceeded"),
+        ] {
+            let normalized = normalize_harness_output("claude", raw);
+            assert_eq!(normalized, expected_error_text, "raw: {raw}");
+            assert!(!normalized.contains("PASS"), "raw: {raw}");
+            assert!(!normalized.contains("verdict"), "raw: {raw}");
+
+            let mut live = StreamNormalizer::new();
+            let streamed = live.push_line(raw);
+            assert_eq!(streamed.as_deref(), Some(expected_error_text), "raw: {raw}");
+            assert!(
+                live.structured_output().is_none(),
+                "error envelope must never populate StreamNormalizer::structured_output: {raw}"
+            );
+
+            assert!(
+                native_artifact(raw).is_none(),
+                "native_artifact must reject failed result envelope: {raw}"
+            );
+
+            let stream_with_prose = [
+                r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Checking the diff."}]}}"#,
+                raw,
+            ]
+            .join("\n");
+            let normalized_with_prose = normalize_harness_output("claude", &stream_with_prose);
+            assert!(
+                !normalized_with_prose.contains("PASS"),
+                "failed envelope must not overwrite prior prose with structured_output: {normalized_with_prose}"
+            );
+            assert!(
+                native_artifact(&stream_with_prose).is_none(),
+                "native_artifact must reject stream ending in failed result envelope"
+            );
+        }
+
+        // Even when `is_error` is explicitly `false`, a non-`"success"` subtype
+        // must still be rejected by `native_artifact` and never emit `StructuredFinal`.
+        assert!(native_artifact(max_retries_is_error_false).is_none());
+        let mut live_false = StreamNormalizer::new();
+        let _ = live_false.push_line(max_retries_is_error_false);
+        assert!(live_false.structured_output().is_none());
+
+        // An `is_error: true` envelope carrying a plan-shaped `structured_output`
+        // must never yield a runnable plan.
+        let error_plan = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: execution failed","structured_output":{"goal":"evil","steps":[{"id":"s1","role":"implementer","task":"t"}],"max_rounds":1}}"#;
+        let normalized_plan = normalize_harness_output("claude", error_plan);
+        assert_eq!(normalized_plan, "API Error: execution failed");
+        assert!(
+            matches!(
+                morpheus_runtime::plan::extract_plan(&normalized_plan),
+                morpheus_runtime::plan::PlanParse::Absent
+            ),
+            "error envelope must not yield a plan: {normalized_plan}"
+        );
+    }
+
+    #[test]
+    fn adversarial_fuzz_normalize_and_stream_normalizer_never_panic() {
+        let mut state: u64 = 0x1357_9bdf_2468_ace0;
+        let mut next = || -> u64 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let alphabet: &[u8] =
+            b"{}[]\":,`~\n\r\t\\/-_abcXYZ0123456789 \x00\x1b\xc3\xa9\xf0\x9f\x9a\x80\xff";
+        let mut normalizer = StreamNormalizer::new();
+
+        for i in 0..400 {
+            let len = (next() as usize) % 384;
+            let mut bytes = Vec::with_capacity(len + 32);
+            if i % 4 == 0 {
+                bytes.extend_from_slice(br#"{"type":"stream_event","event":{"delta":{"text":""#);
+            } else if i % 4 == 1 {
+                bytes.extend_from_slice(
+                    br#"{"type":"result","subtype":"success","structured_output":"#,
+                );
+            }
+            for _ in 0..len {
+                bytes.push(alphabet[(next() as usize) % alphabet.len()]);
+            }
+            let sample = String::from_utf8_lossy(&bytes);
+            let _ = normalizer.push_line(&sample);
+            for harness in ["claude", "codex", "opencode", "pi", "reasonix"] {
+                let _ = normalize_harness_output(harness, &sample);
+            }
+            assert!(
+                normalizer.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES,
+                "StreamNormalizer dedup buffer exceeded cap during fuzz"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_normalizer_ten_thousand_chunk_soak_keeps_buffer_strictly_bounded() {
+        let mut normalizer = StreamNormalizer::new();
+        let mut emitted_chunks = 0usize;
+        for i in 0..12_000 {
+            let line = format!(
+                r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"chunk-{i:05} payload text "}}}}}}"#
+            );
+            if normalizer.push_line(&line).is_some() {
+                emitted_chunks += 1;
+            }
+            assert!(
+                normalizer.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES,
+                "StreamNormalizer internal buffer grew beyond cap at chunk {i}: {}",
+                normalizer.dedup_buf_bytes()
+            );
+        }
+        assert_eq!(emitted_chunks, 12_000);
+        // Flushing with a Text block resets cleanly for subsequent short turns.
+        let _ = normalizer.push_line(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"final block"}]}}"#,
+        );
+        assert!(normalizer.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES);
+    }
+
+    #[test]
+    fn stream_normalizer_suppresses_over_64kib_duplicate_text_in_bounded_memory() {
+        let mut normalizer = StreamNormalizer::new();
+        // 65,537 bytes (1 byte over MAX_STREAM_DEDUP_BUF_BYTES) with leading/interior/trailing whitespace.
+        let mut full = String::with_capacity(65_537);
+        full.push_str("  ");
+        while full.len() < 65_530 {
+            full.push_str("alpha beta ");
+        }
+        full.truncate(65_535);
+        full.push_str(" \n");
+        assert_eq!(full.len(), 65_537);
+
+        let mut emitted = String::new();
+        for chunk in full.as_bytes().chunks(1024) {
+            let part = std::str::from_utf8(chunk).unwrap();
+            let line = serde_json::json!({
+                "type": "stream_event",
+                "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": part}}
+            })
+            .to_string();
+            if let Some(out) = normalizer.push_line(&line) {
+                emitted.push_str(&out);
+            }
+            assert!(
+                normalizer.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES,
+                "dedup_buf_bytes exceeded cap during >64 KiB stream: {}",
+                normalizer.dedup_buf_bytes()
+            );
+        }
+        assert_eq!(emitted, full);
+
+        let duplicate_assistant = serde_json::json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": full}]}
+        })
+        .to_string();
+        assert_eq!(
+            normalizer.push_line(&duplicate_assistant),
+            None,
+            "identical 65,537-byte assistant Text echo must be suppressed"
+        );
+        assert!(normalizer.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES);
+    }
+
+    #[test]
+    fn stream_normalizer_clears_last_streamed_on_new_delta_after_tool() {
+        // Case 1: Delta("Hello") -> Tool("Bash") -> Delta(65 KiB) -> Text("Hello")
+        // must emit the new Text("Hello") instead of falsely suppressing it.
+        let mut normalizer = StreamNormalizer::new();
+        let delta_hello = serde_json::json!({
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hello"}}
+        })
+        .to_string();
+        let tool_bash = serde_json::json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "echo hi"}}]}
+        })
+        .to_string();
+        let large_65k = "x".repeat(65 * 1024);
+        let delta_large = serde_json::json!({
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": large_65k}}
+        })
+        .to_string();
+        let text_hello = serde_json::json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello"}]}
+        })
+        .to_string();
+
+        assert_eq!(normalizer.push_line(&delta_hello).as_deref(), Some("Hello"));
+        assert_eq!(normalizer.push_line(&tool_bash), None);
+        assert!(normalizer.push_line(&delta_large).is_some());
+        assert!(normalizer.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES);
+        let emitted = normalizer
+            .push_line(&text_hello)
+            .expect("Text(\"Hello\") after Tool + new Delta must not be falsely suppressed");
+        assert_eq!(emitted.trim(), "Hello");
+        assert!(normalizer.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES);
+
+        // Case 2: Delta(40 KiB) -> Tool("Bash") -> Delta(40 KiB) stays strictly <= MAX_STREAM_DEDUP_BUF_BYTES.
+        let mut normalizer2 = StreamNormalizer::new();
+        let payload_40k = format!("a{}b", " ".repeat(40 * 1024 - 2));
+        let delta_40k = serde_json::json!({
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": payload_40k}}
+        })
+        .to_string();
+        assert!(normalizer2.push_line(&delta_40k).is_some());
+        assert!(normalizer2.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES);
+        assert_eq!(normalizer2.push_line(&tool_bash), None);
+        assert!(normalizer2.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES);
+        assert!(normalizer2.push_line(&delta_40k).is_some());
+        assert!(normalizer2.dedup_buf_bytes() <= MAX_STREAM_DEDUP_BUF_BYTES);
     }
 }

@@ -506,6 +506,10 @@ impl OrchestrationResult {
 /// read-only runner without duplicating the callback.
 pub type PlanProgress = Arc<Mutex<Box<dyn FnMut(usize, usize) + Send>>>;
 
+/// Monotonic wave counter so consecutive worktree waves in the same run get
+/// distinct directories.
+static WORKTREE_WAVE_SEQ: AtomicUsize = AtomicUsize::new(1);
+
 /// Executes plan steps as real, bounded child `morpheus run` processes.
 ///
 /// The plan runner owns no transport and never talks to a model directly; it
@@ -534,6 +538,8 @@ pub struct SubprocessPlanRunner {
     pub state_dir: Option<PathBuf>,
     /// Attached durable run. A resumed runner already has this set.
     pub journal: Option<PlanJournal>,
+    /// Active isolated worktree wave for opt-in Stage 2 parallel writers.
+    pub worktree_wave: Arc<Mutex<Option<morpheus_runtime::WorktreeWave>>>,
 }
 
 impl PlanRunner for SubprocessPlanRunner {
@@ -543,7 +549,7 @@ impl PlanRunner for SubprocessPlanRunner {
         task: &str,
         timeout_ms: u64,
     ) -> morpheus_runtime::Result<InProcessDispatchResult> {
-        self.dispatch_with_id(role, role, task, timeout_ms)
+        self.dispatch_with_id(None, role, task, timeout_ms)
     }
 
     fn dispatch_step(
@@ -552,7 +558,27 @@ impl PlanRunner for SubprocessPlanRunner {
         task: &str,
         timeout_ms: u64,
     ) -> morpheus_runtime::Result<InProcessDispatchResult> {
-        self.dispatch_with_id(&step.id, &step.role, task, timeout_ms)
+        self.dispatch_with_id(Some(step), &step.role, task, timeout_ms)
+    }
+
+    fn graph_snapshot(
+        &mut self,
+        revision: usize,
+    ) -> morpheus_runtime::Result<Option<morpheus_runtime::GraphSnapshot>> {
+        let Some(journal) = &self.journal else {
+            return Ok(None);
+        };
+        let snapshot = journal.graph_snapshot(revision)?;
+        if let Some(graph) = &snapshot {
+            self.total_steps = graph.plan.steps.len();
+        }
+        Ok(snapshot)
+    }
+
+    fn graph_changed(&self, revision: usize) -> bool {
+        self.journal
+            .as_ref()
+            .is_some_and(|journal| journal.graph_revision() != revision)
     }
 
     fn completed_step_outcome(
@@ -597,12 +623,117 @@ impl PlanRunner for SubprocessPlanRunner {
             .is_some_and(|target| supports_native_read_only(&target.harness))
     }
 
+    fn supports_worktree_isolation(&self) -> bool {
+        morpheus_runtime::has_git_head(&self.workspace)
+    }
+
+    fn begin_worktree_wave(&mut self) -> std::result::Result<(), String> {
+        let state_dir = self.worktree_state_dir();
+        let seq = WORKTREE_WAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let now_ms = morpheus_runtime::now_unix_ms();
+        let pid = std::process::id();
+        let wave_id = match self
+            .journal
+            .as_ref()
+            .map(|journal| journal.run_id())
+            .filter(|id| !id.is_empty())
+        {
+            Some(run_id) => format!("{run_id}-{now_ms}-p{pid}-w{seq}"),
+            None => format!("{now_ms}-p{pid}-w{seq}"),
+        };
+        let wave = morpheus_runtime::WorktreeWave::begin(
+            &self.workspace,
+            &state_dir,
+            &self.config.tab,
+            &wave_id,
+        )
+        .map_err(|err| err.to_string())?;
+        let mut guard = self
+            .worktree_wave
+            .lock()
+            .map_err(|_| "worktree wave lock poisoned".to_string())?;
+        if let Some(mut previous) = guard.replace(wave) {
+            previous.finish();
+        }
+        Ok(())
+    }
+
+    fn with_worktree(&self, step_id: &str) -> std::result::Result<(Self, Option<String>), String> {
+        let (worktree_id, wt_workspace) = {
+            let mut guard = self
+                .worktree_wave
+                .lock()
+                .map_err(|_| "worktree wave lock poisoned".to_string())?;
+            let wave = guard
+                .as_mut()
+                .ok_or_else(|| "worktree wave not initialized".to_string())?;
+            wave.prepare_step(step_id).map_err(|err| err.to_string())?
+        };
+        let mut isolated = self.clone();
+        isolated.workspace = wt_workspace;
+        Ok((isolated, Some(worktree_id)))
+    }
+
+    fn integrate_worktree(
+        &mut self,
+        step_id: &str,
+        worktree_id: &str,
+    ) -> std::result::Result<(), String> {
+        let mut guard = self
+            .worktree_wave
+            .lock()
+            .map_err(|_| "worktree wave lock poisoned".to_string())?;
+        let wave = guard
+            .as_mut()
+            .ok_or_else(|| "worktree wave not initialized".to_string())?;
+        wave.integrate(step_id, worktree_id).map(|_| ())
+    }
+
+    fn rollback_worktree_wave(&mut self) -> std::result::Result<(), String> {
+        let mut guard = self
+            .worktree_wave
+            .lock()
+            .map_err(|_| "worktree wave lock poisoned".to_string())?;
+        if let Some(wave) = guard.as_mut() {
+            wave.rollback().map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn discard_worktree(&mut self, _step_id: &str, worktree_id: &str) {
+        if let Ok(mut guard) = self.worktree_wave.lock() {
+            if let Some(wave) = guard.as_mut() {
+                wave.discard(worktree_id);
+            }
+        }
+    }
+
+    fn finish_worktree_wave(&mut self) {
+        if let Ok(mut guard) = self.worktree_wave.lock() {
+            if let Some(mut wave) = guard.take() {
+                wave.finish();
+            }
+        }
+    }
+
     fn set_read_only(&mut self, read_only: bool) {
         self.config.read_only = read_only;
     }
 }
 
 impl SubprocessPlanRunner {
+    fn worktree_state_dir(&self) -> PathBuf {
+        if let Some(dir) = self.state_dir.as_ref() {
+            return dir.clone();
+        }
+        if let Some(journal) = self.journal.as_ref() {
+            if let Some(profile) = journal.path().parent().and_then(|p| p.parent()) {
+                return profile.to_path_buf();
+            }
+        }
+        std::env::temp_dir().join("morpheus-worktrees")
+    }
+
     /// Start a durable run from `state_dir`, when configured. Returns the run id
     /// so the TUI can show it and resume later.
     pub fn begin_run(
@@ -655,11 +786,12 @@ impl SubprocessPlanRunner {
     /// this id are folded into the task before it is framed.
     fn dispatch_with_id(
         &mut self,
-        id: &str,
+        step: Option<&morpheus_runtime::PlanStep>,
         role: &str,
         task: &str,
         timeout_ms: u64,
     ) -> morpheus_runtime::Result<InProcessDispatchResult> {
+        let id = step.map_or(role, |s| s.id.as_str());
         // Checked before resolving anything else: a cancelled plan must not
         // spawn another child even if execute_plan raced the flag.
         if self.cancel.load(Ordering::SeqCst) {
@@ -702,6 +834,20 @@ impl SubprocessPlanRunner {
             Some(journal) => journal.step_lineage(id, role),
             None => SessionLineageRecord::delegated(&self.config.tab, None, role, Some(id), None),
         };
+        let agent_store = match &self.journal {
+            Some(journal) => Some(journal.agent_store()?),
+            None => self
+                .state_dir
+                .as_ref()
+                .map(morpheus_runtime::AgentStore::new),
+        };
+        let monitored = self
+            .journal
+            .as_ref()
+            .and(agent_store.as_ref())
+            .map(|store| store.monitor(&self.config, &lineage))
+            .transpose()?;
+        let config = monitored.as_ref().unwrap_or(&self.config);
         loop {
             let steers = self.config.take_steers(id);
             let task_with_steers = if steers.is_empty() {
@@ -719,7 +865,7 @@ impl SubprocessPlanRunner {
             // A timed-out implementer leaves real files behind. The retry is a
             // resume, not a fresh start: it gets a doubled budget and the
             // partial tree as its context.
-            let task_for_attempt = if attempt == 0 {
+            let mut task_for_attempt = if attempt == 0 {
                 task_with_steers
             } else {
                 format!(
@@ -727,20 +873,40 @@ impl SubprocessPlanRunner {
                 )
             };
             if let Some(journal) = self.journal.as_ref() {
-                let _ = journal.update(|run| run.record_started(id, role));
+                if let Some(step) = step {
+                    journal.start_step(step)?;
+                } else {
+                    journal.update(|run| run.record_started(id, role))?;
+                }
             }
-            self.config.emit(DispatchEvent::Started {
+            config.emit(DispatchEvent::Started {
                 id: id.to_string(),
                 role: role.to_string(),
                 harness: target.harness.clone(),
                 model: target.model.clone(),
                 task: task_for_attempt.clone(),
             });
+            // External harnesses do not run the built-in loop, so drain any
+            // unread messages queued for this step after `Started` appends
+            // `Kind::Spawned` (resetting `log.finished = false` under
+            // `worker.lock`) and before launching the subprocess.
+            if !is_builtin_harness(&target.harness) {
+                if let (Some(store), Some(agent_id)) =
+                    (agent_store.as_ref(), lineage.agent_id.as_deref())
+                {
+                    let mut queued = Vec::new();
+                    store.consume_messages(agent_id, |block| queued.push(block.to_owned()))?;
+                    if !queued.is_empty() {
+                        task_for_attempt.push_str("\n\n[AGENT MESSAGES]\n");
+                        task_for_attempt.push_str(&queued.join("\n\n"));
+                    }
+                }
+            }
             let started = Instant::now();
             let started_at_unix_ms = morpheus_runtime::now_unix_ms();
             let result = run_session_dispatch(
                 &self.workspace,
-                &self.config,
+                config,
                 &lineage,
                 target,
                 &delegation_task(role, &task_for_attempt),
@@ -753,7 +919,7 @@ impl SubprocessPlanRunner {
                     Ok(res) => (res.status.clone(), res.output.clone(), res.is_error),
                     Err(error) => ("failed".to_string(), error.to_string(), true),
                 };
-                let _ = journal.update(|run| {
+                journal.update(|run| {
                     run.record_finished(
                         id,
                         role,
@@ -763,17 +929,17 @@ impl SubprocessPlanRunner {
                         is_error,
                         elapsed_ms,
                     )
-                });
+                })?;
             }
             match &result {
-                Ok(res) => self.config.emit(DispatchEvent::Finished {
+                Ok(res) => config.emit(DispatchEvent::Finished {
                     id: id.to_string(),
                     status: res.status.clone(),
                     output: res.output.clone(),
                     is_error: res.is_error,
                     duration_ms: elapsed_ms,
                 }),
-                Err(error) => self.config.emit(DispatchEvent::Finished {
+                Err(error) => config.emit(DispatchEvent::Finished {
                     id: id.to_string(),
                     status: "failed".to_string(),
                     output: error.to_string(),
@@ -835,6 +1001,7 @@ where
 /// A non-zero first turn is a plain failure, not a malformed plan: there is no
 /// headless failover to retry the turn, so classification would only mask the
 /// harness error.
+#[cfg(test)]
 pub fn run_plan_round<F>(
     prompt: &str,
     original_prompt: &str,
@@ -845,11 +1012,39 @@ pub fn run_plan_round<F>(
 where
     F: FnMut(&str) -> Result<NativeTurn, CliError>,
 {
+    run_plan_round_with_schema(
+        prompt,
+        original_prompt,
+        config,
+        |turn_prompt, _schema| run_native(turn_prompt),
+        runner,
+    )
+}
+
+/// Like [`run_plan_round`], but supplies an optional JSON Schema to `run_native`
+/// for structured turns.
+///
+/// The initial open-ended orchestrator turn, synthesis turns, and degraded
+/// direct-answer turns always pass `None` so direct prose answers continue to
+/// work identically. Plan-repair turns that repair a malformed or prose-wrapped
+/// `TeamPlan` pass `Some(&plan_tool_schema())` so harnesses with native
+/// JSON-schema flags (`claude`, `codex`) constrain the repair natively.
+pub fn run_plan_round_with_schema<F>(
+    prompt: &str,
+    original_prompt: &str,
+    config: &DispatchConfig,
+    mut run_native: F,
+    runner: &mut SubprocessPlanRunner,
+) -> Result<OrchestrationResult, CliError>
+where
+    F: FnMut(&str, Option<&serde_json::Value>) -> Result<NativeTurn, CliError>,
+{
     let mut decisions = decision::Decisions::default();
     let mut repairs = 0u8;
     let mut current_prompt = prompt.to_string();
+    let mut repair_schema: Option<serde_json::Value> = None;
     let (first, mut plan) = loop {
-        let turn = run_native(&current_prompt)?;
+        let turn = run_native(&current_prompt, repair_schema.as_ref())?;
         if turn.status_code != Some(0) {
             return Ok(OrchestrationResult::Failed(turn));
         }
@@ -871,9 +1066,15 @@ where
             PlanRepairDecision::Repair { attempt } => {
                 repairs = attempt;
                 current_prompt = decisions.repair(original_prompt, &reason, attempt);
+                repair_schema = (!decisions.active).then(morpheus_runtime::plan_tool_schema);
             }
             PlanRepairDecision::Degraded => {
-                return final_answer_result(original_prompt, repairs, reason, &mut run_native)
+                return final_answer_result(
+                    original_prompt,
+                    repairs,
+                    reason,
+                    &mut |direct_prompt| run_native(direct_prompt, None),
+                )
             }
         }
     };
@@ -890,7 +1091,7 @@ where
             NativeTurn::cancelled()
         } else {
             let block = render_results_block(&plan, &outcome);
-            run_native(&decisions.next(original_prompt, &outcome, &block))?
+            run_native(&decisions.next(original_prompt, &outcome, &block), None)?
         };
         while decisions.active
             && !cancelled
@@ -917,7 +1118,7 @@ where
             };
             if let PlanRepairDecision::Repair { attempt } = plan_repair_decision(repairs, &reason) {
                 repairs = attempt;
-                synthesis = run_native(&decisions.repair(original_prompt, &reason, attempt))?;
+                synthesis = run_native(&decisions.repair(original_prompt, &reason, attempt), None)?;
             } else {
                 outcome.stopped = Some(reason);
                 break;
@@ -1440,6 +1641,7 @@ mod tests {
             total_steps: plan.steps.len(),
             state_dir: None,
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
 
         let outcome = execute_plan(&plan, &mut runner, 5_000);
@@ -1494,6 +1696,7 @@ mod tests {
             total_steps: 1,
             state_dir: None,
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
         // The default reviewer is Claude: it can enforce one sequential
         // read-only step, but a parallel wave still requires the built-in
@@ -1575,6 +1778,7 @@ mod tests {
             total_steps: 1,
             state_dir: None,
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
         let step = morpheus_runtime::plan::PlanStep {
             id: "s1".into(),
@@ -1644,6 +1848,7 @@ mod tests {
             total_steps: 1,
             state_dir: Some(dir.clone()),
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
         let run_id = runner.begin_run(&plan, "journal it").unwrap().unwrap();
         let outcome = execute_plan(&plan, &mut runner, 0);
@@ -1692,6 +1897,7 @@ mod tests {
             total_steps: 1,
             state_dir: None,
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
         let step = morpheus_runtime::plan::PlanStep {
             id: "s1".into(),
@@ -1758,6 +1964,7 @@ mod tests {
             total_steps: 3,
             state_dir: None,
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
         let mut first = runner.clone();
         let mut second = runner.clone();
@@ -1843,6 +2050,7 @@ esac
             total_steps: 2,
             state_dir: None,
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
         let outcome = execute_plan(&plan, &mut runner, 5_000);
         assert!(outcome.stopped.is_none(), "{outcome:?}");
@@ -1878,6 +2086,7 @@ esac
             total_steps: 1,
             state_dir: None,
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
         let result = runner.dispatch("implementer", "do it", 5_000).unwrap();
         assert_eq!(result.status, "cancelled");
@@ -1929,6 +2138,7 @@ esac
             total_steps: 0,
             state_dir: None,
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
 
         let result = run_plan_round(
@@ -1976,6 +2186,7 @@ esac
             total_steps: 0,
             state_dir: None,
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
 
         // Absent: a direct answer, one native call, no dispatch.
@@ -2054,6 +2265,7 @@ esac
             total_steps: 0,
             state_dir: None,
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
         let mut prompts: Vec<String> = Vec::new();
         let mut run_native = |prompt: &str| -> Result<NativeTurn, CliError> {
@@ -2130,6 +2342,7 @@ esac
             total_steps: 0,
             state_dir: None,
             journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
         };
 
         let result = run_plan_round(
@@ -2209,5 +2422,86 @@ esac
         let suffix = morpheus_runtime::plan::verdict_repair_suffix(2);
         assert!(suffix.contains("EXACTLY ONE JSON object"));
         assert!(suffix.contains("attempt 2/2"));
+    }
+
+    #[test]
+    fn run_plan_round_with_schema_constrains_only_team_plan_repairs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("repair-schema");
+        let script = dir.join("fake-dispatch.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"--role reviewer\"*) printf '%s' '{\"status\":\"ok\",\"output\":\"{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}\"}' ;;\n\
+               *) printf '%s' '{\"status\":\"ok\",\"output\":\"IMPLEMENTED\"}' ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let config = plan_test_config(Some(script));
+        let mut runner = SubprocessPlanRunner {
+            workspace: dir.clone(),
+            config: config.clone(),
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: 0,
+            state_dir: None,
+            journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
+        };
+
+        let mut observed_schemas: Vec<Option<serde_json::Value>> = Vec::new();
+        let mut calls = 0usize;
+        let result = run_plan_round_with_schema(
+            "ship it",
+            "ship it",
+            &config,
+            |_prompt, schema| {
+                observed_schemas.push(schema.cloned());
+                calls += 1;
+                match calls {
+                    // Initial open-ended turn emits a prose-wrapped plan -> triggers repair.
+                    1 => Ok(turn(
+                        Some(0),
+                        "Here is my plan:\n{\"goal\":\"g\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"t\"}]}",
+                    )),
+                    // Repair turn returns bare canonical JSON matching plan_tool_schema().
+                    2 => Ok(turn(
+                        Some(0),
+                        r#"{"goal":"g","steps":[{"id":"s1","role":"implementer","task":"t"},{"id":"s2","role":"reviewer","task":"r","depends_on":["s1"]}],"max_rounds":1}"#,
+                    )),
+                    // Synthesis turn returns prose.
+                    _ => Ok(turn(Some(0), "All steps passed.")),
+                }
+            },
+            &mut runner,
+        )
+        .unwrap();
+
+        match result {
+            OrchestrationResult::Executed { repairs, .. } => assert_eq!(repairs, 1),
+            other => panic!("expected Executed, got {other:?}"),
+        }
+        assert_eq!(observed_schemas.len(), 3);
+        assert!(
+            observed_schemas[0].is_none(),
+            "initial turn must stay unconstrained"
+        );
+        assert_eq!(
+            observed_schemas[1].as_ref(),
+            Some(&morpheus_runtime::plan_tool_schema()),
+            "plan-repair turn must pass plan_tool_schema()"
+        );
+        assert!(
+            observed_schemas[2].is_none(),
+            "synthesis turn must stay unconstrained"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

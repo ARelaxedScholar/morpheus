@@ -1094,3 +1094,374 @@ closing the monitor while its first frame is still in flight.
   built-in worker request, 1 ms to open the picker, 10,848 KiB idle RSS
   and zero idle child processes. These measurements do not isolate the
   cost of the transcript write.
+
+### AGENT-CLI-003 — Inspect, follow and steer delegated workers
+
+- VERIFIED_FIXTURE. `agents list`, `inspect` and `steer` expose
+  `morpheus-agents/v1`, `morpheus-agent-inspect/v1` and
+  `morpheus-agent-steer/v1`. `watch --jsonl` streams typed `AgentEvent`
+  rows. `--no-follow` stops at the current end.
+- Runtime `AgentStore` joins read-only plan snapshots to child tab IDs.
+  Plans and direct dispatch record profile-local events without a service.
+  Built-in loops consume queued instructions at safe boundaries. External
+  live steering reports `unsupported`.
+- The compiled CLI fixture pauses a local provider, verifies the queued
+  receipt and checks the next request for exactly one copy of the steer.
+  Runtime tests cover concurrent producers, expiry and interrupted workers.
+
+### GRAPH-001 — Phase Five §8.1 dynamic task graphs
+
+- VERIFIED_FIXTURE. `tasks mutate --run ID JSON` and `plan mutate ID JSON`
+  share one handler. Pass `-` for stdin. With `--json`, success returns
+  `morpheus-graph-mutation/v1` with the revision, plan and active blockers.
+  `plan show ID --json` includes the ordered mutation history.
+- Each object has a `type`. Use `add_step` with `step`, `decompose` with
+  `step_id` and `substeps`, `add_dependency` with `step_id` and `depends_on`,
+  `report_blocker` with `step_id` and `reason`, or `request_verification`
+  with `step_id`, a fresh `id` and `task`. Verification adds an enforced
+  read-only reviewer with repairs disabled.
+- Runs allow eight steps and 32 accepted mutations. Decomposition preserves
+  prerequisites and makes dependents wait for every replacement. Invalid
+  graphs, ambiguous repairs and edits to running or completed steps fail
+  before commit. Older journals start with no mutations or blockers.
+- The scheduler checks for changes at wave boundaries and keeps completed
+  evidence by step ID. Independent work continues past a blocker. Use
+  `tasks retry STEP --run ID` to clear that blocker and resume. Extending a
+  completed run requires an explicit resume.
+- Runtime fixtures cover cycles, budgets, rewiring, rollback, concurrent
+  edits and resume. Compiled CLI fixtures change the order of pending work
+  during a local provider call, reject invalid edits without changing the
+  journal bytes and verify one attempt per step across blocker recovery.
+
+### COMM-001 — Phase Five §8.2 agent-to-agent communication
+
+- VERIFIED_FIXTURE. `AgentMessageKind` covers all seven kinds (`question`,
+  `finding`, `correction`, `artifact_reference`, `dependency_notification`,
+  `review_request`, `assistance_request`). `AgentStore::send_message`,
+  `messages`, `peers` and `consume_messages` persist bounded messages in
+  `<profile>/agents/<to_agent>/messages.jsonl` with an atomic delivery cursor
+  (`messages.cursor`) serialized under `Log::locked`, rollback on write
+  failure and atomic `MessageReceived` events on `events.jsonl`.
+- Payloads over `AGENT_MESSAGE_INLINE_LIMIT_BYTES` (2,048 bytes) offload to
+  `MemoryStore::put_receipt` and travel as `sha256:` `body_handle` references
+  recoverable via `read_handle`. Authorization allows `operator`, same-run
+  peers, the run's owning parent tab, or explicit same-lineage siblings
+  (failing closed when `lineage.json` is absent on either side), rejecting
+  cross-run injection, spoofed senders, self-sends, terminal recipients and
+  inboxes beyond 64 messages. Symlinked agent files (`events.jsonl`,
+  `worker.lock`, `steer.jsonl`, `messages.jsonl`, `messages.cursor`,
+  `lineage.json`) fail with `RuntimeError::Integrity`.
+- Delegated built-in workers drain unread messages at startup and at safe
+  turn boundaries (`apply_steers`) with at-most-once delivery, and expose the
+  in-process `agent_message` tool (`peers`, `send`, `inbox`) with `from_agent`
+  bound to `engine.tab()` only when `is_inside_dispatch() && freehand == Off`
+  (including read-only reviewers, without changing top-level tool surfaces or
+  Freehand A2). External-harness plan steps in `SubprocessPlanRunner` drain
+  unread messages after emitting `DispatchEvent::Started` (which resets
+  `log.finished = false` under `worker.lock`) and before launching the
+  subprocess, appending compact receipt-referenced blocks to the delegated
+  prompt across initial launches, timeout retries, and `plan resume` /
+  `tasks retry` after a prior failure.
+- CLI `agents send` (`morpheus-agent-message/v1`, inferring `--from` from
+  `MORPHEUS_AGENT_ID` or defaulting to `operator`), `agents messages`
+  (`morpheus-agent-messages/v1`, `--unread`), `agents inspect` (message
+  count/summary in human output and `agent.messages` in
+  `morpheus-agent-inspect/v1`), and `agents watch` (staying attached to
+  pending plan steps with queued `MessageReceived` events until start and
+  completion) expose the full surface.
+- Runtime fixtures cover all seven kinds, authorization and validation bounds,
+  fail-closed lineage checks without `lineage.json`, symlink rejection on
+  `events.jsonl`/`worker.lock`/`steer.jsonl`, `watch(follow=true)` on pending
+  plan steps with queued messages, `send_message`/consumption on plan steps
+  reset to pending after a prior failure, large-body receipt offloading,
+  concurrent monotonic sequences, at-most-once startup/live delivery, tool
+  surface gating and read-only reviewer execution. Compiled CLI fixtures verify
+  `agents send`/`messages`/`inspect`/`watch`, receipt offloading, live peer
+  delivery to a paused built-in worker without orchestrator relay, pending
+  message draining for an external-harness plan step, and unread message
+  delivery on `tasks retry` after a prior external-harness failure.
+
+### WORKTREE-001 — Phase Five §8.3 isolated parallel worktrees
+
+- VERIFIED_FIXTURE. `WorktreeWave` and `has_git_head` (`morpheus-runtime/src/git_safety.rs`,
+  re-exported from `morpheus-runtime`) coordinate opt-in parallel writer waves
+  (`TeamPlan::isolated_worktrees`, defaulting to `false` so sequential writers
+  remain the default). `WorktreeWave::begin` pins the exact pre-wave working
+  tree (including uncommitted edits and untracked non-ignored files) as a
+  rollback checkpoint without mutating `HEAD` or `.git/index`, and
+  `prepare_step` checks out detached step worktrees under
+  `<state_dir>/worktrees/plan-<wave_id>/<step>-<seq>` while rejecting
+  symlinked directories and safely validating/materializing empty or
+  gitignored-only `base_rel_subdir` paths before child dispatch.
+- `WorktreeWave::integrate` compares exact `git diff-tree -r -z --no-renames`
+  deltas against the pre-wave tree and current base workspace, allowing
+  identical convergent edits/deletions (skipping already-identical delta
+  entries during application) while rejecting differing overlaps and
+  file/symlink-vs-child (including deleted-child) prefix collisions before
+  mutating `repo_root` (reporting conflicting paths, prior step owner or
+  external change, preserved worktree path, and rollback checkpoint id).
+  `remove_repo_file_and_prune` and `checkout_paths_from_tree` walk every
+  ancestor component inside `repo_root` with `symlink_metadata` to reject
+  symlink traversal with `RuntimeError::Integrity` and stop safely on missing
+  or non-directory ancestors without `ENOTDIR`. Clean deltas apply via a
+  temporary `GIT_INDEX_FILE` (`read-tree` + `checkout-index -f`) plus
+  empty-directory pruning; `rollback` atomically restores the base tree while
+  preserving conflicted worktrees on disk.
+- `PlanRunner` adds defaulted `begin_worktree_wave`, `rollback_worktree_wave`,
+  and `finish_worktree_wave` hooks. `execute_parallel_worktree_wave` clamps
+  concurrency to `min(max_parallel, available_parallelism)` (>= 1), leaves
+  `PlanOutcome::rounds` reserved exclusively for implementer/reviewer repair
+  cycles, buffers outcomes until every step in the wave integrates cleanly
+  (never calling `record_step_completed` on rolled-back steps), discards
+  unintegrated siblings while preserving conflicted worktrees, reports `failed`
+  for setup or step failures and `blocked` for integration conflicts, and is
+  wired into `SubprocessPlanRunner` (`morpheus-cli/src/plan_turn.rs`) with
+  per-attempt unique `wave_id`s (`now_unix_ms`, PID, and sequence) so
+  `morpheus plan resume` allocates fresh worktree paths without colliding with
+  preserved conflicted worktrees from prior attempts.
+- Runtime fixtures cover clean disjoint parallel integration from a dirty
+  base workspace, conflict detection with atomic rollback and preserved
+  worktree, symlink/file replacement vs. deleted-child collisions (proving
+  outside files are never deleted and no unhandled `ENOTDIR` occurs), empty
+  `base_rel_subdir` materialization and symlink rejection, identical
+  overlapping edits/deletions, non-git/unborn detection, symlink rejection,
+  scheduler rollback lifecycle, a 2-wave parallel implementer + independent
+  read-only reviewer plan, and a 2-wave parallel implementer + repair-capable
+  reviewer plan (`max_rounds = 1`, verifying `outcome.rounds == 1` and single
+  repair pass). Compiled CLI fixtures verify real concurrent Git worktrees
+  landing disjoint changes before a passing read-only review (with zero leaked
+  worktrees), real conflict detection with atomic rollback, preserved
+  conflicted worktree, and `blocked` outcome, and `morpheus --json plan resume`
+  in a fresh process allocating fresh worktree paths after a conflict.
+
+### CTX-001 — Phase Six §9 context and token efficiency
+
+- VERIFIED_FIXTURE. `CompactionKind` (`ImmediateReceiptElision`,
+  `StaleReceiptElision`, `DuplicateToolOutput`, `StaleImageEviction`),
+  `CompactionDecision`, `BuiltinEvent::Compacted`, and extended
+  `BuiltinRunResult` fields (`compaction_decisions`, `deduped_tool_outputs`,
+  `total_cache_read_tokens`, `total_cache_creation_tokens`) expose every
+  built-in compaction and prompt-cache accounting metric (`morpheus-runtime/src/builtin_loop.rs`,
+  re-exported from `morpheus-runtime`).
+- Deterministic repeated tool-output deduplication tracks SHA-256 content hashes
+  of non-error, non-`read_handle`, non-stub tool outputs at or above
+  `DEDUP_TOOL_OUTPUT_MIN_BYTES` (512 bytes) under `ReceiptsMode::Handle`. On a
+  byte-identical repeat, the receipt is stored/reused via
+  `MemoryStore::put_receipt` and ONLY the new duplicate turn is replaced with a
+  compact handle stub (keeping earlier turns byte-identical for provider KV
+  prompt caching), recording `ElidedRef` + token savings, incrementing
+  `deduped_tool_outputs`, and emitting `BuiltinEvent::Compacted`
+  (`DuplicateToolOutput`). Immediate elision, stale receipt elision, and stale
+  image eviction likewise record and emit `CompactionDecision` entries while
+  preserving `MessageRole::User` prompts and mid-turn steering corrections
+  verbatim.
+- Provider-native prompt cache accounting (`morpheus-runtime/src/providers.rs`)
+  parses Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens`
+  (sync + `message_start`/`message_delta` streaming) and OpenAI-compatible
+  `prompt_tokens_details.cached_tokens` with DeepSeek `prompt_cache_hit_tokens`
+  fallback (sync + streaming), accumulating totals into `BuiltinRunResult`.
+- Shared selective text retrieval (`slice_receipt_text`, `ReceiptSliceOptions`,
+  `ReceiptSlice` in `morpheus-runtime/src/tools.rs`, re-exported for CLI reuse)
+  supports optional 1-based inclusive `start_line`/`end_line` and substring
+  `pattern` + `max_matches` (default 50, clamped `1..=200`), rejecting invalid
+  ranges, empty patterns, and text slicing on binary image handles while keeping
+  bare `read_handle` and `morpheus handles get` behavior unchanged.
+  `morpheus handles get <HANDLE>` adds `--start-line`, `--end-line`,
+  `--pattern`, and `--max-matches` with `slice` metadata in `--json`, and
+  `morpheus --json run` for built-in runs includes `context_efficiency`
+  (`elided_bytes`, `deduped_tool_outputs`, `cache_read_input_tokens`,
+  `cache_creation_input_tokens`, `compaction_decisions`).
+- Runtime fixtures cover Anthropic/OpenAI/DeepSeek sync + streaming cache token
+  parsing, `read_handle` line-range/pattern slicing and image/range error
+  rejection, KV-cache-preserving tool-output deduplication with selective
+  recovery, verbatim preservation of user prompts and mid-turn steers across
+  multi-turn compaction, and prompt cache token accumulation. Compiled CLI
+  fixtures verify `morpheus handles get` slicing (human + `--json`) and a
+  built-in `morpheus --json run` against a local SSE provider confirming
+  on-the-wire deduplication, selective `read_handle` recovery, and
+  `context_efficiency` reporting.
+
+### STRUCT-001 — Harness-native structured output transport (KI-3, MASTER_PLAN.md §4.2 / §7)
+
+- VERIFIED_FIXTURE. Added strict `reviewer_verdict_schema()` in
+  `morpheus-runtime/src/barricade.rs`, `supports_native_structured_output()`,
+  `StructuredOutputSpec`, `SchemaFileGuard` (RAII `0600` temp schema file
+  removed on `Drop`), and `NativeCli::build_command_with_schema` in
+  `morpheus-runtime/src/adapters.rs` (re-exported from `morpheus-runtime`,
+  keeping `build_command`, `build_command_with_effort`, and
+  `build_command_with_options` backwards-compatible). `claude` receives
+  `--json-schema <compact_json>` and fresh `codex exec` receives
+  `--output-schema <temp_path>`; `codex exec resume` and unsupported harnesses
+  (`pi`, `opencode`, `reasonix`, `agy`, `morpheus`, `hashmal-py`, custom
+  manifests) never invent undocumented flags. `harness_capabilities` now
+  declares `structured_output: Support::Native` for `claude` and `codex` while
+  keeping other harnesses truthful.
+- Updated `morpheus-cli/src/theme.rs` (`extract_object`, `native_artifact`,
+  `normalize_harness_output`, and `StreamNormalizer`) so Claude `stream-json`
+  `result` envelopes with a non-null JSON Object/Array in `"structured_output"`
+  are extracted as canonical JSON and treated as the authoritative final output
+  even when `"result"` is empty or earlier assistant commentary was streamed,
+  preserving existing behavior when `"structured_output"` is absent or null.
+- Extended `RunSpec` with `output_schema: Option<Value>` (defaulting to `None`)
+  and wired native schema transport into barricaded reviewer runs
+  (`profile.barricade` with `artifact_schema = "reviewer_verdict"`) in
+  `morpheus-cli/src/commands.rs` and `TeamPlan` plan-repair turns via
+  `run_plan_round_with_schema` in `morpheus-cli/src/plan_turn.rs` passing
+  `plan_tool_schema()`. Initial open-ended orchestrator turns, synthesis turns,
+  and degraded direct-answer turns stay unconstrained so direct prose answers
+  continue to work identically.
+- Runtime fixtures cover `reviewer_verdict_schema()`,
+  `supports_native_structured_output()`, exact `claude --json-schema` and
+  `codex --output-schema` argv generation, `codex exec resume` and unsupported
+  harness suppression, `0600` RAII temp-file cleanup, `harness_capabilities`,
+  `theme.rs` `structured_output` extraction with empty `result` and prior prose,
+  and `plan_turn::tests::run_plan_round_with_schema_constrains_only_team_plan_repairs`.
+  Compiled CLI fixtures verify a `claude` barricaded reviewer receiving
+  `--json-schema` and passing the barricade from `structured_output`, a `claude`
+  orchestrator plan-repair turn receiving `plan_tool_schema()` and executing
+  the repaired `TeamPlan` to `pass`, and a `codex` reviewer receiving a valid
+  `--output-schema <path>` file that is cleaned up after child exit.
+- Remaining limitations: initial open-ended orchestrator turns stay
+  unconstrained to preserve direct prose replies; live vendor verification
+  against real `claude` and `codex` builds remains open under `KI-11`.
+
+### DOCTOR-AUTH-001 — Opt-in authenticated provider probe (KI-12)
+
+- VERIFIED_FIXTURE. Added `AuthProbeOutcome` (`Authenticated`, `Unauthorized`,
+  `Unsupported`, `Unreachable`) and `probe_provider_auth(config, timeout)` in
+  `morpheus-runtime/src/providers.rs` (re-exported from `morpheus-runtime`),
+  issuing a bounded `GET {base_url}/models` with OpenAI Bearer or Anthropic
+  `x-api-key` + `anthropic-version: 2023-06-01` headers (0 model tokens; never
+  calls `/chat/completions` or `/messages`), returning `Unauthorized` (status 0)
+  when a required key is missing, and scrubbing API key values from every
+  returned detail string.
+- Added `--auth` to `Command::Doctor` in `morpheus-cli/src/cli.rs` and wired
+  `provider.auth` into `morpheus-cli/src/doctor.rs` (`"auth": auth` in `--json`,
+  labeled `network I/O, 0 tokens`). Default and `--deep` runs emit `Status::Skip`
+  with zero extra HTTP calls; `--auth` probes configured built-in providers
+  (including custom `base_url`/`api_key_env` from user `models.toml`, trusted
+  workspace `models.toml`, and presets; untrusted workspace `models.toml` is
+  ignored so it cannot redirect credentials), skipping keyless configured
+  providers (which `provider.keys` already warns about), and reports `Ok` (2xx),
+  `Fail` (401/403 `Unauthorized` responses or invalid provider config, exit 1),
+  `Warn` (404/405/501 or unreachable/5xx), or `Skip` when no built-in provider
+  is configured or probed.
+- Evidence: `providers::tests::probe_provider_auth_verifies_200_401_redaction_404_and_anthropic_headers`,
+  `doctor::doctor_auth_is_opt_in_and_probes_200_401_redacted_and_404`, and
+  `doctor::doctor_auth_ignores_untrusted_workspace_models_toml_and_never_sends_credentials`.
+
+### WATCHDOG-001 — Quiet-child watchdog & transport stall classification (KI-8)
+
+- VERIFIED_FIXTURE. Added `DispatchEvent::Waiting { id, reason }` in
+  `morpheus-runtime/src/tools.rs` (lifting to `AgentEventKind::Waiting` in
+  `AgentEvent::from_dispatch` and handled across `tools.rs`, `agents.rs`,
+  `tui/mod.rs`, and `commands.rs` without altering running or terminal state).
+- Instrumented `run_session_dispatch` reader threads with monotonic
+  `last_activity_ms` tracking and a quiet-child watchdog
+  (`quiet_watchdog_threshold()`, default 30 s, `MORPHEUS_QUIET_WATCHDOG_MS`
+  clamped `>= 50` ms) that emits exponentially backed-off `Waiting` heartbeats
+  and diagnostic events while `try_wait() == Ok(None)` without ever killing a
+  quiet alive child, leaving `cancel` and positive `timeout_ms` unchanged.
+- Classified provider stream/transport I/O failures in
+  `morpheus-runtime/src/providers.rs` into explicit `transport stalled`
+  (`TimedOut` / `WouldBlock`) vs `transport disconnected` (`UnexpectedEof` /
+  `ConnectionReset` / `ConnectionAborted` / `BrokenPipe` / `ConnectionFailed`)
+  messages with actionable retry/resume guidance while keeping pre-delta
+  transient retries intact.
+- Evidence: `tools::tests::quiet_watchdog_threshold_clamps_minimum_and_defaults_to_30s`,
+  `tools::tests::quiet_alive_child_emits_waiting_and_completes_without_being_killed`,
+  `providers::tests::stream_and_transport_errors_distinguish_stalled_from_disconnected`,
+  and `cli::quiet_alive_delegated_child_emits_waiting_in_agents_watch_while_crashed_child_fails`.
+
+### PERF-DISC-001 — Bounded, incremental ambient cold-start discovery (KI-2)
+
+- VERIFIED_FIXTURE. Made `default_model_for_harness` / `default_model_fast`
+  in `morpheus-runtime/src/models.rs` skip external live-discovery subprocesses
+  and skip local TCP probes whenever a non-local configured/keyed BYOK model
+  resolves, strictly bounding total local TCP connect probes to `<= 150 ms`.
+- Updated `morpheus-cli/src/commands.rs` so one-shot `morpheus run` resolves
+  external harnesses from offline configs/caches first (never spawning slow
+  `opencode`/`agy` binaries, and bounding the unconfigured Reasonix fallback to
+  a single 2 s probe) and skips built-in catalog loading when explicit
+  `--provider`/`--base-url` routes have no `models.toml`.
+- Bounded ambient directory walks and symlink handling across `skills.rs`,
+  `plugins.rs`, `adapters.rs`, `mcp.rs`, and `models.rs`, and made plugin
+  discovery lazy (`OnceLock`) alongside MCP and skills in `MorpheusEngine::open`.
+- Evidence: `engine::tests::open_does_not_eagerly_scan_mcp_skills_or_plugins`,
+  `skills::tests::ambient_skill_discovery_is_bounded_and_skips_symlinks`,
+  `plugins::tests::ambient_plugin_discovery_is_bounded_and_skips_symlinks`,
+  `adapters::tests::custom_harness_discovery_is_bounded_and_skips_symlinks`,
+  `mcp::tests::ambient_mcp_discovery_is_bounded_skips_symlinks_and_rejects_oversized_configs`,
+  `models::tests::default_model_fast_never_spawns_live_subprocesses`, and
+  `cli::slow_hanging_harnesses_and_dense_home_do_not_stall_cold_start_dry_run`.
+
+### SUBAGENT-001 - Native sub-agent child event forwarding (KI-6)
+
+- VERIFIED_FIXTURE. Added pure, deterministic, bounded `NativeSubagentTracker`
+  (`MAX_NATIVE_SUBAGENTS_PER_PARENT = 64`) in `morpheus-runtime/src/agents.rs`
+  (re-exported from `morpheus-runtime`) emitting typed child `AgentEvent`
+  records (`Spawned`, `ToolStarted`, `AssistantDelta`, `Completed`, `Failed`)
+  with deterministic sanitized child IDs (`<parent_id>__sub_<short_hash>`) for
+  `claude` (`Task`/`Agent` `tool_use`, nested `parent_tool_use_id` activity,
+  matching `tool_result`), `codex` (`item.started`/`updated`/`completed` on
+  `collab_tool_call`, `subagent`, `sub_agent`, `agent_call`, `spawn_agent`),
+  and `opencode` (`tool_use` where `part.tool` is `task`, `subtask`, `agent`).
+- Added `AgentStore::record_native_subagent_event(parent_id, event)` persisting
+  child streams safely under `<profile>/agents/<child_id>/events.jsonl` with
+  symlink rejection, `lineage.json` linking `parent_conversation_id = parent_id`,
+  and `Log::locked` appends, and wired `NativeSubagentTracker` into
+  `morpheus-cli/src/commands.rs` (`execute_run` / `run_live`) so `morpheus
+  agents list`, `inspect`, and `watch --jsonl` surface native sub-agents live.
+- Evidence: `agents::tests::native_subagent_tracker_parses_claude_codex_and_opencode_and_persists_to_store`,
+  `cli::claude_native_subagent_events_appear_in_agents_list_inspect_and_watch`.
+
+### STEER-CLI-001 - Native CLI interrupt/resume steering receipt contract (KI-4)
+
+- VERIFIED_FIXTURE. Added `supports_interrupt_resume_steering(harness)`
+  (`claude`, `codex`, `pi`, `opencode`) and
+  `extract_native_session_id(harness, line)` (`claude: session_id`,
+  `codex: thread_id`, `opencode: sessionID`, `pi: session.id / sessionId`,
+  validating safe non-empty IDs) in `morpheus-runtime/src/adapters.rs`
+  (re-exported from `morpheus-runtime`).
+- Added `AgentStore::record_native_session`, `AgentStore::native_session`,
+  `AgentStore::steer_mode` (`native_mid_turn`, `interrupt_resume`,
+  `unsupported`), `AgentStore::take_queued_steers_for_interrupt`, and
+  `AgentStore::mark_steers_applied` in `morpheus-runtime/src/agents.rs`.
+  External harnesses without a recorded `native_session.json` or without
+  documented resume still return `SteeringState::Unsupported`.
+- Added `NativeCli::run_streaming_steerable` (`adapters.rs`) and
+  `MorpheusEngine::run_native_cli_streaming_steerable` (`engine.rs`), wired
+  into `morpheus-cli/src/commands.rs` (`execute_run` / `run_live` and
+  `morpheus agents steer` with explicit `"mode"` in `morpheus-agent-steer/v1`).
+- Evidence: `adapters::tests::interrupt_resume_steering_support_and_session_id_extraction`,
+  `agents::tests::external_steering_is_observably_unsupported`,
+  `agents::tests::interrupt_resume_steering_contract_and_explicit_receipts`,
+  and `cli::native_cli_interrupt_resume_steering_records_receipts_and_rejects_without_session_id`.
+
+### RELY-001 - Deterministic property, parser-fuzz, and bounded soak suites (Phase Eight)
+
+- VERIFIED_FIXTURE. Added deterministic SplitMix64 seeded property tests in
+  `morpheus-runtime/src/plan.rs` exercising 250 random DAGs and 80 x 40 random
+  `GraphMutation` sequences proving `validate_plan` / `validate_mutation` never
+  accept cycles, duplicate IDs, >8 steps, >32 mutations, or edits to completed
+  steps, and every accepted graph executes without panic or deadlock.
+- Added adversarial parser-fuzz tests in
+  `morpheus-runtime/tests/fuzz_and_soak.rs` (`extract_plan`,
+  `strip_plan_blocks`, `barricade::parse_structured`, `parse_compiled_skill`,
+  `NativeSubagentTracker`, `extract_native_session_id`),
+  `morpheus-cli/src/theme.rs` (`normalize_harness_output`, `StreamNormalizer`),
+  and `morpheus-cli/tests/fault_matrix.rs` (compiled-binary adversarial stream
+  fuzz), asserting zero panics and no accidental plan execution.
+- Bounded `StreamNormalizer`'s internal duplicate-suppression buffer
+  (`MAX_STREAM_DEDUP_BUF_BYTES = 64 KiB`) and added deterministic bounded soak
+  tests (plus an `#[ignore]` extended-soak variant) pumping 12,000+
+  `DiagnosticBuffer` events, 12,000+ `StreamNormalizer` chunks, and 600+
+  `AgentStore` events/messages + repeated receipt compactions, asserting strict
+  buffer/inbox/subagent caps and monotonic sequence numbers.
+- Evidence: `plan::tests::property_random_dags_enforce_invariants_and_execute_without_deadlock`,
+  `plan::tests::property_random_graph_mutations_preserve_all_safety_invariants`,
+  `fuzz_and_soak::adversarial_parser_fuzz_corpus_never_panics_or_executes_accidental_plans`,
+  `fuzz_and_soak::deterministic_bounded_soak_enforces_caps_and_monotonic_sequences`,
+  `theme::tests::adversarial_fuzz_normalize_and_stream_normalizer_never_panic`,
+  `theme::tests::stream_normalizer_ten_thousand_chunk_soak_keeps_buffer_strictly_bounded`,
+  and `fault_matrix::adversarial_harness_stream_fuzz_never_panics_or_executes_accidental_plan`.

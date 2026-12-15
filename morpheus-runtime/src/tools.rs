@@ -36,9 +36,43 @@ use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Default silence threshold (30 s) before emitting a quiet-child `Waiting`
+/// heartbeat while the delegated process is still alive.
+pub const DEFAULT_QUIET_WATCHDOG_MS: u64 = 30_000;
+/// Minimum allowed `MORPHEUS_QUIET_WATCHDOG_MS` override (clamped to prevent
+/// log floods while keeping tests fast and deterministic).
+pub const MIN_QUIET_WATCHDOG_MS: u64 = 50;
+
+fn quiet_watchdog_threshold_from(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|val| val.max(MIN_QUIET_WATCHDOG_MS))
+        .unwrap_or(DEFAULT_QUIET_WATCHDOG_MS);
+    Duration::from_millis(ms)
+}
+
+/// Silence threshold for the dispatch quiet-child watchdog.
+///
+/// Defaults to 30 seconds; overridable via `MORPHEUS_QUIET_WATCHDOG_MS`
+/// (clamped `>= 50` ms).
+pub fn quiet_watchdog_threshold() -> Duration {
+    quiet_watchdog_threshold_from(std::env::var("MORPHEUS_QUIET_WATCHDOG_MS").ok().as_deref())
+}
+
+fn format_quiet_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs == 0 {
+        format!("{}ms", duration.as_millis())
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m{}s", secs / 60, secs % 60)
+    }
+}
 
 /// A `bash` call with no explicit timeout uses this value.
 pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000;
@@ -397,13 +431,22 @@ fn list_skills_tool() -> ToolDefinition {
 fn load_skill_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "load_skill",
-        "Load the full SKILL.md body for a skill discovered by list_skills, including skills installed for a different harness.",
+        "Load a skill discovered by list_skills, or execute a compiled DAG skill in-process with run=true and optional args.",
         json!({
             "type": "object",
             "properties": {
                 "name": {
                     "type": "string",
                     "description": "Skill name exactly as reported by list_skills."
+                },
+                "run": {
+                    "type": "boolean",
+                    "description": "When true on a compiled DAG skill, execute it deterministically in-process instead of returning prose."
+                },
+                "args": {
+                    "type": "object",
+                    "description": "Optional key/value string inputs for a compiled DAG skill when run=true.",
+                    "additionalProperties": { "type": "string" }
                 }
             },
             "required": ["name"],
@@ -431,13 +474,222 @@ fn edelweiss_verify_tool() -> ToolDefinition {
 fn read_handle_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "read_handle",
-        "Recover an elided receipt blob or evicted image by its sha256: handle. Image receipts are re-hydrated directly as visual attachments.",
+        "Recover an elided receipt blob or evicted image by its sha256: handle. Supports optional selective text retrieval via start_line/end_line (1-based inclusive) and pattern/max_matches. Image receipts are re-hydrated directly as visual attachments.",
         json!({
             "type": "object",
             "properties": {
-                "handle": {"type": "string", "description": "Handle of the form sha256:<64 hex>."}
+                "handle": {"type": "string", "description": "Handle of the form sha256:<64 hex>."},
+                "start_line": {"type": "integer", "minimum": 1, "description": "Optional 1-based inclusive starting line for text receipts."},
+                "end_line": {"type": "integer", "minimum": 1, "description": "Optional 1-based inclusive ending line for text receipts."},
+                "pattern": {"type": "string", "description": "Optional substring filter applied within the selected line range for text receipts."},
+                "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum matching lines returned when pattern is set (default 50, clamped 1..=200)."}
             },
             "required": ["handle"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+/// Default maximum matching lines returned by [`slice_receipt_text`] when a
+/// `pattern` filter is provided.
+pub const DEFAULT_RECEIPT_SLICE_MAX_MATCHES: usize = 50;
+/// Hard ceiling on `max_matches` for [`slice_receipt_text`].
+pub const MAX_RECEIPT_SLICE_MATCHES: usize = 200;
+
+/// Options controlling selective line-range and substring retrieval from a
+/// stored text receipt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReceiptSliceOptions<'a> {
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub pattern: Option<&'a str>,
+    pub max_matches: Option<usize>,
+}
+
+impl ReceiptSliceOptions<'_> {
+    /// True when at least one selective slicing option was explicitly supplied.
+    pub fn is_selective(&self) -> bool {
+        self.start_line.is_some()
+            || self.end_line.is_some()
+            || self.pattern.is_some()
+            || self.max_matches.is_some()
+    }
+}
+
+/// Bounded text slice and metadata returned by [`slice_receipt_text`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptSlice {
+    pub text: String,
+    pub total_lines: usize,
+    pub total_bytes: usize,
+    /// First 1-based line number returned, or `None` when empty.
+    pub returned_start_line: Option<usize>,
+    /// Last 1-based line number returned, or `None` when empty.
+    pub returned_end_line: Option<usize>,
+    /// Number of lines included in `text`.
+    pub returned_lines: usize,
+    /// Total matching lines inside the requested line window (`None` when `pattern` is unset).
+    pub matched_lines: Option<usize>,
+    /// Effective `max_matches` cap when `pattern` is set (`None` otherwise).
+    pub max_matches: Option<usize>,
+    /// True when output was clipped by `max_matches` or the byte output bound.
+    pub truncated: bool,
+}
+
+/// Selectively slice a text receipt by optional 1-based inclusive line range
+/// (`start_line`..=`end_line`) and optional substring `pattern` + `max_matches`
+/// (default 50, clamped `1..=200`).
+pub fn slice_receipt_text(text: &str, opts: &ReceiptSliceOptions<'_>) -> Result<ReceiptSlice> {
+    let mut slice = slice_receipt_text_raw(text, opts)?;
+    if slice.text.len() > MAX_TOOL_OUTPUT_BYTES {
+        slice.text = truncate_output_to(slice.text, MAX_TOOL_OUTPUT_BYTES);
+        slice.truncated = true;
+    }
+    Ok(slice)
+}
+
+fn slice_receipt_text_raw(text: &str, opts: &ReceiptSliceOptions<'_>) -> Result<ReceiptSlice> {
+    if opts.start_line == Some(0) {
+        return Err(RuntimeError::Tool("start_line must be >= 1".into()));
+    }
+    if opts.end_line == Some(0) {
+        return Err(RuntimeError::Tool("end_line must be >= 1".into()));
+    }
+    let effective_start = opts.start_line.unwrap_or(1);
+    if let Some(end_line) = opts.end_line {
+        if end_line < effective_start {
+            return Err(RuntimeError::Tool(format!(
+                "end_line ({end_line}) must be >= start_line ({effective_start})"
+            )));
+        }
+    }
+    if let Some(pattern) = opts.pattern {
+        if pattern.is_empty() {
+            return Err(RuntimeError::Tool("pattern must not be empty".into()));
+        }
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+    let total_bytes = text.len();
+    let from_idx = effective_start.saturating_sub(1).min(total_lines);
+    let to_idx = opts
+        .end_line
+        .unwrap_or(total_lines)
+        .min(total_lines)
+        .max(from_idx);
+
+    if let Some(pattern) = opts.pattern {
+        let cap = opts
+            .max_matches
+            .unwrap_or(DEFAULT_RECEIPT_SLICE_MAX_MATCHES)
+            .clamp(1, MAX_RECEIPT_SLICE_MATCHES);
+        let mut total_matches = 0usize;
+        let mut selected: Vec<(usize, &str)> = Vec::new();
+        for (offset, line) in lines[from_idx..to_idx].iter().enumerate() {
+            if line.contains(pattern) {
+                total_matches += 1;
+                if selected.len() < cap {
+                    selected.push((from_idx + offset + 1, *line));
+                }
+            }
+        }
+        let returned_start_line = selected.first().map(|(n, _)| *n);
+        let returned_end_line = selected.last().map(|(n, _)| *n);
+        let returned_lines = selected.len();
+        let joined = selected
+            .iter()
+            .map(|(n, line)| format!("{n}: {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(ReceiptSlice {
+            text: joined,
+            total_lines,
+            total_bytes,
+            returned_start_line,
+            returned_end_line,
+            returned_lines,
+            matched_lines: Some(total_matches),
+            max_matches: Some(cap),
+            truncated: total_matches > cap,
+        })
+    } else {
+        let slice = &lines[from_idx..to_idx];
+        let returned_lines = slice.len();
+        let (returned_start_line, returned_end_line) = if returned_lines > 0 {
+            (Some(from_idx + 1), Some(to_idx))
+        } else {
+            (None, None)
+        };
+        let joined = slice.join("\n");
+        Ok(ReceiptSlice {
+            text: joined,
+            total_lines,
+            total_bytes,
+            returned_start_line,
+            returned_end_line,
+            returned_lines,
+            matched_lines: None,
+            max_matches: None,
+            truncated: false,
+        })
+    }
+}
+
+/// Direct in-process agent-to-agent messaging tool for delegated built-in
+/// workers. Only exposed when `is_inside_dispatch() && freehand == Off`.
+pub fn agent_message_tool() -> ToolDefinition {
+    ToolDefinition::builtin(
+        "agent_message",
+        "Communicate directly with authorized peer agents in the same run or profile without orchestrator relay. Actions: peers (list authorized peers), send (deliver a structured message; bodies over 2048 bytes offload to a sha256 receipt handle), inbox (inspect received messages).",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["peers", "send", "inbox"],
+                    "description": "Operation to perform."
+                },
+                "to_agent": {
+                    "type": "string",
+                    "description": "Recipient agent ID from action='peers' (required for action='send')."
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": [
+                        "question",
+                        "finding",
+                        "correction",
+                        "artifact_reference",
+                        "dependency_notification",
+                        "review_request",
+                        "assistance_request"
+                    ],
+                    "description": "Structured message kind (required for action='send')."
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Concise single-line summary of the message (required for action='send')."
+                },
+                "body": {
+                    "type": "string",
+                    "description": "Optional detailed payload; bodies over 2048 bytes are stored as sha256 receipts."
+                },
+                "artifact_refs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional list of file paths, artifact IDs, or sha256 receipt handles."
+                },
+                "reply_to": {
+                    "type": "string",
+                    "description": "Optional message ID this message replies to."
+                },
+                "unread_only": {
+                    "type": "boolean",
+                    "description": "For action='inbox', return only undelivered messages when true."
+                }
+            },
+            "required": ["action"],
             "additionalProperties": false
         }),
     )
@@ -572,6 +824,9 @@ pub enum DispatchEvent {
     },
     /// A streamed assistant delta. Emitted by built-in children.
     Text { id: String, text: String },
+    /// The child process is still alive but has been quiet past the watchdog
+    /// threshold. Informational only; never alters running/terminal state.
+    Waiting { id: String, reason: String },
     Finished {
         id: String,
         status: String,
@@ -729,6 +984,12 @@ impl AgentEvent {
                 id.clone(),
                 AgentEventKind::AssistantDelta { text: text.clone() },
             ),
+            DispatchEvent::Waiting { id, reason } => (
+                id.clone(),
+                AgentEventKind::Waiting {
+                    reason: reason.clone(),
+                },
+            ),
             DispatchEvent::Finished {
                 id,
                 status,
@@ -883,6 +1144,11 @@ impl DispatchConfig {
                 Some("dispatch"),
                 format!("worker {id} tool {tool} error={is_error:?}"),
             ),
+            DispatchEvent::Waiting { id, reason } => crate::diagnostics::record(
+                crate::diagnostics::DiagnosticEventKind::Dispatch,
+                Some("dispatch"),
+                format!("worker {id} waiting: {reason}"),
+            ),
             DispatchEvent::Finished {
                 id,
                 status,
@@ -947,6 +1213,17 @@ pub struct InProcessDispatchResult {
 pub type InProcessDispatcher<'a> =
     dyn Fn(&str, &DispatchTarget, &str, u64) -> Result<InProcessDispatchResult> + Send + Sync + 'a;
 
+type MonitoredDispatcher<'a> = dyn Fn(
+        &DispatchConfig,
+        &SessionLineageRecord,
+        &DispatchTarget,
+        &str,
+        u64,
+    ) -> Result<InProcessDispatchResult>
+    + Send
+    + Sync
+    + 'a;
+
 std::thread_local! {
     static IN_PROCESS_DISPATCH_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -978,7 +1255,7 @@ pub fn enter_in_process_dispatch() -> InProcessDispatchGuard {
     InProcessDispatchGuard { prev }
 }
 
-fn is_inside_dispatch() -> bool {
+pub(crate) fn is_inside_dispatch() -> bool {
     let env_depth = std::env::var("MORPHEUS_DISPATCH_DEPTH")
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
@@ -995,7 +1272,7 @@ pub struct ToolExecutor<'a> {
     plugin_tools: Vec<PluginManifest>,
     dispatch: Option<DispatchConfig>,
     dispatch_host: Option<&'a str>,
-    in_process_dispatch: Option<Box<InProcessDispatcher<'a>>>,
+    in_process_dispatch: Option<Box<MonitoredDispatcher<'a>>>,
     /// Skills are discovered on first use: a turn that never reads one pays
     /// nothing for scanning every harness root.
     skills: Option<Box<dyn Fn() -> SkillRegistry + Send + Sync + 'a>>,
@@ -1005,6 +1282,9 @@ pub struct ToolExecutor<'a> {
     /// executor. A running `bash` tool polls it and kills its child; a
     /// delegated subprocess observes it through the dispatch wait loop.
     cancel: Option<Arc<AtomicBool>>,
+    /// Bound delegated agent identity (the child's own `engine.tab()`), used
+    /// by `agent_message` so workers can never spoof sender identity.
+    agent_id: Option<String>,
 }
 
 impl<'a> ToolExecutor<'a> {
@@ -1036,6 +1316,7 @@ impl<'a> ToolExecutor<'a> {
             mcp: None,
             filter: None,
             cancel: None,
+            agent_id: None,
         }
     }
 
@@ -1069,8 +1350,31 @@ impl<'a> ToolExecutor<'a> {
     /// (zero subprocess spawn; external harnesses and explicit `binary` overrides
     /// still use the subprocess path).
     pub fn with_in_process_dispatch(
-        mut self,
+        self,
         dispatcher: impl Fn(&str, &DispatchTarget, &str, u64) -> Result<InProcessDispatchResult>
+            + Send
+            + Sync
+            + 'a,
+    ) -> Self {
+        self.with_monitored_dispatch(move |_, lineage, target, task, timeout| {
+            dispatcher(
+                lineage.role.as_deref().unwrap_or_default(),
+                target,
+                task,
+                timeout,
+            )
+        })
+    }
+
+    pub(crate) fn with_monitored_dispatch(
+        mut self,
+        dispatcher: impl Fn(
+                &DispatchConfig,
+                &SessionLineageRecord,
+                &DispatchTarget,
+                &str,
+                u64,
+            ) -> Result<InProcessDispatchResult>
             + Send
             + Sync
             + 'a,
@@ -1103,6 +1407,13 @@ impl<'a> ToolExecutor<'a> {
         self
     }
 
+    /// Bind the delegated worker's own agent identity (`engine.tab()`) for
+    /// in-process `agent_message` calls.
+    pub fn with_agent_id(mut self, agent_id: impl Into<String>) -> Self {
+        self.agent_id = Some(agent_id.into());
+        self
+    }
+
     pub fn tools(&self) -> &[ToolDefinition] {
         &self.tools
     }
@@ -1120,9 +1431,15 @@ impl<'a> ToolExecutor<'a> {
     pub fn is_parallel_safe(&self, call: &ToolCall) -> bool {
         matches!(
             call.name.as_str(),
-            "read" | "search" | "list_skills" | "load_skill" | "read_handle" | "webfetch"
-        ) || (call.name == "dispatch"
-            && call.input.get("role").and_then(Value::as_str) == Some("reviewer"))
+            "read" | "search" | "list_skills" | "read_handle" | "webfetch"
+        ) || (call.name == "load_skill"
+            && !call
+                .input
+                .get("run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false))
+            || (call.name == "dispatch"
+                && call.input.get("role").and_then(Value::as_str) == Some("reviewer"))
     }
 
     /// A scheduling hint only. Execution still enforces the grant and
@@ -1167,6 +1484,9 @@ impl<'a> ToolExecutor<'a> {
                 .edelweiss_verify(&call.input)
                 .map(|(c, e)| (c, e, Vec::new())),
             "read_handle" => self.read_handle(&call.input),
+            "agent_message" => self
+                .agent_message(&call.input)
+                .map(|(c, e)| (c, e, Vec::new())),
             "webfetch" => self.webfetch(&call.input).map(|(c, e)| (c, e, Vec::new())),
             other => {
                 if let Some(manifest) = self.plugin_tools.iter().find(|m| m.name == other) {
@@ -1819,17 +2139,117 @@ impl<'a> ToolExecutor<'a> {
                 registry.len()
             ))
         })?;
-        Ok((
-            format!(
-                "[SKILL {} · {} · sha256:{}]\n{}",
-                skill.name,
-                skill.source,
-                skill.sha256,
-                skill.body.trim_end()
-            ),
-            false,
-            Vec::new(),
-        ))
+        if input.get("run").and_then(Value::as_bool).unwrap_or(false) {
+            let (Some(dag), Some(dag_hash)) = (&skill.compiled, &skill.dag_sha256) else {
+                return Err(RuntimeError::Tool(format!(
+                    "skill {:?} is prose-only (SKILL.md) and has no compiled skill.dag.json to run",
+                    skill.name
+                )));
+            };
+            // Enforce Grant boundaries: a read-only surface without `bash`
+            // cannot run a compiled skill containing `Exec` nodes.
+            let has_exec = dag
+                .nodes
+                .iter()
+                .any(|n| matches!(n.kind, crate::skill_dag::StepKind::Exec { .. }));
+            if has_exec && !self.allows("bash") {
+                return Err(RuntimeError::Tool(format!(
+                    "skill {:?} contains exec nodes, but the active grant does not include bash",
+                    skill.name
+                )));
+            }
+            let mut skill_inputs = std::collections::BTreeMap::new();
+            if let Some(map) = input.get("args").and_then(Value::as_object) {
+                for (k, v) in map {
+                    let s = v.as_str().ok_or_else(|| {
+                        RuntimeError::Tool(format!("skill arg {k:?} must be a string"))
+                    })?;
+                    skill_inputs.insert(k.clone(), s.to_string());
+                }
+            }
+            let can_dispatch = self.allows("dispatch") && self.dispatch.is_some();
+            let mut runner = crate::skill_dag::LocalSkillRunner::with_llm_handler(
+                &self.root,
+                |_node_id, role, task, _read_only, timeout_ms| {
+                    if !can_dispatch {
+                        return Err(RuntimeError::Tool(format!(
+                            "skill llm node requires dispatch for role {role:?}, which is not granted/configured"
+                        )));
+                    }
+                    let payload = json!({
+                        "role": role,
+                        "task": task,
+                        "timeout_ms": timeout_ms,
+                    });
+                    let (output, is_error, _) = self.dispatch(&payload)?;
+                    Ok(crate::skill_dag::LlmNodeResult {
+                        status: if is_error { "error" } else { "ok" }.to_string(),
+                        output,
+                        is_error,
+                        verdict: None,
+                    })
+                },
+            );
+            let outcome = crate::skill_dag::execute_compiled_skill(
+                dag,
+                dag_hash,
+                &skill_inputs,
+                &mut runner,
+                0,
+            );
+            let is_err = !outcome.succeeded();
+            let mut lines = vec![format!(
+                "[SKILL RUN {} · {} · exec:{} verify:{} llm:{} omitted_llm:{} · {}ms]",
+                outcome.skill_name,
+                if is_err { "stopped" } else { "ok" },
+                outcome.exec_calls,
+                outcome.verify_calls,
+                outcome.llm_calls,
+                outcome.omitted_llm_calls,
+                outcome.total_duration_ms,
+            )];
+            for node in &outcome.nodes {
+                if node.skipped {
+                    lines.push(format!(
+                        "- {} [{}]: skipped (guard_false)",
+                        node.id, node.kind
+                    ));
+                } else {
+                    lines.push(format!(
+                        "- {} [{}]: {} {}",
+                        node.id,
+                        node.kind,
+                        node.status,
+                        node.output.trim()
+                    ));
+                }
+            }
+            if let Some(reason) = &outcome.stopped {
+                lines.push(format!("stopped: {reason}"));
+            }
+            return Ok((lines.join("\n"), is_err, Vec::new()));
+        }
+
+        let mut header = format!(
+            "[SKILL {} · {} · sha256:{}]",
+            skill.name, skill.source, skill.sha256
+        );
+        if let (Some(dag), Some(dag_hash)) = (&skill.compiled, &skill.dag_sha256) {
+            header.push_str(&format!(
+                "\n[COMPILED DAG · {} nodes · dag_sha256:{dag_hash} · run in-process with load_skill(name={:?}, run=true)]",
+                dag.nodes.len(),
+                skill.name
+            ));
+            if !dag.inputs.is_null() {
+                header.push_str(&format!("\ninputs_schema: {}", dag.inputs));
+            }
+        }
+        let body = if skill.body.trim().is_empty() {
+            skill.description.trim_end().to_string()
+        } else {
+            skill.body.trim_end().to_string()
+        };
+        Ok((format!("{header}\n{body}"), false, Vec::new()))
     }
 
     /// Run one configured team role as a bounded child `morpheus run` process.
@@ -1885,6 +2305,12 @@ impl<'a> ToolExecutor<'a> {
             )
         };
         let delegated_task = delegation_task(role, &task_with_steers);
+        let root = self
+            .dispatch_host
+            .and_then(|host| inherited_session_root(self.memory.root(), host, &config.tab));
+        let lineage =
+            SessionLineageRecord::delegated(&config.tab, root.as_deref(), role, None, None);
+        let config = &crate::AgentStore::new(self.memory.root()).monitor(config, &lineage)?;
         let started = Instant::now();
         config.emit(DispatchEvent::Started {
             id: role.to_string(),
@@ -1899,12 +2325,17 @@ impl<'a> ToolExecutor<'a> {
         // directly in-process to skip CLI boot and share warm HTTP + MCP pools.
         if target.harness.eq_ignore_ascii_case("morpheus") && config.binary.is_none() {
             if let Some(runner) = self.in_process_dispatch.as_deref() {
-                let res = match runner(role, target, &delegated_task, timeout_ms) {
+                let res = match runner(config, &lineage, target, &delegated_task, timeout_ms) {
                     Ok(res) => res,
                     Err(error) => {
                         config.emit(DispatchEvent::Finished {
                             id: role.to_string(),
-                            status: "failed".to_string(),
+                            status: if matches!(error, RuntimeError::Cancelled) {
+                                "cancelled"
+                            } else {
+                                "failed"
+                            }
+                            .into(),
                             output: error.to_string(),
                             is_error: true,
                             duration_ms: started.elapsed().as_millis() as u64,
@@ -1932,11 +2363,6 @@ impl<'a> ToolExecutor<'a> {
             }
         }
 
-        let root = self
-            .dispatch_host
-            .and_then(|host| inherited_session_root(self.memory.root(), host, &config.tab));
-        let lineage =
-            SessionLineageRecord::delegated(&config.tab, root.as_deref(), role, None, None);
         let res = match run_session_dispatch(
             &self.root,
             config,
@@ -1976,6 +2402,123 @@ impl<'a> ToolExecutor<'a> {
         ))
     }
 
+    /// Direct in-process agent-to-agent messaging over the profile `AgentStore`.
+    /// Only mutates profile-store state (never the repository), so read-only
+    /// reviewers may use it safely. Sender identity is always bound to
+    /// `self.agent_id` (`engine.tab()`).
+    fn agent_message(&self, input: &Value) -> Result<(String, bool)> {
+        let from_agent = self.agent_id.as_deref().ok_or_else(|| {
+            RuntimeError::Tool(
+                "agent_message is only available to a delegated worker with a bound agent id"
+                    .into(),
+            )
+        })?;
+        let store = crate::AgentStore::new(self.memory.root());
+        let action = required_str(input, "action")?;
+        match action {
+            "peers" => {
+                let peers = store.peers(from_agent)?;
+                let rows: Vec<Value> = peers
+                    .into_iter()
+                    .map(|peer| {
+                        json!({
+                            "id": peer.id,
+                            "role": peer.role,
+                            "status": peer.status,
+                            "task_id": peer.task_id,
+                            "harness": peer.harness,
+                            "model": peer.model,
+                        })
+                    })
+                    .collect();
+                let payload = json!({
+                    "agent_id": from_agent,
+                    "peers": rows,
+                });
+                Ok((serde_json::to_string(&payload)?, false))
+            }
+            "inbox" => {
+                let unread_only = match input.get("unread_only") {
+                    None | Some(Value::Null) => false,
+                    Some(value) => value.as_bool().ok_or_else(|| {
+                        RuntimeError::Tool("argument \"unread_only\" must be a boolean".into())
+                    })?,
+                };
+                let messages = store.messages(from_agent, unread_only)?;
+                let payload = json!({
+                    "agent_id": from_agent,
+                    "unread_only": unread_only,
+                    "messages": messages,
+                });
+                Ok((serde_json::to_string(&payload)?, false))
+            }
+            "send" => {
+                let to_agent = required_str(input, "to_agent")?.to_string();
+                let kind: crate::AgentMessageKind = required_str(input, "kind")?.parse()?;
+                let summary = required_str(input, "summary")?.to_string();
+                let body = match input.get("body") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .ok_or_else(|| {
+                                RuntimeError::Tool("argument \"body\" must be a string".into())
+                            })?
+                            .to_string(),
+                    ),
+                };
+                let artifact_refs = match input.get("artifact_refs") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(value) => {
+                        let arr = value.as_array().ok_or_else(|| {
+                            RuntimeError::Tool(
+                                "argument \"artifact_refs\" must be an array of strings".into(),
+                            )
+                        })?;
+                        let mut refs = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item.as_str().ok_or_else(|| {
+                                RuntimeError::Tool(
+                                    "argument \"artifact_refs\" entries must be strings".into(),
+                                )
+                            })?;
+                            refs.push(s.to_string());
+                        }
+                        refs
+                    }
+                };
+                let reply_to = match input.get("reply_to") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .ok_or_else(|| {
+                                RuntimeError::Tool("argument \"reply_to\" must be a string".into())
+                            })?
+                            .to_string(),
+                    ),
+                };
+                let message = store.send_message(crate::AgentMessageDraft {
+                    from_agent: from_agent.to_string(),
+                    to_agent,
+                    kind,
+                    summary,
+                    body,
+                    artifact_refs,
+                    reply_to,
+                })?;
+                let payload = json!({
+                    "status": "sent",
+                    "message": message,
+                });
+                Ok((serde_json::to_string(&payload)?, false))
+            }
+            other => Err(RuntimeError::Tool(format!(
+                "unknown agent_message action {other:?}; expected peers, send, or inbox"
+            ))),
+        }
+    }
+
     /// Verify a pure-Verus crate against a frozen Edelweiss lockfile.
     ///
     /// The path is resolved against the workspace root (or used as-is when
@@ -2003,8 +2546,26 @@ impl<'a> ToolExecutor<'a> {
 
     fn read_handle(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
         let handle = required_str(input, "handle")?;
+        let start_line =
+            optional_u64(input, "start_line")?.map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+        let end_line =
+            optional_u64(input, "end_line")?.map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+        let pattern = optional_str(input, "pattern")?;
+        let max_matches =
+            optional_u64(input, "max_matches")?.map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+        let opts = ReceiptSliceOptions {
+            start_line,
+            end_line,
+            pattern,
+            max_matches,
+        };
         let bytes = self.memory.read_handle(handle)?;
         if let Some(media_type) = detect_image_media_type(&bytes) {
+            if opts.is_selective() {
+                return Err(RuntimeError::Tool(format!(
+                    "cannot apply text slicing parameters to binary image handle {handle} ({media_type}); omit start_line/end_line/pattern/max_matches to inspect images"
+                )));
+            }
             if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
                 return Err(RuntimeError::Tool(format!(
                     "image handle {handle} is {} bytes (max {} bytes)",
@@ -2019,11 +2580,47 @@ impl<'a> ToolExecutor<'a> {
             );
             return Ok((note, false, vec![part]));
         }
-        Ok((
-            truncate_output(String::from_utf8_lossy(&bytes).into_owned()),
-            false,
-            Vec::new(),
-        ))
+        if !opts.is_selective() {
+            return Ok((
+                truncate_output(String::from_utf8_lossy(&bytes).into_owned()),
+                false,
+                Vec::new(),
+            ));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let slice = slice_receipt_text_raw(&text, &opts)?;
+        let range_desc = match (slice.returned_start_line, slice.returned_end_line) {
+            (Some(s), Some(e)) => format!("lines {s}-{e}"),
+            _ => "0 lines".to_string(),
+        };
+        let format_header = |truncated: bool| {
+            let cap_note = if truncated { " (truncated)" } else { "" };
+            if let Some(matched) = slice.matched_lines {
+                format!(
+                    "[handle {handle} · {} bytes · {} lines · matched {matched}, returned {} ({range_desc}){cap_note}]",
+                    slice.total_bytes, slice.total_lines, slice.returned_lines
+                )
+            } else {
+                format!(
+                    "[handle {handle} · {} bytes · {} lines · returned {} ({range_desc}){cap_note}]",
+                    slice.total_bytes, slice.total_lines, slice.returned_lines
+                )
+            }
+        };
+        if slice.text.is_empty() {
+            return Ok((format_header(slice.truncated), false, Vec::new()));
+        }
+        let initial_header = format_header(slice.truncated);
+        let needs_byte_truncation =
+            initial_header.len() + 1 + slice.text.len() > MAX_TOOL_OUTPUT_BYTES;
+        let (header, bounded_text) = if needs_byte_truncation {
+            let header = format_header(true);
+            let body_budget = MAX_TOOL_OUTPUT_BYTES.saturating_sub(header.len() + 1);
+            (header, truncate_output_to(slice.text, body_budget))
+        } else {
+            (initial_header, slice.text)
+        };
+        Ok((format!("{header}\n{bounded_text}"), false, Vec::new()))
     }
 
     fn webfetch(&self, input: &Value) -> Result<(String, bool)> {
@@ -2515,6 +3112,16 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str> {
         .ok_or_else(|| RuntimeError::Tool(format!("missing string argument {key:?}")))
 }
 
+fn optional_str<'v>(input: &'v Value, key: &str) -> Result<Option<&'v str>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| RuntimeError::Tool(format!("argument {key:?} must be a string"))),
+    }
+}
+
 fn optional_u64(input: &Value, key: &str) -> Result<Option<u64>> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -2622,7 +3229,13 @@ pub fn run_dispatch_subprocess_cancellable(
 
 /// Live events share stderr so stdout remains one final JSON document.
 /// Keep diagnostics bounded even if a child never writes a newline.
-fn drain_events(mut input: impl Read, monitor: DispatchMonitor, id: String) -> Vec<u8> {
+fn drain_events(
+    mut input: impl Read,
+    monitor: DispatchMonitor,
+    id: String,
+    started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+) -> Vec<u8> {
     const CAP: usize = MAX_TOOL_OUTPUT_BYTES + 1024;
     let mut diagnostics = Vec::new();
     let mut line = Vec::new();
@@ -2631,6 +3244,7 @@ fn drain_events(mut input: impl Read, monitor: DispatchMonitor, id: String) -> V
         if n == 0 {
             break;
         }
+        last_activity_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
         for part in chunk[..n].split_inclusive(|b| *b == b'\n') {
             line.extend_from_slice(&part[..part.len().min(CAP - line.len())]);
             if !part.ends_with(b"\n") {
@@ -2657,6 +3271,10 @@ fn drain_events(mut input: impl Read, monitor: DispatchMonitor, id: String) -> V
                     tool,
                     summary,
                     is_error,
+                }),
+                Some(DispatchEvent::Waiting { reason, .. }) => monitor(DispatchEvent::Waiting {
+                    id: id.clone(),
+                    reason,
                 }),
                 _ => {
                     diagnostics.extend_from_slice(&line[..line.len().min(CAP - diagnostics.len())])
@@ -2706,6 +3324,29 @@ pub fn run_session_dispatch(
     timeout_ms: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<InProcessDispatchResult> {
+    run_session_dispatch_with_watchdog(
+        workspace,
+        config,
+        lineage,
+        target,
+        delegated_task,
+        timeout_ms,
+        cancel,
+        quiet_watchdog_threshold(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_dispatch_with_watchdog(
+    workspace: &Path,
+    config: &DispatchConfig,
+    lineage: &SessionLineageRecord,
+    target: &DispatchTarget,
+    delegated_task: &str,
+    timeout_ms: u64,
+    cancel: Option<&AtomicBool>,
+    watchdog_threshold: Duration,
+) -> Result<InProcessDispatchResult> {
     let role = lineage
         .role
         .as_deref()
@@ -2724,12 +3365,17 @@ pub fn run_session_dispatch(
             is_error: true,
         });
     }
-    let live =
-        config.monitor.is_some() && matches!(target.harness.as_str(), "morpheus" | "builtin");
+    let builtin = matches!(target.harness.as_str(), "morpheus" | "builtin");
+    let live = config.monitor.is_some() && config.steers.is_some() && builtin;
     let args = dispatch_args(workspace, config, role, target, delegated_task, lineage)?;
     let mut command = Command::new(&exe);
     if config.monitor.is_some() {
-        command.env("MORPHEUS_LIVE_CHILD", "1");
+        // Headless built-ins read the file mailbox themselves. Only create
+        // the live stdin bridge for callers with a TUI steering map.
+        command.env(
+            "MORPHEUS_LIVE_CHILD",
+            if builtin && !live { "events" } else { "1" },
+        );
     }
     command
         .args(&args)
@@ -2748,12 +3394,17 @@ pub fn run_session_dispatch(
         .stderr
         .take()
         .ok_or_else(|| RuntimeError::Tool("dispatch stderr unavailable".into()))?;
-    let stdout_reader = std::thread::spawn(move || drain(stdout));
+    let started = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let stdout_activity = Arc::clone(&last_activity_ms);
+    let stdout_reader =
+        std::thread::spawn(move || drain_with_activity(stdout, started, stdout_activity));
     let monitor = config.monitor.clone();
     let step = id.to_owned();
+    let stderr_activity = Arc::clone(&last_activity_ms);
     let stderr_reader = std::thread::spawn(move || match monitor {
-        Some(sink) => drain_events(stderr, sink, step),
-        None => drain(stderr),
+        Some(sink) => drain_events(stderr, sink, step, started, stderr_activity),
+        None => drain_with_activity(stderr, started, stderr_activity),
     });
     // Isolate pipe backpressure from cancellation and deadline polling.
     let steer_tx = child.stdin.take().map(|mut pipe| {
@@ -2772,11 +3423,16 @@ pub fn run_session_dispatch(
     // `timeout_ms == 0` means "run until it finishes" (the plan default):
     // the operator can still cancel, but there is no forced break on a clock.
     let deadline = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
+    let watchdog_threshold_ms = (watchdog_threshold.as_millis() as u64).max(MIN_QUIET_WATCHDOG_MS);
+    let mut last_seen_activity_ms = 0u64;
+    let mut next_quiet_alert_ms = watchdog_threshold_ms;
+    let mut quiet_alerts_emitted = 0u32;
     let mut timed_out = false;
     let mut cancelled = false;
     // An unbounded child is polled less aggressively: cancellation is still
     // checked within 50 ms, without waking 100 times a second for hours.
-    let poll_cap = if timeout_ms == 0 { 50 } else { 10 };
+    let base_poll_cap = if timeout_ms == 0 { 50 } else { 10 };
+    let poll_cap = base_poll_cap.min((watchdog_threshold_ms / 2).max(10));
     let mut poll_ms = if timeout_ms == 0 { 5 } else { 1 };
     let status = loop {
         match child.try_wait() {
@@ -2798,6 +3454,31 @@ pub fn run_session_dispatch(
                     if !pending.is_empty() {
                         let _ = tx.send(pending);
                     }
+                }
+                // Quiet-child watchdog: distinguish a quiet alive child from a
+                // dead transport by emitting backed-off `Waiting` heartbeats
+                // without ever killing the child.
+                let activity_ms = last_activity_ms.load(Ordering::Relaxed);
+                if activity_ms != last_seen_activity_ms {
+                    last_seen_activity_ms = activity_ms;
+                    next_quiet_alert_ms = watchdog_threshold_ms;
+                    quiet_alerts_emitted = 0;
+                }
+                let quiet_ms = (started.elapsed().as_millis() as u64).saturating_sub(activity_ms);
+                if quiet_ms >= next_quiet_alert_ms {
+                    let reason = format!(
+                        "no output for {} (child process still alive)",
+                        format_quiet_duration(Duration::from_millis(quiet_ms))
+                    );
+                    config.emit(DispatchEvent::Waiting {
+                        id: id.to_string(),
+                        reason,
+                    });
+                    quiet_alerts_emitted = quiet_alerts_emitted.saturating_add(1);
+                    let step = watchdog_threshold_ms
+                        .saturating_mul(1u64 << quiet_alerts_emitted.min(5))
+                        .min(300_000.max(watchdog_threshold_ms));
+                    next_quiet_alert_ms = quiet_ms.saturating_add(step);
                 }
                 std::thread::sleep(Duration::from_millis(poll_ms));
                 poll_ms = (poll_ms * 2).min(poll_cap);
@@ -3011,11 +3692,34 @@ fn drain(mut handle: impl Read) -> Vec<u8> {
     bytes
 }
 
-pub(crate) fn truncate_output(text: String) -> String {
-    if text.len() <= MAX_TOOL_OUTPUT_BYTES {
+fn drain_with_activity(
+    mut handle: impl Read,
+    started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+) -> Vec<u8> {
+    const CAP: usize = MAX_TOOL_OUTPUT_BYTES + 1024;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match handle.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                last_activity_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                if bytes.len() < CAP {
+                    let take = (CAP - bytes.len()).min(n);
+                    bytes.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    bytes
+}
+
+pub(crate) fn truncate_output_to(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
         return text;
     }
-    let mut boundary = MAX_TOOL_OUTPUT_BYTES;
+    let mut boundary = max_bytes;
     while boundary > 0 && !text.is_char_boundary(boundary) {
         boundary -= 1;
     }
@@ -3024,6 +3728,10 @@ pub(crate) fn truncate_output(text: String) -> String {
         &text[..boundary],
         text.len() - boundary
     )
+}
+
+pub(crate) fn truncate_output(text: String) -> String {
+    truncate_output_to(text, MAX_TOOL_OUTPUT_BYTES)
 }
 
 fn normalize_lexically(path: &Path) -> PathBuf {
@@ -3695,6 +4403,83 @@ mod tests {
     }
 
     #[test]
+    fn load_skill_runs_compiled_dag_in_process_and_enforces_bash_grant() {
+        let root = crate::test_support::temp_dir("tools-compiled-skill");
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let skill_dir = workspace.join(".agents/skills/inproc-demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            skill_dir.join("skill.dag.json"),
+            r#"{
+                "version": 1,
+                "name": "inproc-demo",
+                "description": "In-process compiled skill",
+                "nodes": [
+                    { "id": "echo", "kind": "exec", "argv": ["printf", "hi-%s", "{{inputs.who}}"] },
+                    {
+                        "id": "fix",
+                        "kind": "llm",
+                        "role": "implementer",
+                        "task": "Fix it",
+                        "depends_on": ["echo"],
+                        "when": { "op": "exit_code_ne", "step": "echo", "code": 0 }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let memory = MemoryStore::open(&workspace).unwrap();
+        let registry = SkillRegistry::discover(Some(&workspace), Some(&home));
+
+        // Read-only grant (`skills` only, no `terminal`) must refuse running Exec nodes.
+        let ro_tools = active_tools(
+            grant(
+                crate::profiles::toolset_mask(&["skills".into()]).unwrap(),
+                10,
+            ),
+            axes(FreehandMode::Off, 0, ReceiptsMode::Full),
+        );
+        let ro_exec =
+            ToolExecutor::new(&workspace, &memory, ro_tools).with_skills(registry.clone());
+        let refused = ro_exec.execute(&ToolCall::new(
+            "r1",
+            "load_skill",
+            json!({"name": "inproc-demo", "run": true, "args": {"who": "world"}}),
+        ));
+        assert!(refused.is_error);
+        assert!(refused.content.contains("does not include bash"));
+
+        // Grant with `skills` + `terminal` executes deterministically in-process with 0 LLM calls.
+        let rw_tools = active_tools(
+            grant(
+                crate::profiles::toolset_mask(&["skills".into(), "terminal".into()]).unwrap(),
+                10,
+            ),
+            axes(FreehandMode::Off, 0, ReceiptsMode::Full),
+        );
+        let rw_exec = ToolExecutor::new(&workspace, &memory, rw_tools).with_skills(registry);
+        let call = ToolCall::new(
+            "r2",
+            "load_skill",
+            json!({"name": "inproc-demo", "run": true, "args": {"who": "world"}}),
+        );
+        assert!(!rw_exec.is_parallel_safe(&call));
+        let ok = rw_exec.execute(&call);
+        assert!(!ok.is_error, "{}", ok.content);
+        assert!(
+            ok.content.contains("exec:1 verify:0 llm:0 omitted_llm:1"),
+            "{}",
+            ok.content
+        );
+        assert!(ok.content.contains("hi-world"), "{}", ok.content);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn skills_are_discovered_only_when_a_turn_reads_one() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -3747,6 +4532,7 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
     #[test]
     fn dispatch_tool_ships_only_with_the_dispatch_toolset() {
         let dispatch = toolset_mask(&["dispatch".into()]).unwrap();
@@ -4546,6 +5332,239 @@ echo '{"status":"ok","output":"steered"}'
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn read_handle_supports_selective_line_ranges_pattern_matching_and_rejects_invalid_inputs() {
+        let dir = crate::test_support::temp_dir("tools-read-handle-slice");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let body = (1..=10)
+            .map(|n| {
+                if n % 2 == 0 {
+                    format!("line-{n:02}: needle match")
+                } else {
+                    format!("line-{n:02}: ordinary text")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text_handle = memory.put_receipt(body.as_bytes()).unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png";
+        let image_handle = memory.put_receipt(png_bytes).unwrap();
+
+        let tools = active_tools(
+            grant(0b11, 10),
+            axes(FreehandMode::Off, 0b11, ReceiptsMode::Handle),
+        );
+        let executor = ToolExecutor::new(&dir, &memory, tools);
+
+        // 1) Bare call remains identical for text and image handles.
+        let bare_text = executor.execute(&ToolCall::new(
+            "c_bare",
+            "read_handle",
+            json!({"handle": text_handle.handle}),
+        ));
+        assert!(!bare_text.is_error, "{}", bare_text.content);
+        assert_eq!(bare_text.content, body);
+
+        let bare_img = executor.execute(&ToolCall::new(
+            "c_img",
+            "read_handle",
+            json!({"handle": image_handle.handle}),
+        ));
+        assert!(!bare_img.is_error, "{}", bare_img.content);
+        assert_eq!(bare_img.images.len(), 1);
+
+        // 2) Inclusive 1-based line-range slicing.
+        let ranged = executor.execute(&ToolCall::new(
+            "c_range",
+            "read_handle",
+            json!({"handle": text_handle.handle, "start_line": 3, "end_line": 5}),
+        ));
+        assert!(!ranged.is_error, "{}", ranged.content);
+        assert!(ranged.content.contains("lines 3-5"), "{}", ranged.content);
+        assert!(ranged.content.contains("line-03: ordinary text"));
+        assert!(ranged.content.contains("line-04: needle match"));
+        assert!(ranged.content.contains("line-05: ordinary text"));
+        assert!(!ranged.content.contains("line-02:"));
+        assert!(!ranged.content.contains("line-06:"));
+
+        // 3) Pattern + max_matches filtering inside a window.
+        let matched = executor.execute(&ToolCall::new(
+            "c_pat",
+            "read_handle",
+            json!({
+                "handle": text_handle.handle,
+                "start_line": 2,
+                "end_line": 10,
+                "pattern": "needle",
+                "max_matches": 2
+            }),
+        ));
+        assert!(!matched.is_error, "{}", matched.content);
+        assert!(
+            matched.content.contains("matched 5, returned 2"),
+            "{}",
+            matched.content
+        );
+        assert!(matched.content.contains("2: line-02: needle match"));
+        assert!(matched.content.contains("4: line-04: needle match"));
+        assert!(!matched.content.contains("6: line-06: needle match"));
+
+        // 4) Invalid ranges and empty pattern are rejected.
+        for (id, args, expected_err) in [
+            (
+                "c_zero_start",
+                json!({"handle": text_handle.handle, "start_line": 0}),
+                "start_line",
+            ),
+            (
+                "c_inverted",
+                json!({"handle": text_handle.handle, "start_line": 5, "end_line": 3}),
+                "end_line",
+            ),
+            (
+                "c_empty_pat",
+                json!({"handle": text_handle.handle, "pattern": ""}),
+                "pattern",
+            ),
+        ] {
+            let err = executor.execute(&ToolCall::new(id, "read_handle", args));
+            assert!(err.is_error, "{id} should fail: {}", err.content);
+            assert!(
+                err.content.contains(expected_err),
+                "{id} error should mention {expected_err}: {}",
+                err.content
+            );
+        }
+
+        // 5) Text slicing parameters on a binary image handle are rejected clearly.
+        let img_slice = executor.execute(&ToolCall::new(
+            "c_img_slice",
+            "read_handle",
+            json!({"handle": image_handle.handle, "start_line": 1, "end_line": 5}),
+        ));
+        assert!(img_slice.is_error);
+        assert!(
+            img_slice.content.contains("binary image handle"),
+            "{}",
+            img_slice.content
+        );
+        assert!(img_slice.images.is_empty());
+
+        // 6) Direct helper metadata & clamping checks.
+        let direct = slice_receipt_text(
+            &body,
+            &ReceiptSliceOptions {
+                start_line: None,
+                end_line: None,
+                pattern: Some("needle"),
+                max_matches: Some(999),
+            },
+        )
+        .unwrap();
+        assert_eq!(direct.total_lines, 10);
+        assert_eq!(direct.total_bytes, body.len());
+        assert_eq!(direct.matched_lines, Some(5));
+        assert_eq!(direct.returned_lines, 5);
+        assert_eq!(direct.returned_start_line, Some(2));
+        assert_eq!(direct.returned_end_line, Some(10));
+        assert_eq!(direct.max_matches, Some(MAX_RECEIPT_SLICE_MATCHES));
+        assert!(!direct.truncated);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_handle_large_slice_truncates_once_and_reports_true_omitted_bytes() {
+        let dir = crate::test_support::temp_dir("tools-read-handle-large-slice");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let line = "a".repeat(4_000);
+        let body = vec![line.as_str(); 100].join("\n");
+        assert!(body.len() > 390 * 1024);
+        let handle = memory.put_receipt(body.as_bytes()).unwrap();
+
+        let tools = active_tools(
+            grant(0b11, 10),
+            axes(FreehandMode::Off, 0b11, ReceiptsMode::Handle),
+        );
+        let executor = ToolExecutor::new(&dir, &memory, tools);
+
+        let parse_truncated_bytes = |content: &str| -> (usize, usize) {
+            let markers: Vec<_> = content.match_indices("\n[truncated ").collect();
+            assert_eq!(
+                markers.len(),
+                1,
+                "expected exactly one truncation marker, found {}: tail={:?}",
+                markers.len(),
+                &content[content.len().saturating_sub(200)..]
+            );
+            let marker_pos = markers[0].0;
+            let suffix = &content[marker_pos..];
+            let inner = suffix
+                .strip_prefix("\n[truncated ")
+                .and_then(|s| s.strip_suffix(" bytes]"))
+                .unwrap_or_else(|| panic!("unexpected truncation footer: {suffix:?}"));
+            let omitted: usize = inner
+                .parse()
+                .unwrap_or_else(|e| panic!("failed to parse omitted bytes from {inner:?}: {e}"));
+            (marker_pos, omitted)
+        };
+
+        // 1) Non-pattern line range > MAX_TOOL_OUTPUT_BYTES.
+        let ranged = executor.execute(&ToolCall::new(
+            "c_large_range",
+            "read_handle",
+            json!({"handle": handle.handle, "start_line": 1, "end_line": 100}),
+        ));
+        assert!(!ranged.is_error, "{}", ranged.content);
+        let ranged_header = ranged.content.lines().next().unwrap();
+        assert!(
+            ranged_header.contains("(truncated)"),
+            "non-pattern header must include (truncated): {ranged_header}"
+        );
+        let (ranged_prefix_len, ranged_omitted) = parse_truncated_bytes(&ranged.content);
+        assert!(
+            ranged_prefix_len <= MAX_TOOL_OUTPUT_BYTES,
+            "content before footer ({ranged_prefix_len}) exceeded MAX_TOOL_OUTPUT_BYTES ({MAX_TOOL_OUTPUT_BYTES})"
+        );
+        let expected_ranged_omitted = body.len() - (ranged_prefix_len - ranged_header.len() - 1);
+        assert_eq!(ranged_omitted, expected_ranged_omitted);
+        assert!(
+            ranged_omitted > 130 * 1024,
+            "expected >130 KiB omitted, got {ranged_omitted}"
+        );
+
+        // 2) Pattern match > MAX_TOOL_OUTPUT_BYTES.
+        let patterned = executor.execute(&ToolCall::new(
+            "c_large_pat",
+            "read_handle",
+            json!({"handle": handle.handle, "pattern": "a", "max_matches": 100}),
+        ));
+        assert!(!patterned.is_error, "{}", patterned.content);
+        let pat_header = patterned.content.lines().next().unwrap();
+        assert!(
+            pat_header.contains("(truncated)"),
+            "pattern header must include (truncated): {pat_header}"
+        );
+        let (pat_prefix_len, pat_omitted) = parse_truncated_bytes(&patterned.content);
+        assert!(
+            pat_prefix_len <= MAX_TOOL_OUTPUT_BYTES,
+            "content before footer ({pat_prefix_len}) exceeded MAX_TOOL_OUTPUT_BYTES ({MAX_TOOL_OUTPUT_BYTES})"
+        );
+        let expected_pat_untruncated_len: usize = (1..=100)
+            .map(|n| format!("{n}: {line}").len())
+            .sum::<usize>()
+            + 99;
+        let expected_pat_omitted =
+            expected_pat_untruncated_len - (pat_prefix_len - pat_header.len() - 1);
+        assert_eq!(pat_omitted, expected_pat_omitted);
+        assert!(
+            pat_omitted > 130 * 1024,
+            "expected >130 KiB omitted, got {pat_omitted}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn dangling_symlink_cannot_write_outside_the_workspace() {
@@ -5041,6 +6060,116 @@ echo '{"status":"ok","output":"steered"}'
             "cancelled dispatch left an orphan: {:?}",
             marker_pids(&marker)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_watchdog_threshold_clamps_minimum_and_defaults_to_30s() {
+        assert_eq!(
+            quiet_watchdog_threshold_from(None),
+            Duration::from_millis(DEFAULT_QUIET_WATCHDOG_MS)
+        );
+        assert_eq!(
+            quiet_watchdog_threshold_from(Some("10")),
+            Duration::from_millis(MIN_QUIET_WATCHDOG_MS)
+        );
+        assert_eq!(
+            quiet_watchdog_threshold_from(Some("250")),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            quiet_watchdog_threshold_from(Some("not-a-number")),
+            Duration::from_millis(DEFAULT_QUIET_WATCHDOG_MS)
+        );
+    }
+
+    #[test]
+    fn quiet_alive_child_emits_waiting_and_completes_without_being_killed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("quiet-watchdog");
+        let script = dir.join("quiet-child");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nsleep 0.25\nprintf '%s\\n' '{\"status\":\"ok\",\"output\":\"quietly done\"}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let events: Arc<Mutex<Vec<DispatchEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let config = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "reasonix".into(),
+                model: "test".into(),
+                provider: None,
+            }),
+            binary: Some(script),
+            monitor: Some(Arc::new(move |event| {
+                sink_events.lock().unwrap().push(event);
+            })),
+            ..DispatchConfig::default()
+        };
+        let target = config.implementer.clone().unwrap();
+        let lineage =
+            SessionLineageRecord::delegated("main", None, "implementer", Some("s1"), None);
+        let result = run_session_dispatch_with_watchdog(
+            &dir,
+            &config,
+            &lineage,
+            &target,
+            "quiet task",
+            0,
+            None,
+            Duration::from_millis(60),
+        )
+        .unwrap();
+        assert_eq!(result.status, "ok");
+        assert!(!result.is_error);
+        assert!(result.output.contains("quietly done"), "{}", result.output);
+
+        let recorded = events.lock().unwrap();
+        let waiting: Vec<&str> = recorded
+            .iter()
+            .filter_map(|ev| match ev {
+                DispatchEvent::Waiting { id, reason } if id == "s1" => Some(reason.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !waiting.is_empty(),
+            "expected at least one Waiting event, got: {recorded:?}"
+        );
+        assert!(
+            waiting[0].contains("still alive"),
+            "Waiting reason should state child is still alive: {}",
+            waiting[0]
+        );
+        // Backoff must keep event volume small (never flooding dozens of events in 250ms).
+        assert!(
+            waiting.len() <= 3,
+            "expected backed-off Waiting events, got {}: {waiting:?}",
+            waiting.len()
+        );
+        // AgentEvent::from_dispatch lifts Waiting cleanly.
+        let lifted = AgentEvent::from_dispatch(
+            Some("run-1".into()),
+            Some("s1".into()),
+            1,
+            &DispatchEvent::Waiting {
+                id: "s1".into(),
+                reason: waiting[0].to_string(),
+            },
+        );
+        assert_eq!(
+            lifted.kind,
+            AgentEventKind::Waiting {
+                reason: waiting[0].to_string()
+            }
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

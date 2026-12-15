@@ -25,37 +25,53 @@ pub const HANDOFF_MAX_MESSAGE_CHARS: usize = 8_000;
 pub struct HandoffMessage {
     pub role: String,
     pub text: String,
+    /// Number of characters elided when an oversized message was head/tail
+    /// clamped. Omitted from wire JSON when zero to preserve packet hashes.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub truncated_chars: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 impl HandoffMessage {
     pub fn new(role: impl Into<String>, text: impl Into<String>) -> Self {
         let text = text.into();
         let text = text.trim().to_string();
+        let (clamped, truncated_chars) = clamp_handoff_text(text, HANDOFF_MAX_MESSAGE_CHARS);
         Self {
             role: role.into().trim().to_ascii_lowercase(),
-            text: clamp_handoff_text(text, HANDOFF_MAX_MESSAGE_CHARS),
+            text: clamped,
+            truncated_chars,
         }
     }
 }
 
 /// Keep the head and tail of an oversized message so both the original request
-/// and the latest instruction survive.
-fn clamp_handoff_text(text: String, max_chars: usize) -> String {
+/// and the latest instruction survive. Returns `(clamped_text, elided_original_chars)`.
+fn clamp_handoff_text(text: String, max_chars: usize) -> (String, usize) {
     let char_count = text.chars().count();
     if char_count <= max_chars {
-        return text;
+        return (text, 0);
     }
     let marker = "\n…\n";
     let marker_len = marker.chars().count();
     if max_chars <= marker_len + 4 {
-        return text.chars().take(max_chars).collect();
+        let kept: String = text.chars().take(max_chars).collect();
+        let kept_len = kept.chars().count();
+        return (kept, char_count.saturating_sub(kept_len));
     }
     let budget = max_chars - marker_len;
     let head_len = budget / 3;
     let tail_len = budget - head_len;
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(char_count - tail_len).collect();
-    format!("{}{marker}{}", head.trim_end(), tail.trim_start())
+    let head_raw: String = text.chars().take(head_len).collect();
+    let tail_raw: String = text.chars().skip(char_count - tail_len).collect();
+    let head = head_raw.trim_end();
+    let tail = tail_raw.trim_start();
+    let kept_original_chars = head.chars().count().saturating_add(tail.chars().count());
+    let elided = char_count.saturating_sub(kept_original_chars);
+    (format!("{head}{marker}{tail}"), elided)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -389,6 +405,204 @@ impl HandoffPacket {
         }
         Ok(())
     }
+
+    /// Compute a transparent audit of what travels on the wire, what is folded
+    /// behind a handle, what was clamped, and what does not transfer across
+    /// harness boundaries.
+    pub fn audit(&self, source_path: Option<&str>) -> HandoffAudit {
+        let wire_block = self.render_prompt_block(source_path);
+        let reference_doc = self.render_reference_document();
+        let wire_chars = wire_block.chars().count();
+        let wire_tokens_est = estimate_handoff_tokens(wire_block.len());
+        let reference_chars = reference_doc.chars().count();
+        let reference_tokens_est = estimate_handoff_tokens(reference_doc.len());
+
+        let folded_bytes: usize = self
+            .earlier_messages
+            .iter()
+            .fold(0usize, |acc, m| acc.saturating_add(m.text.len()));
+        let folded_chars: usize = self
+            .earlier_messages
+            .iter()
+            .fold(0usize, |acc, m| acc.saturating_add(m.text.chars().count()));
+        let folded_tokens_est = estimate_handoff_tokens(folded_bytes);
+
+        let mut truncated_messages = 0usize;
+        let mut truncated_chars = 0usize;
+        for m in self
+            .recent_messages
+            .iter()
+            .chain(self.earlier_messages.iter())
+        {
+            if m.truncated_chars > 0 {
+                truncated_messages = truncated_messages.saturating_add(1);
+                truncated_chars = truncated_chars.saturating_add(m.truncated_chars);
+            }
+        }
+
+        let mut not_transferred = vec![
+            "provider prompt cache (cold on target harness)".to_string(),
+            "raw tool-call payloads & intermediate stdout (only conversation text + persisted handles cross)".to_string(),
+            "hidden model reasoning / thinking blocks".to_string(),
+        ];
+        if truncated_messages > 0 {
+            not_transferred.push(format!(
+                "middle of {truncated_messages} oversized message(s) ({truncated_chars} chars elided; head+tail kept)"
+            ));
+        }
+        if !self.earlier_messages.is_empty() && self.packet_receipt.is_none() {
+            not_transferred.push(format!(
+                "{} older turn(s) (no persisted receipt handle attached)",
+                self.earlier_messages.len()
+            ));
+        }
+
+        HandoffAudit {
+            packet_sha256: self.packet_sha256.clone(),
+            source_harness: self.source_harness.clone(),
+            target_harness: self.target_harness.clone(),
+            wire_chars,
+            wire_tokens_est,
+            reference_chars,
+            reference_tokens_est,
+            verbatim_messages: self.recent_messages.len(),
+            folded_messages: self.earlier_messages.len(),
+            folded_chars,
+            folded_tokens_est,
+            truncated_messages,
+            truncated_chars,
+            handle_count: self.memory_and_artifact_handles.len(),
+            has_packet_receipt: self.packet_receipt.is_some(),
+            packet_receipt: self.packet_receipt.clone(),
+            latest_mark_state: self.latest_mark_state.clone(),
+            not_transferred,
+        }
+    }
+}
+
+/// Transparent breakdown of what a [`HandoffPacket`] carries vs. what does not
+/// cross a harness boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffAudit {
+    pub packet_sha256: String,
+    pub source_harness: String,
+    pub target_harness: String,
+    pub wire_chars: usize,
+    pub wire_tokens_est: u64,
+    pub reference_chars: usize,
+    pub reference_tokens_est: u64,
+    pub verbatim_messages: usize,
+    pub folded_messages: usize,
+    pub folded_chars: usize,
+    pub folded_tokens_est: u64,
+    pub truncated_messages: usize,
+    pub truncated_chars: usize,
+    pub handle_count: usize,
+    pub has_packet_receipt: bool,
+    pub packet_receipt: Option<String>,
+    pub latest_mark_state: String,
+    pub not_transferred: Vec<String>,
+}
+
+impl HandoffAudit {
+    /// Short, scannable receipt embedded in `/swap` and model-switch cards.
+    pub fn compact_receipt(&self) -> String {
+        let short_sha: String = self.packet_sha256.chars().take(8).collect();
+        let mut lines = vec![
+            format!(
+                "carried {} verbatim msgs (~{} tok on wire) · {} handles · mark {} · sha256:{short_sha}",
+                self.verbatim_messages,
+                self.wire_tokens_est,
+                self.handle_count,
+                self.latest_mark_state,
+            ),
+        ];
+        if self.folded_messages > 0 {
+            let backing = if self.has_packet_receipt {
+                "recoverable by handle"
+            } else {
+                "not persisted"
+            };
+            lines.push(format!(
+                "folded  {} older msgs (~{} tok, {backing})",
+                self.folded_messages, self.folded_tokens_est
+            ));
+        }
+        if self.truncated_messages > 0 {
+            lines.push(format!(
+                "clamped {} oversized msg(s) ({} chars elided, head+tail kept)",
+                self.truncated_messages, self.truncated_chars
+            ));
+        }
+        lines.push(
+            "dropped prompt cache, raw tool traces, hidden thinking (/handoff to inspect)"
+                .to_string(),
+        );
+        lines.join("\n")
+    }
+
+    /// Full transparency report rendered by `/handoff`.
+    pub fn detailed_report(&self, delivered: bool) -> String {
+        let short_sha: String = self.packet_sha256.chars().take(12).collect();
+        let status = if delivered {
+            "delivered to target harness"
+        } else {
+            "queued for next turn"
+        };
+        let mut lines = vec![
+            format!(
+                "route   {} -> {} ({status})",
+                self.source_harness, self.target_harness
+            ),
+            format!(
+                "packet  sha256:{short_sha} · mark {} · {} handles",
+                self.latest_mark_state, self.handle_count
+            ),
+            format!(
+                "wire    {} verbatim msgs · {} chars · ~{} tok (sent with next prompt)",
+                self.verbatim_messages, self.wire_chars, self.wire_tokens_est
+            ),
+        ];
+        if self.folded_messages > 0 {
+            let receipt = self
+                .packet_receipt
+                .as_deref()
+                .unwrap_or("none (not persisted)");
+            lines.push(format!(
+                "folded  {} older msgs · {} chars · ~{} tok · receipt {receipt}",
+                self.folded_messages, self.folded_chars, self.folded_tokens_est
+            ));
+        } else {
+            lines.push(
+                "folded  0 older msgs (entire conversation fits the wire budget)".to_string(),
+            );
+        }
+        if self.truncated_messages > 0 {
+            lines.push(format!(
+                "clamped {} oversized msg(s) · {} chars elided (head+tail preserved)",
+                self.truncated_messages, self.truncated_chars
+            ));
+        }
+        lines.push(format!(
+            "ref doc {} chars · ~{} tok",
+            self.reference_chars, self.reference_tokens_est
+        ));
+        lines.push(String::new());
+        lines.push("not transferred across harnesses:".to_string());
+        for item in &self.not_transferred {
+            lines.push(format!("  - {item}"));
+        }
+        lines.push(String::new());
+        lines.push("run `/handoff raw` to inspect the exact wire payload.".to_string());
+        lines.join("\n")
+    }
+}
+
+fn estimate_handoff_tokens(bytes: usize) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    ((bytes as u64).saturating_add(3)) / 4
 }
 
 #[cfg(test)]
@@ -462,9 +676,9 @@ mod tests {
             .verify()
             .expect("receipt handle is covered by the seal");
         let block = packet.render_prompt_block(None);
-        assert!(
-            block.contains("packet reference: sha256:feed (retrieve via `morpheus handles get sha256:feed`)")
-        );
+        assert!(block.contains(
+            "packet reference: sha256:feed (retrieve via `morpheus handles get sha256:feed`)"
+        ));
         assert!(!block.contains("read_handle"));
         assert!(!block.contains("the reference document was not persisted"));
 
@@ -513,7 +727,9 @@ mod tests {
         let artifact_hex = "b".repeat(64);
         let artifact_handle = format!("sha256:{artifact_hex}");
 
-        for target in ["opencode", "agy", "claude", "codex", "pi", "reasonix", "custom"] {
+        for target in [
+            "opencode", "agy", "claude", "codex", "pi", "reasonix", "custom",
+        ] {
             let mut packet = HandoffPacket::new(
                 "Keep external handoffs self-sufficient.",
                 vec![artifact_handle.clone()],
@@ -531,15 +747,11 @@ mod tests {
                 "{target} must never receive read_handle:\n{block}"
             );
             assert!(
-                block.contains(&format!(
-                    "/tmp/morpheus-state/handles/{receipt_hex}.blob"
-                )),
+                block.contains(&format!("/tmp/morpheus-state/handles/{receipt_hex}.blob")),
                 "{target} missing receipt blob path:\n{block}"
             );
             assert!(
-                block.contains(&format!(
-                    "/tmp/morpheus-state/handles/{artifact_hex}.blob"
-                )),
+                block.contains(&format!("/tmp/morpheus-state/handles/{artifact_hex}.blob")),
                 "{target} missing artifact blob path:\n{block}"
             );
             assert!(
@@ -570,13 +782,8 @@ mod tests {
 
     #[test]
     fn handles_dir_guards_and_backward_compat_serialization() {
-        let mut packet = HandoffPacket::new(
-            "intent",
-            Vec::new(),
-            MarkState::Pending,
-            "pi",
-            "claude",
-        );
+        let mut packet =
+            HandoffPacket::new("intent", Vec::new(), MarkState::Pending, "pi", "claude");
         let json = packet.to_json().unwrap();
         assert!(
             !json.contains("handles_dir"),
@@ -593,7 +800,10 @@ mod tests {
         packet.verify().unwrap();
         assert_eq!(
             packet.receipt_blob_path(&valid_handle),
-            Some(PathBuf::from(format!("/var/tmp/handles/{}.blob", "c".repeat(64))))
+            Some(PathBuf::from(format!(
+                "/var/tmp/handles/{}.blob",
+                "c".repeat(64)
+            )))
         );
         assert!(packet.receipt_blob_path("sha256:short").is_none());
         assert!(packet.receipt_blob_path("not-a-handle").is_none());
@@ -659,5 +869,108 @@ mod tests {
         packet.verbatim_user_intent_and_rules = "quietly rewritten intent".into();
         let err = packet.verify().unwrap_err();
         assert!(matches!(err, RuntimeError::Integrity(_)));
+    }
+
+    #[test]
+    fn audit_reports_carried_folded_clamped_and_dropped_honestly() {
+        let oversized = HandoffMessage::new("user", "a".repeat(HANDOFF_MAX_MESSAGE_CHARS + 500));
+        assert!(oversized.truncated_chars > 0);
+        let normal = HandoffMessage::new("assistant", "ok");
+        assert_eq!(normal.truncated_chars, 0);
+        // Untruncated messages omit `truncated_chars` from JSON for wire compatibility.
+        let normal_json = serde_json::to_string(&normal).unwrap();
+        assert!(!normal_json.contains("truncated_chars"));
+
+        let mut messages: Vec<HandoffMessage> = (0..5)
+            .map(|i| HandoffMessage::new("user", format!("turn {i} {}", "x".repeat(7_000))))
+            .collect();
+        messages.push(oversized);
+
+        let mut packet = HandoffPacket::new(
+            "intent",
+            vec!["sha256:abc".into()],
+            MarkState::Pending,
+            "claude",
+            "codex",
+        )
+        .with_conversation(messages);
+        packet.set_packet_receipt("sha256:def");
+
+        let audit = packet.audit(None);
+        assert_eq!(audit.source_harness, "claude");
+        assert_eq!(audit.target_harness, "codex");
+        assert!(audit.wire_tokens_est > 0);
+        assert!(audit.folded_messages > 0);
+        assert!(audit.folded_tokens_est > 0);
+        assert_eq!(audit.truncated_messages, 1);
+        assert!(audit.truncated_chars > 0);
+        assert!(audit.has_packet_receipt);
+        assert!(audit
+            .not_transferred
+            .iter()
+            .any(|s| s.contains("prompt cache")));
+        assert!(audit
+            .not_transferred
+            .iter()
+            .any(|s| s.contains("oversized message")));
+
+        let compact = audit.compact_receipt();
+        assert!(compact.contains("carried "));
+        assert!(compact.contains("folded "));
+        assert!(compact.contains("clamped "));
+        assert!(compact.contains("dropped "));
+
+        let detailed = audit.detailed_report(false);
+        assert!(detailed.contains("claude -> codex (queued for next turn)"));
+        assert!(detailed.contains("/handoff raw"));
+    }
+
+    #[test]
+    fn inv_hr_2_and_hr_4_exact_elided_char_count_and_utf8_hash_truncation() {
+        // Exact boundary: HANDOFF_MAX_MESSAGE_CHARS is not clamped.
+        let exact = HandoffMessage::new("user", "a".repeat(HANDOFF_MAX_MESSAGE_CHARS));
+        assert_eq!(exact.truncated_chars, 0);
+        assert!(!serde_json::to_string(&exact)
+            .unwrap()
+            .contains("truncated_chars"));
+
+        // Over by 1 char: the 3-char "\n…\n" marker displaces 3 more original chars -> 4 elided total.
+        let over_by_one = HandoffMessage::new("user", "a".repeat(HANDOFF_MAX_MESSAGE_CHARS + 1));
+        assert_eq!(
+            over_by_one.truncated_chars, 4,
+            "elided count must exclude the 3-char ellipsis marker"
+        );
+        let over_json = serde_json::to_string(&over_by_one).unwrap();
+        assert!(over_json.contains("\"truncated_chars\":4"));
+        let round_tripped: HandoffMessage = serde_json::from_str(&over_json).unwrap();
+        assert_eq!(round_tripped, over_by_one);
+
+        // Multi-byte UTF-8 clamping and whitespace at cut boundaries still satisfy
+        // kept_original_chars + truncated_chars == original_char_count.
+        let utf8_original = format!(
+            "{}{}{}",
+            "é".repeat(2_660),
+            " ".repeat(20),
+            "🎉".repeat(HANDOFF_MAX_MESSAGE_CHARS)
+        );
+        let utf8_orig_chars = utf8_original.chars().count();
+        let utf8_msg = HandoffMessage::new("user", utf8_original);
+        assert!(utf8_msg.text.chars().count() <= HANDOFF_MAX_MESSAGE_CHARS);
+        let kept_original = utf8_msg.text.chars().count() - "\n…\n".chars().count();
+        assert_eq!(
+            kept_original + utf8_msg.truncated_chars,
+            utf8_orig_chars,
+            "kept original chars + elided chars must equal exact original char count"
+        );
+
+        // Multi-byte UTF-8 packet_sha256 crossing byte boundaries 8 and 12 must not panic.
+        let mut audit =
+            HandoffPacket::new("intent", Vec::new(), MarkState::Pending, "claude", "codex")
+                .audit(None);
+        audit.packet_sha256 = "éééééééééééééé".into();
+        let compact = audit.compact_receipt();
+        let detailed = audit.detailed_report(false);
+        assert!(compact.contains("sha256:éééééééé"));
+        assert!(detailed.contains("sha256:éééééééééééé"));
     }
 }

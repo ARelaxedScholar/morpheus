@@ -15,7 +15,8 @@
 use crate::commands::CliError;
 use crate::App;
 use morpheus_runtime::adapters::all_harness_specs;
-use morpheus_runtime::{MorpheusEngine, RuntimeError};
+use morpheus_runtime::providers::ProviderConfig;
+use morpheus_runtime::{probe_provider_auth, AuthProbeOutcome, MorpheusEngine, RuntimeError};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -84,14 +85,15 @@ impl Report {
     }
 }
 
-pub fn run(app: &App, deep: bool) -> Result<i32, CliError> {
-    let report = collect(app, deep)?;
+pub fn run(app: &App, deep: bool, auth: bool) -> Result<i32, CliError> {
+    let report = collect(app, deep, auth)?;
     let overall = report.worst();
 
     if app.json {
         let value = json!({
             "status": overall.as_str(),
             "deep": deep,
+            "auth": auth,
             "duration_ms": report.started.elapsed().as_millis() as u64,
             "workspace": app.dir.display().to_string(),
             "checks": report.checks.iter().map(|check| json!({
@@ -104,15 +106,18 @@ pub fn run(app: &App, deep: bool) -> Result<i32, CliError> {
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         let mut out = String::new();
+        let mode_label = match (deep, auth) {
+            (true, true) => "deep · auth (network I/O, 0 tokens)",
+            (true, false) => "deep",
+            (false, true) => "auth (network I/O, 0 tokens)",
+            (false, false) => {
+                "cheap checks · --deep for integration probes · --auth for provider auth (network I/O, 0 tokens)"
+            }
+        };
         out.push_str(&format!(
             "{} {}\n",
             app.theme.section("morpheus doctor"),
-            if deep {
-                app.theme.dim("deep")
-            } else {
-                app.theme
-                    .dim("cheap checks · --deep for integration probes")
-            }
+            app.theme.dim(mode_label)
         ));
         for check in &report.checks {
             let tone = match check.status {
@@ -153,7 +158,7 @@ pub fn run(app: &App, deep: bool) -> Result<i32, CliError> {
     })
 }
 
-fn collect(app: &App, deep: bool) -> Result<Report, CliError> {
+fn collect(app: &App, deep: bool, auth: bool) -> Result<Report, CliError> {
     let started = Instant::now();
     let mut report = Report {
         checks: Vec::new(),
@@ -669,7 +674,233 @@ fn collect(app: &App, deep: bool) -> Result<Report, CliError> {
         );
     }
 
+    // --- opt-in authenticated provider probe (network I/O, 0 tokens) -------
+    if auth {
+        let t = Instant::now();
+        let (targets, invalid) = collect_auth_probe_targets(app, engine.as_ref());
+        if targets.is_empty() && invalid.is_empty() {
+            report.push(
+                "provider.auth",
+                t,
+                Status::Skip,
+                "no built-in provider configured (network I/O, 0 tokens)".into(),
+            );
+        } else {
+            let mut authenticated = Vec::new();
+            let mut unauthorized = Vec::new();
+            let mut unsupported = Vec::new();
+            let mut unreachable = Vec::new();
+            let mut skipped_no_key = Vec::new();
+            for config in &targets {
+                let label = config.name.as_str();
+                // Providers without a configured credential are already
+                // surfaced by `provider.keys`; only send authenticated probes
+                // when a key is present (or the local endpoint is key-optional).
+                if !config.key_optional && config.api_key().is_err() {
+                    skipped_no_key.push(format!("{label} (missing {})", config.api_key_env));
+                    continue;
+                }
+                match probe_provider_auth(config, Duration::from_secs(5)) {
+                    AuthProbeOutcome::Authenticated {
+                        status,
+                        model_count,
+                    } => {
+                        let summary = match model_count {
+                            Some(count) => format!("{label} (HTTP {status}, {count} models)"),
+                            None => format!("{label} (HTTP {status})"),
+                        };
+                        authenticated.push(summary);
+                    }
+                    AuthProbeOutcome::Unauthorized { status, detail } => {
+                        let summary = if status > 0 {
+                            format!("{label} (HTTP {status}: {detail})")
+                        } else {
+                            format!("{label} ({detail})")
+                        };
+                        unauthorized.push(summary);
+                    }
+                    AuthProbeOutcome::Unsupported { status, detail } => {
+                        unsupported.push(format!("{label} (HTTP {status}: {detail})"));
+                    }
+                    AuthProbeOutcome::Unreachable { detail } => {
+                        unreachable.push(format!("{label} ({detail})"));
+                    }
+                }
+            }
+            let probed_any = !authenticated.is_empty()
+                || !unauthorized.is_empty()
+                || !unsupported.is_empty()
+                || !unreachable.is_empty();
+            let status = if !unauthorized.is_empty() || !invalid.is_empty() {
+                Status::Fail
+            } else if !unsupported.is_empty() || !unreachable.is_empty() {
+                Status::Warn
+            } else if !probed_any {
+                Status::Skip
+            } else {
+                Status::Ok
+            };
+            let mut parts = vec!["network I/O, 0 tokens".to_string()];
+            if !authenticated.is_empty() {
+                parts.push(format!("authenticated: {}", authenticated.join(", ")));
+            }
+            if !unauthorized.is_empty() {
+                parts.push(format!("unauthorized: {}", unauthorized.join(", ")));
+            }
+            if !unsupported.is_empty() {
+                parts.push(format!("unsupported: {}", unsupported.join(", ")));
+            }
+            if !unreachable.is_empty() {
+                parts.push(format!("unreachable: {}", unreachable.join(", ")));
+            }
+            if !skipped_no_key.is_empty() {
+                parts.push(format!("skipped (no key): {}", skipped_no_key.join(", ")));
+            }
+            if !invalid.is_empty() {
+                parts.push(format!("invalid: {}", invalid.join(", ")));
+            }
+            report.push("provider.auth", t, status, parts.join(" · "));
+        }
+    } else {
+        report.push(
+            "provider.auth",
+            Instant::now(),
+            Status::Skip,
+            "--auth probes configured providers via GET /models (network I/O, 0 tokens)".into(),
+        );
+    }
+
     Ok(report)
+}
+
+fn collect_auth_probe_targets(
+    app: &App,
+    engine: Option<&MorpheusEngine>,
+) -> (Vec<ProviderConfig>, Vec<String>) {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // Gate workspace-scoped `.morpheus/models.toml` on workspace trust so an
+    // untrusted repository can never redirect operator credentials to an
+    // attacker-controlled `base_url` during `doctor --auth`.
+    let trusted_workspace =
+        morpheus_runtime::is_workspace_trusted(&app.dir).then_some(app.dir.as_path());
+    let catalog = morpheus_runtime::models::discover_models_with(
+        "morpheus",
+        trusted_workspace,
+        home.as_deref(),
+        false,
+    );
+    let mut raw_targets: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let find_model = |provider: &str, model_id: &str| {
+        catalog
+            .iter()
+            .find(|m| {
+                m.id == model_id && (provider.is_empty() || m.provider.as_deref() == Some(provider))
+            })
+            .or_else(|| catalog.iter().find(|m| m.id == model_id))
+    };
+
+    if let Some(engine) = engine {
+        for profile in engine.profiles() {
+            if !is_builtin(&profile.harness) {
+                continue;
+            }
+            let provider_hint = profile.provider.trim();
+            let routed = find_model(provider_hint, profile.model.trim());
+            let provider = if !provider_hint.is_empty() {
+                provider_hint.to_string()
+            } else {
+                routed.and_then(|m| m.provider.clone()).unwrap_or_default()
+            };
+            if !provider.is_empty() {
+                raw_targets.push((
+                    provider,
+                    routed.and_then(|m| m.base_url.clone()),
+                    routed.and_then(|m| m.api_key_env.clone()),
+                ));
+            }
+        }
+    }
+
+    if let Ok(load) = morpheus_runtime::load_team(&app.dir) {
+        for slot in [
+            morpheus_runtime::TeamSlot::Supervisor,
+            morpheus_runtime::TeamSlot::Implementer,
+            morpheus_runtime::TeamSlot::Reviewer,
+        ] {
+            if let Some(member) = load.config.member(slot) {
+                if !is_builtin(&member.harness) {
+                    continue;
+                }
+                let provider_hint = member.provider.as_deref().unwrap_or("").trim();
+                let model_hint = member.model.trim();
+                let routed = (!model_hint.is_empty())
+                    .then(|| find_model(provider_hint, model_hint))
+                    .flatten();
+                let provider = if !provider_hint.is_empty() {
+                    provider_hint.to_string()
+                } else {
+                    routed.and_then(|m| m.provider.clone()).unwrap_or_default()
+                };
+                if !provider.is_empty() {
+                    raw_targets.push((
+                        provider,
+                        routed.and_then(|m| m.base_url.clone()),
+                        routed.and_then(|m| m.api_key_env.clone()),
+                    ));
+                }
+            }
+        }
+    }
+
+    for model in catalog
+        .iter()
+        .filter(|m| m.source.starts_with("models.toml:"))
+    {
+        if let Some(provider) = model
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            raw_targets.push((
+                provider.to_string(),
+                model.base_url.clone(),
+                model.api_key_env.clone(),
+            ));
+        }
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut configs = Vec::new();
+    let mut invalid = Vec::new();
+    for (provider, base_url, api_key_env) in raw_targets {
+        match ProviderConfig::resolve(&provider, base_url.as_deref()) {
+            Ok(mut config) => {
+                if let Some(env) = api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|env| !env.is_empty())
+                {
+                    config.api_key_env = env.to_string();
+                }
+                let key = (
+                    config.name.clone(),
+                    config.base_url.clone(),
+                    config.api_key_env.clone(),
+                );
+                if seen.insert(key) {
+                    configs.push(config);
+                }
+            }
+            Err(error) => {
+                let msg = format!("{provider}: {error}");
+                if !invalid.contains(&msg) {
+                    invalid.push(msg);
+                }
+            }
+        }
+    }
+    (configs, invalid)
 }
 
 fn count_entries(dir: &Path) -> usize {

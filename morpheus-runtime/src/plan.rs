@@ -20,9 +20,12 @@ use crate::error::{Result, RuntimeError};
 use crate::tools::InProcessDispatchResult;
 use morpheus_core::RefusalReason;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Maximum number of steps in one plan.
 pub const MAX_PLAN_STEPS: usize = 8;
+/// Lifetime limit, including changes that do not increase the step count.
+pub const MAX_PLAN_MUTATIONS: usize = 32;
 /// Maximum bytes for one step task. Kept under 96 KiB so the dispatch role
 /// brief and argv framing stay below Linux's 128 KiB `MAX_ARG_STRLEN`.
 pub const MAX_PLAN_TASK_BYTES: usize = 96 * 1024;
@@ -174,6 +177,52 @@ pub struct TeamPlan {
     pub isolated_worktrees: bool,
 }
 
+/// An operator-authorized change to one run. No operation changes its roster,
+/// permissions, scheduling limits or repair budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GraphMutation {
+    AddStep {
+        step: PlanStep,
+    },
+    Decompose {
+        step_id: String,
+        substeps: Vec<PlanStep>,
+    },
+    AddDependency {
+        step_id: String,
+        depends_on: String,
+    },
+    ReportBlocker {
+        step_id: String,
+        reason: String,
+    },
+    RequestVerification {
+        step_id: String,
+        id: String,
+        task: String,
+    },
+}
+
+/// State kept alongside the strict, backwards-compatible plan wire format.
+/// The ordered history doubles as the graph revision and lifetime budget.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mutations: Vec<GraphMutation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blockers: BTreeMap<String, String>,
+}
+
+/// Only the scheduling data crosses a wave boundary. Attempts, evidence and
+/// the mutation history stay in the journal.
+#[derive(Debug, Clone)]
+pub struct GraphSnapshot {
+    pub revision: usize,
+    pub plan: TeamPlan,
+    pub blockers: BTreeMap<String, String>,
+}
+
 fn default_max_rounds() -> u8 {
     DEFAULT_PLAN_MAX_ROUNDS
 }
@@ -279,6 +328,18 @@ pub trait PlanRunner: Clone + Send {
         self.dispatch(&step.role, task, timeout_ms)
     }
 
+    /// Return a newer committed graph before scheduling a wave, including
+    /// after the last known step. Static runners have no graph to refresh.
+    fn graph_snapshot(&mut self, _revision: usize) -> Result<Option<GraphSnapshot>> {
+        Ok(None)
+    }
+
+    /// A receipt can reveal a concurrent edit to an undispatched sibling.
+    /// End the wave early so the scheduler sees that edit before more work.
+    fn graph_changed(&self, _revision: usize) -> bool {
+        false
+    }
+
     /// A previously completed outcome for this step, when the runner is
     /// resuming a durable run. Executing from a durable journal returns the
     /// stored outcome so later reviewers still see the evidence.
@@ -322,6 +383,12 @@ pub trait PlanRunner: Clone + Send {
         false
     }
 
+    /// Initialize an isolated worktree wave before preparing per-step
+    /// worktrees (e.g. pinning an atomic pre-wave rollback checkpoint).
+    fn begin_worktree_wave(&mut self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
     /// Prepare an isolated worktree for `step_id` and return a cloned runner
     /// bound to that worktree plus its opaque worktree identifier.
     fn with_worktree(&self, _step_id: &str) -> std::result::Result<(Self, Option<String>), String> {
@@ -339,8 +406,17 @@ pub trait PlanRunner: Clone + Send {
         Ok(())
     }
 
+    /// Atomically roll back any earlier integrated steps in the current
+    /// worktree wave while preserving any conflicted worktree for inspection.
+    fn rollback_worktree_wave(&mut self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
     /// Clean up an unused or failed step worktree.
     fn discard_worktree(&mut self, _step_id: &str, _worktree_id: &str) {}
+
+    /// Finalize the active worktree wave, cleaning up non-preserved worktrees.
+    fn finish_worktree_wave(&mut self) {}
 
     /// Mark a runner clone for a read-only wave. A no-op by default; a runner
     /// that reports `supports_read_only` must make the flag effective.
@@ -758,15 +834,9 @@ fn has_dependency_cycle(plan: &TeamPlan) -> bool {
             _ => {}
         }
         state[index] = 1;
-        for dependency in &plan.steps[index].depends_on {
-            if let Some(dependency_index) = plan
-                .steps
-                .iter()
-                .position(|candidate| &candidate.id == dependency)
-            {
-                if visit(plan, dependency_index, state) {
-                    return true;
-                }
+        for dependency in direct_dependency_indices(plan, index) {
+            if visit(plan, dependency, state) {
+                return true;
             }
         }
         state[index] = 2;
@@ -775,6 +845,177 @@ fn has_dependency_cycle(plan: &TeamPlan) -> bool {
 
     let mut state = vec![0u8; plan.steps.len()];
     (0..plan.steps.len()).any(|index| visit(plan, index, &mut state))
+}
+
+/// Check a proposal against the same candidate graph used for commit.
+/// `is_pending` must exclude running and previously completed steps.
+pub fn validate_mutation(
+    plan: &TeamPlan,
+    graph: &GraphState,
+    mutation: &GraphMutation,
+    is_pending: impl Fn(&str) -> bool,
+    target_exists: impl Fn(&str) -> bool,
+) -> std::result::Result<(), String> {
+    mutated_plan(plan, graph, mutation, is_pending, target_exists).map(|_| ())
+}
+
+/// Commit only after checking the entire resulting DAG. Rejections leave both
+/// the graph and the mutation budget untouched.
+pub fn apply_mutation(
+    plan: &mut TeamPlan,
+    graph: &mut GraphState,
+    mutation: GraphMutation,
+    is_pending: impl Fn(&str) -> bool,
+    target_exists: impl Fn(&str) -> bool,
+) -> std::result::Result<(), String> {
+    *plan = mutated_plan(plan, graph, &mutation, is_pending, target_exists)?;
+    if let GraphMutation::ReportBlocker { step_id, reason } = &mutation {
+        graph.blockers.insert(step_id.clone(), reason.clone());
+    }
+    graph.mutations.push(mutation);
+    Ok(())
+}
+
+fn mutated_plan(
+    plan: &TeamPlan,
+    graph: &GraphState,
+    mutation: &GraphMutation,
+    is_pending: impl Fn(&str) -> bool,
+    target_exists: impl Fn(&str) -> bool,
+) -> std::result::Result<TeamPlan, String> {
+    if graph.mutations.len() >= MAX_PLAN_MUTATIONS {
+        return Err(format!(
+            "plan mutation budget exhausted ({MAX_PLAN_MUTATIONS})"
+        ));
+    }
+    let pending = |id: &str| {
+        let index = plan
+            .steps
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or_else(|| format!("unknown plan step {id:?}"))?;
+        if !is_pending(id) || graph.blockers.contains_key(id) {
+            return Err(format!("plan step {id:?} is not pending"));
+        }
+        Ok(index)
+    };
+    // A retired ID still identifies its original child session and evidence.
+    let fresh = |id: &str| {
+        if plan.steps.iter().any(|s| s.id == id)
+            || graph
+                .mutations
+                .iter()
+                .any(|m| matches!(m, GraphMutation::Decompose { step_id, .. } if step_id == id))
+        {
+            return Err(format!("duplicate plan step id {id:?}"));
+        }
+        Ok(())
+    };
+    let check_new_step = |step: &PlanStep| {
+        fresh(&step.id)?;
+        if step.repairs.is_some() && !is_repair_capable_reviewer(step) {
+            return Err(format!(
+                "step {:?} cannot set repairs without a repair-capable reviewer",
+                step.id
+            ));
+        }
+        Ok(())
+    };
+    let dependencies = |index| {
+        direct_dependency_indices(plan, index)
+            .into_iter()
+            .map(|dep| plan.steps[dep].id.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut next = plan.clone();
+    match mutation {
+        GraphMutation::AddStep { step } => {
+            check_new_step(step)?;
+            next.steps.push(step.clone());
+        }
+        GraphMutation::AddDependency {
+            step_id,
+            depends_on,
+        } => {
+            let index = pending(step_id)?;
+            let mut deps = dependencies(index);
+            if deps.contains(depends_on) {
+                return Err(format!(
+                    "step {step_id:?} already depends on {depends_on:?}"
+                ));
+            }
+            deps.push(depends_on.clone());
+            next.steps[index].depends_on = deps;
+        }
+        GraphMutation::Decompose { step_id, substeps } => {
+            let index = pending(step_id)?;
+            if substeps.len() < 2 || plan.steps.len() - 1 + substeps.len() > MAX_PLAN_STEPS {
+                return Err(format!("decomposition needs at least two substeps within the {MAX_PLAN_STEPS}-step budget"));
+            }
+            let inherited = dependencies(index);
+            let mut children = Vec::with_capacity(substeps.len());
+            for step in substeps {
+                check_new_step(step)?;
+                if is_read_only(&plan.steps[index]) && !is_read_only(step) {
+                    return Err(
+                        "read-only steps can only decompose into read-only reviewers".into(),
+                    );
+                }
+                let mut child = step.clone();
+                for dep in &inherited {
+                    if !child.depends_on.contains(dep) {
+                        child.depends_on.push(dep.clone());
+                    }
+                }
+                children.push(child);
+            }
+            // Capture implicit legacy reviewer edges before changing plan order.
+            // Never guess a replacement for an explicit repair target.
+            for (i, step) in next.steps.iter_mut().enumerate() {
+                let mut deps = dependencies(i);
+                if let Some(at) = deps.iter().position(|dep| dep == step_id) {
+                    pending(&step.id)?;
+                    deps.retain(|dep| dep != step_id);
+                    deps.splice(at..at, children.iter().map(|s| s.id.clone()));
+                    step.depends_on = deps;
+                } else if i > index
+                    && step.depends_on.is_empty()
+                    && step.role == "reviewer"
+                    && children.iter().any(|child| child.role == "implementer")
+                    && direct_dependency_indices(plan, i)
+                        .iter()
+                        .any(|&dep| dep < index)
+                {
+                    pending(&step.id)?;
+                    step.depends_on = deps;
+                }
+            }
+            next.steps.splice(index..=index, children);
+        }
+        GraphMutation::ReportBlocker { step_id, reason } => {
+            pending(step_id)?;
+            if reason.trim().is_empty() || reason.len() > MAX_PLAN_GOAL_BYTES {
+                return Err(format!(
+                    "blocker reason must be nonempty and at most {MAX_PLAN_GOAL_BYTES} bytes"
+                ));
+            }
+        }
+        GraphMutation::RequestVerification { step_id, id, task } => {
+            fresh(id)?;
+            next.steps.push(PlanStep {
+                id: id.clone(),
+                role: "reviewer".into(),
+                task: task.clone(),
+                timeout_ms: None,
+                depends_on: vec![step_id.clone()],
+                read_only: true,
+                repair: false,
+                repairs: None,
+            });
+        }
+    }
+    validate_plan(&next, target_exists)?;
+    Ok(next)
 }
 
 /// Remove dispatch framing so a real tool result can be parsed strictly.
@@ -854,7 +1095,7 @@ fn truncate_plan_task(task: &str) -> String {
 
 /// Direct dependencies of one step, including the legacy reviewer rule: a
 /// reviewer with no `depends_on` audits the nearest preceding implementer.
-fn direct_dependency_indices(plan: &TeamPlan, index: usize) -> Vec<usize> {
+pub(crate) fn direct_dependency_indices(plan: &TeamPlan, index: usize) -> Vec<usize> {
     let step = &plan.steps[index];
     if !step.depends_on.is_empty() {
         return step
@@ -1194,17 +1435,67 @@ pub fn execute_plan<R: PlanRunner>(
     let max_rounds = plan.max_rounds.min(HARD_MAX_PLAN_ROUNDS);
     let max_parallel = parallel_limit(plan);
 
-    for wave in plan_waves(plan) {
+    let mut graph: Option<GraphSnapshot> = None;
+    loop {
         if runner.is_cancelled() {
             outcome.stopped = Some("cancelled".to_string());
             break;
         }
-        let all_readers =
-            !wave.is_empty() && wave.iter().all(|&index| is_read_only(&plan.steps[index]));
+        let revision = graph.as_ref().map_or(0, |g| g.revision);
+        match runner.graph_snapshot(revision) {
+            Ok(Some(next)) => {
+                let current = graph.as_ref().map_or(plan, |g| &g.plan);
+                if let Err(reason) = check_snapshot(current, revision, &next, &outcome) {
+                    outcome.stopped = Some(reason);
+                    break;
+                }
+                graph = Some(next);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                outcome.stopped = Some(format!("cannot refresh plan graph: {error}"));
+                break;
+            }
+        }
+        let plan = graph.as_ref().map_or(plan, |g| &g.plan);
+        let revision = graph.as_ref().map_or(0, |g| g.revision);
+        // Only successful waves continue here. Match by stable ID, since
+        // decomposition can shift every subsequent index, including cached ones.
+        let done = |i: usize| outcome.steps.iter().any(|s| s.id == plan.steps[i].id);
+        let blocker = |step: &PlanStep| graph.as_ref().and_then(|g| g.blockers.get(&step.id));
+        let wave: Vec<_> = (0..plan.steps.len())
+            .filter(|&i| {
+                !done(i)
+                    && blocker(&plan.steps[i]).is_none()
+                    && direct_dependency_indices(plan, i).into_iter().all(done)
+            })
+            .collect();
+        if wave.is_empty() {
+            // Independent branches may finish before a blocker stops the run.
+            if let Some((id, reason)) = plan
+                .steps
+                .iter()
+                .find_map(|s| blocker(s).map(|reason| (&s.id, reason)))
+            {
+                outcome.stopped = Some(format!("step {id:?} blocked: {reason}"));
+            } else if (0..plan.steps.len()).any(|i| !done(i)) {
+                outcome.stopped = Some("plan has no ready steps".into());
+            }
+            break;
+        }
+        let all_readers = wave.iter().all(|&index| is_read_only(&plan.steps[index]));
         // A parallel reader wave is safe only when the runner can make the
         // child physically unable to write. External targets serialize.
         if all_readers && max_parallel > 1 && wave.len() > 1 && runner.supports_read_only() {
-            if !execute_parallel_wave(plan, &wave, runner, timeout_ms, max_parallel, &mut outcome) {
+            if !execute_parallel_wave(
+                plan,
+                &wave,
+                runner,
+                timeout_ms,
+                max_parallel,
+                &mut outcome,
+                revision,
+            ) {
                 break;
             }
             continue;
@@ -1213,10 +1504,9 @@ pub fn execute_plan<R: PlanRunner>(
         // the plan, every step in the wave is a non-reviewer writer, and the
         // runner guarantees isolated git worktrees + explicit conflict-checked
         // integration.
-        let all_writers = !wave.is_empty()
-            && wave.iter().all(|&index| {
-                plan.steps[index].role != "reviewer" && !is_read_only(&plan.steps[index])
-            });
+        let all_writers = wave.iter().all(|&index| {
+            plan.steps[index].role != "reviewer" && !is_read_only(&plan.steps[index])
+        });
         if plan.isolated_worktrees
             && all_writers
             && max_parallel > 1
@@ -1230,6 +1520,7 @@ pub fn execute_plan<R: PlanRunner>(
                 timeout_ms,
                 max_parallel,
                 &mut outcome,
+                revision,
             ) {
                 break;
             }
@@ -1250,6 +1541,9 @@ pub fn execute_plan<R: PlanRunner>(
                 continue_plan = false;
                 break;
             }
+            if runner.graph_changed(revision) {
+                break;
+            }
         }
         if !continue_plan {
             break;
@@ -1259,36 +1553,35 @@ pub fn execute_plan<R: PlanRunner>(
     outcome
 }
 
-/// Kahn-style levels: one wave per dependency depth. Validation rejects
-/// unknown ids and cycles, so every step is placed.
-fn plan_waves(plan: &TeamPlan) -> Vec<Vec<usize>> {
-    let mut placed = vec![false; plan.steps.len()];
-    let mut waves = Vec::new();
-    let mut remaining = plan.steps.len();
-    while remaining > 0 {
-        let mut wave = Vec::new();
-        for index in 0..plan.steps.len() {
-            if placed[index] {
-                continue;
-            }
-            let ready = direct_dependency_indices(plan, index)
-                .into_iter()
-                .all(|dependency| placed[dependency]);
-            if ready {
-                wave.push(index);
-            }
-        }
-        if wave.is_empty() {
-            // Defensive: validation already rejected cycles. Never loop.
-            break;
-        }
-        for &index in &wave {
-            placed[index] = true;
-        }
-        remaining -= wave.len();
-        waves.push(wave);
+fn check_snapshot(
+    current: &TeamPlan,
+    revision: usize,
+    next: &GraphSnapshot,
+    outcome: &PlanOutcome,
+) -> std::result::Result<(), String> {
+    if next.revision <= revision || next.revision > MAX_PLAN_MUTATIONS {
+        return Err("invalid plan graph revision".into());
     }
-    waves
+    if current.goal != next.plan.goal
+        || current.max_rounds != next.plan.max_rounds
+        || current.max_parallel != next.plan.max_parallel
+        || current.isolated_worktrees != next.plan.isolated_worktrees
+    {
+        return Err("graph mutation changed plan settings".into());
+    }
+    validate_plan(&next.plan, |_| true)?;
+    for done in &outcome.steps {
+        if next.blockers.contains_key(&done.id)
+            || next.plan.steps.iter().find(|s| s.id == done.id)
+                != current.steps.iter().find(|s| s.id == done.id)
+        {
+            return Err(format!(
+                "graph mutation changed completed step {:?}",
+                done.id
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Run one sequential step. Returns false when the plan must stop (an error, a
@@ -1657,7 +1950,8 @@ fn execute_reviewer_repairs<R: PlanRunner>(
 }
 
 /// Run a wave of non-reviewer writer steps concurrently in isolated worktrees,
-/// then integrate their changes sequentially with conflict detection.
+/// then integrate their changes sequentially with conflict detection and
+/// controlled atomic rollback.
 fn execute_parallel_worktree_wave<R: PlanRunner>(
     plan: &TeamPlan,
     wave: &[usize],
@@ -1665,14 +1959,32 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
     timeout_ms: u64,
     max_parallel: usize,
     outcome: &mut PlanOutcome,
+    revision: usize,
 ) -> bool {
-    let mut pending: Vec<(usize, String, u64, R, Option<String>)> = Vec::new();
+    let mut to_run: Vec<usize> = Vec::new();
     for &index in wave {
         let step = &plan.steps[index];
         if let Some(completed) = runner.completed_step_outcome(step) {
             outcome.steps.push(completed);
-            continue;
+        } else {
+            to_run.push(index);
         }
+    }
+
+    if to_run.is_empty() {
+        let _ = runner.graph_changed(revision);
+        return true;
+    }
+
+    if let Err(error) = runner.begin_worktree_wave() {
+        outcome.stopped = Some(format!("worktree setup failed: {error}"));
+        return false;
+    }
+
+    let mut pending: Vec<(usize, String, u64, R, Option<String>)> =
+        Vec::with_capacity(to_run.len());
+    for index in to_run {
+        let step = &plan.steps[index];
         match runner.with_worktree(&step.id) {
             Ok((isolated, wt_id)) => {
                 let task = truncate_plan_task(&step.task);
@@ -1685,6 +1997,7 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
                         runner.discard_worktree(&plan.steps[prev_idx].id, &wt);
                     }
                 }
+                runner.finish_worktree_wave();
                 outcome.stopped = Some(format!(
                     "worktree setup failed for step {}: {error}",
                     step.id
@@ -1694,15 +2007,19 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
         }
     }
 
-    if pending.is_empty() {
-        return true;
-    }
+    let effective_parallel = max_parallel
+        .min(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2),
+        )
+        .max(1);
 
     let mut results: Vec<(usize, StepOutcome, Option<String>)> = Vec::with_capacity(pending.len());
     let mut had_error = false;
     let mut cancelled = false;
 
-    for chunk in pending.chunks_mut(max_parallel.max(1)) {
+    for chunk in pending.chunks_mut(effective_parallel) {
         if runner.is_cancelled() {
             cancelled = true;
             break;
@@ -1759,7 +2076,6 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
         });
 
         for (idx, step_out, wt_id) in batch {
-            outcome.rounds = outcome.rounds.saturating_add(1);
             if step_out.status == "cancelled" {
                 cancelled = true;
             } else if step_out.is_error {
@@ -1770,6 +2086,9 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
         if cancelled || had_error {
             break;
         }
+        if runner.graph_changed(revision) {
+            break;
+        }
     }
 
     if cancelled || had_error {
@@ -1778,6 +2097,7 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
                 runner.discard_worktree(&plan.steps[*idx].id, wt);
             }
         }
+        runner.finish_worktree_wave();
         for (_, step_out, _) in results {
             outcome.steps.push(step_out);
         }
@@ -1789,31 +2109,59 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
         return false;
     }
 
-    // Explicit deterministic integration stage in plan order.
+    // Discard worktrees for any later chunks skipped because the graph changed.
+    if results.len() < pending.len() {
+        for (idx, _, _, _, wt_id) in &pending[results.len()..] {
+            if let Some(wt) = wt_id {
+                runner.discard_worktree(&plan.steps[*idx].id, wt);
+            }
+        }
+    }
+
+    // Explicit deterministic integration stage in plan order. Buffer outcomes
+    // until every step integrates cleanly so rolled-back steps are never
+    // marked completed.
+    let mut integrated: Vec<(usize, StepOutcome)> = Vec::with_capacity(results.len());
     let mut iter = results.into_iter();
     while let Some((idx, step_out, wt_id)) = iter.next() {
         let step = &plan.steps[idx];
         if let Some(ref wt) = wt_id {
             if let Err(conflict) = runner.integrate_worktree(&step.id, wt) {
-                // Preserve the conflicted worktree for inspection/rollback,
-                // and discard any remaining unintegrated sibling worktrees so
-                // they are never leaked on disk.
+                let rollback_err = runner.rollback_worktree_wave().err();
+                // Preserve the conflicted worktree for inspection, and discard
+                // any remaining unintegrated sibling worktrees so they are
+                // never leaked on disk.
                 for (rem_idx, _, rem_wt) in iter {
                     if let Some(rem_wt) = rem_wt {
                         runner.discard_worktree(&plan.steps[rem_idx].id, &rem_wt);
                     }
                 }
+                runner.finish_worktree_wave();
+                for (_, prev_out) in integrated {
+                    outcome.steps.push(prev_out);
+                }
                 outcome.steps.push(step_out);
-                outcome.stopped = Some(format!(
+                let mut reason = format!(
                     "worktree integration conflict in step {}: {conflict}",
                     step.id
-                ));
+                );
+                if let Some(err) = rollback_err {
+                    reason.push_str(&format!("; rollback failed: {err}"));
+                }
+                outcome.stopped = Some(reason);
                 return false;
             }
         }
+        integrated.push((idx, step_out));
+    }
+
+    for (idx, step_out) in integrated {
+        let step = &plan.steps[idx];
         runner.record_step_completed(step, &step_out);
         outcome.steps.push(step_out);
     }
+    runner.finish_worktree_wave();
+    let _ = runner.graph_changed(revision);
     true
 }
 
@@ -1826,6 +2174,7 @@ fn execute_parallel_wave<R: PlanRunner>(
     timeout_ms: u64,
     max_parallel: usize,
     outcome: &mut PlanOutcome,
+    revision: usize,
 ) -> bool {
     for chunk in wave.chunks(max_parallel) {
         if runner.is_cancelled() {
@@ -1960,6 +2309,9 @@ fn execute_parallel_wave<R: PlanRunner>(
             outcome.stopped = Some(READ_ONLY_REPAIR_STOP.to_string());
             return false;
         }
+        if runner.graph_changed(revision) {
+            break;
+        }
     }
     true
 }
@@ -1976,6 +2328,8 @@ fn step_outcome(step: &PlanStep, result: &InProcessDispatchResult) -> StepOutcom
 
 fn is_failure_stop(reason: &str) -> bool {
     reason == "cancelled"
+        || reason == "parallel worktree step failed"
+        || reason.starts_with("worktree setup failed")
         || reason.starts_with("dispatch ")
         || reason.contains(" failed with status ")
 }
@@ -3505,6 +3859,254 @@ mod tests {
     }
 
     #[test]
+    fn graph_mutations_reject_cycles_bad_ids_roles_and_repair_targets_atomically() {
+        let base = plan(
+            vec![
+                step("i", "implementer", "build", &[]),
+                reader("r", "legacy review", &[]),
+            ],
+            1,
+        );
+        let mut invalid_repair = step("bad", "reviewer", "review", &["i"]);
+        invalid_repair.repairs = Some("r".into());
+        for (mutation, message) in [
+            (
+                GraphMutation::AddDependency {
+                    step_id: "i".into(),
+                    depends_on: "r".into(),
+                },
+                "cycle",
+            ),
+            (
+                GraphMutation::AddDependency {
+                    step_id: "r".into(),
+                    depends_on: "i".into(),
+                },
+                "already depends",
+            ),
+            (
+                GraphMutation::AddStep {
+                    step: step("i", "implementer", "duplicate", &[]),
+                },
+                "duplicate",
+            ),
+            (
+                GraphMutation::AddStep {
+                    step: step("o", "orchestrator", "nested", &[]),
+                },
+                "unknown role",
+            ),
+            (
+                GraphMutation::AddStep {
+                    step: invalid_repair,
+                },
+                "repairs target",
+            ),
+            (
+                GraphMutation::ReportBlocker {
+                    step_id: "i".into(),
+                    reason: " ".into(),
+                },
+                "nonempty",
+            ),
+            (
+                GraphMutation::RequestVerification {
+                    step_id: "unknown".into(),
+                    id: "v".into(),
+                    task: "check".into(),
+                },
+                "unknown step",
+            ),
+        ] {
+            let mut plan = base.clone();
+            let mut state = GraphState::default();
+            let error =
+                validate_mutation(&plan, &state, &mutation, |_| true, |_| true).unwrap_err();
+            assert!(error.contains(message), "{error}");
+            assert_eq!(
+                apply_mutation(&mut plan, &mut state, mutation, |_| true, |_| true).unwrap_err(),
+                error
+            );
+            assert_eq!(plan, base);
+            assert_eq!(state, GraphState::default());
+        }
+    }
+
+    #[test]
+    fn graph_budgets_bound_both_growth_and_edits() {
+        let mut full = plan(
+            (0..MAX_PLAN_STEPS)
+                .map(|i| step(&i.to_string(), "implementer", "build", &[]))
+                .collect(),
+            1,
+        );
+        let mut state = GraphState::default();
+        let extra = GraphMutation::AddStep {
+            step: step("extra", "implementer", "build", &[]),
+        };
+        assert!(
+            apply_mutation(&mut full, &mut state, extra, |_| true, |_| true)
+                .unwrap_err()
+                .contains("steps")
+        );
+        assert!(state.mutations.is_empty());
+
+        let blocker = GraphMutation::ReportBlocker {
+            step_id: "0".into(),
+            reason: "missing input".into(),
+        };
+        for _ in 0..MAX_PLAN_MUTATIONS {
+            apply_mutation(&mut full, &mut state, blocker.clone(), |_| true, |_| true).unwrap();
+            state.blockers.clear(); // operator retry does not refund an edit
+        }
+        assert!(
+            apply_mutation(&mut full, &mut state, blocker, |_| true, |_| true)
+                .unwrap_err()
+                .contains("budget")
+        );
+        assert!(state.blockers.is_empty());
+        assert_eq!(state.mutations.len(), MAX_PLAN_MUTATIONS);
+    }
+
+    #[test]
+    fn decompose_preserves_prerequisites_rewires_fanout_and_reserves_old_id() {
+        let mut p = plan(
+            vec![
+                step("base", "implementer", "prepare", &[]),
+                step("parent", "implementer", "build", &["base"]),
+                reader("legacy", "implicit", &[]),
+                reader("explicit", "explicit", &["base", "parent"]),
+            ],
+            1,
+        );
+        let split = GraphMutation::Decompose {
+            step_id: "parent".into(),
+            substeps: vec![
+                step("x", "implementer", "one", &["base"]),
+                step("y", "implementer", "two", &["x"]),
+            ],
+        };
+        let mut state = GraphState::default();
+        // A rewrite would also mutate the dependent.
+        assert!(validate_mutation(&p, &state, &split, |id| id != "explicit", |_| true).is_err());
+        apply_mutation(&mut p, &mut state, split, |id| id != "base", |_| true).unwrap();
+        assert_eq!(p.steps[1].depends_on, ["base"]);
+        assert_eq!(p.steps[2].depends_on, ["x", "base"]);
+        assert_eq!(p.steps[3].depends_on, ["x", "y"]);
+        assert_eq!(p.steps[4].depends_on, ["base", "x", "y"]);
+        let reuse = GraphMutation::AddStep {
+            step: step("parent", "implementer", "again", &[]),
+        };
+        assert!(validate_mutation(&p, &state, &reuse, |_| true, |_| true).is_err());
+    }
+
+    #[test]
+    fn decomposition_cannot_guess_a_reviewers_repair_target() {
+        let split = GraphMutation::Decompose {
+            step_id: "s1".into(),
+            substeps: vec![
+                step("a", "implementer", "a", &[]),
+                step("b", "implementer", "b", &[]),
+            ],
+        };
+        let mut p = simple_plan();
+        for repairs in [None, Some("s1".to_string())] {
+            p.steps[1].repairs = repairs;
+            assert!(
+                validate_mutation(&p, &GraphState::default(), &split, |_| true, |_| true)
+                    .unwrap_err()
+                    .contains("repair")
+            );
+        }
+    }
+
+    #[test]
+    fn graph_changes_between_waves_use_stable_ids_and_include_a_new_final_wave() {
+        #[derive(Clone)]
+        struct Dynamic {
+            plan: TeamPlan,
+            state: GraphState,
+            calls: Vec<String>,
+        }
+        impl PlanRunner for Dynamic {
+            fn dispatch(&mut self, _: &str, task: &str, _: u64) -> Result<InProcessDispatchResult> {
+                self.calls.push(task.into());
+                ok(if task.starts_with("verify") {
+                    r#"{"verdict":"PASS","findings":[]}"#
+                } else {
+                    task
+                })
+            }
+
+            fn graph_snapshot(&mut self, revision: usize) -> Result<Option<GraphSnapshot>> {
+                let changes = match self.calls.len() {
+                    1 => vec![
+                        GraphMutation::Decompose {
+                            step_id: "later".into(),
+                            substeps: vec![
+                                step("a", "implementer", "A", &[]),
+                                step("b", "implementer", "B", &[]),
+                            ],
+                        },
+                        GraphMutation::AddDependency {
+                            step_id: "a".into(),
+                            depends_on: "b".into(),
+                        },
+                    ],
+                    3 => vec![GraphMutation::RequestVerification {
+                        step_id: "a".into(),
+                        id: "proof".into(),
+                        task: "verify".into(),
+                    }],
+                    _ => return Ok(None),
+                };
+                assert_eq!(revision, self.state.mutations.len());
+                for mutation in changes {
+                    apply_mutation(
+                        &mut self.plan,
+                        &mut self.state,
+                        mutation,
+                        |id| id != "first",
+                        |_| true,
+                    )
+                    .unwrap();
+                }
+                Ok(Some(GraphSnapshot {
+                    revision: self.state.mutations.len(),
+                    plan: self.plan.clone(),
+                    blockers: self.state.blockers.clone(),
+                }))
+            }
+        }
+        let p = plan(
+            vec![
+                step("later", "implementer", "never", &["first"]),
+                step("first", "implementer", "first evidence", &[]),
+            ],
+            1,
+        );
+        let mut runner = Dynamic {
+            plan: p.clone(),
+            state: GraphState::default(),
+            calls: vec![],
+        };
+        let outcome = execute_plan(&p, &mut runner, 0);
+        assert_eq!(plan_status(&outcome), "pass", "{outcome:?}");
+        assert_eq!(
+            outcome
+                .steps
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "b", "a", "proof"]
+        );
+        assert_eq!(&runner.calls[..3], ["first evidence", "B", "A"]);
+        assert!(runner.calls[3].contains("first evidence"));
+        let verification = runner.plan.steps.last().unwrap();
+        assert!(is_read_only(verification) && !verification.repair);
+    }
+
+    #[test]
     fn validate_rejects_cycles() {
         let plan = plan(
             vec![
@@ -4866,6 +5468,790 @@ mod tests {
                 .unwrap_or("")
                 .contains("worktree integration conflict in step w2"),
             "{conflict:?}"
+        );
+        assert_eq!(plan_status(&conflict), "blocked");
+    }
+
+    #[test]
+    fn worktree_wave_lifecycle_rolls_back_without_recording_completed_and_preserves_conflict() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct LifecycleRunner {
+            fail_integrate_on: Option<String>,
+            events: Arc<Mutex<Vec<String>>>,
+            completed: Arc<Mutex<Vec<String>>>,
+            discarded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl PlanRunner for LifecycleRunner {
+            fn dispatch(
+                &mut self,
+                _role: &str,
+                _task: &str,
+                _timeout_ms: u64,
+            ) -> Result<InProcessDispatchResult> {
+                ok("implemented")
+            }
+
+            fn supports_worktree_isolation(&self) -> bool {
+                true
+            }
+
+            fn begin_worktree_wave(&mut self) -> std::result::Result<(), String> {
+                self.events.lock().unwrap().push("begin".into());
+                Ok(())
+            }
+
+            fn with_worktree(
+                &self,
+                step_id: &str,
+            ) -> std::result::Result<(Self, Option<String>), String> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("prepare:{step_id}"));
+                Ok((self.clone(), Some(format!("wt-{step_id}"))))
+            }
+
+            fn integrate_worktree(
+                &mut self,
+                step_id: &str,
+                _worktree_id: &str,
+            ) -> std::result::Result<(), String> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("integrate:{step_id}"));
+                if self.fail_integrate_on.as_deref() == Some(step_id) {
+                    return Err(
+                        "conflicting path(s): shared.rs (already changed by step w1)".into(),
+                    );
+                }
+                Ok(())
+            }
+
+            fn rollback_worktree_wave(&mut self) -> std::result::Result<(), String> {
+                self.events.lock().unwrap().push("rollback".into());
+                Ok(())
+            }
+
+            fn discard_worktree(&mut self, _step_id: &str, worktree_id: &str) {
+                self.discarded.lock().unwrap().push(worktree_id.to_string());
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("discard:{worktree_id}"));
+            }
+
+            fn finish_worktree_wave(&mut self) {
+                self.events.lock().unwrap().push("finish".into());
+            }
+
+            fn record_step_completed(&mut self, step: &PlanStep, _outcome: &StepOutcome) {
+                self.completed.lock().unwrap().push(step.id.clone());
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("completed:{}", step.id));
+            }
+        }
+
+        let mut p = plan(
+            vec![
+                step("w1", "implementer", "edit A", &[]),
+                step("w2", "implementer", "edit B", &[]),
+                step("w3", "implementer", "edit C", &[]),
+            ],
+            1,
+        );
+        p.isolated_worktrees = true;
+
+        let mut runner = LifecycleRunner {
+            fail_integrate_on: Some("w2".into()),
+            events: Arc::new(Mutex::new(Vec::new())),
+            completed: Arc::new(Mutex::new(Vec::new())),
+            discarded: Arc::new(Mutex::new(Vec::new())),
+        };
+        let outcome = execute_plan(&p, &mut runner, 0);
+        assert_eq!(plan_status(&outcome), "blocked");
+        assert!(
+            outcome
+                .stopped
+                .as_deref()
+                .unwrap_or("")
+                .contains("worktree integration conflict in step w2"),
+            "{outcome:?}"
+        );
+        // Rolled-back steps must NEVER be recorded completed.
+        assert!(
+            runner.completed.lock().unwrap().is_empty(),
+            "rolled-back steps must not be recorded completed: {:?}",
+            runner.completed.lock().unwrap()
+        );
+        // Conflicted w2 worktree is preserved; unintegrated sibling w3 is discarded.
+        assert_eq!(*runner.discarded.lock().unwrap(), vec!["wt-w3".to_string()]);
+        let events = runner.events.lock().unwrap().clone();
+        assert_eq!(events.first().map(String::as_str), Some("begin"));
+        assert!(events.contains(&"rollback".to_string()), "{events:?}");
+        assert_eq!(events.last().map(String::as_str), Some("finish"));
+
+        // Verify failure stops report "failed" while conflicts report "blocked".
+        assert!(is_failure_stop("parallel worktree step failed"));
+        assert!(is_failure_stop("worktree setup failed: no HEAD"));
+        assert!(is_failure_stop("worktree setup failed for step w1: boom"));
+        assert!(!is_failure_stop(
+            "worktree integration conflict in step w2: conflict"
+        ));
+    }
+
+    #[test]
+    fn isolated_worktree_implementers_followed_by_independent_read_only_reviewer_passes() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct TwoWaveRunner {
+            read_only: bool,
+            integrated: Arc<Mutex<Vec<String>>>,
+            completed: Arc<Mutex<Vec<String>>>,
+            reviewer_saw_read_only: Arc<Mutex<bool>>,
+            reviewer_task: Arc<Mutex<String>>,
+            finished_waves: Arc<Mutex<usize>>,
+        }
+
+        impl PlanRunner for TwoWaveRunner {
+            fn dispatch(
+                &mut self,
+                role: &str,
+                task: &str,
+                _timeout_ms: u64,
+            ) -> Result<InProcessDispatchResult> {
+                if role == "reviewer" {
+                    *self.reviewer_saw_read_only.lock().unwrap() = self.read_only;
+                    *self.reviewer_task.lock().unwrap() = task.to_string();
+                    ok(&verdict_pass())
+                } else {
+                    ok(&format!("implemented:{task}"))
+                }
+            }
+
+            fn supports_read_only(&self) -> bool {
+                true
+            }
+
+            fn set_read_only(&mut self, read_only: bool) {
+                self.read_only = read_only;
+            }
+
+            fn supports_worktree_isolation(&self) -> bool {
+                true
+            }
+
+            fn with_worktree(
+                &self,
+                step_id: &str,
+            ) -> std::result::Result<(Self, Option<String>), String> {
+                Ok((self.clone(), Some(format!("wt-{step_id}"))))
+            }
+
+            fn integrate_worktree(
+                &mut self,
+                step_id: &str,
+                _worktree_id: &str,
+            ) -> std::result::Result<(), String> {
+                self.integrated.lock().unwrap().push(step_id.to_string());
+                Ok(())
+            }
+
+            fn finish_worktree_wave(&mut self) {
+                *self.finished_waves.lock().unwrap() += 1;
+            }
+
+            fn record_step_completed(&mut self, step: &PlanStep, _outcome: &StepOutcome) {
+                self.completed.lock().unwrap().push(step.id.clone());
+            }
+        }
+
+        let mut r1 = step("r1", "reviewer", "verify integrated modules", &["w1", "w2"]);
+        r1.read_only = true;
+        r1.repair = false;
+        let mut p = plan(
+            vec![
+                step("w1", "implementer", "build module alpha", &[]),
+                step("w2", "implementer", "build module beta", &[]),
+                r1,
+            ],
+            1,
+        );
+        p.isolated_worktrees = true;
+
+        let mut runner = TwoWaveRunner {
+            read_only: false,
+            integrated: Arc::new(Mutex::new(Vec::new())),
+            completed: Arc::new(Mutex::new(Vec::new())),
+            reviewer_saw_read_only: Arc::new(Mutex::new(false)),
+            reviewer_task: Arc::new(Mutex::new(String::new())),
+            finished_waves: Arc::new(Mutex::new(0)),
+        };
+
+        let outcome = execute_plan(&p, &mut runner, 0);
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+        assert_eq!(plan_status(&outcome), "pass");
+        assert_eq!(
+            outcome.verdict.as_ref().map(|v| v.verdict.as_str()),
+            Some("PASS")
+        );
+        assert_eq!(
+            *runner.integrated.lock().unwrap(),
+            vec!["w1".to_string(), "w2".to_string()]
+        );
+        assert_eq!(
+            *runner.completed.lock().unwrap(),
+            vec!["w1".to_string(), "w2".to_string(), "r1".to_string()]
+        );
+        assert_eq!(*runner.finished_waves.lock().unwrap(), 1);
+        assert!(*runner.reviewer_saw_read_only.lock().unwrap());
+        let rev_task = runner.reviewer_task.lock().unwrap().clone();
+        assert!(
+            rev_task.contains("implemented:build module alpha"),
+            "{rev_task}"
+        );
+        assert!(
+            rev_task.contains("implemented:build module beta"),
+            "{rev_task}"
+        );
+    }
+
+    #[test]
+    fn isolated_worktree_wave_does_not_consume_repair_rounds() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct RepairAfterWorktreeRunner {
+            dispatches: Arc<Mutex<Vec<(String, String)>>>,
+            review_calls: Arc<Mutex<usize>>,
+        }
+
+        impl PlanRunner for RepairAfterWorktreeRunner {
+            fn dispatch(
+                &mut self,
+                _role: &str,
+                _task: &str,
+                _timeout_ms: u64,
+            ) -> Result<InProcessDispatchResult> {
+                unreachable!("dispatch_step handles all steps")
+            }
+
+            fn dispatch_step(
+                &mut self,
+                step: &PlanStep,
+                task: &str,
+                _timeout_ms: u64,
+            ) -> Result<InProcessDispatchResult> {
+                self.dispatches
+                    .lock()
+                    .unwrap()
+                    .push((step.id.clone(), task.to_string()));
+                if step.role == "reviewer" {
+                    let mut calls = self.review_calls.lock().unwrap();
+                    *calls += 1;
+                    if *calls == 1 {
+                        ok(&verdict_needs_fix())
+                    } else {
+                        ok(&verdict_pass())
+                    }
+                } else {
+                    ok(&format!("done:{}:{}", step.id, task))
+                }
+            }
+
+            fn supports_worktree_isolation(&self) -> bool {
+                true
+            }
+
+            fn with_worktree(
+                &self,
+                step_id: &str,
+            ) -> std::result::Result<(Self, Option<String>), String> {
+                Ok((self.clone(), Some(format!("wt-{step_id}"))))
+            }
+
+            fn integrate_worktree(
+                &mut self,
+                _step_id: &str,
+                _worktree_id: &str,
+            ) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let mut r1 = step("r1", "reviewer", "verify wave 1", &["w1", "w2"]);
+        r1.repair = true;
+        r1.repairs = Some("w1".to_string());
+        let mut p = plan(
+            vec![
+                step("w1", "implementer", "build module alpha", &[]),
+                step("w2", "implementer", "build module beta", &[]),
+                r1,
+            ],
+            1,
+        );
+        p.isolated_worktrees = true;
+
+        let mut runner = RepairAfterWorktreeRunner {
+            dispatches: Arc::new(Mutex::new(Vec::new())),
+            review_calls: Arc::new(Mutex::new(0)),
+        };
+        let outcome = execute_plan(&p, &mut runner, 0);
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+        assert_eq!(
+            outcome.rounds, 1,
+            "only the single repair cycle should count"
+        );
+        assert_eq!(plan_status(&outcome), "pass");
+        assert_eq!(
+            outcome.verdict.as_ref().map(|v| v.verdict.as_str()),
+            Some("PASS")
+        );
+        assert_eq!(*runner.review_calls.lock().unwrap(), 2);
+
+        let dispatches = runner.dispatches.lock().unwrap().clone();
+        let w1_calls: Vec<&str> = dispatches
+            .iter()
+            .filter(|(id, _)| id == "w1")
+            .map(|(_, task)| task.as_str())
+            .collect();
+        let w2_calls = dispatches.iter().filter(|(id, _)| id == "w2").count();
+        assert_eq!(w1_calls.len(), 2, "w1 should run once + be repaired once");
+        assert!(
+            w1_calls[1].contains("[REVIEW FINDINGS]"),
+            "second w1 dispatch should be a repair task: {:?}",
+            w1_calls[1]
+        );
+        assert_eq!(w2_calls, 1, "w2 should not be re-run");
+    }
+
+    /// Deterministic SplitMix64 PRNG (zero external dependencies) for seeded
+    /// Phase Eight property tests (RELY-001).
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            if upper <= 1 {
+                0
+            } else {
+                (self.next_u64() as usize) % upper
+            }
+        }
+
+        fn gen_bool(&mut self, num: u64, den: u64) -> bool {
+            (self.next_u64() % den) < num
+        }
+    }
+
+    fn plan_has_cycle(plan: &TeamPlan) -> bool {
+        let mut by_id = BTreeMap::new();
+        for (i, s) in plan.steps.iter().enumerate() {
+            by_id.insert(s.id.as_str(), i);
+        }
+        let n = plan.steps.len();
+        let mut state = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = done
+        fn dfs(u: usize, plan: &TeamPlan, by_id: &BTreeMap<&str, usize>, state: &mut [u8]) -> bool {
+            state[u] = 1;
+            for dep in &plan.steps[u].depends_on {
+                if let Some(&v) = by_id.get(dep.as_str()) {
+                    if state[v] == 1 || (state[v] == 0 && dfs(v, plan, by_id, state)) {
+                        return true;
+                    }
+                }
+            }
+            state[u] = 2;
+            false
+        }
+        for i in 0..n {
+            if state[i] == 0 && dfs(i, plan, &by_id, &mut state) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn plan_has_duplicate_ids(plan: &TeamPlan) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        plan.steps.iter().any(|s| !seen.insert(s.id.as_str()))
+    }
+
+    #[derive(Clone)]
+    struct DeterministicPassRunner {
+        order: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl DeterministicPassRunner {
+        fn new() -> Self {
+            Self {
+                order: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn order(&self) -> Vec<String> {
+            self.order.lock().unwrap().clone()
+        }
+    }
+
+    impl PlanRunner for DeterministicPassRunner {
+        fn dispatch(
+            &mut self,
+            role: &str,
+            _task: &str,
+            _timeout_ms: u64,
+        ) -> Result<InProcessDispatchResult> {
+            if role == "reviewer" {
+                ok(&verdict_pass())
+            } else {
+                ok("ok")
+            }
+        }
+
+        fn dispatch_step(
+            &mut self,
+            step: &PlanStep,
+            _task: &str,
+            _timeout_ms: u64,
+        ) -> Result<InProcessDispatchResult> {
+            self.order.lock().unwrap().push(step.id.clone());
+            if step.role == "reviewer" {
+                ok(&verdict_pass())
+            } else {
+                ok(&format!("ok:{}", step.id))
+            }
+        }
+    }
+
+    #[test]
+    fn property_random_dags_enforce_invariants_and_execute_without_deadlock() {
+        let mut rng = SplitMix64::new(0x5eed_cafe_1234_5678);
+        let roles = ["implementer", "reviewer"];
+        let has_role = |r: &str| matches!(r, "implementer" | "reviewer");
+
+        let mut accepted = 0usize;
+        let mut rejected_cycles = 0usize;
+        let mut rejected_dups = 0usize;
+        let mut rejected_oversize = 0usize;
+
+        for case in 0..250 {
+            // Mix valid-sized and oversized plans (1..=10 steps).
+            let count = if case % 10 == 0 {
+                MAX_PLAN_STEPS + 1 + rng.gen_range(2)
+            } else {
+                1 + rng.gen_range(MAX_PLAN_STEPS)
+            };
+            let force_dup = case % 13 == 0 && count >= 2;
+            let allow_back_edges = case % 3 == 0;
+
+            let mut steps = Vec::with_capacity(count);
+            for i in 0..count {
+                let id = if force_dup && i == count - 1 {
+                    "s0".to_string()
+                } else {
+                    format!("s{i}")
+                };
+                let role = roles[rng.gen_range(roles.len())];
+                let mut s = step(&id, role, &format!("task {case}-{i}"), &[]);
+                if role == "reviewer" {
+                    // Use read_only on ~half of reviewers to test both repair & read-only paths.
+                    let ro = rng.gen_bool(1, 2);
+                    s.read_only = ro;
+                    s.repair = !ro;
+                }
+                for j in 0..count {
+                    let candidate = format!("s{j}");
+                    if allow_back_edges {
+                        if rng.gen_bool(1, 4) && !s.depends_on.contains(&candidate) {
+                            s.depends_on.push(candidate);
+                        }
+                    } else if j < i && rng.gen_bool(1, 3) {
+                        s.depends_on.push(candidate);
+                    }
+                }
+                steps.push(s);
+            }
+
+            // If a repair-capable reviewer has >1 transitive implementer dep, sometimes set
+            // `repairs` to a valid transitive implementer so we get plenty of accepted DAGs too.
+            let candidate = plan(steps, 1);
+            let has_cycle = plan_has_cycle(&candidate);
+            let has_dup = plan_has_duplicate_ids(&candidate);
+            let oversize = candidate.steps.len() > MAX_PLAN_STEPS;
+
+            let verdict = validate_plan(&candidate, has_role);
+            if has_cycle {
+                assert!(
+                    verdict.is_err(),
+                    "case {case}: validate_plan accepted a cyclic graph: {candidate:?}"
+                );
+                rejected_cycles += 1;
+            }
+            if has_dup {
+                assert!(
+                    verdict.is_err(),
+                    "case {case}: validate_plan accepted duplicate step IDs: {candidate:?}"
+                );
+                rejected_dups += 1;
+            }
+            if oversize {
+                assert!(
+                    verdict.is_err(),
+                    "case {case}: validate_plan accepted >{MAX_PLAN_STEPS} steps"
+                );
+                rejected_oversize += 1;
+            }
+
+            if verdict.is_ok() {
+                accepted += 1;
+                let mut runner = DeterministicPassRunner::new();
+                let outcome = execute_plan(&candidate, &mut runner, 0);
+                assert!(
+                    outcome.stopped.is_none(),
+                    "case {case}: accepted DAG stopped unexpectedly: {outcome:?}"
+                );
+                // Every step must have executed at least once, and every explicit
+                // dependency must have run before its dependent.
+                let executed_order = runner.order();
+                for s in &candidate.steps {
+                    let pos = executed_order
+                        .iter()
+                        .position(|id| id == &s.id)
+                        .unwrap_or_else(|| {
+                            panic!("case {case}: step {} never executed (deadlock?)", s.id)
+                        });
+                    for dep in &s.depends_on {
+                        let dep_pos = executed_order
+                            .iter()
+                            .position(|id| id == dep)
+                            .expect("dependency executed");
+                        assert!(
+                            dep_pos < pos,
+                            "case {case}: dependency {dep} ran after {}",
+                            s.id
+                        );
+                    }
+                }
+            }
+        }
+
+        assert!(
+            accepted >= 50,
+            "expected >=50 accepted random DAGs, got {accepted}"
+        );
+        assert!(
+            rejected_cycles > 0,
+            "expected cyclic graphs to be exercised"
+        );
+        assert!(
+            rejected_dups > 0,
+            "expected duplicate-ID graphs to be exercised"
+        );
+        assert!(oversize_count_ok(rejected_oversize));
+    }
+
+    fn oversize_count_ok(n: usize) -> bool {
+        n > 0
+    }
+
+    #[test]
+    fn property_random_graph_mutations_preserve_all_safety_invariants() {
+        let mut rng = SplitMix64::new(0xdead_beef_9876_5432);
+        let has_role = |r: &str| matches!(r, "implementer" | "reviewer");
+
+        let mut total_applied = 0usize;
+        let mut rejected_completed_edits = 0usize;
+        let mut rejected_budget_overflow = 0usize;
+
+        for trial in 0..80 {
+            let mut p = plan(
+                vec![step("s0", "implementer", "seed implementer", &[]), {
+                    let mut r = step("r0", "reviewer", "seed reviewer", &["s0"]);
+                    r.read_only = true;
+                    r.repair = false;
+                    r
+                }],
+                1,
+            );
+            assert!(validate_plan(&p, has_role).is_ok());
+            let mut graph = GraphState::default();
+            let mut completed = std::collections::BTreeSet::new();
+            let mut next_id = 1usize;
+
+            // Mark s0 completed on half the trials so mutations target completed steps too.
+            if trial % 2 == 0 {
+                completed.insert("s0".to_string());
+            }
+
+            // Attempt up to 40 mutations per trial (exceeding MAX_PLAN_MUTATIONS = 32).
+            for _ in 0..40 {
+                let ids: Vec<String> = p.steps.iter().map(|s| s.id.clone()).collect();
+                let target_idx = rng.gen_range(ids.len());
+                let target_id = ids[target_idx].clone();
+                let mutation = match rng.gen_range(5) {
+                    0 => {
+                        let id = if rng.gen_bool(1, 5) {
+                            // Deliberately collide with an existing ID.
+                            ids[rng.gen_range(ids.len())].clone()
+                        } else {
+                            let id = format!("m{next_id}");
+                            next_id += 1;
+                            id
+                        };
+                        let role = if rng.gen_bool(1, 2) {
+                            "implementer"
+                        } else {
+                            "reviewer"
+                        };
+                        let mut s = step(&id, role, "added step", &[]);
+                        if role == "reviewer" {
+                            s.read_only = true;
+                            s.repair = false;
+                        }
+                        if rng.gen_bool(1, 2) {
+                            s.depends_on.push(ids[rng.gen_range(ids.len())].clone());
+                        }
+                        GraphMutation::AddStep { step: s }
+                    }
+                    1 => {
+                        let dep = ids[rng.gen_range(ids.len())].clone();
+                        GraphMutation::AddDependency {
+                            step_id: target_id.clone(),
+                            depends_on: dep,
+                        }
+                    }
+                    2 => {
+                        let id_a = format!("d{}a", next_id);
+                        let id_b = format!("d{}b", next_id);
+                        next_id += 1;
+                        let ro = p.steps[target_idx].read_only;
+                        let role = if ro { "reviewer" } else { "implementer" };
+                        let mut a = step(&id_a, role, "sub a", &[]);
+                        let mut b = step(&id_b, role, "sub b", &[&id_a]);
+                        if ro {
+                            a.read_only = true;
+                            a.repair = false;
+                            b.read_only = true;
+                            b.repair = false;
+                        }
+                        GraphMutation::Decompose {
+                            step_id: target_id.clone(),
+                            substeps: vec![a, b],
+                        }
+                    }
+                    3 => GraphMutation::ReportBlocker {
+                        step_id: target_id.clone(),
+                        reason: "blocked by external dep".into(),
+                    },
+                    _ => {
+                        let vid = format!("v{next_id}");
+                        next_id += 1;
+                        GraphMutation::RequestVerification {
+                            step_id: target_id.clone(),
+                            id: vid,
+                            task: "verify step".into(),
+                        }
+                    }
+                };
+
+                let targets_completed = match &mutation {
+                    GraphMutation::AddDependency { step_id, .. }
+                    | GraphMutation::Decompose { step_id, .. }
+                    | GraphMutation::ReportBlocker { step_id, .. } => completed.contains(step_id),
+                    _ => false,
+                };
+                let budget_full = graph.mutations.len() >= MAX_PLAN_MUTATIONS;
+
+                let is_pending = |id: &str| !completed.contains(id);
+                let check = validate_mutation(&p, &graph, &mutation, is_pending, has_role);
+                if targets_completed {
+                    assert!(
+                        check.is_err(),
+                        "trial {trial}: validate_mutation accepted edit to completed step: {mutation:?}"
+                    );
+                    rejected_completed_edits += 1;
+                }
+                if budget_full {
+                    assert!(
+                        check.is_err(),
+                        "trial {trial}: validate_mutation exceeded MAX_PLAN_MUTATIONS"
+                    );
+                    rejected_budget_overflow += 1;
+                }
+
+                let prev_plan = p.clone();
+                let prev_graph = graph.clone();
+                let res = apply_mutation(&mut p, &mut graph, mutation, is_pending, has_role);
+                assert_eq!(check.is_ok(), res.is_ok());
+                if res.is_ok() {
+                    total_applied += 1;
+                    assert!(p.steps.len() <= MAX_PLAN_STEPS);
+                    assert!(graph.mutations.len() <= MAX_PLAN_MUTATIONS);
+                    assert!(!plan_has_cycle(&p));
+                    assert!(!plan_has_duplicate_ids(&p));
+                    assert!(validate_plan(&p, has_role).is_ok());
+                } else {
+                    assert_eq!(p, prev_plan, "rejected mutation must not mutate plan");
+                    assert_eq!(graph, prev_graph, "rejected mutation must not mutate graph");
+                }
+            }
+
+            // Every accepted mutated graph executes cleanly without panic or deadlock.
+            let mut runner = DeterministicPassRunner::new();
+            let outcome = execute_plan(&p, &mut runner, 0);
+            assert!(
+                outcome.stopped.is_none(),
+                "trial {trial}: accepted mutated graph stopped unexpectedly: {outcome:?}"
+            );
+        }
+
+        assert!(
+            total_applied >= 100,
+            "expected >=100 applied mutations, got {total_applied}"
+        );
+        assert!(
+            rejected_completed_edits > 0,
+            "expected completed-step edits to be rejected"
+        );
+
+        // Explicitly saturate the 32-mutation budget and prove the 33rd is rejected.
+        let mut p = plan(vec![step("s0", "implementer", "work", &[])], 1);
+        let mut graph = GraphState::default();
+        for i in 0..MAX_PLAN_MUTATIONS {
+            graph.mutations.push(GraphMutation::ReportBlocker {
+                step_id: format!("hist-{i}"),
+                reason: "historical".into(),
+            });
+        }
+        let extra = GraphMutation::AddStep {
+            step: step("s_overflow", "implementer", "too many mutations", &[]),
+        };
+        if validate_mutation(&p, &graph, &extra, |_| true, has_role).is_err() {
+            rejected_budget_overflow += 1;
+        }
+        assert!(
+            rejected_budget_overflow > 0,
+            "33rd mutation must be rejected"
+        );
+        assert!(
+            apply_mutation(&mut p, &mut graph, extra, |_| true, has_role).is_err(),
+            "apply_mutation must reject 33rd mutation"
         );
     }
 }

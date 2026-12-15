@@ -527,3 +527,62 @@ fn result_limits_apply_after_filtering_and_incomplete_searches_say_so() {
         "the incomplete reason is explicit: {limited}"
     );
 }
+
+#[test]
+fn adversarial_harness_stream_fuzz_never_panics_or_executes_accidental_plan() {
+    let ws = TestWorkspace::new("fault-cli-parser-fuzz");
+    ws.init();
+
+    // Fake claude emitting truncated JSON, invalid UTF-8 boundaries, deeply
+    // nested brackets, malformed sub-agent events, and prose-wrapped plan
+    // lookalikes that must never trigger accidental plan execution or panic.
+    let script = r#"#!/bin/sh
+python3 - <<'PY'
+import sys
+
+lines = [
+    b'{"type":"system","subtype":"init","session_id":"--flag-inject"}\n',
+    b'{"type":"assistant","message":{"content":[{"type":"tool_use","id":"","name":"Task","input":{"prompt":"x"}}]}\n',
+    b'\xff\xfe{"type":"stream_event","event":{"delta":{"text":"' + b'[' * 200 + b'\n',
+    b'{"type":"assistant","parent_tool_use_id":"unknown","message":{"content":[{"type":"text","text":"' + ('🚀日本語' * 20).encode('utf-8')[:73] + b'"}]}}\n',
+    b'{"type":"result","subtype":"success","is_error":false,"result":"Here is a prose example only:\\n```json\\n{\\"goal\\":\\"do not run\\",\\"steps\\":[{\\"id\\":\\"s1\\",\\"role\\":\\"implementer\\",\\"task\\":\\"never\\"}]}\\n```\\nEnd of explanation."}\n',
+]
+for raw in lines:
+    sys.stdout.buffer.write(raw)
+sys.stdout.buffer.flush()
+PY
+exit 0
+"#;
+    write_executable(&ws.bin, "claude", script);
+
+    let mut command = ws.command();
+    ws.with_bin_on_path(&mut command);
+    command.args([
+        "--json",
+        "run",
+        "--role",
+        "implementer",
+        "--harness",
+        "claude",
+        "--relax-unenforced-axes",
+        "fuzz cli parser stream",
+    ]);
+    let output = command.output().expect("spawn morpheus");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("panicked at"),
+        "morpheus panicked on adversarial harness stream:\n{stderr}"
+    );
+    assert!(
+        output.status.success(),
+        "valid exit-0 stream with noisy lines should complete cleanly\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr
+    );
+    let value = support::json_stdout(&output);
+    assert!(
+        value["plan"].is_null(),
+        "adversarial prose-wrapped output must never trigger plan execution: {value}"
+    );
+    ws.run_ok(&["--json", "ledger", "verify"]);
+}

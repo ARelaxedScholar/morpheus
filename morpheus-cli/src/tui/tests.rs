@@ -201,6 +201,9 @@ fn tree_rows_include_replayed_history_tools_and_branch_previews() {
             expanded: None,
         }],
         archived_turns: 0,
+        usage_ledger: SessionUsageLedger::new(),
+        context_usage: None,
+        last_handoff: None,
     }];
 
     let rows = build_tree_rows_from(&entries, &branches);
@@ -319,6 +322,9 @@ fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
             expanded: None,
         }],
         archived_turns: 0,
+        usage_ledger: SessionUsageLedger::new(),
+        context_usage: None,
+        last_handoff: None,
     }];
     let rows = build_tree_rows_from(&entries, &branches);
 
@@ -2404,7 +2410,7 @@ fn switch_handoff_queues_recent_turns_and_survives_a_retry() {
     // Simulate restored history: no last_prompt, but entries exist.
     state.last_prompt = None;
 
-    let note = state.queue_switch_handoff(&engine, "reasonix", "claude");
+    let note = state.queue_switch_handoff(&engine, "reasonix", "claude", None);
     assert!(note.contains("verbatim msgs"), "note: {note}");
     let block = state
         .resumed_context
@@ -2974,7 +2980,7 @@ fn plan_test_state(dir: &std::path::Path) -> (App, MorpheusEngine, TuiState) {
         json: false,
         theme: theme::Theme::detect(true),
         tui_theme_name: None,
-        permission: None,
+        permission: Some(PermissionPosture::Ask),
     };
     let engine = MorpheusEngine::open(dir, "testhost", "main").unwrap();
     let mut state = TuiState::new(
@@ -3052,6 +3058,7 @@ fn drive_assistant_reply(state: &mut TuiState, text: &str) {
         tools: Vec::new(),
         footer: "ok".into(),
         next_fuel: None,
+        usage: None,
     })))
     .unwrap();
     state.poll_worker();
@@ -4774,6 +4781,7 @@ fn cross_pane_epoch_invalidation_for_warm_acp_preserves_handoff() {
         permission: PermissionPosture::Ask,
         auth_epoch: 0,
         session,
+        last_thread_total: TokenTotals::default(),
     });
     pane_b.entries.push(EntryKind::User {
         text: "remember SECRET_TOKEN_ALPHA".into(),
@@ -4844,6 +4852,7 @@ fn cross_pane_epoch_invalidation_for_warm_codex_preserves_handoff() {
         permission: PermissionPosture::Ask,
         auth_epoch: 0,
         session,
+        last_thread_total: TokenTotals::default(),
     });
     pane_b.entries.push(EntryKind::User {
         text: "remember SECRET_TOKEN_CODEX".into(),
@@ -5020,16 +5029,8 @@ fn poll_auth_hub_settled_transitions_bump_epoch_and_ignore_agy_quota_pct() {
     claude_a.account = "alice@example.com".into();
     claude_a.detail = "oauth".into();
 
-    state
-        .auth_hub
-        .tx
-        .send(AuthHubMsg::Entry(agy_ok))
-        .unwrap();
-    state
-        .auth_hub
-        .tx
-        .send(AuthHubMsg::Entry(claude_a))
-        .unwrap();
+    state.auth_hub.tx.send(AuthHubMsg::Entry(agy_ok)).unwrap();
+    state.auth_hub.tx.send(AuthHubMsg::Entry(claude_a)).unwrap();
     assert!(state.poll_auth_hub());
     assert_eq!(state.current_auth_epoch("agy"), 0);
     assert_eq!(state.current_auth_epoch("claude"), 0);
@@ -5040,11 +5041,7 @@ fn poll_auth_hub_settled_transitions_bump_epoch_and_ignore_agy_quota_pct() {
     agy_low.status = AuthStatusKind::QuotaExhausted;
     agy_low.account = "Gemini 0% · Claude/GPT 40%".into();
     agy_low.detail = "resets soon".into();
-    state
-        .auth_hub
-        .tx
-        .send(AuthHubMsg::Entry(agy_low))
-        .unwrap();
+    state.auth_hub.tx.send(AuthHubMsg::Entry(agy_low)).unwrap();
     assert!(state.poll_auth_hub());
     assert_eq!(state.current_auth_epoch("agy"), 0);
 
@@ -5064,11 +5061,7 @@ fn poll_auth_hub_settled_transitions_bump_epoch_and_ignore_agy_quota_pct() {
     claude_b.status = AuthStatusKind::SignedIn;
     claude_b.account = "bob@example.com".into();
     claude_b.detail = "oauth".into();
-    state
-        .auth_hub
-        .tx
-        .send(AuthHubMsg::Entry(claude_b))
-        .unwrap();
+    state.auth_hub.tx.send(AuthHubMsg::Entry(claude_b)).unwrap();
     assert!(state.poll_auth_hub());
     assert_eq!(state.current_auth_epoch("claude"), 1);
     assert!(state.cli_session.lock().unwrap().is_none());
@@ -5083,11 +5076,7 @@ fn poll_auth_hub_settled_transitions_bump_epoch_and_ignore_agy_quota_pct() {
     agy_out.installed = true;
     agy_out.status = AuthStatusKind::SignedOut;
     agy_out.account = "not signed in".into();
-    state
-        .auth_hub
-        .tx
-        .send(AuthHubMsg::Entry(agy_out))
-        .unwrap();
+    state.auth_hub.tx.send(AuthHubMsg::Entry(agy_out)).unwrap();
     assert!(state.poll_auth_hub());
     assert_eq!(state.current_auth_epoch("agy"), 1);
 
@@ -5169,6 +5158,1318 @@ fn force_send_pivots_in_place_on_builtin_and_preserves_partial_before_steer() {
         cancel_flag.load(Ordering::SeqCst),
         "second force_send with a pending steer must hard-cancel"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn usage_and_handoff_commands_report_exact_accounting_and_transparency() {
+    let dir = std::env::temp_dir().join(format!("morpheus-usage-handoff-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.harness = "claude".into();
+    state.model = "claude-sonnet-4-5".into();
+
+    // Turn 1 on claude with exact token + cache stats.
+    state.entries.push(EntryKind::User {
+        text: "audit token accounting".into(),
+        expanded: None,
+    });
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "claude".into(),
+        text: "checked accounting".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: None,
+        usage: Some(TurnUsage {
+            tokens: TokenTotals {
+                input_tokens: 200,
+                output_tokens: 350,
+                cached_input_tokens: 3_000,
+                cache_creation_input_tokens: 800,
+            },
+            context_used: Some(4_000),
+            window_tokens: Some(200_000),
+            accounting: None,
+        }),
+    })))
+    .unwrap();
+    state.poll_worker();
+
+    // Swap to codex: seals HandoffPacket and emits transparent receipt.
+    state.handle_slash("swap codex");
+    assert!(
+        state.last_handoff.is_some(),
+        "swap must capture HandoffSnapshot for /handoff"
+    );
+    assert!(
+        !state.last_handoff.as_ref().unwrap().delivered,
+        "handoff starts queued before next turn"
+    );
+    let swap_body = state
+        .entries
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EntryKind::System { title, body, .. } if title == "hotswap sealed" => {
+                Some(body.clone())
+            }
+            _ => None,
+        })
+        .expect("swap system card");
+    assert!(
+        swap_body.contains("carried "),
+        "swap card must show carried msgs + ~tok: {swap_body}"
+    );
+    assert!(
+        swap_body.contains("dropped "),
+        "swap card must state what does not transfer: {swap_body}"
+    );
+
+    // `/handoff` shows full transparency report; `/handoff raw` shows wire payload.
+    state.handle_slash("handoff");
+    let handoff_body = state
+        .entries
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EntryKind::System { title, body, .. } if title == "handoff receipt" => {
+                Some(body.clone())
+            }
+            _ => None,
+        })
+        .expect("handoff receipt card");
+    assert!(handoff_body.contains("claude -> codex (queued for next turn)"));
+    assert!(handoff_body.contains("not transferred across harnesses:"));
+
+    state.handle_slash("handoff raw");
+    let raw_body = state
+        .entries
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EntryKind::System { title, body, .. } if title == "handoff wire payload" => {
+                Some(body.clone())
+            }
+            _ => None,
+        })
+        .expect("handoff raw card");
+    assert!(raw_body.contains("[MORPHEUS HANDOFF · claude -> codex"));
+
+    // Turn 2 on codex with exact token stats marks handoff delivered and accumulates.
+    let (tx2, rx2) = mpsc::channel();
+    state.worker_rx = Some(rx2);
+    tx2.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "codex".into(),
+        text: "continued on codex".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: None,
+        usage: Some(TurnUsage {
+            tokens: TokenTotals {
+                input_tokens: 2_000,
+                output_tokens: 500,
+                cached_input_tokens: 1_000,
+                cache_creation_input_tokens: 0,
+            },
+            context_used: Some(2_500),
+            window_tokens: Some(128_000),
+            accounting: None,
+        }),
+    })))
+    .unwrap();
+    state.poll_worker();
+    assert!(
+        state.last_handoff.as_ref().unwrap().delivered,
+        "completed turn must mark handoff delivered"
+    );
+
+    // `/usage` shows both harnesses, exact combined input (4000 + 2000 = 6000), output (850), and handoff overhead.
+    state.handle_slash("usage");
+    let usage_body = state
+        .entries
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EntryKind::System { title, body, .. } if title == "token usage" => Some(body.clone()),
+            _ => None,
+        })
+        .expect("token usage card");
+    assert!(
+        usage_body.contains("6,000 in"),
+        "exact mixed-provider total input: {usage_body}"
+    );
+    assert!(
+        usage_body.contains("850 out"),
+        "exact total output: {usage_body}"
+    );
+    assert!(
+        usage_body.contains("claude/claude-sonnet-4-5"),
+        "claude bucket: {usage_body}"
+    );
+    assert!(usage_body.contains("codex/"), "codex bucket: {usage_body}");
+    assert!(
+        usage_body.contains("claude -> codex"),
+        "handoff row: {usage_body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_ua_6_and_hr_5_session_isolation_abandoned_switches_and_failed_delivery() {
+    let dir = std::env::temp_dir().join(format!("morpheus-inv-lifecycle-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.harness = "claude".into();
+    state.model = "claude-sonnet-4-5".into();
+    state.entries.push(EntryKind::User {
+        text: "initial task".into(),
+        expanded: None,
+    });
+
+    // Abandoned switches A -> B -> C before sending a turn must NOT inflate switch count.
+    state.handle_slash("swap codex");
+    assert_eq!(
+        state.usage_ledger.switch_count(),
+        0,
+        "queued handoff must not inflate usage_ledger before delivery"
+    );
+    state.handle_slash("swap gemini");
+    assert_eq!(
+        state.usage_ledger.switch_count(),
+        0,
+        "abandoned intermediate switch must not be recorded"
+    );
+
+    // Failed turn (`exit 1`) must NOT mark handoff delivered or record it in usage_ledger.
+    let (tx_fail, rx_fail) = mpsc::channel();
+    state.worker_rx = Some(rx_fail);
+    tx_fail
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+            acp_session_id: None,
+            harness: "gemini".into(),
+            text: "error".into(),
+            tools: Vec::new(),
+            footer: "exit 1 · 0.2s · fuel 50 · seq 1".into(),
+            next_fuel: None,
+            usage: None,
+        })))
+        .unwrap();
+    state.poll_worker();
+    assert!(
+        !state.last_handoff.as_ref().unwrap().delivered,
+        "failed turn must keep handoff queued (delivered == false)"
+    );
+    assert_eq!(
+        state.usage_ledger.switch_count(),
+        0,
+        "failed turn must not record handoff as delivered"
+    );
+
+    // Successful turn marks handoff delivered and records exactly 1 switch.
+    let (tx_ok, rx_ok) = mpsc::channel();
+    state.worker_rx = Some(rx_ok);
+    tx_ok
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+            acp_session_id: None,
+            harness: "gemini".into(),
+            text: "done".into(),
+            tools: Vec::new(),
+            footer: "ok · 0.5s · fuel 49 · seq 2".into(),
+            next_fuel: None,
+            usage: Some(TurnUsage {
+                tokens: TokenTotals {
+                    input_tokens: 1_000,
+                    output_tokens: 200,
+                    cached_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                },
+                context_used: Some(1_200),
+                window_tokens: Some(128_000),
+                accounting: None,
+            }),
+        })))
+        .unwrap();
+    state.poll_worker();
+    assert!(state.last_handoff.as_ref().unwrap().delivered);
+    assert_eq!(state.usage_ledger.switch_count(), 1);
+
+    // Cancel/restore of an unrecorded handoff resets delivered = false,
+    // whereas restoring a later pending payload after a delivered+recorded
+    // switch handoff must NOT revert the already-delivered handoff (INV-HR-5).
+    state.pending_handoff = Some("queued payload".into());
+    state.resumed_context = None;
+    state.restore_pending_handoff();
+    assert_eq!(state.resumed_context.as_deref(), Some("queued payload"));
+    assert!(
+        state.last_handoff.as_ref().unwrap().delivered,
+        "restore_pending_handoff must never revert an already-recorded delivered handoff"
+    );
+
+    // `/new` must isolate session scope: clear usage_ledger, context_usage, and last_handoff.
+    state.handle_slash("new fresh-tab");
+    assert!(
+        state.usage_ledger.is_empty(),
+        "/new must reset usage_ledger to avoid cross-session leakage"
+    );
+    assert!(state.context_usage.is_none());
+    assert!(state.last_handoff.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agents_pane_auto_opens_follows_active_step_respects_dismiss_and_closes_when_done() {
+    let mut pane = AgentsPane::default();
+    pane.apply(DispatchEvent::Started {
+        id: "s1".into(),
+        role: "implementer".into(),
+        harness: "codex".into(),
+        model: "o3".into(),
+        task: "implement feature".into(),
+    });
+    pane.auto_open();
+    assert!(pane.open);
+    assert!(pane.auto_opened);
+    assert_eq!(pane.selected, 0);
+
+    // Finish s1 and start s2: auto-opened pane follows the newly active step.
+    pane.apply(DispatchEvent::Finished {
+        id: "s1".into(),
+        status: "ok".into(),
+        output: "done".into(),
+        is_error: false,
+        duration_ms: 120,
+    });
+    pane.apply(DispatchEvent::Started {
+        id: "s2".into(),
+        role: "reviewer".into(),
+        harness: "claude".into(),
+        model: "sonnet".into(),
+        task: "review diff".into(),
+    });
+    assert_eq!(
+        pane.selected, 1,
+        "auto-opened monitor should advance to the active step when previous finished"
+    );
+
+    // Dismissing stops further auto-opens during the same run.
+    pane.dismiss();
+    assert!(!pane.open);
+    assert!(pane.auto_open_dismissed);
+    pane.auto_open();
+    assert!(
+        !pane.open,
+        "dismissed monitor must not re-open automatically during the same run"
+    );
+
+    // Starting a new run clears dismissal; pinning prevents auto-close.
+    pane.clear();
+    assert!(!pane.auto_open_dismissed);
+    pane.apply(DispatchEvent::Started {
+        id: "s3".into(),
+        role: "implementer".into(),
+        harness: "morpheus".into(),
+        model: "local".into(),
+        task: "next run".into(),
+    });
+    pane.auto_open();
+    assert!(pane.open && pane.auto_opened);
+    pane.pin();
+    pane.close_if_auto_opened();
+    assert!(
+        pane.open,
+        "pinned monitor must stay open after operator interaction"
+    );
+
+    // Unpinned auto-opened pane closes cleanly on completion.
+    pane.dismiss();
+    pane.clear();
+    pane.apply(DispatchEvent::Started {
+        id: "s4".into(),
+        role: "implementer".into(),
+        harness: "morpheus".into(),
+        model: "local".into(),
+        task: "auto close".into(),
+    });
+    pane.auto_open();
+    pane.close_if_auto_opened();
+    assert!(!pane.open);
+}
+
+#[test]
+fn inline_agents_feed_renders_running_tool_and_output_preview() {
+    let mut pane = AgentsPane::default();
+    pane.apply(DispatchEvent::Started {
+        id: "s1".into(),
+        role: "implementer".into(),
+        harness: "codex".into(),
+        model: "o3".into(),
+        task: "add tests".into(),
+    });
+    pane.apply(DispatchEvent::Tool {
+        id: "s1".into(),
+        tool: "bash".into(),
+        summary: "cargo test".into(),
+        is_error: None,
+    });
+    pane.apply(DispatchEvent::Text {
+        id: "s1".into(),
+        text: "running unit tests now\n".into(),
+    });
+    let palette = TuiPalette::morpheus();
+    let lines = render_inline_agents_lines(&pane, false, &palette, 0, 100);
+    let rendered: String = lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("sub-agents"), "{rendered}");
+    assert!(rendered.contains("implementer (s1)"), "{rendered}");
+    assert!(rendered.contains("bash cargo test"), "{rendered}");
+    assert!(rendered.contains("running unit tests now"), "{rendered}");
+}
+
+#[test]
+fn yolo_command_toggles_permission_and_dispatches_event_refreshes_live_timestamp() {
+    let dir = std::env::temp_dir().join(format!("morpheus-yolo-cmd-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.permission = PermissionPosture::Ask;
+
+    state.handle_slash("yolo");
+    assert_eq!(state.permission, PermissionPosture::Allow);
+    state.handle_slash("yolo off");
+    assert_eq!(state.permission, PermissionPosture::Ask);
+    state.handle_slash("yolo on");
+    assert_eq!(state.permission, PermissionPosture::Allow);
+
+    // DispatchEvent must refresh live_last_event_at and auto-open agents_pane.
+    state.live_last_event_at = None;
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    tx.send(WorkerMsg::DispatchEvent(DispatchEvent::Started {
+        id: "s1".into(),
+        role: "implementer".into(),
+        harness: "morpheus".into(),
+        model: "local".into(),
+        task: "work".into(),
+    }))
+    .unwrap();
+    assert!(state.poll_worker());
+    assert!(
+        state.live_last_event_at.is_some(),
+        "DispatchEvent must refresh live_last_event_at"
+    );
+    assert!(
+        state.agents_pane.open && state.agents_pane.auto_opened,
+        "DispatchEvent::Started must auto-open the sub-agent monitor"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_ua_4_and_ua_5_tui_codex_delta_reset_and_acp_multi_step_accumulation() {
+    let dir = std::env::temp_dir().join(format!("morpheus-inv-ua4-ua5-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.harness = "codex".into();
+    state.model = "gpt-5-codex".into();
+
+    // Simulate Codex warm thread baseline across 3 turns:
+    // Turn 1: two steps advancing thread_total to (1000, 200, 400).
+    let mut prev_thread_total = TokenTotals::default();
+    let mut turn1_acc = TurnUsageAccumulator::default();
+    let step1 = ContextUsage {
+        input_tokens: 400,
+        output_tokens: 80,
+        cached_input_tokens: 100,
+        cache_creation_input_tokens: 0,
+        total_tokens: 480,
+        window_tokens: Some(128_000),
+        thread_total: Some(TokenTotals {
+            input_tokens: 400,
+            output_tokens: 80,
+            cached_input_tokens: 100,
+            cache_creation_input_tokens: 0,
+        }),
+    };
+    let step2 = ContextUsage {
+        input_tokens: 600,
+        output_tokens: 120,
+        cached_input_tokens: 300,
+        cache_creation_input_tokens: 0,
+        total_tokens: 720,
+        window_tokens: None, // must keep 128_000 window
+        thread_total: Some(TokenTotals {
+            input_tokens: 1_000,
+            output_tokens: 200,
+            cached_input_tokens: 400,
+            cache_creation_input_tokens: 0,
+        }),
+    };
+    turn1_acc.push(step1);
+    turn1_acc.push(step2);
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    tx.send(WorkerMsg::Usage(step1)).unwrap();
+    tx.send(WorkerMsg::Usage(step2)).unwrap();
+    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "codex".into(),
+        text: "turn 1".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: None,
+        usage: turn1_acc.finish(
+            Some(&mut prev_thread_total),
+            input_accounting_for_harness("codex"),
+        ),
+    })))
+    .unwrap();
+    state.poll_worker();
+    assert_eq!(
+        state.context_usage.and_then(|u| u.window_tokens),
+        Some(128_000),
+        "live WorkerMsg::Usage must preserve window_tokens when later step omits it"
+    );
+    assert_eq!(state.usage_ledger.total_effective_input_tokens(), 1_000);
+    assert_eq!(state.usage_ledger.totals().output_tokens, 200);
+
+    // Turn 2: duplicate thread_total == prev_thread_total (zero delta, must NOT double-count `last`).
+    let mut turn2_acc = TurnUsageAccumulator::default();
+    turn2_acc.push(ContextUsage {
+        input_tokens: 600,
+        output_tokens: 120,
+        cached_input_tokens: 300,
+        cache_creation_input_tokens: 0,
+        total_tokens: 720,
+        window_tokens: Some(128_000),
+        thread_total: Some(prev_thread_total),
+    });
+    let (tx2, rx2) = mpsc::channel();
+    state.worker_rx = Some(rx2);
+    tx2.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "codex".into(),
+        text: "turn 2 dup".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: None,
+        usage: turn2_acc.finish(
+            Some(&mut prev_thread_total),
+            input_accounting_for_harness("codex"),
+        ),
+    })))
+    .unwrap();
+    state.poll_worker();
+    assert_eq!(
+        state.usage_ledger.total_effective_input_tokens(),
+        1_000,
+        "zero-delta turn must not double-count previous `last`"
+    );
+    assert_eq!(state.usage_ledger.total_unreported_turns(), 1);
+
+    // Turn 3: Codex thread reset (total < prev_thread_total) -> treat total as fresh delta & baseline.
+    let reset_total = TokenTotals {
+        input_tokens: 300,
+        output_tokens: 50,
+        cached_input_tokens: 100,
+        cache_creation_input_tokens: 0,
+    };
+    let mut turn3_acc = TurnUsageAccumulator::default();
+    turn3_acc.push(ContextUsage {
+        input_tokens: 300,
+        output_tokens: 50,
+        cached_input_tokens: 100,
+        cache_creation_input_tokens: 0,
+        total_tokens: 350,
+        window_tokens: Some(128_000),
+        thread_total: Some(reset_total),
+    });
+    let (tx3, rx3) = mpsc::channel();
+    state.worker_rx = Some(rx3);
+    tx3.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "codex".into(),
+        text: "turn 3 reset".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: None,
+        usage: turn3_acc.finish(
+            Some(&mut prev_thread_total),
+            input_accounting_for_harness("codex"),
+        ),
+    })))
+    .unwrap();
+    state.poll_worker();
+    assert_eq!(state.usage_ledger.total_effective_input_tokens(), 1_300);
+    assert_eq!(state.usage_ledger.totals().output_tokens, 250);
+    assert_eq!(prev_thread_total, reset_total);
+
+    // INV-UA-5: Multi-step ACP turn with thread_total: None accumulates all steps via saturating_add.
+    state.harness = "reasonix".into();
+    state.model = "deepseek-v4".into();
+    let mut acp_acc = TurnUsageAccumulator::default();
+    acp_acc.push(ContextUsage {
+        input_tokens: 1_200,
+        output_tokens: 100,
+        cached_input_tokens: 300,
+        cache_creation_input_tokens: 0,
+        total_tokens: 1_300,
+        window_tokens: Some(200_000),
+        thread_total: None,
+    });
+    acp_acc.push(ContextUsage {
+        input_tokens: 1_800,
+        output_tokens: 150,
+        cached_input_tokens: 900,
+        cache_creation_input_tokens: 0,
+        total_tokens: 1_950,
+        window_tokens: None,
+        thread_total: None,
+    });
+    let (tx4, rx4) = mpsc::channel();
+    state.worker_rx = Some(rx4);
+    tx4.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "reasonix".into(),
+        text: "acp multi-step".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: None,
+        usage: acp_acc.finish(None, input_accounting_for_harness("reasonix")),
+    })))
+    .unwrap();
+    state.poll_worker();
+    let acp_bucket = state
+        .usage_ledger
+        .bucket_for("reasonix", "deepseek-v4")
+        .expect("reasonix bucket");
+    assert_eq!(acp_bucket.effective_input_tokens, 3_000);
+    assert_eq!(acp_bucket.tokens.output_tokens, 250);
+    assert_eq!(acp_bucket.tokens.cached_input_tokens, 1_200);
+    assert_eq!(acp_bucket.last_context_used, Some(1_950));
+    assert_eq!(acp_bucket.window_tokens, Some(200_000));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_ua_6_model_attribution_abandoned_switches_and_tab_scope_isolation() {
+    let dir = std::env::temp_dir().join(format!("morpheus-inv-ua6-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.harness = "claude".into();
+    state.model = "claude-sonnet-4-5".into();
+    state.entries.push(EntryKind::User {
+        text: "implement feature".into(),
+        expanded: None,
+    });
+
+    // Switch A (claude) -> B (codex/gpt-5-custom) -> C (claude/claude-opus-4-1) before sending a turn.
+    // First switch chooses an explicit non-default model on codex.
+    state.apply_model_choice(model_choice("codex", "gpt-5-custom-explicit", None, true));
+    assert_eq!(
+        state
+            .last_handoff
+            .as_ref()
+            .expect("queued handoff")
+            .target_model,
+        "gpt-5-custom-explicit",
+        "apply_model_choice must record the actual chosen model, not default_model_for_harness"
+    );
+    assert_eq!(state.usage_ledger.switch_count(), 0);
+
+    // Abandon B and switch to C (`gemini` with explicit custom model) before sending any prompt.
+    state.apply_model_choice(model_choice("gemini", "gemini-2.5-custom", None, true));
+    let snap = state.last_handoff.as_ref().expect("replaced handoff");
+    assert_eq!(snap.target_model, "gemini-2.5-custom");
+    assert_eq!(
+        snap.audit.source_harness, "claude",
+        "abandoned intermediate switch must preserve original source harness A -> C"
+    );
+    assert_eq!(snap.audit.target_harness, "gemini");
+    assert_eq!(state.usage_ledger.switch_count(), 0);
+
+    // Deliver on C -> exactly 1 switch attributed to (gemini, gemini-2.5-custom).
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "gemini".into(),
+        text: "delivered".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: None,
+        usage: Some(TurnUsage {
+            tokens: TokenTotals {
+                input_tokens: 500,
+                output_tokens: 100,
+                cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            },
+            context_used: Some(600),
+            window_tokens: Some(128_000),
+            accounting: None,
+        }),
+    })))
+    .unwrap();
+    state.poll_worker();
+    assert_eq!(state.usage_ledger.switch_count(), 1);
+    let gemini_bucket = state
+        .usage_ledger
+        .bucket_for("gemini", "gemini-2.5-custom")
+        .expect("handoff and turn attributed to exact chosen model");
+    assert_eq!(gemini_bucket.handoff_count, 1);
+    assert_eq!(gemini_bucket.turns, 1);
+    assert!(
+        state
+            .usage_ledger
+            .bucket_for("codex", "gpt-5-custom-explicit")
+            .is_none(),
+        "abandoned switch B must not create a bucket"
+    );
+
+    // `/swap claude` followed by same-harness model change before sending updates queued target_model.
+    state.handle_slash("swap claude");
+    state.apply_model_choice(model_choice("claude", "claude-opus-4-1", None, true));
+    assert_eq!(
+        state.last_handoff.as_ref().unwrap().target_model,
+        "claude-opus-4-1"
+    );
+
+    // `/fork` and `switch_tree_branch` isolate usage_ledger per branch tab.
+    state.handle_slash("fork alt");
+    assert!(
+        state.usage_ledger.is_empty(),
+        "/fork must start new branch tab with clean usage_ledger"
+    );
+    assert!(state.last_handoff.is_none());
+    switch_tree_branch(&mut state, 0);
+    assert_eq!(
+        state.usage_ledger.switch_count(),
+        1,
+        "switching back to original branch restores its usage_ledger"
+    );
+
+    // `switch_workspace_dir` isolates usage_ledger across workspace/tab switches.
+    let other_dir = std::env::temp_dir().join(format!("morpheus-inv-ua6-wt-{}", new_req_id()));
+    std::fs::create_dir_all(&other_dir).unwrap();
+    state.switch_workspace_dir(other_dir.clone(), "wt-other".into());
+    assert!(
+        state.usage_ledger.is_empty(),
+        "switch_workspace_dir must reset usage_ledger"
+    );
+    assert!(state.last_handoff.is_none());
+    assert!(state.context_usage.is_none());
+
+    // `apply_resume_session` isolates usage_ledger when resuming another session.
+    state
+        .usage_ledger
+        .record_turn("claude", "claude-sonnet-4-5", None);
+    assert!(!state.usage_ledger.is_empty());
+    let transcript = dir.join("resume-tab.jsonl");
+    std::fs::write(&transcript, "").unwrap();
+    let session = morpheus_runtime::ResumableSession {
+        is_child: false,
+        id: "other-tab".into(),
+        source: morpheus_runtime::SessionSource::MorpheusTab,
+        source_label: "morpheus/other-tab".into(),
+        title: "other".into(),
+        excerpt: String::new(),
+        path: transcript,
+        updated_unix_ms: 0,
+        turns: 0,
+        lineage: None,
+    };
+    state.apply_resume_session(session);
+    assert!(
+        state.usage_ledger.is_empty(),
+        "/resume must isolate usage_ledger"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other_dir);
+}
+
+#[test]
+fn inv_hr_5_failed_cancelled_and_shell_turns_never_mark_handoff_delivered() {
+    let dir = std::env::temp_dir().join(format!("morpheus-inv-hr5-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.harness = "claude".into();
+    state.model = "claude-sonnet-4-5".into();
+    state.entries.push(EntryKind::User {
+        text: "preserve handoff on failure".into(),
+        expanded: None,
+    });
+
+    state.handle_slash("swap codex");
+    assert!(!state.last_handoff.as_ref().unwrap().delivered);
+    let queued_payload = state.resumed_context.clone().expect("queued wire block");
+
+    // 1) WorkerResult::Error with in-flight pending_handoff restores resumed_context and keeps delivered=false.
+    state.pending_handoff = state.resumed_context.take();
+    let (tx_err, rx_err) = mpsc::channel();
+    state.worker_rx = Some(rx_err);
+    tx_err
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Error(
+            "transport crashed".into(),
+        ))))
+        .unwrap();
+    state.poll_worker();
+    assert_eq!(
+        state.resumed_context.as_deref(),
+        Some(queued_payload.as_str())
+    );
+    assert!(!state.last_handoff.as_ref().unwrap().delivered);
+    assert_eq!(state.usage_ledger.switch_count(), 0);
+
+    // 2) Terminated footer (`terminated`) restores handoff and does not record switch.
+    state.pending_handoff = state.resumed_context.take();
+    let (tx_term, rx_term) = mpsc::channel();
+    state.worker_rx = Some(rx_term);
+    tx_term
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+            acp_session_id: None,
+            harness: "codex".into(),
+            text: "killed".into(),
+            tools: Vec::new(),
+            footer: "terminated by signal".into(),
+            next_fuel: None,
+            usage: None,
+        })))
+        .unwrap();
+    state.poll_worker();
+    assert_eq!(
+        state.resumed_context.as_deref(),
+        Some(queued_payload.as_str())
+    );
+    assert!(!state.last_handoff.as_ref().unwrap().delivered);
+    assert_eq!(state.usage_ledger.switch_count(), 0);
+
+    // 3) Shell `!cmd` (`harness: "$ ls"`) must NOT mark queued agent handoff delivered.
+    let (tx_sh, rx_sh) = mpsc::channel();
+    state.worker_rx = Some(rx_sh);
+    tx_sh
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+            acp_session_id: None,
+            harness: "$ ls".into(),
+            text: "README.md".into(),
+            tools: Vec::new(),
+            footer: "ok".into(),
+            next_fuel: None,
+            usage: None,
+        })))
+        .unwrap();
+    state.poll_worker();
+    assert!(!state.last_handoff.as_ref().unwrap().delivered);
+    assert_eq!(state.usage_ledger.switch_count(), 0);
+
+    // 4) Cancelled active turn restores pending_handoff and keeps delivered=false.
+    state.pending_handoff = state.resumed_context.take();
+    let (_tx_c, rx_c) = mpsc::channel();
+    state.worker_rx = Some(rx_c);
+    state.cancel_active_turn(false, "user cancelled");
+    assert_eq!(
+        state.resumed_context.as_deref(),
+        Some(queued_payload.as_str())
+    );
+    assert!(!state.last_handoff.as_ref().unwrap().delivered);
+    assert_eq!(state.usage_ledger.switch_count(), 0);
+
+    // 5) Successful agent turn delivers handoff once.
+    state.pending_handoff = state.resumed_context.take();
+    let (tx_ok, rx_ok) = mpsc::channel();
+    state.worker_rx = Some(rx_ok);
+    tx_ok
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+            acp_session_id: None,
+            harness: "codex".into(),
+            text: "ok".into(),
+            tools: Vec::new(),
+            footer: "ok".into(),
+            next_fuel: None,
+            usage: None,
+        })))
+        .unwrap();
+    state.poll_worker();
+    assert!(state.last_handoff.as_ref().unwrap().delivered);
+    assert_eq!(state.usage_ledger.switch_count(), 1);
+
+    // 6a) Later unrelated Turn 2 refusal (with no pending_handoff and no respawn)
+    // must NOT flip Turn 1's already-delivered handoff back to false.
+    assert!(state.pending_handoff.is_none());
+    let (tx_ref, rx_ref) = mpsc::channel();
+    state.worker_rx = Some(rx_ref);
+    tx_ref
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Refused {
+            reason: morpheus_core::RefusalReason::BudgetExhausted,
+            detail: "fuel exhausted".into(),
+            ledger: None,
+        })))
+        .unwrap();
+    state.poll_worker();
+    assert!(
+        state.last_handoff.as_ref().unwrap().delivered,
+        "unrelated later turn failure without respawn must not revert an already-delivered handoff"
+    );
+    assert_eq!(state.usage_ledger.switch_count(), 1);
+
+    // 6b) Transport error on a dead warm Codex slot legitimately queues a fresh
+    // codex -> codex respawn handoff (delivered == false) without inflating switch_count.
+    let (tx_err2, rx_err2) = mpsc::channel();
+    state.worker_rx = Some(rx_err2);
+    tx_err2
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Error(
+            "later turn crashed warm codex".into(),
+        ))))
+        .unwrap();
+    state.poll_worker();
+    let respawn = state.last_handoff.as_ref().unwrap();
+    assert_eq!(respawn.audit.source_harness, "codex");
+    assert_eq!(respawn.audit.target_harness, "codex");
+    assert!(!respawn.delivered);
+    assert_eq!(state.usage_ledger.switch_count(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_ua_6_quota_failover_after_undelivered_switch_reattributes_to_target_c_normal_and_naked() {
+    // Part A: normal handoff mode. Undelivered claude -> codex switch fails with quota
+    // error, restore_pending_handoff puts the stale claude->codex block back into
+    // resumed_context, and quota failover to C (morpheus) must re-queue claude -> morpheus
+    // with morpheus's target model instead of reusing the stale codex handoff.
+    let dir = std::env::temp_dir().join(format!("morpheus-inv-ua6-failover-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.auto_failover = true;
+    state.naked_mode = false;
+    state.harness = "claude".into();
+    state.model = "claude-sonnet-4-6".into();
+    state.entries.push(EntryKind::User {
+        text: "implement parser fix".into(),
+        expanded: None,
+    });
+    state.entries.push(EntryKind::Assistant {
+        harness: "claude".into(),
+        text: "working on parser".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+    state.last_prompt = Some("continue fixing parser".into());
+
+    state.handle_slash("swap codex");
+    let before = state.last_handoff.as_ref().expect("queued codex handoff");
+    assert_eq!(before.audit.source_harness, "claude");
+    assert_eq!(before.audit.target_harness, "codex");
+    assert!(!before.delivered);
+
+    // Simulate in-flight turn on codex failing with quota error -> restore_pending_handoff.
+    state.pending_handoff = state.resumed_context.take();
+    state.restore_pending_handoff();
+    assert!(state.resumed_context.is_some());
+
+    // Fail over from codex to target C (morpheus).
+    let dispatch = state.prepare_quota_failover_to("codex", "morpheus");
+    assert!(dispatch.is_some(), "quota failover should prepare retry");
+    assert_eq!(state.harness, "morpheus");
+    let expected_model = state.model.clone();
+    let re_queued = state
+        .last_handoff
+        .as_ref()
+        .expect("re-queued handoff for target C");
+    assert_eq!(
+        re_queued.audit.source_harness, "claude",
+        "original source_harness must be preserved across failover"
+    );
+    assert_eq!(re_queued.audit.target_harness, "morpheus");
+    assert_eq!(re_queued.target_model, expected_model);
+    assert!(!re_queued.delivered);
+    assert!(
+        state
+            .resumed_context
+            .as_deref()
+            .is_some_and(|ctx| ctx.contains("morpheus")),
+        "resumed_context must carry the re-queued handoff targeting morpheus"
+    );
+
+    // Deliver on morpheus: usage_ledger must attribute handoff + turn to (morpheus, expected_model)
+    // and never to abandoned codex.
+    state.pending_handoff = state.resumed_context.take();
+    let (tx_ok, rx_ok) = mpsc::channel();
+    state.worker_rx = Some(rx_ok);
+    tx_ok
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+            acp_session_id: None,
+            harness: "morpheus".into(),
+            text: "fixed".into(),
+            tools: Vec::new(),
+            footer: "ok · 0.3s · fuel 49 · seq 1".into(),
+            next_fuel: None,
+            usage: Some(TurnUsage {
+                tokens: TokenTotals {
+                    input_tokens: 500,
+                    output_tokens: 100,
+                    cached_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                },
+                context_used: Some(600),
+                window_tokens: Some(128_000),
+                accounting: None,
+            }),
+        })))
+        .unwrap();
+    state.poll_worker();
+    assert_eq!(state.usage_ledger.switch_count(), 1);
+    assert_eq!(state.usage_ledger.buckets().len(), 1);
+    let bucket = state
+        .usage_ledger
+        .bucket_for("morpheus", &expected_model)
+        .expect("single bucket on target C");
+    assert_eq!(bucket.turns, 1);
+    assert_eq!(bucket.handoff_count, 1);
+    assert!(
+        state
+            .usage_ledger
+            .buckets()
+            .iter()
+            .all(|b| b.harness != "codex"),
+        "abandoned codex harness must not receive handoff or usage attribution"
+    );
+
+    // Part B: naked_mode. Failover replaces resumed_context with a verbatim naked dump
+    // and must clear any stale undelivered last_handoff so abandoned codex is never recorded.
+    let dir_n = std::env::temp_dir().join(format!("morpheus-inv-ua6-naked-{}", new_req_id()));
+    std::fs::create_dir_all(&dir_n).unwrap();
+    let (_app_n, _engine_n, mut naked_state) = plan_test_state(&dir_n);
+    naked_state.auto_failover = true;
+    naked_state.harness = "claude".into();
+    naked_state.model = "claude-sonnet-4-6".into();
+    naked_state.entries.push(EntryKind::User {
+        text: "debug flaky test".into(),
+        expanded: None,
+    });
+    naked_state.entries.push(EntryKind::Assistant {
+        harness: "claude".into(),
+        text: "inspecting".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+    naked_state.last_prompt = Some("finish debugging".into());
+
+    naked_state.handle_slash("swap codex");
+    assert!(naked_state.last_handoff.is_some());
+    naked_state.naked_mode = true;
+    naked_state.pending_handoff = naked_state.resumed_context.take();
+    naked_state.restore_pending_handoff();
+
+    let naked_dispatch = naked_state.prepare_quota_failover_to("codex", "morpheus");
+    assert!(naked_dispatch.is_some());
+    assert_eq!(naked_state.harness, "morpheus");
+    assert!(
+        naked_state.last_handoff.is_none(),
+        "naked_mode failover must clear stale undelivered last_handoff"
+    );
+    assert!(
+        naked_state
+            .resumed_context
+            .as_deref()
+            .is_some_and(|ctx| ctx.contains("debug flaky test") && ctx.contains("morpheus")),
+        "naked_mode failover must populate verbatim dump for target C"
+    );
+
+    naked_state.pending_handoff = naked_state.resumed_context.take();
+    let (tx_n, rx_n) = mpsc::channel();
+    naked_state.worker_rx = Some(rx_n);
+    tx_n.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "morpheus".into(),
+        text: "done".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: None,
+        usage: Some(TurnUsage {
+            tokens: TokenTotals {
+                input_tokens: 300,
+                output_tokens: 50,
+                cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            },
+            context_used: Some(350),
+            window_tokens: None,
+            accounting: None,
+        }),
+    })))
+    .unwrap();
+    naked_state.poll_worker();
+    assert_eq!(
+        naked_state.usage_ledger.switch_count(),
+        0,
+        "stale undelivered handoff must not be recorded after naked dump replacement"
+    );
+    assert!(naked_state
+        .usage_ledger
+        .buckets()
+        .iter()
+        .all(|b| b.harness != "codex"));
+
+    // Also verify /swap in naked_mode clears undelivered last_handoff when replacing with a dump.
+    naked_state.handle_slash("swap claude");
+    assert!(
+        naked_state.last_handoff.is_none(),
+        "/swap in naked_mode must clear undelivered last_handoff after replacing with naked dump"
+    );
+    assert!(naked_state.resumed_context.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir_n);
+}
+
+#[test]
+fn inv_ua_1_draw_top_bar_renders_ctx_and_tok_spans_with_exact_alignment() {
+    use ratatui::backend::TestBackend;
+
+    let dir = std::env::temp_dir().join(format!("morpheus-inv-ua1-topbar-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.harness = "codex".into();
+    state.model = "gpt-5-codex".into();
+    state.context_usage = Some(morpheus_runtime::ContextUsage {
+        input_tokens: 19_000,
+        output_tokens: 0,
+        cached_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        total_tokens: 19_000,
+        window_tokens: Some(128_000),
+        thread_total: None,
+    });
+    state.usage_ledger.record_turn(
+        "codex",
+        "gpt-5-codex",
+        Some(TurnUsage {
+            tokens: TokenTotals {
+                input_tokens: 1_000,
+                output_tokens: 200,
+                cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            },
+            context_used: Some(19_000),
+            window_tokens: Some(128_000),
+            accounting: Some(morpheus_runtime::InputTokenAccounting::CacheInclusive),
+        }),
+    );
+
+    let p = TuiPalette::morpheus();
+    let width: u16 = 160;
+    let backend = TestBackend::new(width, 1);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|frame| {
+        let area = frame.area();
+        draw_top_bar(frame, area, &mut state, &p);
+    })
+    .unwrap();
+
+    let buf = term.backend().buffer();
+    let mut row = String::new();
+    for x in 0..width {
+        row.push_str(buf[(x, 0)].symbol());
+    }
+    let mark_glyph = match state.mark {
+        MarkState::Marked => "✓",
+        MarkState::Pending => "○",
+        MarkState::VerificationFailed => "✗",
+    };
+    let expected_right = format!(
+        "ctx 19.0k/128.0k · 1.2k tok · fuel {}/{} · {mark_glyph} {} · {} ",
+        state.fuel,
+        state.max_fuel,
+        theme::mark_label(state.mark),
+        p.name,
+    );
+    assert!(
+        row.contains("ctx 19.0k/128.0k"),
+        "top bar must render context usage span:\n{row}"
+    );
+    assert!(
+        row.contains("1.2k tok"),
+        "top bar must render session token total span:\n{row}"
+    );
+    assert!(
+        row.ends_with(&expected_right),
+        "right-aligned top bar spans must align flush to the right edge.\nexpected suffix: {expected_right:?}\nactual row:      {row:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_hr_5_compact_turn_failure_preserves_prior_delivered_switch_handoff() {
+    let dir = std::env::temp_dir().join(format!("morpheus-inv-hr5-compact-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.harness = "claude".into();
+    state.model = "claude-sonnet-4-6".into();
+    state.entries.push(EntryKind::User {
+        text: "first user message".into(),
+        expanded: None,
+    });
+    state.entries.push(EntryKind::Assistant {
+        harness: "claude".into(),
+        text: "first assistant reply".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+
+    // 1) /swap codex -> successful turn delivers & records the switch handoff.
+    state.handle_slash("swap codex");
+    state.pending_handoff = state.resumed_context.take();
+    let (tx_ok, rx_ok) = mpsc::channel();
+    state.worker_rx = Some(rx_ok);
+    tx_ok
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+            acp_session_id: None,
+            harness: "codex".into(),
+            text: "codex reply".into(),
+            tools: Vec::new(),
+            footer: "ok".into(),
+            next_fuel: None,
+            usage: None,
+        })))
+        .unwrap();
+    state.poll_worker();
+    assert!(state.last_handoff.as_ref().unwrap().delivered);
+    assert!(state.last_handoff.as_ref().unwrap().recorded_in_usage);
+    assert_eq!(state.usage_ledger.switch_count(), 1);
+
+    // 2) /compact arms a new compacted resumed_context while last_handoff stays delivered.
+    state.handle_slash("compact focus on parser");
+    let compacted = state
+        .resumed_context
+        .clone()
+        .expect("/compact must queue compacted context");
+
+    // 3) Later turn carrying compacted context fails or is cancelled.
+    state.pending_handoff = state.resumed_context.take();
+    let (_tx_c, rx_c) = mpsc::channel();
+    state.worker_rx = Some(rx_c);
+    state.cancel_active_turn(false, "user cancelled compacted turn");
+    assert_eq!(
+        state.resumed_context.as_deref(),
+        Some(compacted.as_str()),
+        "compacted context must still be restored for retry"
+    );
+    assert!(
+        state.last_handoff.as_ref().unwrap().delivered,
+        "failing/cancelling a later /compact turn must not revert prior delivered switch handoff"
+    );
+    assert_eq!(state.usage_ledger.switch_count(), 1);
+
+    // Also test WorkerResult::Error path on the compacted turn.
+    state.pending_handoff = state.resumed_context.take();
+    let (tx_err, rx_err) = mpsc::channel();
+    state.worker_rx = Some(rx_err);
+    tx_err
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Error(
+            "compact turn failed".into(),
+        ))))
+        .unwrap();
+    state.poll_worker();
+    assert_eq!(state.resumed_context.as_deref(), Some(compacted.as_str()));
+    assert!(
+        state.last_handoff.as_ref().unwrap().delivered,
+        "error on later /compact turn must keep prior switch handoff delivered == true"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inv_ua_6_apply_role_binding_updates_undelivered_handoff_target_model_on_same_harness() {
+    let dir = std::env::temp_dir().join(format!("morpheus-inv-ua6-role-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.harness = "codex".into();
+    state.model = "gpt-5-codex".into();
+    state.entries.push(EntryKind::User {
+        text: "review architecture".into(),
+        expanded: None,
+    });
+
+    // Switch to claude (non-restarting on model change), creating an undelivered handoff.
+    state.handle_slash("swap claude");
+    let initial = state.last_handoff.as_ref().expect("queued claude handoff");
+    assert_eq!(initial.audit.source_harness, "codex");
+    assert_eq!(initial.audit.target_harness, "claude");
+    assert!(!initial.delivered);
+
+    // Before sending a turn, switch role binding to a different model on the same harness (claude).
+    let binding = RoleBinding {
+        harness: "claude".into(),
+        model: "claude-opus-4-6".into(),
+        model_tier: "frontier".into(),
+        provider: None,
+    };
+    state.apply_role_binding(&binding);
+    let updated = state.last_handoff.as_ref().expect("still queued");
+    assert_eq!(updated.audit.source_harness, "codex");
+    assert_eq!(updated.audit.target_harness, "claude");
+    assert_eq!(
+        updated.target_model, "claude-opus-4-6",
+        "apply_role_binding on non-restarting same harness must sync undelivered handoff target_model"
+    );
+    assert!(!updated.delivered);
+
+    // Complete the turn on claude: handoff and turn usage must land in one bucket.
+    state.pending_handoff = state.resumed_context.take();
+    let (tx_ok, rx_ok) = mpsc::channel();
+    state.worker_rx = Some(rx_ok);
+    tx_ok
+        .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+            acp_session_id: None,
+            harness: "claude".into(),
+            text: "looks good".into(),
+            tools: Vec::new(),
+            footer: "ok".into(),
+            next_fuel: None,
+            usage: Some(TurnUsage {
+                tokens: TokenTotals {
+                    input_tokens: 800,
+                    output_tokens: 150,
+                    cached_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                },
+                context_used: Some(950),
+                window_tokens: Some(200_000),
+                accounting: None,
+            }),
+        })))
+        .unwrap();
+    state.poll_worker();
+
+    assert_eq!(state.usage_ledger.buckets().len(), 1);
+    let bucket = state
+        .usage_ledger
+        .bucket_for("claude", "claude-opus-4-6")
+        .expect("single combined bucket for handoff + turn");
+    assert_eq!(bucket.turns, 1);
+    assert_eq!(bucket.handoff_count, 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

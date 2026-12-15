@@ -5089,7 +5089,8 @@ mod tests {
         let root = crate::test_support::temp_dir("agy-compacted-intent");
         let state = root.join("state");
         let home = root.join("home");
-        let agy_dir = home.join(".gemini/antigravity-cli/brain/compacted-42/.system_generated/logs");
+        let agy_dir =
+            home.join(".gemini/antigravity-cli/brain/compacted-42/.system_generated/logs");
         std::fs::create_dir_all(&agy_dir).unwrap();
         let compact = agy_dir.join("transcript.jsonl");
         let full = agy_dir.join("transcript_full.jsonl");
@@ -5129,9 +5130,7 @@ mod tests {
         let engine = MorpheusEngine::open(&state, "host", "main").unwrap();
         let packet = resume_foreign_session(&engine, agy, "reasonix").unwrap();
         assert!(
-            packet
-                .verbatim_user_intent_and_rules
-                .contains("ZETA-99"),
+            packet.verbatim_user_intent_and_rules.contains("ZETA-99"),
             "missing full intent in sealed packet: {:?}",
             packet.verbatim_user_intent_and_rules
         );

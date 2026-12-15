@@ -754,10 +754,7 @@ fn external_harness_handoff_omits_read_handle_and_provides_real_paths() {
         assert!(block.contains(&receipt_blob.display().to_string()));
         assert!(block.contains(&artifact_blob.display().to_string()));
         assert!(block.contains(&format!("morpheus handles get {receipt_handle}")));
-        assert!(block.contains(&format!(
-            "morpheus handles get {}",
-            artifact_receipt.handle
-        )));
+        assert!(block.contains(&format!("morpheus handles get {}", artifact_receipt.handle)));
     }
 
     for builtin in ["morpheus", "builtin"] {

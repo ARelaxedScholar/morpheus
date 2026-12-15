@@ -562,16 +562,52 @@ impl CodexSession {
                     }
                 }
                 "thread/tokenUsage/updated" => {
-                    if let Some(usage) = params.get("tokenUsage") {
-                        let last = usage.get("last").unwrap_or(usage);
-                        let field = |key: &str| last.get(key).and_then(Value::as_u64).unwrap_or(0);
-                        on_event(AcpEvent::Usage(ContextUsage {
-                            input_tokens: field("inputTokens"),
-                            output_tokens: field("outputTokens"),
-                            cached_input_tokens: field("cachedInputTokens"),
-                            total_tokens: field("totalTokens"),
-                            window_tokens: usage.get("modelContextWindow").and_then(Value::as_u64),
-                        }));
+                    if let Some(usage) = params.get("tokenUsage").and_then(Value::as_object) {
+                        let field = |obj: &serde_json::Map<String, Value>, key: &str| {
+                            obj.get(key).and_then(Value::as_u64).unwrap_or(0)
+                        };
+                        let has_usage_fields = |obj: &serde_json::Map<String, Value>| {
+                            [
+                                "inputTokens",
+                                "outputTokens",
+                                "cachedInputTokens",
+                                "cacheWriteInputTokens",
+                                "totalTokens",
+                            ]
+                            .iter()
+                            .any(|key| obj.get(*key).and_then(Value::as_u64).is_some())
+                        };
+                        let last = usage
+                            .get("last")
+                            .and_then(Value::as_object)
+                            .or_else(|| has_usage_fields(usage).then_some(usage));
+                        let thread_total =
+                            usage.get("total").and_then(Value::as_object).map(|tot| {
+                                crate::usage::TokenTotals {
+                                    input_tokens: field(tot, "inputTokens"),
+                                    output_tokens: field(tot, "outputTokens"),
+                                    cached_input_tokens: field(tot, "cachedInputTokens"),
+                                    cache_creation_input_tokens: field(
+                                        tot,
+                                        "cacheWriteInputTokens",
+                                    ),
+                                }
+                            });
+                        if last.is_some() || thread_total.is_some() {
+                            on_event(AcpEvent::Usage(ContextUsage {
+                                input_tokens: last.map_or(0, |o| field(o, "inputTokens")),
+                                output_tokens: last.map_or(0, |o| field(o, "outputTokens")),
+                                cached_input_tokens: last
+                                    .map_or(0, |o| field(o, "cachedInputTokens")),
+                                cache_creation_input_tokens: last
+                                    .map_or(0, |o| field(o, "cacheWriteInputTokens")),
+                                total_tokens: last.map_or(0, |o| field(o, "totalTokens")),
+                                window_tokens: usage
+                                    .get("modelContextWindow")
+                                    .and_then(Value::as_u64),
+                                thread_total,
+                            }));
+                        }
                     }
                 }
                 "turn/completed" => {
@@ -1400,6 +1436,178 @@ for line in sys.stdin:
         let usage = usage.expect("usage event");
         assert_eq!(usage.window_tokens, None, "never invent a denominator");
         assert_eq!(usage.used_tokens(), 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn token_usage_null_total_and_null_last_preserve_baseline_without_fabricating_zeros() {
+        use crate::usage::{InputTokenAccounting, TokenTotals, TurnUsageAccumulator};
+
+        let dir = temp_dir("usage-null-total-last");
+        let mut session = spawn_mock(
+            &dir,
+            "usage_null_total_last",
+            r#"import json,sys
+thread="th";turn_idx=0
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get("method")
+    if meth=="initialize": send({"jsonrpc":"2.0","id":m["id"],"result":{}})
+    elif meth=="thread/start": send({"jsonrpc":"2.0","id":m["id"],"result":{"thread":{"id":thread}}})
+    elif meth=="turn/start":
+        turn_idx+=1
+        turn=f"tu-{turn_idx}"
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"turn":{"id":turn}}})
+        if turn_idx==1:
+            send({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"totalTokens":120,"inputTokens":100,"outputTokens":20,"cachedInputTokens":10,"cacheWriteInputTokens":0},"total":{"inputTokens":100,"outputTokens":20,"cachedInputTokens":10,"cacheWriteInputTokens":0},"modelContextWindow":200000}}})
+        elif turn_idx==2:
+            send({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"totalTokens":50,"inputTokens":40,"outputTokens":10,"cachedInputTokens":5,"cacheWriteInputTokens":0},"total":None,"modelContextWindow":200000}}})
+        elif turn_idx==3:
+            send({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":None,"total":None,"modelContextWindow":200000}}})
+        elif turn_idx==4:
+            send({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":None,"total":{"inputTokens":250,"outputTokens":70,"cachedInputTokens":30,"cacheWriteInputTokens":0},"modelContextWindow":200000}}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":f"t{turn_idx}"}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":turn,"items":[]}}})
+"#,
+        );
+
+        let mut prev_thread_total = TokenTotals::default();
+
+        // Turn 1: establishes thread_total baseline (100, 20, 10, 0).
+        let mut acc1 = TurnUsageAccumulator::default();
+        let t1 = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "m",
+                None,
+                PermissionPosture::Allow,
+                "turn 1",
+                |event| {
+                    if let AcpEvent::Usage(u) = event {
+                        acc1.push(u);
+                    }
+                },
+                |_| AcpPermissionAnswer::Cancelled,
+            )
+            .unwrap();
+        assert_eq!(t1, "t1");
+        let u1 = acc1
+            .finish(
+                Some(&mut prev_thread_total),
+                InputTokenAccounting::CacheInclusive,
+            )
+            .expect("turn 1 usage");
+        assert_eq!(u1.tokens.input_tokens, 100);
+        assert_eq!(u1.tokens.output_tokens, 20);
+        assert_eq!(prev_thread_total.input_tokens, 100);
+        assert_eq!(prev_thread_total.output_tokens, 20);
+
+        // Turn 2: `"total": null` must yield `thread_total: None`, preserve
+        // `prev_thread_total`, and accumulate `last` (40, 10, 5, 0) normally.
+        let mut acc2 = TurnUsageAccumulator::default();
+        let mut raw2 = None;
+        let t2 = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "m",
+                None,
+                PermissionPosture::Allow,
+                "turn 2",
+                |event| {
+                    if let AcpEvent::Usage(u) = event {
+                        raw2 = Some(u);
+                        acc2.push(u);
+                    }
+                },
+                |_| AcpPermissionAnswer::Cancelled,
+            )
+            .unwrap();
+        assert_eq!(t2, "t2");
+        let raw2 = raw2.expect("turn 2 usage event");
+        assert_eq!(
+            raw2.thread_total, None,
+            "total: null must parse as thread_total: None, never Some(TokenTotals::default())"
+        );
+        let u2 = acc2
+            .finish(
+                Some(&mut prev_thread_total),
+                InputTokenAccounting::CacheInclusive,
+            )
+            .expect("turn 2 accumulated usage");
+        assert_eq!(u2.tokens.input_tokens, 40);
+        assert_eq!(u2.tokens.output_tokens, 10);
+        assert_eq!(u2.tokens.cached_input_tokens, 5);
+        assert_eq!(
+            prev_thread_total.input_tokens, 100,
+            "prev_thread_total baseline must be preserved when total is null"
+        );
+        assert_eq!(prev_thread_total.output_tokens, 20);
+
+        // Turn 3: `"last": null, "total": null` must not emit a fabricated all-zero event.
+        let mut saw_t3_usage = false;
+        let t3 = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "m",
+                None,
+                PermissionPosture::Allow,
+                "turn 3",
+                |event| {
+                    if matches!(event, AcpEvent::Usage(_)) {
+                        saw_t3_usage = true;
+                    }
+                },
+                |_| AcpPermissionAnswer::Cancelled,
+            )
+            .unwrap();
+        assert_eq!(t3, "t3");
+        assert!(
+            !saw_t3_usage,
+            "last: null and total: null must not fabricate a zero usage event"
+        );
+        assert_eq!(prev_thread_total.input_tokens, 100);
+
+        // Turn 4: `"last": null` with object `"total"` computes exact delta from preserved baseline.
+        let mut acc4 = TurnUsageAccumulator::default();
+        let mut raw4 = None;
+        let t4 = session
+            .prompt_streaming_answering(
+                dir.as_path(),
+                "m",
+                None,
+                PermissionPosture::Allow,
+                "turn 4",
+                |event| {
+                    if let AcpEvent::Usage(u) = event {
+                        raw4 = Some(u);
+                        acc4.push(u);
+                    }
+                },
+                |_| AcpPermissionAnswer::Cancelled,
+            )
+            .unwrap();
+        assert_eq!(t4, "t4");
+        let raw4 = raw4.expect("turn 4 usage event");
+        assert_eq!(
+            raw4.thread_total,
+            Some(TokenTotals {
+                input_tokens: 250,
+                output_tokens: 70,
+                cached_input_tokens: 30,
+                cache_creation_input_tokens: 0,
+            })
+        );
+        let u4 = acc4
+            .finish(
+                Some(&mut prev_thread_total),
+                InputTokenAccounting::CacheInclusive,
+            )
+            .expect("turn 4 delta usage");
+        assert_eq!(u4.tokens.input_tokens, 150);
+        assert_eq!(u4.tokens.output_tokens, 50);
+        assert_eq!(u4.tokens.cached_input_tokens, 20);
+        assert_eq!(prev_thread_total.input_tokens, 250);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -390,6 +390,10 @@ morpheus init                                        # Write role profiles and o
 morpheus status                                      # Show workspace, harnesses, roles, and ledger health
 morpheus doctor                                      # Cheap health checks (--deep for probes, --json for automation)
 morpheus capabilities --json                         # Typed per-harness capability matrix (--harness NAME to filter)
+morpheus agents list --json                          # Plan steps and delegated workers in this profile
+morpheus agents inspect <id> --json                  # Task, harness, status, output and latest steering state
+morpheus agents watch <id> --jsonl                   # Replay and follow events (add --no-follow for replay only)
+morpheus agents steer <id> "Check the caller" --json # Queue an instruction for a running built-in worker
 morpheus sessions search "auth" --json               # Search resumable conversations (--include-children for sub-agents)
 morpheus sessions inspect <id> --json                # Session metadata and recent messages
 morpheus run --role implementer --harness morpheus --dry-run "check"   # Preview a gated request without calling an API
@@ -406,6 +410,19 @@ The TUI and CLI share one isolated profile store outside the repo:
 the directory's `/profile` pin, then `default`. Role definitions and plugins
 still come from `<workspace>/profiles/*.toml` and
 `<workspace>/.morpheus/plugins/`.
+
+### Following workers
+
+Use the child tab ID from `agents list`. Plan workers also carry the run ID and
+exact step ID. `watch` reads recorded events under `agents/<id>/` in the profile
+and follows new ones until the worker finishes. Older plan journals can show
+step status without a recorded stream.
+
+A `queued` receipt acknowledges the file write. At a safe turn or tool boundary
+the built-in worker reports `delivered` when it reads the instruction and
+`applied` when it adds it to the conversation. This does not guarantee that the
+model follows it. Unread instructions expire on completion. External workers
+report `unsupported` for live CLI steering.
 
 ### Finding conversations
 

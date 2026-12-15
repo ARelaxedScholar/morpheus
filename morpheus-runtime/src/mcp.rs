@@ -38,6 +38,10 @@ pub const DEFAULT_MCP_CALL_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_MCP_TIMEOUT_MS: u64 = 600_000;
 /// Cap on tools fetched from one server.
 pub const MAX_MCP_TOOLS: usize = 512;
+/// Maximum number of plugin subdirectories inspected per ambient MCP plugin tree.
+const MAX_MCP_PLUGIN_DIRS: usize = 128;
+/// Maximum size in bytes accepted for a single ambient MCP config file.
+const MAX_MCP_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 /// Cap on the total JSON schema bytes exposed to one built-in turn.
 const MAX_MCP_SCHEMA_BYTES: usize = 512 * 1024;
 /// Maximum bytes accepted for a single JSON-RPC or SSE line.
@@ -450,7 +454,9 @@ impl McpRegistry {
             registry.read_nested_plugin_configs(&home.join(".gemini/extensions"), "agy");
             registry.read_nested_plugin_configs(&home.join(".gemini/config/plugins"), "agy");
             let reasonix_home = home.join(".reasonix/config.toml");
-            if reasonix_home.is_file() {
+            if std::fs::symlink_metadata(&reasonix_home)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+            {
                 registry.read_reasonix(&reasonix_home, "reasonix");
             } else {
                 registry.read_reasonix(&home.join(".config/reasonix/config.toml"), "reasonix");
@@ -600,7 +606,7 @@ impl McpRegistry {
     }
 
     fn read_morpheus(&mut self, path: &Path, source: &str) {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_mcp_config(path) else {
             return;
         };
         let Ok(mut config) = toml::from_str::<McpConfigFile>(&text) else {
@@ -621,7 +627,7 @@ impl McpRegistry {
             return;
         };
         let path = home.join(".claude.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Some(text) = read_mcp_config(&path) else {
             return;
         };
         let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -656,16 +662,33 @@ impl McpRegistry {
     }
 
     /// Read `<root>/*/mcp_config.json` files used by Gemini/Antigravity
-    /// plugin and extension directories.
+    /// plugin and extension directories. Bounded and symlink-safe so huge
+    /// ambient trees cannot stall startup.
     fn read_nested_plugin_configs(&mut self, root: &Path, source: &str) {
+        if root.is_symlink() {
+            return;
+        }
         let Ok(entries) = std::fs::read_dir(root) else {
             return;
         };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path().join("mcp_config.json"))
-            .filter(|path| path.is_file())
-            .collect();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten().take(MAX_MCP_PLUGIN_DIRS) {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let path = entry.path().join("mcp_config.json");
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && meta.len() <= MAX_MCP_CONFIG_BYTES
+                {
+                    paths.push(path);
+                }
+            }
+        }
         paths.sort();
         for path in paths {
             self.read_json_servers(&path, source);
@@ -673,7 +696,7 @@ impl McpRegistry {
     }
 
     fn read_claude_json(&mut self, path: &Path, source: &str) {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_mcp_config(path) else {
             return;
         };
         let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -694,7 +717,7 @@ impl McpRegistry {
     /// Copilot, Cursor, Windsurf, the Claude desktop app, and workspace
     /// `.mcp.json`. Also accepts a top-level `servers` table.
     fn read_json_servers(&mut self, path: &Path, source: &str) {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_mcp_config(path) else {
             return;
         };
         let Ok(value) = serde_json::from_str::<Value>(&strip_jsonc(&text)) else {
@@ -714,7 +737,7 @@ impl McpRegistry {
     }
 
     fn read_codex(&mut self, path: &Path, source: &str) {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_mcp_config(path) else {
             return;
         };
         let Ok(table) = toml::from_str::<toml::Table>(&text) else {
@@ -771,7 +794,7 @@ impl McpRegistry {
     }
 
     fn read_opencode(&mut self, path: &Path, source: &str) {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_mcp_config(path) else {
             return;
         };
         let Ok(value) = serde_json::from_str::<Value>(&strip_jsonc(&text)) else {
@@ -841,19 +864,20 @@ impl McpRegistry {
     /// Pi stores MCP servers as `mcpServers` in JSON; some builds use a
     /// dedicated `mcp.json`, others a `settings.json` with a `mcp` object.
     fn read_pi(&mut self, path: &Path, source: &str) {
-        self.read_json_servers(path, source);
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_mcp_config(path) else {
             return;
         };
         let Ok(value) = serde_json::from_str::<Value>(&strip_jsonc(&text)) else {
             return;
         };
-        if let Some(servers) = value.get("mcp").and_then(Value::as_object) {
-            for (name, value) in servers {
-                if let Some(mut server) = parse_json_server(name, value) {
-                    server.source = source.to_string();
-                    server.source_path = path.to_path_buf();
-                    self.add_server(server);
+        for key in ["mcpServers", "servers", "mcp"] {
+            if let Some(servers) = value.get(key).and_then(Value::as_object) {
+                for (name, value) in servers {
+                    if let Some(mut server) = parse_json_server(name, value) {
+                        server.source = source.to_string();
+                        server.source_path = path.to_path_buf();
+                        self.add_server(server);
+                    }
                 }
             }
         }
@@ -861,7 +885,7 @@ impl McpRegistry {
 
     /// Reasonix declares external MCP servers as `[[plugins]]` entries.
     fn read_reasonix(&mut self, path: &Path, source: &str) {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_mcp_config(path) else {
             return;
         };
         let Ok(table) = toml::from_str::<toml::Table>(&text) else {
@@ -1053,6 +1077,16 @@ impl McpRegistry {
             }
         }
     }
+}
+
+/// Read an ambient MCP config file only when it is a regular, non-symlink
+/// file within [`MAX_MCP_CONFIG_BYTES`].
+fn read_mcp_config(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_MCP_CONFIG_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -2662,14 +2696,24 @@ fn registry_fingerprint(
 /// `read_dir` plus one stat per plugin, instead of recursing into each tree.
 fn plugin_config_state(root: &Path) -> String {
     let mut out = format!("p:{}|", root.display());
+    if root.is_symlink() {
+        out.push_str("-;");
+        return out;
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         out.push_str("-;");
         return out;
     };
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path().join("mcp_config.json"))
-        .collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten().take(MAX_MCP_PLUGIN_DIRS) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        paths.push(entry.path().join("mcp_config.json"));
+    }
     paths.sort();
     for path in paths {
         out.push_str(&file_state(&path));
@@ -3979,5 +4023,110 @@ for line in sys.stdin:
             .expect_err("failure cache is an error");
         assert_eq!(failed, "agy-node not found");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ambient_mcp_discovery_is_bounded_skips_symlinks_and_rejects_oversized_configs() {
+        let root = temp_dir("mcp-ambient-bounds");
+        let home = root.join("home");
+
+        // 1) Nested plugin entry cap (`MAX_MCP_PLUGIN_DIRS`).
+        let plugins_root = home.join(".gemini/config/plugins");
+        let total_plugins = MAX_MCP_PLUGIN_DIRS + 32;
+        for idx in 0..total_plugins {
+            let dir = plugins_root.join(format!("plugin-{idx:04}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("mcp_config.json"),
+                format!(r#"{{"mcpServers":{{"plugin-srv-{idx:04}":{{"command":"echo"}}}}}}"#),
+            )
+            .unwrap();
+        }
+
+        // 2) Small separate plugin root so symlink and size rejections are tested
+        // independently of the directory entry cap.
+        let extensions_root = home.join(".gemini/extensions");
+        let valid_dir = extensions_root.join("00-valid");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::write(
+            valid_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"valid-ext":{"command":"echo"}}}"#,
+        )
+        .unwrap();
+
+        let oversized_dir = extensions_root.join("01-oversized");
+        std::fs::create_dir_all(&oversized_dir).unwrap();
+        let oversized_json = format!(
+            r#"{{"padding":"{}","mcpServers":{{"oversized-plugin":{{"command":"echo"}}}}}}"#,
+            "a".repeat(MAX_MCP_CONFIG_BYTES as usize + 64)
+        );
+        std::fs::write(oversized_dir.join("mcp_config.json"), &oversized_json).unwrap();
+
+        // Also place an oversized top-level ambient JSON config (`read_json_servers`).
+        let cursor_dir = home.join(".cursor");
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+        let oversized_cursor = format!(
+            r#"{{"padding":"{}","mcpServers":{{"oversized-cursor":{{"command":"echo"}}}}}}"#,
+            "b".repeat(MAX_MCP_CONFIG_BYTES as usize + 64)
+        );
+        std::fs::write(cursor_dir.join("mcp.json"), &oversized_cursor).unwrap();
+
+        #[cfg(unix)]
+        {
+            let ext_dir = root.join("external-plugin");
+            std::fs::create_dir_all(&ext_dir).unwrap();
+            std::fs::write(
+                ext_dir.join("mcp_config.json"),
+                r#"{"mcpServers":{"symlink-dir-server":{"command":"echo"}}}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&ext_dir, extensions_root.join("02-symlink-dir")).unwrap();
+
+            let ext_file = root.join("external-mcp.json");
+            std::fs::write(
+                &ext_file,
+                r#"{"mcpServers":{"symlink-file-server":{"command":"echo"}}}"#,
+            )
+            .unwrap();
+            let sym_file_dir = extensions_root.join("03-symlink-file");
+            std::fs::create_dir_all(&sym_file_dir).unwrap();
+            std::os::unix::fs::symlink(&ext_file, sym_file_dir.join("mcp_config.json")).unwrap();
+        }
+
+        let registry = McpRegistry::discover_uncached(None, Some(&home), false);
+        assert!(
+            registry.get("valid-ext").is_some(),
+            "normal bounded mcp_config.json must be discovered"
+        );
+        let plugin_count = registry
+            .servers()
+            .iter()
+            .filter(|server| server.name.starts_with("plugin-srv-"))
+            .count();
+        assert!(
+            plugin_count > 0 && plugin_count <= MAX_MCP_PLUGIN_DIRS,
+            "nested plugin discovery must cap entries at MAX_MCP_PLUGIN_DIRS ({MAX_MCP_PLUGIN_DIRS}), got {plugin_count}"
+        );
+        assert!(
+            registry.get("oversized-plugin").is_none(),
+            "oversized nested mcp_config.json must be rejected"
+        );
+        assert!(
+            registry.get("oversized-cursor").is_none(),
+            "oversized ambient mcp.json must be rejected"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                registry.get("symlink-dir-server").is_none(),
+                "symlinked plugin directory must be skipped"
+            );
+            assert!(
+                registry.get("symlink-file-server").is_none(),
+                "symlinked mcp_config.json must be skipped"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

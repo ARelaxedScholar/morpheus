@@ -685,6 +685,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "toml",
  "unicode-segmentation",

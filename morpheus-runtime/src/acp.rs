@@ -86,20 +86,38 @@ pub struct ContextUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
     pub total_tokens: u64,
     /// Model context window when the harness reports one. `None` means unknown;
     /// never invent a denominator.
     pub window_tokens: Option<u64>,
+    /// Cumulative thread totals when the harness reports monotonic totals
+    /// across multi-step turns (e.g. Codex `tokenUsage.total`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_total: Option<crate::usage::TokenTotals>,
 }
 
 impl ContextUsage {
-    /// Tokens the request occupied, or the harness total when it gives one.
-    pub fn used_tokens(&self) -> u64 {
+    /// Tokens the request occupied under explicit input-token accounting, or
+    /// the harness total when it gives one.
+    pub fn used_tokens_with(&self, mode: crate::usage::InputTokenAccounting) -> u64 {
         if self.total_tokens > 0 {
             self.total_tokens
         } else {
-            self.input_tokens.saturating_add(self.output_tokens)
+            crate::usage::TokenTotals {
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                cached_input_tokens: self.cached_input_tokens,
+                cache_creation_input_tokens: self.cache_creation_input_tokens,
+            }
+            .total_tokens_with(mode)
         }
+    }
+
+    /// Tokens the request occupied, or the harness total when it gives one.
+    pub fn used_tokens(&self) -> u64 {
+        self.used_tokens_with(crate::usage::InputTokenAccounting::CacheInclusive)
     }
 }
 

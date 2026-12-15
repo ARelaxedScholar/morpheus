@@ -13,10 +13,15 @@
 
 use crate::adapters::PermissionPosture;
 use crate::error::{Result, RuntimeError};
-use crate::plan::{plan_status, PlanOutcome, PlanStep, StepOutcome, TeamPlan};
+use crate::plan::{
+    apply_mutation, direct_dependency_indices, plan_status, GraphMutation, GraphSnapshot,
+    GraphState, PlanOutcome, PlanStep, StepOutcome, TeamPlan,
+};
 use crate::sessions::{inherited_session_root, SessionLineageRecord};
 use crate::tools::{DispatchConfig, DispatchTarget};
 use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -289,6 +294,8 @@ pub struct PlanRun {
     pub root_conversation_id: Option<String>,
     pub original_prompt: String,
     pub plan: TeamPlan,
+    #[serde(flatten)]
+    pub graph: GraphState,
     pub roster: PlanRunRoster,
     pub status: PlanRunStatus,
     /// Explicit orchestration lifecycle phase (Master Plan §4.1).
@@ -333,6 +340,7 @@ impl PlanRun {
             root_conversation_id: None,
             original_prompt: original_prompt.to_string(),
             plan: plan.clone(),
+            graph: GraphState::default(),
             roster: PlanRunRoster::from_dispatch(config),
             status: PlanRunStatus::Running,
             phase: OrchestrationPhase::Executing,
@@ -365,6 +373,64 @@ impl PlanRun {
             .iter()
             .find(|step| step.id == id)
             .cloned()
+    }
+
+    /// Update the definitions and run rows together. Existing attempts and
+    /// cached evidence belong to stable IDs, never to positions in the plan.
+    pub fn apply_mutation(&mut self, mutation: GraphMutation) -> Result<()> {
+        let roster = &self.roster;
+        if matches!(mutation, GraphMutation::RequestVerification { .. })
+            && !roster
+                .reviewer
+                .as_ref()
+                .is_some_and(|target| crate::supports_native_read_only(&target.harness))
+        {
+            return Err(RuntimeError::InvalidProfile(
+                "independent verification requires a reviewer with enforced read-only mode".into(),
+            ));
+        }
+        apply_mutation(
+            &mut self.plan,
+            &mut self.graph,
+            mutation,
+            |id| {
+                self.steps
+                    .iter()
+                    .any(|s| s.id == id && s.status == "pending")
+                    && !self.completed_steps.iter().any(|s| s.id == id)
+            },
+            |role| match role {
+                "implementer" => roster.implementer.is_some(),
+                "reviewer" => roster.reviewer.is_some(),
+                _ => false,
+            },
+        )
+        .map_err(RuntimeError::InvalidProfile)?;
+        let mut old = std::mem::take(&mut self.steps);
+        self.steps = self
+            .plan
+            .steps
+            .iter()
+            .map(|step| {
+                let mut row = old
+                    .iter()
+                    .position(|s| s.id == step.id)
+                    .map(|index| old.swap_remove(index))
+                    .unwrap_or_else(|| PlanRunStep::new(step));
+                if self.graph.blockers.contains_key(&step.id) {
+                    row.status = "blocked".into();
+                }
+                row
+            })
+            .collect();
+        self.outcome = None;
+        // Extending a finished run never launches work. Resume is explicit.
+        if self.status == PlanRunStatus::Completed {
+            self.status = PlanRunStatus::Interrupted;
+            self.phase = OrchestrationPhase::Blocked;
+        }
+        self.touch();
+        Ok(())
     }
 
     pub fn transition_phase(&mut self, next: OrchestrationPhase) -> Result<()> {
@@ -453,15 +519,26 @@ impl PlanRun {
         self.status = if cancelled {
             PlanRunStatus::Cancelled
         } else if matches!(plan_status(outcome), "pass" | "unverified") {
-            // Every step executed. `unverified` is an honest outcome label
-            // (no reviewer ran), not an interrupted run to resume.
-            PlanRunStatus::Completed
+            // A follow-up can commit between the final wave check and finish.
+            // Preserve the same resumable state as a post-completion addition.
+            if self
+                .plan
+                .steps
+                .iter()
+                .any(|step| !outcome.steps.iter().any(|s| s.id == step.id))
+            {
+                self.outcome = None;
+                PlanRunStatus::Interrupted
+            } else {
+                PlanRunStatus::Completed
+            }
         } else {
             PlanRunStatus::Failed
         };
         self.phase = match self.status {
             PlanRunStatus::Completed => OrchestrationPhase::Completed,
             PlanRunStatus::Cancelled => OrchestrationPhase::Cancelled,
+            PlanRunStatus::Failed if !self.graph.blockers.is_empty() => OrchestrationPhase::Blocked,
             PlanRunStatus::Failed => OrchestrationPhase::Failed,
             PlanRunStatus::Running | PlanRunStatus::Interrupted => OrchestrationPhase::Blocked,
         };
@@ -489,11 +566,13 @@ impl PlanRun {
         reset.insert(step_id.to_string());
         loop {
             let mut added = false;
-            for step in &self.plan.steps {
+            for (index, step) in self.plan.steps.iter().enumerate() {
                 if reset.contains(&step.id) {
                     continue;
                 }
-                let depends = step.depends_on.iter().any(|dep| reset.contains(dep))
+                let depends = direct_dependency_indices(&self.plan, index)
+                    .into_iter()
+                    .any(|dep| reset.contains(&self.plan.steps[dep].id))
                     || step
                         .repairs
                         .as_deref()
@@ -507,10 +586,12 @@ impl PlanRun {
                 break;
             }
         }
+        // Only an explicit retry of the blocked task releases its blocker.
+        self.graph.blockers.remove(step_id);
         self.completed_steps
             .retain(|done| !reset.contains(&done.id));
         for run_step in &mut self.steps {
-            if reset.contains(&run_step.id) {
+            if reset.contains(&run_step.id) && !self.graph.blockers.contains_key(&run_step.id) {
                 run_step.status = "pending".to_string();
             }
         }
@@ -603,36 +684,62 @@ impl PlanJournal {
         Ok(journal)
     }
 
-    pub fn load(state_dir: &Path, id: &str) -> Result<Self> {
+    /// Observe a run without taking ownership or changing a live runner's status.
+    pub fn read(state_dir: &Path, id: &str) -> Result<PlanRun> {
         PlanRun::validate_id(id)?;
         let path = Self::plans_dir(state_dir).join(format!("{id}.json"));
-        let bytes = std::fs::read(&path).map_err(|error| {
+        Self::read_path(&path, id)
+    }
+
+    fn read_path(path: &Path, id: &str) -> Result<PlanRun> {
+        let bytes = std::fs::read(path).map_err(|error| {
             RuntimeError::InvalidProfile(format!("read plan run {}: {error}", path.display()))
         })?;
-        let mut run: PlanRun = serde_json::from_slice(&bytes).map_err(|error| {
+        let run: PlanRun = serde_json::from_slice(&bytes).map_err(|error| {
             RuntimeError::InvalidProfile(format!("parse plan run {}: {error}", path.display()))
         })?;
+        if run.id != id {
+            return Err(RuntimeError::InvalidProfile(format!(
+                "plan run id mismatch for {id}"
+            )));
+        }
         if run.version != PLAN_RUN_VERSION {
             return Err(RuntimeError::InvalidProfile(format!(
                 "plan run {id} uses schema v{} (this build expects v{PLAN_RUN_VERSION})",
                 run.version
             )));
         }
-        // A run recorded as Running belongs to a process that is not this one.
-        // Treat it as interrupted so a resume is explicit.
-        if run.status == PlanRunStatus::Running {
-            run.mark_interrupted();
-        }
-        let journal = Self {
-            path,
+        Ok(run)
+    }
+
+    /// Open a handle without changing a running plan. Inspection and mutation
+    /// must not claim the run or mark a live worker interrupted.
+    pub fn open(state_dir: &Path, id: &str) -> Result<Self> {
+        let run = Self::read(state_dir, id)?;
+        Ok(Self {
+            path: Self::plans_dir(state_dir).join(format!("{id}.json")),
             run: Arc::new(Mutex::new(run)),
-        };
-        journal.save()?;
+        })
+    }
+
+    pub fn load(state_dir: &Path, id: &str) -> Result<Self> {
+        let journal = Self::open(state_dir, id)?;
+        if journal.run.lock().unwrap_or_else(|e| e.into_inner()).status == PlanRunStatus::Running {
+            journal.update(PlanRun::mark_interrupted)?;
+        }
         Ok(journal)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn agent_store(&self) -> Result<crate::agents::AgentStore> {
+        // Both constructors place journals under <profile>/plans/<run>.json.
+        let profile = self.path.parent().and_then(Path::parent).ok_or_else(|| {
+            RuntimeError::InvalidProfile("plan journal has no profile directory".into())
+        })?;
+        Ok(crate::agents::AgentStore::new(profile))
     }
 
     pub fn run_id(&self) -> String {
@@ -667,52 +774,127 @@ impl PlanJournal {
             .unwrap_or(None)
     }
 
+    /// Readers see one complete snapshot via atomic rename. The lock must
+    /// outlive replacement of the JSON inode, so lock the containing directory.
+    fn lock_store(&self) -> Result<File> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| RuntimeError::InvalidProfile("plan run path has no parent".into()))?;
+        let dir = File::open(parent)?;
+        dir.lock()?;
+        Ok(dir)
+    }
+
+    fn transact<T>(&self, change: impl FnOnce(&mut PlanRun) -> Result<T>) -> Result<T> {
+        let mut cached = self.run.lock().unwrap_or_else(|poison| poison.into_inner());
+        let dir = self.lock_store()?;
+        // Another process may have edited the graph while a child ran. Always
+        // merge the next receipt into the latest committed run under the lock.
+        let mut run = Self::read_path(&self.path, &cached.id)?;
+        let result = change(&mut run)?;
+        self.write(&run)?;
+        *cached = run;
+        dir.sync_all()?;
+        Ok(result)
+    }
+
     pub fn update<F>(&self, update: F) -> Result<()>
     where
         F: FnOnce(&mut PlanRun),
     {
-        {
-            let mut run = self.run.lock().unwrap_or_else(|poison| poison.into_inner());
-            update(&mut run);
-        }
-        self.save()
+        self.transact(|run| {
+            update(run);
+            Ok(())
+        })
+    }
+
+    pub fn apply_mutation(&self, mutation: GraphMutation) -> Result<()> {
+        self.transact(|run| run.apply_mutation(mutation))
+    }
+
+    /// Check and claim a scheduled step in the same transaction. An operator
+    /// may have edited a pending sibling after the wave was selected.
+    pub fn start_step(&self, expected: &PlanStep) -> Result<()> {
+        self.transact(|run| {
+            if run.graph.blockers.contains_key(&expected.id) || !run.plan.steps.contains(expected) {
+                return Err(RuntimeError::InvalidProfile(format!(
+                    "step {:?} changed during dispatch, resume to reschedule",
+                    expected.id
+                )));
+            }
+            run.record_started(&expected.id, &expected.role);
+            Ok(())
+        })
+    }
+
+    /// Revision last observed by this handle, including receipt writes.
+    pub fn graph_revision(&self) -> usize {
+        self.run
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .graph
+            .mutations
+            .len()
+    }
+
+    pub fn graph_snapshot(&self, revision: usize) -> Result<Option<GraphSnapshot>> {
+        let mut cached = self.run.lock().unwrap_or_else(|poison| poison.into_inner());
+        *cached = Self::read_path(&self.path, &cached.id)?;
+        let latest = cached.graph.mutations.len();
+        Ok((latest != revision).then(|| GraphSnapshot {
+            revision: latest,
+            plan: cached.plan.clone(),
+            blockers: cached.graph.blockers.clone(),
+        }))
     }
 
     /// Reset `step_id` and its transitive dependents to pending, persist the
     /// journal atomically, and return the ordered list of reset step ids.
     pub fn reset_step_for_retry(&self, step_id: &str) -> Result<Vec<String>> {
-        let reset = {
-            let mut run = self.run.lock().unwrap_or_else(|poison| poison.into_inner());
-            run.reset_step_for_retry(step_id)?
-        };
-        self.save()?;
-        Ok(reset)
+        self.transact(|run| run.reset_step_for_retry(step_id))
     }
 
     pub fn save(&self) -> Result<()> {
-        let run = self
-            .run
-            .lock()
-            .map(|run| run.clone())
-            .unwrap_or_else(|poison| poison.into_inner().clone());
-        let bytes = serde_json::to_vec_pretty(&run)?;
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| RuntimeError::InvalidProfile("plan run path has no parent".into()))?;
-        std::fs::create_dir_all(parent)?;
-        let tmp = parent.join(format!(".{}.tmp", run.id));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &self.path)?;
+        let run = self.run.lock().unwrap_or_else(|poison| poison.into_inner());
+        let dir = self.lock_store()?;
+        if self.path.try_exists()? && *run != Self::read_path(&self.path, &run.id)? {
+            return Err(RuntimeError::InvalidProfile(
+                "cannot overwrite a newer plan run".into(),
+            ));
+        }
+        self.write(&run)?;
+        dir.sync_all()?;
         Ok(())
     }
 
+    fn write(&self, run: &PlanRun) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(run)?;
+        let tmp = self.path.with_extension("tmp");
+        let result = (|| {
+            let mut file = File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, &self.path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        Ok(result?)
+    }
+
     pub fn list(state_dir: &Path) -> Result<Vec<PlanRunSummary>> {
+        let mut runs = Vec::new();
+        Self::visit(state_dir, |run| runs.push(run.summary()))?;
+        runs.sort_by_key(|run| std::cmp::Reverse(run.updated_at_unix_ms));
+        Ok(runs)
+    }
+
+    pub(crate) fn visit(state_dir: &Path, mut visit: impl FnMut(PlanRun)) -> Result<()> {
         let dir = Self::plans_dir(state_dir);
         if !dir.is_dir() {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let mut runs = Vec::new();
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -725,10 +907,9 @@ impl PlanJournal {
             let Ok(run) = serde_json::from_slice::<PlanRun>(&bytes) else {
                 continue;
             };
-            runs.push(run.summary());
+            visit(run);
         }
-        runs.sort_by_key(|run| std::cmp::Reverse(run.updated_at_unix_ms));
-        Ok(runs)
+        Ok(())
     }
 
     /// Newest resumable run for one workspace. Used by the TUI startup hint and
@@ -842,6 +1023,187 @@ mod tests {
         assert_eq!(snapshot.completed_outcome("s1"), Some(completed));
         assert_eq!(snapshot.steps[0].attempts.len(), 1);
         assert_eq!(PlanJournal::list(&dir).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn graph_run(dir: &Path) -> PlanRun {
+        let target = DispatchTarget {
+            harness: "reasonix".into(),
+            model: "fixture".into(),
+            provider: None,
+        };
+        let config = DispatchConfig {
+            implementer: Some(target.clone()),
+            reviewer: Some(target),
+            ..Default::default()
+        };
+        PlanRun::new(dir, "main", &plan(), "ship it", &config)
+    }
+
+    fn add(id: &str, deps: &[&str]) -> GraphMutation {
+        GraphMutation::AddStep {
+            step: PlanStep {
+                id: id.into(),
+                depends_on: deps.iter().map(|dep| dep.to_string()).collect(),
+                ..plan().steps.remove(0)
+            },
+        }
+    }
+
+    #[test]
+    fn graph_running_and_completed_rows_are_immutable_and_roster_is_enforced() {
+        let mut run = graph_run(Path::new("."));
+        run.apply_mutation(add("other", &[])).unwrap();
+        let step = run.plan.steps[0].clone();
+        run.record_started("s1", &step.role);
+        for completed in [false, true] {
+            if completed {
+                run.record_completed(
+                    &step,
+                    &StepOutcome {
+                        id: step.id.clone(),
+                        role: step.role.clone(),
+                        status: "ok".into(),
+                        output: "evidence".into(),
+                        is_error: false,
+                    },
+                );
+            }
+            let before = run.clone();
+            for change in [
+                GraphMutation::ReportBlocker {
+                    step_id: "s1".into(),
+                    reason: "wait".into(),
+                },
+                GraphMutation::AddDependency {
+                    step_id: "s1".into(),
+                    depends_on: "other".into(),
+                },
+                GraphMutation::Decompose {
+                    step_id: "s1".into(),
+                    substeps: vec![],
+                },
+            ] {
+                assert!(run
+                    .apply_mutation(change)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not pending"));
+                assert_eq!(run, before);
+            }
+        }
+        let verify = GraphMutation::RequestVerification {
+            step_id: "s1".into(),
+            id: "audit".into(),
+            task: "audit s1".into(),
+        };
+        let target = run.roster.reviewer.take();
+        assert!(run.apply_mutation(verify.clone()).is_err());
+        run.roster.reviewer = target;
+        run.apply_mutation(verify).unwrap();
+        assert_eq!(run.steps[2].role, "reviewer");
+        assert_eq!(run.completed_outcome("s1").unwrap().output, "evidence");
+    }
+
+    #[test]
+    fn graph_journal_merges_live_edits_and_resumes_with_blockers_and_evidence() {
+        let dir = temp_dir("live-edits");
+        let worker = PlanJournal::create(&dir, graph_run(&dir)).unwrap();
+        let id = worker.run_id();
+        let original = std::fs::read(worker.path()).unwrap();
+        let legacy: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        assert!(legacy.get("mutations").is_none() && legacy.get("blockers").is_none());
+        let editor = PlanJournal::open(&dir, &id).unwrap();
+        assert_eq!(editor.snapshot().graph, GraphState::default());
+        let step = plan().steps.remove(0);
+        worker.start_step(&step).unwrap();
+        editor.apply_mutation(add("next", &["s1"])).unwrap();
+        editor
+            .apply_mutation(GraphMutation::ReportBlocker {
+                step_id: "next".into(),
+                reason: "waiting for input".into(),
+            })
+            .unwrap();
+        assert_eq!(editor.snapshot().status, PlanRunStatus::Running);
+        let completed = StepOutcome {
+            id: "s1".into(),
+            role: "implementer".into(),
+            status: "ok".into(),
+            output: "result".into(),
+            is_error: false,
+        };
+        worker
+            .update(|run| {
+                run.record_finished("s1", "implementer", 1, "ok", "result", false, 10);
+                run.record_completed(&step, &completed);
+            })
+            .unwrap();
+        assert_eq!(worker.graph_snapshot(0).unwrap().unwrap().revision, 2);
+        let resumed = PlanJournal::load(&dir, &id).unwrap();
+        let snap = resumed.snapshot();
+        assert_eq!(snap.graph.mutations.len(), 2);
+        assert_eq!(snap.graph.blockers["next"], "waiting for input");
+        assert_eq!(snap.step("next").unwrap().status, "blocked");
+        assert_eq!(snap.plan.steps[1].depends_on, ["s1"]);
+        assert_eq!(snap.step("s1").unwrap().attempts.len(), 1);
+        assert_eq!(snap.completed_outcome("s1"), Some(completed));
+
+        let bytes = std::fs::read(worker.path()).unwrap();
+        assert!(resumed.apply_mutation(add("s1", &[])).is_err());
+        assert_eq!(resumed.snapshot(), snap);
+        assert_eq!(std::fs::read(worker.path()).unwrap(), bytes);
+        resumed.reset_step_for_retry("next").unwrap();
+        let retry = PlanJournal::read(&dir, &id).unwrap();
+        assert!(retry.graph.blockers.is_empty());
+        assert_eq!(retry.graph.mutations.len(), 2);
+        assert_eq!(retry.step("next").unwrap().status, "pending");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn graph_edit_racing_finish_keeps_new_work_resumable_in_either_order() {
+        let dir = temp_dir("finish-edit");
+        let worker = PlanJournal::create(&dir, graph_run(&dir)).unwrap();
+        let editor = PlanJournal::open(&dir, &worker.run_id()).unwrap();
+        let first = StepOutcome {
+            id: "s1".into(),
+            role: "implementer".into(),
+            status: "ok".into(),
+            output: "built".into(),
+            is_error: false,
+        };
+        worker
+            .update(|run| run.record_completed(&plan().steps[0], &first))
+            .unwrap();
+        let outcome = PlanOutcome {
+            goal: plan().goal,
+            steps: vec![first],
+            rounds: 0,
+            repairs: 0,
+            verdict: None,
+            stopped: None,
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| worker.update(|run| run.finish(&outcome, false)).unwrap());
+            scope.spawn(|| editor.apply_mutation(add("extra", &["s1"])).unwrap());
+        });
+        let run = PlanJournal::read(&dir, &worker.run_id()).unwrap();
+        assert_eq!(run.status, PlanRunStatus::Interrupted);
+        assert!(run.outcome.is_none());
+        assert_eq!(run.completed_steps, outcome.steps);
+        assert_eq!(run.step("extra").unwrap().status, "pending");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn graph_journal_io_failure_leaves_memory_and_disk_unchanged() {
+        let dir = temp_dir("graph-rollback");
+        let journal = PlanJournal::create(&dir, graph_run(&dir)).unwrap();
+        let before = journal.snapshot();
+        std::fs::create_dir(journal.path().with_extension("tmp")).unwrap();
+        assert!(journal.apply_mutation(add("extra", &[])).is_err());
+        assert_eq!(journal.snapshot(), before);
+        assert_eq!(PlanJournal::read(&dir, &before.id).unwrap(), before);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -8,8 +8,9 @@
 //! build directories.
 
 use crate::error::{Result, RuntimeError};
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -182,6 +183,12 @@ fn has_head_commit(root: &Path) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
+/// Return true only when `dir` is inside a Git repository with a valid `HEAD`
+/// commit (false for non-git directories and unborn repositories).
+pub fn has_git_head(dir: &Path) -> bool {
+    git_repo_root(dir).is_some_and(|root| has_head_commit(&root))
+}
+
 /// Snapshot the entire non-ignored working tree into a Git tree object using a
 /// temporary `GIT_INDEX_FILE`, leaving the user's real `.git/index` untouched.
 /// Maximum size of a single untracked file included in an automatic checkpoint
@@ -214,7 +221,12 @@ fn snapshot_working_tree(root: &Path) -> Result<String> {
     //    directories (ML weights, videos, datasets) never stall dispatch or
     //    bloat `.git/objects`.
     let mut ls = git_cmd(root);
-    ls.args(["ls-files", "--others", "--exclude-standard", "-z"]);
+    ls.env("GIT_INDEX_FILE", tmp_idx.path()).args([
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ]);
     let ls_out = ls
         .output()
         .map_err(|e| RuntimeError::Adapter(format!("git ls-files failed: {e}")))?;
@@ -261,7 +273,6 @@ fn snapshot_working_tree(root: &Path) -> Result<String> {
                 RuntimeError::Adapter(format!("git add untracked spawn failed: {e}"))
             })?;
             if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
                 for p in staged_paths {
                     let _ = stdin.write_all(p);
                     let _ = stdin.write_all(&[0]);
@@ -866,6 +877,678 @@ pub fn remove_worktree(dir: &Path, query: &str, force: bool) -> Result<PathBuf> 
     Ok(target.path)
 }
 
+/// Summary of integrating one isolated step worktree into the base workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeIntegrationOutcome {
+    pub step_id: String,
+    pub worktree_id: String,
+    pub paths_applied: Vec<String>,
+    pub paths_deleted: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TreeDeltaEntry {
+    Present { mode: String, oid: String },
+    Deleted,
+}
+
+#[derive(Debug, Clone)]
+struct WorktreeEntry {
+    root: PathBuf,
+    preserved: bool,
+}
+
+fn reject_symlink(path: &Path, label: &str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(RuntimeError::Integrity(format!(
+            "{label} must not be a symlink: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn ensure_real_dir(path: &Path, label: &str) -> Result<()> {
+    reject_symlink(path, label)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(RuntimeError::Adapter(format!(
+                    "{label} is not a directory: {}",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path)?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    reject_symlink(path, label)?;
+    Ok(())
+}
+
+fn validate_relative_repo_path(rel: &str) -> Result<()> {
+    if rel.is_empty() {
+        return Err(RuntimeError::Integrity(
+            "empty path in git tree delta".into(),
+        ));
+    }
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg == ".git" {
+                    return Err(RuntimeError::Integrity(format!(
+                        "refusing to mutate .git path: {rel:?}"
+                    )));
+                }
+            }
+            _ => {
+                return Err(RuntimeError::Integrity(format!(
+                    "unsafe path in git tree delta: {rel:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn diff_tree_entries(
+    root: &Path,
+    from_tree: &str,
+    to_tree: &str,
+) -> Result<BTreeMap<String, TreeDeltaEntry>> {
+    if from_tree == to_tree {
+        return Ok(BTreeMap::new());
+    }
+    let output = git_cmd(root)
+        .args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            from_tree,
+            to_tree,
+        ])
+        .output()
+        .map_err(|err| RuntimeError::Adapter(format!("git diff-tree failed: {err}")))?;
+    if !output.status.success() {
+        return Err(RuntimeError::Adapter(format!(
+            "git diff-tree failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let mut delta = BTreeMap::new();
+    let mut parts = output.stdout.split(|&b| b == 0);
+    while let Some(meta_bytes) = parts.next() {
+        if meta_bytes.is_empty() {
+            continue;
+        }
+        let meta = std::str::from_utf8(meta_bytes).map_err(|err| {
+            RuntimeError::Adapter(format!("git diff-tree metadata is not UTF-8: {err}"))
+        })?;
+        let Some(rest) = meta.strip_prefix(':') else {
+            return Err(RuntimeError::Adapter(format!(
+                "unexpected git diff-tree header: {meta:?}"
+            )));
+        };
+        let mut fields = rest.split_ascii_whitespace();
+        let _old_mode = fields.next();
+        let Some(new_mode) = fields.next() else {
+            return Err(RuntimeError::Adapter(format!(
+                "malformed git diff-tree entry: {meta:?}"
+            )));
+        };
+        let _old_oid = fields.next();
+        let Some(new_oid) = fields.next() else {
+            return Err(RuntimeError::Adapter(format!(
+                "malformed git diff-tree entry: {meta:?}"
+            )));
+        };
+        let Some(status) = fields.next() else {
+            return Err(RuntimeError::Adapter(format!(
+                "malformed git diff-tree entry: {meta:?}"
+            )));
+        };
+        let Some(path_bytes) = parts.next() else {
+            return Err(RuntimeError::Adapter(
+                "git diff-tree missing path after metadata".into(),
+            ));
+        };
+        let path = std::str::from_utf8(path_bytes)
+            .map_err(|err| {
+                RuntimeError::Adapter(format!("git diff-tree path is not UTF-8: {err}"))
+            })?
+            .to_string();
+        let entry = if status == "D" || new_mode == "000000" {
+            TreeDeltaEntry::Deleted
+        } else {
+            TreeDeltaEntry::Present {
+                mode: new_mode.to_string(),
+                oid: new_oid.to_string(),
+            }
+        };
+        delta.insert(path, entry);
+    }
+    Ok(delta)
+}
+
+fn is_strict_ancestor(ancestor: &str, descendant: &str) -> bool {
+    descendant.len() > ancestor.len()
+        && descendant.starts_with(ancestor)
+        && descendant.as_bytes().get(ancestor.len()) == Some(&b'/')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AncestorWalk {
+    AllDirs,
+    MissingOrNonDir,
+}
+
+fn check_repo_ancestors_no_symlinks(root: &Path, rel: &str, action: &str) -> Result<AncestorWalk> {
+    validate_relative_repo_path(rel)?;
+    let components: Vec<_> = Path::new(rel).components().collect();
+    let mut cur = root.to_path_buf();
+    for comp in &components[..components.len().saturating_sub(1)] {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(RuntimeError::Integrity(format!(
+                    "refusing to traverse symlink ancestor while {action} {rel:?}: {}",
+                    cur.display()
+                )));
+            }
+            Ok(meta) if !meta.is_dir() => return Ok(AncestorWalk::MissingOrNonDir),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(AncestorWalk::MissingOrNonDir);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(AncestorWalk::AllDirs)
+}
+
+fn materialize_step_subdir(wt_root: &Path, rel: &Path) -> Result<PathBuf> {
+    let mut cur = wt_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg == ".git" {
+                    return Err(RuntimeError::Integrity(format!(
+                        "step workspace subdirectory must not traverse .git: {}",
+                        rel.display()
+                    )));
+                }
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(RuntimeError::Integrity(format!(
+                            "step workspace subdirectory component must not be a symlink: {}",
+                            cur.display()
+                        )));
+                    }
+                    Ok(meta) if !meta.is_dir() => {
+                        return Err(RuntimeError::Adapter(format!(
+                            "step workspace subdirectory component is not a directory: {}",
+                            cur.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            _ => {
+                return Err(RuntimeError::Integrity(format!(
+                    "unsafe step workspace subdirectory: {}",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    match std::fs::symlink_metadata(&cur) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(RuntimeError::Integrity(format!(
+                "step workspace subdirectory must not be a symlink: {}",
+                cur.display()
+            )));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(RuntimeError::Adapter(format!(
+                "step workspace subdirectory is not a directory: {}",
+                cur.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&cur)?;
+            reject_symlink(&cur, "step workspace subdirectory")?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(cur)
+}
+
+fn remove_repo_file_and_prune(root: &Path, rel: &str) -> Result<()> {
+    if check_repo_ancestors_no_symlinks(root, rel, "removing")? != AncestorWalk::AllDirs {
+        return Ok(());
+    }
+    let full = root.join(rel);
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) => {
+            if meta.is_file() || meta.file_type().is_symlink() {
+                std::fs::remove_file(&full)?;
+            } else if meta.is_dir() {
+                std::fs::remove_dir_all(&full)?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+    let mut parent = full.parent();
+    while let Some(dir_path) = parent {
+        if dir_path == root {
+            break;
+        }
+        if std::fs::remove_dir(dir_path).is_err() {
+            break;
+        }
+        parent = dir_path.parent();
+    }
+    Ok(())
+}
+
+fn checkout_paths_from_tree(root: &Path, tree_oid: &str, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    for rel in paths {
+        let _ = check_repo_ancestors_no_symlinks(root, rel, "checking out")?;
+    }
+    let tmp_idx = TempIndexGuard::new();
+    let mut read_tree = git_cmd(root);
+    read_tree
+        .env("GIT_INDEX_FILE", tmp_idx.path())
+        .args(["read-tree", tree_oid]);
+    let _ = run_git_text(read_tree, "git read-tree (worktree integrate)")?;
+
+    let mut checkout = git_cmd(root);
+    checkout
+        .env("GIT_INDEX_FILE", tmp_idx.path())
+        .args(["checkout-index", "-f", "--stdin", "-z"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = checkout
+        .spawn()
+        .map_err(|err| RuntimeError::Adapter(format!("git checkout-index spawn failed: {err}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for path in paths {
+            stdin.write_all(path.as_bytes()).map_err(|err| {
+                RuntimeError::Adapter(format!("git checkout-index stdin write failed: {err}"))
+            })?;
+            stdin.write_all(&[0]).map_err(|err| {
+                RuntimeError::Adapter(format!("git checkout-index stdin write failed: {err}"))
+            })?;
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|err| RuntimeError::Adapter(format!("git checkout-index wait failed: {err}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(RuntimeError::Adapter(format!(
+            "git checkout-index failed: {}",
+            if stderr.is_empty() {
+                format!("git exited with {}", out.status)
+            } else {
+                stderr
+            }
+        )));
+    }
+    Ok(())
+}
+
+/// Coordinator for one parallel-writer wave executing in detached Git worktrees.
+///
+/// Captures an atomic pre-wave rollback checkpoint pinning the exact current
+/// working tree (including uncommitted edits from earlier waves) without
+/// mutating `HEAD` or `.git/index`. Each step runs in its own detached
+/// worktree checked out at that checkpoint commit, integrates deterministically
+/// with exact path-delta conflict detection, and rolls back atomically on
+/// conflict while preserving the conflicted worktree on disk for inspection.
+#[derive(Debug)]
+pub struct WorktreeWave {
+    repo_root: PathBuf,
+    base_rel_subdir: Option<PathBuf>,
+    worktrees_root: PathBuf,
+    wave_dir: PathBuf,
+    checkpoint: GitCheckpoint,
+    base_commit_oid: String,
+    base_tree_oid: String,
+    next_seq: u64,
+    worktrees: BTreeMap<String, WorktreeEntry>,
+    step_owners: BTreeMap<String, String>,
+}
+
+impl WorktreeWave {
+    /// Start an isolated worktree wave for `base_dir` under
+    /// `<state_dir>/worktrees/plan-<wave_id>`.
+    pub fn begin(base_dir: &Path, state_dir: &Path, tab: &str, wave_id: &str) -> Result<Self> {
+        reject_symlink(base_dir, "workspace directory")?;
+        reject_symlink(state_dir, "state directory")?;
+        let repo_root = git_repo_root(base_dir)
+            .ok_or_else(|| RuntimeError::Adapter("not inside a git repository".into()))?;
+        if !has_head_commit(&repo_root) {
+            return Err(RuntimeError::Adapter(
+                "git repository has no HEAD commit".into(),
+            ));
+        }
+
+        let canon_root = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+        let canon_base = std::fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+        let base_rel_subdir = canon_base
+            .strip_prefix(&canon_root)
+            .ok()
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+
+        let wave_seg = sanitize_ref_segment(wave_id, "wave");
+        let worktrees_root = state_dir.join("worktrees");
+        ensure_real_dir(&worktrees_root, "worktrees directory")?;
+        let wave_dir = worktrees_root.join(format!("plan-{wave_seg}"));
+        ensure_real_dir(&wave_dir, "worktree wave directory")?;
+
+        let checkpoint =
+            create_checkpoint(&repo_root, tab, &format!("pre-worktree-wave {wave_seg}"))?;
+        let base_commit_oid = checkpoint.commit_oid.clone();
+        let base_tree_oid = checkpoint.tree_oid.clone();
+
+        Ok(Self {
+            repo_root,
+            base_rel_subdir,
+            worktrees_root,
+            wave_dir,
+            checkpoint,
+            base_commit_oid,
+            base_tree_oid,
+            next_seq: 1,
+            worktrees: BTreeMap::new(),
+            step_owners: BTreeMap::new(),
+        })
+    }
+
+    /// The pre-wave rollback checkpoint pinned by [`Self::begin`].
+    pub fn checkpoint(&self) -> &GitCheckpoint {
+        &self.checkpoint
+    }
+
+    /// Paths of conflicted worktrees preserved on disk for operator inspection.
+    pub fn preserved_worktrees(&self) -> Vec<PathBuf> {
+        self.worktrees
+            .values()
+            .filter(|entry| entry.preserved)
+            .map(|entry| entry.root.clone())
+            .collect()
+    }
+
+    /// Create a detached isolated Git worktree for `step_id` checked out at the
+    /// wave's pre-wave checkpoint commit.
+    pub fn prepare_step(&mut self, step_id: &str) -> Result<(String, PathBuf)> {
+        ensure_real_dir(&self.worktrees_root, "worktrees directory")?;
+        ensure_real_dir(&self.wave_dir, "worktree wave directory")?;
+
+        let step_seg = sanitize_ref_segment(step_id, "step");
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let worktree_id = format!("{step_seg}-{seq}");
+        let wt_root = self.wave_dir.join(&worktree_id);
+
+        match std::fs::symlink_metadata(&wt_root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(RuntimeError::Integrity(format!(
+                    "worktree target must not be a symlink: {}",
+                    wt_root.display()
+                )));
+            }
+            Ok(_) => {
+                return Err(RuntimeError::Adapter(format!(
+                    "worktree target path already exists: {}",
+                    wt_root.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let mut cmd = git_cmd(&self.repo_root);
+        cmd.args(["worktree", "add", "--detach"])
+            .arg(&wt_root)
+            .arg(&self.base_commit_oid);
+        let _ = run_git_text(cmd, "git worktree add --detach")?;
+
+        let cleanup_new_wt = |repo_root: &Path, wt_root: &Path| {
+            let removed = git_cmd(repo_root)
+                .args(["worktree", "remove", "--force"])
+                .arg(wt_root)
+                .output()
+                .is_ok_and(|out| out.status.success());
+            if !removed && wt_root.exists() {
+                let _ = std::fs::remove_dir_all(wt_root);
+                let _ = git_cmd(repo_root).args(["worktree", "prune"]).output();
+            }
+        };
+
+        if let Err(err) = reject_symlink(&wt_root, "step worktree directory") {
+            cleanup_new_wt(&self.repo_root, &wt_root);
+            return Err(err);
+        }
+        let step_workspace = match &self.base_rel_subdir {
+            Some(rel) => match materialize_step_subdir(&wt_root, rel) {
+                Ok(sub) => sub,
+                Err(err) => {
+                    cleanup_new_wt(&self.repo_root, &wt_root);
+                    return Err(err);
+                }
+            },
+            None => wt_root.clone(),
+        };
+
+        self.worktrees.insert(
+            worktree_id.clone(),
+            WorktreeEntry {
+                root: wt_root,
+                preserved: false,
+            },
+        );
+        Ok((worktree_id, step_workspace))
+    }
+
+    /// Integrate `worktree_id` into `repo_root` with exact path-delta conflict
+    /// detection. On conflict, marks the worktree preserved and returns `Err`
+    /// without modifying `repo_root`.
+    pub fn integrate(
+        &mut self,
+        step_id: &str,
+        worktree_id: &str,
+    ) -> std::result::Result<WorktreeIntegrationOutcome, String> {
+        let wt_root = self
+            .worktrees
+            .get(worktree_id)
+            .map(|entry| entry.root.clone())
+            .ok_or_else(|| format!("unknown worktree {worktree_id:?} for step {step_id}"))?;
+
+        let wt_tree = snapshot_working_tree(&wt_root).map_err(|e| e.to_string())?;
+        let current_base_tree =
+            snapshot_working_tree(&self.repo_root).map_err(|e| e.to_string())?;
+
+        let step_delta = diff_tree_entries(&self.repo_root, &self.base_tree_oid, &wt_tree)
+            .map_err(|e| e.to_string())?;
+        let base_delta =
+            diff_tree_entries(&self.repo_root, &self.base_tree_oid, &current_base_tree)
+                .map_err(|e| e.to_string())?;
+
+        let mut conflicts = Vec::new();
+        for (path, step_entry) in &step_delta {
+            if let Some(base_entry) = base_delta.get(path) {
+                if step_entry != base_entry {
+                    let owner = self
+                        .step_owners
+                        .get(path)
+                        .map(|owner| format!("step {owner}"))
+                        .unwrap_or_else(|| "external workspace change".to_string());
+                    conflicts.push(format!("{path} (already changed by {owner})"));
+                }
+            }
+        }
+        for (step_path, step_entry) in &step_delta {
+            for (base_path, base_entry) in &base_delta {
+                let prefix_conflict = (matches!(base_entry, TreeDeltaEntry::Present { .. })
+                    && is_strict_ancestor(base_path, step_path))
+                    || (matches!(step_entry, TreeDeltaEntry::Present { .. })
+                        && is_strict_ancestor(step_path, base_path));
+                if prefix_conflict {
+                    let owner = self
+                        .step_owners
+                        .get(base_path)
+                        .map(|owner| format!("step {owner}"))
+                        .unwrap_or_else(|| "external workspace change".to_string());
+                    conflicts.push(format!(
+                        "{step_path} (collides with {base_path} from {owner})"
+                    ));
+                }
+            }
+        }
+
+        if !conflicts.is_empty() {
+            if let Some(entry) = self.worktrees.get_mut(worktree_id) {
+                entry.preserved = true;
+            }
+            return Err(format!(
+                "conflicting path(s): {}; preserved worktree: {}; rollback checkpoint: {}",
+                conflicts.join(", "),
+                wt_root.display(),
+                self.checkpoint.id
+            ));
+        }
+
+        let mut paths_applied = Vec::new();
+        let mut paths_deleted = Vec::new();
+        for (path, entry) in &step_delta {
+            validate_relative_repo_path(path).map_err(|e| e.to_string())?;
+            if base_delta.get(path) == Some(entry) {
+                continue;
+            }
+            match entry {
+                TreeDeltaEntry::Present { .. } => paths_applied.push(path.clone()),
+                TreeDeltaEntry::Deleted => paths_deleted.push(path.clone()),
+            }
+        }
+
+        for rel in &paths_deleted {
+            remove_repo_file_and_prune(&self.repo_root, rel).map_err(|e| e.to_string())?;
+        }
+        checkout_paths_from_tree(&self.repo_root, &wt_tree, &paths_applied)
+            .map_err(|e| e.to_string())?;
+
+        for path in paths_applied.iter().chain(paths_deleted.iter()) {
+            self.step_owners
+                .entry(path.clone())
+                .or_insert_with(|| step_id.to_string());
+        }
+
+        self.remove_tracked_worktree(worktree_id);
+
+        Ok(WorktreeIntegrationOutcome {
+            step_id: step_id.to_string(),
+            worktree_id: worktree_id.to_string(),
+            paths_applied,
+            paths_deleted,
+        })
+    }
+
+    /// Atomically restore `repo_root` to the wave's pre-wave `base_tree_oid`
+    /// without mutating `HEAD` or `.git/index`, preserving conflicted worktrees.
+    pub fn rollback(&mut self) -> Result<()> {
+        let current_tree = snapshot_working_tree(&self.repo_root)?;
+        if current_tree != self.base_tree_oid {
+            let delta = diff_tree_entries(&self.repo_root, &current_tree, &self.base_tree_oid)?;
+            let mut to_delete = Vec::new();
+            let mut to_restore = Vec::new();
+            for (path, entry) in &delta {
+                validate_relative_repo_path(path)?;
+                match entry {
+                    TreeDeltaEntry::Deleted => to_delete.push(path.clone()),
+                    TreeDeltaEntry::Present { .. } => to_restore.push(path.clone()),
+                }
+            }
+            for rel in &to_delete {
+                remove_repo_file_and_prune(&self.repo_root, rel)?;
+            }
+            checkout_paths_from_tree(&self.repo_root, &self.base_tree_oid, &to_restore)?;
+        }
+        self.step_owners.clear();
+        Ok(())
+    }
+
+    /// Remove a single non-preserved temporary worktree.
+    pub fn discard(&mut self, worktree_id: &str) {
+        self.remove_tracked_worktree(worktree_id);
+    }
+
+    /// Remove all non-preserved temporary worktrees, prune empty wave
+    /// directories, and run `git worktree prune`.
+    pub fn finish(&mut self) {
+        let removable: Vec<String> = self
+            .worktrees
+            .iter()
+            .filter(|(_, entry)| !entry.preserved)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in removable {
+            self.remove_tracked_worktree(&id);
+        }
+        let _ = git_cmd(&self.repo_root)
+            .args(["worktree", "prune"])
+            .output();
+        let _ = std::fs::remove_dir(&self.wave_dir);
+    }
+
+    fn remove_tracked_worktree(&mut self, worktree_id: &str) {
+        let Some(entry) = self.worktrees.get(worktree_id) else {
+            return;
+        };
+        if entry.preserved {
+            return;
+        }
+        let Some(entry) = self.worktrees.remove(worktree_id) else {
+            return;
+        };
+        let removed = git_cmd(&self.repo_root)
+            .args(["worktree", "remove", "--force"])
+            .arg(&entry.root)
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !removed && entry.root.exists() {
+            let _ = std::fs::remove_dir_all(&entry.root);
+            let _ = git_cmd(&self.repo_root)
+                .args(["worktree", "prune"])
+                .output();
+        }
+        let _ = std::fs::remove_dir(&self.wave_dir);
+    }
+}
+
+impl Drop for WorktreeWave {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1053,5 +1736,458 @@ mod tests {
         let repo = init_temp_repo("ref-guard");
         assert!(git_diff(&repo, "main", DiffMode::Ref("--output=/tmp/pwn".into())).is_err());
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    fn git_head_oid(repo: &Path) -> String {
+        let out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn has_git_head_distinguishes_non_git_unborn_and_committed_repos() {
+        let non_git = crate::test_support::temp_dir("no-git");
+        assert!(!has_git_head(&non_git));
+        let state = crate::test_support::temp_dir("no-git-state");
+        assert!(WorktreeWave::begin(&non_git, &state, "main", "w1").is_err());
+
+        let unborn = crate::test_support::temp_dir("unborn-git");
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&unborn)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!has_git_head(&unborn));
+        assert!(WorktreeWave::begin(&unborn, &state, "main", "w1").is_err());
+
+        let committed = init_temp_repo("committed-head");
+        assert!(has_git_head(&committed));
+
+        let _ = std::fs::remove_dir_all(&non_git);
+        let _ = std::fs::remove_dir_all(&unborn);
+        let _ = std::fs::remove_dir_all(&committed);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn worktree_wave_clean_disjoint_parallel_integration_from_dirty_base() {
+        let repo = init_temp_repo("wave-clean");
+        let state_dir = crate::test_support::temp_dir("wave-clean-state");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("sub/obsolete.txt"), "remove me\n").unwrap();
+        std::fs::write(repo.join("keep_dirty.txt"), "pre-wave-untracked\n").unwrap();
+        std::fs::write(repo.join("hello.txt"), "v1-dirty\n").unwrap();
+        std::fs::write(repo.join("ignored.tmp"), "ignore-me\n").unwrap();
+
+        let head_before = git_head_oid(&repo);
+        let index_before = std::fs::read(repo.join(".git/index")).unwrap();
+
+        let mut wave = WorktreeWave::begin(&repo, &state_dir, "main", "wave-1").unwrap();
+        let (wt1_id, wt1_path) = wave.prepare_step("s1").unwrap();
+        let (wt2_id, wt2_path) = wave.prepare_step("s2").unwrap();
+        assert_ne!(wt1_path, wt2_path);
+        assert_eq!(
+            std::fs::read_to_string(wt1_path.join("hello.txt")).unwrap(),
+            "v1-dirty\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt2_path.join("keep_dirty.txt")).unwrap(),
+            "pre-wave-untracked\n"
+        );
+
+        // Step 1 edits tracked file, adds a nested new file, and deletes an existing file.
+        std::fs::write(wt1_path.join("hello.txt"), "v2-from-s1\n").unwrap();
+        std::fs::create_dir_all(wt1_path.join("nested/a")).unwrap();
+        std::fs::write(wt1_path.join("nested/a/one.txt"), "one\n").unwrap();
+        std::fs::remove_file(wt1_path.join("sub/obsolete.txt")).unwrap();
+
+        // Step 2 adds a disjoint file.
+        std::fs::write(wt2_path.join("two.txt"), "two\n").unwrap();
+
+        let out1 = wave.integrate("s1", &wt1_id).unwrap();
+        assert!(out1.paths_applied.contains(&"hello.txt".to_string()));
+        assert!(out1.paths_applied.contains(&"nested/a/one.txt".to_string()));
+        assert_eq!(out1.paths_deleted, vec!["sub/obsolete.txt".to_string()]);
+
+        let out2 = wave.integrate("s2", &wt2_id).unwrap();
+        assert_eq!(out2.paths_applied, vec!["two.txt".to_string()]);
+        assert!(out2.paths_deleted.is_empty());
+
+        wave.finish();
+
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "v2-from-s1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("nested/a/one.txt")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("two.txt")).unwrap(),
+            "two\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("keep_dirty.txt")).unwrap(),
+            "pre-wave-untracked\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("ignored.tmp")).unwrap(),
+            "ignore-me\n"
+        );
+        assert!(!repo.join("sub/obsolete.txt").exists());
+        assert!(
+            !repo.join("sub").exists(),
+            "newly empty directory must be pruned"
+        );
+
+        // HEAD and .git/index must be completely untouched.
+        assert_eq!(git_head_oid(&repo), head_before);
+        assert_eq!(
+            std::fs::read(repo.join(".git/index")).unwrap(),
+            index_before
+        );
+
+        // Temporary worktrees must be fully cleaned up.
+        assert_eq!(list_worktrees(&repo).unwrap().len(), 1);
+        assert!(!wt1_path.exists());
+        assert!(!wt2_path.exists());
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn worktree_wave_conflict_rolls_back_atomically_and_preserves_conflicted_worktree() {
+        let repo = init_temp_repo("wave-conflict");
+        let state_dir = crate::test_support::temp_dir("wave-conflict-state");
+        std::fs::write(repo.join("hello.txt"), "pre-wave-dirty\n").unwrap();
+        std::fs::write(repo.join("untracked_base.txt"), "keep-me\n").unwrap();
+
+        let head_before = git_head_oid(&repo);
+        let index_before = std::fs::read(repo.join(".git/index")).unwrap();
+
+        let mut wave = WorktreeWave::begin(&repo, &state_dir, "main", "wave-conflict").unwrap();
+        let checkpoint_id = wave.checkpoint().id.clone();
+        let (wt1_id, wt1_path) = wave.prepare_step("s1").unwrap();
+        let (wt2_id, wt2_path) = wave.prepare_step("s2").unwrap();
+        let (wt3_id, wt3_path) = wave.prepare_step("s3").unwrap();
+
+        // s1 edits hello.txt and creates a brand new file.
+        std::fs::write(wt1_path.join("hello.txt"), "from-s1\n").unwrap();
+        std::fs::write(wt1_path.join("s1_only.txt"), "created-by-s1\n").unwrap();
+
+        // s2 edits hello.txt differently.
+        std::fs::write(wt2_path.join("hello.txt"), "from-s2\n").unwrap();
+
+        // s3 edits an unrelated file and will remain unintegrated.
+        std::fs::write(wt3_path.join("s3_only.txt"), "created-by-s3\n").unwrap();
+
+        wave.integrate("s1", &wt1_id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "from-s1\n"
+        );
+        assert!(repo.join("s1_only.txt").exists());
+
+        let err = wave.integrate("s2", &wt2_id).unwrap_err();
+        assert!(err.contains("hello.txt"), "{err}");
+        assert!(err.contains("step s1"), "{err}");
+        assert!(err.contains(&wt2_path.display().to_string()), "{err}");
+        assert!(err.contains(&checkpoint_id), "{err}");
+
+        // Repo must NOT have s2's conflicting content before rollback.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "from-s1\n"
+        );
+
+        wave.rollback().unwrap();
+        wave.discard(&wt3_id);
+        wave.finish();
+
+        // Base workspace restored atomically to pre-wave dirty state.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "pre-wave-dirty\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("untracked_base.txt")).unwrap(),
+            "keep-me\n"
+        );
+        assert!(!repo.join("s1_only.txt").exists());
+        assert!(!repo.join("s3_only.txt").exists());
+        assert_eq!(git_head_oid(&repo), head_before);
+        assert_eq!(
+            std::fs::read(repo.join(".git/index")).unwrap(),
+            index_before
+        );
+
+        // Conflicted worktree s2 is preserved on disk; s1 and s3 are cleaned up.
+        assert!(wt2_path.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(wt2_path.join("hello.txt")).unwrap(),
+            "from-s2\n"
+        );
+        assert!(!wt1_path.exists());
+        assert!(!wt3_path.exists());
+        assert_eq!(wave.preserved_worktrees(), vec![wt2_path.clone()]);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn worktree_wave_allows_identical_overlapping_edits_and_deletions() {
+        let repo = init_temp_repo("wave-identical");
+        let state_dir = crate::test_support::temp_dir("wave-identical-state");
+        std::fs::write(repo.join("obsolete.txt"), "bye\n").unwrap();
+
+        let mut wave = WorktreeWave::begin(&repo, &state_dir, "main", "wave-same").unwrap();
+        let (wt1_id, wt1_path) = wave.prepare_step("s1").unwrap();
+        let (wt2_id, wt2_path) = wave.prepare_step("s2").unwrap();
+
+        std::fs::write(wt1_path.join("hello.txt"), "convergent\n").unwrap();
+        std::fs::remove_file(wt1_path.join("obsolete.txt")).unwrap();
+        std::fs::write(wt2_path.join("hello.txt"), "convergent\n").unwrap();
+        std::fs::remove_file(wt2_path.join("obsolete.txt")).unwrap();
+
+        wave.integrate("s1", &wt1_id).unwrap();
+        wave.integrate("s2", &wt2_id).unwrap();
+        wave.finish();
+
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "convergent\n"
+        );
+        assert!(!repo.join("obsolete.txt").exists());
+        assert_eq!(list_worktrees(&repo).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_wave_rejects_symlinked_worktrees_dir() {
+        use std::os::unix::fs::symlink;
+
+        let repo = init_temp_repo("wave-symlink");
+        let state_dir = crate::test_support::temp_dir("wave-symlink-state");
+        let target = crate::test_support::temp_dir("wave-symlink-target");
+        symlink(&target, state_dir.join("worktrees")).unwrap();
+
+        let err = WorktreeWave::begin(&repo, &state_dir, "main", "w1").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_wave_rejects_symlink_replacement_vs_deleted_child_without_touching_outside() {
+        use std::os::unix::fs::symlink;
+
+        let repo = init_temp_repo("wave-symlink-vs-del");
+        let state_dir = crate::test_support::temp_dir("wave-symlink-vs-del-state");
+        let outside_dir = crate::test_support::temp_dir("wave-symlink-vs-del-outside");
+        let outside_victim = outside_dir.join("victim.txt");
+        std::fs::write(&outside_victim, "outside-precious\n").unwrap();
+
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("sub/victim.txt"), "repo-victim\n").unwrap();
+
+        let mut wave = WorktreeWave::begin(&repo, &state_dir, "main", "sym-del").unwrap();
+        let checkpoint_id = wave.checkpoint().id.clone();
+        let (wt1_id, wt1_path) = wave.prepare_step("w1").unwrap();
+        let (wt2_id, wt2_path) = wave.prepare_step("w2").unwrap();
+
+        // w1 replaces sub/ with a symlink pointing outside repo_root.
+        std::fs::remove_dir_all(wt1_path.join("sub")).unwrap();
+        symlink(&outside_dir, wt1_path.join("sub")).unwrap();
+
+        // w2 deletes sub/victim.txt.
+        std::fs::remove_file(wt2_path.join("sub/victim.txt")).unwrap();
+
+        wave.integrate("w1", &wt1_id).unwrap();
+        assert!(std::fs::symlink_metadata(repo.join("sub"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let err = wave.integrate("w2", &wt2_id).unwrap_err();
+        assert!(err.contains("sub/victim.txt"), "{err}");
+        assert!(err.contains("sub"), "{err}");
+        assert!(err.contains("step w1"), "{err}");
+        assert!(err.contains(&wt2_path.display().to_string()), "{err}");
+        assert!(err.contains(&checkpoint_id), "{err}");
+
+        // Outside file MUST NEVER be deleted.
+        assert_eq!(
+            std::fs::read_to_string(&outside_victim).unwrap(),
+            "outside-precious\n"
+        );
+
+        // Direct defense-in-depth checks on symlink ancestors.
+        let rm_err = remove_repo_file_and_prune(&repo, "sub/victim.txt").unwrap_err();
+        assert!(
+            matches!(rm_err, RuntimeError::Integrity(_)),
+            "expected Integrity error, got: {rm_err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_victim).unwrap(),
+            "outside-precious\n"
+        );
+
+        let co_err =
+            checkout_paths_from_tree(&repo, &wave.base_tree_oid, &["sub/victim.txt".to_string()])
+                .unwrap_err();
+        assert!(
+            matches!(co_err, RuntimeError::Integrity(_)),
+            "expected Integrity error on checkout, got: {co_err:?}"
+        );
+
+        wave.rollback().unwrap();
+        wave.finish();
+
+        // Rollback restores real directory sub/ and sub/victim.txt without touching outside_dir.
+        assert!(!std::fs::symlink_metadata(repo.join("sub"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("sub/victim.txt")).unwrap(),
+            "repo-victim\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_victim).unwrap(),
+            "outside-precious\n"
+        );
+        assert!(!wt1_path.exists());
+        assert!(wt2_path.is_dir());
+        assert_eq!(wave.preserved_worktrees(), vec![wt2_path.clone()]);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn worktree_wave_rejects_file_replacement_vs_deleted_child_without_enotdir() {
+        let repo = init_temp_repo("wave-file-vs-del");
+        let state_dir = crate::test_support::temp_dir("wave-file-vs-del-state");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("sub/victim.txt"), "repo-victim\n").unwrap();
+
+        let mut wave = WorktreeWave::begin(&repo, &state_dir, "main", "file-del").unwrap();
+        let checkpoint_id = wave.checkpoint().id.clone();
+        let (wt1_id, wt1_path) = wave.prepare_step("w1").unwrap();
+        let (wt2_id, wt2_path) = wave.prepare_step("w2").unwrap();
+
+        // w1 replaces directory sub/ with regular file sub.
+        std::fs::remove_dir_all(wt1_path.join("sub")).unwrap();
+        std::fs::write(wt1_path.join("sub"), "regular-file\n").unwrap();
+
+        // w2 deletes sub/victim.txt.
+        std::fs::remove_file(wt2_path.join("sub/victim.txt")).unwrap();
+
+        wave.integrate("w1", &wt1_id).unwrap();
+        assert!(repo.join("sub").is_file());
+
+        let err = wave.integrate("w2", &wt2_id).unwrap_err();
+        assert!(err.contains("sub/victim.txt"), "{err}");
+        assert!(err.contains("sub"), "{err}");
+        assert!(err.contains("step w1"), "{err}");
+        assert!(err.contains(&wt2_path.display().to_string()), "{err}");
+        assert!(err.contains(&checkpoint_id), "{err}");
+
+        // Direct defense-in-depth check: non-dir ancestor stops safely without ENOTDIR or deletion.
+        remove_repo_file_and_prune(&repo, "sub/victim.txt").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("sub")).unwrap(),
+            "regular-file\n"
+        );
+
+        wave.rollback().unwrap();
+        wave.finish();
+
+        assert!(repo.join("sub").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("sub/victim.txt")).unwrap(),
+            "repo-victim\n"
+        );
+        assert!(!wt1_path.exists());
+        assert!(wt2_path.is_dir());
+        assert_eq!(wave.preserved_worktrees(), vec![wt2_path.clone()]);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn worktree_wave_materializes_empty_base_rel_subdir_safely() {
+        let repo = init_temp_repo("wave-empty-subdir");
+        let state_dir = crate::test_support::temp_dir("wave-empty-subdir-state");
+        let empty_subdir = repo.join("packages/empty_pkg");
+        std::fs::create_dir_all(&empty_subdir).unwrap();
+
+        let mut wave = WorktreeWave::begin(&empty_subdir, &state_dir, "main", "empty-sub").unwrap();
+        let (wt_id, step_workspace) = wave.prepare_step("s1").unwrap();
+
+        assert!(
+            step_workspace.ends_with(Path::new("packages/empty_pkg")),
+            "expected subdir suffix, got: {}",
+            step_workspace.display()
+        );
+        let meta = std::fs::symlink_metadata(&step_workspace).unwrap();
+        assert!(meta.is_dir(), "materialized subdir must be a directory");
+        assert!(
+            !meta.file_type().is_symlink(),
+            "materialized subdir must not be a symlink"
+        );
+        let parent_meta = std::fs::symlink_metadata(step_workspace.parent().unwrap()).unwrap();
+        assert!(parent_meta.is_dir());
+        assert!(!parent_meta.file_type().is_symlink());
+
+        // Writing a file inside the materialized subdir integrates cleanly into repo_root.
+        std::fs::write(step_workspace.join("created.txt"), "from-subdir\n").unwrap();
+        wave.integrate("s1", &wt_id).unwrap();
+        wave.finish();
+
+        assert_eq!(
+            std::fs::read_to_string(empty_subdir.join("created.txt")).unwrap(),
+            "from-subdir\n"
+        );
+        assert_eq!(list_worktrees(&repo).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_step_subdir_rejects_symlink_component() {
+        use std::os::unix::fs::symlink;
+
+        let wt_root = crate::test_support::temp_dir("materialize-symlink-wt");
+        let outside = crate::test_support::temp_dir("materialize-symlink-outside");
+        symlink(&outside, wt_root.join("packages")).unwrap();
+
+        let err = materialize_step_subdir(&wt_root, Path::new("packages/empty_pkg")).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Integrity(_)),
+            "expected Integrity error, got: {err:?}"
+        );
+        assert!(!outside.join("empty_pkg").exists());
+
+        let _ = std::fs::remove_dir_all(&wt_root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

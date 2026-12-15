@@ -413,7 +413,10 @@ mod tests {
         }
 
         let mode = std::fs::metadata(&ro_dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o555, "read-only directory mode must never be mutated");
+        assert_eq!(
+            mode, 0o555,
+            "read-only directory mode must never be mutated"
+        );
         assert!(!path.exists(), "no partial secrets file should exist");
 
         std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();

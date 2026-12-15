@@ -23,14 +23,14 @@ CLI = official headless CLI.
 | Tool activity | N | N (ACP) | N (`tool_use`) | N (items + approvals) | N | N | N (`tool_call`) | P |
 | Session resumption | E (Morpheus tab/ledger) | P (ACP `session/load` when advertised) | N (`--resume`) | N (`exec resume`) | N (`--session-id`) | N (`--session`) | P (`session/load` when advertised) | P (`resume_flag`) |
 | Model switching | N (`--model`) | N (`--model`) | N (`--model`) | N (`-m`) | N (`--model`) | N (`-m`) | P (`session/set_model` not wired through the CLI) | P |
-| Mid-turn steering | N (mailbox at tool boundary) | E (cancel + resend) | E (interrupt + `--resume`) | E (`turn/interrupt`; CLI kill+resume) | E | E | E (`session/cancel` + resend) | E/U |
+| Mid-turn steering | N (mailbox at tool boundary) | E (cancel + resend) | E (interrupt + `--resume` with explicit receipts) | E (`turn/interrupt`; CLI kill+resume with explicit receipts) | E (interrupt + `--session-id` with receipts) | E (interrupt + `--session` with receipts) | E (`session/cancel` + resend) | E/U |
 | Native commands | E (project commands) | P (ACP `available_commands_update`) | P (discovered, passthrough) | U | P | P | N (`available_commands_update`) | P |
 | Permissions | N (verified core gate) | N (permission-mode / ACP) | N (plan mode / allowlist / flags) | N (sandbox + approvals; app-server cards) | P (harness default; no Morpheus flag) | P (`--auto` only) | N (`session/request_permission`) | P (manifest overrides) |
 | Context accounting | N (fuel + token counts) | P (final usage, where reported) | P (result usage) | N (`turn` usage; app-server `tokenUsage`) | P | P | P (`usage_update` mostly dropped) | P |
 | Images | N (built-in loop) | ? | ? | ? | ? | ? | N when `promptCapabilities.image` is advertised | ? |
 | Skills | N (discovery + tools) | E (discovery + prompt block) | E | E | E | E | E | E |
 | MCP | N (built-in MCP tools) | P (own config; ACP `mcpServers` where used) | P (config discovery; harness owns the session) | P | P | P | P (`session/new` `mcpServers`) | P |
-| Sub-agents | N (`dispatch`, in-process) | U | P (native Task tool visible only as tool activity) | P | U | P (native agents not surfaced) | U | U |
+| Sub-agents | N (`dispatch`, in-process) | U | P (Task/Agent + nested `parent_tool_use_id` forwarded to `AgentStore`) | P (`collab_tool_call`/subagent items forwarded to `AgentStore`) | U | P (`task`/`subtask`/`agent` tool_use forwarded to `AgentStore`) | U | U |
 | Cancellation | N (cooperative flag) | N (ACP cancel / kill) | P (process kill; no graceful protocol) | N (app-server interrupt; CLI kill) | P (kill) | P (kill) | N (`session/cancel`) | P |
 | Recovery | P (durable plan runs; tab/ledger) | P (ACP reload or handoff) | N (native resume) | N (native resume) | N | N | P (ACP reload or handoff) | P |
 
@@ -56,8 +56,8 @@ surface the adapter can enforce.
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | morpheus (built-in) | native | native | emulated | native | native | native | native | partial | native | emulated | native |
 | reasonix | partial | native | partial | emulated | native | unknown | native | partial | partial | partial | unsupported |
-| claude | native | native | native | emulated | partial | unknown | native | partial | partial | partial | partial |
-| codex | native | native | native | emulated | native | unknown | native | partial | native | unsupported | partial |
+| claude | native | native | native | emulated | partial | unknown | native | native | partial | partial | partial |
+| codex | native | native | native | emulated | native | unknown | native | native | native | unsupported | partial |
 | pi | native | native | native | emulated | partial | unknown | partial | partial | partial | partial | unsupported |
 | opencode | native | native | native | emulated | partial | unknown | partial | partial | partial | partial | partial |
 | agy (ACP) | native | native | partial | emulated | native | partial | native | unsupported | partial | native | unsupported |
@@ -96,10 +96,18 @@ official CLI; the built-in is always found), not a live run.
    list. Remaining gaps: only `claude`, `reasonix` and `pi` publish an
    allowlist, `web` is dropped on `reasonix`/`pi`, and custom manifests must
    supply their own native names. See KI-1 in `docs/KNOWN_ISSUES.md`.
-2. **Native structured plans.** No adapter requests structured output or a
-   plan tool; plans travel as assistant text. The parser now handles bare JSON,
-   `json` fences and `morpheus-plan` fences (ORCH-007), but a harness-native
-   schema would remove the text-normalization layer entirely.
+2. ~~**Native structured plans.**~~ **Fixed for `claude` and `codex` (Phase
+   Four, fixture-verified; see `KI-3` in `docs/KNOWN_ISSUES.md`).**
+   `NativeCli::build_command_with_schema` now transports `reviewer_verdict_schema()`
+   for barricaded reviewer runs and `plan_tool_schema()` for `TeamPlan`
+   plan-repair turns via `claude --json-schema <json>` and
+   `codex --output-schema <file>` (with RAII `0600` temp-file cleanup), and
+   `theme.rs` extracts Claude `structured_output` result envelopes
+   authoritatively. Remaining gaps: initial open-ended orchestrator turns stay
+   unconstrained so direct prose answers work identically; harnesses without a
+   documented CLI schema flag (`pi`, `opencode`, `reasonix`, `agy`, custom
+   manifests) and `codex exec resume` do not emit schema flags; live vendor
+   verification remains open under `KI-11`.
 3. **Images on native CLIs.** `AcpSession` reads the advertised image
    capability. The native CLI builders do not pass image parts, so the matrix
    says `?` rather than claiming support.
@@ -107,9 +115,15 @@ official CLI; the built-in is always found), not a live run.
    interactive restart load a known session on a matching ACP harness.
    A missing id, unsupported capability or load failure triggers a sealed
    handoff with a visible reason. Live vendor verification remains open.
-5. **Harness sub-agents.** Claude/Codex/OpenCode may run their own sub-agents,
-   but Morpheus sees them only as tool activity (if at all). A universal
-   agent monitor (Phase Two) needs the harness's own child events.
+5. ~~**Harness sub-agents.**~~ **Fixed in fixtures (`KI-6` / `SUBAGENT-001`).**
+   `NativeSubagentTracker` and `AgentStore::record_native_subagent_event`
+   forward native child agent lifecycles from `claude` (`Task`/`Agent` +
+   `parent_tool_use_id`), `codex` (`collab_tool_call`/`subagent`/`spawn_agent`),
+   and `opencode` (`task`/`subtask`/`agent`) into `<profile>/agents/<child_id>/`
+   so `morpheus agents list`, `inspect`, and `watch --jsonl` surface them live.
+   Visibility remains bounded by what each upstream CLI emits on its JSONL
+   stream (`Support::Partial`), and live vendor verification remains open
+   under `KI-11`.
 
 ## Evidence used
 

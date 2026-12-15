@@ -45,7 +45,9 @@ pub struct MorpheusEngine {
     ledger: SightLedger,
     memory: MemoryStore,
     profiles: Vec<RoleProfile>,
-    plugins: Vec<PluginManifest>,
+    /// Discovered lazily on first access so `MorpheusEngine::open` does not
+    /// scan ambient plugin directories when a command never uses plugins.
+    plugins: Arc<OnceLock<Vec<PluginManifest>>>,
     /// Built on first use: discovering every harness's MCP configs is not
     /// free, and most commands never ask for a server.
     mcp: OnceLock<McpManager>,
@@ -164,7 +166,6 @@ impl MorpheusEngine {
                 }
             }
         }
-        let plugins = discover_plugins_for_profile(&workspace, &state_dir, profile_name.as_deref());
         Ok(Self {
             workspace,
             state_dir,
@@ -175,7 +176,7 @@ impl MorpheusEngine {
             ledger,
             memory,
             profiles,
-            plugins,
+            plugins: Arc::new(OnceLock::new()),
             mcp: OnceLock::new(),
             skills_cache: Arc::new(OnceLock::new()),
             instructions_cache: Arc::new(Mutex::new(None)),
@@ -183,9 +184,8 @@ impl MorpheusEngine {
     }
 
     pub fn set_profile_name(&mut self, name: impl Into<String>) {
-        let name = name.into();
-        self.plugins = discover_plugins_for_profile(&self.workspace, &self.state_dir, Some(&name));
-        self.profile_name = Some(name);
+        self.profile_name = Some(name.into());
+        self.plugins = Arc::new(OnceLock::new());
     }
 
     /// Fork a lightweight child engine on a separate ledger tab while reusing
@@ -204,7 +204,7 @@ impl MorpheusEngine {
             ledger,
             memory: self.memory.clone(),
             profiles: self.profiles.clone(),
-            plugins: self.plugins.clone(),
+            plugins: Arc::clone(&self.plugins),
             mcp: self.mcp.clone(),
             skills_cache: Arc::clone(&self.skills_cache),
             instructions_cache: Arc::clone(&self.instructions_cache),
@@ -252,8 +252,32 @@ impl MorpheusEngine {
     }
 
     /// Discovered plugins active for this workspace, state dir, and profile.
+    /// Populated lazily on first access.
     pub fn plugins(&self) -> &[PluginManifest] {
-        &self.plugins
+        self.plugins
+            .get_or_init(|| {
+                discover_plugins_for_profile(
+                    &self.workspace,
+                    &self.state_dir,
+                    self.profile_name.as_deref(),
+                )
+            })
+            .as_slice()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mcp_initialized(&self) -> bool {
+        self.mcp.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn skills_initialized(&self) -> bool {
+        self.skills_cache.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plugins_initialized(&self) -> bool {
+        self.plugins.get().is_some()
     }
 
     /// MCP servers discovered from every harness for this workspace. Discovery
@@ -272,12 +296,12 @@ impl MorpheusEngine {
 
     fn append_and_notify(&self, row: LedgerRow) -> Result<LedgerRow> {
         let sealed = self.ledger.append(row)?;
-        if self
-            .plugins
+        let plugins = self.plugins();
+        if plugins
             .iter()
             .any(|manifest| manifest.kind == PluginKind::Hook)
         {
-            let _ = notify_hooks(&self.plugins, &sealed, &self.workspace);
+            let _ = notify_hooks(plugins, &sealed, &self.workspace);
         }
         Ok(sealed)
     }
@@ -589,6 +613,45 @@ impl MorpheusEngine {
             cwd.as_ref(),
             self.policy_epoch,
             session_id,
+            on_stdout_line,
+            (!cards.is_empty()).then_some(&commit as &dyn Fn()),
+        )
+    }
+
+    /// Gate and run a resumable native CLI inside a monitored agent, recording
+    /// its native session ID and servicing queued interrupt/resume steers with
+    /// explicit `SteeringState` receipts (`KI-4` / `STEER-CLI-001`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_native_cli_streaming_steerable<F>(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        harness: &str,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: impl AsRef<Path>,
+        session_id: Option<&str>,
+        agent_store: &crate::agents::AgentStore,
+        agent_id: &str,
+        on_stdout_line: F,
+    ) -> Result<NativeCliResult>
+    where
+        F: FnMut(&str),
+    {
+        let spec = adapter_for(harness)?;
+        let (prompt, cards) = self.prepare_prompt(grant, prompt);
+        let commit = || self.memory.commit_delivery(&cards);
+        NativeCli::new(&self.ledger).run_streaming_steerable(
+            ctx,
+            grant,
+            spec,
+            &prompt,
+            allowed_tools,
+            cwd.as_ref(),
+            self.policy_epoch,
+            session_id,
+            agent_store,
+            agent_id,
             on_stdout_line,
             (!cards.is_empty()).then_some(&commit as &dyn Fn()),
         )
@@ -1136,7 +1199,13 @@ enum = ["bus", "transformer", "breaker"]
             MorpheusEngine::open_with_state_dir(&workspace, &state, "host-a", "tab-1").unwrap();
         let expected_dir = engine.memory().handles_dir().display().to_string();
 
-        let p1 = engine.handoff("keep rules", Vec::new(), MarkState::Pending, "morpheus", "claude");
+        let p1 = engine.handoff(
+            "keep rules",
+            Vec::new(),
+            MarkState::Pending,
+            "morpheus",
+            "claude",
+        );
         assert_eq!(p1.handles_dir.as_deref(), Some(expected_dir.as_str()));
         p1.verify().unwrap();
 
@@ -1153,7 +1222,8 @@ enum = ["bus", "transformer", "breaker"]
 
         // A raw packet without handles_dir gets handles_dir populated on seal_handoff_reference,
         // even if packet_receipt was already set.
-        let mut p3 = HandoffPacket::new("keep rules", Vec::new(), MarkState::Pending, "pi", "codex");
+        let mut p3 =
+            HandoffPacket::new("keep rules", Vec::new(), MarkState::Pending, "pi", "codex");
         engine.seal_handoff_reference(&mut p3).unwrap();
         assert_eq!(p3.handles_dir.as_deref(), Some(expected_dir.as_str()));
         p3.verify().unwrap();
@@ -1172,6 +1242,30 @@ enum = ["bus", "transformer", "breaker"]
         assert_eq!(p4.handles_dir.as_deref(), Some(expected_dir.as_str()));
         p4.verify().unwrap();
 
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn open_does_not_eagerly_scan_mcp_skills_or_plugins() {
+        let workspace = crate::test_support::temp_dir("engine-lazy-ws");
+        let state = crate::test_support::temp_dir("engine-lazy-state");
+        let engine =
+            MorpheusEngine::open_with_state_dir(&workspace, &state, "host-a", "tab-lazy").unwrap();
+        assert!(
+            !engine.mcp_initialized(),
+            "MorpheusEngine::open must not eagerly scan MCP servers"
+        );
+        assert!(
+            !engine.skills_initialized(),
+            "MorpheusEngine::open must not eagerly scan skills"
+        );
+        assert!(
+            !engine.plugins_initialized(),
+            "MorpheusEngine::open must not eagerly scan plugins"
+        );
+        let _ = engine.plugins();
+        assert!(engine.plugins_initialized());
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&state);
     }

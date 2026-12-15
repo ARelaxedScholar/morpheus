@@ -43,6 +43,11 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "POSTURE")]
     pub permission: Option<PermissionArg>,
 
+    /// Shorthand for `--permission allow`: auto-approve tools and orchestrator
+    /// plans (agent ask-questions still surface).
+    #[arg(long, global = true, conflicts_with = "permission")]
+    pub yolo: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -127,6 +132,12 @@ pub enum Command {
         action: Option<RunsCmd>,
     },
 
+    /// Inspect, follow, and steer delegated workers in this profile.
+    Agents {
+        #[command(subcommand)]
+        action: Option<AgentsCmd>,
+    },
+
     /// List, inspect, and retry plan tasks (`--json` for agents).
     Tasks {
         #[command(subcommand)]
@@ -178,6 +189,12 @@ pub enum Command {
         action: Option<SessionsCmd>,
     },
 
+    /// List discovered skills and execute compiled DAG skills (`--json` for agents).
+    Skills {
+        #[command(subcommand)]
+        action: Option<SkillsCmd>,
+    },
+
     /// Inspect typed adapter and harness capabilities (`--json` for agents).
     Capabilities {
         /// Restrict output to one harness (canonical name or alias).
@@ -185,12 +202,16 @@ pub enum Command {
         harness: Option<String>,
     },
 
-    /// Diagnose the workspace, configuration and (with --deep) live integrations.
+    /// Diagnose the workspace, configuration and (with --deep / --auth) live integrations.
     Doctor {
         /// Also probe installed harnesses, provider origins, the full ledger
         /// chain and the full session index. Never makes a model call.
         #[arg(long)]
         deep: bool,
+        /// Perform bounded authenticated HTTP `GET /models` probes against
+        /// configured built-in providers (network I/O, 0 tokens).
+        #[arg(long)]
+        auth: bool,
     },
 
     /// Update the installed binary from a GitHub Release or a local build.
@@ -213,6 +234,39 @@ pub enum Command {
         /// Initial provider base URL for the built-in loop.
         #[arg(long = "base-url", value_name = "URL")]
         base_url: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillsCmd {
+    /// List discovered skills across the workspace and installed harnesses.
+    List {
+        /// Case-insensitive substring filter over name, description, or source.
+        #[arg(long, value_name = "TEXT")]
+        query: Option<String>,
+        /// Show only compiled DAG skills (`skill.dag.json`).
+        #[arg(long)]
+        compiled: bool,
+    },
+    /// Execute a compiled DAG skill deterministically in-process.
+    Run {
+        /// Skill name as reported by `morpheus skills list`.
+        name: String,
+        /// Input arguments passed as `KEY=VALUE` (repeatable).
+        #[arg(long = "arg", value_name = "KEY=VALUE")]
+        args: Vec<String>,
+        /// Per-step timeout override in milliseconds (`0` means unbounded).
+        #[arg(long = "timeout-ms", default_value_t = 0)]
+        timeout_ms: u64,
+    },
+    /// Mine repeated command workflows from session transcripts into compiled DAG skills.
+    Mine {
+        /// Minimum repeated occurrences required to propose a workflow.
+        #[arg(long = "min-count", default_value_t = 2)]
+        min_count: usize,
+        /// Write the top mined workflow to `.agents/skills/<NAME>/skill.dag.json`.
+        #[arg(long, value_name = "NAME")]
+        write: Option<String>,
     },
 }
 
@@ -562,6 +616,13 @@ pub enum PlanCmd {
         #[arg(value_name = "ID")]
         id: String,
     },
+    /// Apply one task graph mutation. Use - to read JSON from stdin.
+    Mutate {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[arg(value_name = "JSON")]
+        mutation: String,
+    },
     /// Resume the newest resumable run, or the one named by ID.
     Resume {
         /// Plan run id. Omit to resume the newest resumable run for this workspace.
@@ -719,10 +780,22 @@ pub struct PromoteArgs {
 pub enum HandlesCmd {
     /// List stored receipt blobs.
     List,
-    /// Retrieve one blob by handle.
+    /// Retrieve one blob by handle (optionally sliced by line range or substring pattern).
     Get {
         #[arg(value_name = "HANDLE")]
         handle: String,
+        /// Optional 1-based inclusive starting line for text receipts.
+        #[arg(long = "start-line", value_name = "LINE")]
+        start_line: Option<usize>,
+        /// Optional 1-based inclusive ending line for text receipts.
+        #[arg(long = "end-line", value_name = "LINE")]
+        end_line: Option<usize>,
+        /// Optional substring filter applied within the selected line range.
+        #[arg(long, value_name = "TEXT")]
+        pattern: Option<String>,
+        /// Maximum matching lines returned when --pattern is set (default 50, clamped 1..=200).
+        #[arg(long = "max-matches", value_name = "N")]
+        max_matches: Option<usize>,
     },
 }
 
@@ -771,8 +844,96 @@ pub enum RunsCmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AgentMessageKindArg {
+    Question,
+    Finding,
+    Correction,
+    #[value(name = "artifact_reference", alias = "artifact-reference")]
+    ArtifactReference,
+    #[value(name = "dependency_notification", alias = "dependency-notification")]
+    DependencyNotification,
+    #[value(name = "review_request", alias = "review-request")]
+    ReviewRequest,
+    #[value(name = "assistance_request", alias = "assistance-request")]
+    AssistanceRequest,
+}
+
+impl From<AgentMessageKindArg> for morpheus_runtime::AgentMessageKind {
+    fn from(value: AgentMessageKindArg) -> Self {
+        match value {
+            AgentMessageKindArg::Question => Self::Question,
+            AgentMessageKindArg::Finding => Self::Finding,
+            AgentMessageKindArg::Correction => Self::Correction,
+            AgentMessageKindArg::ArtifactReference => Self::ArtifactReference,
+            AgentMessageKindArg::DependencyNotification => Self::DependencyNotification,
+            AgentMessageKindArg::ReviewRequest => Self::ReviewRequest,
+            AgentMessageKindArg::AssistanceRequest => Self::AssistanceRequest,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentsCmd {
+    /// List delegated workers, including durable plan steps.
+    List,
+    /// Inspect a worker by the ID from `agents list`.
+    Inspect { id: String },
+    /// Replay a worker's events and follow until it finishes.
+    Watch {
+        id: String,
+        /// Emit one AgentEvent per line.
+        #[arg(long)]
+        jsonl: bool,
+        /// Stop at the current end of the recording.
+        #[arg(long)]
+        no_follow: bool,
+    },
+    /// Queue an instruction for a running built-in worker.
+    Steer { id: String, instruction: String },
+    /// Send a structured message to an active or pending agent.
+    Send {
+        /// Recipient agent ID from `agents list`.
+        id: String,
+        /// Structured message kind.
+        #[arg(long, value_name = "KIND")]
+        kind: AgentMessageKindArg,
+        /// Short summary of the message.
+        #[arg(long, value_name = "TEXT")]
+        summary: String,
+        /// Optional message body (offloaded to a sha256 receipt when over 2048 bytes).
+        #[arg(long, value_name = "TEXT")]
+        body: Option<String>,
+        /// Sender agent ID (defaults to MORPHEUS_AGENT_ID if set, otherwise "operator").
+        #[arg(long, value_name = "AGENT_ID")]
+        from: Option<String>,
+        /// Optional artifact or receipt reference (repeatable).
+        #[arg(long = "artifact", value_name = "REF")]
+        artifacts: Vec<String>,
+        /// Optional message ID this message replies to.
+        #[arg(long = "reply-to", value_name = "MSG_ID")]
+        reply_to: Option<String>,
+    },
+    /// List structured messages sent to an agent.
+    Messages {
+        /// Agent ID from `agents list`.
+        id: String,
+        /// Show only undelivered messages.
+        #[arg(long)]
+        unread: bool,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 pub enum TasksCmd {
+    /// Apply add_step, decompose, add_dependency, report_blocker or request_verification.
+    Mutate {
+        #[arg(long, value_name = "RUN_ID")]
+        run: String,
+        /// One JSON object with a "type" field, or - for stdin.
+        #[arg(value_name = "JSON")]
+        mutation: String,
+    },
     /// List tasks across durable runs (or for a single `--run`).
     List {
         /// Restrict listing to one durable run id.

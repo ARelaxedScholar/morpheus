@@ -46,6 +46,12 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_PLUGIN_TIMEOUT_MS: u64 = 10_000;
 /// Hard cap on a plugin deadline, matching the `bash` tool's ceiling.
 pub const MAX_PLUGIN_TIMEOUT_MS: u64 = 600_000;
+/// Maximum directory depth for plugin manifest discovery (flat directory only).
+pub const MAX_PLUGIN_DISCOVERY_DEPTH: usize = 1;
+/// Maximum number of entries inspected per plugin manifest directory.
+pub const MAX_PLUGIN_MANIFEST_FILES: usize = 128;
+/// Maximum byte size of a single plugin manifest TOML file.
+pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 128 * 1024;
 
 /// What a plugin is allowed to extend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,16 +199,25 @@ fn user_plugin_dir() -> Option<PathBuf> {
 }
 
 fn manifests_in_dir(dir: &Path) -> Vec<PluginManifest> {
+    if dir.is_symlink() {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("toml")
-        })
-        .collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten().take(MAX_PLUGIN_MANIFEST_FILES) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
+            paths.push(path);
+        }
+    }
     paths.sort();
     paths
         .into_iter()
@@ -211,6 +226,10 @@ fn manifests_in_dir(dir: &Path) -> Vec<PluginManifest> {
 }
 
 fn load_manifest(path: &Path) -> Option<PluginManifest> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PLUGIN_MANIFEST_BYTES {
+        return None;
+    }
     let text = std::fs::read_to_string(path).ok()?;
     let manifest: PluginManifest = toml::from_str(&text).ok()?;
     if manifest.name.trim().is_empty() || manifest.command.trim().is_empty() {
@@ -1009,5 +1028,42 @@ printf '{"output":"%s!!!"}\n' "$upper"
     fn plugin_stdout_is_bounded_while_still_drained() {
         let bytes = drain(std::io::Cursor::new(vec![b'x'; 1024 * 1024]));
         assert_eq!(bytes.len(), 256 * 1024);
+    }
+
+    #[test]
+    fn ambient_plugin_discovery_is_bounded_and_skips_symlinks() {
+        let root = crate::test_support::temp_dir("plugins-bounded");
+        let user_plugins = root.join("user-plugins");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&user_plugins).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        for i in 0..(MAX_PLUGIN_MANIFEST_FILES + 30) {
+            std::fs::write(
+                user_plugins.join(format!("plugin-{i:04}.toml")),
+                format!("name = \"plugin_{i:04}\"\nkind = \"filter\"\ncommand = \"cat\"\n"),
+            )
+            .unwrap();
+        }
+        let external = root.join("external.toml");
+        std::fs::write(
+            &external,
+            "name = \"symlinked_plugin\"\nkind = \"filter\"\ncommand = \"cat\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, user_plugins.join("0000-symlink.toml")).unwrap();
+
+        let discovered = discover_plugins_in(&workspace, &workspace, Some(&user_plugins), None);
+        assert!(
+            discovered.len() <= MAX_PLUGIN_MANIFEST_FILES,
+            "plugin discovery exceeded cap: {}",
+            discovered.len()
+        );
+        assert!(
+            discovered.iter().all(|m| m.name != "symlinked_plugin"),
+            "symlinked plugin manifest must be skipped"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

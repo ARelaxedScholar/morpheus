@@ -3,14 +3,15 @@
 //! narrows inputs, calls the runtime, and renders the unified chrome.
 
 use crate::cli::{
-    ArtifactsCmd, CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd, McpAddArgs, McpCmd,
-    ModelsCmd, PlanCmd, ProfilesCmd, PromoteArgs, RunArgs, RunsCmd, SecretsCmd, SwapArgs, TasksCmd,
-    UnlearnArgs, UpdateArgs, VerifyCmd,
+    AgentsCmd, ArtifactsCmd, CardsCmd, Command, HandlesCmd, LearnArgs, LedgerCmd, McpAddArgs,
+    McpCmd, ModelsCmd, PlanCmd, ProfilesCmd, PromoteArgs, RunArgs, RunsCmd, SecretsCmd, SwapArgs,
+    TasksCmd, UnlearnArgs, UpdateArgs, VerifyCmd,
 };
 use crate::pane;
 use crate::plan_turn::{
-    is_builtin_harness, operator_reason, orchestrator_preamble, plan_exit_code, run_plan_round,
-    team_overrides, NativeTurn, OrchestrationResult, PlanMode, SubprocessPlanRunner,
+    is_builtin_harness, operator_reason, orchestrator_preamble, plan_exit_code,
+    run_plan_round_with_schema, team_overrides, NativeTurn, OrchestrationResult, PlanMode,
+    SubprocessPlanRunner,
 };
 use crate::theme::{self, Cell, MarkCard, Ribbon, Tone};
 use crate::App;
@@ -28,11 +29,12 @@ use morpheus_runtime::profiles::{
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::{
     adapter_for, all_harness_specs, discover_models_for_harness_in, map_toolsets_to_native_tools,
-    now_unix_ms, read_only_native_tools, resolve_unenforced_axes, sha256_hex,
-    supports_native_read_only, CardDraft, DispatchConfig, DispatchTarget, HandoffMessage,
-    HandoffPacket, LedgerRow, McpConfigFile, McpManager, McpRegistry, McpServer, McpTransport,
-    MorpheusEngine, PermissionPosture, PlanJournal, PlanRunStatus, PlanRunner, PolicySnapshot,
-    RoleProfile, RowKind, RuntimeError, VerificationReport, DEFAULT_PLAN_STEP_TIMEOUT_MS,
+    now_unix_ms, read_only_native_tools, resolve_unenforced_axes, reviewer_verdict_schema,
+    sha256_hex, supports_native_read_only, supports_native_structured_output, CardDraft,
+    DispatchConfig, DispatchTarget, HandoffMessage, HandoffPacket, LedgerRow, McpConfigFile,
+    McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture,
+    PlanJournal, PlanRunStatus, PlanRunner, PolicySnapshot, RoleProfile, RowKind, RuntimeError,
+    StructuredOutputSpec, VerificationReport, DEFAULT_PLAN_STEP_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
 use std::fmt::Display;
@@ -194,6 +196,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Run(args)) => cmd_run(app, args),
         Some(Command::Plan { action }) => cmd_plan(app, action),
         Some(Command::Runs { action }) => cmd_runs(app, action),
+        Some(Command::Agents { action }) => cmd_agents(app, action),
         Some(Command::Tasks { action }) => cmd_tasks(app, action),
         Some(Command::Artifacts { action }) => cmd_artifacts(app, action),
         Some(Command::Swap(args)) => cmd_swap(app, args),
@@ -204,8 +207,9 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Cards { action }) => cmd_cards(app, action),
         Some(Command::Handles { action }) => cmd_handles(app, action),
         Some(Command::Sessions { action }) => cmd_sessions(app, action),
+        Some(Command::Skills { action }) => cmd_skills(app, action),
         Some(Command::Capabilities { harness }) => cmd_capabilities(app, harness),
-        Some(Command::Doctor { deep }) => crate::doctor::run(app, deep),
+        Some(Command::Doctor { deep, auth }) => crate::doctor::run(app, deep, auth),
         Some(Command::Update(args)) => cmd_update(app, args),
         Some(Command::Pane {
             role,
@@ -213,6 +217,243 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
             provider,
             base_url,
         }) => pane::run(app, role, harness, provider, base_url),
+    }
+}
+
+fn cmd_skills(app: &App, action: Option<crate::cli::SkillsCmd>) -> Result<i32, CliError> {
+    use crate::cli::SkillsCmd;
+    use morpheus_runtime::{
+        execute_compiled_skill, load_team, mine_skills_from_state_dir, LocalSkillRunner,
+        PlanRunnerSkillAdapter, SkillRegistry, COMPILED_SKILL_FILE,
+    };
+    use std::collections::BTreeMap;
+
+    let action = action.unwrap_or(SkillsCmd::List {
+        query: None,
+        compiled: false,
+    });
+    let registry = SkillRegistry::discover_for(Some(&app.dir));
+
+    match action {
+        SkillsCmd::List { query, compiled } => {
+            let needle = query.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+            let items: Vec<_> = registry
+                .skills()
+                .iter()
+                .filter(|s| !compiled || s.is_compiled())
+                .filter(|s| {
+                    needle.is_empty()
+                        || s.name.to_ascii_lowercase().contains(&needle)
+                        || s.description.to_ascii_lowercase().contains(&needle)
+                        || s.source.to_ascii_lowercase().contains(&needle)
+                })
+                .collect();
+
+            let mut lines = Vec::with_capacity(items.len() + 1);
+            for s in &items {
+                let kind = if s.is_compiled() { "compiled" } else { "prose" };
+                let desc = if s.description.is_empty() {
+                    "(no description)"
+                } else {
+                    s.description.as_str()
+                };
+                lines.push(format!("{} [{} · {}] · {}", s.name, s.source, kind, desc));
+            }
+            if lines.is_empty() {
+                lines.push("no matching skills discovered".to_string());
+            }
+            let json_items: Vec<_> = items
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "name": s.name,
+                        "source": s.source,
+                        "kind": if s.is_compiled() { "compiled" } else { "prose" },
+                        "description": s.description,
+                        "sha256": s.sha256,
+                        "dag_sha256": s.dag_sha256,
+                        "path": s.path.display().to_string(),
+                    })
+                })
+                .collect();
+            app.emit(
+                lines.join("\n"),
+                serde_json::json!({
+                    "count": json_items.len(),
+                    "skills": json_items,
+                }),
+            );
+            Ok(0)
+        }
+        SkillsCmd::Run {
+            name,
+            args,
+            timeout_ms,
+        } => {
+            let Some(skill) = registry.get(&name) else {
+                return Err(CliError::Message(format!(
+                    "unknown skill {name:?}; run `morpheus skills list` to see discovered skills"
+                )));
+            };
+            let (Some(dag), Some(dag_hash)) = (&skill.compiled, &skill.dag_sha256) else {
+                return Err(CliError::Message(format!(
+                    "skill {:?} is prose-only (SKILL.md) and has no compiled skill.dag.json",
+                    skill.name
+                )));
+            };
+
+            let mut inputs = BTreeMap::new();
+            for raw in args {
+                let Some((k, v)) = raw.split_once('=') else {
+                    return Err(CliError::Message(format!(
+                        "invalid --arg {raw:?}; expected KEY=VALUE"
+                    )));
+                };
+                inputs.insert(k.trim().to_string(), v.to_string());
+            }
+
+            let team_config = load_team(&app.dir)
+                .ok()
+                .map(|loaded| {
+                    team_overrides(
+                        DispatchConfig {
+                            tab: app.tab.clone(),
+                            permission: app.permission,
+                            timeout_ms,
+                            ..DispatchConfig::default()
+                        },
+                        &loaded.config,
+                    )
+                })
+                .filter(|cfg| cfg.implementer.is_some() || cfg.reviewer.is_some());
+
+            let outcome = if let Some(config) = team_config {
+                let state_dir = app
+                    .engine()
+                    .ok()
+                    .map(|engine| engine.state_dir().to_path_buf());
+                let plan_runner = SubprocessPlanRunner {
+                    workspace: app.dir.clone(),
+                    config,
+                    progress: None,
+                    cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    dispatched: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    total_steps: dag.nodes.len(),
+                    state_dir,
+                    journal: None,
+                    worktree_wave: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                };
+                let mut runner = PlanRunnerSkillAdapter::new(&app.dir, plan_runner);
+                execute_compiled_skill(dag, dag_hash, &inputs, &mut runner, timeout_ms)
+            } else {
+                let mut runner = LocalSkillRunner::deterministic_only(&app.dir);
+                execute_compiled_skill(dag, dag_hash, &inputs, &mut runner, timeout_ms)
+            };
+            let mut human = vec![format!(
+                "skill {} · {} · exec:{} verify:{} llm:{} omitted_llm:{} · {}ms",
+                outcome.skill_name,
+                if outcome.succeeded() { "ok" } else { "stopped" },
+                outcome.exec_calls,
+                outcome.verify_calls,
+                outcome.llm_calls,
+                outcome.omitted_llm_calls,
+                outcome.total_duration_ms,
+            )];
+            for node in &outcome.nodes {
+                let detail = if node.skipped {
+                    format!(
+                        "skipped ({})",
+                        node.omission_reason.as_deref().unwrap_or("guard_false")
+                    )
+                } else if let Some(code) = node.exit_code {
+                    format!("{} (exit {})", node.status, code)
+                } else {
+                    node.status.clone()
+                };
+                human.push(format!("  - {} [{}]: {}", node.id, node.kind, detail));
+            }
+            if let Some(reason) = &outcome.stopped {
+                human.push(format!("stopped: {reason}"));
+            }
+            let code = if outcome.succeeded() { 0 } else { 1 };
+            app.emit(human.join("\n"), serde_json::to_value(&outcome)?);
+            Ok(code)
+        }
+        SkillsCmd::Mine { min_count, write } => {
+            let engine = app.engine()?;
+            let candidates = mine_skills_from_state_dir(engine.state_dir(), min_count);
+
+            if let Some(target_name) = write {
+                let target_name = target_name.trim();
+                if target_name.is_empty()
+                    || target_name.contains('/')
+                    || target_name.contains('\\')
+                    || target_name == "."
+                    || target_name == ".."
+                {
+                    return Err(CliError::Message(format!(
+                        "invalid skill name {target_name:?}"
+                    )));
+                }
+                let Some(top) = candidates.first() else {
+                    return Err(CliError::Message(format!(
+                        "no repeated workflows found with at least {min_count} occurrences"
+                    )));
+                };
+                let mut skill = top.skill.clone();
+                skill.name = target_name.to_string();
+                let dir = app.dir.join(".agents/skills").join(target_name);
+                std::fs::create_dir_all(&dir)?;
+                let dest = dir.join(COMPILED_SKILL_FILE);
+                let json_bytes = serde_json::to_string_pretty(&skill)?;
+                std::fs::write(&dest, format!("{json_bytes}\n"))?;
+                app.emit(
+                    format!(
+                        "wrote compiled skill {:?} ({} steps, mined from {} runs) -> {}",
+                        target_name,
+                        top.step_count,
+                        top.occurrences,
+                        dest.display()
+                    ),
+                    serde_json::json!({
+                        "status": "written",
+                        "name": target_name,
+                        "path": dest.display().to_string(),
+                        "occurrences": top.occurrences,
+                        "step_count": top.step_count,
+                        "input_names": top.input_names,
+                    }),
+                );
+                return Ok(0);
+            }
+
+            let mut lines = Vec::new();
+            if candidates.is_empty() {
+                lines.push(format!(
+                    "no repeated command workflows found (min_count={min_count})"
+                ));
+            } else {
+                for (idx, cand) in candidates.iter().enumerate() {
+                    lines.push(format!(
+                        "{}. {} · {}x · {} steps · inputs:[{}] · {}",
+                        idx + 1,
+                        cand.suggested_name,
+                        cand.occurrences,
+                        cand.step_count,
+                        cand.input_names.join(", "),
+                        cand.sample_commands.join(" -> "),
+                    ));
+                }
+            }
+            app.emit(
+                lines.join("\n"),
+                serde_json::json!({
+                    "count": candidates.len(),
+                    "candidates": candidates,
+                }),
+            );
+            Ok(0)
+        }
     }
 }
 
@@ -1844,6 +2085,9 @@ pub struct RunSpec {
     /// Pane turns render quiet: assistant text plus one muted footer, with no
     /// repeated ribbon or `── output ──` banner.
     pub interactive: bool,
+    /// Optional JSON Schema to transport natively when the bound harness
+    /// supports structured-output CLI flags (`claude`, `codex`).
+    pub output_schema: Option<Value>,
 }
 
 impl RunSpec {
@@ -1866,6 +2110,7 @@ impl RunSpec {
             prompt: args.prompt.join(" "),
             prompt_prefix: None,
             interactive: false,
+            output_schema: None,
         }
     }
 }
@@ -1911,9 +2156,9 @@ fn cmd_plan(app: &App, action: Option<PlanCmd>) -> Result<i32, CliError> {
             }
             Ok(0)
         }
+        PlanCmd::Mutate { id, mutation } => cmd_mutate(app, &engine, &id, &mutation),
         PlanCmd::Show { id } => {
-            let journal = PlanJournal::load(engine.state_dir(), &id)?;
-            let run = journal.snapshot();
+            let run = PlanJournal::read(engine.state_dir(), &id)?;
             if app.json {
                 app.emit(
                     "",
@@ -1935,6 +2180,9 @@ fn cmd_plan(app: &App, action: Option<PlanCmd>) -> Result<i32, CliError> {
                         step.status,
                         step.attempts.len()
                     );
+                    if let Some(reason) = run.graph.blockers.get(&step.id) {
+                        println!("    blocked: {reason}");
+                    }
                     if let Some(last) = step.attempts.last() {
                         println!(
                             "    last: {} · {} ms{}",
@@ -1952,6 +2200,246 @@ fn cmd_plan(app: &App, action: Option<PlanCmd>) -> Result<i32, CliError> {
         }
         PlanCmd::Resume { id } => cmd_plan_resume(app, &engine, id.as_deref()),
     }
+}
+
+fn cmd_agents(app: &App, action: Option<AgentsCmd>) -> Result<i32, CliError> {
+    use morpheus_runtime::{AgentMessageDraft, AgentStore, SteeringState};
+
+    let (_, profile) = crate::tui::resolve_cli_profile_state_dir(&app.dir);
+    let store = AgentStore::new(profile);
+    match action.unwrap_or(AgentsCmd::List) {
+        AgentsCmd::List => {
+            let agents = store.list()?;
+            if app.json {
+                app.emit(
+                    "",
+                    json!({
+                        "version": "morpheus-agents/v1",
+                        "status": "ok",
+                        "agents": agents,
+                    }),
+                );
+            } else if agents.is_empty() {
+                println!("no agents recorded");
+            } else {
+                for agent in agents {
+                    println!(
+                        "{}  {:<12} {:<12} {}  {}",
+                        agent.id,
+                        agent.role,
+                        agent.status,
+                        agent.harness,
+                        agent.task_id.as_deref().unwrap_or_default()
+                    );
+                }
+            }
+        }
+        AgentsCmd::Inspect { id } => {
+            let agent = store.inspect(&id)?;
+            if app.json {
+                app.emit(
+                    "",
+                    json!({
+                        "version": "morpheus-agent-inspect/v1",
+                        "status": "ok",
+                        "agent": agent,
+                    }),
+                );
+            } else {
+                println!("agent    {}", agent.id);
+                println!("status   {}", agent.status);
+                println!("role     {}", agent.role);
+                println!("harness  {} / {}", agent.harness, agent.model);
+                if let (Some(run), Some(step)) = (agent.run_id, agent.task_id) {
+                    println!("step     {run}:{step}");
+                }
+                if let Some(state) = agent.steering {
+                    println!("steering {state:?}");
+                }
+                if !agent.messages.is_empty() {
+                    let unread = agent
+                        .messages
+                        .iter()
+                        .filter(|m| m.delivered_at_unix_ms.is_none())
+                        .count();
+                    println!("messages {} ({unread} unread)", agent.messages.len());
+                    for msg in &agent.messages {
+                        let state = if msg.delivered_at_unix_ms.is_some() {
+                            "delivered"
+                        } else {
+                            "unread"
+                        };
+                        let receipt = msg
+                            .body_handle
+                            .as_deref()
+                            .map(|h| format!(" [receipt {h}]"))
+                            .unwrap_or_default();
+                        println!(
+                            "  - {} {} from {} ({state}): {}{receipt}",
+                            msg.id,
+                            msg.kind.as_str(),
+                            msg.from_agent,
+                            msg.summary
+                        );
+                    }
+                }
+                if let Some(task) = agent.task {
+                    println!("task     {task}");
+                }
+                if let Some(output) = agent.output {
+                    println!("output   {output}");
+                }
+            }
+        }
+        AgentsCmd::Watch {
+            id,
+            jsonl,
+            no_follow,
+        } => {
+            let mut out = std::io::stdout().lock();
+            let result = store.watch(&id, !no_follow, |event| {
+                if jsonl || app.json {
+                    writeln!(out, "{}", serde_json::to_string(&event)?)?;
+                } else {
+                    writeln!(out, "{:>5}  {:?}", event.sequence, event.kind)?;
+                }
+                out.flush()?;
+                Ok(())
+            });
+            if let Err(RuntimeError::Io(e)) = &result {
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    return Ok(0);
+                }
+            }
+            result?;
+        }
+        AgentsCmd::Steer { id, instruction } => {
+            let state = store.steer(&id, &instruction)?;
+            let unsupported = state == SteeringState::Unsupported;
+            let mode = if unsupported {
+                "unsupported"
+            } else {
+                store.steer_mode(&id).unwrap_or("native_mid_turn")
+            };
+            let message = if unsupported {
+                format!("live steering is unsupported for {id}; no instruction queued")
+            } else if mode == "interrupt_resume" {
+                format!(
+                    "steer queued for {id} (mode: interrupt_resume; active turn will be interrupted and resumed)"
+                )
+            } else {
+                format!("steer queued for {id} (mode: native_mid_turn)")
+            };
+            app.emit(
+                message,
+                json!({
+                    "version": "morpheus-agent-steer/v1",
+                    "status": if unsupported { "unsupported" } else { "ok" },
+                    "agent_id": id,
+                    "mode": mode,
+                    "state": state,
+                }),
+            );
+            return Ok(i32::from(unsupported));
+        }
+        AgentsCmd::Send {
+            id,
+            kind,
+            summary,
+            body,
+            from,
+            artifacts,
+            reply_to,
+        } => {
+            let from_agent = from
+                .or_else(|| {
+                    std::env::var("MORPHEUS_AGENT_ID")
+                        .ok()
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty())
+                })
+                .unwrap_or_else(|| "operator".to_string());
+            let message = store.send_message(AgentMessageDraft {
+                from_agent,
+                to_agent: id,
+                kind: kind.into(),
+                summary,
+                body,
+                artifact_refs: artifacts,
+                reply_to,
+            })?;
+            let human = match &message.body_handle {
+                Some(handle) => format!(
+                    "sent {} {} to {} (receipt {}, {} bytes)",
+                    message.id,
+                    message.kind.as_str(),
+                    message.to_agent,
+                    handle,
+                    message.body_bytes
+                ),
+                None => format!(
+                    "sent {} {} to {}",
+                    message.id,
+                    message.kind.as_str(),
+                    message.to_agent
+                ),
+            };
+            app.emit(
+                human,
+                json!({
+                    "version": "morpheus-agent-message/v1",
+                    "status": "ok",
+                    "message": message,
+                }),
+            );
+        }
+        AgentsCmd::Messages { id, unread } => {
+            let messages = store.messages(&id, unread)?;
+            if app.json {
+                app.emit(
+                    "",
+                    json!({
+                        "version": "morpheus-agent-messages/v1",
+                        "status": "ok",
+                        "agent_id": id,
+                        "unread_only": unread,
+                        "messages": messages,
+                    }),
+                );
+            } else if messages.is_empty() {
+                println!(
+                    "{}",
+                    if unread {
+                        "no unread messages"
+                    } else {
+                        "no messages recorded"
+                    }
+                );
+            } else {
+                for msg in messages {
+                    let state = if msg.delivered_at_unix_ms.is_some() {
+                        "delivered"
+                    } else {
+                        "unread"
+                    };
+                    let receipt = msg
+                        .body_handle
+                        .as_deref()
+                        .map(|h| format!("  receipt={h}"))
+                        .unwrap_or_default();
+                    println!(
+                        "{}  {:<23} {:<10} from={}  {}{receipt}",
+                        msg.id,
+                        msg.kind.as_str(),
+                        state,
+                        msg.from_agent,
+                        msg.summary
+                    );
+                }
+            }
+        }
+    }
+    Ok(0)
 }
 
 fn cmd_runs(app: &App, action: Option<RunsCmd>) -> Result<i32, CliError> {
@@ -1986,8 +2474,7 @@ fn cmd_runs(app: &App, action: Option<RunsCmd>) -> Result<i32, CliError> {
             Ok(0)
         }
         RunsCmd::Inspect { id } => {
-            let journal = PlanJournal::load(engine.state_dir(), &id)?;
-            let run = journal.snapshot();
+            let run = PlanJournal::read(engine.state_dir(), &id)?;
             if app.json {
                 app.emit(
                     "",
@@ -2026,7 +2513,7 @@ fn resolve_task_journal(
     explicit_run: Option<&str>,
 ) -> Result<(PlanJournal, String), CliError> {
     if let Some((run_id, step_id)) = raw_id.split_once(':') {
-        let journal = PlanJournal::load(state_dir, run_id)?;
+        let journal = PlanJournal::open(state_dir, run_id)?;
         let snap = journal.snapshot();
         if !snap.plan.steps.iter().any(|s| s.id == step_id) {
             return Err(CliError::Message(format!(
@@ -2036,7 +2523,7 @@ fn resolve_task_journal(
         return Ok((journal, step_id.to_string()));
     }
     if let Some(run_id) = explicit_run {
-        let journal = PlanJournal::load(state_dir, run_id)?;
+        let journal = PlanJournal::open(state_dir, run_id)?;
         let snap = journal.snapshot();
         if !snap.plan.steps.iter().any(|s| s.id == raw_id) {
             return Err(CliError::Message(format!(
@@ -2048,7 +2535,7 @@ fn resolve_task_journal(
     let runs = PlanJournal::list(state_dir)?;
     let mut matches = Vec::new();
     for summary in runs {
-        if let Ok(journal) = PlanJournal::load(state_dir, &summary.id) {
+        if let Ok(journal) = PlanJournal::open(state_dir, &summary.id) {
             if journal
                 .snapshot()
                 .plan
@@ -2073,16 +2560,54 @@ fn resolve_task_journal(
     }
 }
 
+fn cmd_mutate(app: &App, engine: &MorpheusEngine, id: &str, input: &str) -> Result<i32, CliError> {
+    let mutation = if input == "-" {
+        serde_json::from_reader(std::io::stdin().lock())?
+    } else {
+        serde_json::from_str(input)?
+    };
+    let journal = PlanJournal::open(engine.state_dir(), id)?;
+    if journal.snapshot().workspace != morpheus_runtime::normalize_workspace(engine.workspace()) {
+        return Err(CliError::Message(format!(
+            "open the workspace for run {id} to change it"
+        )));
+    }
+    journal.apply_mutation(mutation)?;
+    let run = journal.snapshot();
+    let revision = run.graph.mutations.len();
+    if app.json {
+        app.emit(
+            "",
+            json!({
+                "version": "morpheus-graph-mutation/v1",
+                "status": "ok",
+                "run_id": run.id,
+                "revision": revision,
+                "plan": run.plan,
+                "blockers": run.graph.blockers,
+            }),
+        );
+    } else {
+        println!(
+            "run {id} · graph revision {revision} · {} steps · {} blocked",
+            run.plan.steps.len(),
+            run.graph.blockers.len()
+        );
+    }
+    Ok(0)
+}
+
 fn cmd_tasks(app: &App, action: Option<TasksCmd>) -> Result<i32, CliError> {
     let engine = app.engine()?;
     match action.unwrap_or(TasksCmd::List { run: None }) {
+        TasksCmd::Mutate { run, mutation } => cmd_mutate(app, &engine, &run, &mutation),
         TasksCmd::List { run } => {
             let journals: Vec<PlanJournal> = if let Some(ref run_id) = run {
-                vec![PlanJournal::load(engine.state_dir(), run_id)?]
+                vec![PlanJournal::open(engine.state_dir(), run_id)?]
             } else {
                 PlanJournal::list(engine.state_dir())?
                     .into_iter()
-                    .filter_map(|summary| PlanJournal::load(engine.state_dir(), &summary.id).ok())
+                    .filter_map(|summary| PlanJournal::open(engine.state_dir(), &summary.id).ok())
                     .collect()
             };
             let mut tasks = Vec::new();
@@ -2102,6 +2627,7 @@ fn cmd_tasks(app: &App, action: Option<TasksCmd>) -> Result<i32, CliError> {
                         "step_id": step.id,
                         "role": step.role,
                         "status": status,
+                        "blocker": snap.graph.blockers.get(&step.id),
                         "read_only": step.read_only,
                         "depends_on": step.depends_on,
                         "attempts": attempts,
@@ -2158,6 +2684,7 @@ fn cmd_tasks(app: &App, action: Option<TasksCmd>) -> Result<i32, CliError> {
                         "run_status": snap.status.label(),
                         "step": def,
                         "state": state,
+                        "blocker": snap.graph.blockers.get(&step_id),
                         "completed_outcome": completed,
                     }),
                 );
@@ -2171,6 +2698,9 @@ fn cmd_tasks(app: &App, action: Option<TasksCmd>) -> Result<i32, CliError> {
                         .map(|s| s.status.as_str())
                         .unwrap_or("pending")
                 );
+                if let Some(reason) = snap.graph.blockers.get(&step_id) {
+                    println!("blocker {reason}");
+                }
                 if !def.depends_on.is_empty() {
                     println!("deps   {}", def.depends_on.join(", "));
                 }
@@ -2246,7 +2776,7 @@ fn cmd_artifacts(app: &App, action: Option<ArtifactsCmd>) -> Result<i32, CliErro
             if want("step_output") {
                 if let Ok(runs) = PlanJournal::list(engine.state_dir()) {
                     for summary in runs {
-                        if let Ok(journal) = PlanJournal::load(engine.state_dir(), &summary.id) {
+                        if let Ok(journal) = PlanJournal::open(engine.state_dir(), &summary.id) {
                             let snap = journal.snapshot();
                             for done in &snap.completed_steps {
                                 items.push(json!({
@@ -2311,7 +2841,7 @@ fn cmd_artifacts(app: &App, action: Option<ArtifactsCmd>) -> Result<i32, CliErro
             }
             // 2. Plan step output (`<run_id>:<step_id>`).
             if let Some((run_id, step_id)) = id.split_once(':') {
-                if let Ok(journal) = PlanJournal::load(engine.state_dir(), run_id) {
+                if let Ok(journal) = PlanJournal::open(engine.state_dir(), run_id) {
                     let snap = journal.snapshot();
                     if let Some(done) = snap.completed_outcome(step_id) {
                         if app.json {
@@ -2420,6 +2950,7 @@ fn cmd_plan_resume(app: &App, engine: &MorpheusEngine, id: Option<&str>) -> Resu
         total_steps: run.plan.steps.len(),
         state_dir: Some(engine.state_dir().to_path_buf()),
         journal: None,
+        worktree_wave: std::sync::Arc::new(std::sync::Mutex::new(None)),
     };
     runner.attach_journal(journal)?;
     let outcome = execute_plan(&run.plan, &mut runner, DEFAULT_PLAN_STEP_TIMEOUT_MS);
@@ -2584,6 +3115,7 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
         prompt,
         prompt_prefix: None,
         interactive: spec.interactive,
+        output_schema: spec.output_schema.clone(),
     });
     let spec = expanded_spec.as_ref().unwrap_or(spec);
 
@@ -2628,24 +3160,30 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
         let authoritative = ctx.harness == "reasonix";
         if overridden || authoritative {
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            let live = authoritative;
-            let picked = morpheus_runtime::models::default_model_with(
+            // Resolve from local configs/cache first so one-shot cold starts
+            // never spawn slow external live-discovery subprocesses when a
+            // config or cache already resolves the harness.
+            let offline_models = morpheus_runtime::models::discover_models_with(
                 &ctx.harness,
                 Some(engine.workspace()),
                 home.as_deref(),
-                live,
+                false,
             );
-            let unnamed_model = overridden
-                || !morpheus_runtime::models::discover_models_with(
-                    &ctx.harness,
+            let has_offline_config = offline_models
+                .iter()
+                .any(|model| model.source != "fallback");
+            let models = if authoritative && !has_offline_config {
+                morpheus_runtime::models::discover_reasonix_bounded(
                     Some(engine.workspace()),
                     home.as_deref(),
-                    live,
+                    std::time::Duration::from_secs(2),
                 )
-                .iter()
-                .any(|model| model.id == ctx.model);
+            } else {
+                offline_models
+            };
+            let unnamed_model = overridden || !models.iter().any(|model| model.id == ctx.model);
             if unnamed_model {
-                if let Some(picked) = picked {
+                if let Some(picked) = morpheus_runtime::models::pick_default_model(&models) {
                     ctx.model = picked.id;
                     ctx.tier = picked.tier;
                 }
@@ -2808,6 +3346,27 @@ pub fn execute_run(app: &App, engine: &MorpheusEngine, spec: &RunSpec) -> Result
             ))
         )
     };
+
+    // Transport a structured JSON Schema natively when the bound harness
+    // exposes a documented CLI flag (`claude --json-schema`,
+    // `codex --output-schema`). Barricaded reviewer runs request
+    // `reviewer_verdict_schema()` automatically unless an explicit schema was
+    // already supplied on `RunSpec`.
+    if !builtin_harness && supports_native_structured_output(&ctx.harness) {
+        if let Some(schema) = spec.output_schema.clone() {
+            ctx.output_schema = Some(StructuredOutputSpec::new(
+                profile.artifact_schema.as_deref().unwrap_or(&spec.role),
+                schema,
+            ));
+        } else if profile.barricade
+            && profile.artifact_schema.as_deref() == Some("reviewer_verdict")
+        {
+            ctx.output_schema = Some(StructuredOutputSpec::new(
+                "reviewer_verdict",
+                reviewer_verdict_schema(),
+            ));
+        }
+    }
 
     // The built-in loop owns its own transport, so it never goes through the
     // wire-overlay shape-only path or the native CLI path.
@@ -3098,6 +3657,61 @@ fn emit_child_event(event: morpheus_runtime::tools::DispatchEvent) {
     }
 }
 
+fn human_dispatch_monitor() -> morpheus_runtime::tools::DispatchMonitor {
+    use morpheus_runtime::tools::DispatchEvent;
+    Arc::new(|event: DispatchEvent| {
+        let line = match event {
+            DispatchEvent::Started {
+                id,
+                role,
+                harness,
+                model,
+                ..
+            } => {
+                let target = if model.is_empty() {
+                    harness
+                } else {
+                    format!("{harness}/{model}")
+                };
+                format!("[sub-agent:{id}] started {role} ({target})")
+            }
+            DispatchEvent::Tool {
+                id,
+                tool,
+                summary,
+                is_error: None,
+            } => {
+                let compact = summary.lines().next().unwrap_or("").trim();
+                let short: String = compact.chars().take(72).collect();
+                if short.is_empty() {
+                    format!("[sub-agent:{id}] -> {tool}")
+                } else {
+                    format!("[sub-agent:{id}] -> {tool} {short}")
+                }
+            }
+            DispatchEvent::Tool {
+                id,
+                tool,
+                is_error: Some(true),
+                ..
+            } => format!("[sub-agent:{id}] ! {tool} failed"),
+            DispatchEvent::Waiting { id, reason } => {
+                format!("[sub-agent:{id}] waiting: {reason}")
+            }
+            DispatchEvent::Finished {
+                id,
+                status,
+                duration_ms,
+                ..
+            } => format!("[sub-agent:{id}] done ({status}, {duration_ms}ms)"),
+            DispatchEvent::Connected { .. }
+            | DispatchEvent::Text { .. }
+            | DispatchEvent::Tool { .. } => return,
+        };
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_builtin(
     app: &App,
@@ -3110,14 +3724,25 @@ fn run_builtin(
     spec: &RunSpec,
 ) -> Result<i32, CliError> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let routed = morpheus_runtime::models::discover_models_with(
-        "morpheus",
-        Some(engine.workspace()),
-        home.as_deref(),
-        false,
-    )
-    .into_iter()
-    .find(|model| model.id == ctx.model);
+    // When explicit --provider and --base-url are supplied and no user/workspace
+    // models.toml exists, skip ambient catalog scanning entirely.
+    let explicit_route = spec.provider.is_some() && spec.base_url.is_some();
+    let has_user_models_file =
+        morpheus_runtime::models::user_model_paths(Some(engine.workspace()), home.as_deref())
+            .into_iter()
+            .any(|path| path.is_file());
+    let routed = if explicit_route && !has_user_models_file {
+        None
+    } else {
+        morpheus_runtime::models::discover_models_with(
+            "morpheus",
+            Some(engine.workspace()),
+            home.as_deref(),
+            false,
+        )
+        .into_iter()
+        .find(|model| model.id == ctx.model)
+    };
     let provider_name = spec
         .provider
         .clone()
@@ -3141,11 +3766,11 @@ fn run_builtin(
     let mut request = BuiltinLoopRequest::new(profile, builtin_ctx, grant, spec.prompt.clone())
         .with_read_only(spec.read_only);
     if !spec.read_only {
-        request = request.with_dispatch(Some(dispatch_config_for(
-            engine,
-            engine.tab(),
-            ctx.permission,
-        )));
+        let mut dispatch_cfg = dispatch_config_for(engine, engine.tab(), ctx.permission);
+        if !app.json && std::env::var_os("MORPHEUS_LIVE_CHILD").is_none() {
+            dispatch_cfg.monitor = Some(human_dispatch_monitor());
+        }
+        request = request.with_dispatch(Some(dispatch_cfg));
     }
     if let Some(max_tokens) = spec.max_output_tokens {
         request = request.with_max_output_tokens(max_tokens);
@@ -3171,7 +3796,8 @@ fn run_builtin(
 
     let provider = provider_for(&config)?;
     let start_seq = engine.ledger().last_row()?.map(|row| row.seq).unwrap_or(0);
-    let monitor = if app.json && std::env::var("MORPHEUS_LIVE_CHILD").as_deref() == Ok("1") {
+    let live = std::env::var("MORPHEUS_LIVE_CHILD").unwrap_or_default();
+    if app.json && live == "1" {
         use std::io::BufRead;
         let mailbox = Arc::new(std::sync::Mutex::new(Vec::new()));
         request = request.with_steer(Arc::clone(&mailbox));
@@ -3184,6 +3810,8 @@ fn run_builtin(
                 }
             }
         });
+    }
+    let monitor = if app.json && matches!(live.as_str(), "1" | "events") {
         Some(morpheus_runtime::builtin_loop::MonitorSink::new(
             Arc::new(emit_child_event),
             String::new(),
@@ -3427,6 +4055,27 @@ impl EventSink for BuiltinCliSink<'_> {
                 };
                 println!("  {} {}", theme.amber("steered"), theme.dim(detail));
             }
+            BuiltinEvent::Compacted(decision) => {
+                let label = match decision.kind {
+                    morpheus_runtime::CompactionKind::ImmediateReceiptElision => {
+                        "compacted (immediate)"
+                    }
+                    morpheus_runtime::CompactionKind::StaleReceiptElision => "compacted (stale)",
+                    morpheus_runtime::CompactionKind::DuplicateToolOutput => "deduped",
+                    morpheus_runtime::CompactionKind::StaleImageEviction => "image evicted",
+                };
+                let target = decision.tool.as_deref().unwrap_or(decision.ref_id.as_str());
+                println!(
+                    "  {} {} · {} → {} bytes (~{} tok saved) {} {}",
+                    theme.dim(label),
+                    theme.cyan(target),
+                    decision.original_bytes,
+                    decision.retained_bytes,
+                    decision.saved_tokens,
+                    theme.dim("→"),
+                    theme.dim(format!("sha256:{}", theme::short_hash(&decision.handle))),
+                );
+            }
         }
     }
 }
@@ -3530,14 +4179,23 @@ fn render_builtin_result(
     elapsed_ms: u64,
 ) -> Result<i32, CliError> {
     let point = last_row_point(engine)?;
+    let builtin_accounting = match config.kind {
+        morpheus_runtime::ProviderKind::Anthropic => {
+            morpheus_runtime::InputTokenAccounting::UncachedOnly
+        }
+        _ => morpheus_runtime::InputTokenAccounting::CacheInclusive,
+    };
     let footer = theme::render_run_footer(
         &app.theme,
         &theme::RunFooter {
             status: "ok",
             duration_ms: Some(elapsed_ms),
-            stats: Some(theme::RunStats::with_tokens(
+            stats: Some(theme::RunStats::with_usage(
                 result.total_input_tokens,
                 result.total_output_tokens,
+                result.total_cache_read_tokens,
+                result.total_cache_creation_tokens,
+                builtin_accounting,
             )),
             fuel: result.remaining_fuel,
             seq: point.as_ref().map(|(seq, _)| *seq),
@@ -3569,6 +4227,23 @@ fn render_builtin_result(
         theme::CardRow::new("fuel", fuel_bar.clone()),
         theme::CardRow::new("tools", join_names(&result.tools)),
     ];
+    if result.deduped_tool_outputs > 0 {
+        rows.push(theme::CardRow::toned(
+            "deduped",
+            format!("{} tool outputs", result.deduped_tool_outputs),
+            Tone::Dim,
+        ));
+    }
+    if result.total_cache_read_tokens > 0 || result.total_cache_creation_tokens > 0 {
+        rows.push(theme::CardRow::toned(
+            "prompt cache",
+            format!(
+                "{} read · {} created",
+                result.total_cache_read_tokens, result.total_cache_creation_tokens
+            ),
+            Tone::Dim,
+        ));
+    }
     if !handles.is_empty() {
         rows.push(theme::CardRow::toned(
             "handles",
@@ -3637,6 +4312,13 @@ fn render_builtin_result(
         "output_tokens": result.total_output_tokens,
         "elided_bytes": result.elided_bytes,
         "elided_handles": handles,
+        "context_efficiency": {
+            "elided_bytes": result.elided_bytes,
+            "deduped_tool_outputs": result.deduped_tool_outputs,
+            "cache_read_input_tokens": result.total_cache_read_tokens,
+            "cache_creation_input_tokens": result.total_cache_creation_tokens,
+            "compaction_decisions": result.compaction_decisions,
+        },
         "fuel": {"initial": result.fuel_initial, "remaining": result.remaining_fuel},
         "tools": result.tools,
         "barricaded": result.barricaded,
@@ -3761,22 +4443,81 @@ fn run_live(
         emit_child_event(morpheus_runtime::tools::DispatchEvent::Connected { id: String::new() });
     }
     let mut normalizer = theme::StreamNormalizer::new();
-    let result = match engine.run_native_cli_streaming(
-        ctx,
-        grant,
-        &ctx.harness,
-        &spec.prompt,
-        allowed_tools,
-        engine.workspace(),
-        None,
-        |line| {
+    let agent_store = morpheus_runtime::AgentStore::new(engine.state_dir());
+    let parent_agent_id = engine.tab().to_string();
+    let mut subagent_tracker = matches!(ctx.harness.as_str(), "claude" | "codex" | "opencode")
+        .then(|| {
+            morpheus_runtime::NativeSubagentTracker::new(&parent_agent_id, &ctx.harness, &ctx.model)
+        });
+    let steerable = monitored && morpheus_runtime::supports_interrupt_resume_steering(&ctx.harness);
+    let raw_result = {
+        let mut on_line = |line: &str| {
             if monitored {
                 crate::tui::monitor_cli_line(&mut normalizer, line, emit_child_event);
             }
-        },
-    ) {
-        Ok(result) => result,
-        Err(error) => return refuse_run(app, engine, ctx, error),
+            if let Some(tracker) = subagent_tracker.as_mut() {
+                for child_event in tracker.observe_line(line) {
+                    if let Err(err) =
+                        agent_store.record_native_subagent_event(&parent_agent_id, child_event)
+                    {
+                        morpheus_runtime::diagnostics::record_runtime_error(
+                            Some("native subagent"),
+                            &err,
+                        );
+                    }
+                }
+            }
+        };
+        if steerable {
+            engine.run_native_cli_streaming_steerable(
+                ctx,
+                grant,
+                &ctx.harness,
+                &spec.prompt,
+                allowed_tools,
+                engine.workspace(),
+                None,
+                &agent_store,
+                &parent_agent_id,
+                &mut on_line,
+            )
+        } else {
+            engine.run_native_cli_streaming(
+                ctx,
+                grant,
+                &ctx.harness,
+                &spec.prompt,
+                allowed_tools,
+                engine.workspace(),
+                None,
+                &mut on_line,
+            )
+        }
+    };
+    let result = match raw_result {
+        Ok(result) => {
+            if let Some(tracker) = subagent_tracker.as_mut() {
+                let exit_ok = result.status_code == Some(0);
+                let (status, msg, is_err) = if exit_ok {
+                    ("completed", "parent turn completed", false)
+                } else {
+                    ("failed", "parent turn exited non-zero", true)
+                };
+                for child_event in tracker.finish_open_children(status, msg, is_err) {
+                    let _ = agent_store.record_native_subagent_event(&parent_agent_id, child_event);
+                }
+            }
+            result
+        }
+        Err(error) => {
+            if let Some(tracker) = subagent_tracker.as_mut() {
+                for child_event in tracker.finish_open_children("failed", &error.to_string(), true)
+                {
+                    let _ = agent_store.record_native_subagent_event(&parent_agent_id, child_event);
+                }
+            }
+            return refuse_run(app, engine, ctx, error);
+        }
     };
     emit_native_turn(
         app,
@@ -3822,7 +4563,7 @@ fn emit_native_turn(
 ) -> Result<i32, CliError> {
     let point = last_row_point(engine)?;
     let exit_ok = result.status_code == Some(0);
-    let stats = theme::parse_run_stats(&result.stdout);
+    let stats = theme::parse_run_stats_for_harness(&ctx.harness, &result.stdout);
 
     let (mut output, barricade) = if profile.barricade {
         let artifact = theme::native_artifact(&result.stdout);
@@ -3957,7 +4698,10 @@ fn run_plan_live(
     allowed_tools: &[String],
     spec: &RunSpec,
 ) -> Result<i32, CliError> {
-    let config = plan_dispatch_config_for(engine, engine.tab(), ctx.permission);
+    let mut config = plan_dispatch_config_for(engine, engine.tab(), ctx.permission);
+    if !app.json && std::env::var_os("MORPHEUS_LIVE_CHILD").is_none() {
+        config.monitor = Some(human_dispatch_monitor());
+    }
     let preamble = orchestrator_preamble(
         "orchestrator",
         &ctx.harness,
@@ -3979,27 +4723,33 @@ fn run_plan_live(
         total_steps: 0,
         state_dir: Some(engine.state_dir().to_path_buf()),
         journal: None,
+        worktree_wave: std::sync::Arc::new(std::sync::Mutex::new(None)),
     };
     let started = Instant::now();
-    let mut turn = |prompt: &str| -> Result<NativeTurn, CliError> {
+    let mut turn = |prompt: &str, schema: Option<&Value>| -> Result<NativeTurn, CliError> {
+        let mut turn_ctx = ctx.clone();
+        turn_ctx.output_schema = schema
+            .filter(|_| supports_native_structured_output(&turn_ctx.harness))
+            .map(|schema| StructuredOutputSpec::new("team_plan", schema.clone()));
         let result = engine.run_native_cli(
-            ctx,
+            &turn_ctx,
             grant,
-            &ctx.harness,
+            &turn_ctx.harness,
             prompt,
             allowed_tools,
             engine.workspace(),
         )?;
         let mut turn: NativeTurn = result.into();
         // A plan block lives in the assistant text, not in a JSON envelope.
-        turn.text = theme::normalize_harness_output(&ctx.harness, &turn.stdout);
+        turn.text = theme::normalize_harness_output(&turn_ctx.harness, &turn.stdout);
         Ok(turn)
     };
-    let result = match run_plan_round(&prompt, &spec.prompt, &config, &mut turn, &mut runner) {
-        Ok(result) => result,
-        Err(CliError::Runtime(error)) => return refuse_run(app, engine, ctx, error),
-        Err(error) => return Err(error),
-    };
+    let result =
+        match run_plan_round_with_schema(&prompt, &spec.prompt, &config, &mut turn, &mut runner) {
+            Ok(result) => result,
+            Err(CliError::Runtime(error)) => return refuse_run(app, engine, ctx, error),
+            Err(error) => return Err(error),
+        };
     let exit = result.exit_code();
 
     match result {
@@ -5278,7 +6028,21 @@ fn cards_promote(app: &App, args: PromoteArgs) -> Result<i32, CliError> {
 fn cmd_handles(app: &App, action: Option<HandlesCmd>) -> Result<i32, CliError> {
     match action.unwrap_or(HandlesCmd::List) {
         HandlesCmd::List => handles_list(app),
-        HandlesCmd::Get { handle } => handles_get(app, &handle),
+        HandlesCmd::Get {
+            handle,
+            start_line,
+            end_line,
+            pattern,
+            max_matches,
+        } => {
+            let opts = morpheus_runtime::ReceiptSliceOptions {
+                start_line,
+                end_line,
+                pattern: pattern.as_deref(),
+                max_matches,
+            };
+            handles_get(app, &handle, &opts)
+        }
     }
 }
 
@@ -5348,9 +6112,55 @@ fn handles_list(app: &App) -> Result<i32, CliError> {
     Ok(0)
 }
 
-fn handles_get(app: &App, handle: &str) -> Result<i32, CliError> {
+fn handles_get(
+    app: &App,
+    handle: &str,
+    opts: &morpheus_runtime::ReceiptSliceOptions<'_>,
+) -> Result<i32, CliError> {
     let engine = app.engine()?;
     let bytes = engine.read_handle(handle)?;
+    if opts.is_selective() {
+        if let Some(media_type) = morpheus_runtime::detect_image_media_type(&bytes) {
+            return Err(morpheus_runtime::RuntimeError::Tool(format!(
+                "cannot apply text slicing flags to binary image handle {handle} ({media_type}); omit --start-line/--end-line/--pattern/--max-matches to inspect raw image bytes"
+            ))
+            .into());
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let slice = morpheus_runtime::slice_receipt_text(&text, opts)?;
+        if app.json {
+            let value = json!({
+                "status": "ok",
+                "handle": handle,
+                "sha256": sha256_hex(&bytes),
+                "bytes": bytes.len(),
+                "text": slice.text,
+                "hex": Value::Null,
+                "slice": {
+                    "total_lines": slice.total_lines,
+                    "total_bytes": slice.total_bytes,
+                    "requested_start_line": opts.start_line,
+                    "requested_end_line": opts.end_line,
+                    "returned_start_line": slice.returned_start_line,
+                    "returned_end_line": slice.returned_end_line,
+                    "returned_lines": slice.returned_lines,
+                    "pattern": opts.pattern,
+                    "matched_lines": slice.matched_lines,
+                    "max_matches": slice.max_matches,
+                    "truncated": slice.truncated,
+                },
+            });
+            app.emit(String::new(), value);
+        } else {
+            let mut stdout = std::io::stdout();
+            stdout.write_all(slice.text.as_bytes())?;
+            if !slice.text.is_empty() && !slice.text.ends_with('\n') {
+                stdout.write_all(b"\n")?;
+            }
+            stdout.flush()?;
+        }
+        return Ok(0);
+    }
     if app.json {
         let text = String::from_utf8(bytes.clone()).ok();
         let value = json!({

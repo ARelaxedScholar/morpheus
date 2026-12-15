@@ -23,18 +23,19 @@ use crate::providers::{
     decode_base64, ContentBlock, HttpProvider, ImagePart, Message, MessageRole, Provider,
     ProviderConfig, ProviderRequest,
 };
-use crate::sessions::{inherited_session_root, SessionLineageRecord};
+use crate::sessions::SessionLineageRecord;
 use crate::tools::{
     active_tools_with_extensions, enter_in_process_dispatch, in_process_dispatch_depth, tool_names,
-    toolset_granted, workspace_granted, AgentSteerMap, DispatchConfig, DispatchEvent,
-    DispatchMonitor, DispatchTarget, InProcessDispatchResult, ToolCall, ToolDefinition,
-    ToolExecutor, ToolOutcome,
+    toolset_granted, workspace_granted, DispatchConfig, DispatchEvent, DispatchMonitor,
+    DispatchTarget, InProcessDispatchResult, ToolCall, ToolDefinition, ToolExecutor, ToolOutcome,
 };
 use morpheus_core::{
     FreehandMode, Grant, ModelTier, PolicyAxes, ReceiptsMode, RefusalReason, ShapedMetrics,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -80,6 +81,31 @@ pub fn is_truncated_stop_reason(stop_reason: Option<&str>) -> bool {
 /// Bytes are counted rather than Unicode scalar values so JSON framing counts.
 pub fn estimate_tokens(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(4)
+}
+
+/// Why a turn's context payload was compacted or elided to a handle reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionKind {
+    ImmediateReceiptElision,
+    StaleReceiptElision,
+    DuplicateToolOutput,
+    StaleImageEviction,
+}
+
+/// One observable compaction, elision, or deduplication decision made by the
+/// built-in loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionDecision {
+    pub turn: u64,
+    pub kind: CompactionKind,
+    pub ref_id: String,
+    pub tool: Option<String>,
+    pub handle: String,
+    pub original_bytes: u64,
+    pub retained_bytes: u64,
+    pub saved_tokens: u64,
+    pub reason: String,
 }
 
 /// One structured event from the loop, rendered by the CLI in real time.
@@ -137,6 +163,9 @@ pub enum BuiltinEvent {
         preempted_stream: bool,
         skipped_tools: usize,
     },
+    /// A tool output or stale attachment was compacted/elided/deduplicated into
+    /// a SHA-256 handle reference.
+    Compacted(CompactionDecision),
 }
 
 /// A sink for live loop events. Implementations must not panic.
@@ -339,6 +368,10 @@ pub struct BuiltinRunResult {
     pub prefix_tokens: u64,
     pub tools_bytes: u64,
     pub barricaded: bool,
+    pub compaction_decisions: Vec<CompactionDecision>,
+    pub deduped_tool_outputs: usize,
+    pub total_cache_read_tokens: u64,
+    pub total_cache_creation_tokens: u64,
 }
 
 /// The exact shaped first turn, without contacting a provider. Used by
@@ -442,6 +475,10 @@ pub const RECEIPT_ELISION_KEEP_RECENT_TURNS: usize = 2;
 /// than kept inline for the recent-turn window.
 pub const IMMEDIATE_RECEIPT_ELISION_BYTES: usize = 64 * 1024;
 
+/// Minimum byte length of a non-error tool output eligible for deterministic
+/// repeated-output deduplication when handle receipts are enabled.
+pub const DEDUP_TOOL_OUTPUT_MIN_BYTES: usize = 512;
+
 /// Accounting produced by one pass of [`evict_stale_images_with_accounting`].
 #[derive(Debug, Default, Clone)]
 pub struct ImageEvictionReport {
@@ -449,6 +486,7 @@ pub struct ImageEvictionReport {
     pub elided_bytes: u64,
     pub removed_tokens: u64,
     pub elided_refs: Vec<ElidedRef>,
+    pub decisions: Vec<CompactionDecision>,
 }
 
 /// Accounting produced by one pass of [`elide_stale_receipts_with_accounting`].
@@ -458,6 +496,7 @@ pub struct ReceiptElisionReport {
     pub elided_bytes: u64,
     pub removed_tokens: u64,
     pub elided_refs: Vec<ElidedRef>,
+    pub decisions: Vec<CompactionDecision>,
 }
 
 fn format_elided_receipt_stub(bytes: usize, handle: &str) -> String {
@@ -469,6 +508,21 @@ fn format_elided_receipt_stub(bytes: usize, handle: &str) -> String {
 fn is_elided_receipt_stub(content: &str) -> bool {
     content.starts_with("[receipt elided: ")
         && content.contains("Call read_handle with this handle to retrieve the full output.]")
+}
+
+fn format_duplicate_tool_output_stub(first_call_id: &str, bytes: usize, handle: &str) -> String {
+    format!(
+        "[duplicate tool output: identical to {first_call_id} ({bytes} bytes at {handle}). Call read_handle (with optional start_line/end_line or pattern) to retrieve selectively.]"
+    )
+}
+
+fn is_duplicate_tool_output_stub(content: &str) -> bool {
+    content.starts_with("[duplicate tool output: identical to ")
+        && content.contains("Call read_handle")
+}
+
+fn is_compacted_tool_stub(content: &str) -> bool {
+    is_elided_receipt_stub(content) || is_duplicate_tool_output_stub(content)
 }
 
 /// Find the message-index split before the last `keep_recent_turns` logical
@@ -507,6 +561,16 @@ pub fn elide_stale_receipts_with_accounting(
     turn: u64,
 ) -> ReceiptElisionReport {
     let split = recent_turn_split_index(messages, keep_recent_turns);
+    let mut tool_names_by_id: HashMap<String, String> = HashMap::new();
+    for message in messages.iter().take(split) {
+        if message.role == MessageRole::Assistant {
+            for block in &message.content {
+                if let ContentBlock::ToolUse { id, name, .. } = block {
+                    tool_names_by_id.insert(id.clone(), name.clone());
+                }
+            }
+        }
+    }
     let mut report = ReceiptElisionReport::default();
     for (msg_idx, message) in messages.iter_mut().take(split).enumerate() {
         if message.role != MessageRole::Tool {
@@ -521,7 +585,7 @@ pub fn elide_stale_receipts_with_accounting(
             else {
                 continue;
             };
-            if content.len() <= threshold_bytes || is_elided_receipt_stub(content) {
+            if content.len() <= threshold_bytes || is_compacted_tool_stub(content) {
                 continue;
             }
             let raw_len = content.len();
@@ -529,15 +593,30 @@ pub fn elide_stale_receipts_with_accounting(
                 continue;
             };
             let stub = format_elided_receipt_stub(raw_len, &receipt.handle);
+            let retained_bytes = stub.len() as u64;
             let removed = sat_sub(estimate_tokens(raw_len), estimate_tokens(stub.len()));
+            let ref_id = format!("t{turn}:m{msg_idx}:{tool_use_id}");
             *content = stub;
             report.elided_bytes = report.elided_bytes.saturating_add(receipt.bytes);
             report.removed_tokens = report.removed_tokens.saturating_add(removed);
             report.elided_refs.push(ElidedRef::new(
-                format!("t{turn}:m{msg_idx}:{tool_use_id}"),
-                receipt.handle,
+                ref_id.clone(),
+                receipt.handle.clone(),
                 receipt.bytes,
             ));
+            report.decisions.push(CompactionDecision {
+                turn,
+                kind: CompactionKind::StaleReceiptElision,
+                ref_id,
+                tool: tool_names_by_id.get(tool_use_id).cloned(),
+                handle: receipt.handle,
+                original_bytes: raw_len as u64,
+                retained_bytes,
+                saved_tokens: removed,
+                reason: format!(
+                    "tool output older than {keep_recent_turns} recent turns exceeded {threshold_bytes} bytes"
+                ),
+            });
             report.elided += 1;
         }
     }
@@ -597,14 +676,28 @@ pub fn evict_stale_images_with_accounting(
                 "[evicted image · {} · handle {handle} · use read_handle to inspect]",
                 image.media_type
             );
+            let retained_bytes = note.len() as u64;
             let removed = sat_sub(estimate_tokens(b64_len), estimate_tokens(note.len()));
+            let ref_id = format!("t{turn}:m{msg_idx}:img{img_idx}");
             report.elided_bytes = report.elided_bytes.saturating_add(stored_bytes);
             report.removed_tokens = report.removed_tokens.saturating_add(removed);
-            report.elided_refs.push(ElidedRef::new(
-                format!("t{turn}:m{msg_idx}:img{img_idx}"),
+            report
+                .elided_refs
+                .push(ElidedRef::new(ref_id.clone(), handle.clone(), stored_bytes));
+            report.decisions.push(CompactionDecision {
+                turn,
+                kind: CompactionKind::StaleImageEviction,
+                ref_id,
+                tool: None,
                 handle,
-                stored_bytes,
-            ));
+                original_bytes: b64_len as u64,
+                retained_bytes,
+                saved_tokens: removed,
+                reason: format!(
+                    "attached {} image older than {keep_recent_turns} recent turns",
+                    image.media_type
+                ),
+            });
             notes.push(note);
             report.evicted += 1;
         }
@@ -746,12 +839,18 @@ struct LoopState<'a> {
     turns: u64,
     total_input_tokens: u64,
     total_output_tokens: u64,
+    total_cache_read_tokens: u64,
+    total_cache_creation_tokens: u64,
     remaining_fuel: u64,
     last_prefix_bytes: u64,
     last_prefix_tokens: u64,
     last_tools_bytes: u64,
+    seen_tool_outputs: HashMap<String, (String, String)>,
+    compaction_decisions: Vec<CompactionDecision>,
+    deduped_tool_outputs: usize,
     cancel: Option<Arc<AtomicBool>>,
     steer: Option<SteerMailbox>,
+    agent_store: Option<crate::AgentStore>,
 }
 
 impl<'a> LoopState<'a> {
@@ -783,7 +882,7 @@ impl<'a> LoopState<'a> {
         // MCP tools are user-configured authority, so they only enter the
         // surface when the role explicitly grants the `mcp` toolset. Read-only
         // roles see only tools that declare MCP's `readOnlyHint`.
-        let mcp_tools =
+        let mut extension_tools =
             if policy.freehand == FreehandMode::Off && toolset_granted(grant.toolsets, "mcp") {
                 engine
                     .mcp()
@@ -791,8 +890,19 @@ impl<'a> LoopState<'a> {
             } else {
                 Vec::new()
             };
+        let has_mcp_tools = !extension_tools.is_empty();
+        let inside_dispatch = crate::tools::is_inside_dispatch();
+        // Delegated built-in workers (including read-only reviewers) get direct
+        // peer messaging when freehand is off. Top-level turns, Freehand A2,
+        // and non-delegated previews are completely untouched.
+        if inside_dispatch && policy.freehand == FreehandMode::Off {
+            extension_tools.push(crate::tools::agent_message_tool());
+        }
         let active = Arc::new(active_tools_with_extensions(
-            grant, policy, &plugins, &mcp_tools,
+            grant,
+            policy,
+            &plugins,
+            &extension_tools,
         ));
         let mut expanded_policy = policy;
         expanded_policy.freehand = FreehandMode::Off;
@@ -803,7 +913,7 @@ impl<'a> LoopState<'a> {
             &active
         } else {
             expanded_storage =
-                active_tools_with_extensions(grant, expanded_policy, &plugins, &mcp_tools);
+                active_tools_with_extensions(grant, expanded_policy, &plugins, &extension_tools);
             &expanded_storage
         };
         let workspace = engine.workspace().display().to_string();
@@ -843,15 +953,8 @@ impl<'a> LoopState<'a> {
             }
         }
         let has_filters = plugins.iter().any(|m| m.kind == PluginKind::Filter);
-        let dispatch_tab = request
-            .dispatch
-            .as_ref()
-            .map(|d| d.tab.clone())
-            .unwrap_or_else(|| engine.tab().to_string());
         let dispatch_cancel = request.cancel.clone();
         let tool_cancel = request.cancel.clone();
-        let dispatch_monitor = request.dispatch.as_ref().and_then(|d| d.monitor.clone());
-        let dispatch_steers = request.dispatch.as_ref().and_then(|d| d.steers.clone());
         let mut executor = ToolExecutor::with_shared_tools(
             engine.workspace(),
             engine.memory(),
@@ -861,26 +964,29 @@ impl<'a> LoopState<'a> {
         .with_cancel(tool_cancel)
         .with_dispatch(request.dispatch.clone())
         .with_dispatch_host(engine.host())
-        .with_in_process_dispatch(move |role_name, target, delegated_task, timeout_ms| {
-            run_in_process_dispatch(
-                engine,
-                &dispatch_tab,
-                role_name,
-                target,
-                delegated_task,
-                timeout_ms,
-                dispatch_cancel.clone(),
-                dispatch_monitor.clone(),
-                dispatch_steers.clone(),
-            )
-        });
+        .with_monitored_dispatch(
+            move |config, lineage, target, delegated_task, timeout_ms| {
+                run_in_process_dispatch(
+                    engine,
+                    config,
+                    lineage,
+                    target,
+                    delegated_task,
+                    timeout_ms,
+                    dispatch_cancel.clone(),
+                )
+            },
+        );
         // Discovery is not free (~10 ms of scanning on a real home), so only
         // load a registry whose toolset is actually granted.
         if toolset_granted(grant.toolsets, "skills") {
             executor = executor.with_skills_lazy(|| engine.skills());
         }
-        if !mcp_tools.is_empty() {
+        if has_mcp_tools {
             executor = executor.with_mcp(engine.mcp().clone());
+        }
+        if inside_dispatch {
+            executor = executor.with_agent_id(engine.tab());
         }
         if has_filters {
             executor = executor.with_filter(PluginFilterChain::from_manifests(
@@ -938,13 +1044,41 @@ impl<'a> LoopState<'a> {
             turns: 0,
             total_input_tokens: 0,
             total_output_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_creation_tokens: 0,
             remaining_fuel: grant.max_fuel,
             last_prefix_bytes: 0,
             last_prefix_tokens: 0,
             last_tools_bytes: 0,
+            seen_tool_outputs: HashMap::new(),
+            compaction_decisions: Vec::new(),
+            deduped_tool_outputs: 0,
             cancel: request.cancel,
             steer: request.steer,
+            agent_store: inside_dispatch.then(|| crate::AgentStore::new(engine.state_dir())),
         })
+    }
+
+    /// Drain unread agent messages queued while this worker was `pending` so
+    /// they arrive on turn 1 before the first provider request.
+    fn apply_startup_messages(&mut self) -> Result<()> {
+        let Some(store) = &self.agent_store else {
+            return Ok(());
+        };
+        let mut blocks = Vec::new();
+        store.consume_messages(self.engine.tab(), |block| blocks.push(block.to_owned()))?;
+        if !blocks.is_empty() {
+            let messages = Arc::make_mut(&mut self.messages);
+            if let Some(first) = messages.first_mut() {
+                first.append_text(format!("\n[AGENT MESSAGES]\n{}", blocks.join("\n\n")));
+            } else {
+                messages.push(Message::user_text(format!(
+                    "[AGENT MESSAGES]\n{}",
+                    blocks.join("\n\n")
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// True when at least one non-blank operator steer is waiting in the
@@ -970,18 +1104,28 @@ impl<'a> LoopState<'a> {
         }
     }
 
-    /// Append steered text as user turns, skipping blanks.
-    fn push_steered(&mut self, texts: Vec<String>) -> bool {
+    /// Commit the assistant reply (if any) exactly once before the first
+    /// redirect. A file steer is applied only after insertion into history.
+    fn apply_steers(&mut self, answer: Option<&str>) -> Result<bool> {
+        let local = self.take_steers();
         let mut pushed = false;
-        for text in texts {
-            let text = text.trim();
-            if text.is_empty() {
-                continue;
+        let mut push = |text: &str| {
+            if !pushed {
+                if let Some(answer) = answer {
+                    Arc::make_mut(&mut self.messages).push(Message::assistant_text(answer));
+                }
             }
             Arc::make_mut(&mut self.messages).push(Message::user_text(text));
             pushed = true;
+        };
+        for text in local.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            push(text);
         }
-        pushed
+        if let Some(store) = &self.agent_store {
+            store.consume(self.engine.tab(), &mut push)?;
+            store.consume_messages(self.engine.tab(), &mut push)?;
+        }
+        Ok(pushed)
     }
 
     fn plan_turn(&self) -> Result<TurnPlan> {
@@ -1060,41 +1204,104 @@ impl<'a> LoopState<'a> {
         ctx
     }
 
-    fn elide_outcome(
+    fn compact_tool_outcome(
         &mut self,
         turn: u64,
         call: &ToolCall,
         outcome: &ToolOutcome,
-    ) -> Result<Option<String>> {
-        // Keep moderate tool outputs (<= IMMEDIATE_RECEIPT_ELISION_BYTES)
-        // inline for the recent-turn window so the model can actually read
-        // them on the very next turn; `elide_stale_receipts_with_accounting`
-        // folds them once they age past RECEIPT_ELISION_KEEP_RECENT_TURNS.
-        // Only truly huge outputs elide immediately.
+    ) -> Result<Option<(String, String, CompactionDecision)>> {
         if self.policy.receipts != ReceiptsMode::Handle
             || outcome.tool == "read_handle"
-            || outcome.content.len() <= IMMEDIATE_RECEIPT_ELISION_BYTES
+            || is_compacted_tool_stub(&outcome.content)
         {
+            return Ok(None);
+        }
+
+        let raw_len = outcome.content.len();
+
+        // 1) Deterministic repeated tool-output deduplication: track SHA-256
+        //    hashes of non-error outputs >= DEDUP_TOOL_OUTPUT_MIN_BYTES. When a
+        //    later call produces byte-identical output, keep the earlier turn
+        //    byte-identical for provider KV prompt caching and compact ONLY the
+        //    new duplicate into a SHA-256 handle stub.
+        if !outcome.is_error && raw_len >= DEDUP_TOOL_OUTPUT_MIN_BYTES {
+            let digest = crate::hash::sha256_hex(outcome.content.as_bytes());
+            if let Some((first_call_id, _known_handle)) = self.seen_tool_outputs.get(&digest) {
+                let first_call_id = first_call_id.clone();
+                let receipt = self
+                    .engine
+                    .memory()
+                    .put_receipt(outcome.content.as_bytes())?;
+                let stub =
+                    format_duplicate_tool_output_stub(&first_call_id, raw_len, &receipt.handle);
+                if stub.len() < raw_len {
+                    let retained_bytes = stub.len() as u64;
+                    let removed = sat_sub(estimate_tokens(raw_len), estimate_tokens(stub.len()));
+                    let ref_id = format!("{turn}:{}", call.id);
+                    self.pending.refs.push(ElidedRef::new(
+                        ref_id.clone(),
+                        receipt.handle.clone(),
+                        receipt.bytes,
+                    ));
+                    self.pending.tokens = self.pending.tokens.saturating_add(removed);
+                    self.elided_bytes = self.elided_bytes.saturating_add(receipt.bytes);
+                    self.deduped_tool_outputs = self.deduped_tool_outputs.saturating_add(1);
+                    let decision = CompactionDecision {
+                        turn,
+                        kind: CompactionKind::DuplicateToolOutput,
+                        ref_id,
+                        tool: Some(call.name.clone()),
+                        handle: receipt.handle.clone(),
+                        original_bytes: raw_len as u64,
+                        retained_bytes,
+                        saved_tokens: removed,
+                        reason: format!("byte-identical to earlier tool call {first_call_id}"),
+                    };
+                    self.compaction_decisions.push(decision.clone());
+                    return Ok(Some((receipt.handle, stub, decision)));
+                }
+            } else {
+                let handle = format!("sha256:{digest}");
+                self.seen_tool_outputs
+                    .insert(digest, (call.id.clone(), handle));
+            }
+        }
+
+        // 2) Keep moderate tool outputs (<= IMMEDIATE_RECEIPT_ELISION_BYTES)
+        //    inline for the recent-turn window so the model can actually read
+        //    them on the very next turn; `elide_stale_receipts_with_accounting`
+        //    folds them once they age past RECEIPT_ELISION_KEEP_RECENT_TURNS.
+        //    Only truly huge outputs elide immediately.
+        if raw_len <= IMMEDIATE_RECEIPT_ELISION_BYTES {
             return Ok(None);
         }
         let receipt = self
             .engine
             .memory()
             .put_receipt(outcome.content.as_bytes())?;
-        let stub = format_elided_receipt_stub(outcome.content.len(), &receipt.handle);
-        let removed = sat_sub(
-            estimate_tokens(outcome.content.len()),
-            estimate_tokens(stub.len()),
-        );
-        let reference = ElidedRef::new(
-            format!("{turn}:{}", call.id),
-            receipt.handle.clone(),
-            receipt.bytes,
-        );
+        let stub = format_elided_receipt_stub(raw_len, &receipt.handle);
+        let retained_bytes = stub.len() as u64;
+        let removed = sat_sub(estimate_tokens(raw_len), estimate_tokens(stub.len()));
+        let ref_id = format!("{turn}:{}", call.id);
+        let reference = ElidedRef::new(ref_id.clone(), receipt.handle.clone(), receipt.bytes);
         self.pending.refs.push(reference);
         self.pending.tokens = self.pending.tokens.saturating_add(removed);
         self.elided_bytes = self.elided_bytes.saturating_add(receipt.bytes);
-        Ok(Some(receipt.handle))
+        let decision = CompactionDecision {
+            turn,
+            kind: CompactionKind::ImmediateReceiptElision,
+            ref_id,
+            tool: Some(call.name.clone()),
+            handle: receipt.handle.clone(),
+            original_bytes: raw_len as u64,
+            retained_bytes,
+            saved_tokens: removed,
+            reason: format!(
+                "tool output exceeded immediate elision threshold ({IMMEDIATE_RECEIPT_ELISION_BYTES} bytes)"
+            ),
+        };
+        self.compaction_decisions.push(decision.clone());
+        Ok(Some((receipt.handle, stub, decision)))
     }
 }
 
@@ -1109,6 +1316,7 @@ pub fn run_builtin_loop(
     let start_seq = engine.ledger().last_row()?.map(|row| row.seq).unwrap_or(0);
     let request_id = request.ctx.request_id.clone();
     let mut state = LoopState::new(engine, request)?;
+    state.apply_startup_messages()?;
     let mut consecutive_truncations: u32 = 0;
 
     loop {
@@ -1142,6 +1350,10 @@ pub fn run_builtin_loop(
                     .tokens
                     .saturating_add(img_eviction.removed_tokens);
                 state.elided_bytes = state.elided_bytes.saturating_add(img_eviction.elided_bytes);
+                for decision in img_eviction.decisions {
+                    sink.emit(&BuiltinEvent::Compacted(decision.clone()));
+                    state.compaction_decisions.push(decision);
+                }
             }
             let receipt_elision = elide_stale_receipts_with_accounting(
                 Arc::make_mut(&mut state.messages).as_mut_slice(),
@@ -1159,6 +1371,10 @@ pub fn run_builtin_loop(
                 state.elided_bytes = state
                     .elided_bytes
                     .saturating_add(receipt_elision.elided_bytes);
+                for decision in receipt_elision.decisions {
+                    sink.emit(&BuiltinEvent::Compacted(decision.clone()));
+                    state.compaction_decisions.push(decision);
+                }
             }
         }
         let plan = state.plan_turn()?;
@@ -1209,10 +1425,6 @@ pub fn run_builtin_loop(
         let response = match stream_result {
             Ok(response) => response,
             Err(RuntimeError::Cancelled) if !is_cancelled(state.cancel.as_ref()) => {
-                let steered = state.take_steers();
-                if steered.is_empty() {
-                    return Err(RuntimeError::Cancelled);
-                }
                 if !state.delivered {
                     state
                         .engine
@@ -1226,8 +1438,9 @@ pub fn run_builtin_loop(
                 } else {
                     format!("{streamed_partial}\n\n[interrupted by user]")
                 };
-                Arc::make_mut(&mut state.messages).push(Message::assistant_text(partial_stub));
-                state.push_steered(steered);
+                if !state.apply_steers(Some(&partial_stub))? {
+                    return Err(RuntimeError::Cancelled);
+                }
                 sink.emit(&BuiltinEvent::Steered {
                     turn,
                     preempted_stream: true,
@@ -1275,6 +1488,12 @@ pub fn run_builtin_loop(
         state.total_output_tokens = state
             .total_output_tokens
             .saturating_add(response.output_tokens);
+        state.total_cache_read_tokens = state
+            .total_cache_read_tokens
+            .saturating_add(response.cache_read_input_tokens);
+        state.total_cache_creation_tokens = state
+            .total_cache_creation_tokens
+            .saturating_add(response.cache_creation_input_tokens);
         sink.emit(&BuiltinEvent::AssistantText {
             turn,
             text: response.text.clone(),
@@ -1350,21 +1569,17 @@ pub fn run_builtin_loop(
             // An operator steer that landed while the model was writing its
             // answer is not lost to a fresh dispatch: commit the answer, then
             // let the steer be the next step of this same turn.
-            let steered = state.take_steers();
-            if !steered.is_empty() {
-                let assistant_stub = if response.text.trim().is_empty() {
-                    "[no visible output]"
-                } else {
-                    response.text.as_str()
-                };
-                Arc::make_mut(&mut state.messages).push(Message::assistant_text(assistant_stub));
-                if state.push_steered(steered) {
-                    sink.emit(&BuiltinEvent::Steered {
-                        turn,
-                        preempted_stream: false,
-                        skipped_tools: 0,
-                    });
-                }
+            let assistant_stub = if response.text.trim().is_empty() {
+                "[no visible output]"
+            } else {
+                response.text.as_str()
+            };
+            if state.apply_steers(Some(assistant_stub))? {
+                sink.emit(&BuiltinEvent::Steered {
+                    turn,
+                    preempted_stream: false,
+                    skipped_tools: 0,
+                });
                 consecutive_truncations = 0;
                 continue;
             }
@@ -1475,10 +1690,11 @@ pub fn run_builtin_loop(
             let outcomes =
                 execute_tool_batch(&state.executor, batch, truncated, state.max_output_tokens);
             for (call, outcome) in batch.iter().zip(outcomes) {
-                let handle = state.elide_outcome(turn, call, &outcome)?;
-                let stub = handle
-                    .as_ref()
-                    .map(|handle| format_elided_receipt_stub(outcome.content.len(), handle));
+                let compaction = state.compact_tool_outcome(turn, call, &outcome)?;
+                let (handle, stub, decision) = match compaction {
+                    Some((handle, stub, decision)) => (Some(handle), Some(stub), Some(decision)),
+                    None => (None, None, None),
+                };
                 sink.emit(&BuiltinEvent::ToolResult {
                     turn,
                     call_id: call.id.clone(),
@@ -1488,6 +1704,9 @@ pub fn run_builtin_loop(
                     elided: handle,
                     preview: preview_text(&outcome.content),
                 });
+                if let Some(decision) = decision {
+                    sink.emit(&BuiltinEvent::Compacted(decision));
+                }
                 crate::diagnostics::record(
                     crate::diagnostics::DiagnosticEventKind::ToolResult,
                     Some("builtin"),
@@ -1514,8 +1733,7 @@ pub fn run_builtin_loop(
         // is committed and the next model call has not been shaped yet.
         // Injecting mid-batch would break the protocol rule that an assistant
         // turn with `tool_calls` is followed immediately by its results.
-        let steered = state.take_steers();
-        if state.push_steered(steered) {
+        if state.apply_steers(None)? {
             sink.emit(&BuiltinEvent::Steered {
                 turn,
                 preempted_stream: false,
@@ -1604,21 +1822,21 @@ fn execute_tool_batch(
 #[allow(clippy::too_many_arguments)]
 fn run_in_process_dispatch(
     parent_engine: &MorpheusEngine,
-    parent_tab: &str,
-    role_name: &str,
+    config: &DispatchConfig,
+    lineage: &SessionLineageRecord,
     target: &DispatchTarget,
     delegated_task: &str,
     timeout_ms: u64,
     parent_cancel: Option<Arc<AtomicBool>>,
-    monitor: Option<DispatchMonitor>,
-    steers: Option<AgentSteerMap>,
 ) -> Result<InProcessDispatchResult> {
     if is_cancelled(parent_cancel.as_ref()) {
         return Err(RuntimeError::Cancelled);
     }
-    let root = inherited_session_root(parent_engine.state_dir(), parent_engine.host(), parent_tab);
-    let lineage =
-        SessionLineageRecord::delegated(parent_tab, root.as_deref(), role_name, None, None);
+    let role_name = lineage
+        .role
+        .as_deref()
+        .ok_or_else(|| RuntimeError::Integrity("delegated lineage missing role".into()))?;
+    let monitor = config.monitor.clone();
     let agent_id = lineage
         .agent_id
         .as_deref()
@@ -1659,7 +1877,7 @@ fn run_in_process_dispatch(
     let role_owned = role_name.to_string();
     let child_cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&child_cancel);
-    let steer_mailbox = steers.as_ref().and_then(|map| {
+    let steer_mailbox = config.steers.as_ref().and_then(|map| {
         let mut map = map.lock().ok()?;
         Some(
             map.entry(role_name.to_string())
@@ -1837,6 +2055,10 @@ fn finish(
         prefix_tokens: state.last_prefix_tokens,
         tools_bytes: state.last_tools_bytes,
         barricaded: state.role.barricade,
+        compaction_decisions: state.compaction_decisions.clone(),
+        deduped_tool_outputs: state.deduped_tool_outputs,
+        total_cache_read_tokens: state.total_cache_read_tokens,
+        total_cache_creation_tokens: state.total_cache_creation_tokens,
     })
 }
 
@@ -2005,6 +2227,8 @@ mod tests {
                     tool_calls: vec![ToolCall::new("t1", "read", json!({"path": "a.txt"}))],
                     input_tokens: 100,
                     output_tokens: 10,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
                     stop_reason: Some("tool_use".into()),
                 },
                 ProviderResponse {
@@ -2012,6 +2236,8 @@ mod tests {
                     tool_calls: vec![ToolCall::new("t2", "read", json!({"path": "a.txt"}))],
                     input_tokens: 100,
                     output_tokens: 10,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
                     stop_reason: Some("tool_use".into()),
                 },
                 ProviderResponse {
@@ -2023,6 +2249,8 @@ mod tests {
                     )],
                     input_tokens: 80,
                     output_tokens: 10,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
                     stop_reason: Some("tool_use".into()),
                 },
                 ProviderResponse {
@@ -2030,6 +2258,8 @@ mod tests {
                     tool_calls: Vec::new(),
                     input_tokens: 90,
                     output_tokens: 12,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
                     stop_reason: Some("end_turn".into()),
                 },
             ],
@@ -2151,6 +2381,8 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                     tool_calls: vec![ToolCall::new("p1", "hashmal_rpc", json!({"query": "bus1"}))],
                     input_tokens: 50,
                     output_tokens: 10,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
                     stop_reason: Some("tool_use".into()),
                 },
                 ProviderResponse {
@@ -2158,6 +2390,8 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                     tool_calls: Vec::new(),
                     input_tokens: 60,
                     output_tokens: 5,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
                     stop_reason: Some("end_turn".into()),
                 },
             ],
@@ -2322,6 +2556,8 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                     tool_calls: Vec::new(),
                     input_tokens: 200,
                     output_tokens: 4096,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
                     stop_reason: Some("length".into()),
                 },
                 // After continuation nudge, model calls a tool and then finishes.
@@ -2330,6 +2566,8 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                     tool_calls: vec![ToolCall::new("c1", "read", json!({"path": "note.txt"}))],
                     input_tokens: 250,
                     output_tokens: 40,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
                     stop_reason: Some("tool_calls".into()),
                 },
                 ProviderResponse {
@@ -2337,6 +2575,8 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                     tool_calls: Vec::new(),
                     input_tokens: 300,
                     output_tokens: 20,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
                     stop_reason: Some("stop".into()),
                 },
             ],
@@ -2391,6 +2631,8 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             tool_calls: Vec::new(),
             input_tokens: 100,
             output_tokens: 16384,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
             stop_reason: Some("max_tokens".into()),
         };
         let provider = ScriptedProvider::new(
@@ -3384,9 +3626,8 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                             && self.first_redirected_delta_ms.is_none()
                             && text.contains("pivoted-ok")
                         {
-                            self.first_redirected_delta_ms = self
-                                .steered_at
-                                .map(|t| t.elapsed().as_secs_f64() * 1000.0);
+                            self.first_redirected_delta_ms =
+                                self.steered_at.map(|t| t.elapsed().as_secs_f64() * 1000.0);
                         }
                     }
                     BuiltinEvent::Steered {
@@ -3431,7 +3672,10 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
         let _ = server.join();
         assert_eq!(run.final_text, "pivoted-ok");
-        assert!(sink.saw_steer_event, "must emit Steered(preempted_stream=true)");
+        assert!(
+            sink.saw_steer_event,
+            "must emit Steered(preempted_stream=true)"
+        );
         let pivot_ms = sink
             .first_redirected_delta_ms
             .expect("must observe redirected delta");
@@ -3443,6 +3687,685 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             first_stream_chunks_written.load(Ordering::SeqCst) < 10,
             "must abort long stream early instead of waiting for all 40 chunks"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_message_tool_only_exposes_inside_dispatch_with_freehand_off() {
+        let dir = crate::test_support::temp_dir("builtin-agent-msg-surface");
+        let engine = MorpheusEngine::open(&dir, "host", "main-reviewer").unwrap();
+        let impl_role = engine.profile("implementer").unwrap().clone();
+        let rev_role = engine.profile("reviewer").unwrap().clone();
+
+        // 1. Top-level non-delegated preview must NOT expose agent_message.
+        let ctx_top = engine.context_for_role("req_top", "implementer").unwrap();
+        let grant_top = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx_top.tier, 0b111)
+            .unwrap();
+        let top_preview = preview_builtin_turn(
+            &engine,
+            BuiltinLoopRequest::new(&impl_role, ctx_top, grant_top, "hi"),
+        )
+        .unwrap();
+        assert!(
+            !top_preview.tools.iter().any(|t| t == "agent_message"),
+            "top-level turn must not expose agent_message: {:?}",
+            top_preview.tools
+        );
+
+        let _dispatch_guard = enter_in_process_dispatch();
+
+        // 2. Inside dispatch with Freehand A2 (freehand: on) must NOT expose agent_message.
+        let mut ctx_free = engine.context_for_role("req_free", "implementer").unwrap();
+        ctx_free.policy.freehand = FreehandMode::On;
+        let grant_free = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx_free.tier, 0b111)
+            .unwrap();
+        let free_preview = preview_builtin_turn(
+            &engine,
+            BuiltinLoopRequest::new(&impl_role, ctx_free, grant_free, "hi"),
+        )
+        .unwrap();
+        assert!(
+            !free_preview.tools.iter().any(|t| t == "agent_message"),
+            "Freehand A2 must not expose agent_message: {:?}",
+            free_preview.tools
+        );
+
+        // 3. Inside dispatch with freehand: off exposes agent_message.
+        let ctx_impl = engine.context_for_role("req_impl", "implementer").unwrap();
+        let grant_impl = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx_impl.tier, 0b111)
+            .unwrap();
+        let impl_preview = preview_builtin_turn(
+            &engine,
+            BuiltinLoopRequest::new(&impl_role, ctx_impl, grant_impl, "hi"),
+        )
+        .unwrap();
+        assert!(
+            impl_preview.tools.iter().any(|t| t == "agent_message"),
+            "delegated implementer must expose agent_message: {:?}",
+            impl_preview.tools
+        );
+
+        // 4. Read-only delegated reviewer exposes agent_message without repo-write tools.
+        let rev_role = rev_role.read_only();
+        let mut ctx_rev = engine.context_for_role("req_rev", "reviewer").unwrap();
+        ctx_rev.policy = rev_role.policy_axes().unwrap();
+        let grant_rev = crate::tools::read_only_grant(
+            engine
+                .grant_for_role(engine.operator_grant(), "reviewer", ctx_rev.tier, 0b001)
+                .unwrap(),
+        );
+        let rev_preview = preview_builtin_turn(
+            &engine,
+            BuiltinLoopRequest::new(&rev_role, ctx_rev, grant_rev, "review").with_read_only(true),
+        )
+        .unwrap();
+        assert!(
+            rev_preview.tools.iter().any(|t| t == "agent_message"),
+            "read-only delegated reviewer must expose agent_message: {:?}",
+            rev_preview.tools
+        );
+        assert!(!rev_preview.tools.iter().any(|t| t == "write"));
+        assert!(!rev_preview.tools.iter().any(|t| t == "edit"));
+        assert!(!rev_preview.tools.iter().any(|t| t == "bash"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_loop_delivers_startup_and_live_agent_messages_at_most_once() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("builtin-agent-msg-delivery");
+        std::fs::write(dir.join("note.txt"), "workspace ok").unwrap();
+        let engine = MorpheusEngine::open(&dir, "host", "main-implementer").unwrap();
+        let store = crate::AgentStore::new(engine.state_dir());
+
+        let impl_lineage = SessionLineageRecord::delegated("main", None, "implementer", None, None);
+        let rev_lineage = SessionLineageRecord::delegated("main", None, "reviewer", None, None);
+        let impl_id = impl_lineage.agent_id.as_deref().unwrap().to_string();
+        let rev_id = rev_lineage.agent_id.as_deref().unwrap().to_string();
+
+        let mon_impl = store
+            .monitor(&DispatchConfig::default(), &impl_lineage)
+            .unwrap();
+        let mon_rev = store
+            .monitor(&DispatchConfig::default(), &rev_lineage)
+            .unwrap();
+        mon_impl.emit(DispatchEvent::Started {
+            id: "impl".into(),
+            role: "implementer".into(),
+            harness: "morpheus".into(),
+            model: "test".into(),
+            task: "work".into(),
+        });
+        mon_rev.emit(DispatchEvent::Started {
+            id: "rev".into(),
+            role: "reviewer".into(),
+            harness: "morpheus".into(),
+            model: "test".into(),
+            task: "review".into(),
+        });
+
+        // Message #1 queued BEFORE turn 1 starts (simulating pending message).
+        store
+            .send_message(crate::AgentMessageDraft {
+                from_agent: rev_id.clone(),
+                to_agent: impl_id.clone(),
+                kind: crate::AgentMessageKind::DependencyNotification,
+                summary: "STARTUP_MSG_FROM_PEER".into(),
+                body: Some("check note.txt first".into()),
+                artifact_refs: vec!["note.txt".into()],
+                reply_to: None,
+            })
+            .unwrap();
+
+        let large_live_body = "LIVE_CORRECTION_DETAIL:".repeat(200);
+        assert!(large_live_body.len() > crate::AGENT_MESSAGE_INLINE_LIMIT_BYTES);
+
+        // Sink injects message #2 while turn 1's tool call completes, before
+        // apply_steers drains live messages at the turn boundary.
+        struct LivePeerInjector {
+            store: crate::AgentStore,
+            from_agent: String,
+            to_agent: String,
+            body: String,
+            sent_handle: Option<String>,
+        }
+        impl EventSink for LivePeerInjector {
+            fn emit(&mut self, event: &BuiltinEvent) {
+                if self.sent_handle.is_none() && matches!(event, BuiltinEvent::ToolResult { .. }) {
+                    let msg = self
+                        .store
+                        .send_message(crate::AgentMessageDraft {
+                            from_agent: self.from_agent.clone(),
+                            to_agent: self.to_agent.clone(),
+                            kind: crate::AgentMessageKind::Correction,
+                            summary: "LIVE_MSG_FROM_PEER".into(),
+                            body: Some(self.body.clone()),
+                            artifact_refs: Vec::new(),
+                            reply_to: Some("msg-1".into()),
+                        })
+                        .unwrap();
+                    self.sent_handle = msg.body_handle;
+                }
+            }
+        }
+
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine
+            .context_for_role("req_delivery", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall::new("r1", "read", json!({"path": "note.txt"}))],
+                    input_tokens: 40,
+                    output_tokens: 10,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                    stop_reason: Some("tool_use".into()),
+                },
+                ProviderResponse {
+                    text: "acknowledged both messages".into(),
+                    tool_calls: Vec::new(),
+                    input_tokens: 50,
+                    output_tokens: 8,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                    stop_reason: Some("end_turn".into()),
+                },
+            ],
+        );
+
+        let mut sink = LivePeerInjector {
+            store: store.clone(),
+            from_agent: rev_id,
+            to_agent: impl_id.clone(),
+            body: large_live_body.clone(),
+            sent_handle: None,
+        };
+        let _dispatch_guard = enter_in_process_dispatch();
+        let req = BuiltinLoopRequest::new(&role, ctx, grant, "implement the change");
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(run.final_text, "acknowledged both messages");
+
+        let recorded = provider.requests();
+        assert_eq!(recorded.len(), 2);
+        let req1 = serde_json::to_string(&recorded[0].messages).unwrap();
+        let req2 = serde_json::to_string(&recorded[1].messages).unwrap();
+        assert_eq!(
+            req1.matches("STARTUP_MSG_FROM_PEER").count(),
+            1,
+            "startup message must arrive on turn 1"
+        );
+        assert!(
+            !req1.contains("LIVE_MSG_FROM_PEER"),
+            "live message must not exist on turn 1"
+        );
+        assert_eq!(
+            req2.matches("STARTUP_MSG_FROM_PEER").count(),
+            1,
+            "startup message must never be delivered twice"
+        );
+        assert_eq!(
+            req2.matches("LIVE_MSG_FROM_PEER").count(),
+            1,
+            "live peer message must arrive directly on turn 2"
+        );
+        let handle = sink.sent_handle.expect("large live body must offload");
+        assert!(req2.contains(&handle), "turn 2 must carry receipt handle");
+        assert!(
+            !req2.contains(&large_live_body),
+            "turn 2 must not inline large offloaded body"
+        );
+        assert!(store.messages(&impl_id, true).unwrap().is_empty());
+
+        drop(mon_impl);
+        drop(mon_rev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_reviewer_uses_agent_message_tool_with_bound_sender_and_no_repo_writes() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("builtin-reviewer-agent-msg-tool");
+        let sample = dir.join("sample.rs");
+        std::fs::write(&sample, "pub fn answer() -> u32 { 42 }\n").unwrap();
+
+        let base_engine = MorpheusEngine::open(&dir, "host", "main").unwrap();
+        let state_dir = base_engine.state_dir().to_path_buf();
+        let store = crate::AgentStore::new(&state_dir);
+
+        let plan: crate::TeamPlan = serde_json::from_value(json!({
+            "goal": "review sample",
+            "steps": [
+                {"role": "implementer", "id": "s1", "task": "implement"},
+                {"role": "reviewer", "id": "s2", "task": "review", "depends_on": ["s1"]}
+            ]
+        }))
+        .unwrap();
+        let config = DispatchConfig::default();
+        let mut plan_run = crate::PlanRun::new(&dir, "main", &plan, "review sample", &config);
+        plan_run.record_started("s1", "implementer");
+        plan_run.record_started("s2", "reviewer");
+        let journal = crate::PlanJournal::create(&state_dir, plan_run).unwrap();
+        let impl_lineage = journal.step_lineage("s1", "implementer");
+        let rev_lineage = journal.step_lineage("s2", "reviewer");
+        let impl_id = impl_lineage.agent_id.as_deref().unwrap().to_string();
+        let rev_id = rev_lineage.agent_id.as_deref().unwrap().to_string();
+
+        let mon_impl = store.monitor(&config, &impl_lineage).unwrap();
+        let mon_rev = store.monitor(&config, &rev_lineage).unwrap();
+        mon_impl.emit(DispatchEvent::Started {
+            id: "s1".into(),
+            role: "implementer".into(),
+            harness: "morpheus".into(),
+            model: "test".into(),
+            task: "implement".into(),
+        });
+        mon_rev.emit(DispatchEvent::Started {
+            id: "s2".into(),
+            role: "reviewer".into(),
+            harness: "morpheus".into(),
+            model: "test".into(),
+            task: "review".into(),
+        });
+
+        let rev_engine = base_engine.fork_tab(&rev_id).unwrap();
+        let rev_role = rev_engine.profile("reviewer").unwrap().read_only();
+        let mut ctx = rev_engine
+            .context_for_role("req_rev_msg", "reviewer")
+            .unwrap();
+        ctx.policy = rev_role.policy_axes().unwrap();
+        let grant = crate::tools::read_only_grant(
+            rev_engine
+                .grant_for_role(rev_engine.operator_grant(), "reviewer", ctx.tier, 0b001)
+                .unwrap(),
+        );
+
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall::new("c1", "agent_message", json!({"action": "peers"})),
+                        ToolCall::new(
+                            "c2",
+                            "agent_message",
+                            json!({
+                                "action": "send",
+                                "to_agent": impl_id,
+                                "kind": "finding",
+                                "summary": "missing doc comment on answer()",
+                                "body": "Please add a doc comment to sample.rs:1",
+                                "artifact_refs": ["sample.rs"],
+                                "from_agent": "operator"
+                            }),
+                        ),
+                        ToolCall::new(
+                            "c3",
+                            "agent_message",
+                            json!({"action": "inbox", "unread_only": false}),
+                        ),
+                    ],
+                    input_tokens: 40,
+                    output_tokens: 20,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                    stop_reason: Some("tool_use".into()),
+                },
+                ProviderResponse {
+                    text: r#"{"verdict":"PASS","findings":[]}"#.into(),
+                    tool_calls: Vec::new(),
+                    input_tokens: 60,
+                    output_tokens: 15,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                    stop_reason: Some("end_turn".into()),
+                },
+            ],
+        );
+
+        let _dispatch_guard = enter_in_process_dispatch();
+        let req =
+            BuiltinLoopRequest::new(&rev_role, ctx, grant, "review sample.rs").with_read_only(true);
+        let mut sink = NoopSink;
+        let run = run_builtin_loop(&rev_engine, req, &provider, &mut sink).unwrap();
+        assert!(run.final_text.contains("\"PASS\""));
+
+        // Verify the message reached impl_id with from_agent strictly bound to
+        // rev_id (never spoofed to "operator").
+        let impl_msgs = store.messages(&impl_id, true).unwrap();
+        assert_eq!(impl_msgs.len(), 1);
+        assert_eq!(impl_msgs[0].from_agent, rev_id);
+        assert_eq!(impl_msgs[0].kind, crate::AgentMessageKind::Finding);
+        assert_eq!(impl_msgs[0].summary, "missing doc comment on answer()");
+        assert_eq!(impl_msgs[0].artifact_refs, vec!["sample.rs"]);
+
+        // Verify peers response in turn 2 listed impl_id and workspace file is untouched.
+        let recorded = provider.requests();
+        let turn2_json = serde_json::to_string(&recorded[1].messages).unwrap();
+        assert!(turn2_json.contains(&impl_id));
+        assert_eq!(
+            std::fs::read_to_string(&sample).unwrap(),
+            "pub fn answer() -> u32 { 42 }\n"
+        );
+
+        drop(mon_impl);
+        drop(mon_rev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_tool_output_deduplicates_only_new_turn_emits_compacted_and_recovers_selectively() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("builtin-dedup-tool-output");
+        // > DEDUP_TOOL_OUTPUT_MIN_BYTES (512) and < RECEIPT_ELISION_THRESHOLD_BYTES (1024)
+        let lines: Vec<String> = (1..=20)
+            .map(|n| format!("line-{n:02}: repeated payload row-{n:02} ok"))
+            .collect();
+        let file_body = lines.join("\n");
+        assert!(file_body.len() >= DEDUP_TOOL_OUTPUT_MIN_BYTES);
+        assert!(file_body.len() < RECEIPT_ELISION_THRESHOLD_BYTES);
+        std::fs::write(dir.join("data.txt"), &file_body).unwrap();
+
+        let expected_handle = format!("sha256:{}", sha256_hex(file_body.as_bytes()));
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let mut ctx = engine.context_for_role("req_dedup", "implementer").unwrap();
+        ctx.policy.receipts = ReceiptsMode::Handle;
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new("c1", "read", json!({"path": "data.txt"}))],
+                    100,
+                    15,
+                ),
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new("c2", "read", json!({"path": "data.txt"}))],
+                    150,
+                    15,
+                ),
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new(
+                        "c3",
+                        "read_handle",
+                        json!({"handle": expected_handle, "start_line": 10, "end_line": 12}),
+                    )],
+                    170,
+                    15,
+                ),
+                ProviderResponse::final_text("verified dedup and slice", 180, 10),
+            ],
+        );
+
+        let mut sink = CollectingSink::default();
+        let run = run_builtin_loop(
+            &engine,
+            BuiltinLoopRequest::new(&role, ctx, grant, "read data twice"),
+            &provider,
+            &mut sink,
+        )
+        .unwrap();
+
+        assert_eq!(run.final_text, "verified dedup and slice");
+        assert_eq!(run.deduped_tool_outputs, 1);
+        assert!(run.elided_bytes >= file_body.len() as u64);
+
+        let dedup_decisions: Vec<&CompactionDecision> = run
+            .compaction_decisions
+            .iter()
+            .filter(|d| d.kind == CompactionKind::DuplicateToolOutput)
+            .collect();
+        assert_eq!(dedup_decisions.len(), 1);
+        assert_eq!(dedup_decisions[0].turn, 2);
+        assert_eq!(dedup_decisions[0].tool.as_deref(), Some("read"));
+        assert_eq!(dedup_decisions[0].handle, expected_handle);
+        assert_eq!(dedup_decisions[0].original_bytes, file_body.len() as u64);
+        assert!(dedup_decisions[0].retained_bytes < dedup_decisions[0].original_bytes);
+        assert!(dedup_decisions[0].saved_tokens > 0);
+        assert!(dedup_decisions[0].reason.contains("c1"));
+
+        assert!(sink.events.iter().any(|ev| matches!(
+            ev,
+            BuiltinEvent::Compacted(d)
+                if d.kind == CompactionKind::DuplicateToolOutput && d.handle == expected_handle
+        )));
+
+        // Inspect wire requests: turn 2 saw full c1; turn 3 still kept c1 byte-identical
+        // (KV cache friendly!) while c2 was replaced with the compact duplicate stub.
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 4);
+        let turn2_c1 = match &reqs[1].messages[2].content[0] {
+            ContentBlock::ToolResult { content, .. } => content.clone(),
+            other => panic!("unexpected block: {other:?}"),
+        };
+        let turn3_c1 = match &reqs[2].messages[2].content[0] {
+            ContentBlock::ToolResult { content, .. } => content.clone(),
+            other => panic!("unexpected block: {other:?}"),
+        };
+        assert_eq!(turn2_c1, file_body);
+        assert_eq!(
+            turn3_c1, turn2_c1,
+            "earlier turn must remain byte-identical for KV prompt caching"
+        );
+        let turn3_c2 = match &reqs[2].messages[4].content[0] {
+            ContentBlock::ToolResult { content, .. } => content.clone(),
+            other => panic!("unexpected block: {other:?}"),
+        };
+        assert!(
+            turn3_c2.contains("[duplicate tool output: identical to c1")
+                && turn3_c2.contains(&expected_handle)
+                && turn3_c2.contains("read_handle"),
+            "unexpected duplicate stub: {turn3_c2}"
+        );
+
+        // Turn 4 received the selective read_handle slice (lines 10-12 only).
+        let turn4_c3 = match &reqs[3].messages[6].content[0] {
+            ContentBlock::ToolResult { content, .. } => content.clone(),
+            other => panic!("unexpected block: {other:?}"),
+        };
+        assert!(turn4_c3.contains("line-10:"), "{turn4_c3}");
+        assert!(turn4_c3.contains("line-12:"), "{turn4_c3}");
+        assert!(!turn4_c3.contains("line-09:"), "{turn4_c3}");
+        assert!(!turn4_c3.contains("line-13:"), "{turn4_c3}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_requirements_and_mid_turn_steers_survive_multi_turn_compaction_verbatim() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("builtin-user-verbatim-compaction");
+        // Write a >4 KiB file so stale receipt elision triggers across multiple turns.
+        let large_file = "x".repeat(RECEIPT_ELISION_THRESHOLD_BYTES + 1024);
+        std::fs::write(dir.join("big1.txt"), &large_file).unwrap();
+        std::fs::write(dir.join("big2.txt"), format!("{large_file}-v2")).unwrap();
+        std::fs::write(dir.join("big3.txt"), format!("{large_file}-v3")).unwrap();
+
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let mut ctx = engine
+            .context_for_role("req_verbatim", "implementer")
+            .unwrap();
+        ctx.policy.receipts = ReceiptsMode::Handle;
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        // Make the opening requirement and mid-turn steer deliberately large (> 4 KiB)
+        // to prove compaction NEVER touches MessageRole::User messages.
+        let opening_prompt = format!(
+            "EXACT_USER_REQUIREMENT_HEADER: {}",
+            "must-keep-opening-requirement ".repeat(200).trim_end()
+        );
+        let steer_text = format!(
+            "EXACT_STEERING_CORRECTION: {}",
+            "must-keep-steering-correction ".repeat(200).trim_end()
+        );
+        assert!(opening_prompt.len() > RECEIPT_ELISION_THRESHOLD_BYTES);
+        assert!(steer_text.len() > RECEIPT_ELISION_THRESHOLD_BYTES);
+
+        let mailbox: SteerMailbox = Arc::new(Mutex::new(Vec::new()));
+
+        struct SteerAfterTurnOne {
+            mailbox: SteerMailbox,
+            steer_text: String,
+            injected: bool,
+            events: Vec<BuiltinEvent>,
+        }
+        impl EventSink for SteerAfterTurnOne {
+            fn emit(&mut self, event: &BuiltinEvent) {
+                self.events.push(event.clone());
+                if !self.injected && matches!(event, BuiltinEvent::ToolResult { turn: 1, .. }) {
+                    self.injected = true;
+                    self.mailbox.lock().unwrap().push(self.steer_text.clone());
+                }
+            }
+        }
+
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new("c1", "read", json!({"path": "big1.txt"}))],
+                    100,
+                    10,
+                ),
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new("c2", "read", json!({"path": "big2.txt"}))],
+                    120,
+                    10,
+                ),
+                ProviderResponse::tool_use(
+                    "",
+                    vec![ToolCall::new("c3", "read", json!({"path": "big3.txt"}))],
+                    140,
+                    10,
+                ),
+                ProviderResponse::final_text("all preserved", 160, 10),
+            ],
+        );
+
+        let mut sink = SteerAfterTurnOne {
+            mailbox: Arc::clone(&mailbox),
+            steer_text: steer_text.clone(),
+            injected: false,
+            events: Vec::new(),
+        };
+        let req =
+            BuiltinLoopRequest::new(&role, ctx, grant, opening_prompt.clone()).with_steer(mailbox);
+        let run = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(run.final_text, "all preserved");
+
+        // Stale receipt elision MUST have occurred for old tool outputs...
+        assert!(
+            run.compaction_decisions
+                .iter()
+                .any(|d| d.kind == CompactionKind::StaleReceiptElision),
+            "expected stale receipt elision across 4 turns: {:?}",
+            run.compaction_decisions
+        );
+        assert!(sink.events.iter().any(|ev| matches!(
+            ev,
+            BuiltinEvent::Compacted(d) if d.kind == CompactionKind::StaleReceiptElision
+        )));
+
+        // ...while both MessageRole::User messages survived verbatim to the final turn.
+        let last_req = provider.requests().pop().unwrap();
+        let user_texts: Vec<String> = last_req
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .map(message_text)
+            .collect();
+        assert_eq!(user_texts.len(), 2, "expected opening prompt + steer");
+        assert_eq!(user_texts[0], opening_prompt);
+        assert_eq!(user_texts[1], steer_text);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_cache_token_totals_accumulate_into_builtin_run_result() {
+        use crate::providers::{ProviderResponse, ScriptedProvider};
+        use serde_json::json;
+
+        let dir = crate::test_support::temp_dir("builtin-cache-totals");
+        std::fs::write(dir.join("note.txt"), "hello").unwrap();
+        let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine
+            .context_for_role("req_cache_totals", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![
+                ProviderResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall::new("c1", "read", json!({"path": "note.txt"}))],
+                    input_tokens: 400,
+                    output_tokens: 20,
+                    cache_read_input_tokens: 150,
+                    cache_creation_input_tokens: 250,
+                    stop_reason: Some("tool_use".into()),
+                },
+                ProviderResponse {
+                    text: "done".into(),
+                    tool_calls: Vec::new(),
+                    input_tokens: 500,
+                    output_tokens: 30,
+                    cache_read_input_tokens: 380,
+                    cache_creation_input_tokens: 40,
+                    stop_reason: Some("end_turn".into()),
+                },
+            ],
+        );
+
+        let mut sink = NoopSink;
+        let run = run_builtin_loop(
+            &engine,
+            BuiltinLoopRequest::new(&role, ctx, grant, "read note"),
+            &provider,
+            &mut sink,
+        )
+        .unwrap();
+
+        assert_eq!(run.total_input_tokens, 900);
+        assert_eq!(run.total_output_tokens, 50);
+        assert_eq!(run.total_cache_read_tokens, 530);
+        assert_eq!(run.total_cache_creation_tokens, 290);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

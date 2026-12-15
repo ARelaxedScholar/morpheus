@@ -301,25 +301,85 @@ pub fn discover_models_with(
     models
 }
 
+/// Maximum number of catalog files read from `~/.claude/cache/model-catalog`.
+const MAX_CLAUDE_CATALOG_FILES: usize = 64;
+/// Maximum size in bytes of a single ambient model config/cache file.
+const MAX_MODEL_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+/// Tight total wall-clock budget for a local TCP reachability probe.
+const LOCAL_TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+
+fn is_local_model(model: &DiscoveredModel) -> bool {
+    if let Some(base_url) = model.base_url.as_deref() {
+        return ProviderConfig::resolve(
+            model.provider.as_deref().unwrap_or("custom"),
+            Some(base_url),
+        )
+        .map(|cfg| cfg.key_optional)
+        .unwrap_or(false);
+    }
+    model
+        .provider
+        .as_deref()
+        .and_then(|provider| ProviderConfig::resolve(provider, None).ok())
+        .is_some_and(|cfg| cfg.key_optional)
+}
+
 /// The harness default model: the entry flagged `is_default`, else the first
 /// discovered entry.
+///
+/// Never spawns external live-discovery subprocesses (`opencode models`,
+/// `reasonix doctor`, `agy models`). For the built-in `morpheus` catalog,
+/// skips local TCP probes entirely whenever a non-local configured/keyed model
+/// already resolves, and otherwise bounds local TCP checks to `<= 150ms`.
 pub fn default_model_for_harness(harness: &str) -> Option<DiscoveredModel> {
-    // Default selection must never block on a live harness command. The model
-    // picker uses `discover_models_for_harness` on a background thread for the
-    // current live catalog; this path is config/cache-only. The built-in
-    // catalog is the exception: its "live" check is a 150 ms local TCP probe,
-    // so it can avoid defaulting to a local server that is not running.
     let canonical = adapter_for(harness)
         .map(|spec| spec.name)
         .unwrap_or(harness);
     let workspace = std::env::current_dir().ok();
     let home = home_dir();
-    pick_default(discover_models_with(
-        harness,
-        workspace.as_deref(),
-        home.as_deref(),
-        canonical == "morpheus",
-    ))
+    default_model_fast(canonical, workspace.as_deref(), home.as_deref())
+}
+
+/// Bounded cold-start default model resolution with explicit workspace/home.
+pub fn default_model_fast(
+    harness: &str,
+    workspace_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<DiscoveredModel> {
+    let canonical = adapter_for(harness)
+        .map(|spec| spec.name)
+        .unwrap_or(harness);
+    let offline = discover_models_with(canonical, workspace_dir, home, false);
+    if canonical != "morpheus" {
+        return pick_default(offline);
+    }
+    // If a non-local configured/keyed BYOK model is already available, avoid
+    // any local socket probing altogether.
+    if let Some(ready) = offline
+        .iter()
+        .find(|model| model.is_default && model.available && !is_local_model(model))
+        .or_else(|| {
+            offline
+                .iter()
+                .find(|model| model.available && !is_local_model(model))
+        })
+    {
+        return Some(ready.clone());
+    }
+    let mut checked = offline;
+    if live_discovery_enabled() {
+        for model in &mut checked {
+            if is_local_model(model) {
+                apply_builtin_availability(model, true);
+            }
+        }
+    }
+    pick_default(checked)
+}
+
+/// Public helper exposing deterministic default selection over a discovered slice.
+pub fn pick_default_model(models: &[DiscoveredModel]) -> Option<DiscoveredModel> {
+    pick_default(models.to_vec())
 }
 
 /// Deterministic default resolution for a supplied catalog. Prefer an
@@ -378,9 +438,14 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// Read a config file if it exists. The returned text is parsed immediately and
-/// only model/provider identifiers survive; key material is discarded.
+/// Read a config file if it exists and is bounded in size. The returned text
+/// is parsed immediately and only model/provider identifiers survive; key
+/// material is discarded.
 fn read_config(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_MODEL_CONFIG_BYTES {
+        return None;
+    }
     std::fs::read_to_string(path).ok()
 }
 
@@ -388,22 +453,54 @@ fn read_config(path: &Path) -> Option<String> {
 // reasonix
 // ---------------------------------------------------------------------------
 
+/// Discover Reasonix models with an explicit upper bound on any live
+/// `reasonix doctor --json` probe (never used when `MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY`
+/// is set or when an offline config/cache already resolved).
+pub fn discover_reasonix_bounded(
+    workspace_dir: Option<&Path>,
+    home: Option<&Path>,
+    timeout: Duration,
+) -> Vec<DiscoveredModel> {
+    let live = live_discovery_enabled();
+    let mut models = discover_reasonix_with_timeout(workspace_dir, home, live, timeout);
+    if !models.is_empty() {
+        let (workspace_table, home_table) = load_tier_tables(workspace_dir);
+        if workspace_table.is_some() || home_table.is_some() {
+            for model in &mut models {
+                model.tier = resolve_model_tier_with_tables(
+                    &model.id,
+                    Some("reasonix"),
+                    workspace_table.as_ref(),
+                    home_table.as_ref(),
+                );
+            }
+        }
+    }
+    models
+}
+
 fn discover_reasonix(
     workspace_dir: Option<&Path>,
     home: Option<&Path>,
     live: bool,
+) -> Vec<DiscoveredModel> {
+    discover_reasonix_with_timeout(workspace_dir, home, live, Duration::from_secs(5))
+}
+
+fn discover_reasonix_with_timeout(
+    workspace_dir: Option<&Path>,
+    home: Option<&Path>,
+    live: bool,
+    timeout: Duration,
 ) -> Vec<DiscoveredModel> {
     // Reasonix resolves config `models` entries against its own catalog: names
     // it does not know are dropped, and ACP `session/new` rejects anything else
     // (`unknown model "deepseek-flash/deepseek-v4-flash"`). Only the harness's
     // own resolved catalog is safe to offer, so ask it when live discovery is on.
     if live {
-        if let Some(output) = run_live_models(
-            "reasonix",
-            "reasonix",
-            &["doctor", "--json"],
-            Duration::from_secs(20),
-        ) {
+        if let Some(output) =
+            run_live_models("reasonix", "reasonix", &["doctor", "--json"], timeout)
+        {
             let models = parse_reasonix_doctor(&output, "reasonix doctor");
             if !models.is_empty() {
                 return models;
@@ -885,63 +982,68 @@ fn discover_claude(home: Option<&Path>) -> Vec<DiscoveredModel> {
     let mut state_model = None;
     if let Some(home) = home {
         let dir = home.join(".claude/cache/model-catalog");
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                    continue;
-                }
-                let Some(text) = read_config(&path) else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                let Some(catalog) = value.get("catalog") else {
-                    continue;
-                };
-                let Some(config) = catalog.get("config") else {
-                    continue;
-                };
-                let Some(models) = config.get("models").and_then(Value::as_array) else {
-                    continue;
-                };
-                if state_model.is_none() {
-                    state_model = catalog
-                        .get("state")
-                        .and_then(|state| state.get("model"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                }
-                if let Some(targets) = config
-                    .get("provider_alias_targets")
-                    .and_then(Value::as_object)
-                {
-                    for (alias, target) in targets {
-                        if let Some(default) = target.get("default").and_then(Value::as_str) {
-                            aliases
-                                .entry(alias.clone())
-                                .or_insert_with(|| default.to_string());
-                        }
+        if !dir.is_symlink() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten().take(MAX_CLAUDE_CATALOG_FILES) {
+                    if entry.file_type().ok().is_some_and(|ft| ft.is_symlink()) {
+                        continue;
                     }
-                }
-                for entry in models {
-                    let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                    let path = entry.path();
+                    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let Some(text) = read_config(&path) else {
                         continue;
                     };
-                    let mut model = make(id, None, false, path.display().to_string());
-                    model.display_name = entry
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    if entry
-                        .get("section")
-                        .and_then(Value::as_str)
-                        .is_some_and(|section| section == "main")
+                    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    let Some(catalog) = value.get("catalog") else {
+                        continue;
+                    };
+                    let Some(config) = catalog.get("config") else {
+                        continue;
+                    };
+                    let Some(models) = config.get("models").and_then(Value::as_array) else {
+                        continue;
+                    };
+                    if state_model.is_none() {
+                        state_model = catalog
+                            .get("state")
+                            .and_then(|state| state.get("model"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                    }
+                    if let Some(targets) = config
+                        .get("provider_alias_targets")
+                        .and_then(Value::as_object)
                     {
-                        main.push(model);
-                    } else {
-                        overflow.push(model);
+                        for (alias, target) in targets {
+                            if let Some(default) = target.get("default").and_then(Value::as_str) {
+                                aliases
+                                    .entry(alias.clone())
+                                    .or_insert_with(|| default.to_string());
+                            }
+                        }
+                    }
+                    for entry in models {
+                        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let mut model = make(id, None, false, path.display().to_string());
+                        model.display_name = entry
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        if entry
+                            .get("section")
+                            .and_then(Value::as_str)
+                            .is_some_and(|section| section == "main")
+                        {
+                            main.push(model);
+                        } else {
+                            overflow.push(model);
+                        }
                     }
                 }
             }
@@ -1670,8 +1772,8 @@ fn morpheus_models(
 
 fn local_probe_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(250))
-        .timeout(Duration::from_millis(750))
+        .timeout_connect(LOCAL_TCP_PROBE_TIMEOUT)
+        .timeout(Duration::from_millis(300))
         .build()
 }
 
@@ -1866,7 +1968,7 @@ fn apply_builtin_availability(model: &mut DiscoveredModel, live: bool) {
 }
 
 /// A cheap TCP probe for local BYOK endpoints (Ollama, vLLM, a local proxy).
-/// Only called during live discovery; tests pass `live = false`.
+/// Total wall-clock time across all resolved addresses is bounded to `<= 150ms`.
 fn local_endpoint_reachable(base_url: &str) -> bool {
     use std::net::ToSocketAddrs;
     let Some(rest) = base_url
@@ -1889,9 +1991,19 @@ fn local_endpoint_reachable(base_url: &str) -> bool {
     let Ok(addrs) = address.to_socket_addrs() else {
         return false;
     };
-    addrs
-        .into_iter()
-        .any(|addr| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok())
+    let deadline = Instant::now() + LOCAL_TCP_PROBE_TIMEOUT;
+    for addr in addrs {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        if std::net::TcpStream::connect_timeout(&addr, remaining).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Paths the built-in catalog reads for user-added models, in override order.
@@ -2757,5 +2869,26 @@ tier = "lower"
         assert_eq!(a, model_cache_key("agy", "agy", &["models"]));
         assert_ne!(a, model_cache_key("agy", "agy", &["models", "--json"]));
         assert_ne!(a, model_cache_key("opencode", "opencode", &["models"]));
+    }
+
+    #[test]
+    fn default_model_fast_never_spawns_live_subprocesses() {
+        let root = crate::test_support::temp_dir("models-fast-default");
+        let home = root.join("home");
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let started = Instant::now();
+        for harness in ["opencode", "reasonix", "agy", "claude", "codex", "pi"] {
+            let model = default_model_fast(harness, Some(&workspace), Some(&home));
+            assert!(model.is_some(), "expected fallback default for {harness}");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "default_model_fast took {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1437,6 +1437,13 @@ fn capabilities_json_exposes_typed_harness_matrix_and_filters_by_alias() {
     assert_eq!(claude["allowed_tools_flag"], "--allowedTools");
     assert_eq!(claude["capabilities"]["steering"], "emulated");
     assert_eq!(claude["capabilities"]["native_resume"], "native");
+    assert_eq!(claude["capabilities"]["structured_output"], "native");
+
+    let codex = harnesses
+        .iter()
+        .find(|h| h["name"] == "codex")
+        .expect("codex entry");
+    assert_eq!(codex["capabilities"]["structured_output"], "native");
 
     // Alias filtering (`builtin` -> `morpheus`) returns exactly one harness.
     let filtered = run_json(&dir, &["capabilities", "--harness", "builtin"]);
@@ -5805,4 +5812,2966 @@ fn runs_tasks_and_artifacts_cli_expose_durable_state() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&bin);
+}
+
+#[test]
+fn compiled_dag_skill_lists_and_runs_deterministically_with_zero_llm_calls() {
+    let dir = temp_dir("compiled-skill-cli");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let skill_dir = dir.join(".agents/skills/preflight-demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("skill.dag.json"),
+        r#"{
+            "version": 1,
+            "name": "preflight-demo",
+            "description": "Echo greeting and skip LLM when command exits 0",
+            "nodes": [
+                {
+                    "id": "greet",
+                    "kind": "exec",
+                    "argv": ["printf", "hello-%s", "{{inputs.who}}"]
+                },
+                {
+                    "id": "fix",
+                    "kind": "llm",
+                    "role": "implementer",
+                    "task": "Fix failure",
+                    "depends_on": ["greet"],
+                    "when": { "op": "exit_code_ne", "step": "greet", "code": 0 }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let listed = run_json(&dir, &["skills", "list", "--compiled"]);
+    assert!(listed.status.success(), "{}", stdout(&listed));
+    let listed_json = json_of(&listed);
+    let found = listed_json["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "preflight-demo" && s["kind"] == "compiled");
+    assert!(found, "expected preflight-demo in {listed_json}");
+
+    let ran = run_json(
+        &dir,
+        &["skills", "run", "preflight-demo", "--arg", "who=morpheus"],
+    );
+    assert!(ran.status.success(), "{}", stdout(&ran));
+    let run_json_val = json_of(&ran);
+    assert_eq!(run_json_val["skill_name"], "preflight-demo");
+    assert_eq!(run_json_val["exec_calls"], 1);
+    assert_eq!(run_json_val["llm_calls"], 0);
+    assert_eq!(run_json_val["omitted_llm_calls"], 1);
+    assert_eq!(run_json_val["nodes"][0]["output"], "hello-morpheus");
+    assert_eq!(run_json_val["nodes"][1]["skipped"], true);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn agents_send_messages_inspect_watch_and_receipt_offloading_cli() {
+    use morpheus_runtime::{DispatchConfig, MemoryStore, PlanJournal, PlanRun, TeamPlan};
+
+    let dir = temp_dir("agents-comm-cli");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let profile = profile_state_dir(&dir);
+    let plan: TeamPlan = serde_json::from_value(json!({
+        "goal": "audit messaging",
+        "steps": [
+            {"role": "implementer", "id": "s1", "task": "implement"},
+            {"role": "reviewer", "id": "s2", "task": "review", "depends_on": ["s1"]}
+        ]
+    }))
+    .unwrap();
+    let config = DispatchConfig::default();
+    let mut plan_run = PlanRun::new(&dir, "main", &plan, "audit messaging", &config);
+    plan_run.record_started("s1", "implementer");
+    let journal = PlanJournal::create(&profile, plan_run).unwrap();
+    let impl_id = journal
+        .step_lineage("s1", "implementer")
+        .lineage
+        .agent_id
+        .expect("implementer agent id");
+    let rev_id = journal
+        .step_lineage("s2", "reviewer")
+        .lineage
+        .agent_id
+        .expect("reviewer agent id");
+
+    // 1. Send a large-body finding from running s1 to pending s2 -> offloads to receipt.
+    let large_body = "AUDIT_PAYLOAD_LINE_".repeat(160);
+    assert!(large_body.len() > morpheus_runtime::AGENT_MESSAGE_INLINE_LIMIT_BYTES);
+    let sent_out = run_json(
+        &dir,
+        &[
+            "agents",
+            "send",
+            &rev_id,
+            "--kind",
+            "finding",
+            "--summary",
+            "Large diff audit",
+            "--body",
+            &large_body,
+            "--from",
+            &impl_id,
+            "--artifact",
+            "src/lib.rs",
+            "--artifact",
+            "docs/spec.md",
+        ],
+    );
+    assert!(
+        sent_out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&sent_out),
+        String::from_utf8_lossy(&sent_out.stderr)
+    );
+    let sent_json = json_of(&sent_out);
+    assert_eq!(sent_json["version"], "morpheus-agent-message/v1");
+    assert_eq!(sent_json["status"], "ok");
+    let msg = &sent_json["message"];
+    assert_eq!(msg["id"], "msg-1");
+    assert_eq!(msg["from_agent"], impl_id);
+    assert_eq!(msg["to_agent"], rev_id);
+    assert_eq!(msg["kind"], "finding");
+    assert_eq!(msg["summary"], "Large diff audit");
+    assert!(msg["body"].is_null(), "large body must offload: {msg}");
+    let handle = msg["body_handle"]
+        .as_str()
+        .expect("offloaded body_handle")
+        .to_string();
+    assert!(handle.starts_with("sha256:"), "{handle}");
+    assert_eq!(msg["body_bytes"], large_body.len() as u64);
+    assert_eq!(msg["artifact_refs"], json!(["src/lib.rs", "docs/spec.md"]));
+
+    // Offloaded receipt recovers exact payload via MemoryStore.
+    let recovered = MemoryStore::open(&profile)
+        .unwrap()
+        .read_handle(&handle)
+        .unwrap();
+    assert_eq!(String::from_utf8(recovered).unwrap(), large_body);
+
+    // 2. Send a second message inferring --from from MORPHEUS_AGENT_ID.
+    let env_sent = base(&dir)
+        .env("MORPHEUS_AGENT_ID", &impl_id)
+        .args([
+            "--json",
+            "agents",
+            "send",
+            &rev_id,
+            "--kind",
+            "review_request",
+            "--summary",
+            "Ready for pass two",
+            "--body",
+            "short inline note",
+            "--reply-to",
+            "msg-1",
+        ])
+        .output()
+        .expect("send with MORPHEUS_AGENT_ID");
+    assert!(
+        env_sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&env_sent.stderr)
+    );
+    let env_json = json_of(&env_sent);
+    assert_eq!(env_json["message"]["from_agent"], impl_id);
+    assert_eq!(env_json["message"]["body"], "short inline note");
+    assert!(env_json["message"]["body_handle"].is_null());
+    assert_eq!(env_json["message"]["reply_to"], "msg-1");
+
+    // 3. Unknown spoofed sender is rejected cleanly.
+    let spoof = run_json(
+        &dir,
+        &[
+            "agents",
+            "send",
+            &rev_id,
+            "--kind",
+            "question",
+            "--summary",
+            "spoofed",
+            "--from",
+            "spoofed-agent",
+        ],
+    );
+    assert!(!spoof.status.success(), "spoofed sender must fail");
+
+    // 4. `agents messages` and `agents messages --unread` return both messages.
+    let msgs_out = run_json(&dir, &["agents", "messages", &rev_id, "--unread"]);
+    assert!(msgs_out.status.success(), "{}", stdout(&msgs_out));
+    let msgs_json = json_of(&msgs_out);
+    assert_eq!(msgs_json["version"], "morpheus-agent-messages/v1");
+    assert_eq!(msgs_json["agent_id"], rev_id);
+    assert_eq!(msgs_json["unread_only"], true);
+    assert_eq!(msgs_json["messages"].as_array().unwrap().len(), 2);
+
+    // 5. `agents inspect` includes messages in JSON and summary/count in human output.
+    let inspect_json = json_of(&run_json(&dir, &["agents", "inspect", &rev_id]));
+    assert_eq!(inspect_json["version"], "morpheus-agent-inspect/v1");
+    assert_eq!(
+        inspect_json["agent"]["messages"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(inspect_json["agent"]["messages"][0]["body_handle"], handle);
+
+    let inspect_human = run(&dir, &["agents", "inspect", &rev_id]);
+    assert!(inspect_human.status.success());
+    let human_text = stdout(&inspect_human);
+    assert!(
+        human_text.contains("messages 2 (2 unread)"),
+        "expected message count in inspect human output:\n{human_text}"
+    );
+    assert!(human_text.contains("Large diff audit"), "{human_text}");
+    assert!(human_text.contains(&handle), "{human_text}");
+
+    // 6. `agents watch --jsonl --no-follow` emits message_received events in order.
+    let watch_out = run(
+        &dir,
+        &["agents", "watch", &rev_id, "--jsonl", "--no-follow"],
+    );
+    assert!(
+        watch_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&watch_out.stderr)
+    );
+    let events: Vec<Value> = stdout(&watch_out)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("jsonl event"))
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[0]["kind"]["type"], "message_received");
+    assert_eq!(events[0]["kind"]["from_agent"], impl_id);
+    assert_eq!(events[0]["kind"]["summary"], "Large diff audit");
+    assert_eq!(events[1]["sequence"], 2);
+    assert_eq!(events[1]["kind"]["type"], "message_received");
+    assert_eq!(events[1]["kind"]["summary"], "Ready for pass two");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn live_peer_message_reaches_paused_builtin_worker_directly_once() {
+    use morpheus_runtime::{AgentStore, DispatchConfig, DispatchEvent, SessionLineageRecord};
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+            if let Some(end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn sse(events: &[Value]) -> String {
+        let mut body = String::new();
+        for event in events {
+            body.push_str(&format!("data: {event}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    let dir = temp_dir("agents-comm-live-peer");
+    assert!(run(&dir, &["init"]).status.success());
+    std::fs::write(dir.join("target.txt"), "hello workspace\n").unwrap();
+
+    // Route the implementer slot to the built-in harness on our local provider.
+    let profile_path = dir.join("profiles").join("implementer.toml");
+    let profile_toml = std::fs::read_to_string(&profile_path).unwrap();
+    let profile_toml = profile_toml
+        .replace("harness = \"reasonix\"", "harness = \"morpheus\"")
+        .replace("provider = \"deepseek\"", "provider = \"ollama\"");
+    std::fs::write(&profile_path, profile_toml).unwrap();
+
+    // Register an active sibling reviewer under the same parent tab ("main")
+    // so the live message is an authentic peer-to-peer send.
+    let state_dir = profile_state_dir(&dir);
+    let store = AgentStore::new(&state_dir);
+    let peer_lineage = SessionLineageRecord::delegated("main", None, "reviewer", None, None);
+    let peer_id = peer_lineage.agent_id.as_deref().unwrap().to_string();
+    let peer_monitor = store
+        .monitor(&DispatchConfig::default(), &peer_lineage)
+        .unwrap();
+    peer_monitor.emit(DispatchEvent::Started {
+        id: "reviewer".into(),
+        role: "reviewer".into(),
+        harness: "morpheus".into(),
+        model: "test-model".into(),
+        task: "peer review".into(),
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+
+    let (paused_tx, paused_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let child_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let orch_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_child_reqs = Arc::clone(&child_requests);
+    let server_orch_reqs = Arc::clone(&orch_requests);
+
+    let server = std::thread::spawn(move || {
+        let mut child_turn = 0usize;
+        let mut paused_tx = Some(paused_tx);
+        'accept: while !server_stop.load(Ordering::Relaxed) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break 'accept,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let request = read_http_request(&mut stream);
+            let response = if request.contains("[MORPHEUS IMPLEMENTER]") {
+                child_turn += 1;
+                server_child_reqs.lock().unwrap().push(request);
+                match child_turn {
+                    1 => {
+                        // Pause turn 1 while the test thread sends a live peer message.
+                        if let Some(tx) = paused_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                        sse(&[
+                            json!({
+                                "choices": [{
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": "call_read_1",
+                                            "function": {
+                                                "name": "read",
+                                                "arguments": "{\"path\":\"target.txt\"}"
+                                            }
+                                        }]
+                                    },
+                                    "finish_reason": "tool_calls"
+                                }]
+                            }),
+                            json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}),
+                        ])
+                    }
+                    2 => sse(&[
+                        json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_read_2",
+                                        "function": {
+                                            "name": "read",
+                                            "arguments": "{\"path\":\"target.txt\"}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        }),
+                        json!({"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}),
+                    ]),
+                    _ => sse(&[
+                        json!({
+                            "choices": [{"delta": {"content": "child finished with peer note"}, "finish_reason": "stop"}]
+                        }),
+                        json!({"choices": [], "usage": {"prompt_tokens": 30, "completion_tokens": 5}}),
+                    ]),
+                }
+            } else {
+                server_orch_reqs.lock().unwrap().push(request.clone());
+                if request.contains("\"role\": \"tool\"") || request.contains("\"role\":\"tool\"") {
+                    sse(&[
+                        json!({
+                            "choices": [{"delta": {"content": "orchestrator done"}, "finish_reason": "stop"}]
+                        }),
+                        json!({"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 3}}),
+                    ])
+                } else {
+                    sse(&[
+                        json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_dispatch",
+                                        "function": {
+                                            "name": "dispatch",
+                                            "arguments": "{\"role\":\"implementer\",\"task\":\"inspect target\"}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        }),
+                        json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}),
+                    ])
+                }
+            };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let base_url = format!("http://{addr}/v1");
+    let child_base = format!("http://{addr}");
+    let runner = base(&dir)
+        .env("MORPHEUS_TRUST_WORKSPACE", "1")
+        .env("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("OLLAMA_HOST", &child_base)
+        .args([
+            "--tab",
+            "main",
+            "--json",
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "ollama",
+            "--base-url",
+            &base_url,
+            "--model",
+            "test-model",
+            "delegate the work",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn orchestrator");
+
+    // Wait until the delegated built-in worker is paused inside its first model call.
+    paused_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("delegated worker did not reach turn 1");
+
+    // Send a live peer message directly from main-reviewer to main-implementer.
+    let send_out = run_json(
+        &dir,
+        &[
+            "agents",
+            "send",
+            "main-implementer",
+            "--from",
+            &peer_id,
+            "--kind",
+            "correction",
+            "--summary",
+            "PEER_CORRECTION_DIRECT_777",
+            "--body",
+            "preserve existing error code",
+            "--artifact",
+            "target.txt",
+        ],
+    );
+    assert!(
+        send_out.status.success(),
+        "live send failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&send_out),
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+    assert_eq!(json_of(&send_out)["version"], "morpheus-agent-message/v1");
+
+    // Resume the paused worker so it finishes its tool call and consumes the message.
+    let _ = release_tx.send(());
+    let output = runner.wait_with_output().expect("wait orchestrator");
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    drop(peer_monitor);
+
+    assert!(
+        output.status.success(),
+        "orchestrator failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let child_reqs = child_requests.lock().unwrap();
+    let orch_reqs = orch_requests.lock().unwrap();
+    assert_eq!(
+        orch_reqs.len(),
+        2,
+        "orchestrator must not relay peer messages"
+    );
+    assert_eq!(child_reqs.len(), 3, "expected 3 worker turns");
+    assert_eq!(
+        child_reqs[0].matches("PEER_CORRECTION_DIRECT_777").count(),
+        0,
+        "peer message must not exist on turn 1"
+    );
+    assert_eq!(
+        child_reqs[1].matches("PEER_CORRECTION_DIRECT_777").count(),
+        1,
+        "peer message must arrive directly on turn 2: {}",
+        child_reqs[1]
+    );
+    assert!(child_reqs[1].contains(&format!("from={peer_id}")));
+    assert!(child_reqs[1].contains("kind=correction"));
+    assert_eq!(
+        child_reqs[2].matches("PEER_CORRECTION_DIRECT_777").count(),
+        1,
+        "peer message must be delivered exactly once (not duplicated on turn 3)"
+    );
+
+    let unread = json_of(&run_json(
+        &dir,
+        &["agents", "messages", "main-implementer", "--unread"],
+    ));
+    assert_eq!(unread["messages"].as_array().unwrap().len(), 0);
+    let all_msgs = json_of(&run_json(&dir, &["agents", "messages", "main-implementer"]));
+    assert_eq!(all_msgs["messages"].as_array().unwrap().len(), 1);
+    assert!(all_msgs["messages"][0]["delivered_at_unix_ms"].is_u64());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn external_harness_plan_step_drains_queued_pending_messages_before_launch() {
+    use morpheus_runtime::{
+        DispatchConfig, DispatchTarget, PlanJournal, PlanRun, PlanRunStatus, StepOutcome, TeamPlan,
+    };
+
+    let dir = temp_dir("agents-comm-external-plan");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+
+    let bin = temp_dir("agents-comm-ext-bin");
+    let captured_prompt = bin.join("claude-args.txt");
+    write_fake_harness(
+        &bin,
+        "claude",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}}\"}}'\n",
+            captured_prompt.display()
+        ),
+    );
+
+    let profile = profile_state_dir(&dir);
+    let plan: TeamPlan = serde_json::from_value(json!({
+        "goal": "review with queued message",
+        "steps": [
+            {"role": "implementer", "id": "s1", "task": "implement"},
+            {"role": "reviewer", "id": "s2", "task": "review code", "depends_on": ["s1"]}
+        ]
+    }))
+    .unwrap();
+    let config = DispatchConfig {
+        tab: "main".into(),
+        implementer: Some(DispatchTarget {
+            harness: "codex".into(),
+            model: "o4-mini".into(),
+            provider: None,
+        }),
+        reviewer: Some(DispatchTarget {
+            harness: "claude".into(),
+            model: "claude-opus".into(),
+            provider: None,
+        }),
+        ..DispatchConfig::default()
+    };
+    let mut plan_run = PlanRun::new(&dir, "main", &plan, "review with queued message", &config);
+    plan_run.record_completed(
+        &plan.steps[0],
+        &StepOutcome {
+            id: "s1".into(),
+            role: "implementer".into(),
+            status: "ok".into(),
+            output: "done".into(),
+            is_error: false,
+        },
+    );
+    plan_run.status = PlanRunStatus::Running;
+    let run_id = plan_run.id.clone();
+    let journal = PlanJournal::create(&profile, plan_run).unwrap();
+    let impl_id = journal
+        .step_lineage("s1", "implementer")
+        .lineage
+        .agent_id
+        .expect("impl id");
+    let rev_id = journal
+        .step_lineage("s2", "reviewer")
+        .lineage
+        .agent_id
+        .expect("rev id");
+
+    let large_body = "EXTERNAL_REVIEW_CONTEXT_".repeat(140);
+    let send_out = run_json(
+        &dir,
+        &[
+            "agents",
+            "send",
+            &rev_id,
+            "--from",
+            &impl_id,
+            "--kind",
+            "artifact_reference",
+            "--summary",
+            "Focus on parser bounds",
+            "--body",
+            &large_body,
+            "--artifact",
+            "src/parser.rs",
+        ],
+    );
+    assert!(send_out.status.success(), "{}", stdout(&send_out));
+    let handle = json_of(&send_out)["message"]["body_handle"]
+        .as_str()
+        .expect("offloaded handle")
+        .to_string();
+
+    // Mark interrupted so `plan resume` can resume step s2 on external claude.
+    journal
+        .update(|run| run.status = PlanRunStatus::Interrupted)
+        .unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let resumed = base(&dir)
+        .env("PATH", &path)
+        .args(["--json", "plan", "resume", &run_id])
+        .output()
+        .expect("plan resume");
+    assert!(
+        resumed.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&resumed),
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+
+    let prompt_seen = std::fs::read_to_string(&captured_prompt).expect("captured claude args");
+    assert!(prompt_seen.contains("[AGENT MESSAGES]"), "{prompt_seen}");
+    assert!(
+        prompt_seen.contains("Focus on parser bounds"),
+        "{prompt_seen}"
+    );
+    assert!(prompt_seen.contains("src/parser.rs"), "{prompt_seen}");
+    assert!(prompt_seen.contains(&handle), "{prompt_seen}");
+    assert!(
+        !prompt_seen.contains(&large_body),
+        "external prompt must carry receipt handle, not raw large body"
+    );
+
+    let unread = json_of(&run_json(
+        &dir,
+        &["agents", "messages", &rev_id, "--unread"],
+    ));
+    assert_eq!(unread["messages"].as_array().unwrap().len(), 0);
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(bin);
+}
+
+#[test]
+fn external_harness_retry_after_failure_delivers_unread_messages() {
+    use morpheus_runtime::{
+        DispatchConfig, DispatchTarget, PlanJournal, PlanRun, PlanRunStatus, StepOutcome, TeamPlan,
+    };
+
+    let dir = temp_dir("agents-comm-external-retry");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+
+    let profile = profile_state_dir(&dir);
+    let plan: TeamPlan = serde_json::from_value(json!({
+        "goal": "retry external review with queued message",
+        "steps": [
+            {"role": "implementer", "id": "s1", "task": "implement"},
+            {"role": "reviewer", "id": "s2", "task": "review code", "depends_on": ["s1"]}
+        ]
+    }))
+    .unwrap();
+    let config = DispatchConfig {
+        tab: "main".into(),
+        implementer: Some(DispatchTarget {
+            harness: "codex".into(),
+            model: "o4-mini".into(),
+            provider: None,
+        }),
+        reviewer: Some(DispatchTarget {
+            harness: "claude".into(),
+            model: "claude-opus".into(),
+            provider: None,
+        }),
+        ..DispatchConfig::default()
+    };
+    let mut plan_run = PlanRun::new(&dir, "main", &plan, "retry external review", &config);
+    plan_run.record_completed(
+        &plan.steps[0],
+        &StepOutcome {
+            id: "s1".into(),
+            role: "implementer".into(),
+            status: "ok".into(),
+            output: "done".into(),
+            is_error: false,
+        },
+    );
+    plan_run.status = PlanRunStatus::Interrupted;
+    let run_id = plan_run.id.clone();
+    let journal = PlanJournal::create(&profile, plan_run).unwrap();
+    let rev_id = journal
+        .step_lineage("s2", "reviewer")
+        .lineage
+        .agent_id
+        .expect("rev id");
+
+    let bin = temp_dir("agents-comm-ext-retry-bin");
+    let marker = bin.join("attempt1-done");
+    let captured_prompt = bin.join("claude-retry-args.txt");
+    let morpheus_bin = env!("CARGO_BIN_EXE_morpheus");
+    // Call 1 queues a message while `s2` is running and exits 1 (leaving Kind::Failed
+    // as the final event in events.jsonl and an unread message in messages.jsonl).
+    // Call 2 captures its args and returns a valid PASS verdict.
+    write_fake_harness(
+        &bin,
+        "claude",
+        &format!(
+            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  touch '{}'\n  '{}' --dir '{}' --json agents send '{}' --from operator --kind correction --summary 'QUEUED_BEFORE_RETRY_FAILURE' --body 'deliver on retry after failure' >/dev/null\n  echo 'simulated external failure' >&2\n  exit 1\nfi\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}}\"}}'\n",
+            marker.display(),
+            marker.display(),
+            morpheus_bin,
+            dir.display(),
+            rev_id,
+            captured_prompt.display()
+        ),
+    );
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // Attempt 1 fails, leaving Kind::Failed as the last event and 1 unread message.
+    let first = base(&dir)
+        .env("PATH", &path)
+        .args(["--json", "plan", "resume", &run_id])
+        .output()
+        .expect("plan resume attempt 1");
+    assert!(
+        !first.status.success() || json_of(&first)["status"] != "passed",
+        "attempt 1 should fail: {}",
+        stdout(&first)
+    );
+    let unread_after_fail = json_of(&run_json(
+        &dir,
+        &["agents", "messages", &rev_id, "--unread"],
+    ));
+    assert_eq!(
+        unread_after_fail["messages"].as_array().unwrap().len(),
+        1,
+        "message queued during failed attempt must remain unread before retry"
+    );
+
+    // Retry s2 via `tasks retry`: Started resets log.finished=false before consume_messages,
+    // so the external claude invocation receives the unread message and marks it delivered.
+    let retried = base(&dir)
+        .env("PATH", &path)
+        .args(["--json", "tasks", "retry", "s2", "--run", &run_id])
+        .output()
+        .expect("tasks retry");
+    assert!(
+        retried.status.success(),
+        "tasks retry failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&retried),
+        String::from_utf8_lossy(&retried.stderr)
+    );
+
+    let prompt_seen =
+        std::fs::read_to_string(&captured_prompt).expect("captured retry claude args");
+    assert!(prompt_seen.contains("[AGENT MESSAGES]"), "{prompt_seen}");
+    assert!(
+        prompt_seen.contains("QUEUED_BEFORE_RETRY_FAILURE"),
+        "{prompt_seen}"
+    );
+    assert!(
+        prompt_seen.contains("deliver on retry after failure"),
+        "{prompt_seen}"
+    );
+
+    let unread_after_retry = json_of(&run_json(
+        &dir,
+        &["agents", "messages", &rev_id, "--unread"],
+    ));
+    assert_eq!(
+        unread_after_retry["messages"].as_array().unwrap().len(),
+        0,
+        "retried external step must mark unread message delivered"
+    );
+    let all_after_retry = json_of(&run_json(&dir, &["agents", "messages", &rev_id]));
+    assert_eq!(all_after_retry["messages"].as_array().unwrap().len(), 1);
+    assert!(all_after_retry["messages"][0]["delivered_at_unix_ms"].is_u64());
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(bin);
+}
+
+fn init_git_repo_for_worktree_cli(dir: &Path) {
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()
+        .expect("git init")
+        .success());
+    std::fs::write(
+        dir.join(".gitignore"),
+        ".home/\n.xdg-config/\n.xdg-data/\n.xdg-cache/\n.morpheus/\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("shared.txt"), "original\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(dir)
+        .status()
+        .expect("git add")
+        .success());
+    assert!(Command::new("git")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@local")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@local")
+        .args(["commit", "-q", "-m", "initial"])
+        .current_dir(dir)
+        .status()
+        .expect("git commit")
+        .success());
+}
+
+#[test]
+fn parallel_isolated_worktrees_integrate_disjoint_edits_and_pass_read_only_review() {
+    let dir = temp_dir("worktree-cli-pass");
+    let bin = temp_dir("worktree-cli-pass-bin");
+    init_git_repo_for_worktree_cli(&dir);
+    // Pre-wave dirty edit must survive through parallel integration.
+    std::fs::write(dir.join("shared.txt"), "dirty-pre-wave\n").unwrap();
+
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n\
+         reviewer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n",
+    )
+    .unwrap();
+
+    let w1_cwd = bin.join("w1.cwd");
+    let w2_cwd = bin.join("w2.cwd");
+    let r1_cwd = bin.join("r1.cwd");
+    let w1_started = bin.join("w1.started");
+    let w2_started = bin.join("w2.started");
+
+    let plan_block = "```morpheus-plan\n\
+{\"goal\":\"parallel worktree build\",\"isolated_worktrees\":true,\"max_parallel\":2,\"steps\":[\
+{\"id\":\"w1\",\"role\":\"implementer\",\"task\":\"WRITE_ALPHA\"},\
+{\"id\":\"w2\",\"role\":\"implementer\",\"task\":\"WRITE_BETA\"},\
+{\"id\":\"r1\",\"role\":\"reviewer\",\"task\":\"VERIFY_INTEGRATED\",\"depends_on\":[\"w1\",\"w2\"],\"read_only\":true,\"repair\":false}\
+],\"max_rounds\":1}\n\
+```";
+    let envelope = |result: &str| {
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 1,
+            "num_turns": 1,
+            "result": result,
+            "usage": { "input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 0 }
+        })
+        .to_string()
+    };
+    let plan_json = envelope(plan_block);
+    let impl_w1_json = envelope("wrote alpha.txt");
+    let impl_w2_json = envelope("wrote beta.txt");
+    let rev_pass_json = envelope("{\"verdict\":\"PASS\",\"findings\":[]}");
+    let rev_fail_json = envelope(
+        "{\"verdict\":\"NEEDS_FIX\",\"findings\":[{\"file\":\"alpha.txt\",\"severity\":\"high\",\"invariant\":\"integrated files missing\",\"repro\":\"check alpha.txt and beta.txt\"}]}",
+    );
+    let synth_json = envelope("Synthesis: PASS.");
+
+    write_fake_harness(
+        &bin,
+        "reasonix",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*\"WRITE_ALPHA\"*)\n\
+                 pwd > '{w1_cwd}'\n\
+                 : > '{w1_started}'\n\
+                 i=0; while [ ! -f '{w2_started}' ] && [ $i -lt 60 ]; do sleep 0.05; i=$((i+1)); done\n\
+                 printf 'alpha from w1\\n' > alpha.txt\n\
+                 cat <<'JSON'\n{impl_w1_json}\nJSON\n\
+                 ;;\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*\"WRITE_BETA\"*)\n\
+                 pwd > '{w2_cwd}'\n\
+                 : > '{w2_started}'\n\
+                 i=0; while [ ! -f '{w1_started}' ] && [ $i -lt 60 ]; do sleep 0.05; i=$((i+1)); done\n\
+                 printf 'beta from w2\\n' > beta.txt\n\
+                 cat <<'JSON'\n{impl_w2_json}\nJSON\n\
+                 ;;\n\
+               *\"[MORPHEUS REVIEWER]\"*)\n\
+                 pwd > '{r1_cwd}'\n\
+                 if [ -f alpha.txt ] && [ -f beta.txt ] && grep -qx 'alpha from w1' alpha.txt && grep -qx 'beta from w2' beta.txt; then\n\
+                   cat <<'JSON'\n{rev_pass_json}\nJSON\n\
+                 else\n\
+                   cat <<'JSON'\n{rev_fail_json}\nJSON\n\
+                 fi\n\
+                 ;;\n\
+               *\"MORPHEUS PLAN RESULT\"*)\n\
+                 cat <<'JSON'\n{synth_json}\nJSON\n\
+                 ;;\n\
+               *)\n\
+                 cat <<'JSON'\n{plan_json}\nJSON\n\
+                 ;;\n\
+             esac\n",
+            w1_cwd = w1_cwd.display(),
+            w2_cwd = w2_cwd.display(),
+            r1_cwd = r1_cwd.display(),
+            w1_started = w1_started.display(),
+            w2_started = w2_started.display(),
+        ),
+    );
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["status"], "pass", "{value}");
+    assert_eq!(value["plan"]["verdict"], "PASS", "{value}");
+    assert_eq!(value["exit_code"], 0, "{value}");
+
+    let c1 = std::fs::read_to_string(&w1_cwd).unwrap().trim().to_string();
+    let c2 = std::fs::read_to_string(&w2_cwd).unwrap().trim().to_string();
+    let cr = std::fs::read_to_string(&r1_cwd).unwrap().trim().to_string();
+    let canon_dir = std::fs::canonicalize(&dir).unwrap();
+    assert_ne!(c1, c2, "implementers must run in separate worktrees");
+    assert_ne!(PathBuf::from(&c1), canon_dir);
+    assert_ne!(PathBuf::from(&c2), canon_dir);
+    assert_eq!(
+        std::fs::canonicalize(&cr).unwrap(),
+        canon_dir,
+        "independent reviewer must inspect the integrated base repo"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(dir.join("alpha.txt")).unwrap(),
+        "alpha from w1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("beta.txt")).unwrap(),
+        "beta from w2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("shared.txt")).unwrap(),
+        "dirty-pre-wave\n"
+    );
+
+    // Zero leaked temporary worktrees.
+    let wt_list = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(&dir)
+        .output()
+        .expect("git worktree list");
+    assert!(wt_list.status.success());
+    let wt_text = String::from_utf8_lossy(&wt_list.stdout);
+    let wt_count = wt_text
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count();
+    assert_eq!(wt_count, 1, "temporary worktrees leaked:\n{wt_text}");
+    assert!(!Path::new(&c1).exists());
+    assert!(!Path::new(&c2).exists());
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(bin);
+}
+
+#[test]
+fn parallel_isolated_worktrees_detect_conflict_rollback_and_preserve_worktree() {
+    let dir = temp_dir("worktree-cli-conflict");
+    let bin = temp_dir("worktree-cli-conflict-bin");
+    init_git_repo_for_worktree_cli(&dir);
+    std::fs::write(dir.join("pre_wave.txt"), "keep-me\n").unwrap();
+
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n\
+         reviewer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n",
+    )
+    .unwrap();
+
+    let w1_cwd = bin.join("w1.cwd");
+    let w2_cwd = bin.join("w2.cwd");
+    let reviewer_ran = bin.join("reviewer.ran");
+
+    let plan_block = "```morpheus-plan\n\
+{\"goal\":\"conflicting parallel edits\",\"isolated_worktrees\":true,\"max_parallel\":2,\"steps\":[\
+{\"id\":\"w1\",\"role\":\"implementer\",\"task\":\"CONFLICT_W1\"},\
+{\"id\":\"w2\",\"role\":\"implementer\",\"task\":\"CONFLICT_W2\"},\
+{\"id\":\"r1\",\"role\":\"reviewer\",\"task\":\"VERIFY\",\"depends_on\":[\"w1\",\"w2\"],\"read_only\":true,\"repair\":false}\
+],\"max_rounds\":1}\n\
+```";
+    let envelope = |result: &str| {
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 1,
+            "num_turns": 1,
+            "result": result,
+            "usage": { "input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 0 }
+        })
+        .to_string()
+    };
+    let plan_json = envelope(plan_block);
+    let impl_w1_json = envelope("w1 edited shared.txt");
+    let impl_w2_json = envelope("w2 edited shared.txt");
+    let rev_pass_json = envelope("{\"verdict\":\"PASS\",\"findings\":[]}");
+    let synth_json = envelope("Synthesis: BLOCKED due to worktree conflict.");
+
+    write_fake_harness(
+        &bin,
+        "reasonix",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*\"CONFLICT_W1\"*)\n\
+                 pwd > '{w1_cwd}'\n\
+                 printf 'from w1\\n' > shared.txt\n\
+                 printf 'w1 extra\\n' > w1_only.txt\n\
+                 cat <<'JSON'\n{impl_w1_json}\nJSON\n\
+                 ;;\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*\"CONFLICT_W2\"*)\n\
+                 pwd > '{w2_cwd}'\n\
+                 printf 'from w2\\n' > shared.txt\n\
+                 cat <<'JSON'\n{impl_w2_json}\nJSON\n\
+                 ;;\n\
+               *\"[MORPHEUS REVIEWER]\"*)\n\
+                 : > '{reviewer_ran}'\n\
+                 cat <<'JSON'\n{rev_pass_json}\nJSON\n\
+                 ;;\n\
+               *\"MORPHEUS PLAN RESULT\"*)\n\
+                 cat <<'JSON'\n{synth_json}\nJSON\n\
+                 ;;\n\
+               *)\n\
+                 cat <<'JSON'\n{plan_json}\nJSON\n\
+                 ;;\n\
+             esac\n",
+            w1_cwd = w1_cwd.display(),
+            w2_cwd = w2_cwd.display(),
+            reviewer_ran = reviewer_ran.display(),
+        ),
+    );
+
+    let output = orchestrator_run_json(&dir, &bin);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "blocked conflict plan must exit 1\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["status"], "blocked", "{value}");
+    assert_eq!(value["plan"]["status"], "blocked", "{value}");
+    let stopped = value["plan"]["stopped"].as_str().unwrap_or("");
+    assert!(
+        stopped.contains("worktree integration conflict in step w2"),
+        "{stopped}"
+    );
+    assert!(stopped.contains("shared.txt"), "{stopped}");
+    assert!(stopped.contains("step w1"), "{stopped}");
+
+    // First implementer's edits must be rolled back atomically while pre-wave state remains.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("shared.txt")).unwrap(),
+        "original\n"
+    );
+    assert!(!dir.join("w1_only.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("pre_wave.txt")).unwrap(),
+        "keep-me\n"
+    );
+    assert!(
+        !reviewer_ran.exists(),
+        "reviewer must not run after a rolled-back conflict wave"
+    );
+
+    // Conflicted worktree w2 must be preserved on disk for inspection.
+    let c1 = std::fs::read_to_string(&w1_cwd).unwrap().trim().to_string();
+    let c2 = std::fs::read_to_string(&w2_cwd).unwrap().trim().to_string();
+    assert!(!Path::new(&c1).exists(), "w1 worktree should be removed");
+    assert!(
+        Path::new(&c2).is_dir(),
+        "conflicted w2 worktree must be preserved at {c2}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&c2).join("shared.txt")).unwrap(),
+        "from w2\n"
+    );
+
+    // Journal must not mark rolled-back steps completed.
+    let journal_path = std::fs::read_dir(profile_state_dir(&dir).join("plans"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let plan_run: Value = serde_json::from_slice(&std::fs::read(journal_path).unwrap()).unwrap();
+    assert_eq!(
+        plan_run["completed_steps"].as_array().unwrap().len(),
+        0,
+        "rolled-back steps must not be persisted as completed: {plan_run}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(bin);
+}
+
+#[test]
+fn parallel_isolated_worktrees_resume_after_conflict_allocates_fresh_worktree_paths() {
+    let dir = temp_dir("worktree-cli-resume");
+    let bin = temp_dir("worktree-cli-resume-bin");
+    init_git_repo_for_worktree_cli(&dir);
+
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n\
+         reviewer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n",
+    )
+    .unwrap();
+
+    let w1_cwds = bin.join("w1.cwds");
+    let w2_cwds = bin.join("w2.cwds");
+    let resolved_flag = bin.join("resolved.flag");
+    let reviewer_ran = bin.join("reviewer.ran");
+
+    let plan_block = "```morpheus-plan\n\
+{\"goal\":\"resume after worktree conflict\",\"isolated_worktrees\":true,\"max_parallel\":2,\"steps\":[\
+{\"id\":\"w1\",\"role\":\"implementer\",\"task\":\"RESUME_W1\"},\
+{\"id\":\"w2\",\"role\":\"implementer\",\"task\":\"RESUME_W2\"},\
+{\"id\":\"r1\",\"role\":\"reviewer\",\"task\":\"VERIFY\",\"depends_on\":[\"w1\",\"w2\"],\"read_only\":true,\"repair\":false}\
+],\"max_rounds\":1}\n\
+```";
+    let envelope = |result: &str| {
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 1,
+            "num_turns": 1,
+            "result": result,
+            "usage": { "input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 0 }
+        })
+        .to_string()
+    };
+    let plan_json = envelope(plan_block);
+    let impl_w1_json = envelope("w1 done");
+    let impl_w2_json = envelope("w2 done");
+    let rev_pass_json = envelope("{\"verdict\":\"PASS\",\"findings\":[]}");
+    let synth_json = envelope("Synthesis complete.");
+
+    write_fake_harness(
+        &bin,
+        "reasonix",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*\"RESUME_W1\"*)\n\
+                 pwd >> '{w1_cwds}'\n\
+                 printf 'from w1\\n' > shared.txt\n\
+                 printf 'w1 extra\\n' > w1_only.txt\n\
+                 cat <<'JSON'\n{impl_w1_json}\nJSON\n\
+                 ;;\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*\"RESUME_W2\"*)\n\
+                 pwd >> '{w2_cwds}'\n\
+                 if [ -f '{resolved_flag}' ]; then\n\
+                   printf 'from w2 disjoint\\n' > w2_only.txt\n\
+                 else\n\
+                   printf 'from w2 conflict\\n' > shared.txt\n\
+                 fi\n\
+                 cat <<'JSON'\n{impl_w2_json}\nJSON\n\
+                 ;;\n\
+               *\"[MORPHEUS REVIEWER]\"*)\n\
+                 : > '{reviewer_ran}'\n\
+                 cat <<'JSON'\n{rev_pass_json}\nJSON\n\
+                 ;;\n\
+               *\"MORPHEUS PLAN RESULT\"*)\n\
+                 cat <<'JSON'\n{synth_json}\nJSON\n\
+                 ;;\n\
+               *)\n\
+                 cat <<'JSON'\n{plan_json}\nJSON\n\
+                 ;;\n\
+             esac\n",
+            w1_cwds = w1_cwds.display(),
+            w2_cwds = w2_cwds.display(),
+            resolved_flag = resolved_flag.display(),
+            reviewer_ran = reviewer_ran.display(),
+        ),
+    );
+
+    // Attempt 1: hits a worktree conflict on shared.txt and preserves w2's worktree.
+    let first = orchestrator_run_json(&dir, &bin);
+    assert_eq!(
+        first.status.code(),
+        Some(1),
+        "first attempt must block on conflict\nstdout:\n{}\nstderr:\n{}",
+        stdout(&first),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json = json_of(&first);
+    assert_eq!(first_json["status"], "blocked", "{first_json}");
+    let stopped = first_json["plan"]["stopped"].as_str().unwrap_or("");
+    assert!(
+        stopped.contains("worktree integration conflict in step w2"),
+        "{stopped}"
+    );
+
+    let journal_path = std::fs::read_dir(profile_state_dir(&dir).join("plans"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let plan_run: Value = serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    let run_id = plan_run["id"].as_str().expect("run id").to_string();
+
+    let w2_paths_before: Vec<String> = std::fs::read_to_string(&w2_cwds)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(w2_paths_before.len(), 1);
+    let preserved_w2 = w2_paths_before[0].clone();
+    assert!(
+        Path::new(&preserved_w2).is_dir(),
+        "first attempt's conflicted w2 worktree must be preserved at {preserved_w2}"
+    );
+
+    // Attempt 2: switch w2 to disjoint edits and resume in a fresh process.
+    std::fs::write(&resolved_flag, "1\n").unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let resumed = base(&dir)
+        .env("PATH", &path)
+        .args(["--json", "plan", "resume", &run_id])
+        .output()
+        .expect("morpheus --json plan resume");
+    let resumed_stdout = stdout(&resumed);
+    let resumed_stderr = String::from_utf8_lossy(&resumed.stderr);
+    assert!(
+        resumed.status.success(),
+        "resumed attempt must succeed without worktree path collision\nstdout:\n{resumed_stdout}\nstderr:\n{resumed_stderr}"
+    );
+    assert!(
+        !resumed_stdout.contains("worktree target path already exists")
+            && !resumed_stderr.contains("worktree target path already exists"),
+        "resumed attempt must not collide with preserved worktree"
+    );
+    let resumed_json = json_of(&resumed);
+    assert_eq!(resumed_json["status"], "pass", "{resumed_json}");
+
+    let w2_paths_after: Vec<String> = std::fs::read_to_string(&w2_cwds)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(w2_paths_after.len(), 2, "{w2_paths_after:?}");
+    let resumed_w2 = &w2_paths_after[1];
+    assert_ne!(
+        resumed_w2, &preserved_w2,
+        "resumed attempt must allocate a fresh worktree path"
+    );
+    assert!(
+        Path::new(&preserved_w2).is_dir(),
+        "prior preserved conflicted worktree must remain intact"
+    );
+    assert!(
+        !Path::new(resumed_w2).exists(),
+        "resumed temporary worktree should be cleaned up after integration"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(dir.join("shared.txt")).unwrap(),
+        "from w1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("w1_only.txt")).unwrap(),
+        "w1 extra\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("w2_only.txt")).unwrap(),
+        "from w2 disjoint\n"
+    );
+    assert!(
+        reviewer_ran.exists(),
+        "reviewer should run after clean resume"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(bin);
+}
+
+#[test]
+fn handles_get_supports_selective_line_ranges_and_pattern_in_human_and_json() {
+    use morpheus_runtime::MemoryStore;
+
+    let dir = temp_dir("handles-get-selective");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let state_dir = profile_state_dir(&dir);
+    let memory = MemoryStore::open(&state_dir).unwrap();
+    let body = (1..=10)
+        .map(|n| {
+            if n % 2 == 0 {
+                format!("line-{n:02}: target-needle value={n}")
+            } else {
+                format!("line-{n:02}: regular entry value={n}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text_receipt = memory.put_receipt(body.as_bytes()).unwrap();
+    let png_receipt = memory
+        .put_receipt(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png")
+        .unwrap();
+
+    // 1) Bare `handles get` preserves exact human and JSON output (no `slice` key).
+    let bare_human = run(&dir, &["handles", "get", &text_receipt.handle]);
+    assert!(bare_human.status.success(), "{}", stdout(&bare_human));
+    assert_eq!(stdout(&bare_human), format!("{body}\n"));
+
+    let bare_json = run_json(&dir, &["handles", "get", &text_receipt.handle]);
+    assert!(bare_json.status.success(), "{}", stdout(&bare_json));
+    let bare_val = json_of(&bare_json);
+    assert_eq!(bare_val["text"], body);
+    assert!(bare_val.get("slice").is_none());
+
+    // 2) Selective line range in human and JSON modes.
+    let range_human = run(
+        &dir,
+        &[
+            "handles",
+            "get",
+            &text_receipt.handle,
+            "--start-line",
+            "3",
+            "--end-line",
+            "5",
+        ],
+    );
+    assert!(range_human.status.success(), "{}", stdout(&range_human));
+    let range_text = stdout(&range_human);
+    assert!(range_text.contains("line-03: regular entry"));
+    assert!(range_text.contains("line-04: target-needle"));
+    assert!(range_text.contains("line-05: regular entry"));
+    assert!(!range_text.contains("line-02:"));
+    assert!(!range_text.contains("line-06:"));
+
+    let range_json = run_json(
+        &dir,
+        &[
+            "handles",
+            "get",
+            &text_receipt.handle,
+            "--start-line",
+            "3",
+            "--end-line",
+            "5",
+        ],
+    );
+    assert!(range_json.status.success(), "{}", stdout(&range_json));
+    let range_val = json_of(&range_json);
+    assert_eq!(range_val["slice"]["total_lines"], 10);
+    assert_eq!(range_val["slice"]["total_bytes"], body.len());
+    assert_eq!(range_val["slice"]["returned_start_line"], 3);
+    assert_eq!(range_val["slice"]["returned_end_line"], 5);
+    assert_eq!(range_val["slice"]["returned_lines"], 3);
+    assert_eq!(range_val["slice"]["truncated"], false);
+    assert!(range_val["text"]
+        .as_str()
+        .unwrap()
+        .contains("line-04: target-needle"));
+
+    // 3) Selective substring pattern + --max-matches in human and JSON modes.
+    let pat_human = run(
+        &dir,
+        &[
+            "handles",
+            "get",
+            &text_receipt.handle,
+            "--pattern",
+            "target-needle",
+            "--max-matches",
+            "2",
+        ],
+    );
+    assert!(pat_human.status.success(), "{}", stdout(&pat_human));
+    let pat_text = stdout(&pat_human);
+    assert!(pat_text.contains("2: line-02: target-needle"));
+    assert!(pat_text.contains("4: line-04: target-needle"));
+    assert!(!pat_text.contains("6: line-06: target-needle"));
+
+    let pat_json = run_json(
+        &dir,
+        &[
+            "handles",
+            "get",
+            &text_receipt.handle,
+            "--pattern",
+            "target-needle",
+            "--max-matches",
+            "2",
+        ],
+    );
+    assert!(pat_json.status.success(), "{}", stdout(&pat_json));
+    let pat_val = json_of(&pat_json);
+    assert_eq!(pat_val["slice"]["pattern"], "target-needle");
+    assert_eq!(pat_val["slice"]["matched_lines"], 5);
+    assert_eq!(pat_val["slice"]["returned_lines"], 2);
+    assert_eq!(pat_val["slice"]["max_matches"], 2);
+    assert_eq!(pat_val["slice"]["truncated"], true);
+
+    // 4) Invalid range, empty pattern, and image slicing all fail cleanly.
+    let bad_start = run(
+        &dir,
+        &["handles", "get", &text_receipt.handle, "--start-line", "0"],
+    );
+    assert!(!bad_start.status.success());
+
+    let bad_img = run(
+        &dir,
+        &[
+            "handles",
+            "get",
+            &png_receipt.handle,
+            "--start-line",
+            "1",
+            "--end-line",
+            "2",
+        ],
+    );
+    assert!(!bad_img.status.success());
+    assert!(String::from_utf8_lossy(&bad_img.stderr).contains("binary image handle"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn builtin_run_deduplicates_repeated_tool_outputs_recovers_slices_and_reports_context_efficiency() {
+    use std::sync::Mutex;
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+            if let Some(end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn sse(events: &[Value]) -> String {
+        let mut body = String::new();
+        for event in events {
+            body.push_str(&format!("data: {event}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    let dir = temp_dir("builtin-ctx-efficiency");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+
+    let file_body = (1..=20)
+        .map(|n| format!("line-{n:02}: repeated-report-row-{n:02} data"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(file_body.len() >= morpheus_runtime::DEDUP_TOOL_OUTPUT_MIN_BYTES);
+    assert!(file_body.len() < morpheus_runtime::RECEIPT_ELISION_THRESHOLD_BYTES);
+    std::fs::write(dir.join("report.log"), &file_body).unwrap();
+    let expected_handle = format!(
+        "sha256:{}",
+        morpheus_runtime::sha256_hex(file_body.as_bytes())
+    );
+    let server_handle = expected_handle.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_requests = Arc::clone(&requests);
+
+    let server = std::thread::spawn(move || {
+        let mut turn = 0usize;
+        while !server_stop.load(Ordering::Relaxed) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let req = read_http_request(&mut stream);
+            turn += 1;
+            server_requests.lock().unwrap().push(req);
+            let response = match turn {
+                1 => sse(&[
+                    json!({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_read_1",
+                                    "function": {
+                                        "name": "read",
+                                        "arguments": "{\"path\":\"report.log\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    }),
+                    json!({
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": 200,
+                            "completion_tokens": 15,
+                            "prompt_tokens_details": {"cached_tokens": 0}
+                        }
+                    }),
+                ]),
+                2 => sse(&[
+                    json!({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_read_2",
+                                    "function": {
+                                        "name": "read",
+                                        "arguments": "{\"path\":\"report.log\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    }),
+                    json!({
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": 600,
+                            "completion_tokens": 15,
+                            "prompt_tokens_details": {"cached_tokens": 180}
+                        }
+                    }),
+                ]),
+                3 => {
+                    let args = json!({
+                        "handle": server_handle,
+                        "start_line": 14,
+                        "end_line": 16
+                    })
+                    .to_string();
+                    sse(&[
+                        json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_slice_3",
+                                        "function": {
+                                            "name": "read_handle",
+                                            "arguments": args
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        }),
+                        json!({
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 700,
+                                "completion_tokens": 20,
+                                "prompt_tokens_details": {"cached_tokens": 520}
+                            }
+                        }),
+                    ])
+                }
+                _ => sse(&[
+                    json!({
+                        "choices": [{
+                            "delta": {"content": "dedup and selective read verified"},
+                            "finish_reason": "stop"
+                        }]
+                    }),
+                    json!({
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": 760,
+                            "completion_tokens": 12,
+                            "prompt_tokens_details": {"cached_tokens": 640}
+                        }
+                    }),
+                ]),
+            };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let base_url = format!("http://{addr}/v1");
+    let output = base(&dir)
+        .env("MORPHEUS_TRUST_WORKSPACE", "1")
+        .env("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .args([
+            "--json",
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "custom",
+            "--base-url",
+            &base_url,
+            "--model",
+            "test-model",
+            "--receipts",
+            "handle",
+            "read report.log twice then inspect lines 14-16",
+        ])
+        .output()
+        .expect("morpheus --json run");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["status"], "ok", "{value}");
+    assert_eq!(value["output"], "dedup and selective read verified");
+    assert_eq!(value["turns"], 4);
+
+    // Check context_efficiency JSON surface.
+    let eff = &value["context_efficiency"];
+    assert_eq!(eff["deduped_tool_outputs"], 1, "{eff}");
+    assert!(
+        eff["elided_bytes"].as_u64().unwrap() >= file_body.len() as u64,
+        "{eff}"
+    );
+    assert_eq!(eff["cache_read_input_tokens"], 180 + 520 + 640, "{eff}");
+    assert_eq!(eff["cache_creation_input_tokens"], 0, "{eff}");
+    let decisions = eff["compaction_decisions"].as_array().unwrap();
+    let dedup = decisions
+        .iter()
+        .find(|d| d["kind"] == "duplicate_tool_output")
+        .expect("duplicate_tool_output decision must be recorded");
+    assert_eq!(dedup["tool"], "read");
+    assert_eq!(dedup["handle"], expected_handle);
+    assert_eq!(dedup["original_bytes"], file_body.len() as u64);
+    assert!(dedup["saved_tokens"].as_u64().unwrap() > 0);
+
+    // Inspect captured HTTP wire bodies to verify on-the-wire dedup and selective recovery.
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 4, "expected 4 provider turns");
+    let parse_body = |raw: &str| -> Value {
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .expect("HTTP body");
+        serde_json::from_str(body).expect("JSON request body")
+    };
+    let req3 = parse_body(&captured[2]);
+    let req3_msgs = req3["messages"].as_array().unwrap();
+    let c1_wire = req3_msgs
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_read_1")
+        .and_then(|m| m["content"].as_str())
+        .expect("call_read_1 on turn 3");
+    let c2_wire = req3_msgs
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_read_2")
+        .and_then(|m| m["content"].as_str())
+        .expect("call_read_2 on turn 3");
+    assert_eq!(
+        c1_wire, file_body,
+        "first tool output must remain intact on the wire"
+    );
+    assert!(
+        c2_wire.contains("[duplicate tool output: identical to call_read_1")
+            && c2_wire.contains(&expected_handle),
+        "second tool output must be deduplicated on the wire: {c2_wire}"
+    );
+
+    let req4 = parse_body(&captured[3]);
+    let req4_msgs = req4["messages"].as_array().unwrap();
+    let c3_wire = req4_msgs
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_slice_3")
+        .and_then(|m| m["content"].as_str())
+        .expect("call_slice_3 on turn 4");
+    assert!(c3_wire.contains("line-14:"), "{c3_wire}");
+    assert!(c3_wire.contains("line-15:"), "{c3_wire}");
+    assert!(c3_wire.contains("line-16:"), "{c3_wire}");
+    assert!(!c3_wire.contains("line-13:"), "{c3_wire}");
+    assert!(!c3_wire.contains("line-17:"), "{c3_wire}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn claude_reviewer_receives_json_schema_and_extracts_structured_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("claude-reviewer-structured-output");
+    let init = run(&dir, &["init"]);
+    assert!(init.status.success(), "{}", stdout(&init));
+
+    let bin = temp_dir("fake-claude-structured-reviewer");
+    let captured_schema = bin.join("captured-schema.json");
+    let script = bin.join("claude");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             schema=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"--json-schema\" ]; then\n\
+                 shift\n\
+                 schema=\"$1\"\n\
+               fi\n\
+               shift\n\
+             done\n\
+             if [ -z \"$schema\" ]; then\n\
+               echo 'missing --json-schema' >&2\n\
+               exit 2\n\
+             fi\n\
+             printf '%s' \"$schema\" > '{schema_out}'\n\
+             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"Inspecting the diff carefully.\"}}}}}}'\n\
+             printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Inspecting the diff carefully.\"}}]}}}}'\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{{\"verdict\":\"PASS\",\"findings\":[]}}}}'\n",
+            schema_out = captured_schema.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = base(&dir)
+        .env("PATH", &path)
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "reviewer",
+            "--harness",
+            "claude",
+            "review the change",
+        ])
+        .output()
+        .expect("spawn morpheus");
+
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["status"], "ok", "{value}");
+    assert_eq!(value["barricade"]["enforced"], true, "{value}");
+    assert_eq!(value["barricade"]["accepted"], true, "{value}");
+    let verdict: Value =
+        serde_json::from_str(value["output"].as_str().unwrap()).expect("canonical JSON output");
+    assert_eq!(
+        verdict,
+        serde_json::json!({"verdict": "PASS", "findings": []})
+    );
+
+    let sent_schema: Value =
+        serde_json::from_str(&std::fs::read_to_string(&captured_schema).unwrap())
+            .expect("valid JSON schema passed to claude");
+    assert_eq!(sent_schema, morpheus_runtime::reviewer_verdict_schema());
+
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_orchestrator_plan_repair_uses_native_json_schema_and_structured_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("claude-plan-repair-structured-output");
+    let init = run(&dir, &["init"]);
+    assert!(init.status.success(), "{}", stdout(&init));
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"claude\", model = \"claude-opus\" }\n\
+         reviewer = { harness = \"claude\", model = \"claude-opus\" }\n",
+    )
+    .unwrap();
+
+    let bin = temp_dir("fake-claude-plan-repair");
+    let calls_file = bin.join("orch-calls");
+    let repair_schema_file = bin.join("repair-schema.json");
+    let reviewer_schema_file = bin.join("reviewer-schema.json");
+    let script = bin.join("claude");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             all_args=\"$*\"\n\
+             schema=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"--json-schema\" ]; then\n\
+                 shift\n\
+                 schema=\"$1\"\n\
+               fi\n\
+               shift\n\
+             done\n\
+             case \"$all_args\" in\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*)\n\
+                 printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"IMPLEMENTED-OK\"}}'\n\
+                 exit 0\n\
+                 ;;\n\
+               *\"[MORPHEUS REVIEWER]\"*)\n\
+                 if [ -z \"$schema\" ]; then echo 'reviewer missing --json-schema' >&2; exit 2; fi\n\
+                 printf '%s' \"$schema\" > '{reviewer_schema}'\n\
+                 printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{{\"verdict\":\"PASS\",\"findings\":[]}}}}'\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n\
+             n=$(cat '{calls}' 2>/dev/null || echo 0)\n\
+             n=$((n+1))\n\
+             echo \"$n\" > '{calls}'\n\
+             if [ \"$n\" -eq 1 ]; then\n\
+               if [ -n \"$schema\" ]; then echo 'initial orchestrator turn must stay unconstrained' >&2; exit 3; fi\n\
+               printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Here is the plan I propose:\\n{{\\\"goal\\\":\\\"ship native schema\\\",\\\"steps\\\":[{{\\\"id\\\":\\\"s1\\\",\\\"role\\\":\\\"implementer\\\",\\\"task\\\":\\\"do it\\\"}}]}}\"}}'\n\
+             elif [ \"$n\" -eq 2 ]; then\n\
+               if [ -z \"$schema\" ]; then echo 'plan repair turn missing --json-schema' >&2; exit 4; fi\n\
+               printf '%s' \"$schema\" > '{repair_schema}'\n\
+               printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Formatting the repaired plan now.\"}}]}}}}'\n\
+               printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{{\"goal\":\"ship native schema\",\"steps\":[{{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"}},{{\"id\":\"s2\",\"role\":\"reviewer\",\"task\":\"check it\",\"depends_on\":[\"s1\"]}}],\"max_rounds\":1}}}}'\n\
+             else\n\
+               if [ -n \"$schema\" ]; then echo 'synthesis turn must stay unconstrained' >&2; exit 5; fi\n\
+               printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Synthesis: PASS.\"}}'\n\
+             fi\n",
+            calls = calls_file.display(),
+            repair_schema = repair_schema_file.display(),
+            reviewer_schema = reviewer_schema_file.display(),
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = base(&dir)
+        .env("PATH", &path)
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "claude",
+            "ship the feature",
+        ])
+        .output()
+        .expect("spawn morpheus");
+
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["status"], "pass", "{value}");
+    assert_eq!(value["plan"]["status"], "pass", "{value}");
+    assert_eq!(value["plan"]["repairs"], 1, "{value}");
+    assert_eq!(value["plan"]["verdict"], "PASS", "{value}");
+    assert_eq!(value["synthesis"], "Synthesis: PASS.", "{value}");
+
+    let repair_schema: Value =
+        serde_json::from_str(&std::fs::read_to_string(&repair_schema_file).unwrap())
+            .expect("valid plan schema passed to repair turn");
+    assert_eq!(repair_schema, morpheus_runtime::plan_tool_schema());
+
+    let reviewer_schema: Value =
+        serde_json::from_str(&std::fs::read_to_string(&reviewer_schema_file).unwrap())
+            .expect("valid verdict schema passed to reviewer step");
+    assert_eq!(reviewer_schema, morpheus_runtime::reviewer_verdict_schema());
+
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_reviewer_receives_output_schema_file_and_cleans_it_up() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("codex-reviewer-output-schema");
+    let init = run(&dir, &["init"]);
+    assert!(init.status.success(), "{}", stdout(&init));
+
+    let bin = temp_dir("fake-codex-structured-reviewer");
+    let captured_path = bin.join("captured-path.txt");
+    let captured_schema = bin.join("captured-schema.json");
+    let script = bin.join("codex");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             schema_path=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"--output-schema\" ]; then\n\
+                 shift\n\
+                 schema_path=\"$1\"\n\
+               fi\n\
+               shift\n\
+             done\n\
+             if [ -z \"$schema_path\" ]; then\n\
+               echo 'missing --output-schema' >&2\n\
+               exit 2\n\
+             fi\n\
+             if [ ! -f \"$schema_path\" ]; then\n\
+               echo \"schema file does not exist: $schema_path\" >&2\n\
+               exit 3\n\
+             fi\n\
+             printf '%s' \"$schema_path\" > '{path_out}'\n\
+             cp \"$schema_path\" '{schema_out}'\n\
+             printf '%s\\n' '{{\"type\":\"turn.started\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"{{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}}\"}}}}'\n\
+             printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}'\n",
+            path_out = captured_path.display(),
+            schema_out = captured_schema.display(),
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = base(&dir)
+        .env("PATH", &path)
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "reviewer",
+            "--harness",
+            "codex",
+            "--relax-unenforced-axes",
+            "review the change",
+        ])
+        .output()
+        .expect("spawn morpheus");
+
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["status"], "ok", "{value}");
+    assert_eq!(value["barricade"]["enforced"], true, "{value}");
+    assert_eq!(value["barricade"]["accepted"], true, "{value}");
+    let verdict: Value =
+        serde_json::from_str(value["output"].as_str().unwrap()).expect("canonical JSON output");
+    assert_eq!(
+        verdict,
+        serde_json::json!({"verdict": "PASS", "findings": []})
+    );
+
+    let sent_schema: Value =
+        serde_json::from_str(&std::fs::read_to_string(&captured_schema).unwrap())
+            .expect("valid JSON schema written for codex");
+    assert_eq!(sent_schema, morpheus_runtime::reviewer_verdict_schema());
+
+    let temp_schema_path = PathBuf::from(std::fs::read_to_string(&captured_path).unwrap());
+    assert!(
+        !temp_schema_path.exists(),
+        "codex temp schema file was not cleaned up after exit: {}",
+        temp_schema_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_reviewer_refuses_error_max_structured_output_retries_with_pass_payload() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("claude-reviewer-error-max-retries");
+    let init = run(&dir, &["init"]);
+    assert!(init.status.success(), "{}", stdout(&init));
+
+    let bin = temp_dir("fake-claude-reviewer-error-retries");
+    let script = bin.join("claude");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}'\n\
+         printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"error_max_structured_output_retries\",\"result\":\"max retries exceeded\",\"structured_output\":{\"verdict\":\"PASS\",\"findings\":[]}}'\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = base(&dir)
+        .env("PATH", &path)
+        .arg("--json")
+        .args(["run", "--role", "reviewer", "--harness", "claude", "review"])
+        .output()
+        .expect("spawn morpheus");
+
+    assert!(
+        !output.status.success(),
+        "reviewer must refuse failed envelope even with PASS-shaped structured_output.\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["status"], "refused", "{value}");
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["reason"], "malformed_barricade_artifact", "{value}");
+    assert_ne!(value["barricade"]["accepted"], true, "{value}");
+
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_orchestrator_does_not_execute_plan_from_error_result_envelope() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("claude-orchestrator-error-plan-envelope");
+    let init = run(&dir, &["init"]);
+    assert!(init.status.success(), "{}", stdout(&init));
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"claude\", model = \"claude-opus\" }\n\
+         reviewer = { harness = \"claude\", model = \"claude-opus\" }\n",
+    )
+    .unwrap();
+
+    let bin = temp_dir("fake-claude-orchestrator-error-plan");
+    let calls_file = bin.join("calls");
+    let child_marker = bin.join("child-invoked");
+    let script = bin.join("claude");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             all_args=\"$*\"\n\
+             n=$(cat '{calls}' 2>/dev/null || echo 0)\n\
+             n=$((n+1))\n\
+             echo \"$n\" > '{calls}'\n\
+             case \"$all_args\" in\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*|*\"[MORPHEUS REVIEWER]\"*)\n\
+                 echo 'child-dispatched' > '{child_marker}'\n\
+                 printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"SHOULD-NOT-RUN\"}}'\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"API Error: structured output failed\",\"structured_output\":{{\"goal\":\"ship it\",\"steps\":[{{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do unauthorized work\"}}],\"max_rounds\":1}}}}'\n",
+            calls = calls_file.display(),
+            child_marker = child_marker.display(),
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = base(&dir)
+        .env("PATH", &path)
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "claude",
+            "ship it",
+        ])
+        .output()
+        .expect("spawn morpheus");
+
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !child_marker.exists(),
+        "orchestrator must not execute plan steps from an is_error: true envelope"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&calls_file).unwrap().trim(),
+        "1",
+        "orchestrator must not trigger plan execution or repair from an error envelope"
+    );
+    let value = json_of(&output);
+    assert_eq!(value["mode"], "native_cli_output", "{value}");
+    assert!(value["plan"].is_null(), "{value}");
+    assert_eq!(
+        value["output"], "API Error: structured output failed",
+        "{value}"
+    );
+
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quiet_alive_delegated_child_emits_waiting_in_agents_watch_while_crashed_child_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("quiet-watchdog-cli");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    let profile_path = dir.join("profiles/implementer.toml");
+    let profile = std::fs::read_to_string(&profile_path)
+        .unwrap()
+        .replace("harness = \"reasonix\"", "harness = \"claude\"");
+    std::fs::write(&profile_path, profile).unwrap();
+
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mode_file = dir.join("child-mode");
+    std::fs::write(&mode_file, "quiet-ok").unwrap();
+
+    let script = bin.join("claude");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             mode=$(cat '{mode}')\n\
+             case \"$*\" in\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*)\n\
+                 if [ \"$mode\" = \"crash\" ]; then\n\
+                   exit 42\n\
+                 fi\n\
+                 sleep 0.25\n\
+                 printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"quiet worker completed cleanly\"}}'\n\
+                 exit 0\n\
+                 ;;\n\
+               *\"[MORPHEUS REVIEWER]\"*)\n\
+                 printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{{\"verdict\":\"PASS\",\"findings\":[]}}}}'\n\
+                 exit 0\n\
+                 ;;\n\
+               *\"Team step results:\"*)\n\
+                 printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"All done.\"}}'\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 cat <<'EOF'\n\
+{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"```morpheus-plan\\n{{\\\"goal\\\":\\\"check quiet watchdog\\\",\\\"steps\\\":[{{\\\"id\\\":\\\"s1\\\",\\\"role\\\":\\\"implementer\\\",\\\"task\\\":\\\"work silently\\\"}},{{\\\"id\\\":\\\"r1\\\",\\\"role\\\":\\\"reviewer\\\",\\\"task\\\":\\\"verify\\\",\\\"depends_on\\\":[\\\"s1\\\"]}}],\\\"max_rounds\\\":1}}\\n```\"}}\n\
+EOF\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n",
+            mode = mode_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1) Quiet alive child exceeds MORPHEUS_QUIET_WATCHDOG_MS=60 -> emits Waiting, never killed, completes cleanly.
+    let output = base(&dir)
+        .env("PATH", &path)
+        .env("MORPHEUS_QUIET_WATCHDOG_MS", "60")
+        .env("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "claude",
+            "run quiet worker",
+        ])
+        .output()
+        .expect("spawn orchestrator");
+    assert!(
+        output.status.success(),
+        "quiet child plan must succeed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["plan"]["status"], "pass", "{value}");
+
+    let list_out = base(&dir)
+        .arg("--json")
+        .args(["agents", "list"])
+        .output()
+        .expect("agents list");
+    assert!(list_out.status.success());
+    let agents_json = json_of(&list_out);
+    let impl_agent = agents_json["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["task_id"] == "s1")
+        .expect("implementer agent s1 recorded");
+    assert_eq!(impl_agent["status"], "completed", "{impl_agent}");
+    let agent_id = impl_agent["id"].as_str().expect("agent id");
+
+    let watch_out = base(&dir)
+        .args(["agents", "watch", agent_id, "--jsonl", "--no-follow"])
+        .output()
+        .expect("agents watch");
+    assert!(watch_out.status.success());
+    let events: Vec<Value> = stdout(&watch_out)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("event json"))
+        .collect();
+    let waiting_events: Vec<&Value> = events
+        .iter()
+        .filter(|ev| ev["kind"]["type"] == "waiting")
+        .collect();
+    assert!(
+        !waiting_events.is_empty(),
+        "expected AgentEventKind::Waiting in agents watch JSONL, got: {events:#?}"
+    );
+    assert!(
+        waiting_events[0]["kind"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("still alive"),
+        "{:?}",
+        waiting_events[0]
+    );
+    assert!(
+        events.iter().any(|ev| ev["kind"]["type"] == "completed"),
+        "expected Completed event after Waiting, got: {events:#?}"
+    );
+
+    // 2) Crashed child reports `failed` (not stuck or falsely completed).
+    std::fs::write(&mode_file, "crash").unwrap();
+    let crash_out = base(&dir)
+        .env("PATH", &path)
+        .env("MORPHEUS_QUIET_WATCHDOG_MS", "60")
+        .env("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "claude",
+            "run crashing worker",
+        ])
+        .output()
+        .expect("spawn crashing orchestrator");
+    let crash_json = json_of(&crash_out);
+    assert_eq!(crash_json["plan"]["status"], "failed", "{crash_json}");
+    let list_after = base(&dir)
+        .arg("--json")
+        .args(["agents", "list"])
+        .output()
+        .expect("agents list after crash");
+    let agents_after = json_of(&list_after);
+    let crashed = agents_after["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["task_id"] == "s1" && a["status"] == "failed")
+        .expect("crashed child recorded as failed");
+    assert_eq!(crashed["status"], "failed");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slow_hanging_harnesses_and_dense_home_do_not_stall_cold_start_dry_run() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    let dir = temp_dir("ki2-cold-start");
+    assert!(run(&dir, &["init"]).status.success());
+
+    // Place slow/hanging fake harnesses on PATH that record any invocation.
+    let bin = dir.join("slow-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let invoked = dir.join("slow-binary-invoked");
+    for name in ["opencode", "agy", "reasonix"] {
+        let script = bin.join(name);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho '{name}' >> '{}'\nsleep 30\n",
+                invoked.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+    }
+
+    // Build a dense ambient HOME with hundreds of skills, plugins, harnesses,
+    // MCP plugin trees, and symlinks, plus a configured `~/.reasonix/config.toml`.
+    let dense_home = dir.join("dense-home");
+    let skills_root = dense_home.join(".claude/skills");
+    let plugins_root = dense_home.join(".config/morpheus/plugins");
+    let harnesses_root = dense_home.join(".config/morpheus/harnesses");
+    let mcp_plugins_root = dense_home.join(".gemini/config/plugins");
+    let reasonix_dir = dense_home.join(".reasonix");
+    for p in [
+        &skills_root,
+        &plugins_root,
+        &harnesses_root,
+        &mcp_plugins_root,
+        &reasonix_dir,
+    ] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    std::fs::write(
+        reasonix_dir.join("config.toml"),
+        "default_model = \"deepseek/deepseek-chat\"\n\n[[providers]]\nname = \"deepseek\"\nmodels = [\"deepseek-chat\"]\n",
+    )
+    .unwrap();
+    for i in 0..320 {
+        let sdir = skills_root.join(format!("skill-{i:04}"));
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(
+            sdir.join("SKILL.md"),
+            format!("---\nname: s-{i}\n---\nbody\n"),
+        )
+        .unwrap();
+    }
+    for i in 0..180 {
+        std::fs::write(
+            plugins_root.join(format!("p-{i:04}.toml")),
+            format!("name = \"p_{i}\"\nkind = \"filter\"\ncommand = \"cat\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            harnesses_root.join(format!("h-{i:04}.toml")),
+            format!("name = \"custom-{i}\"\nprogram = \"echo\"\nmodels = [\"m\"]\n"),
+        )
+        .unwrap();
+        let mdir = mcp_plugins_root.join(format!("ext-{i:04}"));
+        std::fs::create_dir_all(&mdir).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(&dense_home, skills_root.join("loop-link"));
+        let _ = std::os::unix::fs::symlink(&dense_home, mcp_plugins_root.join("loop-link"));
+    }
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let started = Instant::now();
+    for args in [
+        vec![
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "opencode",
+            "--dry-run",
+            "hi",
+        ],
+        vec![
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "agy",
+            "--dry-run",
+            "hi",
+        ],
+        vec![
+            "run",
+            "--role",
+            "free",
+            "--harness",
+            "reasonix",
+            "--dry-run",
+            "hi",
+        ],
+        vec![
+            "run",
+            "--role",
+            "implementer",
+            "--harness",
+            "morpheus",
+            "--provider",
+            "openai",
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "gpt-5.6-luna",
+            "--dry-run",
+            "hi",
+        ],
+    ] {
+        let out = base(&dir)
+            .env("HOME", &dense_home)
+            .env("XDG_CONFIG_HOME", dense_home.join(".config"))
+            .env("PATH", &path)
+            .env_remove("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY")
+            .arg("--json")
+            .args(&args)
+            .output()
+            .expect("spawn morpheus dry-run");
+        assert!(
+            out.status.success(),
+            "dry-run {args:?} failed:\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        !invoked.exists(),
+        "cold-start dry-run must never invoke slow live-discovery binaries: {:?}",
+        std::fs::read_to_string(&invoked)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "4 cold-start dry-runs under dense HOME took {elapsed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_native_subagent_events_appear_in_agents_list_inspect_and_watch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("ki6-native-subagents");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("claude");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"sid-sub-1"}'
+printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_sub_01","name":"Task","input":{"subagent_type":"Explore","description":"Scan auth module","prompt":"Inspect auth.rs for edge cases"}}]}}'
+printf '%s\n' '{"type":"assistant","parent_tool_use_id":"toolu_sub_01","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_inner_1","name":"Read","input":{"file_path":"src/auth.rs"}},{"type":"text","text":"Checking token validation"}]}}'
+printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_sub_01","is_error":false,"content":[{"type":"text","text":"Auth module looks clean"}]}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Parent completed after native sub-agent review."}'
+exit 0
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = base(&dir)
+        .env("PATH", &path)
+        .env("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .arg("--json")
+        .args([
+            "run",
+            "--tab",
+            "parent-tab",
+            "--role",
+            "implementer",
+            "--harness",
+            "claude",
+            "--relax-unenforced-axes",
+            "run task with native subagent",
+        ])
+        .output()
+        .expect("spawn morpheus run");
+    assert!(
+        output.status.success(),
+        "run failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // 1. `agents list --json` must surface the native sub-agent child.
+    let list_out = base(&dir)
+        .arg("--json")
+        .args(["agents", "list"])
+        .output()
+        .expect("agents list");
+    assert!(list_out.status.success());
+    let list_json = json_of(&list_out);
+    let child = list_json["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| {
+            a["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("parent-tab__sub_"))
+        })
+        .unwrap_or_else(|| panic!("expected native subagent in agents list, got: {list_json}"));
+    let child_id = child["id"].as_str().expect("child id");
+    assert_eq!(child["role"], "Explore");
+    assert_eq!(child["harness"], "claude");
+    assert_eq!(child["status"], "completed");
+
+    // 2. `agents inspect --json` must expose task and output details.
+    let inspect_out = base(&dir)
+        .arg("--json")
+        .args(["agents", "inspect", child_id])
+        .output()
+        .expect("agents inspect");
+    assert!(inspect_out.status.success());
+    let inspect_json = json_of(&inspect_out);
+    assert_eq!(inspect_json["agent"]["id"], child_id);
+    assert_eq!(inspect_json["agent"]["status"], "completed");
+    assert!(inspect_json["agent"]["task"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Scan auth module"));
+    assert_eq!(inspect_json["agent"]["output"], "Auth module looks clean");
+
+    // 3. `agents watch --jsonl --no-follow` must emit typed child lifecycle events.
+    let watch_out = base(&dir)
+        .args(["agents", "watch", child_id, "--jsonl", "--no-follow"])
+        .output()
+        .expect("agents watch");
+    assert!(watch_out.status.success());
+    let events: Vec<Value> = stdout(&watch_out)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("valid event json"))
+        .collect();
+    let types: Vec<&str> = events
+        .iter()
+        .filter_map(|ev| ev["kind"]["type"].as_str())
+        .collect();
+    assert_eq!(
+        types,
+        vec!["spawned", "tool_started", "assistant_delta", "completed"],
+        "unexpected child event stream: {events:#?}"
+    );
+    for (idx, ev) in events.iter().enumerate() {
+        assert_eq!(ev["sequence"].as_u64(), Some((idx + 1) as u64));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_cli_interrupt_resume_steering_records_receipts_and_rejects_without_session_id() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("ki4-steer-cli");
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    let profile_path = dir.join("profiles/implementer.toml");
+    let profile = std::fs::read_to_string(&profile_path)
+        .unwrap()
+        .replace("harness = \"reasonix\"", "harness = \"claude\"");
+    std::fs::write(&profile_path, profile).unwrap();
+
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mode_file = dir.join("steer-mode");
+    let ready_file = dir.join("worker-ready");
+    let resume_log = dir.join("resume-argv.log");
+    let release_file = dir.join("release-nosid");
+    std::fs::write(&mode_file, "with-sid").unwrap();
+
+    let script = bin.join("claude");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             mode=$(cat '{mode}')\n\
+             case \"$*\" in\n\
+               *\"--resume\"*)\n\
+                 printf '%s\\n' \"$*\" >> '{rlog}'\n\
+                 printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"resumed after redirect\"}}]}}}}'\n\
+                 printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"redirected work done\"}}'\n\
+                 exit 0\n\
+                 ;;\n\
+               *\"[MORPHEUS IMPLEMENTER]\"*)\n\
+                 if [ \"$mode\" = \"with-sid\" ]; then\n\
+                   printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sid-steer-42\"}}'\n\
+                   printf 'ready\\n' > '{ready}'\n\
+                   sleep 30\n\
+                   exit 0\n\
+                 else\n\
+                   printf 'ready-nosid\\n' > '{ready}'\n\
+                   i=0\n\
+                   while [ ! -f '{release}' ] && [ $i -lt 200 ]; do\n\
+                     sleep 0.05\n\
+                     i=$((i + 1))\n\
+                   done\n\
+                   printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"finished without sid\"}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 ;;\n\
+               *\"[MORPHEUS REVIEWER]\"*)\n\
+                 printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{{\"verdict\":\"PASS\",\"findings\":[]}}}}'\n\
+                 exit 0\n\
+                 ;;\n\
+               *\"Team step results:\"*)\n\
+                 printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"All done.\"}}'\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 cat <<'EOF'\n\
+{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"```morpheus-plan\\n{{\\\"goal\\\":\\\"test steering\\\",\\\"steps\\\":[{{\\\"id\\\":\\\"s1\\\",\\\"role\\\":\\\"implementer\\\",\\\"task\\\":\\\"work\\\"}},{{\\\"id\\\":\\\"r1\\\",\\\"role\\\":\\\"reviewer\\\",\\\"task\\\":\\\"check\\\",\\\"depends_on\\\":[\\\"s1\\\"]}}],\\\"max_rounds\\\":1}}\\n```\"}}\n\
+EOF\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n",
+            mode = mode_file.display(),
+            ready = ready_file.display(),
+            rlog = resume_log.display(),
+            release = release_file.display(),
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Positive path: fake claude emits session_id, pauses, receives steer ->
+    //    mode=interrupt_resume, state=queued, gets interrupted and resumed with
+    //    `--resume sid-steer-42` + `redirect`, and records queued -> delivered -> applied.
+    let child = base(&dir)
+        .env("PATH", &path)
+        .env("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "claude",
+            "run steerable worker",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn orchestrator");
+
+    // Wait for fake claude to emit session_id and for Morpheus to record native_session.json.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut target_id = None;
+    let mut steer_json = Value::Null;
+    while std::time::Instant::now() < deadline {
+        if ready_file.exists() {
+            let list_out = base(&dir)
+                .arg("--json")
+                .args(["agents", "list"])
+                .output()
+                .expect("agents list");
+            if list_out.status.success() {
+                let list_json = json_of(&list_out);
+                if let Some(agent_id) = list_json["agents"]
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|a| a["task_id"] == "s1" && a["status"] == "running")
+                    })
+                    .and_then(|a| a["id"].as_str())
+                    .map(str::to_string)
+                {
+                    // Wait until native_session.json is persisted so steer sees interrupt_resume.
+                    let native_sess_path = profile_state_dir(&dir)
+                        .join("agents")
+                        .join(&agent_id)
+                        .join("native_session.json");
+                    if native_sess_path.exists() {
+                        let steer_out = base(&dir)
+                            .arg("--json")
+                            .args(["agents", "steer", &agent_id, "redirect"])
+                            .output()
+                            .expect("agents steer");
+                        assert!(
+                            steer_out.status.success(),
+                            "interrupt_resume steer must succeed:\nstdout:\n{}\nstderr:\n{}",
+                            stdout(&steer_out),
+                            String::from_utf8_lossy(&steer_out.stderr)
+                        );
+                        steer_json = json_of(&steer_out);
+                        target_id = Some(agent_id);
+                        break;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let agent_id = target_id.expect("timed out waiting for running steerable claude worker");
+    assert_eq!(steer_json["version"], "morpheus-agent-steer/v1");
+    assert_eq!(steer_json["status"], "ok");
+    assert_eq!(steer_json["mode"], "interrupt_resume");
+    assert_eq!(steer_json["state"], "queued");
+
+    let output = child.wait_with_output().expect("wait orchestrator");
+    assert!(
+        output.status.success(),
+        "orchestrator plan after steer failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan_json = json_of(&output);
+    assert_eq!(plan_json["plan"]["status"], "pass", "{plan_json}");
+
+    let resumed_argv = std::fs::read_to_string(&resume_log).expect("resume argv log");
+    assert!(
+        resumed_argv.contains("--resume sid-steer-42"),
+        "expected --resume sid-steer-42 in resumed argv: {resumed_argv}"
+    );
+    assert!(
+        resumed_argv.contains("redirect"),
+        "expected redirect instruction in resumed argv: {resumed_argv}"
+    );
+
+    let watch_out = base(&dir)
+        .args(["agents", "watch", &agent_id, "--jsonl", "--no-follow"])
+        .output()
+        .expect("agents watch");
+    assert!(watch_out.status.success());
+    let events: Vec<Value> = stdout(&watch_out)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("event json"))
+        .collect();
+    let steer_states: Vec<&str> = events
+        .iter()
+        .filter(|ev| ev["kind"]["type"] == "steering_updated")
+        .filter_map(|ev| ev["kind"]["state"].as_str())
+        .collect();
+    assert_eq!(
+        steer_states,
+        vec!["queued", "delivered", "applied"],
+        "expected queued -> delivered -> applied receipt sequence, got: {events:#?}"
+    );
+    assert!(
+        events.iter().any(|ev| ev["kind"]["type"] == "completed"),
+        "expected Completed after resumed turn: {events:#?}"
+    );
+
+    // 2. Negative path: external claude agent WITHOUT a recorded session_id must
+    //    still report mode=unsupported, state=unsupported, and non-zero exit.
+    let _ = std::fs::remove_file(&ready_file);
+    let _ = std::fs::remove_file(&release_file);
+    std::fs::write(&mode_file, "no-sid").unwrap();
+
+    let child2 = base(&dir)
+        .env("PATH", &path)
+        .env("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .arg("--json")
+        .args([
+            "run",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "claude",
+            "run non-session worker",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn second orchestrator");
+
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(15);
+    let mut nosid_steer = None;
+    while std::time::Instant::now() < deadline2 {
+        if ready_file.exists() {
+            let list_out = base(&dir)
+                .arg("--json")
+                .args(["agents", "list"])
+                .output()
+                .expect("agents list");
+            if list_out.status.success() {
+                let list_json = json_of(&list_out);
+                if let Some(running_id) = list_json["agents"]
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|a| a["task_id"] == "s1" && a["status"] == "running")
+                    })
+                    .and_then(|a| a["id"].as_str())
+                    .map(str::to_string)
+                {
+                    let steer_out = base(&dir)
+                        .arg("--json")
+                        .args(["agents", "steer", &running_id, "redirect"])
+                        .output()
+                        .expect("agents steer no-sid");
+                    assert!(
+                        !steer_out.status.success(),
+                        "steering external agent without session_id must exit non-zero"
+                    );
+                    nosid_steer = Some(json_of(&steer_out));
+                    std::fs::write(&release_file, "go").unwrap();
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let nosid_json = nosid_steer.expect("timed out waiting for non-session worker");
+    assert_eq!(nosid_json["status"], "unsupported");
+    assert_eq!(nosid_json["mode"], "unsupported");
+    assert_eq!(nosid_json["state"], "unsupported");
+
+    let output2 = child2.wait_with_output().expect("wait second orchestrator");
+    assert!(
+        output2.status.success(),
+        "second orchestrator failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output2),
+        String::from_utf8_lossy(&output2.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

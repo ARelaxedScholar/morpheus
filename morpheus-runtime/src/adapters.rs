@@ -23,9 +23,11 @@ use morpheus_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -159,6 +161,169 @@ pub fn supports_native_read_only(harness: &str) -> bool {
     })
 }
 
+/// True when `harness` documents an official CLI JSON-schema structured-output
+/// flag that Morpheus can pass without inventing transport flags:
+/// `claude --json-schema <json>` and `codex --output-schema <file>`.
+///
+/// Harnesses without a documented schema flag (`pi`, `opencode`, `reasonix`,
+/// `agy`, `morpheus`, `hashmal-py`, custom manifests) return `false`.
+pub fn supports_native_structured_output(harness: &str) -> bool {
+    harness_spec(harness).is_some_and(|spec| matches!(spec.name, "claude" | "codex"))
+}
+
+/// True when `harness` documents a native session-resume CLI interface that
+/// Morpheus can drive for interrupt/resume steering (`claude --resume`,
+/// `codex exec resume`, `pi --session-id`, `opencode --session`).
+///
+/// Harnesses without a documented CLI session-resume flag (`reasonix`, `agy`,
+/// `hashmal-py`, `morpheus`, unknown/custom harnesses) return `false`.
+pub fn supports_interrupt_resume_steering(harness: &str) -> bool {
+    harness_spec(harness)
+        .is_some_and(|spec| matches!(spec.name, "claude" | "codex" | "pi" | "opencode"))
+}
+
+/// Validate that a harness-emitted native session/thread ID is non-empty,
+/// bounded, safe to pass as a CLI argument, and free of whitespace, control
+/// characters, path-traversal, or flag-injection characters.
+pub(crate) fn is_valid_native_session_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 256
+        && !raw.starts_with('-')
+        && !raw.contains("..")
+        && !raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Extract a documented native session/thread ID from one JSONL stdout line
+/// emitted by a streaming CLI harness (`claude`: `session_id`, `codex`:
+/// `thread_id`, `opencode`: `sessionID`, `pi`: `session.id` or `sessionId`).
+///
+/// Returns `None` on non-JSON lines, unknown harnesses, missing fields, or
+/// unsafe/empty IDs. Never panics on malformed input.
+pub fn extract_native_session_id(harness: &str, line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(trimmed).ok()?;
+    let canonical = harness_spec(harness)
+        .map(|spec| spec.name)
+        .unwrap_or(harness);
+    let candidate = match canonical {
+        "claude" => value.get("session_id").and_then(Value::as_str),
+        "codex" => value.get("thread_id").and_then(Value::as_str),
+        "opencode" => value.get("sessionID").and_then(Value::as_str).or_else(|| {
+            value
+                .get("part")
+                .and_then(|part| part.get("sessionID"))
+                .and_then(Value::as_str)
+        }),
+        "pi" => value
+            .get("session")
+            .and_then(|session| session.get("id"))
+            .and_then(Value::as_str)
+            .or_else(|| value.get("sessionId").and_then(Value::as_str))
+            .or_else(|| {
+                (value.get("type").and_then(Value::as_str) == Some("session"))
+                    .then(|| value.get("id").and_then(Value::as_str))
+                    .flatten()
+            }),
+        _ => None,
+    }?;
+    is_valid_native_session_id(candidate).then(|| candidate.to_string())
+}
+
+/// A named JSON Schema payload requested from a native CLI harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredOutputSpec {
+    pub name: String,
+    pub schema: Value,
+}
+
+impl StructuredOutputSpec {
+    pub fn new(name: impl Into<String>, schema: Value) -> Self {
+        Self {
+            name: name.into(),
+            schema,
+        }
+    }
+}
+
+static SCHEMA_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard for a `0600` temporary JSON Schema file passed to
+/// `codex --output-schema <path>`. Removes the file cleanly on [`Drop`].
+#[derive(Debug)]
+pub struct SchemaFileGuard {
+    path: PathBuf,
+}
+
+impl SchemaFileGuard {
+    /// Serialize `spec.schema` into a freshly created `0600` temporary file.
+    pub fn write(spec: &StructuredOutputSpec) -> Result<Self> {
+        let bytes = serde_json::to_vec(&spec.schema)?;
+        let mut safe_name: String = spec
+            .name
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .take(32)
+            .collect();
+        if safe_name.is_empty() {
+            safe_name.push_str("schema");
+        }
+        let pid = std::process::id();
+        let now_ms = crate::now_unix_ms();
+        let dir = std::env::temp_dir();
+
+        let mut last_err = None;
+        for _ in 0..8 {
+            let seq = SCHEMA_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(
+                "morpheus-schema-{safe_name}-{pid}-{now_ms}-{seq}.json"
+            ));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    if let Err(err) = file.write_all(&bytes).and_then(|()| file.flush()) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(RuntimeError::Io(err));
+                    }
+                    return Ok(Self { path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(RuntimeError::Io(err)),
+            }
+        }
+        Err(RuntimeError::Adapter(format!(
+            "could not allocate temporary schema file: {}",
+            last_err
+                .map(|err| err.to_string())
+                .unwrap_or_else(|| "path collision".to_string())
+        )))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SchemaFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Typed support level for a harness capability (`MASTER_PLAN.md` §7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -234,7 +399,7 @@ pub fn harness_capabilities(harness: &str) -> HarnessCapabilities {
             cancellation: Partial,
             images: Unknown,
             permissions: Native,
-            structured_output: Partial,
+            structured_output: Native,
             context_usage: Partial,
             native_commands: Partial,
             subagents: Partial,
@@ -247,7 +412,7 @@ pub fn harness_capabilities(harness: &str) -> HarnessCapabilities {
             cancellation: Native,
             images: Unknown,
             permissions: Native,
-            structured_output: Partial,
+            structured_output: Native,
             context_usage: Native,
             native_commands: Unsupported,
             subagents: Partial,
@@ -1017,19 +1182,44 @@ pub fn user_harnesses_dir() -> Option<PathBuf> {
         .map(|cfg| cfg.join("morpheus").join("harnesses"))
 }
 
+/// Maximum directory depth for custom harness manifest discovery (flat directory only).
+pub const MAX_HARNESS_DISCOVERY_DEPTH: usize = 1;
+/// Maximum number of directory entries inspected per custom harness directory.
+pub const MAX_HARNESS_MANIFEST_FILES: usize = 128;
+/// Maximum size in bytes of a single custom harness manifest TOML file.
+pub const MAX_HARNESS_MANIFEST_BYTES: u64 = 128 * 1024;
+
 fn read_harness_manifests_in_dir(dir: &Path) -> Vec<HarnessManifest> {
+    if dir.is_symlink() {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("toml"))
-        .collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten().take(MAX_HARNESS_MANIFEST_FILES) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+            paths.push(path);
+        }
+    }
     paths.sort();
     paths
         .into_iter()
         .filter_map(|path| {
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.len() > MAX_HARNESS_MANIFEST_BYTES
+            {
+                return None;
+            }
             let text = std::fs::read_to_string(&path).ok()?;
             let manifest: HarnessManifest = toml::from_str(&text).ok()?;
             manifest.is_valid().then_some(manifest)
@@ -1314,6 +1504,10 @@ pub struct CallContext {
     /// enforcement mechanism for them. Empty for a fully enforced request.
     /// Recorded on the shaped ledger row and surfaced to the operator.
     pub relaxed_axes: Vec<String>,
+    /// Optional JSON Schema to transport natively when the bound harness
+    /// documents a structured-output CLI flag (`claude --json-schema`,
+    /// `codex --output-schema`).
+    pub output_schema: Option<StructuredOutputSpec>,
 }
 
 impl CallContext {
@@ -1344,6 +1538,7 @@ impl CallContext {
             permission: PermissionPosture::Ask,
             read_only_planner: false,
             relaxed_axes: Vec::new(),
+            output_schema: None,
         }
     }
 
@@ -1569,6 +1764,7 @@ impl<'a> WireOverlay<'a> {
             permission: PermissionPosture::default(),
             read_only_planner: false,
             relaxed_axes: Vec::new(),
+            output_schema: None,
         };
         if let Err(reason) = evaluate(&ctx, shaped.grant, shaped.spec, shaped.current_epoch)? {
             let detail = format!(
@@ -1848,6 +2044,43 @@ impl<'a> NativeCli<'a> {
         permission: PermissionPosture,
         read_only_role: bool,
     ) -> Result<Command> {
+        let (command, _guard) = Self::build_command_with_schema(
+            spec,
+            prompt,
+            allowed_tools,
+            cwd,
+            model,
+            thinking_effort,
+            session_id,
+            permission,
+            read_only_role,
+            None,
+        )?;
+        Ok(command)
+    }
+
+    /// Like [`Self::build_command_with_options`], but also transports an
+    /// optional JSON Schema through the harness's documented CLI flag:
+    ///
+    /// - `claude`: `--json-schema <compact_json>`
+    /// - `codex` (fresh `exec` only, when `session_id` is `None`):
+    ///   `--output-schema <temp_schema_path>`, returning the [`SchemaFileGuard`]
+    ///   that owns and removes the temporary file on [`Drop`].
+    /// - All other harnesses (and `codex exec resume`): no flag is emitted and
+    ///   no temporary file is created.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_command_with_schema(
+        spec: &HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        model: Option<&str>,
+        thinking_effort: Option<&str>,
+        session_id: Option<&str>,
+        permission: PermissionPosture,
+        read_only_role: bool,
+        output_schema: Option<&StructuredOutputSpec>,
+    ) -> Result<(Command, Option<SchemaFileGuard>)> {
         // A harness may expose an official CLI even when its primary adapter
         // tier is `wire_overlay` (e.g. `reasonix -p --output-format json`). Using
         // that documented interface is not transport interception.
@@ -2014,10 +2247,27 @@ impl<'a> NativeCli<'a> {
             args.extend([flag.to_string(), allowed_tools.join(",")]);
         }
 
+        let mut schema_guard: Option<SchemaFileGuard> = None;
+        if let Some(schema_spec) = output_schema {
+            match spec.name {
+                "claude" => {
+                    let compact = serde_json::to_string(&schema_spec.schema)?;
+                    args.extend(["--json-schema".to_string(), compact]);
+                }
+                "codex" if session_id.is_none() => {
+                    let guard = SchemaFileGuard::write(schema_spec)?;
+                    let path_arg = guard.path().to_string_lossy().into_owned();
+                    args.extend(["--output-schema".to_string(), path_arg]);
+                    schema_guard = Some(guard);
+                }
+                _ => {}
+            }
+        }
+
         let mut command = Command::new(cli.program);
         command.args(args);
         command.current_dir(cwd);
-        Ok(command)
+        Ok((command, schema_guard))
     }
 
     /// Gate a native CLI request and build the exact command without spawning
@@ -2046,7 +2296,7 @@ impl<'a> NativeCli<'a> {
             }
         };
 
-        let command = Self::build_command_with_options(
+        let (command, _schema_guard) = Self::build_command_with_schema(
             spec,
             prompt,
             allowed_tools,
@@ -2056,6 +2306,7 @@ impl<'a> NativeCli<'a> {
             None,
             ctx.permission,
             ctx.read_only_planner,
+            ctx.output_schema.as_ref(),
         )?;
         let shape = ShapeAccounting {
             prefix_bytes: prompt.len() as u64,
@@ -2223,7 +2474,7 @@ impl<'a> NativeCli<'a> {
             }
         };
 
-        let mut command = Self::build_command_with_options(
+        let (mut command, _schema_guard) = Self::build_command_with_schema(
             spec,
             prompt,
             allowed_tools,
@@ -2233,6 +2484,7 @@ impl<'a> NativeCli<'a> {
             session_id,
             ctx.permission,
             ctx.read_only_planner,
+            ctx.output_schema.as_ref(),
         )?;
         let stdin_piped = spec
             .cli
@@ -2433,6 +2685,404 @@ impl<'a> NativeCli<'a> {
             metrics,
         })
     }
+
+    /// Gate and stream a resumable native CLI inside a monitored agent with
+    /// explicit interrupt/resume steering receipts (`KI-4` / `STEER-CLI-001`).
+    ///
+    /// As stdout lines arrive, records the first documented native session ID
+    /// via [`crate::agents::AgentStore::record_native_session`] and polls
+    /// non-blockingly for queued steers. When a steer arrives while a session
+    /// ID is active, cleanly interrupts the running child, transitions queued
+    /// steers to `Delivered`, spawns the resumed turn via
+    /// [`Self::build_command_with_schema`] (using the harness's documented
+    /// session resume flag), marks steers `Applied` ONLY after the resumed
+    /// child spawns (or `Rejected` on build/spawn failure), and continues
+    /// streaming to completion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streaming_steerable<F>(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        spec: &'static HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        current_epoch: u64,
+        session_id: Option<&str>,
+        agent_store: &crate::agents::AgentStore,
+        agent_id: &str,
+        mut on_stdout_line: F,
+        on_started: Option<&dyn Fn()>,
+    ) -> Result<NativeCliResult>
+    where
+        F: FnMut(&str),
+    {
+        if spec.cli.map(|cli| cli.prompt_mode) == Some(CliPrompt::Acp)
+            || !supports_interrupt_resume_steering(spec.name)
+        {
+            return self.run_streaming_with_hook(
+                ctx,
+                grant,
+                spec,
+                prompt,
+                allowed_tools,
+                cwd,
+                current_epoch,
+                session_id,
+                on_stdout_line,
+                on_started,
+            );
+        }
+
+        let metrics = match evaluate(ctx, grant, spec, current_epoch)? {
+            Ok(metrics) => metrics,
+            Err(reason) => {
+                let detail = format!(
+                    "{reason:?} while invoking native CLI {} for {}",
+                    spec.name, ctx.request_id
+                );
+                record_refusal(self.ledger, ctx, reason, &detail)?;
+                return Err(RuntimeError::refusal(reason, detail));
+            }
+        };
+
+        let shape = ShapeAccounting {
+            prefix_bytes: prompt.len() as u64,
+            prefix_tokens: metrics.output_prefix_tokens,
+            tools_count: allowed_tools.len() as u64,
+            tools_bytes: allowed_tools.iter().map(|t| t.len() as u64).sum(),
+            request_sha256: sha256_hex(prompt.as_bytes()),
+        };
+        self.ledger.append(
+            LedgerRow::request_shaped(
+                ctx.request_id.clone(),
+                ctx.harness.clone(),
+                ctx.route(),
+                PolicySnapshot::from_axes(&ctx.policy),
+                shape,
+            )
+            .with_relaxed_axes(ctx.relaxed_axes.clone()),
+        )?;
+
+        let stdin_piped = spec
+            .cli
+            .map(|cli| cli.prompt_mode == CliPrompt::Stdin)
+            .unwrap_or(false);
+
+        struct NativeSessionGuard<'a> {
+            agent_store: &'a crate::agents::AgentStore,
+            agent_id: &'a str,
+        }
+
+        impl Drop for NativeSessionGuard<'_> {
+            fn drop(&mut self) {
+                if let Err(err) = self.agent_store.clear_native_session(self.agent_id) {
+                    crate::diagnostics::record_runtime_error(Some("clear native session"), &err);
+                }
+            }
+        }
+
+        let _native_session_guard = NativeSessionGuard {
+            agent_store,
+            agent_id,
+        };
+
+        let mut active_session_id = session_id
+            .filter(|sid| is_valid_native_session_id(sid))
+            .map(str::to_string);
+        let mut recorded_session = false;
+        if let Some(sid) = active_session_id.as_deref() {
+            if let Err(err) = agent_store.record_native_session(agent_id, spec.name, sid) {
+                crate::diagnostics::record_runtime_error(Some("native session"), &err);
+            }
+            recorded_session = true;
+        } else if let Err(err) = agent_store.clear_native_session(agent_id) {
+            crate::diagnostics::record_runtime_error(Some("clear native session"), &err);
+        }
+
+        const MAX_STEER_RESUMES: usize = 32;
+        const STEER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+        let mut current_prompt = prompt.to_string();
+        let mut turn_count: u64 = 0;
+        let mut resumes: usize = 0;
+        let mut pending_applied_steers: Option<Vec<String>> = None;
+
+        enum StreamChunk {
+            Line(String),
+            Eof,
+            Err(std::io::Error),
+        }
+
+        loop {
+            let built = Self::build_command_with_schema(
+                spec,
+                &current_prompt,
+                allowed_tools,
+                cwd,
+                Some(ctx.model.as_str()),
+                ctx.thinking_effort.as_deref(),
+                active_session_id.as_deref(),
+                ctx.permission,
+                ctx.read_only_planner,
+                ctx.output_schema.as_ref(),
+            );
+            let (mut command, _schema_guard) = match built {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let Some(steers) = pending_applied_steers.take() {
+                        let _ = agent_store.mark_steers_applied(agent_id, &steers, false);
+                    }
+                    return Err(err);
+                }
+            };
+            command
+                .stdin(if stdin_piped {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+
+            let mut child = match command.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    if let Some(steers) = pending_applied_steers.take() {
+                        let _ = agent_store.mark_steers_applied(agent_id, &steers, false);
+                    }
+                    return Err(RuntimeError::Adapter(format!("spawn {}: {e}", spec.name)));
+                }
+            };
+
+            if turn_count == 0 {
+                if let Some(hook) = on_started {
+                    hook();
+                }
+            }
+            if let Some(steers) = pending_applied_steers.take() {
+                if let Err(err) = agent_store.mark_steers_applied(agent_id, &steers, true) {
+                    crate::diagnostics::record_runtime_error(Some("steer applied"), &err);
+                }
+            }
+
+            let stdin_handle = if stdin_piped {
+                child.stdin.take().map(|mut stdin| {
+                    let bytes = current_prompt.as_bytes().to_vec();
+                    std::thread::spawn(move || {
+                        let _ = stdin.write_all(&bytes);
+                    })
+                })
+            } else {
+                None
+            };
+
+            let Some(stdout) = child.stdout.take() else {
+                interrupt_native_child(&mut child);
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                return Err(RuntimeError::Adapter(format!(
+                    "{} has no stdout pipe",
+                    spec.name
+                )));
+            };
+            let Some(stderr) = child.stderr.take() else {
+                interrupt_native_child(&mut child);
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                return Err(RuntimeError::Adapter(format!(
+                    "{} has no stderr pipe",
+                    spec.name
+                )));
+            };
+
+            let stderr_handle = std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let mut reader = BufReader::new(stderr);
+                let _ = reader.read_to_end(&mut bytes);
+                String::from_utf8_lossy(&bytes).into_owned()
+            });
+
+            let (tx, rx) = std::sync::mpsc::channel::<StreamChunk>();
+            let stdout_handle = std::thread::spawn(move || {
+                let mut reader = BufReader::with_capacity(32 * 1024, stdout);
+                let mut raw_line = Vec::with_capacity(4096);
+                loop {
+                    raw_line.clear();
+                    match reader.read_until(b'\n', &mut raw_line) {
+                        Ok(0) => {
+                            let _ = tx.send(StreamChunk::Eof);
+                            break;
+                        }
+                        Ok(_) => {
+                            if raw_line.ends_with(b"\n") {
+                                raw_line.pop();
+                                if raw_line.ends_with(b"\r") {
+                                    raw_line.pop();
+                                }
+                            }
+                            let line = String::from_utf8_lossy(&raw_line).into_owned();
+                            if tx.send(StreamChunk::Line(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(StreamChunk::Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let mut collected = String::new();
+            let mut read_err = None;
+            let mut turn_closed = false;
+            let mut interrupted_steers: Option<Vec<String>> = None;
+
+            loop {
+                match rx.recv_timeout(STEER_POLL_INTERVAL) {
+                    Ok(StreamChunk::Line(line)) => {
+                        if !recorded_session {
+                            if let Some(sid) = extract_native_session_id(spec.name, &line) {
+                                active_session_id = Some(sid.clone());
+                                recorded_session = true;
+                                if let Err(err) =
+                                    agent_store.record_native_session(agent_id, spec.name, &sid)
+                                {
+                                    crate::diagnostics::record_runtime_error(
+                                        Some("native session"),
+                                        &err,
+                                    );
+                                }
+                            }
+                        }
+                        on_stdout_line(&line);
+                        collected.push_str(&line);
+                        collected.push('\n');
+                        if terminal_stream_event(&line) {
+                            turn_closed = true;
+                            break;
+                        }
+                    }
+                    Ok(StreamChunk::Eof) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        break;
+                    }
+                    Ok(StreamChunk::Err(e)) => {
+                        read_err = Some(e);
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+
+                if active_session_id.is_some() && resumes < MAX_STEER_RESUMES {
+                    match agent_store.take_queued_steers_for_interrupt(agent_id) {
+                        Ok(steers) if !steers.is_empty() => {
+                            interrupted_steers = Some(steers);
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            crate::diagnostics::record_runtime_error(Some("steer poll"), &err);
+                        }
+                    }
+                }
+            }
+
+            if let Some(steers) = interrupted_steers {
+                drop(rx);
+                interrupt_native_child(&mut child);
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                current_prompt = steers.join("\n");
+                pending_applied_steers = Some(steers);
+                resumes += 1;
+                turn_count += 1;
+                continue;
+            }
+
+            if let Some(err) = read_err {
+                drop(rx);
+                interrupt_native_child(&mut child);
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(RuntimeError::Adapter(format!(
+                    "read {} stdout: {err}",
+                    spec.name
+                )));
+            }
+
+            if turn_closed {
+                let deadline = Instant::now() + TERMINAL_EVENT_EXIT_GRACE;
+                while Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if child.try_wait().ok().flatten().is_none() {
+                    interrupt_native_child(&mut child);
+                }
+            }
+
+            let status = child
+                .wait()
+                .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?;
+            if let Some(handle) = stdin_handle {
+                let _ = handle.join();
+            }
+            drop(rx);
+            let _ = stdout_handle.join();
+            let stderr = stderr_handle.join().unwrap_or_default();
+
+            self.ledger.append(LedgerRow::response_observed(
+                ctx.request_id.clone(),
+                ctx.harness.clone(),
+                turn_count + 1,
+            ))?;
+
+            return Ok(NativeCliResult {
+                request_id: ctx.request_id.clone(),
+                status_code: status.code().or(turn_closed.then_some(0)),
+                stdout: collected,
+                stderr,
+                metrics,
+            });
+        }
+    }
+}
+
+/// Cleanly interrupt a native CLI child and its process group, escalating from
+/// `SIGTERM` to `SIGKILL` after a brief grace window so background subprocesses
+/// never hold stdout/stderr pipes open.
+fn interrupt_native_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = -(child.id() as libc::pid_t);
+        // SAFETY: `pgid` targets the dedicated process group created with
+        // `CommandExt::process_group(0)` for this child.
+        let _ = unsafe { libc::kill(pgid, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < deadline {
+            if child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: same dedicated process group.
+        let _ = unsafe { libc::kill(pgid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -2768,6 +3418,25 @@ program = "wire"
         );
         assert_eq!(harness_capabilities("morpheus").steering, Support::Native);
         assert_eq!(harness_capabilities("claude").steering, Support::Emulated);
+        assert_eq!(
+            harness_capabilities("claude").structured_output,
+            Support::Native
+        );
+        assert_eq!(
+            harness_capabilities("codex").structured_output,
+            Support::Native
+        );
+        for harness in ["morpheus", "reasonix", "pi", "opencode", "hashmal-py"] {
+            assert_eq!(
+                harness_capabilities(harness).structured_output,
+                Support::Partial,
+                "{harness}"
+            );
+        }
+        assert_eq!(
+            harness_capabilities("agy").structured_output,
+            Support::Unsupported
+        );
         assert_eq!(
             harness_capabilities("unknown-harness"),
             HarnessCapabilities::unknown()
@@ -3825,6 +4494,476 @@ allow = ["--auto"]
         assert!(all_harness_specs()
             .iter()
             .any(|s| s.name == gemini_spec.name));
+        assert!(!supports_native_structured_output("gemini-test"));
+        assert!(!supports_native_structured_output("goose-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supports_native_structured_output_matches_documented_flags_only() {
+        assert!(supports_native_structured_output("claude"));
+        assert!(supports_native_structured_output("codex"));
+        for harness in [
+            "pi",
+            "opencode",
+            "reasonix",
+            "agy",
+            "morpheus",
+            "builtin",
+            "hashmal-py",
+            "not-a-harness",
+        ] {
+            assert!(
+                !supports_native_structured_output(harness),
+                "{harness} has no documented CLI structured-output schema flag"
+            );
+        }
+    }
+
+    #[test]
+    fn build_command_with_schema_transports_native_flags_and_cleans_temp_files() {
+        let cwd = PathBuf::from("/tmp");
+        let schema = crate::barricade::reviewer_verdict_schema();
+        let spec_payload = StructuredOutputSpec::new("reviewer_verdict", schema.clone());
+
+        // Claude receives compact JSON via `--json-schema` with no temp file.
+        let (claude_cmd, claude_guard) = NativeCli::build_command_with_schema(
+            harness_spec("claude").unwrap(),
+            "review this",
+            &[],
+            &cwd,
+            Some("claude-opus"),
+            None,
+            None,
+            PermissionPosture::Ask,
+            false,
+            Some(&spec_payload),
+        )
+        .unwrap();
+        assert!(claude_guard.is_none());
+        let claude_args = args_of(&claude_cmd);
+        let pos = claude_args
+            .iter()
+            .position(|arg| arg == "--json-schema")
+            .expect("claude --json-schema");
+        let parsed: Value = serde_json::from_str(&claude_args[pos + 1]).expect("valid schema JSON");
+        assert_eq!(parsed, schema);
+
+        // Codex fresh exec receives `--output-schema <path>` backed by a 0600 RAII temp file.
+        let (codex_cmd, codex_guard) = NativeCli::build_command_with_schema(
+            harness_spec("codex").unwrap(),
+            "review this",
+            &[],
+            &cwd,
+            Some("gpt-5.4"),
+            None,
+            None,
+            PermissionPosture::Ask,
+            false,
+            Some(&spec_payload),
+        )
+        .unwrap();
+        let guard = codex_guard.expect("codex schema file guard");
+        let schema_path = guard.path().to_path_buf();
+        assert!(schema_path.is_file(), "temp schema file must exist");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&schema_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "temp schema file must be 0600");
+        }
+        let disk_schema: Value =
+            serde_json::from_str(&std::fs::read_to_string(&schema_path).unwrap()).unwrap();
+        assert_eq!(disk_schema, schema);
+        let codex_args = args_of(&codex_cmd);
+        let pos = codex_args
+            .iter()
+            .position(|arg| arg == "--output-schema")
+            .expect("codex --output-schema");
+        assert_eq!(codex_args[pos + 1], schema_path.to_string_lossy());
+        drop(guard);
+        assert!(
+            !schema_path.exists(),
+            "SchemaFileGuard must remove temp schema file on Drop"
+        );
+
+        // Codex exec resume must NOT emit `--output-schema` or allocate a temp file.
+        let (codex_resume, resume_guard) = NativeCli::build_command_with_schema(
+            harness_spec("codex").unwrap(),
+            "follow up",
+            &[],
+            &cwd,
+            Some("gpt-5.4"),
+            None,
+            Some("sess_42"),
+            PermissionPosture::Ask,
+            false,
+            Some(&spec_payload),
+        )
+        .unwrap();
+        assert!(resume_guard.is_none());
+        assert!(
+            !args_of(&codex_resume)
+                .iter()
+                .any(|arg| arg == "--output-schema" || arg == "--json-schema"),
+            "codex exec resume must not emit schema flags"
+        );
+
+        // Harnesses without a documented schema flag must never invent one.
+        for harness in ["pi", "opencode", "reasonix", "agy"] {
+            let (cmd, guard) = NativeCli::build_command_with_schema(
+                harness_spec(harness).unwrap(),
+                "review this",
+                &[],
+                &cwd,
+                None,
+                None,
+                None,
+                PermissionPosture::Ask,
+                false,
+                Some(&spec_payload),
+            )
+            .unwrap();
+            assert!(guard.is_none(), "{harness} must not create a schema file");
+            let args = args_of(&cmd);
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg == "--json-schema" || arg == "--output-schema"),
+                "{harness} must not invent schema flags: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_harness_discovery_is_bounded_and_skips_symlinks() {
+        let root = crate::test_support::temp_dir("harnesses-bounded");
+        let dir = root.join("harnesses");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..(MAX_HARNESS_MANIFEST_FILES + 30) {
+            std::fs::write(
+                dir.join(format!("h-{i:04}.toml")),
+                format!("name = \"custom-h-{i:04}\"\nprogram = \"echo\"\nmodels = [\"m1\"]\n"),
+            )
+            .unwrap();
+        }
+        let external = root.join("ext.toml");
+        std::fs::write(
+            &external,
+            "name = \"symlinked-harness\"\nprogram = \"echo\"\nmodels = [\"m1\"]\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, dir.join("0000-symlink.toml")).unwrap();
+
+        let found = read_harness_manifests_in_dir(&dir);
+        assert!(
+            found.len() <= MAX_HARNESS_MANIFEST_FILES,
+            "harness manifest discovery exceeded cap: {}",
+            found.len()
+        );
+        assert!(
+            found.iter().all(|m| m.name != "symlinked-harness"),
+            "symlinked harness manifest must be skipped"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupt_resume_steering_support_and_session_id_extraction() {
+        for harness in ["claude", "codex", "pi", "opencode"] {
+            assert!(
+                supports_interrupt_resume_steering(harness),
+                "{harness} documents native session resume"
+            );
+        }
+        for harness in [
+            "morpheus",
+            "builtin",
+            "reasonix",
+            "agy",
+            "hashmal-py",
+            "unknown-cli",
+        ] {
+            assert!(
+                !supports_interrupt_resume_steering(harness),
+                "{harness} must not claim interrupt/resume steering"
+            );
+        }
+
+        assert_eq!(
+            extract_native_session_id(
+                "claude",
+                r#"{"type":"system","subtype":"init","session_id":"sess_abc-123"}"#
+            )
+            .as_deref(),
+            Some("sess_abc-123")
+        );
+        assert_eq!(
+            extract_native_session_id(
+                "codex",
+                r#"{"type":"thread.started","thread_id":"thr_99:v1"}"#
+            )
+            .as_deref(),
+            Some("thr_99:v1")
+        );
+        assert_eq!(
+            extract_native_session_id(
+                "opencode",
+                r#"{"type":"step_start","sessionID":"oc_ses_42"}"#
+            )
+            .as_deref(),
+            Some("oc_ses_42")
+        );
+        assert_eq!(
+            extract_native_session_id(
+                "opencode",
+                r#"{"type":"tool_use","part":{"sessionID":"oc_nested_7"}}"#
+            )
+            .as_deref(),
+            Some("oc_nested_7")
+        );
+        assert_eq!(
+            extract_native_session_id("pi", r#"{"type":"session","session":{"id":"pi_sess_01"}}"#)
+                .as_deref(),
+            Some("pi_sess_01")
+        );
+        assert_eq!(
+            extract_native_session_id("pi", r#"{"type":"init","sessionId":"pi_flat_02"}"#)
+                .as_deref(),
+            Some("pi_flat_02")
+        );
+
+        // Unsafe, empty, flag-injecting, path-traversing, or malformed lines are rejected.
+        for bad in [
+            r#"{"type":"system","session_id":""}"#,
+            r#"{"type":"system","session_id":"--dangerously-skip-permissions"}"#,
+            r#"{"type":"system","session_id":"../escape"}"#,
+            r#"{"type":"system","session_id":"id with spaces"}"#,
+            r#"{"type":"system","session_id":"id;rm -rf /"}"#,
+            "not json at all",
+            "{truncated",
+        ] {
+            assert_eq!(
+                extract_native_session_id("claude", bad),
+                None,
+                "must reject unsafe session id line: {bad}"
+            );
+        }
+        // Cross-harness field names must not leak.
+        assert_eq!(
+            extract_native_session_id("claude", r#"{"thread_id":"thr_1"}"#),
+            None
+        );
+        assert_eq!(
+            extract_native_session_id("codex", r#"{"session_id":"sess_1"}"#),
+            None
+        );
+        assert_eq!(
+            extract_native_session_id("reasonix", r#"{"session_id":"sess_1"}"#),
+            None
+        );
+
+        // Whitespace-padded and control-character session IDs must be rejected without trimming.
+        for padded in [
+            "  sess_1\r\n",
+            "\tsess_1\n",
+            "sess_1 ",
+            " sess_1",
+            "sess_1\u{0000}",
+            "sess_1\u{001b}",
+        ] {
+            assert!(
+                !is_valid_native_session_id(padded),
+                "is_valid_native_session_id must reject untrimmed/control id: {padded:?}"
+            );
+            let claude_line = json!({"type": "system", "session_id": padded}).to_string();
+            assert_eq!(
+                extract_native_session_id("claude", &claude_line),
+                None,
+                "extract_native_session_id must reject untrimmed/control id: {padded:?}"
+            );
+            let codex_line = json!({"type": "thread.started", "thread_id": padded}).to_string();
+            assert_eq!(
+                extract_native_session_id("codex", &codex_line),
+                None,
+                "codex extract_native_session_id must reject untrimmed/control id: {padded:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_streaming_steerable_clears_stale_native_session_on_start_and_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("steerable-clear-native-session");
+        let store = crate::agents::AgentStore::new(&dir);
+        let lineage = crate::sessions::SessionLineageRecord::delegated(
+            "main",
+            None,
+            "implementer",
+            None,
+            None,
+        );
+        let agent_id = lineage.agent_id.as_deref().unwrap().to_string();
+        let monitor = store
+            .monitor(&crate::tools::DispatchConfig::default(), &lineage)
+            .unwrap();
+        monitor.emit(crate::tools::DispatchEvent::Started {
+            id: "s1".into(),
+            role: "implementer".into(),
+            harness: "claude".into(),
+            model: "sonnet".into(),
+            task: "test stale session".into(),
+        });
+
+        // Pre-populate a stale native_session.json from an earlier turn.
+        store
+            .record_native_session(&agent_id, "claude", "stale-sid-old")
+            .unwrap();
+        assert_eq!(store.steer_mode(&agent_id).unwrap(), "interrupt_resume");
+
+        // Script A emits no session_id. Starting run_streaming_steerable with session_id = None
+        // must clear the stale native_session.json BEFORE spawning so live steer returns Unsupported.
+        let script_no_sid = dir.join("fake_claude_no_sid.sh");
+        std::fs::write(
+            &script_no_sid,
+            "#!/bin/sh\nprintf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}\\n'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script_no_sid).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_no_sid, perms).unwrap();
+
+        let program_no_sid: &'static str = Box::leak(
+            script_no_sid
+                .to_string_lossy()
+                .into_owned()
+                .into_boxed_str(),
+        );
+        let spec_no_sid: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+            name: "claude",
+            aliases: &[],
+            tier: AdapterTier::NativeCli,
+            capabilities: CLAUDE_CAPS,
+            cli: Some(NativeCliSpec {
+                program: program_no_sid,
+                prefix_args: &[],
+                prompt_mode: CliPrompt::Positional,
+                suffix_args: &[],
+                allowed_tools_flag: None,
+                model_flag: None,
+                thinking_flag: None,
+            }),
+        }));
+
+        let ledger = SightLedger::open(dir.join("logs"), "claude", "t").unwrap();
+        let cli = NativeCli::new(&ledger);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        ctx.harness = "claude".into();
+
+        let mut saw_line = false;
+        cli.run_streaming_steerable(
+            &ctx,
+            full_grant(7),
+            spec_no_sid,
+            "do work",
+            &[],
+            &dir,
+            7,
+            None,
+            &store,
+            &agent_id,
+            |_line| {
+                saw_line = true;
+                assert_eq!(
+                    store.native_session(&agent_id).unwrap(),
+                    None,
+                    "stale native_session.json must be cleared before spawning when session_id is None"
+                );
+                assert_eq!(store.steer_mode(&agent_id).unwrap(), "unsupported");
+                assert_eq!(
+                    store.steer(&agent_id, "redirect while no sid").unwrap(),
+                    crate::tools::SteeringState::Unsupported
+                );
+            },
+            None,
+        )
+        .unwrap();
+        assert!(saw_line);
+        assert_eq!(store.native_session(&agent_id).unwrap(), None);
+
+        // Script B emits a live session_id. While running, native_session.json is recorded;
+        // once run_streaming_steerable returns, the RAII drop guard must clear it.
+        let script_with_sid = dir.join("fake_claude_with_sid.sh");
+        std::fs::write(
+            &script_with_sid,
+            "#!/bin/sh\nprintf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"live-sid-99\"}\\n'\n",
+        )
+        .unwrap();
+        let mut perms2 = std::fs::metadata(&script_with_sid).unwrap().permissions();
+        perms2.set_mode(0o755);
+        std::fs::set_permissions(&script_with_sid, perms2).unwrap();
+
+        let program_with_sid: &'static str = Box::leak(
+            script_with_sid
+                .to_string_lossy()
+                .into_owned()
+                .into_boxed_str(),
+        );
+        let spec_with_sid: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+            name: "claude",
+            aliases: &[],
+            tier: AdapterTier::NativeCli,
+            capabilities: CLAUDE_CAPS,
+            cli: Some(NativeCliSpec {
+                program: program_with_sid,
+                prefix_args: &[],
+                prompt_mode: CliPrompt::Positional,
+                suffix_args: &[],
+                allowed_tools_flag: None,
+                model_flag: None,
+                thinking_flag: None,
+            }),
+        }));
+
+        let mut saw_live_sid = false;
+        cli.run_streaming_steerable(
+            &ctx,
+            full_grant(7),
+            spec_with_sid,
+            "do work 2",
+            &[],
+            &dir,
+            7,
+            None,
+            &store,
+            &agent_id,
+            |_line| {
+                saw_live_sid = true;
+                assert_eq!(
+                    store.native_session(&agent_id).unwrap(),
+                    Some(("claude".to_string(), "live-sid-99".to_string()))
+                );
+                assert_eq!(store.steer_mode(&agent_id).unwrap(), "interrupt_resume");
+            },
+            None,
+        )
+        .unwrap();
+        assert!(saw_live_sid);
+        assert_eq!(
+            store.native_session(&agent_id).unwrap(),
+            None,
+            "RAII guard must clear native_session.json when run_streaming_steerable exits"
+        );
+        assert_eq!(store.steer_mode(&agent_id).unwrap(), "unsupported");
+
+        drop(monitor);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

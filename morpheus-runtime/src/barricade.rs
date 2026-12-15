@@ -32,6 +32,37 @@ pub struct ReviewerVerdict {
     pub findings: Vec<ReviewerFinding>,
 }
 
+/// Strict JSON Schema for [`ReviewerVerdict`], suitable for native harness
+/// structured-output flags (`claude --json-schema`, `codex --output-schema`).
+pub fn reviewer_verdict_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["verdict", "findings"],
+        "additionalProperties": false,
+        "properties": {
+            "verdict": {
+                "type": "string",
+                "enum": ["PASS", "NEEDS_FIX"]
+            },
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["file", "line", "severity", "invariant", "repro"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "file": { "type": "string" },
+                        "line": { "type": "integer", "minimum": 0 },
+                        "severity": { "type": "string" },
+                        "invariant": { "type": "string" },
+                        "repro": { "type": "string" }
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifierArtifact {
     pub passed: bool,
@@ -787,5 +818,32 @@ mod tests {
         let outcome = evaluate_artifact("plain prose", None, false).unwrap();
         assert_eq!(outcome.decision, BarricadeDecision::PassThrough);
         assert!(outcome.has_raw_prose);
+    }
+
+    #[test]
+    fn reviewer_verdict_schema_is_strict_and_matches_struct_contract() {
+        let schema = reviewer_verdict_schema();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["required"],
+            serde_json::json!(["verdict", "findings"])
+        );
+        assert_eq!(
+            schema["properties"]["verdict"]["enum"],
+            serde_json::json!(["PASS", "NEEDS_FIX"])
+        );
+        let item = &schema["properties"]["findings"]["items"];
+        assert_eq!(item["type"], "object");
+        assert_eq!(item["additionalProperties"], false);
+        assert_eq!(
+            item["required"],
+            serde_json::json!(["file", "line", "severity", "invariant", "repro"])
+        );
+        for field in ["file", "severity", "invariant", "repro"] {
+            assert_eq!(item["properties"][field]["type"], "string", "{field}");
+        }
+        assert_eq!(item["properties"]["line"]["type"], "integer");
+        assert_eq!(item["properties"]["line"]["minimum"], 0);
     }
 }

@@ -234,3 +234,54 @@ printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":12,"
     tui.alt('a').unwrap();
     tui.wait_for_text("2 total", wait);
 }
+
+#[test]
+fn yolo_flag_auto_approves_plan_and_runs_without_waiting_for_operator() {
+    let ws = TestWorkspace::new("tui-plan-yolo");
+    ws.init();
+    ws.write_user_team("reasonix", Some("reasonix"));
+    let impl_calls = install_fake_harnesses(&ws);
+    let rev_calls = ws.bin.join("rev.calls");
+
+    let provider = FakeProvider::start(|_body, _index| {
+        vec![Chunk::text("unused"), Chunk::Finish("stop"), Chunk::Done]
+    });
+
+    let mut tui = ws.spawn_pane_with_env(
+        &[
+            "--yolo",
+            "--role",
+            "orchestrator",
+            "--harness",
+            "claude",
+            "--provider",
+            "ollama",
+            "--base-url",
+            &provider.base_url(),
+        ],
+        44,
+        140,
+        &[
+            ("PATH", ws.path_env()),
+            ("OLLAMA_HOST", provider.base_url()),
+            ("HOSTNAME", "testhost".to_string()),
+        ],
+    );
+    tui.wait_for_text("YOLO", START);
+    tui.wait_for_text("orchestrate a task", START);
+
+    tui.write_text("delegate the fixture work").expect("type");
+    tui.enter().expect("enter");
+
+    // In YOLO mode, the plan auto-approves without pressing `a` and finishes synthesis.
+    tui.wait_for_text("Synthesis: PASS", START);
+    assert_eq!(count_calls(&impl_calls), 1, "{}", tui.dump());
+    assert_eq!(count_calls(&rev_calls), 1, "{}", tui.dump());
+
+    tui.write_text("/quit").expect("type quit");
+    tui.enter().expect("enter");
+    let code = tui
+        .wait_for_exit(Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("TUI did not exit\n{}", tui.dump()));
+    assert_eq!(code, 0, "clean exit\n{}", tui.dump());
+}

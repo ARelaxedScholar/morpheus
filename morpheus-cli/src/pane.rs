@@ -471,6 +471,7 @@ fn dispatch_text(
         // Do not prepend here: expansion must see the raw prompt first.
         prompt_prefix: state.resumed_context.take(),
         interactive: true,
+        output_schema: None,
     };
     state.last_exit = commands::execute_run(app, engine, &spec)?;
     if state.last_exit != 0 {

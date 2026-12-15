@@ -7,16 +7,31 @@
 //! load a skill that belongs to another harness.
 
 use crate::hash::sha256_hex;
+use crate::skill_dag::{parse_compiled_skill, CompiledSkill};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// Optional compiled DAG file living alongside (or instead of) `SKILL.md`.
+pub const COMPILED_SKILL_FILE: &str = "skill.dag.json";
 /// Load a skill body up to this many bytes; larger bodies are clamped.
 pub const MAX_SKILL_BODY_BYTES: usize = 256 * 1024;
 /// Cap on a skill body injected into a native prompt.
 pub const MAX_INJECTED_SKILL_BYTES: usize = 32 * 1024;
+/// Maximum directory depth traversed during ambient skill discovery
+/// (root -> skill subdir -> `SKILL.md`).
+pub const MAX_SKILL_DISCOVERY_DEPTH: usize = 2;
+/// Maximum directory entries inspected per skill root so huge ambient trees
+/// cannot stall cold start.
+pub const MAX_SKILL_ENTRIES_PER_ROOT: usize = 256;
+/// Maximum total filesystem entries inspected across all roots in one pass.
+pub const MAX_SKILL_DISCOVERY_FILES: usize = 1024;
+/// Maximum plugin subdirectories scanned under `~/.gemini/config/plugins`.
+pub const MAX_SKILL_PLUGIN_DIRS: usize = 128;
+/// Maximum raw bytes read from a single ambient skill file during discovery.
+pub const MAX_SKILL_FILE_READ_BYTES: u64 = 512 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Skill {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -30,9 +45,20 @@ pub struct Skill {
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<String>,
+    /// Optional compiled procedural DAG (`skill.dag.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled: Option<CompiledSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dag_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dag_sha256: Option<String>,
 }
 
 impl Skill {
+    pub fn is_compiled(&self) -> bool {
+        self.compiled.is_some()
+    }
+
     /// Prompt preamble used when a native harness borrows this skill. The body
     /// is clamped so one skill cannot consume the whole context window.
     pub fn prompt_block(&self) -> String {
@@ -75,15 +101,25 @@ impl SkillRegistry {
                 "agy-builtin",
             ));
             let plugins = home.join(".gemini/config/plugins");
-            if let Ok(entries) = std::fs::read_dir(&plugins) {
-                let mut plugin_dirs: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|entry| entry.path().join("skills"))
-                    .filter(|path| path.is_dir())
-                    .collect();
-                plugin_dirs.sort();
-                for dir in plugin_dirs {
-                    roots.push((dir, "agy-plugin"));
+            if !plugins.is_symlink() {
+                if let Ok(entries) = std::fs::read_dir(&plugins) {
+                    let mut plugin_dirs: Vec<PathBuf> = Vec::new();
+                    for entry in entries.flatten().take(MAX_SKILL_PLUGIN_DIRS) {
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if ft.is_symlink() || !ft.is_dir() {
+                            continue;
+                        }
+                        let skills_dir = entry.path().join("skills");
+                        if !skills_dir.is_symlink() && skills_dir.is_dir() {
+                            plugin_dirs.push(skills_dir);
+                        }
+                    }
+                    plugin_dirs.sort();
+                    for dir in plugin_dirs {
+                        roots.push((dir, "agy-plugin"));
+                    }
                 }
             }
         }
@@ -91,10 +127,15 @@ impl SkillRegistry {
         let mut skills = Vec::new();
         let mut seen_names = HashSet::new();
         let mut seen_hashes = HashSet::new();
+        let mut remaining_budget = MAX_SKILL_DISCOVERY_FILES;
         for (root, source) in roots {
+            if remaining_budget == 0 {
+                break;
+            }
             collect_root(
                 &root,
                 source,
+                &mut remaining_budget,
                 &mut skills,
                 &mut seen_names,
                 &mut seen_hashes,
@@ -148,46 +189,127 @@ impl SkillRegistry {
                 } else {
                     skill.description.clone()
                 };
-                format!("{} [{}] · {description}", skill.name, skill.source)
+                if skill.is_compiled() {
+                    format!(
+                        "{} [{} · compiled] · {description}",
+                        skill.name, skill.source
+                    )
+                } else {
+                    format!("{} [{}] · {description}", skill.name, skill.source)
+                }
             })
             .collect()
     }
 }
 
+fn read_bounded_skill_file(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SKILL_FILE_READ_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
 fn collect_root(
     root: &Path,
     source: &str,
+    remaining_budget: &mut usize,
     skills: &mut Vec<Skill>,
     seen_names: &mut HashSet<String>,
     seen_hashes: &mut HashSet<String>,
 ) {
+    if *remaining_budget == 0 || root.is_symlink() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
-    for path in paths {
-        let candidate = if path.is_dir() {
-            let skill_md = path.join("SKILL.md");
-            if !skill_md.is_file() {
-                continue;
-            }
-            Some((
-                skill_md,
-                path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-            ))
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
-            Some((
-                path.clone(),
-                path.file_stem().and_then(|n| n.to_str()).unwrap_or(""),
-            ))
-        } else {
-            None
-        };
-        let Some((file, fallback_name)) = candidate else {
+    let cap = (*remaining_budget).min(MAX_SKILL_ENTRIES_PER_ROOT);
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    for entry in entries.flatten().take(cap) {
+        *remaining_budget = remaining_budget.saturating_sub(1);
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        let Ok(raw) = std::fs::read_to_string(&file) else {
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() || ft.is_file() {
+            candidates.push((entry.path(), ft.is_dir()));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, is_dir) in candidates {
+        if is_dir {
+            let skill_md = path.join("SKILL.md");
+            let dag_file = path.join(COMPILED_SKILL_FILE);
+            let compiled =
+                read_bounded_skill_file(&dag_file).and_then(|raw| parse_compiled_skill(&raw).ok());
+            let fallback_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+            if let Some(raw) = read_bounded_skill_file(&skill_md) {
+                let parsed = parse_skill(&raw, fallback_name);
+                if parsed.name.is_empty() {
+                    continue;
+                }
+                let name_key = parsed.name.to_ascii_lowercase();
+                let hash = sha256_hex(parsed.body.as_bytes());
+                if seen_names.contains(&name_key) || seen_hashes.contains(&hash) {
+                    continue;
+                }
+                seen_names.insert(name_key);
+                seen_hashes.insert(hash.clone());
+                let (compiled_skill, dag_path, dag_sha256) = match compiled {
+                    Some((dag, dag_hash)) => (Some(dag), Some(dag_file), Some(dag_hash)),
+                    None => (None, None, None),
+                };
+                skills.push(Skill {
+                    name: parsed.name,
+                    description: parsed.description,
+                    body: parsed.body,
+                    source: source.to_string(),
+                    path: skill_md,
+                    sha256: hash,
+                    allowed_tools: parsed.allowed_tools,
+                    compiled: compiled_skill,
+                    dag_path,
+                    dag_sha256,
+                });
+            } else if let Some((dag, dag_hash)) = compiled {
+                let name = if dag.name.trim().is_empty() {
+                    fallback_name.trim().to_string()
+                } else {
+                    dag.name.clone()
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                let name_key = name.to_ascii_lowercase();
+                if seen_names.contains(&name_key) || seen_hashes.contains(&dag_hash) {
+                    continue;
+                }
+                seen_names.insert(name_key);
+                seen_hashes.insert(dag_hash.clone());
+                skills.push(Skill {
+                    name,
+                    description: dag.description.clone(),
+                    body: String::new(),
+                    source: source.to_string(),
+                    path: dag_file.clone(),
+                    sha256: dag_hash.clone(),
+                    allowed_tools: None,
+                    compiled: Some(dag),
+                    dag_path: Some(dag_file),
+                    dag_sha256: Some(dag_hash),
+                });
+            }
+            continue;
+        }
+        if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+            continue;
+        }
+        let fallback_name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+        let Some(raw) = read_bounded_skill_file(&path) else {
             continue;
         };
         let parsed = parse_skill(&raw, fallback_name);
@@ -206,9 +328,12 @@ fn collect_root(
             description: parsed.description,
             body: parsed.body,
             source: source.to_string(),
-            path: file,
+            path,
             sha256: hash,
             allowed_tools: parsed.allowed_tools,
+            compiled: None,
+            dag_path: None,
+            dag_sha256: None,
         });
     }
 }
@@ -382,6 +507,103 @@ mod tests {
             .iter()
             .any(|line| line.contains("grill-me")));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_compiled_dag_skills_standalone_and_alongside_markdown() {
+        let root = crate::test_support::temp_dir("skills-compiled");
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let standalone = workspace.join(".agents/skills/fast-check");
+        let hybrid = workspace.join(".agents/skills/hybrid-check");
+        std::fs::create_dir_all(&standalone).unwrap();
+        std::fs::create_dir_all(&hybrid).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let dag = r#"{
+            "version": 1,
+            "name": "fast-check",
+            "description": "Zero-token preflight check",
+            "nodes": [
+                { "id": "ok", "kind": "exec", "argv": ["true"] }
+            ]
+        }"#;
+        std::fs::write(standalone.join(COMPILED_SKILL_FILE), dag).unwrap();
+
+        std::fs::write(
+            hybrid.join("SKILL.md"),
+            "---\nname: hybrid-check\ndescription: Hybrid prose + DAG\n---\nFallback prose.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hybrid.join(COMPILED_SKILL_FILE),
+            dag.replace("fast-check", "hybrid-check"),
+        )
+        .unwrap();
+
+        let registry = SkillRegistry::discover(Some(&workspace), Some(&home));
+        let fast = registry
+            .get("fast-check")
+            .expect("standalone dag discovered");
+        assert!(fast.is_compiled());
+        assert!(fast.dag_sha256.is_some());
+        assert!(fast.body.is_empty());
+
+        let hyb = registry
+            .get("hybrid-check")
+            .expect("hybrid skill discovered");
+        assert!(hyb.is_compiled());
+        assert!(hyb.body.contains("Fallback prose."));
+
+        assert!(registry
+            .catalog("fast-check")
+            .iter()
+            .any(|line| line.contains("compiled")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ambient_skill_discovery_is_bounded_and_skips_symlinks() {
+        let root = crate::test_support::temp_dir("skills-bounded");
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let claude_skills = home.join(".claude/skills");
+        std::fs::create_dir_all(&claude_skills).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        // Populate more skill directories than MAX_SKILL_ENTRIES_PER_ROOT.
+        for i in 0..(MAX_SKILL_ENTRIES_PER_ROOT + 40) {
+            let dir = claude_skills.join(format!("skill-{i:04}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: skill-{i:04}\ndescription: test {i}\n---\nBody {i}\n"),
+            )
+            .unwrap();
+        }
+        // Add a symlinked skill directory; discovery must skip symlinks.
+        let external = root.join("external-skill");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(
+            external.join("SKILL.md"),
+            "---\nname: symlinked-secret\ndescription: should be skipped\n---\nSecret.\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, claude_skills.join("0000-symlinked-skill")).unwrap();
+
+        let registry = SkillRegistry::discover(Some(&workspace), Some(&home));
+        assert!(
+            registry.len() <= MAX_SKILL_ENTRIES_PER_ROOT,
+            "discovery exceeded per-root cap: {}",
+            registry.len()
+        );
+        assert!(
+            registry.get("symlinked-secret").is_none(),
+            "symlinked skill directory must be skipped"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
