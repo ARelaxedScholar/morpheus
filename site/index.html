@@ -14,7 +14,7 @@
     </title>
     <meta
       name="description"
-      content="One fast native Rust terminal UI (~11 MB, zero Electron, local-first) absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, with built-in 4-tool loop, cross-harness MCP/skills, and terminal Git safety."
+      content="One fast native Rust terminal UI (~16 MB, 8.3 MiB idle RSS, zero Electron, local-first) absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, with built-in 4-tool loop, cross-harness MCP/skills, and terminal Git safety."
     />
     <link rel="canonical" href="https://getmorpheus.dev/" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -31,7 +31,19 @@
       content="Fast single-binary Rust TUI and scriptable CLI absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix. Zero Electron, local-first, built-in /diff, /undo, /worktree, /mcp, and /skills."
     />
     <meta property="og:url" content="https://getmorpheus.dev/" />
+    <meta
+      property="og:image"
+      content="https://getmorpheus.dev/morpheus-demo-poster.png"
+    />
+    <meta
+      property="og:image:alt"
+      content="Morpheus Rust terminal control plane running Claude Code, Codex, OpenCode, and built-in agent"
+    />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:image"
+      content="https://getmorpheus.dev/morpheus-demo-poster.png"
+    />
     <meta
       name="twitter:title"
       content="Morpheus | Terminal-First Control Plane for Every Coding Harness"
@@ -227,11 +239,11 @@
             <div class="hero-meta-row">
               <span class="meta-pill">
                 <i aria-hidden="true"></i>
-                0.2 beta &middot; Rust TUI &middot; ~11 MB
+                0.2 beta &middot; Rust TUI &middot; ~16 MB
               </span>
               <span class="meta-spec"
-                >0 Electron &middot; Local-first &middot; live vendor matrix in
-                progress</span
+                >0 Electron &middot; 8.3 MiB idle RSS &middot; 27 ms TUI
+                frame</span
               >
             </div>
 
@@ -347,9 +359,10 @@
             </h2>
             <p class="sec-lead">
               Built for engineers who live in <code>tmux</code>, Neovim, SSH,
-              and NixOS. One ~11 MB binary boots in ~3.6 ms with zero Electron
-              and zero daemon bloat, absorbing Claude Code, Codex, Antigravity,
-              Pi, OpenCode, and Reasonix alongside a standalone 4-tool loop.
+              and NixOS. One ~16 MB binary opens its first interactive frame in
+              27 ms at ~8.3 MiB idle RSS with zero Electron and zero daemon
+              bloat, absorbing Claude Code, Codex, Antigravity, Pi, OpenCode,
+              and Reasonix alongside a standalone 4-tool loop.
             </p>
           </div>
 

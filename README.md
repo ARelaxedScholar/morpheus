@@ -1,8 +1,9 @@
 <p align="center">
-  <img src="docs/assets/morpheus-pentachoron.gif" alt="Morpheus 4D Pentachoron" width="520" />
+  <img src="docs/assets/morpheus-pentachoron.gif" alt="Morpheus 4D Pentachoron" width="480" />
 </p>
 
 <p align="center">
+  <a href="https://getmorpheus.dev"><img src="https://img.shields.io/badge/Website-getmorpheus.dev-e7f63b?style=flat&labelColor=111111" alt="Website" /></a>
   <a href="https://github.com/ARelaxedScholar/morpheus/actions/workflows/ci.yml"><img src="https://github.com/ARelaxedScholar/morpheus/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="flake.nix"><img src="https://img.shields.io/badge/NixOS-Flake-7aa2f7?style=flat&logo=nixos" alt="NixOS Flake" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a78bfa?style=flat" alt="MIT License" /></a>
@@ -10,32 +11,77 @@
 
 # Morpheus
 
-**The terminal-first control plane for every coding harness.**
+**One fast Rust terminal control plane for every coding harness. Zero Electron.**
 
-**The Pareto-optimal agent harness.** It absorbs every harness it wraps, so it is never worse than the best of them — and it adds the control plane they lack. This is the invariant we build against, not a claim that every gap is closed today.
+Morpheus absorbs your existing local setup (Claude Code, Codex, OpenCode, Pi, Reasonix, and Antigravity `agy`) into a single native Rust binary (~16 MB stripped, 27 ms first TUI frame, ~8.3 MiB idle RSS, 0 idle child processes) that runs anywhere you have a shell: local terminal, `tmux`, Neovim `:terminal`, SSH, and NixOS.
 
-One fast native Rust binary (~14 MB stripped, ~6 MB tarball, ~3 ms CLI startup, zero Electron, local-first) that runs anywhere you have a shell (local terminal, `tmux`, Neovim `:terminal`, SSH, NixOS):
+- **Switch harnesses & models mid-conversation (`Ctrl+P`):** hotswap between Claude Code, Codex, OpenCode, Pi, Antigravity, Reasonix, or the built-in loop without losing context.
+- **Absorb what you already configured:** auto-discovers local model catalogs, foreign conversation sessions (`/resume`), PTY login/logout (`/auth`), Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and workspace rules (`/rules`).
+- **Standalone built-in agent included:** lean 4-tool loop (`read`, `write`, `edit`, `bash`), BYOK providers, mid-stream steering (`/steer`), and `/freehand` bash-only mode with zero external installs required.
+- **Terminal-native Git safety:** automatic per-turn checkpoints under `refs/morpheus/checkpoints/*` (never touches `HEAD`, `.git/index`, or `git stash`), reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
+- **Verus-checked policy kernel:** `morpheus-core` (~1.6k LOC, zero `assume`/`admit`/`unsafe`) is formally verified in CI for permission monotonicity, loop termination, and verified-only memory promotion.
 
-1. **A unified terminal pane that absorbs your existing setup**: models, sessions, auth, skills, MCP servers, and project rules across Claude Code, Codex, OpenCode, Pi, Reasonix, and Antigravity (`agy`).
-2. **A standalone built-in coding agent** with a lean 4-tool loop (`read`, `write`, `edit`, `bash`), BYOK providers, and an optional `/freehand` bash-only mode with zero external installs required.
+### Install in one line
 
-Switch models and harnesses mid-conversation with `Ctrl+P`, resume conversations from any harness with `/resume`, inspect and roll back agent edits with `/diff`, `/undo`, and `/worktree`, and script multi-agent roles from bash with `--json`.
+```sh
+curl -fsSL https://getmorpheus.sh | sh
+```
 
-> **0.2.0 beta.** The deterministic fixture suite is green, including the new
-> `/bug` and `/git_issue` reporting path, but live vendor-harness/provider
-> verification and the material open items in
-> [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) are still in progress. Treat
-> this release as a beta for experienced terminal users, not as a claim that
-> every wrapped harness/provider has been live-verified. See
-> [CHANGELOG.md](CHANGELOG.md).
+Or via Nix / Cargo:
+
+```sh
+nix run github:ARelaxedScholar/morpheus          # try without installing
+nix profile install github:ARelaxedScholar/morpheus
+cargo install --git https://github.com/ARelaxedScholar/morpheus morpheus-cli
+```
+
+Then run `morpheus` in any repo. Live demo & interactive walkthrough at **[getmorpheus.dev](https://getmorpheus.dev)**.
+
+<p align="center">
+  <a href="https://getmorpheus.dev/#pane">
+    <img src="site/morpheus-demo-poster.png" alt="Morpheus terminal control plane preview (watch demo at getmorpheus.dev)" width="780" />
+  </a>
+</p>
+
+> **Status (`0.2.0 beta`):** The deterministic fixture suite, Verus policy kernel, and `/bug` / `/git_issue` diagnostics are green. Live vendor-harness/provider verification and remaining open items are tracked in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) and [CHANGELOG.md](CHANGELOG.md).
+
+---
+
+## Why Morpheus vs. Electron ADEs or Single-Vendor CLIs?
+
+Desktop Agent Development Environments (like Orca or Conductor) are great if you want an Electron GUI with embedded browser tabs. Morpheus is built for engineers who live in the terminal and refuse Electron overhead:
+
+| Capability | Morpheus | Electron ADEs (e.g. Orca) | Single-vendor CLI (Claude Code, Codex, etc.) |
+|---|---|---|---|
+| **Runtime & footprint** | Single Rust binary (~16 MB), ~8.3 MiB idle RSS, 0 daemons | Electron + Node/Chromium desktop app | Node/Python/Go per vendor |
+| **SSH / `tmux` / Neovim `:terminal`** | Native (OSC 52, `Ctrl+Z`/`fg`, inline `!<cmd>`) | Desktop GUI required (remote via companion/SSH bridge) | Native, one vendor at a time |
+| **Mid-conversation harness swap** | `Ctrl+P` / `/swap` (13 ms sealed handoff) | Separate agent pods per worktree | Locked to one vendor |
+| **Absorbs foreign sessions, MCP & skills** | Unified `/resume`, `/mcp`, `/skills`, `/rules` | Per-pod CLI configs | Own ecosystem only |
+| **Git undo without touching `HEAD`/stash** | Per-turn `refs/morpheus/checkpoints/*` + `/undo` | Worktree/branch isolation | Varies / manual |
+| **Scriptable UNIX primitive** | Every core command supports `--json` headlessly | GUI-first | Varies |
+| **Formal policy kernel** | Verus-verified `morpheus-core` (0 `assume`/`unsafe`) | None | None |
+
+### Measured performance ([docs/PERFORMANCE.md](docs/PERFORMANCE.md))
+
+Measured on Linux x86-64 release builds with isolated `HOME` fixtures (full reproduction steps in [docs/PERFORMANCE.md](docs/PERFORMANCE.md)):
+
+| Metric | Measured | Budget |
+|---|---:|---:|
+| First interactive TUI frame | **27 ms** | < 1,500 ms |
+| Typed text visible | **4 ms** | < 250 ms |
+| Idle RSS (0 idle child processes) | **8.3 MiB** | < 150 MiB |
+| One-shot `morpheus status` (warm p50) | **14 ms** | < 1,000 ms |
+| `/swap` to sealed handoff packet | **13 ms** | |
+| Search 10,001 sessions (behind 10k sidechains) | **20 ms** | < 500 ms |
+| Search 10,001 sessions + 128 MiB streaming scan | **220 ms** (10.5 MiB RSS) | < 3,000 ms |
 
 ---
 
 ## Why Terminal-First?
 
-GUI control planes are great when you want a desktop or mobile inbox. Morpheus is built for engineers who live in the terminal and want none of the Electron overhead:
+Morpheus is built around a Pareto-optimal invariant: absorb every harness it wraps so it is never worse than the best of them, while adding the control plane they lack:
 
-- **Instant and tiny:** single Rust binary (~14 MB stripped, ~6 MB tarball), lazy transcript rendering, bounded memory, zero Node/Chromium daemon. Runs over SSH and inside `tmux` with OSC 52 clipboard passthrough, `Ctrl+Z`/`fg`, and inline `!<cmd>` streaming shell.
+- **Instant and tiny:** single Rust binary (~16 MB stripped), lazy transcript rendering, bounded memory, zero Node/Chromium daemon. Runs over SSH and inside `tmux` with OSC 52 clipboard passthrough, `Ctrl+Z`/`fg`, and inline `!<cmd>` streaming shell.
 - **Absorbs everything you already configured:** open Morpheus in a repo and it immediately picks up your local harness model catalogs, foreign conversation sessions (`/resume`), PTY login/logout (`/auth`), Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and workspace instruction files (`/rules`).
 - **Git safety without leaving the terminal:** automatic per-turn lightweight Git checkpoints (stored under `refs/morpheus/checkpoints/*` without touching `HEAD`, `.git/index`, or `git stash`), reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
 - **No downside with `/naked`:** if Morpheus's default context shaping or policy layer ever gets in the way, run `/naked on` to attach straight to native harness sessions and pass full verbatim history on hotswaps.
