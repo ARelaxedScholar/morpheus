@@ -7,18 +7,27 @@
 
 mod clipboard;
 mod emblem;
+mod gitview;
+mod herdr;
 mod layout;
 mod markdown;
+mod mermaid;
 mod selection;
 #[cfg(test)]
 mod tests;
+mod voice_ui;
 mod wrap;
 
 use self::clipboard::*;
 use self::emblem::*;
+use self::gitview::{draw_gitview_modal, resolve_editor_command, GitViewAction, GitViewModal};
+use self::herdr::{HerdrAgentState, HerdrReporter};
 use self::layout::*;
 use self::markdown::Markdown;
 use self::selection::*;
+use self::voice_ui::{
+    draw_stash_modal, draw_voice_overlay, StashModal, VoiceCommit, VoiceOverlay, VoicePhase,
+};
 
 use crate::commands::{self, CliError};
 use crate::plan_turn::{
@@ -135,6 +144,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/git_issue", "<description>  same review pane; title uses the [issue] prefix"),
     ("/name", "<name>  rename the current session tab"),
     ("/settings", "interactive TUI settings editor"),
+    ("/voice", "open the 4D Pentachoron voice overlay (Ctrl+Space)"),
+    ("/stash", "[<prompt>]  open durable stash drawer or stash a prompt for later"),
     ("/mouse", "[on|off]  toggle terminal mouse capture (on by default; off = native text select/copy)"),
     ("/permission", "[reject|ask|allow]  tool & plan authority posture (allow = YOLO auto-approve)"),
     ("/yolo", "[on|off]  toggle YOLO mode (auto-approve tools and orchestrator plans)"),
@@ -144,6 +155,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/rules", "show absorbed project instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, ...)"),
     ("/mcp", "[list|tools|show|add|remove|import|enable|disable|reload]  MCP servers from every harness"),
     ("/diff", "[staged|stat|turn [n]|checkpoint [id]|<ref>]  colorized git diff in-pane"),
+    ("/gitview", "open interactive Git review drawer: stage, commit, log, $EDITOR (Alt+G)"),
     ("/undo", "[list|<id|n>]  restore working tree to a per-turn git checkpoint (pairs the transcript when it can)"),
     ("/rewind", "[list|<id|n>]  atomic: restore files AND drop that turn onward (refuses if unpaired)"),
     ("/worktree", "[list|new <name> [base]|switch <name|main>|remove <name> [--force]]  isolated git worktree tabs"),
@@ -1766,7 +1778,10 @@ impl TerminalGuard {
         if enhanced_keys {
             let _ = execute!(
                 stdout,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                )
             );
         }
         TERMINAL_ENHANCED_KEYS.store(enhanced_keys, Ordering::SeqCst);
@@ -4309,6 +4324,9 @@ struct TuiState {
     resume_picker: Option<ResumePicker>,
     tree_modal: Option<TreeModal>,
     settings_modal: Option<SettingsModal>,
+    voice_overlay: Option<VoiceOverlay>,
+    stash_modal: Option<StashModal>,
+    gitview_modal: Option<GitViewModal>,
     approval_modal: Option<ApprovalModal>,
     auth_modal: Option<AuthModal>,
     team_modal: Option<TeamModal>,
@@ -4320,6 +4338,8 @@ struct TuiState {
     pending_foreground: Option<PendingForegroundAction>,
     /// `/team edit` target: suspend, run $EDITOR, reload on return.
     pending_team_edit: Option<PathBuf>,
+    /// `Alt+G` GitView `Enter` target: suspend, open `$EDITOR +<line>`, refresh on return.
+    pending_gitview_edit: Option<(PathBuf, usize)>,
     /// A validated plan waiting for the operator's decision.
     pending_plan: Option<PendingPlan>,
     /// Durable plan run currently executing, when persistence is available.
@@ -4738,6 +4758,9 @@ impl TuiState {
             resume_picker: None,
             tree_modal: None,
             settings_modal: None,
+            voice_overlay: None,
+            stash_modal: None,
+            gitview_modal: None,
             approval_modal: None,
             auth_modal: None,
             team_modal: None,
@@ -4747,6 +4770,7 @@ impl TuiState {
             branches: Vec::new(),
             pending_foreground: None,
             pending_team_edit: None,
+            pending_gitview_edit: None,
             pending_plan: None,
             plan_run_id: None,
             plan_pane: None,
@@ -6239,6 +6263,14 @@ impl TuiState {
                 self.show_keybindings();
                 true
             }
+            "app.voice" => {
+                self.voice_overlay = Some(VoiceOverlay::open(&self.dir));
+                true
+            }
+            "app.stash" => {
+                self.stash_modal = Some(StashModal::open(&self.dir));
+                true
+            }
             other => {
                 self.push_system(
                     "keybinding",
@@ -7664,6 +7696,17 @@ impl TuiState {
         reopen_auth_modal: bool,
     ) {
         let command_label = format!("{program} {}", args.join(" "));
+        #[cfg(test)]
+        if TEST_LOGOUT_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            // Mock logout/login hook installed by unit tests: never spawn real
+            // vendor CLIs (`opencode`, `agy`, etc.) during `cargo test`.
+            let _ = (title, banner, command_label, reopen_auth_modal, harness);
+            return;
+        }
         match crate::pty_login::PtyLoginSession::spawn(&program, &args, &self.dir, 12, 76) {
             Ok(session) => {
                 let mut modal = self
@@ -7741,11 +7784,11 @@ impl TuiState {
         if ok {
             self.bump_auth_epoch(&login.harness);
             self.auth_hub.mark_bumped_for_probe(&login.harness);
-        }
-        if canonical_auth_harness(&login.harness) == canonical_auth_harness(&self.harness) {
-            self.ensure_handoff_before_respawn(&login.harness, &login.harness);
-            self.reset_cli_session();
-            self.reset_warm_acp();
+            if canonical_auth_harness(&login.harness) == canonical_auth_harness(&self.harness) {
+                self.ensure_handoff_before_respawn(&login.harness, &login.harness);
+                self.reset_cli_session();
+                self.reset_warm_acp();
+            }
         }
         self.model_catalog.refresh();
         self.auth_hub.startup_notified = false;
@@ -7799,6 +7842,32 @@ impl TuiState {
                 self.push_system("logout", msg, SystemTone::Warning);
             }
             return;
+        }
+
+        // For agy account switches (`follow_up_login == true`), launch
+        // `agy acp --login` directly without signing out or bumping the shared
+        // auth epoch up front. If the user cancels login with Esc, existing
+        // warm account-A sessions in other panes remain authenticated and the
+        // auth epoch stays untouched; on exit 0, `poll_active_auth_login` bumps
+        // the epoch and rotates warm sessions atomically.
+        if harness == "agy" && follow_up_login {
+            if let Some((program, args)) = login_command_for_harness("agy", None) {
+                let banner = format!(
+                    "signing into {} (`{} {}`) — press Esc to cancel and keep current session",
+                    theme::harness_display("agy"),
+                    program,
+                    args.join(" ")
+                );
+                self.start_in_modal_login(
+                    "agy",
+                    "switch account · agy".to_string(),
+                    banner,
+                    program,
+                    args,
+                    reopen_modal,
+                );
+                return;
+            }
         }
 
         // Bump the shared per-harness auth epoch and drop any warm ACP / CLI
@@ -9922,6 +9991,46 @@ impl TuiState {
             }
             "settings" | "config" => {
                 self.settings_modal = Some(SettingsModal { selected: 0 });
+            }
+            "voice" => {
+                self.voice_overlay = Some(VoiceOverlay::open(&self.dir));
+            }
+            "gitview" | "git" => {
+                self.gitview_modal = Some(GitViewModal::open(&self.dir));
+            }
+            "stash" => {
+                let text = rest.join(" ").trim().to_string();
+                if text.is_empty() {
+                    self.stash_modal = Some(StashModal::open(&self.dir));
+                } else if let Ok(store) = morpheus_runtime::StashStore::open_default() {
+                    let lexicon = morpheus_runtime::RepoLexicon::build(&self.dir, &[]);
+                    let intent = morpheus_runtime::snap_and_parse_intent(&text, &lexicon);
+                    let draft = morpheus_runtime::StashDraft {
+                        source: morpheus_runtime::StashSource::TuiKey,
+                        target_repo: self.dir.clone(),
+                        target_mode: intent
+                            .target_mode_override
+                            .unwrap_or(morpheus_runtime::StashTargetMode::CurrentSession),
+                        target_worktree: intent.worktree_name,
+                        target_harness: intent.harness_override,
+                        spawn_headless: false,
+                        raw_text: intent.raw_text,
+                        cleaned_text: intent.cleaned_text,
+                        actions: intent.actions,
+                    };
+                    match store.enqueue(draft) {
+                        Ok(item) => {
+                            self.role_toast = Some(format!(
+                                "stashed {} ({})",
+                                &item.id[..item.id.len().min(8)],
+                                item.target_mode.encode()
+                            ));
+                        }
+                        Err(err) => {
+                            self.push_system("stash", err.to_string(), SystemTone::Error);
+                        }
+                    }
+                }
             }
             "keybindings" | "keys" => {
                 if matches!(rest.first().copied(), Some("reload")) {
@@ -14798,6 +14907,21 @@ pub fn run(
     // Account for POSIX `poll(2)` integer-millisecond truncation so a 16.667ms
     // target waking at 16.0-16.3ms fires cleanly instead of sleeping another 1-2ms.
     const POLL_JITTER_ALLOWANCE: Duration = Duration::from_micros(750);
+    let mut was_busy_since: Option<Instant> = None;
+    let mut was_blocked = false;
+    let startup_cwd = std::env::current_dir().ok();
+    let mut herdr_reporter = HerdrReporter::from_env();
+    if let Some(reporter) = herdr_reporter.as_mut() {
+        reporter.sync(
+            HerdrAgentState::Idle,
+            &state.dir,
+            startup_cwd.as_deref(),
+            &state.tab,
+            app.permission,
+            app.tui_theme_name.as_deref(),
+            None,
+        );
+    }
 
     while !state.should_quit {
         if state.mouse_capture != active_mouse_capture {
@@ -14913,6 +15037,32 @@ pub fn run(
                     "no editor found: set $VISUAL or $EDITOR",
                     SystemTone::Warning,
                 );
+            }
+            dirty = true;
+        }
+
+        if let Some((path, line)) = state.pending_gitview_edit.take() {
+            let (program, args) = resolve_editor_command(&path, line);
+            let banner = format!(
+                "editing {}:{} · quit editor to return to Git Review",
+                path.display(),
+                line
+            );
+            if let Ok((message, ok)) = run_foreground_command(
+                &mut terminal,
+                &program,
+                &args,
+                &state.dir,
+                enhanced_keys,
+                active_mouse_capture,
+                Some(&banner),
+            ) {
+                if let Some(modal) = state.gitview_modal.as_mut() {
+                    modal.refresh();
+                    if !ok {
+                        modal.status_toast = Some((message, true));
+                    }
+                }
             }
             dirty = true;
         }
@@ -15039,6 +15189,62 @@ pub fn run(
         let auth_busy = state.auth_modal.as_ref().is_some_and(|m| {
             m.busy_label.is_some() || m.active_login.is_some() || state.auth_hub.probing
         });
+        if let Some(overlay) = state.voice_overlay.as_mut() {
+            let (changed, auto_commit) = overlay.poll();
+            if changed {
+                dirty = true;
+            }
+            if let Some(commit) = auto_commit {
+                commit_voice_overlay(&mut state, commit);
+                dirty = true;
+            }
+        }
+        let now_blocked = state.approval_modal.is_some() || state.pending_plan.is_some();
+        if now_blocked && !was_blocked {
+            let body = if state.approval_modal.is_some() {
+                "Approval required"
+            } else {
+                "Plan ready for review"
+            };
+            emit_terminal_notification("Morpheus · blocked", body);
+        }
+        was_blocked = now_blocked;
+
+        let now_busy = state.is_busy();
+        if now_busy && was_busy_since.is_none() {
+            was_busy_since = Some(Instant::now());
+        } else if !now_busy {
+            if let Some(t0) = was_busy_since.take() {
+                if t0.elapsed() >= Duration::from_secs(8) {
+                    emit_terminal_notification("Morpheus · done", "Agent turn finished");
+                }
+            }
+        }
+        if let Some(reporter) = herdr_reporter.as_mut() {
+            let (herdr_state, herdr_msg) = if now_blocked {
+                let msg = if state.approval_modal.is_some() {
+                    "Approval required"
+                } else {
+                    "Plan ready for review"
+                };
+                (HerdrAgentState::Blocked, Some(msg))
+            } else if now_busy {
+                (HerdrAgentState::Working, None)
+            } else {
+                (HerdrAgentState::Idle, None)
+            };
+            reporter.sync(
+                herdr_state,
+                &state.dir,
+                startup_cwd.as_deref(),
+                &state.tab,
+                app.permission,
+                app.tui_theme_name.as_deref(),
+                herdr_msg,
+            );
+        }
+
+        let voice_anim = state.voice_overlay.is_some();
         let welcome_anim = state.entries.is_empty() && !state.is_busy();
         let busy_anim =
             state.is_busy() || (picker_open && state.session_index.scanning) || auth_busy;
@@ -15047,7 +15253,7 @@ pub fn run(
         // frame*. `draw_transcript` refreshes `emblem_visible` after every
         // scroll/layout change, and an off-screen emblem costs neither a
         // projection nor a tick.
-        let emblem_anim = !welcome_anim && state.emblem_visible;
+        let emblem_anim = (!welcome_anim && state.emblem_visible) || voice_anim;
         let mut anim_interval = None;
         let now = Instant::now();
         if welcome_anim || busy_anim || emblem_anim {
@@ -15145,6 +15351,13 @@ pub fn run(
                         handle_key(&mut state, key);
                         dirty = true;
                     }
+                    Event::Key(key)
+                        if key.kind == KeyEventKind::Release && state.voice_overlay.is_some() =>
+                    {
+                        if handle_voice_overlay_release(&mut state, key) {
+                            dirty = true;
+                        }
+                    }
                     Event::Paste(text) => {
                         if let Some(modal) = state.auth_modal.as_mut() {
                             if let Some(login) = modal.active_login.as_mut() {
@@ -15200,6 +15413,9 @@ pub fn run(
     state.checkpoint_inflight_turn();
     flush_transcript_writes();
     flush_persist_queue();
+    if let Some(reporter) = herdr_reporter.as_mut() {
+        reporter.release();
+    }
     Ok(0)
 }
 
@@ -16463,6 +16679,26 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         handle_tree_key(state, key);
         return;
     }
+    if state.voice_overlay.is_some() {
+        handle_voice_overlay_key(state, key);
+        return;
+    }
+    if state.stash_modal.is_some() {
+        handle_stash_modal_key(state, key);
+        return;
+    }
+    if let Some(modal) = state.gitview_modal.as_mut() {
+        match modal.handle_key(key) {
+            GitViewAction::None => {}
+            GitViewAction::Close => {
+                state.gitview_modal = None;
+            }
+            GitViewAction::OpenInEditor { path, line } => {
+                state.pending_gitview_edit = Some((path, line));
+            }
+        }
+        return;
+    }
     if state.settings_modal.is_some() {
         handle_settings_key(state, key);
         return;
@@ -16484,6 +16720,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
 
     if ctrl {
         match key.code {
+            KeyCode::Char(' ') => {
+                state.voice_overlay = Some(VoiceOverlay::open(&state.dir));
+                return;
+            }
             KeyCode::Char('c') | KeyCode::Char('d') => {
                 if state.is_busy() && key.code == KeyCode::Char('c') {
                     state.queued_prompts.clear();
@@ -16624,6 +16864,20 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
             }
             KeyCode::Char('t') | KeyCode::Char('T') => {
                 state.open_team_modal();
+                return;
+            }
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                state.gitview_modal = Some(GitViewModal::open(&state.dir));
+                return;
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') if state.is_busy() => {
+                if let Some(next) = state.take_outbound() {
+                    state.steer_prompt(next.display, next.text, next.images);
+                } else {
+                    state.role_toast = Some(
+                        "type a nudge first, then press Alt+S to steer mid-turn".into(),
+                    );
+                }
                 return;
             }
             _ => {}
@@ -16792,7 +17046,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         draw_transcript(frame, chunks[0], state, &p);
     }
     if let (Some(sel), Some(rect)) = (&state.text_selection, state.transcript_rect) {
-        sel.highlight(frame.buffer_mut(), rect, state.scroll, p.accent, p.bg);
+        sel.highlight(frame.buffer_mut(), rect, state.scroll, p.selection_bg());
     }
 
     if !slash_matches.is_empty() {
@@ -16869,6 +17123,9 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         || state.resume_picker.is_some()
         || state.tree_modal.is_some()
         || state.settings_modal.is_some()
+        || state.voice_overlay.is_some()
+        || state.stash_modal.is_some()
+        || state.gitview_modal.is_some()
         || state.plan_pane.is_some()
         || state.report_pane.is_some()
         || state.agents_pane.open;
@@ -16940,11 +17197,318 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         state.hit_map.modal_rect = hit.modal_rect;
         state.hit_map.modal_list_area = hit.modal_list_area;
         state.hit_map.modal_scroll_offset = hit.modal_scroll_offset;
+    } else if let Some(overlay) = &state.voice_overlay {
+        let elapsed_secs = state.started_at.elapsed().as_secs_f64();
+        draw_voice_overlay(frame, area, overlay, elapsed_secs, &p);
+    } else if let Some(stash) = &state.stash_modal {
+        draw_stash_modal(frame, area, stash, &p);
+    } else if let Some(gitview) = &state.gitview_modal {
+        draw_gitview_modal(frame, area, gitview, &p);
     } else if let Some(settings) = &state.settings_modal {
         let mut hit = UiHitMap::default();
         draw_settings_modal(frame, area, settings, state, &p, &mut hit);
         state.hit_map.modal_rect = hit.modal_rect;
         state.hit_map.modal_list_area = hit.modal_list_area;
+    }
+}
+
+fn commit_voice_overlay(state: &mut TuiState, commit: VoiceCommit) {
+    let Some(overlay) = state.voice_overlay.take() else {
+        return;
+    };
+    let Some(intent) = overlay.intent.clone() else {
+        return;
+    };
+    let same_repo = std::fs::canonicalize(overlay.target_repo())
+        .unwrap_or_else(|_| overlay.target_repo().to_path_buf())
+        == std::fs::canonicalize(&state.dir).unwrap_or_else(|_| state.dir.clone());
+
+    match commit {
+        VoiceCommit::EditInComposer => {
+            state.input = intent.cleaned_text;
+            state.cursor = state.input.len();
+        }
+        VoiceCommit::Stash => {
+            if let Some(draft) = overlay.build_stash_draft() {
+                match morpheus_runtime::StashStore::open_default() {
+                    Ok(store) => {
+                        let spawn = draft.spawn_headless;
+                        let repo = draft.target_repo.clone();
+                        match store.enqueue(draft) {
+                            Ok(item) => {
+                                if spawn {
+                                    crate::remote::spawn_headless_stash_item(item.id.clone(), repo);
+                                }
+                                let repo_label = item
+                                    .target_repo
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("repo");
+                                state.role_toast = Some(format!(
+                                    "stashed {} -> {repo_label} ({})",
+                                    &item.id[..item.id.len().min(8)],
+                                    item.target_mode.encode()
+                                ));
+                            }
+                            Err(err) => {
+                                state.push_system("stash", err.to_string(), SystemTone::Error);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        state.push_system("stash", err.to_string(), SystemTone::Error);
+                    }
+                }
+            }
+        }
+        VoiceCommit::SendNow => {
+            if !same_repo || overlay.new_worktree || overlay.spawn_headless {
+                // Cross-repo or new-worktree sends go cleanly through the durable stash.
+                if let Some(mut draft) = overlay.build_stash_draft() {
+                    draft.spawn_headless = true;
+                    let repo = draft.target_repo.clone();
+                    match morpheus_runtime::StashStore::open_default() {
+                        Ok(store) => match store.enqueue(draft) {
+                            Ok(item) => {
+                                crate::remote::spawn_headless_stash_item(item.id.clone(), repo);
+                                state.role_toast = Some(format!(
+                                    "dispatched {} headlessly",
+                                    &item.id[..item.id.len().min(8)]
+                                ));
+                            }
+                            Err(err) => {
+                                state.push_system("stash", err.to_string(), SystemTone::Error);
+                            }
+                        },
+                        Err(err) => {
+                            state.push_system("stash", err.to_string(), SystemTone::Error);
+                        }
+                    }
+                }
+                return;
+            }
+            if let Some(harness) = intent.harness_override {
+                state.input = format!("/swap {harness}");
+                state.cursor = state.input.len();
+                state.submit();
+            }
+            state.input = intent.cleaned_text;
+            state.cursor = state.input.len();
+            state.submit();
+        }
+    }
+}
+
+/// Emit a terminal-native OSC 9 notification (Kitty, Ghostty, iTerm2, WezTerm,
+/// tmux passthrough) with zero daemon and zero cost. Suppressed when
+/// `MORPHEUS_NO_NOTIFY=1`.
+fn emit_terminal_notification(title: &str, body: &str) {
+    if std::env::var("MORPHEUS_NO_NOTIFY").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return;
+    }
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_control() && *c != ';')
+            .take(120)
+            .collect()
+    };
+    let msg = format!("{}: {}", clean(title), clean(body));
+    use std::io::Write;
+    let mut out = io::stdout();
+    let _ = write!(out, "\x1b]9;{msg}\x07");
+    let _ = out.flush();
+}
+
+fn handle_voice_overlay_release(state: &mut TuiState, key: KeyEvent) -> bool {
+    let Some(overlay) = state.voice_overlay.as_mut() else {
+        return false;
+    };
+    if overlay.phase != VoicePhase::Listening {
+        return false;
+    }
+    // Dual push-to-talk / tap-to-talk: releasing Space after holding >= 400 ms
+    // finishes capture automatically, while a quick tap (< 400 ms) stays open
+    // in hands-free toggle mode until Space / Enter / Tab.
+    if matches!(key.code, KeyCode::Char(' '))
+        && overlay.started_at.elapsed() >= Duration::from_millis(400)
+    {
+        overlay.finish_capture(None, Vec::new());
+        return true;
+    }
+    false
+}
+
+fn handle_voice_overlay_key(state: &mut TuiState, key: KeyEvent) {
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let phase = match state.voice_overlay.as_ref() {
+        Some(o) => o.phase.clone(),
+        None => return,
+    };
+
+    if matches!(key.code, KeyCode::Esc) || (ctrl && key.code == KeyCode::Char('c')) {
+        state.voice_overlay = None;
+        return;
+    }
+
+    match phase {
+        VoicePhase::Listening => {
+            // Ignore OS key-repeat events while listening so holding Ctrl+Space
+            // for push-to-talk never cuts off capture mid-sentence.
+            if key.kind == KeyEventKind::Repeat {
+                return;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    let commit = if shift {
+                        VoiceCommit::Stash
+                    } else {
+                        VoiceCommit::SendNow
+                    };
+                    if let Some(o) = state.voice_overlay.as_mut() {
+                        o.finish_capture(Some(commit), Vec::new());
+                    }
+                }
+                KeyCode::Char(' ') => {
+                    if let Some(o) = state.voice_overlay.as_mut() {
+                        // On legacy terminals without REPORT_EVENT_TYPES, OS key-repeat
+                        // arrives as Press with Ctrl still held; ignore rapid Ctrl+Space
+                        // repeats within 450 ms of opening.
+                        if ctrl && o.started_at.elapsed() < Duration::from_millis(450) {
+                            return;
+                        }
+                        o.finish_capture(None, Vec::new());
+                    }
+                }
+                KeyCode::Tab => {
+                    if let Some(o) = state.voice_overlay.as_mut() {
+                        o.finish_capture(Some(VoiceCommit::EditInComposer), Vec::new());
+                    }
+                }
+                KeyCode::Left => {
+                    if let Some(o) = state.voice_overlay.as_mut() {
+                        o.cycle_repo(-1);
+                    }
+                }
+                KeyCode::Right => {
+                    if let Some(o) = state.voice_overlay.as_mut() {
+                        o.cycle_repo(1);
+                    }
+                }
+                KeyCode::Char('w') => {
+                    if let Some(o) = state.voice_overlay.as_mut() {
+                        o.new_worktree = !o.new_worktree;
+                    }
+                }
+                KeyCode::Char('s') => {
+                    if let Some(o) = state.voice_overlay.as_mut() {
+                        o.spawn_headless = !o.spawn_headless;
+                    }
+                }
+                _ => {}
+            }
+        }
+        VoicePhase::Transcribing => {}
+        VoicePhase::Review => match key.code {
+            KeyCode::Enter => {
+                let commit = if shift {
+                    VoiceCommit::Stash
+                } else {
+                    VoiceCommit::SendNow
+                };
+                commit_voice_overlay(state, commit);
+            }
+            KeyCode::Tab => {
+                commit_voice_overlay(state, VoiceCommit::EditInComposer);
+            }
+            KeyCode::Left => {
+                if let Some(o) = state.voice_overlay.as_mut() {
+                    o.cycle_repo(-1);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(o) = state.voice_overlay.as_mut() {
+                    o.cycle_repo(1);
+                }
+            }
+            KeyCode::Char('w') => {
+                if let Some(o) = state.voice_overlay.as_mut() {
+                    o.new_worktree = !o.new_worktree;
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(o) = state.voice_overlay.as_mut() {
+                    o.spawn_headless = !o.spawn_headless;
+                }
+            }
+            KeyCode::Char('r') => {
+                state.voice_overlay = Some(VoiceOverlay::open(&state.dir));
+            }
+            _ => {}
+        },
+        VoicePhase::Error(_) => {
+            if key.code == KeyCode::Char('r') {
+                state.voice_overlay = Some(VoiceOverlay::open(&state.dir));
+            }
+        }
+    }
+}
+
+fn handle_stash_modal_key(state: &mut TuiState, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc => {
+            state.stash_modal = None;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(m) = state.stash_modal.as_mut() {
+                m.selected = m.selected.saturating_sub(1);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(m) = state.stash_modal.as_mut() {
+                if m.selected + 1 < m.items.len() {
+                    m.selected += 1;
+                }
+            }
+        }
+        KeyCode::Char('a') => {
+            if let Some(m) = state.stash_modal.as_mut() {
+                m.show_all_repos = !m.show_all_repos;
+                m.reload();
+            }
+        }
+        KeyCode::Char('r') => {
+            if let Some(m) = state.stash_modal.as_mut() {
+                if let Some(id) = m.selected_id().map(str::to_string) {
+                    if let Ok(store) = morpheus_runtime::StashStore::open_default() {
+                        let _ = store.resume(&id);
+                    }
+                    m.reload();
+                }
+            }
+        }
+        KeyCode::Char('p') => {
+            if let Some(m) = state.stash_modal.as_mut() {
+                if let Some(id) = m.selected_id().map(str::to_string) {
+                    if let Ok(store) = morpheus_runtime::StashStore::open_default() {
+                        let _ = store.promote(&id);
+                    }
+                    m.reload();
+                }
+            }
+        }
+        KeyCode::Char('x') | KeyCode::Delete => {
+            if let Some(m) = state.stash_modal.as_mut() {
+                if let Some(id) = m.selected_id().map(str::to_string) {
+                    if let Ok(store) = morpheus_runtime::StashStore::open_default() {
+                        let _ = store.cancel(&id);
+                    }
+                    m.reload();
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -17069,7 +17633,7 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
                     .map(|s| str_display_width(s.content.as_ref()) as u16)
                     .sum::<u16>(),
             );
-            let label = " ⚠ quota 0% ";
+            let label = " ⚠ quota 0% · /swap ";
             let pill_w = str_display_width(label) as u16;
             left.push(Span::styled(
                 label,
@@ -17085,7 +17649,59 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
                 width: pill_w,
                 height: 1,
             });
+        } else if let Some(min_pct) = auth_entry
+            .quota_buckets
+            .iter()
+            .map(|b| b.remaining_pct)
+            .min()
+        {
+            let pill_x = area.x.saturating_add(
+                left.iter()
+                    .map(|s| str_display_width(s.content.as_ref()) as u16)
+                    .sum::<u16>(),
+            );
+            let (label, fg, bg) = if min_pct == 0 {
+                (" ⚠ quota 0% · /swap ".to_string(), p.bg, p.error)
+            } else if min_pct <= 20 {
+                (format!(" ⚠ {min_pct}% "), p.bg, p.warning)
+            } else {
+                (format!(" {min_pct}% "), p.success, p.surface_alt)
+            };
+            let pill_w = str_display_width(&label) as u16;
+            left.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(fg)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left.push(Span::styled(" ", Style::default().bg(p.surface)));
+            state.hit_map.top_bar_auth_pill = Some(Rect {
+                x: pill_x,
+                y: area.y,
+                width: pill_w,
+                height: 1,
+            });
         }
+    }
+    if state.approval_modal.is_some() || state.pending_plan.is_some() {
+        left.push(Span::styled(
+            " ! BLOCKED ",
+            Style::default()
+                .fg(p.bg)
+                .bg(p.error)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+    } else if state.is_busy() {
+        left.push(Span::styled(
+            " ● working ",
+            Style::default()
+                .fg(p.bg)
+                .bg(p.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
     }
     if let Some(lvl) = &state.thinking_level {
         let supported = harness_supports_thinking_in_tui(&state.harness);
@@ -20007,7 +20623,7 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         )
     } else if state.is_busy() {
         Cow::Borrowed(
-            " Ctrl+S / Alt+Enter force-send · Esc cancel · Alt+A agents · Ctrl+O tools · Ctrl+P models · Ctrl+I xray · PgUp/Dn scroll",
+            " Enter: queue · Alt+S: steer · Ctrl+S: force-send · Esc: cancel · Alt+G: git · Alt+A: agents · Ctrl+O: tools",
         )
     } else if active_needs_account_hint {
         Cow::Owned(format!(
@@ -20481,18 +21097,33 @@ fn classify_harness_failure(text: &str, footer_failed: bool) -> Option<HarnessFa
 }
 
 fn compact_tool_args(tool: &str, args: &serde_json::Value) -> String {
-    let key = match tool {
-        "bash" => "command",
-        "read" | "write" | "edit" => "path",
-        "read_handle" => "handle",
-        _ => "",
+    let val = match tool {
+        "load_skill" => {
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let is_run = args.get("run").and_then(|v| v.as_bool()).unwrap_or(false);
+            if is_run {
+                format!("run {name}")
+            } else {
+                format!("read {name}")
+            }
+        }
+        "bash" => args
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| args.to_string()),
+        "read" | "write" | "edit" => args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| args.to_string()),
+        "read_handle" => args
+            .get("handle")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| args.to_string()),
+        _ => args.to_string(),
     };
-    let val = if !key.is_empty() {
-        args.get(key).and_then(|v| v.as_str()).map(str::to_string)
-    } else {
-        None
-    }
-    .unwrap_or_else(|| args.to_string());
     let single = val.replace('\n', " ");
     if single.chars().count() > 64 {
         let mut out: String = single.chars().take(63).collect();
@@ -21076,7 +21707,10 @@ fn suspend_terminal<B: ratatui::backend::Backend>(
     if enhanced_keys {
         let _ = execute!(
             io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            )
         );
     }
     let _ = io::stdout().flush();
@@ -21139,6 +21773,7 @@ fn run_foreground_command<B: ratatui::backend::Backend>(
     let _sigint_guard = SigintIgnoreGuard::install();
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(dir);
+    morpheus_runtime::strip_herdr_env(&mut cmd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -21168,7 +21803,10 @@ fn run_foreground_command<B: ratatui::backend::Backend>(
     if enhanced_keys {
         let _ = execute!(
             io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            )
         );
     }
     let _ = io::stdout().flush();
@@ -21220,7 +21858,28 @@ fn login_command_for_harness(
     }
 }
 
+#[cfg(test)]
+type MockLogoutHook = Box<dyn Fn(&str, Option<&str>, &PathBuf) -> (bool, String) + Send + Sync>;
+
+#[cfg(test)]
+static TEST_LOGOUT_HOOK: std::sync::Mutex<Option<MockLogoutHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn set_mock_logout_hook(hook: Option<MockLogoutHook>) {
+    *TEST_LOGOUT_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
 fn run_background_logout(harness: &str, provider: Option<&str>, dir: &PathBuf) -> (bool, String) {
+    #[cfg(test)]
+    if let Some(hook) = TEST_LOGOUT_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return hook(harness, provider, dir);
+    }
     match harness {
         "agy" => match run_acp_logout("agy", &["acp".to_string()], dir) {
             Ok(()) => (true, "signed out of agy (ACP logout)".into()),

@@ -228,6 +228,16 @@ pub(super) fn render_3d_morpheus_emblem(
     max_height: u16,
     p: &TuiPalette,
 ) -> Vec<Line<'static>> {
+    render_3d_morpheus_emblem_reactive(elapsed_secs, max_width, max_height, p, None)
+}
+
+pub(super) fn render_3d_morpheus_emblem_reactive(
+    elapsed_secs: f64,
+    max_width: u16,
+    max_height: u16,
+    p: &TuiPalette,
+    voice: Option<morpheus_runtime::VoiceDeform>,
+) -> Vec<Line<'static>> {
     // Never grow past the viewport: a narrow terminal must not make the
     // emblem wider than the frame it is drawn into.
     let cols = (max_width.saturating_sub(6) as usize)
@@ -249,20 +259,50 @@ pub(super) fn render_3d_morpheus_emblem(
     let mut layer_near = [0u8; EMBLEM_MAX_CELLS];
     let mut layer_glow = [0u8; EMBLEM_MAX_CELLS];
 
+    let (rms, low, mid, high, mic_ready) = match voice {
+        Some(v) => (v.rms, v.low, v.mid, v.high, v.mic_ready),
+        None => (0.0, 0.0, 0.0, 0.0, true),
+    };
+    let voice_active = voice.is_some();
+
     // Smooth continuous 4D rotation angles + gentle vertical bobbing (trig hoisted once).
-    let (s_xw, c_xw) = (elapsed_secs * 0.62).sin_cos();
-    let (s_yw, c_yw) = (elapsed_secs * 0.39).sin_cos();
-    let (s_xz, c_xz) = (elapsed_secs * 0.47).sin_cos();
+    // When voice-reactive, voice bands smoothly accelerate the 4D inside-out morph.
+    let (s_xw, c_xw) = (elapsed_secs * 0.62 + mid * 0.85 + rms * 0.35).sin_cos();
+    let (s_yw, c_yw) = (elapsed_secs * 0.39 + rms * 0.65 - low * 0.30).sin_cos();
+    let (s_xz, c_xz) = (elapsed_secs * 0.47 + low * 0.50 + high * 0.25).sin_cos();
     let bob_y = (h as f64) * 0.032 * (elapsed_secs * 1.5).sin();
-    // 0.42 (rather than 0.45) leaves room for the 4D/3D perspective
-    // magnification and the vertical bob, so no vertex or edge is clipped by
-    // the braille field at the extremes of the tumble.
-    let scale = ((w.min(h) as f64) * 0.42).max(18.0);
+    let base_fill = if voice_active { 0.38 } else { 0.40 };
+    let breath = 1.0 + low * 0.17 + rms * 0.09;
+    let scale = ((w.min(h) as f64) * base_fill * breath).max(18.0);
     let half_w = (w as f64) * 0.5;
     let half_h = (h as f64) * 0.5 + bob_y;
+    let glow_bias = if voice_active {
+        if mic_ready {
+            rms * 0.50 + high * 0.16
+        } else {
+            -0.45
+        }
+    } else {
+        0.0
+    };
 
     let mut pts = [(0i32, 0i32, 0.0f64); 5];
     for (idx, &[mut x, mut y, mut z, mut ww]) in PENTACHORON_VERTS.iter().enumerate() {
+        if voice_active {
+            // Sleek 4D acoustic vertex warp + W-axis pulse (zero heap allocs).
+            let phase = elapsed_secs * 10.0 + (idx as f64) * 1.256_637_061_435_917_2;
+            let wave = phase.sin();
+            let wave2 = (phase * 1.6 + 0.9).cos();
+            let radial = 1.0 + wave * (rms * 0.12 + high * 0.11) + wave2 * low * 0.07;
+            let shear = (rms * 0.09 + mid * 0.10) * wave2;
+            let sx = if idx % 2 == 0 { 1.0 } else { -1.0 };
+            let sy = if idx % 3 == 0 { 1.0 } else { -1.0 };
+            x = x * radial + shear * sx;
+            y = y * radial - shear * 0.65 * sy;
+            z = z * radial + wave * mid * 0.11;
+            ww = (ww + wave * (high * 0.26 + rms * 0.15) + wave2 * low * 0.15).clamp(-1.38, 1.38);
+        }
+
         // 1. Rotate in XW plane (4D inside-out morph)
         let nx = x * c_xw - ww * s_xw;
         let nw = x * s_xw + ww * c_xw;
@@ -295,7 +335,7 @@ pub(super) fn render_3d_morpheus_emblem(
         let py = half_h - y3 * scale * p3;
 
         // Combined 4D+3D depth score for lush color shading
-        let depth = ww * 0.7 + z * 0.3;
+        let depth = ww * 0.7 + z * 0.3 + glow_bias;
         pts[idx] = (px.round() as i32, py.round() as i32, depth);
     }
 
@@ -340,54 +380,106 @@ pub(super) fn render_3d_morpheus_emblem(
         }
     };
 
+    let draw_edge = |buf: &mut [u8],
+                     x0: i32,
+                     y0: i32,
+                     x1: i32,
+                     y1: i32,
+                     thick: bool,
+                     edge_idx: usize| {
+        if !voice_active || (rms < 0.03 && mid < 0.03 && high < 0.03) {
+            draw_line(buf, x0, y0, x1, y1, thick);
+            return;
+        }
+        let fx0 = x0 as f64;
+        let fy0 = y0 as f64;
+        let dx = (x1 - x0) as f64;
+        let dy = (y1 - y0) as f64;
+        let len = dx.hypot(dy);
+        if len < 4.0 {
+            draw_line(buf, x0, y0, x1, y1, thick);
+            return;
+        }
+        // Unit perpendicular normal so standing waves vibrate orthogonal to each edge.
+        let nx = -dy / len;
+        let ny = dx / len;
+        let max_amp = (len * 0.12).min(9.0);
+        let amp_bow = max_amp * (rms * 0.60 + low * 0.30);
+        let amp_ripple = max_amp * 0.42 * (mid * 0.50 + high * 0.55);
+        let edge_phase = elapsed_secs * 12.5 + (edge_idx as f64) * 1.13;
+        const STEPS: usize = 18;
+        let mut prev_x = x0;
+        let mut prev_y = y0;
+        for step in 1..=STEPS {
+            let t = (step as f64) / (STEPS as f64);
+            let env = (t * std::f64::consts::PI).sin();
+            let bow = (t * std::f64::consts::PI + edge_phase).sin() * amp_bow;
+            let ripple = (t * std::f64::consts::PI * 2.5 - edge_phase * 1.4).sin() * amp_ripple;
+            let disp = env * (bow + ripple);
+            let cx = (fx0 + dx * t + nx * disp).round() as i32;
+            let cy = (fy0 + dy * t + ny * disp).round() as i32;
+            draw_line(buf, prev_x, prev_y, cx, cy, thick);
+            prev_x = cx;
+            prev_y = cy;
+        }
+    };
+
     // All 10 edges of the complete graph K_5 (the 5-cell hyperpyramid)
+    let mut edge_idx = 0usize;
     for i in 0..5 {
         for j in (i + 1)..5 {
             let avg_depth = (pts[i].2 + pts[j].2) * 0.5;
             if avg_depth > 0.22 {
-                draw_line(
+                draw_edge(
                     &mut layer_glow[..total_cells],
                     pts[i].0,
                     pts[i].1,
                     pts[j].0,
                     pts[j].1,
                     true,
+                    edge_idx,
                 );
             } else if avg_depth > -0.05 {
-                draw_line(
+                draw_edge(
                     &mut layer_near[..total_cells],
                     pts[i].0,
                     pts[i].1,
                     pts[j].0,
                     pts[j].1,
                     true,
+                    edge_idx,
                 );
             } else if avg_depth > -0.30 {
-                draw_line(
+                draw_edge(
                     &mut layer_mid[..total_cells],
                     pts[i].0,
                     pts[i].1,
                     pts[j].0,
                     pts[j].1,
                     false,
+                    edge_idx,
                 );
             } else {
-                draw_line(
+                draw_edge(
                     &mut layer_far[..total_cells],
                     pts[i].0,
                     pts[i].1,
                     pts[j].0,
                     pts[j].1,
                     false,
+                    edge_idx,
                 );
             }
+            edge_idx += 1;
         }
     }
 
-    // Crisp glowing 3x3 vertex nodes so your eye tracks all 5 vertices in 4D.
+    // Crisp glowing 3x3 vertex nodes so your eye tracks all 5 vertices in 4D,
+    // with subtle reactive flares when speech energy peaks.
     let node_radius = 1;
+    let flare = voice_active && mic_ready && rms > 0.35;
     for &(vx, vy, depth) in &pts {
-        let target: &mut [u8] = if depth > 0.1 {
+        let target: &mut [u8] = if depth > 0.1 || flare {
             &mut layer_glow[..total_cells]
         } else {
             &mut layer_near[..total_cells]
@@ -396,6 +488,12 @@ pub(super) fn render_3d_morpheus_emblem(
             for dx in -node_radius..=node_radius {
                 plot_dot(target, vx + dx, vy + dy);
             }
+        }
+        if flare {
+            plot_dot(target, vx + 2, vy);
+            plot_dot(target, vx - 2, vy);
+            plot_dot(target, vx, vy + 2);
+            plot_dot(target, vx, vy - 2);
         }
     }
 

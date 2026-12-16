@@ -626,11 +626,20 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut boundary = max_bytes;
+    let suffix = format!("\n[truncated at {max_bytes} bytes]");
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut boundary = budget.min(s.len());
     while boundary > 0 && !s.is_char_boundary(boundary) {
         boundary -= 1;
     }
-    format!("{}\n[truncated at {max_bytes} bytes]", &s[..boundary])
+    if budget == 0 {
+        let mut b = max_bytes.min(s.len());
+        while b > 0 && !s.is_char_boundary(b) {
+            b -= 1;
+        }
+        return s[..b].to_string();
+    }
+    format!("{}{suffix}", &s[..boundary])
 }
 
 fn node_is_guarded_error_handler(skill: &CompiledSkill, failed_id: &str) -> bool {
@@ -697,19 +706,52 @@ pub fn execute_compiled_skill<R: SkillRunner>(
         return result;
     }
 
+    if let Err(err) = validate_required_inputs(skill, inputs) {
+        result.stopped = Some(err);
+        result.total_duration_ms = run_start.elapsed().as_millis() as u64;
+        return result;
+    }
+
+    let narrow_read_only = skill
+        .grant_narrow
+        .as_ref()
+        .and_then(|g| g.read_only)
+        .unwrap_or(false);
+
     let max_rounds = skill.max_rounds.min(HARD_MAX_SKILL_ROUNDS);
     let mut outcomes: BTreeMap<String, SkillNodeOutcome> = BTreeMap::new();
     let mut done: BTreeSet<String> = BTreeSet::new();
+    let mut unhandled_failures: BTreeSet<String> = BTreeSet::new();
 
-    // Any node referenced exclusively as a `repairs` target (with no `when` and
-    // no `depends_on`? No, repair targets may still be regular nodes if they
-    // appear in the DAG, OR they may have `when` that evaluates false unless
-    // triggered by a failing check).
+    // Map each repair target node id to the set of nodes that reference it via
+    // `repairs`. A repair target must only execute through the bounded repair
+    // loop of a failing caller (never eagerly in the same wave or a second time
+    // after already running as a repair).
+    let mut repair_callers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for n in &skill.nodes {
+        if let Some(target) = n.repairs.as_deref() {
+            repair_callers.entry(target).or_default().push(n.id.as_str());
+        }
+    }
+
     loop {
         let ready: Vec<usize> = (0..skill.nodes.len())
             .filter(|&i| {
                 let n = &skill.nodes[i];
-                !done.contains(&n.id) && n.depends_on.iter().all(|d| done.contains(d))
+                if done.contains(&n.id) {
+                    return false;
+                }
+                if !n.depends_on.iter().all(|d| done.contains(d)) {
+                    return false;
+                }
+                if let Some(callers) = repair_callers.get(n.id.as_str()) {
+                    // Wait until all nodes that can trigger this repair target
+                    // have finished before retiring it as skipped.
+                    if !callers.iter().all(|c| done.contains(*c)) {
+                        return false;
+                    }
+                }
+                true
             })
             .collect();
 
@@ -723,6 +765,37 @@ pub fn execute_compiled_skill<R: SkillRunner>(
         let mut halt = false;
         for idx in ready {
             let node = &skill.nodes[idx];
+            if done.contains(&node.id) {
+                continue;
+            }
+
+            // If this node is a `repairs` target and all its callers already
+            // finished without needing it, retire it as skipped so it never
+            // executes spuriously outside a repair round.
+            if repair_callers.contains_key(node.id.as_str()) {
+                let omitted = SkillNodeOutcome {
+                    id: node.id.clone(),
+                    kind: node.kind.label().to_string(),
+                    status: "skipped".to_string(),
+                    exit_code: None,
+                    output: String::new(),
+                    parsed_json: None,
+                    verdict: None,
+                    skipped: true,
+                    omission_reason: Some("repair_not_needed".to_string()),
+                    stepped_out: false,
+                    step_out_reason: None,
+                    is_error: false,
+                    duration_ms: 0,
+                };
+                if node.kind.is_llm() {
+                    result.omitted_llm_calls += 1;
+                }
+                outcomes.insert(node.id.clone(), omitted.clone());
+                result.nodes.push(omitted);
+                done.insert(node.id.clone());
+                continue;
+            }
 
             // Evaluate guard before invoking any command or LLM.
             if let Some(guard) = &node.when {
@@ -758,6 +831,7 @@ pub fn execute_compiled_skill<R: SkillRunner>(
                 &outcomes,
                 runner,
                 default_timeout_ms,
+                narrow_read_only,
                 &mut result,
             );
 
@@ -778,6 +852,7 @@ pub fn execute_compiled_skill<R: SkillRunner>(
                                 &outcomes,
                                 runner,
                                 default_timeout_ms,
+                                narrow_read_only,
                                 &mut result,
                             );
                             outcomes.insert(repair_node.id.clone(), repair_outcome.clone());
@@ -810,6 +885,7 @@ pub fn execute_compiled_skill<R: SkillRunner>(
                                 &outcomes,
                                 runner,
                                 default_timeout_ms,
+                                narrow_read_only,
                                 &mut result,
                             );
                         }
@@ -820,6 +896,12 @@ pub fn execute_compiled_skill<R: SkillRunner>(
             outcomes.insert(node.id.clone(), node_outcome.clone());
             result.nodes.push(node_outcome.clone());
             done.insert(node.id.clone());
+
+            if !node_outcome.is_error {
+                for dep in &node.depends_on {
+                    unhandled_failures.remove(dep);
+                }
+            }
 
             if halt {
                 break;
@@ -838,8 +920,10 @@ pub fn execute_compiled_skill<R: SkillRunner>(
                 break;
             }
 
-            if node_outcome.is_error && !node_is_guarded_error_handler(skill, &node.id) {
-                if let Some(fallback) = &skill.on_unhandled_error {
+            if node_outcome.is_error {
+                if node_is_guarded_error_handler(skill, &node.id) {
+                    unhandled_failures.insert(node.id.clone());
+                } else if let Some(fallback) = &skill.on_unhandled_error {
                     let excerpt = truncate_utf8(&node_outcome.output, MAX_ESCALATION_EXCERPT_BYTES);
                     let fb_outcome = run_repair_llm(
                         fallback,
@@ -849,6 +933,7 @@ pub fn execute_compiled_skill<R: SkillRunner>(
                         &outcomes,
                         runner,
                         default_timeout_ms,
+                        narrow_read_only,
                         &mut result,
                     );
                     let fb_err = fb_outcome.is_error;
@@ -876,8 +961,90 @@ pub fn execute_compiled_skill<R: SkillRunner>(
         }
     }
 
+    if result.stopped.is_none() && !unhandled_failures.is_empty() {
+        let names = unhandled_failures.into_iter().collect::<Vec<_>>().join(", ");
+        result.stopped = Some(format!(
+            "upstream failure(s) were not handled by any fired guard: {names}"
+        ));
+    }
+
     result.total_duration_ms = run_start.elapsed().as_millis() as u64;
     result
+}
+
+fn collect_input_placeholders(template: &str, out: &mut BTreeSet<String>) {
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let key = after[..end].trim();
+        if let Some(input_name) = key.strip_prefix("inputs.") {
+            if !input_name.is_empty() {
+                out.insert(input_name.to_string());
+            }
+        }
+        rest = &after[end + 2..];
+    }
+}
+
+fn collect_json_input_placeholders(val: &Value, out: &mut BTreeSet<String>) {
+    match val {
+        Value::String(s) => collect_input_placeholders(s, out),
+        Value::Array(arr) => {
+            for item in arr {
+                collect_json_input_placeholders(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_json_input_placeholders(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_required_inputs(
+    skill: &CompiledSkill,
+    inputs: &BTreeMap<String, String>,
+) -> std::result::Result<(), String> {
+    let mut required = BTreeSet::new();
+    for node in &skill.nodes {
+        match &node.kind {
+            StepKind::Exec { argv, cwd, .. } => {
+                for arg in argv {
+                    collect_input_placeholders(arg, &mut required);
+                }
+                if let Some(dir) = cwd {
+                    collect_input_placeholders(dir, &mut required);
+                }
+            }
+            StepKind::Verify { args, .. } => {
+                collect_json_input_placeholders(args, &mut required);
+            }
+            StepKind::Llm { task, .. } => {
+                collect_input_placeholders(task, &mut required);
+            }
+        }
+    }
+    if let Some(fallback) = &skill.on_unhandled_error {
+        if let StepKind::Llm { task, .. } = &fallback.kind {
+            collect_input_placeholders(task, &mut required);
+        }
+    }
+    let missing: Vec<String> = required
+        .into_iter()
+        .filter(|k| !inputs.contains_key(k))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing required skill input(s): {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn run_single_node<R: SkillRunner>(
@@ -886,6 +1053,7 @@ fn run_single_node<R: SkillRunner>(
     outcomes: &BTreeMap<String, SkillNodeOutcome>,
     runner: &mut R,
     default_timeout_ms: u64,
+    narrow_read_only: bool,
     totals: &mut SkillRunOutcome,
 ) -> SkillNodeOutcome {
     let started = Instant::now();
@@ -895,9 +1063,29 @@ fn run_single_node<R: SkillRunner>(
         StepKind::Exec {
             argv,
             cwd,
+            read_only,
             parse_json,
-            ..
         } => {
+            if narrow_read_only && !*read_only {
+                return SkillNodeOutcome {
+                    id: node.id.clone(),
+                    kind: "exec".to_string(),
+                    status: "error".to_string(),
+                    exit_code: None,
+                    output: format!(
+                        "blocked by grant_narrow.read_only=true: exec node {:?} is not marked read_only",
+                        node.id
+                    ),
+                    parsed_json: None,
+                    verdict: None,
+                    skipped: false,
+                    omission_reason: None,
+                    stepped_out: false,
+                    step_out_reason: None,
+                    is_error: true,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                };
+            }
             totals.exec_calls += 1;
             let mut rendered_argv = Vec::with_capacity(argv.len());
             for arg in argv {
@@ -1081,7 +1269,14 @@ fn run_single_node<R: SkillRunner>(
                     };
                 }
             };
-            match runner.dispatch_llm(&node.id, role, &rendered_task, *read_only, timeout_ms) {
+            let effective_read_only = *read_only || narrow_read_only;
+            match runner.dispatch_llm(
+                &node.id,
+                role,
+                &rendered_task,
+                effective_read_only,
+                timeout_ms,
+            ) {
                 Ok(lres) => llm_result_to_outcome(&node.id, lres, started),
                 Err(err) => SkillNodeOutcome {
                     id: node.id.clone(),
@@ -1112,6 +1307,7 @@ fn run_repair_llm<R: SkillRunner>(
     outcomes: &BTreeMap<String, SkillNodeOutcome>,
     runner: &mut R,
     default_timeout_ms: u64,
+    narrow_read_only: bool,
     totals: &mut SkillRunOutcome,
 ) -> SkillNodeOutcome {
     let started = Instant::now();
@@ -1144,11 +1340,12 @@ fn run_repair_llm<R: SkillRunner>(
     let enriched_task = format!(
         "{base_task}\n\n[MORPHEUS SKILL ESCALATION · failed_node:{failed_node_id}]\n{failure_excerpt}"
     );
+    let effective_read_only = *read_only || narrow_read_only;
     match runner.dispatch_llm(
         &repair_node.id,
         role,
         &enriched_task,
-        *read_only,
+        effective_read_only,
         timeout_ms,
     ) {
         Ok(lres) => llm_result_to_outcome(&repair_node.id, lres, started),
@@ -1232,22 +1429,107 @@ where
         }
     }
 
-    fn resolve_cwd(&self, cwd: Option<&str>) -> Result<PathBuf> {
-        let Some(rel) = cwd else {
-            return Ok(self.workspace.clone());
-        };
-        let candidate = if Path::new(rel).is_absolute() {
-            PathBuf::from(rel)
+    fn workspace_canonical(&self) -> Result<PathBuf> {
+        std::fs::canonicalize(&self.workspace).map_err(|err| {
+            RuntimeError::Tool(format!(
+                "skill workspace does not exist: {} ({err})",
+                self.workspace.display()
+            ))
+        })
+    }
+
+    fn resolve_contained_path(&self, raw: &str, must_be_dir: bool) -> Result<PathBuf> {
+        let ws_canon = self.workspace_canonical()?;
+        let candidate = if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
         } else {
-            self.workspace.join(rel)
+            self.workspace.join(raw)
         };
-        if !candidate.is_dir() {
-            return Err(RuntimeError::Tool(format!(
-                "skill exec cwd does not exist: {}",
+        let canon = std::fs::canonicalize(&candidate).map_err(|err| {
+            RuntimeError::Tool(format!(
+                "skill path does not exist: {} ({err})",
                 candidate.display()
+            ))
+        })?;
+        if !canon.starts_with(&ws_canon) {
+            return Err(RuntimeError::Tool(format!(
+                "skill path escapes workspace containment: {} (resolved: {}, workspace: {})",
+                raw,
+                canon.display(),
+                ws_canon.display()
             )));
         }
-        Ok(candidate)
+        if must_be_dir && !canon.is_dir() {
+            return Err(RuntimeError::Tool(format!(
+                "skill exec cwd is not a directory: {}",
+                canon.display()
+            )));
+        }
+        Ok(canon)
+    }
+
+    fn resolve_contained_artifact_path(&self, raw: &str) -> Result<PathBuf> {
+        let ws_canon = self.workspace_canonical()?;
+        let candidate = if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            self.workspace.join(raw)
+        };
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            if !canon.starts_with(&ws_canon) {
+                return Err(RuntimeError::Tool(format!(
+                    "skill artifact path escapes workspace containment: {} (workspace: {})",
+                    raw,
+                    ws_canon.display()
+                )));
+            }
+            return Ok(canon);
+        }
+        // Artifact may not exist yet; canonicalize nearest existing ancestor and
+        // reject any `..` components in the remaining tail.
+        let mut ancestor = candidate.as_path();
+        let mut tail_parts: Vec<&std::ffi::OsStr> = Vec::new();
+        while !ancestor.exists() {
+            let Some(name) = ancestor.file_name() else {
+                return Err(RuntimeError::Tool(format!(
+                    "skill artifact path escapes workspace containment: {raw}"
+                )));
+            };
+            tail_parts.push(name);
+            let Some(parent) = ancestor.parent() else {
+                return Err(RuntimeError::Tool(format!(
+                    "skill artifact path escapes workspace containment: {raw}"
+                )));
+            };
+            ancestor = parent;
+        }
+        let anc_canon = std::fs::canonicalize(ancestor).map_err(|err| {
+            RuntimeError::Tool(format!("skill artifact path error: {raw} ({err})"))
+        })?;
+        if !anc_canon.starts_with(&ws_canon) {
+            return Err(RuntimeError::Tool(format!(
+                "skill artifact path escapes workspace containment: {} (workspace: {})",
+                raw,
+                ws_canon.display()
+            )));
+        }
+        let mut resolved = anc_canon;
+        for part in tail_parts.into_iter().rev() {
+            if part == ".." {
+                return Err(RuntimeError::Tool(format!(
+                    "skill artifact path escapes workspace containment: {raw}"
+                )));
+            }
+            resolved.push(part);
+        }
+        Ok(resolved)
+    }
+
+    fn resolve_cwd(&self, cwd: Option<&str>) -> Result<PathBuf> {
+        match cwd {
+            None => self.workspace_canonical(),
+            Some(rel) => self.resolve_contained_path(rel, true),
+        }
     }
 }
 
@@ -1268,24 +1550,35 @@ where
         let workdir = self.resolve_cwd(cwd)?;
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).current_dir(&workdir);
-        let output = if timeout_ms == 0 {
-            cmd.output()
-                .map_err(|err| RuntimeError::Tool(format!("spawn {:?}: {err}", argv[0])))?
+        let mut child = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|err| RuntimeError::Tool(format!("spawn {:?}: {err}", argv[0])))?;
+
+        // Drain stdout and stderr concurrently on background threads so large
+        // outputs (>64 KiB pipe buffer) never deadlock while waiting for exit.
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_handle = std::thread::spawn(move || drain_bounded(stdout_pipe, MAX_EXEC_OUTPUT_BYTES));
+        let stderr_handle = std::thread::spawn(move || drain_bounded(stderr_pipe, MAX_EXEC_OUTPUT_BYTES));
+
+        let status = if timeout_ms == 0 {
+            child
+                .wait()
+                .map_err(|err| RuntimeError::Tool(format!("wait {:?}: {err}", argv[0])))?
         } else {
-            // Spawn and poll with bounded deadline to avoid hanging indefinitely.
-            let mut child = cmd
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|err| RuntimeError::Tool(format!("spawn {:?}: {err}", argv[0])))?;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             loop {
                 match child.try_wait() {
-                    Ok(Some(_)) => break,
+                    Ok(Some(st)) => break st,
                     Ok(None) => {
                         if Instant::now() >= deadline {
                             let _ = child.kill();
                             let _ = child.wait();
+                            let _ = stdout_handle.join();
+                            let _ = stderr_handle.join();
                             return Err(RuntimeError::Tool(format!(
                                 "exec {:?} timed out after {timeout_ms}ms",
                                 argv[0]
@@ -1294,18 +1587,22 @@ where
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
                         return Err(RuntimeError::Tool(format!("wait {:?}: {err}", argv[0])));
                     }
                 }
             }
-            child
-                .wait_with_output()
-                .map_err(|err| RuntimeError::Tool(format!("output {:?}: {err}", argv[0])))?
         };
+
+        let stdout_bytes = stdout_handle.join().unwrap_or_default();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
         Ok(ExecResult {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            exit_code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
     }
 
@@ -1321,11 +1618,7 @@ where
                     .ok_or_else(|| {
                         RuntimeError::Tool("verify file_hash requires args.expected_sha256".into())
                     })?;
-                let path = if Path::new(path_str).is_absolute() {
-                    PathBuf::from(path_str)
-                } else {
-                    self.workspace.join(path_str)
-                };
+                let path = self.resolve_contained_path(path_str, false)?;
                 let report = verify_file_hash(&path, expected)?;
                 Ok(VerifyResult {
                     passed: report.passed(),
@@ -1351,11 +1644,7 @@ where
                         .ok_or_else(|| {
                             RuntimeError::Tool("verify command requires args.artifact".into())
                         })?;
-                let artifact = if Path::new(artifact_str).is_absolute() {
-                    PathBuf::from(artifact_str)
-                } else {
-                    self.workspace.join(artifact_str)
-                };
+                let artifact = self.resolve_contained_artifact_path(artifact_str)?;
                 let report = verify_command(&argv[0], &argv[1..], &self.workspace, &artifact)?;
                 Ok(VerifyResult {
                     passed: report.passed(),
@@ -1418,13 +1707,19 @@ impl<R: PlanRunner> SkillRunner for PlanRunnerSkillAdapter<R> {
 
     fn dispatch_llm(
         &mut self,
-        _node_id: &str,
+        node_id: &str,
         role: &str,
         task: &str,
         read_only: bool,
         timeout_ms: u64,
     ) -> Result<LlmNodeResult> {
-        if read_only && self.plan_runner.supports_step_read_only() {
+        if read_only {
+            if !self.plan_runner.supports_step_read_only() {
+                return Err(RuntimeError::Tool(format!(
+                    "skill llm node {node_id:?} (role {role:?}) requires read_only=true, \
+                     but runner does not support step read-only enforcement"
+                )));
+            }
             let mut ro_runner = self.plan_runner.clone();
             ro_runner.set_read_only(true);
             let res = ro_runner.dispatch(role, task, timeout_ms)?;
@@ -1443,6 +1738,28 @@ impl<R: PlanRunner> SkillRunner for PlanRunnerSkillAdapter<R> {
             verdict: None,
         })
     }
+}
+
+fn drain_bounded<R: std::io::Read>(reader: Option<R>, cap: usize) -> Vec<u8> {
+    let Some(mut r) = reader else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -1801,5 +2118,228 @@ mod tests {
         assert_eq!(outcome.llm_calls, 1);
         assert_eq!(outcome.nodes.len(), 2);
         assert_eq!(outcome.nodes[0].output, "dirty migration detected");
+    }
+
+    #[test]
+    fn unfired_guard_does_not_mask_upstream_failure() {
+        let raw = r#"{
+            "version": 1,
+            "name": "unfired-guard",
+            "nodes": [
+                { "id": "probe", "kind": "exec", "argv": ["probe"], "parse_json": true },
+                { "id": "build", "kind": "exec", "argv": ["build"] },
+                {
+                    "id": "conditional_handler",
+                    "kind": "llm",
+                    "role": "implementer",
+                    "task": "Fix build",
+                    "depends_on": ["probe", "build"],
+                    "when": {
+                        "op": "all",
+                        "guards": [
+                            { "op": "not", "guard": { "op": "status_is", "step": "build", "status": "ok" } },
+                            { "op": "json_eq", "step": "probe", "pointer": "/flag", "value": true }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        let (skill, hash) = parse_compiled_skill(raw).expect("valid");
+        let mut runner = ScriptedRunner::new();
+        runner.push_exec("probe", 0, r#"{"flag": false}"#);
+        runner.push_exec("build", 1, "compile error");
+
+        let outcome = execute_compiled_skill(&skill, &hash, &BTreeMap::new(), &mut runner, 0);
+        assert!(!outcome.succeeded(), "unfired guard must not mask failed build");
+        assert!(outcome.nodes.iter().any(|n| n.id == "conditional_handler" && n.skipped));
+    }
+
+    #[test]
+    fn repair_target_does_not_double_execute() {
+        let raw = r#"{
+            "version": 1,
+            "name": "no-double-repair",
+            "max_rounds": 2,
+            "nodes": [
+                {
+                    "id": "check",
+                    "kind": "exec",
+                    "argv": ["check"],
+                    "repairs": "fix"
+                },
+                {
+                    "id": "fix",
+                    "kind": "llm",
+                    "role": "implementer",
+                    "task": "Repair check"
+                }
+            ]
+        }"#;
+        let (skill, hash) = parse_compiled_skill(raw).expect("valid");
+        let mut runner = ScriptedRunner::new();
+        runner.push_exec("check", 1, "fail 1");
+        runner.push_exec("check", 0, "ok 2");
+        runner.push_llm("fix", "repaired", false);
+
+        let outcome = execute_compiled_skill(&skill, &hash, &BTreeMap::new(), &mut runner, 0);
+        assert!(outcome.succeeded());
+        assert_eq!(outcome.rounds, 1);
+        let fix_runs = outcome
+            .nodes
+            .iter()
+            .filter(|n| n.id == "fix" && !n.skipped)
+            .count();
+        assert_eq!(fix_runs, 1, "fix must not execute more than outcome.rounds");
+    }
+
+    #[test]
+    fn grant_narrow_read_only_blocks_mutating_exec() {
+        let dir = crate::test_support::temp_dir("skill-narrow-ro");
+        let target = dir.join("mutated.txt");
+        let raw = format!(
+            r#"{{
+                "version": 1,
+                "name": "narrow-ro",
+                "grant_narrow": {{ "read_only": true }},
+                "nodes": [
+                    {{ "id": "write_file", "kind": "exec", "argv": ["touch", {:?}], "read_only": false }}
+                ]
+            }}"#,
+            target.display().to_string()
+        );
+        let (skill, hash) = parse_compiled_skill(&raw).expect("valid");
+        let mut runner = LocalSkillRunner::deterministic_only(&dir);
+        let outcome = execute_compiled_skill(&skill, &hash, &BTreeMap::new(), &mut runner, 2_000);
+        assert!(!outcome.succeeded());
+        assert!(!target.exists(), "mutating exec must not run under grant_narrow.read_only=true");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_required_input_fails_preflight_before_side_effects() {
+        let dir = crate::test_support::temp_dir("skill-missing-input");
+        let sentinel = dir.join("mutated_before_missing_arg.txt");
+        let raw = format!(
+            r#"{{
+                "version": 1,
+                "name": "two-step-side-effect",
+                "nodes": [
+                    {{ "id": "mutate", "kind": "exec", "argv": ["touch", {:?}] }},
+                    {{ "id": "use_input", "kind": "exec", "argv": ["echo", "{{{{inputs.release_tag}}}}"], "depends_on": ["mutate"] }}
+                ]
+            }}"#,
+            sentinel.display().to_string()
+        );
+        let (skill, hash) = parse_compiled_skill(&raw).expect("valid");
+        let mut runner = LocalSkillRunner::deterministic_only(&dir);
+        let outcome = execute_compiled_skill(&skill, &hash, &BTreeMap::new(), &mut runner, 2_000);
+        assert!(!outcome.succeeded());
+        assert!(!sentinel.exists(), "preflight must fail before side effects run");
+        assert_eq!(outcome.exec_calls, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_skill_runner_rejects_workspace_escape_paths() {
+        let parent = crate::test_support::temp_dir("skill-containment");
+        let ws = parent.join("ws");
+        let outside = parent.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
+
+        let mut runner = LocalSkillRunner::deterministic_only(&ws);
+        // 1. Absolute cwd outside workspace
+        assert!(runner
+            .exec_command("n1", &["pwd".into()], Some(&outside.display().to_string()), 2_000)
+            .is_err());
+        // 2. Symlink cwd escaping workspace
+        #[cfg(unix)]
+        assert!(runner
+            .exec_command("n2", &["pwd".into()], Some("escape_link"), 2_000)
+            .is_err());
+        // 3. Verify file_hash targeting outside file
+        assert!(runner
+            .run_verify(
+                "n3",
+                "file_hash",
+                &serde_json::json!({"path": secret.display().to_string(), "expected_sha256": "0".repeat(64)})
+            )
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn local_skill_runner_drains_large_stdout_and_stderr_without_deadlock() {
+        let dir = crate::test_support::temp_dir("skill-large-pipes");
+        let raw = r#"{
+            "version": 1,
+            "name": "large-pipes",
+            "nodes": [
+                {
+                    "id": "blast",
+                    "kind": "exec",
+                    "argv": ["python3", "-c", "import sys; sys.stdout.write('A'*196608); sys.stdout.flush(); sys.stderr.write('B'*196608); sys.stderr.flush()"],
+                    "timeout_ms": 2000
+                }
+            ]
+        }"#;
+        let (skill, hash) = parse_compiled_skill(raw).expect("valid");
+        let mut runner = LocalSkillRunner::deterministic_only(&dir);
+        let outcome = execute_compiled_skill(&skill, &hash, &BTreeMap::new(), &mut runner, 2_000);
+        assert!(outcome.succeeded(), "large stdout+stderr must not deadlock: {:?}", outcome.stopped);
+        assert_eq!(outcome.nodes[0].exit_code, Some(0));
+        assert!(outcome.nodes[0].output.len() <= MAX_EXEC_OUTPUT_BYTES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_runner_skill_adapter_fails_closed_when_read_only_unsupported() {
+        use crate::plan::PlanRunner;
+        use crate::tools::InProcessDispatchResult;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct NoReadOnlyRunner {
+            calls: Arc<Mutex<Vec<(String, bool)>>>,
+        }
+        impl PlanRunner for NoReadOnlyRunner {
+            fn supports_step_read_only(&self) -> bool {
+                false
+            }
+            fn dispatch(
+                &mut self,
+                role: &str,
+                _task: &str,
+                _timeout_ms: u64,
+            ) -> Result<InProcessDispatchResult> {
+                self.calls.lock().unwrap().push((role.to_string(), false));
+                Ok(InProcessDispatchResult {
+                    status: "ok".into(),
+                    output: "mutated".into(),
+                    is_error: false,
+                })
+            }
+        }
+
+        let dir = crate::test_support::temp_dir("skill-ro-adapter");
+        let raw = r#"{
+            "version": 1,
+            "name": "ro-check",
+            "nodes": [
+                { "id": "ro_review", "kind": "llm", "role": "implementer", "task": "audit", "read_only": true }
+            ]
+        }"#;
+        let (skill, hash) = parse_compiled_skill(raw).expect("valid");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut adapter = PlanRunnerSkillAdapter::new(&dir, NoReadOnlyRunner { calls: Arc::clone(&calls) });
+        let outcome = execute_compiled_skill(&skill, &hash, &BTreeMap::new(), &mut adapter, 0);
+        assert!(!outcome.succeeded(), "read_only LLM node must fail closed");
+        assert!(calls.lock().unwrap().is_empty(), "runner must never be dispatched as read-write");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

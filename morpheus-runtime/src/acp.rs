@@ -552,6 +552,7 @@ impl AcpSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::adapters::strip_herdr_env(&mut command);
         let mut child = spawn_with_etxtbsy_retry(command, program)?;
 
         let (stdin, stdout, stderr) =
@@ -1716,6 +1717,7 @@ impl ChildGuard {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::adapters::strip_herdr_env(&mut command);
         let child = spawn_with_etxtbsy_retry(command, program)?;
         Ok(Self { child: Some(child) })
     }

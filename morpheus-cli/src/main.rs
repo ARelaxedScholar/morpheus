@@ -11,6 +11,7 @@ mod learn;
 mod pane;
 mod plan_turn;
 mod pty_login;
+mod remote;
 mod theme;
 mod tui;
 mod tui_theme;
@@ -21,8 +22,34 @@ use clap::Parser;
 use commands::CliError;
 use morpheus_runtime::MorpheusEngine;
 use serde_json::Value;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static STDOUT_WRITE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Write one line to `out` and flush, returning any I/O error instead of
+/// panicking like `println!`.
+fn write_line_checked(out: &mut impl Write, text: &str) -> std::io::Result<()> {
+    writeln!(out, "{text}")?;
+    out.flush()
+}
+
+/// Handle a stdout write result without panicking:
+/// - `BrokenPipe` (`EPIPE`) is ignored cleanly.
+/// - Other errors (such as `ENOSPC` / `os error 28`) log to `err_out` and
+///   return `false` so `main()` exits non-zero cleanly without panicking.
+fn handle_stdout_result(result: std::io::Result<()>, err_out: &mut impl Write) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => true,
+        Err(error) => {
+            let _ = writeln!(err_out, "stdout write error: {error}");
+            false
+        }
+    }
+}
 
 /// Process-wide context: workspace, tab, output mode, and the resolved theme.
 pub struct App {
@@ -57,13 +84,30 @@ impl App {
 
     /// Emit either the human chrome or one machine-readable JSON document.
     pub fn emit(&self, human: impl AsRef<str>, value: Value) {
+        let mut stdout = std::io::stdout().lock();
+        let mut stderr = std::io::stderr().lock();
+        if !self.emit_to_writers(human, value, &mut stdout, &mut stderr) {
+            STDOUT_WRITE_FAILED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn emit_to_writers(
+        &self,
+        human: impl AsRef<str>,
+        value: Value,
+        out: &mut impl Write,
+        err_out: &mut impl Write,
+    ) -> bool {
         if self.json {
             match serde_json::to_string_pretty(&value) {
-                Ok(text) => println!("{text}"),
-                Err(error) => eprintln!("json error: {error}"),
+                Ok(text) => handle_stdout_result(write_line_checked(out, &text), err_out),
+                Err(error) => {
+                    let _ = writeln!(err_out, "json error: {error}");
+                    false
+                }
             }
         } else {
-            println!("{}", human.as_ref());
+            handle_stdout_result(write_line_checked(out, human.as_ref()), err_out)
         }
     }
 }
@@ -96,19 +140,30 @@ fn main() -> ExitCode {
     };
 
     match commands::dispatch(&app, cli.command) {
-        Ok(code) => ExitCode::from(code as u8),
+        Ok(code) => {
+            if code == 0 && STDOUT_WRITE_FAILED.load(Ordering::Relaxed) {
+                ExitCode::from(1)
+            } else {
+                ExitCode::from(code as u8)
+            }
+        }
         Err(error) => {
             if app.json {
                 let value = serde_json::json!({
                     "status": "error",
                     "error": error.to_string(),
                 });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
-                );
+                let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
+                let mut stdout = std::io::stdout().lock();
+                let mut stderr = std::io::stderr().lock();
+                let _ = handle_stdout_result(write_line_checked(&mut stdout, &text), &mut stderr);
             } else {
-                eprintln!("{} {}", app.theme.red("error:"), error);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "{} {}",
+                    app.theme.red("error:"),
+                    error
+                );
             }
             ExitCode::from(1)
         }
@@ -317,5 +372,84 @@ mod tests {
         assert_eq!(before, default_tab_for(&sibling));
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct FailingWriter {
+        error: fn() -> std::io::Error,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err((self.error)())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err((self.error)())
+        }
+    }
+
+    fn test_app(json: bool) -> App {
+        App {
+            dir: PathBuf::from("."),
+            tab: "test".into(),
+            json,
+            theme: theme::Theme::detect(true),
+            tui_theme_name: None,
+            permission: None,
+        }
+    }
+
+    #[test]
+    fn inv_cli_stdout_enospc_and_epipe_never_panic() {
+        let mut enospc = FailingWriter {
+            error: || std::io::Error::from_raw_os_error(28),
+        };
+        let mut epipe = FailingWriter {
+            error: || std::io::Error::new(ErrorKind::BrokenPipe, "broken pipe"),
+        };
+
+        // JSON mode with ENOSPC: must not panic, must report failure and log to stderr.
+        let mut err_buf = Vec::new();
+        let ok = test_app(true).emit_to_writers(
+            "ok",
+            serde_json::json!({ "status": "ok" }),
+            &mut enospc,
+            &mut err_buf,
+        );
+        assert!(!ok, "ENOSPC on JSON stdout must signal non-zero exit");
+        let err_text = String::from_utf8_lossy(&err_buf);
+        assert!(
+            err_text.contains("stdout write error"),
+            "expected stderr diagnostic, got: {err_text}"
+        );
+
+        // Human mode with ENOSPC: must not panic, must report failure.
+        err_buf.clear();
+        let ok = test_app(false).emit_to_writers(
+            "hello",
+            serde_json::json!({}),
+            &mut enospc,
+            &mut err_buf,
+        );
+        assert!(!ok, "ENOSPC on human stdout must signal non-zero exit");
+
+        // JSON & human modes with EPIPE: must not panic and must ignore BrokenPipe cleanly.
+        err_buf.clear();
+        let ok = test_app(true).emit_to_writers(
+            "ok",
+            serde_json::json!({ "status": "ok" }),
+            &mut epipe,
+            &mut err_buf,
+        );
+        assert!(ok, "EPIPE on stdout must be ignored cleanly");
+        assert!(err_buf.is_empty(), "EPIPE must not spam stderr");
+
+        // Error-path JSON stdout write with ENOSPC (mirrors main() Err branch).
+        err_buf.clear();
+        let ok = handle_stdout_result(
+            write_line_checked(&mut enospc, r#"{"status":"error"}"#),
+            &mut err_buf,
+        );
+        assert!(!ok);
     }
 }

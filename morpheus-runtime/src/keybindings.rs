@@ -32,6 +32,8 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "app.plan",
     "app.suspend",
     "app.keybindings",
+    "app.voice",
+    "app.stash",
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

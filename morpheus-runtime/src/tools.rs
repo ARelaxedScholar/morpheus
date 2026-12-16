@@ -1285,6 +1285,10 @@ pub struct ToolExecutor<'a> {
     /// Bound delegated agent identity (the child's own `engine.tab()`), used
     /// by `agent_message` so workers can never spoof sender identity.
     agent_id: Option<String>,
+    /// True only when `in_process_dispatch` receives `&DispatchConfig` and can
+    /// honor `config.read_only`. Public `with_in_process_dispatch` closures do
+    /// not receive `DispatchConfig` and therefore cannot enforce `read_only`.
+    in_process_supports_read_only: bool,
 }
 
 impl<'a> ToolExecutor<'a> {
@@ -1317,6 +1321,7 @@ impl<'a> ToolExecutor<'a> {
             filter: None,
             cancel: None,
             agent_id: None,
+            in_process_supports_read_only: false,
         }
     }
 
@@ -1356,14 +1361,16 @@ impl<'a> ToolExecutor<'a> {
             + Sync
             + 'a,
     ) -> Self {
-        self.with_monitored_dispatch(move |_, lineage, target, task, timeout| {
+        let mut this = self.with_monitored_dispatch(move |_, lineage, target, task, timeout| {
             dispatcher(
                 lineage.role.as_deref().unwrap_or_default(),
                 target,
                 task,
                 timeout,
             )
-        })
+        });
+        this.in_process_supports_read_only = false;
+        this
     }
 
     pub(crate) fn with_monitored_dispatch(
@@ -1380,6 +1387,7 @@ impl<'a> ToolExecutor<'a> {
             + 'a,
     ) -> Self {
         self.in_process_dispatch = Some(Box::new(dispatcher));
+        self.in_process_supports_read_only = true;
         self
     }
 
@@ -2147,14 +2155,15 @@ impl<'a> ToolExecutor<'a> {
                 )));
             };
             // Enforce Grant boundaries: a read-only surface without `bash`
-            // cannot run a compiled skill containing `Exec` nodes.
-            let has_exec = dag
-                .nodes
-                .iter()
-                .any(|n| matches!(n.kind, crate::skill_dag::StepKind::Exec { .. }));
-            if has_exec && !self.allows("bash") {
+            // cannot run a compiled skill containing `Exec` or `Verify(command)` nodes.
+            let needs_bash = dag.nodes.iter().any(|n| match &n.kind {
+                crate::skill_dag::StepKind::Exec { .. } => true,
+                crate::skill_dag::StepKind::Verify { check, .. } if check == "command" => true,
+                _ => false,
+            });
+            if needs_bash && !self.allows("bash") {
                 return Err(RuntimeError::Tool(format!(
-                    "skill {:?} contains exec nodes, but the active grant does not include bash",
+                    "skill {:?} contains exec or verify(command) nodes, but the active grant does not include bash",
                     skill.name
                 )));
             }
@@ -2170,7 +2179,7 @@ impl<'a> ToolExecutor<'a> {
             let can_dispatch = self.allows("dispatch") && self.dispatch.is_some();
             let mut runner = crate::skill_dag::LocalSkillRunner::with_llm_handler(
                 &self.root,
-                |_node_id, role, task, _read_only, timeout_ms| {
+                |_node_id, role, task, read_only, timeout_ms| {
                     if !can_dispatch {
                         return Err(RuntimeError::Tool(format!(
                             "skill llm node requires dispatch for role {role:?}, which is not granted/configured"
@@ -2180,6 +2189,7 @@ impl<'a> ToolExecutor<'a> {
                         "role": role,
                         "task": task,
                         "timeout_ms": timeout_ms,
+                        "read_only": read_only,
                     });
                     let (output, is_error, _) = self.dispatch(&payload)?;
                     Ok(crate::skill_dag::LlmNodeResult {
@@ -2284,14 +2294,28 @@ impl<'a> ToolExecutor<'a> {
                 "dispatch task is too large; keep it under 128 KiB".into(),
             ));
         }
-        let configured_timeout = optional_u64(input, "timeout_ms")?.unwrap_or(config.timeout_ms);
+        let requested_read_only = input
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let effective_read_only = config.read_only || requested_read_only;
+        if effective_read_only && !target.harness.eq_ignore_ascii_case("morpheus") {
+            return Err(RuntimeError::Tool(format!(
+                "read_only dispatch requested for role {role:?}, but external harness {:?} cannot enforce read-only",
+                target.harness
+            )));
+        }
+        let mut effective_config = config.clone();
+        effective_config.read_only = effective_read_only;
+
+        let configured_timeout = optional_u64(input, "timeout_ms")?.unwrap_or(effective_config.timeout_ms);
         let timeout_ms = if configured_timeout == 0 {
             0
         } else {
             configured_timeout.min(MAX_DISPATCH_TIMEOUT_MS)
         };
 
-        let steers = config.take_steers(role);
+        let steers = effective_config.take_steers(role);
         let task_with_steers = if steers.is_empty() {
             task.to_string()
         } else {
@@ -2307,10 +2331,15 @@ impl<'a> ToolExecutor<'a> {
         let delegated_task = delegation_task(role, &task_with_steers);
         let root = self
             .dispatch_host
-            .and_then(|host| inherited_session_root(self.memory.root(), host, &config.tab));
-        let lineage =
-            SessionLineageRecord::delegated(&config.tab, root.as_deref(), role, None, None);
-        let config = &crate::AgentStore::new(self.memory.root()).monitor(config, &lineage)?;
+            .and_then(|host| inherited_session_root(self.memory.root(), host, &effective_config.tab));
+        let lineage = SessionLineageRecord::delegated(
+            &effective_config.tab,
+            root.as_deref(),
+            role,
+            None,
+            None,
+        );
+        let config = &crate::AgentStore::new(self.memory.root()).monitor(&effective_config, &lineage)?;
         let started = Instant::now();
         config.emit(DispatchEvent::Started {
             id: role.to_string(),
@@ -2325,6 +2354,11 @@ impl<'a> ToolExecutor<'a> {
         // directly in-process to skip CLI boot and share warm HTTP + MCP pools.
         if target.harness.eq_ignore_ascii_case("morpheus") && config.binary.is_none() {
             if let Some(runner) = self.in_process_dispatch.as_deref() {
+                if config.read_only && !self.in_process_supports_read_only {
+                    return Err(RuntimeError::Tool(format!(
+                        "read_only dispatch requested for role {role:?}, but the installed in-process dispatcher cannot enforce read-only"
+                    )));
+                }
                 let res = match runner(config, &lineage, target, &delegated_task, timeout_ms) {
                     Ok(res) => res,
                     Err(error) => {
@@ -3384,6 +3418,7 @@ fn run_session_dispatch_with_watchdog(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("MORPHEUS_DISPATCH_DEPTH", "1");
+    crate::adapters::strip_herdr_env(&mut command);
     let mut child = spawn_dispatch_child(&mut command)
         .map_err(|e| RuntimeError::Tool(format!("spawn dispatch {role}: {e}")))?;
     let stdout = child
@@ -4475,6 +4510,120 @@ mod tests {
             ok.content
         );
         assert!(ok.content.contains("hi-world"), "{}", ok.content);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv_skill_sec_1_load_skill_preserves_read_only_and_rejects_external_ro() {
+        let root = crate::test_support::temp_dir("tools-skill-ro-llm");
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let skill_dir = workspace.join(".agents/skills/ro-llm-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            skill_dir.join("skill.dag.json"),
+            r#"{
+                "version": 1,
+                "name": "ro-llm-skill",
+                "description": "Read-only LLM audit skill",
+                "nodes": [
+                    { "id": "audit", "kind": "llm", "role": "implementer", "task": "Audit code", "read_only": true }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let memory = MemoryStore::open(&workspace).unwrap();
+        let registry = SkillRegistry::discover(Some(&workspace), Some(&home));
+        let tools = active_tools(
+            grant(
+                crate::profiles::toolset_mask(&["skills".into(), "dispatch".into()]).unwrap(),
+                10,
+            ),
+            axes(FreehandMode::Off, 0, ReceiptsMode::Full),
+        );
+
+        // 1. Monitored in-process dispatcher receives config.read_only == true.
+        let seen_ro = std::sync::Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let seen_ref = std::sync::Arc::clone(&seen_ro);
+        let cfg = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "morpheus".into(),
+                model: "test-model".into(),
+                provider: None,
+            }),
+            ..DispatchConfig::default()
+        };
+        let exec = ToolExecutor::new(&workspace, &memory, tools.clone())
+            .with_skills(registry.clone())
+            .with_dispatch(Some(cfg.clone()))
+            .with_monitored_dispatch(move |cfg, _lineage, _target, _task, _timeout| {
+                seen_ref.lock().unwrap().push(cfg.read_only);
+                Ok(InProcessDispatchResult {
+                    status: "ok".into(),
+                    output: "audited".into(),
+                    is_error: false,
+                })
+            });
+        let out = exec.execute(&ToolCall::new(
+            "ro1",
+            "load_skill",
+            json!({"name": "ro-llm-skill", "run": true}),
+        ));
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(seen_ro.lock().unwrap().as_slice(), [true]);
+
+        // 2. Public `with_in_process_dispatch` (which cannot enforce read_only)
+        // must fail closed and never invoke the callback.
+        let called_unmonitored = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_ref = std::sync::Arc::clone(&called_unmonitored);
+        let unmonitored_exec = ToolExecutor::new(&workspace, &memory, tools.clone())
+            .with_skills(registry.clone())
+            .with_dispatch(Some(cfg))
+            .with_in_process_dispatch(move |_role, _target, _task, _timeout| {
+                called_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(InProcessDispatchResult {
+                    status: "ok".into(),
+                    output: "should-not-run".into(),
+                    is_error: false,
+                })
+            });
+        let unmon_out = unmonitored_exec.execute(&ToolCall::new(
+            "ro2",
+            "load_skill",
+            json!({"name": "ro-llm-skill", "run": true}),
+        ));
+        assert!(
+            unmon_out.is_error,
+            "in-process dispatcher without read_only support must fail closed: {}",
+            unmon_out.content
+        );
+        assert!(
+            !called_unmonitored.load(std::sync::atomic::Ordering::SeqCst),
+            "read_only LLM node must never dispatch to an unmonitored in-process callback"
+        );
+
+        // 3. External harness target cannot enforce read-only -> must fail closed.
+        let ext_cfg = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "claude".into(),
+                model: "sonnet".into(),
+                provider: None,
+            }),
+            ..DispatchConfig::default()
+        };
+        let ext_exec = ToolExecutor::new(&workspace, &memory, tools)
+            .with_skills(registry)
+            .with_dispatch(Some(ext_cfg));
+        let ext_out = ext_exec.execute(&ToolCall::new(
+            "ro3",
+            "load_skill",
+            json!({"name": "ro-llm-skill", "run": true}),
+        ));
+        assert!(ext_out.is_error, "external harness must fail closed on read_only=true: {}", ext_out.content);
+        assert!(ext_out.content.contains("cannot enforce read-only"), "{}", ext_out.content);
 
         let _ = std::fs::remove_dir_all(&root);
     }

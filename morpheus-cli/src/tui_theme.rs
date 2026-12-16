@@ -166,6 +166,24 @@ impl TuiPalette {
         }
     }
 
+    /// Subtle tinted selection background derived from `bg` + `accent` so
+    /// selected text preserves syntax foreground colors without a harsh neon
+    /// block. Returns `None` on transparent/non-RGB themes so callers can fall
+    /// back to `Modifier::REVERSED`.
+    pub fn selection_bg(&self) -> Option<Color> {
+        match (self.bg, self.accent) {
+            (Color::Rgb(br, bg, bb), Color::Rgb(ar, ag, ab)) => {
+                let mix = |b: u8, a: u8| -> u8 {
+                    let b = u16::from(b);
+                    let a = u16::from(a);
+                    ((b * 72 + a * 28 + 50) / 100) as u8
+                };
+                Some(Color::Rgb(mix(br, ar), mix(bg, ag), mix(bb, ab)))
+            }
+            _ => None,
+        }
+    }
+
     pub fn builtin(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "morpheus" | "default" => Some(Self::morpheus()),

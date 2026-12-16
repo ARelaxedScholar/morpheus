@@ -1029,6 +1029,34 @@ fn composer_layout_has_zero_boundary_jitter_and_accurate_vertical_navigation() {
     let (mr, mc) = cursor_to_visual(&mlines, multi, multi.len());
     assert_eq!((mr, mc), (mlines.len() - 1, 0));
 
+    // Exact-width word followed by a space absorbs the wrap-boundary space so
+    // the wrapped line starts flush at column 0 (never with a stray leading space).
+    let boundary = "hello just writing";
+    let b_lines = layout_input(boundary, 10);
+    assert_eq!(b_lines.len(), 2);
+    assert_eq!(b_lines[0].text, "hello just");
+    assert_eq!(b_lines[1].text, "writing");
+    assert_eq!(cursor_to_visual(&b_lines, boundary, 10), (0, 10));
+    assert_eq!(cursor_to_visual(&b_lines, boundary, 11), (1, 0));
+    assert_eq!(cursor_to_visual(&b_lines, boundary, boundary.len()), (1, 7));
+    for (byte_idx, _) in boundary.char_indices() {
+        let (r, c) = cursor_to_visual(&b_lines, boundary, byte_idx);
+        assert!(r < b_lines.len());
+        assert!(c <= 10);
+    }
+    assert_eq!(visual_to_cursor(&b_lines, boundary, 0, 50), 10);
+    assert_eq!(visual_to_cursor(&b_lines, boundary, 1, 0), 11);
+
+    // Typing a trailing space right at the wrap boundary moves the cursor to
+    // column 0 of the next line cleanly without inserting a leading space.
+    let trailing_sp = "hello just ";
+    let ts_lines = layout_input(trailing_sp, 10);
+    assert_eq!(ts_lines.len(), 2);
+    assert_eq!(ts_lines[0].text, "hello just");
+    assert_eq!(ts_lines[1].text, "");
+    assert_eq!(cursor_to_visual(&ts_lines, trailing_sp, 10), (0, 10));
+    assert_eq!(cursor_to_visual(&ts_lines, trailing_sp, 11), (1, 0));
+
     // Transcript wrapped_line_count accounts for word boundaries (not naive div_ceil).
     let chat_lines = vec![Line::from("aaaa bbbb ccccc")];
     assert_eq!(wrapped_line_count(&chat_lines, 8), 3);
@@ -4936,9 +4964,35 @@ fn cross_pane_epoch_invalidation_for_cli_session_clears_sid_and_preserves_handof
     let _ = std::fs::remove_dir_all(&dir_b);
 }
 
+struct MockLogoutGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl MockLogoutGuard {
+    fn install(mock_logout: MockLogoutHook) -> Self {
+        static AUTH_MOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = AUTH_MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_mock_logout_hook(Some(mock_logout));
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for MockLogoutGuard {
+    fn drop(&mut self) {
+        set_mock_logout_hook(None);
+    }
+}
+
 #[test]
 fn trigger_auth_logout_for_opencode_and_claude_bumps_epoch_and_preserves_handoff() {
     let (dir_oc, mut state_oc) = make_paste_test_state("logout-opencode");
+    let logout_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let calls_ref = std::sync::Arc::clone(&logout_calls);
+    let _guard = MockLogoutGuard::install(Box::new(move |h, _prov, _dir| {
+        calls_ref.lock().unwrap().push(h.to_string());
+        (true, format!("mock signed out of {h}"))
+    }));
+
     let epoch_path = dir_oc.join("xdg").join("morpheus").join("auth_epochs.json");
     state_oc.auth_epoch_path = Some(epoch_path.clone());
     state_oc.harness = "opencode".into();
@@ -4990,8 +5044,59 @@ fn trigger_auth_logout_for_opencode_and_claude_bumps_epoch_and_preserves_handoff
         .expect("claude logout must preserve handoff");
     assert!(cl_handoff.contains("CLAUDE_CTX_88"), "got: {cl_handoff}");
 
+    // Wait for background mock logout thread to complete before dropping the
+    // mock hook and isolated PATH/HOME guard.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while logout_calls.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(logout_calls.lock().unwrap().as_slice(), ["claude"]);
+
+    drop(_guard);
     let _ = std::fs::remove_dir_all(&dir_oc);
     let _ = std::fs::remove_dir_all(&dir_cl);
+}
+
+#[test]
+fn cancelled_agy_switch_account_keeps_epoch_and_warm_session() {
+    let (dir, mut state) = make_paste_test_state("cancel-agy-switch");
+    let logout_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let calls_ref = std::sync::Arc::clone(&logout_calls);
+    let _guard = MockLogoutGuard::install(Box::new(move |h, _prov, _dir| {
+        calls_ref.lock().unwrap().push(h.to_string());
+        (true, format!("mock signed out of {h}"))
+    }));
+
+    let epoch_path = dir.join("xdg").join("morpheus").join("auth_epochs.json");
+    state.auth_epoch_path = Some(epoch_path);
+    state.harness = "agy".into();
+    state.set_cli_session("agy", "agy-warm-sid");
+    assert_eq!(state.current_auth_epoch("agy"), 0);
+
+    // `/switch-account agy` launches `agy acp --login` directly without
+    // logging out or bumping the shared auth epoch up front.
+    state.trigger_auth_logout("agy", None, true, true);
+    assert_eq!(
+        state.current_auth_epoch("agy"),
+        0,
+        "agy switch-account must not bump auth_epochs before login succeeds"
+    );
+    assert!(
+        state.cli_session.lock().unwrap().is_some(),
+        "warm session must remain intact while switch-account login is in progress"
+    );
+
+    // Pressing Esc cancels login without bumping auth_epochs or calling logout.
+    state.cancel_active_auth_login();
+    assert_eq!(state.current_auth_epoch("agy"), 0);
+    assert!(state.cli_session.lock().unwrap().is_some());
+    assert!(
+        logout_calls.lock().unwrap().is_empty(),
+        "agy switch-account must never invoke background logout before login completes"
+    );
+
+    drop(_guard);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

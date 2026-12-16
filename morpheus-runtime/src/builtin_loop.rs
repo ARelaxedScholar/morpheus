@@ -446,6 +446,16 @@ impl std::io::Write for DigestWriter {
     }
 }
 
+const LOW_FUEL_WRAPUP_THRESHOLD: u64 = 4;
+
+fn low_fuel_wrapup_cue(remaining_fuel: u64, fuel_initial: u64) -> String {
+    format!(
+        "\n\n[LOW FUEL WARNING: {remaining_fuel}/{fuel_initial} turns remaining]\n\
+         Fuel cutoff is imminent. Stop exploratory work, commit pending changes, \
+         and wrap up your final response before fuel reaches 0."
+    )
+}
+
 fn request_digest(request: &ProviderRequest) -> Result<(u64, String)> {
     let mut writer = DigestWriter {
         hasher: Sha256::new(),
@@ -1129,9 +1139,23 @@ impl<'a> LoopState<'a> {
     }
 
     fn plan_turn(&self) -> Result<TurnPlan> {
+        let low_fuel_cue = (self.policy.budget_meter == morpheus_core::BudgetMeterMode::Visible
+            && self.remaining_fuel > 0
+            && self.remaining_fuel <= LOW_FUEL_WRAPUP_THRESHOLD)
+            .then(|| low_fuel_wrapup_cue(self.remaining_fuel, self.grant.max_fuel));
+        let (system, system_json_bytes) = match low_fuel_cue {
+            Some(cue) => {
+                let mut s = String::with_capacity(self.shaped_system.len() + cue.len());
+                s.push_str(&self.shaped_system);
+                s.push_str(&cue);
+                let bytes = serde_json::to_vec(&s)?.len() as u64;
+                (s, bytes)
+            }
+            None => (self.shaped_system.clone(), self.shaped_system_json_bytes),
+        };
         let request = ProviderRequest {
             model: self.model.clone(),
-            system: self.shaped_system.clone(),
+            system,
             messages: Arc::clone(&self.messages),
             tools: Arc::clone(&self.active_tools),
             max_tokens: self.max_output_tokens,
@@ -1145,7 +1169,7 @@ impl<'a> LoopState<'a> {
         // so its exact serialized length is a pure O(1) delta without cloning
         // or re-serializing the entire conversation history and images.
         let full_bytes_len = prefix_bytes
-            .saturating_sub(self.shaped_system_json_bytes)
+            .saturating_sub(system_json_bytes)
             .saturating_add(self.full_system_json_bytes)
             .saturating_sub(self.active_tools_bytes)
             .saturating_add(self.expanded_tools_bytes);

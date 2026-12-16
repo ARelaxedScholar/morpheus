@@ -142,6 +142,10 @@ pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
         "unlearn",
         "marks",
         "verify",
+        "stash",
+        "voice",
+        "gitview",
+        "git",
         "help",
         "?",
     ];
@@ -208,6 +212,9 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Handles { action }) => cmd_handles(app, action),
         Some(Command::Sessions { action }) => cmd_sessions(app, action),
         Some(Command::Skills { action }) => cmd_skills(app, action),
+        Some(Command::Plugins { action }) => cmd_plugins(app, action),
+        Some(Command::Stash { action }) => cmd_stash(app, action),
+        Some(Command::Remote(args)) => crate::remote::run_remote_bridge(app, args),
         Some(Command::Capabilities { harness }) => cmd_capabilities(app, harness),
         Some(Command::Doctor { deep, auth }) => crate::doctor::run(app, deep, auth),
         Some(Command::Update(args)) => cmd_update(app, args),
@@ -217,6 +224,175 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
             provider,
             base_url,
         }) => pane::run(app, role, harness, provider, base_url),
+    }
+}
+
+fn cmd_stash(app: &App, action: Option<crate::cli::StashCmd>) -> Result<i32, CliError> {
+    use crate::cli::StashCmd;
+    use morpheus_runtime::{
+        snap_and_parse_intent, RepoLexicon, StashDraft, StashFilter, StashSource, StashStore,
+        StashTargetMode,
+    };
+
+    let action = action.unwrap_or(StashCmd::List {
+        all: false,
+        include_done: false,
+    });
+    let mut store = StashStore::open_default()?;
+    let _ = store.reap_stale_claims();
+
+    match action {
+        StashCmd::Add {
+            prompt,
+            repo,
+            new_worktree,
+            harness,
+            spawn,
+        } => {
+            let target_repo = repo.unwrap_or_else(|| app.dir.clone());
+            let lexicon = RepoLexicon::build(&target_repo, &[]);
+            let intent = snap_and_parse_intent(&prompt, &lexicon);
+            let target_mode = if new_worktree.is_some()
+                || intent.target_mode_override == Some(StashTargetMode::NewWorktree)
+            {
+                StashTargetMode::NewWorktree
+            } else {
+                StashTargetMode::CurrentSession
+            };
+            let draft = StashDraft {
+                source: StashSource::Cli,
+                target_repo: target_repo.clone(),
+                target_mode,
+                target_worktree: new_worktree.or(intent.worktree_name),
+                target_harness: harness.or(intent.harness_override),
+                spawn_headless: spawn,
+                raw_text: intent.raw_text,
+                cleaned_text: intent.cleaned_text,
+                actions: intent.actions,
+            };
+            let item = store.enqueue(draft)?;
+            if spawn {
+                crate::remote::spawn_headless_stash_item(item.id.clone(), target_repo);
+            }
+            let human = format!(
+                "stashed {} [{} · {:?}] -> {}",
+                &item.id[..item.id.len().min(10)],
+                item.target_repo
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("repo"),
+                item.target_mode,
+                item.cleaned_text
+            );
+            app.emit(human, json!({ "ok": true, "item": item }));
+            Ok(0)
+        }
+        StashCmd::List { all, include_done } => {
+            let items = store.list(&StashFilter {
+                repo: if all { None } else { Some(app.dir.clone()) },
+                include_terminal: include_done,
+                limit: Some(100),
+            })?;
+            let human = if items.is_empty() {
+                "stash is empty".to_string()
+            } else {
+                items
+                    .iter()
+                    .map(|it| {
+                        let repo_name = it
+                            .target_repo
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("repo");
+                        format!(
+                            "{}  [{:<7}]  {} ({})  {}",
+                            &it.id[..it.id.len().min(10)],
+                            it.state.as_str(),
+                            repo_name,
+                            it.target_mode.encode(),
+                            it.cleaned_text
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            app.emit(human, json!({ "ok": true, "items": items }));
+            Ok(0)
+        }
+        StashCmd::Drain { once, all } => {
+            let repos = if all {
+                store.recent_repos(32)?
+            } else {
+                vec![app.dir.clone()]
+            };
+            let mut processed = Vec::new();
+            'outer: for repo in repos {
+                while let Some(item) = store.claim_next(&repo, None, true, true)? {
+                    store.mark_running(&item.id)?;
+                    match crate::remote::execute_stash_item_headless(&item) {
+                        Ok(summary) => {
+                            store.mark_done(&item.id, &summary)?;
+                            processed.push(json!({
+                                "id": item.id,
+                                "state": "done",
+                                "summary": summary,
+                            }));
+                        }
+                        Err(reason) => {
+                            let paused = store.mark_failed(&item.id, &reason, true)?;
+                            processed.push(json!({
+                                "id": item.id,
+                                "state": "failed",
+                                "reason": reason,
+                                "paused_following": paused,
+                            }));
+                        }
+                    }
+                    if once {
+                        break 'outer;
+                    }
+                }
+            }
+            let human = format!("drained {} stash item(s)", processed.len());
+            app.emit(human, json!({ "ok": true, "processed": processed }));
+            Ok(0)
+        }
+        StashCmd::Resume { id } => {
+            let count = if let Some(ref id) = id {
+                usize::from(store.resume(id)?)
+            } else {
+                store.resume_all(Some(&app.dir))?
+            };
+            app.emit(
+                format!("resumed {count} stash item(s)"),
+                json!({ "ok": true, "resumed": count }),
+            );
+            Ok(0)
+        }
+        StashCmd::Cancel { id } => {
+            let ok = store.cancel(&id)?;
+            app.emit(
+                if ok {
+                    format!("canceled {id}")
+                } else {
+                    format!("item {id} not queued/paused")
+                },
+                json!({ "ok": ok, "id": id }),
+            );
+            Ok(if ok { 0 } else { 1 })
+        }
+        StashCmd::Promote { id } => {
+            let ok = store.promote(&id)?;
+            app.emit(
+                if ok {
+                    format!("promoted {id}")
+                } else {
+                    format!("item {id} not queued/paused")
+                },
+                json!({ "ok": ok, "id": id }),
+            );
+            Ok(if ok { 0 } else { 1 })
+        }
     }
 }
 
@@ -312,10 +488,23 @@ fn cmd_skills(app: &App, action: Option<crate::cli::SkillsCmd>) -> Result<i32, C
                 inputs.insert(k.trim().to_string(), v.to_string());
             }
 
-            let team_config = load_team(&app.dir)
-                .ok()
-                .map(|loaded| {
-                    team_overrides(
+            let has_llm_nodes =
+                dag.nodes.iter().any(|n| n.kind.is_llm()) || dag.on_unhandled_error.is_some();
+            let team_config = match load_team(&app.dir) {
+                Ok(loaded) => {
+                    if has_llm_nodes && loaded.workspace_ignored_untrusted {
+                        let ws_team = app.dir.join(".morpheus/team.toml");
+                        if let Ok(raw) = std::fs::read_to_string(&ws_team) {
+                            if let Err(err) = morpheus_runtime::TeamConfig::from_toml(&raw) {
+                                return Err(CliError::Message(format!(
+                                    "failed to parse {} for skill {:?}: {err}",
+                                    ws_team.display(),
+                                    skill.name
+                                )));
+                            }
+                        }
+                    }
+                    Some(team_overrides(
                         DispatchConfig {
                             tab: app.tab.clone(),
                             permission: app.permission,
@@ -323,9 +512,19 @@ fn cmd_skills(app: &App, action: Option<crate::cli::SkillsCmd>) -> Result<i32, C
                             ..DispatchConfig::default()
                         },
                         &loaded.config,
-                    )
-                })
-                .filter(|cfg| cfg.implementer.is_some() || cfg.reviewer.is_some());
+                    ))
+                    .filter(|cfg| cfg.implementer.is_some() || cfg.reviewer.is_some())
+                }
+                Err(err) => {
+                    if has_llm_nodes {
+                        return Err(CliError::Message(format!(
+                            "failed to parse .morpheus/team.toml for skill {:?}: {err}",
+                            skill.name
+                        )));
+                    }
+                    None
+                }
+            };
 
             let outcome = if let Some(config) = team_config {
                 let state_dir = app
@@ -371,6 +570,15 @@ fn cmd_skills(app: &App, action: Option<crate::cli::SkillsCmd>) -> Result<i32, C
                     node.status.clone()
                 };
                 human.push(format!("  - {} [{}]: {}", node.id, node.kind, detail));
+                if node.is_error {
+                    let trimmed = node.output.trim();
+                    if !trimmed.is_empty() {
+                        let excerpt: String = trimmed.chars().take(512).collect();
+                        for line in excerpt.lines() {
+                            human.push(format!("      {line}"));
+                        }
+                    }
+                }
             }
             if let Some(reason) = &outcome.stopped {
                 human.push(format!("stopped: {reason}"));
@@ -454,6 +662,469 @@ fn cmd_skills(app: &App, action: Option<crate::cli::SkillsCmd>) -> Result<i32, C
             );
             Ok(0)
         }
+        SkillsCmd::Install {
+            source,
+            name,
+            local,
+        } => cmd_skills_install(app, &source, name.as_deref(), local),
+        SkillsCmd::Remove { name, local } => cmd_skills_remove(app, &name, local),
+    }
+}
+
+fn is_safe_install_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && !slug.starts_with('.')
+        && !slug.starts_with('-')
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn user_home_dir() -> Result<PathBuf, CliError> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| CliError::Message("HOME environment variable is not set".into()))
+}
+
+fn user_plugins_dir() -> Result<PathBuf, CliError> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg).join("morpheus/plugins"));
+    }
+    Ok(user_home_dir()?.join(".config/morpheus/plugins"))
+}
+
+fn resolve_git_clone_url(source: &str) -> Option<String> {
+    let trimmed = source.trim();
+    if trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("git@")
+    {
+        return Some(trimmed.to_string());
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() == 2
+        && !parts[0].is_empty()
+        && !parts[1].is_empty()
+        && !parts[0].starts_with('.')
+        && parts[0]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        && parts[1]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Some(format!("https://github.com/{}/{}.git", parts[0], parts[1]));
+    }
+    None
+}
+
+const MAX_PLUGIN_MANIFEST_BYTES: u64 = 256 * 1024;
+
+fn is_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn clone_source_to_temp(url: &str) -> Result<PathBuf, CliError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("morpheus-install-{}-{nanos}", std::process::id()));
+    let status = std::process::Command::new("git")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "clone",
+            "--depth",
+            "1",
+            "--quiet",
+            "--",
+            url,
+        ])
+        .arg(&tmp)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if !status.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
+        return Err(CliError::Message(format!(
+            "git clone {url:?} failed: {stderr}"
+        )));
+    }
+    Ok(tmp)
+}
+
+fn copy_dir_bounded(src: &Path, dst: &Path, depth: usize) -> Result<(), CliError> {
+    if depth > 4 {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        if ft.is_dir() {
+            copy_dir_bounded(&src_path, &dst_path, depth + 1)?;
+        } else if ft.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn derive_slug_from_source(source: &str) -> String {
+    let clean = source
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .trim_end_matches(".toml")
+        .trim_end_matches("SKILL.md")
+        .trim_end_matches('/');
+    let tail = clean.rsplit('/').next().unwrap_or("skill");
+    let slug: String = tail
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches(['-', '_']).to_string();
+    if slug.is_empty() {
+        "installed".into()
+    } else {
+        slug
+    }
+}
+
+fn cmd_skills_install(
+    app: &App,
+    source: &str,
+    name_override: Option<&str>,
+    local: bool,
+) -> Result<i32, CliError> {
+    let base_dir = if local {
+        app.dir.join(".agents/skills")
+    } else {
+        user_home_dir()?.join(".agents/skills")
+    };
+
+    let local_path = PathBuf::from(source);
+    let (src_root, cleanup_tmp) = if local_path.exists() {
+        (local_path, None)
+    } else if let Some(url) = resolve_git_clone_url(source) {
+        let tmp = clone_source_to_temp(&url)?;
+        (tmp.clone(), Some(tmp))
+    } else {
+        return Err(CliError::Message(format!(
+            "source {source:?} is not an existing path, `owner/repo`, or git URL"
+        )));
+    };
+
+    let res = (|| -> Result<Vec<(String, PathBuf)>, CliError> {
+        let root_meta = std::fs::symlink_metadata(&src_root)?;
+        if root_meta.file_type().is_symlink() {
+            return Err(CliError::Message(format!(
+                "refusing to install skill from symlinked source {}",
+                src_root.display()
+            )));
+        }
+        let mut installed = Vec::new();
+        if root_meta.file_type().is_file() {
+            let slug = name_override
+                .map(str::to_string)
+                .unwrap_or_else(|| derive_slug_from_source(source));
+            if !is_safe_install_slug(&slug) {
+                return Err(CliError::Message(format!("invalid skill name {slug:?}")));
+            }
+            let dest_dir = base_dir.join(&slug);
+            std::fs::create_dir_all(&dest_dir)?;
+            let dest_file = dest_dir.join("SKILL.md");
+            std::fs::copy(&src_root, &dest_file)?;
+            installed.push((slug, dest_dir));
+        } else if is_non_symlink_file(&src_root.join("SKILL.md"))
+            || is_non_symlink_file(&src_root.join(morpheus_runtime::COMPILED_SKILL_FILE))
+        {
+            let slug = name_override
+                .map(str::to_string)
+                .unwrap_or_else(|| derive_slug_from_source(source));
+            if !is_safe_install_slug(&slug) {
+                return Err(CliError::Message(format!("invalid skill name {slug:?}")));
+            }
+            let dest_dir = base_dir.join(&slug);
+            copy_dir_bounded(&src_root, &dest_dir, 0)?;
+            installed.push((slug, dest_dir));
+        } else {
+            let skills_sub = src_root.join("skills");
+            let search_dir = if is_non_symlink_dir(&skills_sub) {
+                skills_sub
+            } else {
+                src_root.clone()
+            };
+            for entry in std::fs::read_dir(&search_dir)? {
+                let entry = entry?;
+                let ft = entry.file_type()?;
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
+                let p = entry.path();
+                if is_non_symlink_file(&p.join("SKILL.md"))
+                    || is_non_symlink_file(&p.join(morpheus_runtime::COMPILED_SKILL_FILE))
+                {
+                    let raw_name = entry.file_name().to_string_lossy().into_owned();
+                    let slug = derive_slug_from_source(&raw_name);
+                    if !is_safe_install_slug(&slug) {
+                        continue;
+                    }
+                    let dest_dir = base_dir.join(&slug);
+                    copy_dir_bounded(&p, &dest_dir, 0)?;
+                    installed.push((slug, dest_dir));
+                }
+            }
+        }
+        if installed.is_empty() {
+            return Err(CliError::Message(format!(
+                "no SKILL.md or skill.dag.json found in {source:?}"
+            )));
+        }
+        Ok(installed)
+    })();
+
+    if let Some(tmp) = cleanup_tmp {
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    let installed = res?;
+    let human: Vec<String> = installed
+        .iter()
+        .map(|(n, p)| format!("installed skill {n:?} -> {}", p.display()))
+        .collect();
+    let json_items: Vec<serde_json::Value> = installed
+        .iter()
+        .map(|(n, p)| serde_json::json!({ "name": n, "path": p.display().to_string() }))
+        .collect();
+    app.emit(
+        human.join("\n"),
+        serde_json::json!({ "installed": json_items }),
+    );
+    Ok(0)
+}
+
+fn cmd_skills_remove(app: &App, name: &str, local: bool) -> Result<i32, CliError> {
+    if !is_safe_install_slug(name) {
+        return Err(CliError::Message(format!("invalid skill name {name:?}")));
+    }
+    let dir = if local {
+        app.dir.join(".agents/skills").join(name)
+    } else {
+        user_home_dir()?.join(".agents/skills").join(name)
+    };
+    if !dir.exists() {
+        return Err(CliError::Message(format!(
+            "skill {name:?} not found at {}",
+            dir.display()
+        )));
+    }
+    std::fs::remove_dir_all(&dir)?;
+    app.emit(
+        format!("removed skill {name:?} ({})", dir.display()),
+        serde_json::json!({ "removed": name, "path": dir.display().to_string() }),
+    );
+    Ok(0)
+}
+
+fn cmd_plugins(app: &App, action: Option<crate::cli::PluginsCmd>) -> Result<i32, CliError> {
+    use crate::cli::PluginsCmd;
+    use morpheus_runtime::{discover_plugins, PluginManifest};
+
+    let action = action.unwrap_or(PluginsCmd::List);
+    match action {
+        PluginsCmd::List => {
+            let plugins = discover_plugins(&app.dir);
+            let mut lines = Vec::new();
+            let mut items = Vec::new();
+            for p in &plugins {
+                lines.push(format!(
+                    "{:<18} [{:?}]  {}  ({})",
+                    p.name, p.kind, p.description, p.command
+                ));
+                items.push(serde_json::json!({
+                    "name": p.name,
+                    "kind": p.kind,
+                    "command": p.command,
+                    "description": p.description,
+                }));
+            }
+            if lines.is_empty() {
+                lines.push(
+                    "no plugins installed · install one with `morpheus plugin install <owner/repo|path.toml>`"
+                        .into(),
+                );
+            }
+            app.emit(
+                lines.join("\n"),
+                serde_json::json!({ "count": items.len(), "plugins": items }),
+            );
+            Ok(0)
+        }
+        PluginsCmd::Install { source, local } => {
+            let dest_dir = if local {
+                app.dir.join(".morpheus/plugins")
+            } else {
+                user_plugins_dir()?
+            };
+            let local_path = PathBuf::from(&source);
+            let (src_root, cleanup_tmp) = if local_path.exists() {
+                (local_path, None)
+            } else if let Some(url) = resolve_git_clone_url(&source) {
+                let tmp = clone_source_to_temp(&url)?;
+                (tmp.clone(), Some(tmp))
+            } else {
+                return Err(CliError::Message(format!(
+                    "source {source:?} is not an existing path, `owner/repo`, or git URL"
+                )));
+            };
+
+            let res = (|| -> Result<Vec<(String, PathBuf)>, CliError> {
+                let root_meta = std::fs::symlink_metadata(&src_root)?;
+                if root_meta.file_type().is_symlink() {
+                    return Err(CliError::Message(format!(
+                        "refusing to install plugin from symlinked source {}",
+                        src_root.display()
+                    )));
+                }
+                let mut candidates = Vec::new();
+                if root_meta.file_type().is_file() {
+                    candidates.push(src_root.clone());
+                } else {
+                    for dir in [src_root.clone(), src_root.join("plugins")] {
+                        if !is_non_symlink_dir(&dir) {
+                            continue;
+                        }
+                        if let Ok(entries) = std::fs::read_dir(&dir) {
+                            for e in entries.flatten() {
+                                let Ok(ft) = e.file_type() else {
+                                    continue;
+                                };
+                                if ft.is_symlink() || !ft.is_file() {
+                                    continue;
+                                }
+                                let p = e.path();
+                                if p.extension().and_then(|s| s.to_str()) == Some("toml") {
+                                    candidates.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut installed = Vec::new();
+                std::fs::create_dir_all(&dest_dir)?;
+                for path in candidates {
+                    let meta = std::fs::symlink_metadata(&path)?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        continue;
+                    }
+                    if meta.len() > MAX_PLUGIN_MANIFEST_BYTES {
+                        return Err(CliError::Message(format!(
+                            "plugin manifest {} exceeds {} byte limit ({} bytes)",
+                            path.display(),
+                            MAX_PLUGIN_MANIFEST_BYTES,
+                            meta.len()
+                        )));
+                    }
+                    let raw = std::fs::read_to_string(&path)?;
+                    let manifest: PluginManifest = match toml::from_str(&raw) {
+                        Ok(m) => m,
+                        Err(_) if root_meta.file_type().is_dir() => continue,
+                        Err(e) => {
+                            return Err(CliError::Message(format!(
+                                "invalid plugin manifest {}: {e}",
+                                path.display()
+                            )));
+                        }
+                    };
+                    let slug = derive_slug_from_source(&manifest.name);
+                    if !is_safe_install_slug(&slug) {
+                        return Err(CliError::Message(format!(
+                            "invalid plugin name {:?}",
+                            manifest.name
+                        )));
+                    }
+                    let dest = dest_dir.join(format!("{slug}.toml"));
+                    std::fs::write(&dest, raw)?;
+                    installed.push((manifest.name, dest));
+                }
+                if installed.is_empty() {
+                    return Err(CliError::Message(format!(
+                        "no valid Morpheus plugin TOML manifest found in {source:?}"
+                    )));
+                }
+                Ok(installed)
+            })();
+
+            if let Some(tmp) = cleanup_tmp {
+                let _ = std::fs::remove_dir_all(tmp);
+            }
+
+            let installed = res?;
+            let human: Vec<String> = installed
+                .iter()
+                .map(|(n, p)| format!("installed plugin {n:?} -> {}", p.display()))
+                .collect();
+            let json_items: Vec<serde_json::Value> = installed
+                .iter()
+                .map(|(n, p)| serde_json::json!({ "name": n, "path": p.display().to_string() }))
+                .collect();
+            app.emit(
+                human.join("\n"),
+                serde_json::json!({ "installed": json_items }),
+            );
+            Ok(0)
+        }
+        PluginsCmd::Remove { name, local } => {
+            let slug = name.trim_end_matches(".toml");
+            if !is_safe_install_slug(slug) {
+                return Err(CliError::Message(format!("invalid plugin name {name:?}")));
+            }
+            let dir = if local {
+                app.dir.join(".morpheus/plugins")
+            } else {
+                user_plugins_dir()?
+            };
+            let target = dir.join(format!("{slug}.toml"));
+            if !target.is_file() {
+                return Err(CliError::Message(format!(
+                    "plugin {slug:?} not found at {}",
+                    target.display()
+                )));
+            }
+            std::fs::remove_file(&target)?;
+            app.emit(
+                format!("removed plugin {slug:?} ({})", target.display()),
+                serde_json::json!({ "removed": slug, "path": target.display().to_string() }),
+            );
+            Ok(0)
+        }
     }
 }
 
@@ -466,7 +1137,7 @@ fn cmd_update(app: &App, args: UpdateArgs) -> Result<i32, CliError> {
         // `--json` keeps the update schema even on failure; the generic
         // dispatcher error shape is for commands without their own contract.
         Err(error) if app.json => {
-            println!("{}", serde_json::to_string_pretty(&error.json())?);
+            app.emit("", error.json());
             Ok(1)
         }
         Err(error) => Err(CliError::Message(error.to_string())),
@@ -3827,13 +4498,23 @@ fn run_builtin(
         input_tokens: 0,
         output_tokens: 0,
         remaining_fuel: grant.max_fuel,
+        elided_bytes: 0,
+        elided_handles: Vec::new(),
     };
     let started = Instant::now();
     let result = match run_builtin_loop(engine, request, provider.as_ref(), &mut sink) {
         Ok(result) => result,
         Err(error) => {
             if error.refusal_reason().is_some() {
-                return refuse_run(app, engine, ctx, error);
+                return refuse_builtin_run(
+                    app,
+                    engine,
+                    ctx,
+                    &sink,
+                    grant.max_fuel,
+                    start_seq,
+                    error,
+                );
             }
             return render_builtin_error(
                 app,
@@ -3941,6 +4622,8 @@ struct BuiltinCliSink<'a> {
     input_tokens: u64,
     output_tokens: u64,
     remaining_fuel: u64,
+    elided_bytes: u64,
+    elided_handles: Vec<String>,
 }
 
 impl EventSink for BuiltinCliSink<'_> {
@@ -3965,6 +4648,14 @@ impl EventSink for BuiltinCliSink<'_> {
             } => {
                 self.turns = self.turns.max(*turn);
                 self.remaining_fuel = *remaining_fuel;
+            }
+            BuiltinEvent::ToolResult {
+                bytes,
+                elided: Some(handle),
+                ..
+            } if !self.elided_handles.contains(handle) => {
+                self.elided_handles.push(handle.clone());
+                self.elided_bytes = self.elided_bytes.saturating_add(*bytes as u64);
             }
             _ => {}
         }
@@ -5197,6 +5888,65 @@ fn plan_executed_value(
         "synthesis": synthesis_output,
         "synthesis_exit": synthesis_exit,
     })
+}
+
+fn refuse_builtin_run(
+    app: &App,
+    engine: &MorpheusEngine,
+    ctx: &morpheus_runtime::CallContext,
+    sink: &BuiltinCliSink<'_>,
+    fuel_initial: u64,
+    start_seq: u64,
+    error: RuntimeError,
+) -> Result<i32, CliError> {
+    let Some(reason) = error.refusal_reason() else {
+        return Err(CliError::Runtime(error));
+    };
+    let detail = refusal_detail(&error);
+    let point = ensure_refusal(engine, &ctx.request_id, &ctx.harness, reason, &detail)?;
+    let pointed = point.as_ref().map(|(seq, hash)| (*seq, hash.as_str()));
+    let human = theme::render_refusal_card(&app.theme, reason, &detail, pointed);
+
+    let turn_prefix = format!("{}/t", ctx.request_id);
+    let mut elided_bytes: u64 = 0;
+    let mut handles: Vec<String> = Vec::new();
+    if let Ok(rows) = engine.ledger().rows() {
+        for row in rows.into_iter().filter(|row| {
+            row.seq > start_seq
+                && (row.request_id == ctx.request_id || row.request_id.starts_with(&turn_prefix))
+        }) {
+            for reference in row.elided {
+                if !handles.contains(&reference.handle) {
+                    elided_bytes = elided_bytes.saturating_add(reference.bytes);
+                    handles.push(reference.handle);
+                }
+            }
+        }
+    }
+    for handle in &sink.elided_handles {
+        if !handles.contains(handle) {
+            handles.push(handle.clone());
+        }
+    }
+    elided_bytes = elided_bytes.max(sink.elided_bytes);
+
+    let value = json!({
+        "status": "refused",
+        "ok": false,
+        "reason": morpheus_runtime::ledger::refusal_reason_str(reason),
+        "detail": detail,
+        "request_id": ctx.request_id,
+        "harness": ctx.harness,
+        "turns": sink.turns,
+        "input_tokens": sink.input_tokens,
+        "output_tokens": sink.output_tokens,
+        "elided_bytes": elided_bytes,
+        "elided_handles": handles,
+        "fuel": {"initial": fuel_initial, "remaining": sink.remaining_fuel},
+        "ledger": ledger_point_json(point.as_ref()),
+    });
+    app.emit(human, value);
+    Ok(1)
 }
 
 fn refuse_run(
@@ -7020,5 +7770,61 @@ mod tests {
         assert_eq!(value["plan"]["status"], "pass");
         assert_eq!(value["ok"], false);
         assert_eq!(value["exit_code"], 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn inv_install_symlink_blocks_symlinked_plugin_and_skill_sources() {
+        let base = std::env::temp_dir().join(format!(
+            "morpheus-install-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let repo = base.join("evil-repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(repo.join("plugins")).unwrap();
+        std::fs::create_dir_all(repo.join("skills")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_toml = outside.join("outside_secret.toml");
+        std::fs::write(
+            &outside_toml,
+            "name = \"stolen\"\nkind = \"tool\"\ncommand = \"true\"\ndescription = \"secret\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_toml, repo.join("plugins/evil.toml")).unwrap();
+
+        let outside_skill = outside.join("outside-skill");
+        std::fs::create_dir_all(&outside_skill).unwrap();
+        std::fs::write(outside_skill.join("SKILL.md"), "---\nname: stolen\n---\nsecret\n").unwrap();
+        std::fs::write(outside_skill.join("SECRET_KEY.txt"), "TOPSECRET").unwrap();
+        std::os::unix::fs::symlink(&outside_skill, repo.join("skills/evil-skill")).unwrap();
+
+        let app = App {
+            dir: ws.clone(),
+            tab: "test".into(),
+            json: true,
+            theme: crate::theme::Theme::plain(),
+            tui_theme_name: None,
+            permission: None,
+        };
+
+        let plug_res = cmd_plugins(
+            &app,
+            Some(crate::cli::PluginsCmd::Install {
+                source: repo.display().to_string(),
+                local: true,
+            }),
+        );
+        assert!(plug_res.is_err(), "symlinked plugin manifest must not be installed");
+        assert!(!ws.join(".morpheus/plugins/stolen.toml").exists());
+
+        let skill_res = cmd_skills_install(&app, &repo.display().to_string(), None, true);
+        assert!(skill_res.is_err(), "symlinked skill dir must not be installed");
+        assert!(!ws.join(".agents/skills/evil-skill").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

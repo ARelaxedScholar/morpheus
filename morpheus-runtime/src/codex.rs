@@ -324,12 +324,15 @@ impl CodexSession {
     /// Spawn an explicit command that speaks the app-server protocol. Tests use
     /// this with a Python mock; production always goes through [`Self::spawn`].
     pub fn spawn_with(program: &str, args: &[&str], dir: &Path) -> Result<Self> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::adapters::strip_herdr_env(&mut command);
+        let mut child = command
             .spawn()
             .map_err(|error| RuntimeError::Adapter(format!("spawn {program}: {error}")))?;
         let stdin = child

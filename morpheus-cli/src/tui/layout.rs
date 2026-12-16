@@ -182,6 +182,24 @@ pub(super) fn layout_input(input: &str, width: usize) -> Vec<VisualLine> {
                         cur_cols = 0;
                         last_break = None;
                     }
+                } else if grapheme == " " {
+                    // Absorb the single word-separator space at the wrap
+                    // boundary into the ending visual line's byte span so the
+                    // next line starts flush at column 0 instead of with a
+                    // stray leading space, while keeping `text`/`cols` <= `w`.
+                    let slice = &input[line_start..abs_idx];
+                    let next_start = abs_idx + grapheme.len();
+                    out.push(VisualLine {
+                        start: line_start,
+                        end: next_start,
+                        text: slice.replace('\t', "    "),
+                        cols: str_display_width(slice),
+                        soft_wrapped: true,
+                    });
+                    line_start = next_start;
+                    cur_cols = 0;
+                    last_break = None;
+                    continue;
                 } else {
                     let slice = &input[line_start..abs_idx];
                     out.push(VisualLine {

@@ -13,7 +13,7 @@ use super::{borrow_line, wrapped_single_line_count};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::Color,
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Wrap},
     Frame,
@@ -41,6 +41,9 @@ pub(super) struct TextSelection {
     anchor: Point,
     head: Point,
     rows: BTreeMap<usize, Row>,
+    /// Left chrome column count per captured visual row, kept across `finish()`
+    /// so post-release highlight bounds match the exact selectable text.
+    gutters: BTreeMap<usize, usize>,
     pub dragging: bool,
     pub edge: i8,
     pub width: u16,
@@ -184,6 +187,7 @@ impl TextSelection {
             anchor,
             head: anchor,
             rows: BTreeMap::new(),
+            gutters: BTreeMap::new(),
             dragging: true,
             edge: 0,
             width: rect.width,
@@ -308,6 +312,7 @@ impl TextSelection {
                     let gap_start = rows[part - 1].end.max(chrome_end.min(row.start));
                     display[gap_start..row.start].to_owned()
                 };
+                self.gutters.insert(top + relative, gutter);
                 self.rows.insert(
                     top + relative,
                     Row {
@@ -320,26 +325,63 @@ impl TextSelection {
             offset += count;
         }
     }
-    pub fn highlight(&self, buf: &mut Buffer, rect: Rect, top: usize, bg: Color, fg: Color) {
+    pub fn highlight(&self, buf: &mut Buffer, rect: Rect, top: usize, bg: Option<Color>) {
         if self.anchor == self.head {
             return;
         }
         let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        let width = usize::from(rect.width);
         for y in rect.y..rect.bottom() {
             let index = top + (y - rect.y) as usize;
             if index < a.0 || index > b.0 {
                 continue;
             }
+            let gutter = self.gutters.get(&index).copied().unwrap_or(0).min(width);
+            // Clamp highlight to actual text content so trailing empty cells
+            // and blank lines do not turn into full-width solid bars.
+            let mut content_end: Option<usize> = None;
+            let mut col = gutter;
+            while col < width {
+                let x = rect.x + col as u16;
+                let sym = buf[(x, y)].symbol();
+                let cell_w = Span::raw(sym).width().max(1);
+                if !sym.trim().is_empty() {
+                    content_end = Some((col + cell_w - 1).min(width - 1));
+                }
+                col += cell_w;
+            }
+            let Some(last_content) = content_end else {
+                continue;
+            };
+            let row_left = if index == a.0 {
+                a.1.max(gutter)
+            } else {
+                gutter
+            };
+            let row_right = if index == b.0 {
+                b.1.min(last_content)
+            } else {
+                last_content
+            };
+            if row_left > row_right {
+                continue;
+            }
             let mut x = rect.x;
             while x < rect.right() {
-                let width = Span::raw(buf[(x, y)].symbol()).width().max(1) as u16;
+                let cell_w = Span::raw(buf[(x, y)].symbol()).width().max(1) as u16;
                 let start = (x - rect.x) as usize;
-                if (index, start + width as usize - 1) >= a && (index, start) <= b {
-                    for c in x..(x + width).min(rect.right()) {
-                        buf[(c, y)].set_bg(bg).set_fg(fg);
+                let end = start + cell_w as usize - 1;
+                if end >= row_left && start <= row_right {
+                    for c in x..(x + cell_w).min(rect.right()) {
+                        let cell = &mut buf[(c, y)];
+                        if let Some(bg_color) = bg {
+                            cell.set_bg(bg_color);
+                        } else {
+                            cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
+                        }
                     }
                 }
-                x += width;
+                x += cell_w;
             }
         }
     }
@@ -721,5 +763,100 @@ mod tests {
         // next four-column stop, so the visible (and copied) gap is one space.
         assert_eq!(copied, "notice\nplain tabbed");
         assert_paste_ready(&copied);
+    }
+
+    #[test]
+    fn highlight_hugs_selectable_text_and_preserves_foreground() {
+        let p = TuiPalette::morpheus();
+        let sel_bg = p.selection_bg().expect("rgb theme produces tinted bg");
+        let lines = vec![
+            Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(p.accent)),
+                Span::styled("you  ", Style::default().fg(p.muted)),
+                Span::styled("hello", Style::default().fg(p.code_fg)),
+            ]),
+            Line::default(),
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("world", Style::default().fg(p.text)),
+            ]),
+        ];
+        let rect = Rect::new(0, 0, 24, 4);
+        let mut terminal = Terminal::new(TestBackend::new(24, 4)).unwrap();
+        let mut sel = Some(TextSelection::new(rect, 0, 0, 0));
+        terminal
+            .draw(|f| paint_transcript(f, lines.clone(), rect, 0, 0, &mut sel))
+            .unwrap();
+        let mut sel = sel.unwrap();
+        sel.drag(rect, 0, 23, 2);
+        let copied = sel.finish();
+        assert_eq!(copied, "hello\n\nworld");
+
+        // Re-render and highlight after release: gutters are kept, foregrounds survive.
+        terminal
+            .draw(|f| {
+                f.render_widget(
+                    Paragraph::new(lines.clone()).wrap(Wrap { trim: false }),
+                    rect,
+                );
+                sel.highlight(f.buffer_mut(), rect, 0, Some(sel_bg));
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        // Row 0: `▎ you  ` (cols 0..7) is chrome, `hello` (cols 7..12) is highlighted,
+        // trailing blanks (cols 12..24) are NOT highlighted.
+        for x in 0..7 {
+            assert_ne!(buf[(x, 0)].bg, sel_bg, "chrome col {x} must not highlight");
+        }
+        for x in 7..12 {
+            assert_eq!(buf[(x, 0)].bg, sel_bg, "text col {x} must highlight");
+            assert_eq!(
+                buf[(x, 0)].fg,
+                p.code_fg,
+                "selection must preserve syntax fg at col {x}"
+            );
+        }
+        for x in 12..24 {
+            assert_ne!(
+                buf[(x, 0)].bg,
+                sel_bg,
+                "trailing blank col {x} must not highlight"
+            );
+        }
+        // Row 1: blank line must not paint a full-width bar.
+        for x in 0..24 {
+            assert_ne!(buf[(x, 1)].bg, sel_bg, "blank row col {x} must not highlight");
+        }
+        // Row 2: `  ` (cols 0..2) margin skipped, `world` (cols 2..7) highlighted,
+        // cols 7..24 not highlighted.
+        for x in 0..2 {
+            assert_ne!(buf[(x, 2)].bg, sel_bg, "margin col {x} must not highlight");
+        }
+        for x in 2..7 {
+            assert_eq!(buf[(x, 2)].bg, sel_bg, "text col {x} must highlight");
+        }
+        for x in 7..24 {
+            assert_ne!(
+                buf[(x, 2)].bg,
+                sel_bg,
+                "trailing blank col {x} must not highlight"
+            );
+        }
+
+        // Transparent theme falls back to REVERSED modifier without painting a solid bg.
+        assert_eq!(TuiPalette::transparent().selection_bg(), None);
+        terminal
+            .draw(|f| {
+                f.render_widget(
+                    Paragraph::new(lines.clone()).wrap(Wrap { trim: false }),
+                    rect,
+                );
+                sel.highlight(f.buffer_mut(), rect, 0, None);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        assert!(buf[(7, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(15, 0)].modifier.contains(Modifier::REVERSED));
     }
 }

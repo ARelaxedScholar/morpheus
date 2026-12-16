@@ -42,11 +42,13 @@ pub mod sessions;
 pub mod skill_dag;
 pub mod skill_mine;
 pub mod skills;
+pub mod stash;
 pub mod team;
 pub mod tools;
 pub mod trust;
 pub mod turn_machine;
 pub mod usage;
+pub mod voice;
 
 pub use acp::{
     run_acp_logout, run_acp_prompt, AcpCancelHandle, AcpEvent, AcpPermissionAnswer,
@@ -58,7 +60,8 @@ pub use adapters::{
     discover_custom_harnesses, extract_native_session_id, harness_capabilities, harness_names,
     harness_spec, is_acp_harness, map_toolsets_to_native_tools, read_only_native_tools,
     register_custom_harness_manifest, reload_custom_harnesses, resolve_unenforced_axes,
-    save_user_harness_manifest, supports_interrupt_resume_steering, supports_native_read_only,
+    save_user_harness_manifest, strip_herdr_env, supports_interrupt_resume_steering,
+    supports_native_read_only,
     supports_native_structured_output, user_harnesses_dir, CallContext, CliPrompt,
     HarnessCapabilities, HarnessManifest, HarnessPermissionsManifest, HarnessSpec, NativeCli,
     NativeCliPreview, NativeCliResult, NativeCliSpec, ObservedResponse, PermissionPosture,
@@ -178,6 +181,10 @@ pub use skill_mine::{
     MinedSkillCandidate, MAX_MINED_STEPS, MIN_MINED_STEPS,
 };
 pub use skills::{Skill, SkillRegistry, COMPILED_SKILL_FILE};
+pub use stash::{
+    default_stash_db_path, StashAction, StashDraft, StashFilter, StashItem, StashSource,
+    StashState, StashStore, StashTargetMode, STASH_DB_ENV,
+};
 pub use team::{
     load as load_team, promote_to_workspace as promote_team_to_workspace, save as save_team,
     save_target as team_save_target, save_user as save_user_team,
@@ -195,6 +202,12 @@ pub use usage::{
     format_compact_tokens, format_grouped, input_accounting_for_harness, thread_total_delta,
     HandoffAccountingRecord, HarnessUsageBucket, InputTokenAccounting, SessionUsageLedger,
     TokenTotals, TurnUsage, TurnUsageAccumulator,
+};
+pub use voice::{
+    analyze_pcm_frame, discover_local_whisper_model, normalize_pcm_s16le, pcm_s16le_to_wav,
+    prewarm_local_stt, resolve_stt_endpoint, snap_and_parse_intent, transcribe_wav,
+    transcribe_wav_with_raw, wav_stats, AtomicVoiceMetrics, AudioCapture, RepoLexicon, SttEndpoint,
+    VoiceDeform, VoiceIntent, MAX_CAPTURE_PCM_BYTES, VOICE_SAMPLE_RATE,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -968,6 +968,7 @@ impl PtyLoginSession {
             .env("COLORTERM", "truecolor")
             .env("COLUMNS", cols.to_string())
             .env("LINES", rows.to_string());
+        morpheus_runtime::strip_herdr_env(&mut cmd);
 
         // SAFETY: only async-signal-safe syscalls are called inside `pre_exec`.
         unsafe {

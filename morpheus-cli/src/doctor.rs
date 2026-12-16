@@ -103,7 +103,7 @@ pub fn run(app: &App, deep: bool, auth: bool) -> Result<i32, CliError> {
                 "duration_ms": check.duration_ms,
             })).collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        app.emit("", value);
     } else {
         let mut out = String::new();
         let mode_label = match (deep, auth) {

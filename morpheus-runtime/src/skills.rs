@@ -63,6 +63,39 @@ impl Skill {
     /// is clamped so one skill cannot consume the whole context window.
     pub fn prompt_block(&self) -> String {
         let mut body = self.body.trim().to_string();
+        if body.is_empty() {
+            if let Some(dag) = &self.compiled {
+                let mut lines = Vec::new();
+                if !self.description.trim().is_empty() {
+                    lines.push(self.description.trim().to_string());
+                } else if !dag.description.trim().is_empty() {
+                    lines.push(dag.description.trim().to_string());
+                }
+                let hash_label = self
+                    .dag_sha256
+                    .as_deref()
+                    .map(|h| format!(" · dag_sha256:{h}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "Compiled workflow ({} node(s){hash_label}). Execute it in-process with `load_skill(name={:?}, run=true)`.",
+                    dag.nodes.len(),
+                    self.name
+                ));
+                if !dag.nodes.is_empty() {
+                    let summary: Vec<String> = dag
+                        .nodes
+                        .iter()
+                        .map(|n| format!("{} [{}]", n.id, n.kind.label()))
+                        .collect();
+                    lines.push(format!("Nodes: {}", summary.join(", ")));
+                }
+                body = lines.join("\n");
+            } else if !self.description.trim().is_empty() {
+                body = self.description.trim().to_string();
+            } else {
+                body = format!("Skill {:?} (no prose body provided).", self.name);
+            }
+        }
         if body.len() > MAX_INJECTED_SKILL_BYTES {
             let mut boundary = MAX_INJECTED_SKILL_BYTES;
             while boundary > 0 && !body.is_char_boundary(boundary) {
@@ -242,7 +275,14 @@ fn collect_root(
     for (path, is_dir) in candidates {
         if is_dir {
             let skill_md = path.join("SKILL.md");
-            let dag_file = path.join(COMPILED_SKILL_FILE);
+            let dag_file = {
+                let primary = path.join(COMPILED_SKILL_FILE);
+                if primary.is_file() {
+                    primary
+                } else {
+                    path.join("SKILL.json")
+                }
+            };
             let compiled =
                 read_bounded_skill_file(&dag_file).and_then(|raw| parse_compiled_skill(&raw).ok());
             let fallback_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");

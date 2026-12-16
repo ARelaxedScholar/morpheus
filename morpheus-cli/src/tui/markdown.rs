@@ -14,8 +14,58 @@ pub(super) struct Markdown<'a> {
 impl Markdown<'_> {
     pub fn render(&self, lines: &mut Vec<Row>, text: &str) {
         let mut code = false;
+        let mut mermaid_buf: Option<Vec<&str>> = None;
         for raw in text.lines() {
+            let trimmed = raw.trim_start();
+            if let Some(buf) = mermaid_buf.as_mut() {
+                if trimmed.starts_with("```") {
+                    let src = buf.join("\n");
+                    mermaid_buf = None;
+                    let p = self.palette;
+                    if !self.details {
+                        if let Some(rendered) =
+                            super::mermaid::render_mermaid_block(&src, self.width, p)
+                        {
+                            let start = lines.len();
+                            lines.push(Line::styled(
+                                "  ▎ mermaid (diagram · Ctrl+O source)",
+                                Style::default().fg(p.muted).bg(p.surface_alt),
+                            ));
+                            lines.extend(rendered);
+                            super::normalize_display_lines(&mut lines[start..]);
+                            continue;
+                        }
+                    }
+                    // Fallback to standard fenced code block when details mode is on
+                    // or diagram syntax is unsupported.
+                    let mut fallback_code = false;
+                    self.line(lines, &mut fallback_code, "```mermaid");
+                    for mline in src.lines() {
+                        self.line(lines, &mut fallback_code, mline);
+                    }
+                    self.line(lines, &mut fallback_code, "```");
+                    continue;
+                }
+                buf.push(raw);
+                continue;
+            }
+            if !code {
+                if let Some(rest) = trimmed.strip_prefix("```") {
+                    if rest.trim().eq_ignore_ascii_case("mermaid") {
+                        mermaid_buf = Some(Vec::new());
+                        continue;
+                    }
+                }
+            }
             self.line(lines, &mut code, raw);
+        }
+        // Unclosed streaming mermaid fence: render as normal code until closing ``` arrives.
+        if let Some(buf) = mermaid_buf {
+            let mut fallback_code = false;
+            self.line(lines, &mut fallback_code, "```mermaid");
+            for mline in buf {
+                self.line(lines, &mut fallback_code, mline);
+            }
         }
     }
 

@@ -1982,6 +1982,34 @@ pub struct NativeCliPreview {
     pub metrics: ShapedMetrics,
 }
 
+/// Strip Herdr terminal-multiplexer session variables from a child harness
+/// command so wrapped harnesses (`agy`, `claude`, `codex`, `pi`, etc.) cannot
+/// invoke their Herdr hooks and hijack the parent Morpheus pane's identity or
+/// restart command.
+pub fn strip_herdr_env(command: &mut Command) {
+    const KNOWN_KEYS: &[&str] = &[
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_SOCKET_PATH",
+        "HERDR_TAB_ID",
+        "HERDR_WORKSPACE_ID",
+        "HERDR_SESSION_NAME",
+        "HERDR_BIN_PATH",
+        "HERDR_STARTUP_CWD",
+    ];
+    for key in KNOWN_KEYS {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|name| name.starts_with("HERDR_"))
+        {
+            command.env_remove(key);
+        }
+    }
+}
+
 impl<'a> NativeCli<'a> {
     pub fn new(ledger: &'a SightLedger) -> Self {
         Self { ledger }
@@ -2267,6 +2295,7 @@ impl<'a> NativeCli<'a> {
         let mut command = Command::new(cli.program);
         command.args(args);
         command.current_dir(cwd);
+        strip_herdr_env(&mut command);
         Ok((command, schema_guard))
     }
 
@@ -4965,5 +4994,24 @@ allow = ["--auto"]
 
         drop(monitor);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_herdr_env_removes_herdr_variables_from_child_command() {
+        let mut cmd = Command::new("agy");
+        cmd.env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w4:p8")
+            .env("HERDR_SOCKET_PATH", "/tmp/herdr.sock")
+            .env("MORPHEUS_KEEP_ME", "yes");
+        strip_herdr_env(&mut cmd);
+
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("HERDR_ENV"), Some(&None));
+        assert_eq!(envs.get("HERDR_PANE_ID"), Some(&None));
+        assert_eq!(envs.get("HERDR_SOCKET_PATH"), Some(&None));
+        assert_eq!(envs.get("MORPHEUS_KEEP_ME"), Some(&Some("yes".to_string())));
     }
 }

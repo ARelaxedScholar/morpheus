@@ -189,11 +189,28 @@ pub enum Command {
         action: Option<SessionsCmd>,
     },
 
-    /// List discovered skills and execute compiled DAG skills (`--json` for agents).
+    /// List, install, remove, and execute skills (`--json` for agents).
+    #[command(visible_alias = "skill")]
     Skills {
         #[command(subcommand)]
         action: Option<SkillsCmd>,
     },
+
+    /// List, install, and remove zero-MCP plugins (`--json` for agents).
+    #[command(visible_alias = "plugin")]
+    Plugins {
+        #[command(subcommand)]
+        action: Option<PluginsCmd>,
+    },
+
+    /// Durable cross-project intent stash queue (`--json` for scripts and agents).
+    Stash {
+        #[command(subcommand)]
+        action: Option<StashCmd>,
+    },
+
+    /// Opt-in local/Tailscale HTTP+SSE phone bridge with the 4D Pentachoron PWA.
+    Remote(RemoteArgs),
 
     /// Inspect typed adapter and harness capabilities (`--json` for agents).
     Capabilities {
@@ -267,6 +284,47 @@ pub enum SkillsCmd {
         /// Write the top mined workflow to `.agents/skills/<NAME>/skill.dag.json`.
         #[arg(long, value_name = "NAME")]
         write: Option<String>,
+    },
+    /// Install a skill from a local path, `owner/repo` GitHub slug, or git URL.
+    Install {
+        /// Local directory / `SKILL.md` path, `owner/repo`, or `https://...` git URL.
+        source: String,
+        /// Override the installed skill directory name.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Install into `<workspace>/.agents/skills/` instead of `~/.agents/skills/`.
+        #[arg(long)]
+        local: bool,
+    },
+    /// Remove an installed skill by name.
+    Remove {
+        /// Installed skill directory name.
+        name: String,
+        /// Remove from `<workspace>/.agents/skills/` instead of `~/.agents/skills/`.
+        #[arg(long)]
+        local: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PluginsCmd {
+    /// List discovered plugins from the workspace and user config.
+    List,
+    /// Install and validate TOML plugin manifest(s) from a local path, `owner/repo`, or git URL.
+    Install {
+        /// Local `.toml` / directory path, `owner/repo`, or `https://...` git URL.
+        source: String,
+        /// Install into `<workspace>/.morpheus/plugins/` instead of `~/.config/morpheus/plugins/`.
+        #[arg(long)]
+        local: bool,
+    },
+    /// Remove an installed plugin manifest by name.
+    Remove {
+        /// Plugin manifest name (with or without `.toml`).
+        name: String,
+        /// Remove from `<workspace>/.morpheus/plugins/` instead of `~/.config/morpheus/plugins/`.
+        #[arg(long)]
+        local: bool,
     },
 }
 
@@ -970,7 +1028,77 @@ pub enum ArtifactsCmd {
     },
     /// Inspect one artifact by handle, mark hash, or `<run_id>:<step_id>`.
     Inspect {
+        /// Artifact id.
         #[arg(value_name = "ID")]
         id: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StashCmd {
+    /// Enqueue a prompt or intent durably into `stash.db`.
+    Add {
+        /// Prompt text to stash.
+        #[arg(value_name = "PROMPT")]
+        prompt: String,
+        /// Target repository path (defaults to --dir).
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+        /// Target a fresh isolated Git worktree instead of the active session.
+        #[arg(long = "new-worktree", value_name = "NAME")]
+        new_worktree: Option<String>,
+        /// Optional harness override (e.g. codex, claude, morpheus).
+        #[arg(long, value_name = "NAME")]
+        harness: Option<String>,
+        /// Immediately spawn a headless `morpheus run` (in an isolated worktree if requested)
+        /// for trusted workspaces instead of waiting for an open pane.
+        #[arg(long)]
+        spawn: bool,
+    },
+    /// List stashed items.
+    List {
+        /// Show items across all repositories instead of only --dir.
+        #[arg(long)]
+        all: bool,
+        /// Include completed, failed, and canceled items.
+        #[arg(long = "include-done")]
+        include_done: bool,
+    },
+    /// Drain queued stashes for the current workspace (or --all trusted workspaces).
+    Drain {
+        /// Drain at most one item and exit.
+        #[arg(long)]
+        once: bool,
+        /// Drain across all trusted workspaces with pending items.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Resume a paused/failed item (or all paused items in --dir when omitted).
+    Resume {
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+    },
+    /// Cancel a queued or paused item.
+    Cancel {
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Move a queued item to the front of the stash.
+    Promote {
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct RemoteArgs {
+    /// Bind address (defaults to 127.0.0.1:7742; pass a Tailscale/LAN IP explicitly when desired).
+    #[arg(long, default_value = "127.0.0.1:7742", value_name = "ADDR")]
+    pub bind: String,
+    /// Optional explicit bearer token (otherwise a random 256-bit token is generated).
+    #[arg(long, value_name = "TOKEN")]
+    pub token: Option<String>,
+    /// Also drain trusted stash items for closed projects in the background while serving.
+    #[arg(long)]
+    pub drain: bool,
 }
