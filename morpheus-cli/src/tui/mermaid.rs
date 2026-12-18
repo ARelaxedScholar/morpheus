@@ -120,11 +120,8 @@ fn render_flowchart(
     let edge_label_style = Style::default().fg(p.text_dim);
 
     // Compact horizontal chain when `LR` fits comfortably, otherwise crisp vertical cards.
-    let can_chain_lr = horizontal
-        && edges.len() <= 5
-        && edges
-            .windows(2)
-            .all(|w| w[0].to == w[1].from);
+    let can_chain_lr =
+        horizontal && edges.len() <= 5 && edges.windows(2).all(|w| w[0].to == w[1].from);
 
     if can_chain_lr {
         let mut chain_ids = Vec::with_capacity(edges.len() + 1);
@@ -296,14 +293,21 @@ fn render_sequence(src: &str, max_width: usize, p: &TuiPalette) -> Option<Vec<Li
     }
     out.push(Line::from(header_spans));
     out.push(Line::styled(
-        format!("  {}", "─".repeat(max_width.saturating_sub(6).clamp(16, 60))),
+        format!(
+            "  {}",
+            "─".repeat(max_width.saturating_sub(6).clamp(16, 60))
+        ),
         Style::default().fg(p.muted),
     ));
 
     for m in &msgs {
         let from_lbl = aliases.get(&m.from).map(String::as_str).unwrap_or(&m.from);
         let to_lbl = aliases.get(&m.to).map(String::as_str).unwrap_or(&m.to);
-        let arrow = if m.dashed { " ┄┄▶ " } else { " ──▶ " };
+        let arrow = if m.dashed {
+            " ┄┄▶ "
+        } else {
+            " ──▶ "
+        };
         let mut spans = vec![
             Span::raw("  "),
             Span::styled(from_lbl.to_string(), actor_style),
@@ -477,7 +481,12 @@ mod tests {
         let lines = render_mermaid_block(src, 100, &p).expect("renders flowchart");
         let joined: String = lines
             .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(joined.contains("Voice"));
@@ -494,7 +503,12 @@ mod tests {
         let lines = render_mermaid_block(src, 80, &p).expect("renders sequence");
         let joined: String = lines
             .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(joined.contains("[User]"));

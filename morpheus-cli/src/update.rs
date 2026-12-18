@@ -458,10 +458,18 @@ fn tail(text: &str, max_bytes: usize) -> String {
 /// `--dest`, else the running binary when it is a real install (not a Cargo
 /// `target/` build), else `~/.local/bin/morpheus`.
 fn resolve_install_path(dest: Option<PathBuf>) -> Result<PathBuf, UpdateError> {
+    resolve_install_path_from(dest, std::env::current_exe().ok(), home_dir())
+}
+
+fn resolve_install_path_from(
+    dest: Option<PathBuf>,
+    current: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf, UpdateError> {
     if let Some(dest) = dest {
         return Ok(dest);
     }
-    let current = std::env::current_exe().ok();
+    let current = current.map(morpheus_runtime::sanitize_deleted_exe_path);
     if let Some(path) = current.as_ref() {
         let in_cargo_target = path
             .components()
@@ -470,7 +478,7 @@ fn resolve_install_path(dest: Option<PathBuf>) -> Result<PathBuf, UpdateError> {
             return Ok(path.clone());
         }
     }
-    if let Some(home) = home_dir() {
+    if let Some(home) = home {
         return Ok(home.join(".local").join("bin").join(executable_name()));
     }
     current.ok_or_else(|| UpdateError::new("cannot resolve install path; pass --dest"))
@@ -894,5 +902,34 @@ mod tests {
         assert_eq!(find_member("./morpheus\n").as_deref(), Some("./morpheus"));
         assert_eq!(find_member("nested/morpheus\n"), None);
         assert_eq!(find_member("other\n"), None);
+    }
+
+    #[test]
+    fn resolve_install_path_sanitizes_deleted_current_exe() {
+        let deleted_install = PathBuf::from("/opt/morpheus/bin/morpheus (deleted)");
+        let home = PathBuf::from("/home/tester");
+        let resolved =
+            resolve_install_path_from(None, Some(deleted_install), Some(home.clone())).unwrap();
+        assert_eq!(resolved, PathBuf::from("/opt/morpheus/bin/morpheus"));
+        assert!(
+            !resolved.display().to_string().contains(" (deleted)"),
+            "install path must never retain (deleted): {}",
+            resolved.display()
+        );
+
+        let deleted_target = PathBuf::from("/work/morpheus/target/release/morpheus (deleted)");
+        let resolved_from_target =
+            resolve_install_path_from(None, Some(deleted_target.clone()), Some(home.clone()))
+                .unwrap();
+        assert_eq!(
+            resolved_from_target,
+            home.join(".local").join("bin").join(executable_name())
+        );
+
+        let resolved_no_home = resolve_install_path_from(None, Some(deleted_target), None).unwrap();
+        assert_eq!(
+            resolved_no_home,
+            PathBuf::from("/work/morpheus/target/release/morpheus")
+        );
     }
 }

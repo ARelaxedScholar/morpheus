@@ -22,7 +22,7 @@ CLI = official headless CLI.
 | Streaming responses | N | N (ACP) / P (CLI final-only) | N (`stream-json`) | N (app-server; `exec --json` item events) | N (`--mode json`) | N (`--format json`) | N (ACP chunks) | P (declared transport) |
 | Tool activity | N | N (ACP) | N (`tool_use`) | N (items + approvals) | N | N | N (`tool_call`) | P |
 | Session resumption | E (Morpheus tab/ledger) | P (ACP `session/load` when advertised) | N (`--resume`) | N (`exec resume`) | N (`--session-id`) | N (`--session`) | P (`session/load` when advertised) | P (`resume_flag`) |
-| Model switching | N (`--model`) | N (`--model`) | N (`--model`) | N (`-m`) | N (`--model`) | N (`-m`) | P (`session/set_model` not wired through the CLI) | P |
+| Model switching | N (`--model`) | N (`--model`) | N (`--model`) | N (`-m`) | N (`--model`) | N (`-m`) | N (`session/set_model`, best-effort fallback) | P |
 | Mid-turn steering | N (mailbox at tool boundary) | E (cancel + resend) | E (interrupt + `--resume` with explicit receipts) | E (`turn/interrupt`; CLI kill+resume with explicit receipts) | E (interrupt + `--session-id` with receipts) | E (interrupt + `--session` with receipts) | E (`session/cancel` + resend) | E/U |
 | Native commands | E (project commands) | P (ACP `available_commands_update`) | P (discovered, passthrough) | U | P | P | N (`available_commands_update`) | P |
 | Permissions | N (verified core gate) | N (permission-mode / ACP) | N (plan mode / allowlist / flags) | N (sandbox + approvals; app-server cards) | P (harness default; no Morpheus flag) | P (`--auto` only) | N (`session/request_permission`) | P (manifest overrides) |

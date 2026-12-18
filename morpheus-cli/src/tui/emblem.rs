@@ -380,49 +380,44 @@ pub(super) fn render_3d_morpheus_emblem_reactive(
         }
     };
 
-    let draw_edge = |buf: &mut [u8],
-                     x0: i32,
-                     y0: i32,
-                     x1: i32,
-                     y1: i32,
-                     thick: bool,
-                     edge_idx: usize| {
-        if !voice_active || (rms < 0.03 && mid < 0.03 && high < 0.03) {
-            draw_line(buf, x0, y0, x1, y1, thick);
-            return;
-        }
-        let fx0 = x0 as f64;
-        let fy0 = y0 as f64;
-        let dx = (x1 - x0) as f64;
-        let dy = (y1 - y0) as f64;
-        let len = dx.hypot(dy);
-        if len < 4.0 {
-            draw_line(buf, x0, y0, x1, y1, thick);
-            return;
-        }
-        // Unit perpendicular normal so standing waves vibrate orthogonal to each edge.
-        let nx = -dy / len;
-        let ny = dx / len;
-        let max_amp = (len * 0.12).min(9.0);
-        let amp_bow = max_amp * (rms * 0.60 + low * 0.30);
-        let amp_ripple = max_amp * 0.42 * (mid * 0.50 + high * 0.55);
-        let edge_phase = elapsed_secs * 12.5 + (edge_idx as f64) * 1.13;
-        const STEPS: usize = 18;
-        let mut prev_x = x0;
-        let mut prev_y = y0;
-        for step in 1..=STEPS {
-            let t = (step as f64) / (STEPS as f64);
-            let env = (t * std::f64::consts::PI).sin();
-            let bow = (t * std::f64::consts::PI + edge_phase).sin() * amp_bow;
-            let ripple = (t * std::f64::consts::PI * 2.5 - edge_phase * 1.4).sin() * amp_ripple;
-            let disp = env * (bow + ripple);
-            let cx = (fx0 + dx * t + nx * disp).round() as i32;
-            let cy = (fy0 + dy * t + ny * disp).round() as i32;
-            draw_line(buf, prev_x, prev_y, cx, cy, thick);
-            prev_x = cx;
-            prev_y = cy;
-        }
-    };
+    let draw_edge =
+        |buf: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32, thick: bool, edge_idx: usize| {
+            if !voice_active || (rms < 0.03 && mid < 0.03 && high < 0.03) {
+                draw_line(buf, x0, y0, x1, y1, thick);
+                return;
+            }
+            let fx0 = x0 as f64;
+            let fy0 = y0 as f64;
+            let dx = (x1 - x0) as f64;
+            let dy = (y1 - y0) as f64;
+            let len = dx.hypot(dy);
+            if len < 4.0 {
+                draw_line(buf, x0, y0, x1, y1, thick);
+                return;
+            }
+            // Unit perpendicular normal so standing waves vibrate orthogonal to each edge.
+            let nx = -dy / len;
+            let ny = dx / len;
+            let max_amp = (len * 0.12).min(9.0);
+            let amp_bow = max_amp * (rms * 0.60 + low * 0.30);
+            let amp_ripple = max_amp * 0.42 * (mid * 0.50 + high * 0.55);
+            let edge_phase = elapsed_secs * 12.5 + (edge_idx as f64) * 1.13;
+            const STEPS: usize = 18;
+            let mut prev_x = x0;
+            let mut prev_y = y0;
+            for step in 1..=STEPS {
+                let t = (step as f64) / (STEPS as f64);
+                let env = (t * std::f64::consts::PI).sin();
+                let bow = (t * std::f64::consts::PI + edge_phase).sin() * amp_bow;
+                let ripple = (t * std::f64::consts::PI * 2.5 - edge_phase * 1.4).sin() * amp_ripple;
+                let disp = env * (bow + ripple);
+                let cx = (fx0 + dx * t + nx * disp).round() as i32;
+                let cy = (fy0 + dy * t + ny * disp).round() as i32;
+                draw_line(buf, prev_x, prev_y, cx, cy, thick);
+                prev_x = cx;
+                prev_y = cy;
+            }
+        };
 
     // All 10 edges of the complete graph K_5 (the 5-cell hyperpyramid)
     let mut edge_idx = 0usize;

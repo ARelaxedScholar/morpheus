@@ -178,7 +178,11 @@ impl AudioCapture {
         let committed = self.committed_bytes.load(Ordering::Acquire).min(pcm.len()) & !1;
         let mut tail = pcm[committed..].to_vec();
         normalize_pcm_s16le(&mut tail);
-        (pcm_s16le_to_wav(&tail, VOICE_SAMPLE_RATE, 1), total_dur, peak_db)
+        (
+            pcm_s16le_to_wav(&tail, VOICE_SAMPLE_RATE, 1),
+            total_dur,
+            peak_db,
+        )
     }
 }
 
@@ -350,7 +354,9 @@ fn capture_candidates_for(
         ),
         (
             "arecord",
-            &["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-"],
+            &[
+                "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-",
+            ],
             "alsa",
         ),
         (
@@ -403,7 +409,9 @@ fn capture_candidates_for(
         ),
         (
             "arecord",
-            &["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-"],
+            &[
+                "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-",
+            ],
             "alsa",
         ),
         (
@@ -872,7 +880,8 @@ impl RepoLexicon {
                         .trim_matches('"');
                     if !path_part.is_empty() && !is_hidden_or_secret_path(path_part) {
                         push_term(path_part);
-                        if let Some(fname) = Path::new(path_part).file_name().and_then(|n| n.to_str())
+                        if let Some(fname) =
+                            Path::new(path_part).file_name().and_then(|n| n.to_str())
                         {
                             if !fname.starts_with('.') {
                                 push_term(fname);
@@ -962,16 +971,18 @@ impl RepoLexicon {
 
 fn voice_glossary_path() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("morpheus").join("voice_glossary.txt"));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|h| {
-            PathBuf::from(h)
-                .join(".config")
+        return Some(
+            PathBuf::from(xdg)
                 .join("morpheus")
-                .join("voice_glossary.txt")
-        })
+                .join("voice_glossary.txt"),
+        );
+    }
+    std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("morpheus")
+            .join("voice_glossary.txt")
+    })
 }
 
 fn collect_workspace_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
@@ -1067,8 +1078,8 @@ pub fn snap_and_parse_intent(raw: &str, lexicon: &RepoLexicon) -> VoiceIntent {
     // 2. Spoken slash command at the start ("slash diff", "slash worktree foo").
     let lower = text.to_ascii_lowercase();
     for cmd in [
-        "worktree", "diff", "undo", "naked", "plan", "stash", "skills", "resume", "models",
-        "swap", "status", "verify", "help",
+        "worktree", "diff", "undo", "naked", "plan", "stash", "skills", "resume", "models", "swap",
+        "status", "verify", "help",
     ] {
         let prefix = format!("slash {cmd}");
         if lower == prefix || lower.starts_with(&format!("{prefix} ")) {
@@ -1152,11 +1163,10 @@ fn replace_case_insensitive(input: &str, needle: &str, replacement: &str) -> Str
     let mut cursor = 0usize;
     while let Some(pos) = lower[cursor..].find(&needle_lower) {
         let abs = cursor + pos;
-        let before_ok = abs == 0
-            || !input.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        let before_ok = abs == 0 || !input.as_bytes()[abs - 1].is_ascii_alphanumeric();
         let after_idx = abs + needle_lower.len();
-        let after_ok = after_idx == input.len()
-            || !input.as_bytes()[after_idx].is_ascii_alphanumeric();
+        let after_ok =
+            after_idx == input.len() || !input.as_bytes()[after_idx].is_ascii_alphanumeric();
         out.push_str(&input[cursor..abs]);
         if before_ok && after_ok {
             out.push_str(replacement);
@@ -1248,14 +1258,10 @@ fn extract_worktree_directive(input: &str) -> Option<(String, String)> {
 
 fn extract_harness_directive(input: &str) -> Option<(String, String)> {
     let lower = input.to_ascii_lowercase();
-    let harnesses = ["codex", "claude", "opencode", "reasonix", "morpheus", "agy", "pi"];
-    for prefix in [
-        "hand it to ",
-        "hand to ",
-        "switch to ",
-        "use ",
-        "send to ",
-    ] {
+    let harnesses = [
+        "codex", "claude", "opencode", "reasonix", "morpheus", "agy", "pi",
+    ];
+    for prefix in ["hand it to ", "hand to ", "switch to ", "use ", "send to "] {
         if lower.starts_with(prefix) {
             let rest = input[prefix.len()..].trim_start();
             let first = rest.split_whitespace().next()?;
@@ -1540,15 +1546,12 @@ pub fn transcribe_wav_with_raw(
             endpoint.label
         ))
     })?;
-    let raw = json
-        .get("text")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            RuntimeError::Adapter(format!(
-                "STT response ({}) missing string \"text\" field",
-                endpoint.label
-            ))
-        })?;
+    let raw = json.get("text").and_then(|v| v.as_str()).ok_or_else(|| {
+        RuntimeError::Adapter(format!(
+            "STT response ({}) missing string \"text\" field",
+            endpoint.label
+        ))
+    })?;
     Ok((sanitize_stt_transcript(raw), raw.trim().to_string()))
 }
 
@@ -1856,7 +1859,11 @@ mod tests {
         let mut quiet = Vec::with_capacity(20 * 320 * 2);
         for i in 0..(20 * 320) {
             let s: i16 = if (19 * 320..19 * 320 + 80).contains(&i) {
-                if i % 2 == 0 { 28_000 } else { -28_000 }
+                if i % 2 == 0 {
+                    28_000
+                } else {
+                    -28_000
+                }
             } else if i % 2 == 0 {
                 655
             } else {
@@ -1941,7 +1948,10 @@ mod tests {
             "spin up a worktree called voice-proto, hand it to codex, and fix ledger dot rs in morpheus run time",
             &lex,
         );
-        assert_eq!(flow.target_mode_override, Some(StashTargetMode::NewWorktree));
+        assert_eq!(
+            flow.target_mode_override,
+            Some(StashTargetMode::NewWorktree)
+        );
         assert_eq!(flow.worktree_name.as_deref(), Some("voice-proto"));
         assert_eq!(flow.harness_override.as_deref(), Some("codex"));
         assert_eq!(

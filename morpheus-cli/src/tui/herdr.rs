@@ -173,7 +173,6 @@ impl HerdrReporter {
         resume_argv: Vec<String>,
         message: Option<&str>,
     ) {
-
         let seq = self.next_seq();
         let mut params = serde_json::Map::new();
         params.insert("pane_id".into(), json!(self.pane_id));
@@ -459,9 +458,25 @@ mod tests {
         let dir = Path::new("/tmp/repo");
 
         // 1. Initial idle sync.
-        reporter.sync(HerdrAgentState::Idle, dir, Some(dir), "work", None, None, None);
+        reporter.sync(
+            HerdrAgentState::Idle,
+            dir,
+            Some(dir),
+            "work",
+            None,
+            None,
+            None,
+        );
         // Identical sync (including whitespace-only theme) must deduplicate.
-        reporter.sync(HerdrAgentState::Idle, dir, Some(dir), "work", None, Some("  "), None);
+        reporter.sync(
+            HerdrAgentState::Idle,
+            dir,
+            Some(dir),
+            "work",
+            None,
+            Some("  "),
+            None,
+        );
         // 2. Toggle explicit_permission while remaining Idle.
         reporter.sync(
             HerdrAgentState::Idle,
@@ -497,7 +512,10 @@ mod tests {
         let _ = std::fs::remove_file(&sock_path);
 
         let msgs: Vec<Value> = (0..4).map(|_| rx.recv().expect("report")).collect();
-        assert_eq!(msgs[0]["params"]["resume_argv"], json!(["morpheus", "--tab", "work"]));
+        assert_eq!(
+            msgs[0]["params"]["resume_argv"],
+            json!(["morpheus", "--tab", "work"])
+        );
         assert_eq!(
             msgs[1]["params"]["resume_argv"],
             json!(["morpheus", "--tab", "work", "--permission", "allow"])

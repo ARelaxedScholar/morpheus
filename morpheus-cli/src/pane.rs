@@ -403,6 +403,40 @@ fn handle_slash(
                 "deterministic Edelweiss verification from the Morpheus pane",
             )?;
         }
+        "ask" | "btw" => {
+            let question = rest.join(" ");
+            let build = morpheus_runtime::BuildInfo::current();
+            let source = morpheus_runtime::resolve_morpheus_source(Some(&app.dir));
+            let source_label = source
+                .as_ref()
+                .map(|s| format!("{} ({:?})", s.root.display(), s.kind))
+                .unwrap_or_else(|| "tier1-only (embedded build docs)".to_string());
+            let mut human = format!(
+                "{} {} (read-only · ephemeral)\n  role      {}\n  harness   {}\n  source    {}\n  note      interactive /ask side-thread overlay runs in the full-screen TTY TUI",
+                app.theme.teal("morpheus /ask"),
+                app.theme.dim(build.summary()),
+                state.role,
+                theme::harness_display(&state.harness),
+                source_label,
+            );
+            if !question.is_empty() {
+                human.push_str(&format!("\n  question  {question}"));
+            }
+            say(
+                app,
+                &human,
+                json!({
+                    "pane": "ask",
+                    "read_only": true,
+                    "ephemeral": true,
+                    "build": build,
+                    "role": state.role,
+                    "harness": state.harness,
+                    "source": source,
+                    "question": if question.is_empty() { None } else { Some(question) },
+                }),
+            )?;
+        }
         "dry-run" | "dry" => {
             state.dry_run = !state.dry_run;
             say(
@@ -610,6 +644,10 @@ fn help(app: &App) -> Result<(), CliError> {
         (
             "/verify <crate> <lock>",
             "in-process Edelweiss verification",
+        ),
+        (
+            "/ask [question]",
+            "ephemeral read-only side-thread (project + Morpheus self-help)",
         ),
         ("/dry-run", "toggle gate-and-preview"),
         ("/quit", "leave the pane"),

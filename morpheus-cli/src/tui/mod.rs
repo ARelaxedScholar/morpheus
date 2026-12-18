@@ -5,6 +5,7 @@
 //! toggleable X-ray inspector drawer (`Ctrl+I`), live slash-command hints, and
 //! seamless TOML theming (`/theme <name>`).
 
+mod ask_ui;
 mod clipboard;
 mod emblem;
 mod gitview;
@@ -18,6 +19,10 @@ mod tests;
 mod voice_ui;
 mod wrap;
 
+use self::ask_ui::{
+    build_ask_run_config, draw_ask_overlay, AskFixJob, AskFixLaunchConfig, AskOverlay,
+    AskOverlayAction,
+};
 use self::clipboard::*;
 use self::emblem::*;
 use self::gitview::{draw_gitview_modal, resolve_editor_command, GitViewAction, GitViewModal};
@@ -79,10 +84,11 @@ use morpheus_runtime::plan::{
 use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
 use morpheus_runtime::sessions::{
-    append_morpheus_transcript_message, discover_resumable_sessions_streaming_with_cache,
-    extract_conversation_replay, resume_foreign_session, search_session_content,
-    session_search_text, PreviewMessage, PreviewRole, ReplayToolCall, ResumableSession,
-    SessionSource, HANDOFF_MAX_USER_MESSAGES,
+    append_morpheus_transcript_message, copy_morpheus_transcript_for_fork,
+    discover_resumable_sessions_streaming_with_cache, extract_conversation_replay,
+    morpheus_ledger_path, morpheus_tab_exists, rename_morpheus_tab, resume_foreign_session,
+    search_session_content, seed_morpheus_transcript, session_search_text, PreviewMessage,
+    PreviewRole, ReplayToolCall, ResumableSession, SessionSource, HANDOFF_MAX_USER_MESSAGES,
 };
 use morpheus_runtime::team as team_config;
 use morpheus_runtime::{
@@ -140,6 +146,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/copy", "copy last assistant reply to clipboard"),
     ("/image", "[path|clear]  attach an image file (or press Ctrl+V to paste from clipboard)"),
     ("/export", "[path]  export conversation transcript to Markdown"),
+    (
+        "/ask",
+        "[question]  ephemeral read-only side-thread (project + Morpheus self-help & bug-to-PR)",
+    ),
     ("/bug", "<description>  review & submit a privacy-preserving diagnostic issue"),
     ("/git_issue", "<description>  same review pane; title uses the [issue] prefix"),
     ("/name", "<name>  rename the current session tab"),
@@ -1535,6 +1545,9 @@ struct WarmAcp {
     /// A fresh fallback session still needs the same model selection as a
     /// cold first turn. A loaded conversation already has its own model.
     needs_model: bool,
+    /// Whether this warm ACP session actually holds conversation history
+    /// (loaded via `session/load` or completed at least one prompt turn).
+    has_history: bool,
     effort: Option<String>,
     permission: PermissionPosture,
     auth_epoch: u64,
@@ -1562,6 +1575,7 @@ impl WarmAcp {
             {
                 let outcome = warm.session.resume_or_new(id, dir)?;
                 warm.needs_model = outcome != AcpResume::Loaded;
+                warm.has_history = outcome == AcpResume::Loaded;
                 warm.effort = None;
                 warm.last_thread_total = TokenTotals::default();
                 return Ok((warm, outcome));
@@ -1575,6 +1589,7 @@ impl WarmAcp {
                 harness,
                 model,
                 needs_model: outcome != AcpResume::Loaded,
+                has_history: outcome == AcpResume::Loaded,
                 effort: None,
                 permission,
                 auth_epoch: spawn_epoch,
@@ -4332,6 +4347,10 @@ struct TuiState {
     team_modal: Option<TeamModal>,
     /// Diagnostic issue review pane (`/bug`, `/git_issue`).
     report_pane: Option<ReportPane>,
+    /// Ephemeral read-only `/ask` side-thread overlay (`None` when closed).
+    ask_overlay: Option<AskOverlay>,
+    /// Background isolated-worktree bug-fix job launched from `/ask` (`None` until opted in).
+    ask_fix_job: Option<AskFixJob>,
     auth_hub: AuthHub,
     auth_epoch_path: Option<PathBuf>,
     branches: Vec<SavedBranch>,
@@ -4765,6 +4784,8 @@ impl TuiState {
             auth_modal: None,
             team_modal: None,
             report_pane: None,
+            ask_overlay: None,
+            ask_fix_job: None,
             auth_hub: AuthHub::new(),
             auth_epoch_path: default_auth_epoch_path(),
             branches: Vec::new(),
@@ -6198,6 +6219,7 @@ impl TuiState {
             || self.settings_modal.is_some()
             || self.plan_pane.is_some()
             || self.report_pane.is_some()
+            || self.ask_overlay.is_some()
             || self.agents_pane.open
     }
 
@@ -6271,6 +6293,10 @@ impl TuiState {
                 self.stash_modal = Some(StashModal::open(&self.dir));
                 true
             }
+            "app.ask" => {
+                self.open_ask_overlay(None);
+                true
+            }
             other => {
                 self.push_system(
                     "keybinding",
@@ -6308,7 +6334,8 @@ impl TuiState {
             || self.tree_modal.is_some()
             || self.settings_modal.is_some()
             || self.plan_pane.is_some()
-            || self.report_pane.is_some();
+            || self.report_pane.is_some()
+            || self.ask_overlay.is_some();
         if !other_modal_open {
             self.agents_pane.auto_open();
         }
@@ -6761,6 +6788,7 @@ impl TuiState {
                         harness,
                         model,
                         needs_model: false,
+                        has_history: false,
                         effort,
                         permission,
                         auth_epoch: spawn_epoch,
@@ -7265,6 +7293,22 @@ impl TuiState {
             kind.as_str()
         ));
         self.toast_seen = None;
+    }
+
+    /// Open (or focus) the ephemeral, strictly read-only `/ask` side-thread
+    /// overlay without mutating main entries, warm sessions, CLI sessions,
+    /// `last_prompt`, or the main tab's ledger.
+    fn open_ask_overlay(&mut self, initial_question: Option<&str>) {
+        let cfg = build_ask_run_config(self);
+        let overlay = if let Some(existing) = self.ask_overlay.as_mut() {
+            existing.config = cfg;
+            existing
+        } else {
+            self.ask_overlay.insert(AskOverlay::open(cfg))
+        };
+        if let Some(question) = initial_question.map(str::trim).filter(|q| !q.is_empty()) {
+            overlay.submit_question(question.to_string());
+        }
     }
 
     /// Drain one GitHub worker result. Runs on the UI thread and never blocks.
@@ -9937,19 +9981,133 @@ impl TuiState {
                 self.role_toast = Some(format!("new session · tab {}", self.tab));
             }
             "fork" => {
+                if self.acp_resume.is_some()
+                    || self
+                        .plan_thread
+                        .as_ref()
+                        .is_some_and(|handle| !handle.is_finished())
+                {
+                    self.push_system(
+                        "busy",
+                        "Finish or cancel the active plan or session load before forking.",
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
+                let raw_name = rest.join("-");
+                let explicit_fork_tab = if raw_name.trim().is_empty() {
+                    None
+                } else {
+                    let candidate = crate::sanitize_segment(&raw_name, "fork");
+                    if candidate == self.tab {
+                        self.push_system(
+                            "fork refused",
+                            format!(
+                                "cannot fork onto the active tab '{candidate}'; pick a different name"
+                            ),
+                            SystemTone::Warning,
+                        );
+                        return;
+                    }
+                    if self.branches.iter().any(|b| b.tab == candidate) {
+                        self.push_system(
+                            "fork refused",
+                            format!(
+                                "a saved branch named '{candidate}' already exists in /tree; pick a different name"
+                            ),
+                            SystemTone::Warning,
+                        );
+                        return;
+                    }
+                    match morpheus_tab_exists(&self.state_dir, &self.host, &candidate) {
+                        Ok(true) => {
+                            self.push_system(
+                                "fork refused",
+                                format!("tab '{candidate}' already exists; pick a different name"),
+                                SystemTone::Warning,
+                            );
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            self.push_system(
+                                "fork failed",
+                                format!("failed to check target tab '{candidate}': {err}"),
+                                SystemTone::Error,
+                            );
+                            return;
+                        }
+                    }
+                    Some(candidate)
+                };
+
                 if self.is_busy() {
                     self.cancel_active_turn(true, "forked session");
                 }
-                let raw_name = rest.join("-");
-                let fork_tab = if raw_name.trim().is_empty() {
-                    let secs = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    format!("{}-fork-{:x}", self.tab, secs & 0xfff)
-                } else {
-                    crate::sanitize_segment(&raw_name, "fork")
+                if self.is_busy() || self.acp_resume.is_some() {
+                    self.push_system(
+                        "busy",
+                        "Finish or cancel the current request before forking.",
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
+                flush_transcript_writes();
+                let fork_tab = match explicit_fork_tab {
+                    Some(candidate) => candidate,
+                    None => {
+                        let secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let base = format!("{}-fork-{:x}", self.tab, secs & 0xfff);
+                        let mut candidate = base.clone();
+                        let mut suffix = 2usize;
+                        while candidate == self.tab
+                            || self.branches.iter().any(|b| b.tab == candidate)
+                            || morpheus_tab_exists(&self.state_dir, &self.host, &candidate)
+                                .unwrap_or(false)
+                        {
+                            candidate = format!("{base}-{suffix}");
+                            suffix += 1;
+                        }
+                        candidate
+                    }
                 };
+
+                let old_tab = self.tab.clone();
+                let foreign_resumed = self.is_foreign_resumed();
+                let seed_result = if foreign_resumed {
+                    self.seed_transcript_from_entries(&fork_tab, false)
+                } else {
+                    match copy_morpheus_transcript_for_fork(
+                        &self.state_dir,
+                        &self.host,
+                        &old_tab,
+                        &fork_tab,
+                    ) {
+                        Ok(true) => Ok(true),
+                        Ok(false) => self.seed_transcript_from_entries(&fork_tab, false),
+                        Err(err) => Err(err),
+                    }
+                };
+                if let Err(err) = seed_result {
+                    let (title, tone) = match &err {
+                        RuntimeError::Io(io_err)
+                            if io_err.kind() == std::io::ErrorKind::AlreadyExists =>
+                        {
+                            ("fork refused", SystemTone::Warning)
+                        }
+                        _ => ("fork failed", SystemTone::Error),
+                    };
+                    self.push_system(
+                        title,
+                        format!("could not create forked transcript '{fork_tab}': {err}"),
+                        tone,
+                    );
+                    return;
+                }
+
                 self.branches.push(SavedBranch {
                     tab: self.tab.clone(),
                     entries: self.entries.clone(),
@@ -9958,9 +10116,13 @@ impl TuiState {
                     context_usage: self.context_usage.take(),
                     last_handoff: self.last_handoff.take(),
                 });
-                let old_tab = self.tab.clone();
                 self.stash_current_draft();
                 self.tab = fork_tab;
+                if let Some(meta) = &mut self.resumed_meta {
+                    if foreign_resumed || meta.session_label == format!("morpheus/{old_tab}") {
+                        meta.session_label = format!("morpheus/{}", self.tab);
+                    }
+                }
                 let dump_note = if let Some((dump, turns)) =
                     self.build_full_context_dump(&self.harness, &self.harness)
                 {
@@ -9973,7 +10135,9 @@ impl TuiState {
                 };
                 self.reset_cli_session();
                 self.reset_warm_acp();
+                self.save_prefs();
                 self.refresh_meta();
+                self.session_index.refresh(&self.state_dir, &self.host);
                 self.prewarm_acp();
                 self.load_draft_for_current_tab();
                 self.push_system(
@@ -10608,6 +10772,13 @@ impl TuiState {
                     }
                 }
             }
+            "ask" | "btw" => {
+                let question = raw
+                    .split_once(char::is_whitespace)
+                    .map(|(_, q)| q.trim())
+                    .filter(|q| !q.is_empty());
+                self.open_ask_overlay(question);
+            }
             "bug" | "git_issue" => {
                 let description = raw
                     .split_once(char::is_whitespace)
@@ -10622,6 +10793,14 @@ impl TuiState {
                 self.open_issue_report(kind, description);
             }
             "name" | "rename" => {
+                if self.is_busy() || self.acp_resume.is_some() {
+                    self.push_system(
+                        "busy",
+                        "Finish or cancel the current request before renaming.",
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
                 let raw_name = rest.join("-");
                 if raw_name.trim().is_empty() {
                     self.push_system(
@@ -10631,14 +10810,149 @@ impl TuiState {
                     );
                     return;
                 }
-                self.stash_current_draft();
                 let prev = self.tab.clone();
+                let next = crate::sanitize_segment(&raw_name, "main");
+                if next == prev {
+                    self.role_toast = Some(format!("tab already named {next}"));
+                    return;
+                }
+                if self.branches.iter().any(|branch| branch.tab == next) {
+                    self.push_system(
+                        "rename refused",
+                        format!(
+                            "a saved branch named '{next}' already exists in /tree; pick a different name"
+                        ),
+                        SystemTone::Warning,
+                    );
+                    return;
+                }
+                flush_transcript_writes();
+
+                let foreign_resumed = self.is_foreign_resumed();
+                let checkpoint_warning = if foreign_resumed {
+                    match morpheus_tab_exists(&self.state_dir, &self.host, &next) {
+                        Ok(true) => {
+                            self.push_system(
+                                "rename refused",
+                                format!("tab '{next}' already exists; pick a different name"),
+                                SystemTone::Warning,
+                            );
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            self.push_system(
+                                "rename failed",
+                                format!("failed to check target tab '{next}': {err}"),
+                                SystemTone::Error,
+                            );
+                            return;
+                        }
+                    }
+                    if let Err(err) = self.seed_transcript_from_entries(&next, true) {
+                        let tone = match &err {
+                            RuntimeError::Io(io_err)
+                                if io_err.kind() == std::io::ErrorKind::AlreadyExists =>
+                            {
+                                SystemTone::Warning
+                            }
+                            _ => SystemTone::Error,
+                        };
+                        self.push_system(
+                            "rename failed",
+                            format!("could not create transcript for '{next}': {err}"),
+                            tone,
+                        );
+                        return;
+                    }
+                    None
+                } else {
+                    let report =
+                        match rename_morpheus_tab(&self.state_dir, &self.host, &prev, &next) {
+                            Ok(report) => report,
+                            Err(err) => {
+                                let (title, tone) = match &err {
+                                    RuntimeError::Io(io_err)
+                                        if io_err.kind() == std::io::ErrorKind::AlreadyExists =>
+                                    {
+                                        ("rename refused", SystemTone::Warning)
+                                    }
+                                    _ => ("rename failed", SystemTone::Error),
+                                };
+                                self.push_system(
+                                    title,
+                                    format!("could not rename tab '{prev}' -> '{next}': {err}"),
+                                    tone,
+                                );
+                                return;
+                            }
+                        };
+                    if !report.moved_transcript {
+                        if let Err(err) = self.seed_transcript_from_entries(&next, true) {
+                            self.push_system(
+                                "rename warning",
+                                format!(
+                                    "tab renamed to '{next}', but seeding transcript failed: {err}"
+                                ),
+                                SystemTone::Warning,
+                            );
+                        }
+                    }
+                    morpheus_runtime::rename_checkpoints(&self.dir, &prev, &next)
+                        .err()
+                        .map(|err| err.to_string())
+                };
+
                 let previous_key = draft_key(&self.dir, &prev);
-                self.tab = crate::sanitize_segment(&raw_name, "main");
+                if !self.input.is_empty() || !self.attached_images.is_empty() {
+                    self.stash_current_draft();
+                }
+                self.tab = next.clone();
                 if let Some(draft) = self.drafts.remove(&previous_key) {
                     self.drafts.insert(draft_key(&self.dir, &self.tab), draft);
                 }
+
+                let old_label = format!("morpheus/{prev}");
+                let new_label = format!("morpheus/{next}");
+                let new_ledger_path = morpheus_ledger_path(&self.state_dir, &self.host, &next)
+                    .display()
+                    .to_string();
+                if let Some(meta) = &mut self.resumed_meta {
+                    if meta.session_label == old_label || foreign_resumed {
+                        meta.session_label = new_label.clone();
+                    }
+                }
+                let mut boundary_changed = false;
+                for entry in &mut self.entries {
+                    if let EntryKind::ContextBoundary {
+                        session_label,
+                        file_path,
+                        ..
+                    } = entry
+                    {
+                        if *session_label == old_label {
+                            *session_label = new_label.clone();
+                            *file_path = new_ledger_path.clone();
+                            boundary_changed = true;
+                        }
+                    }
+                }
+                if boundary_changed {
+                    self.rebuild_rendered_entries();
+                }
+
+                self.save_prefs();
                 self.refresh_meta();
+                self.session_index.refresh(&self.state_dir, &self.host);
+                if let Some(warn) = checkpoint_warning {
+                    self.push_system(
+                        "checkpoint rename warning",
+                        format!(
+                            "tab renamed to '{next}', but git checkpoints could not be moved: {warn}"
+                        ),
+                        SystemTone::Warning,
+                    );
+                }
                 self.role_toast = Some(format!("tab renamed: {prev} -> {}", self.tab));
             }
             "compact" => {
@@ -12309,6 +12623,143 @@ impl TuiState {
             }
             Err(_) => write(),
         }
+    }
+
+    fn is_foreign_resumed(&self) -> bool {
+        self.resumed_meta
+            .as_ref()
+            .is_some_and(|meta| !meta.session_label.starts_with("morpheus/"))
+    }
+
+    fn active_warm_acp_binding(&self) -> Option<(String, String)> {
+        if self
+            .resumed_meta
+            .as_ref()
+            .is_some_and(|meta| !meta.is_native && !meta.delivered)
+        {
+            return None;
+        }
+        let guard = self.warm_acp.try_lock().ok()?;
+        let warm = guard.as_ref()?;
+        if !warm.has_history || warm.harness != self.harness {
+            return None;
+        }
+        let sid = warm.session.session_id().trim();
+        if sid.is_empty() {
+            return None;
+        }
+        Some((warm.harness.clone(), sid.to_string()))
+    }
+
+    fn entries_as_preview_messages(&self, preserve_acp_binding: bool) -> Vec<PreviewMessage> {
+        let mut messages = Vec::new();
+        for entry in &self.entries {
+            match entry {
+                EntryKind::User { text, expanded } => {
+                    let body = expanded.as_deref().unwrap_or(text.as_str()).trim();
+                    if !body.is_empty() {
+                        messages.push(PreviewMessage {
+                            role: PreviewRole::User,
+                            label: None,
+                            acp_session_id: None,
+                            text: body.to_string(),
+                            tools: Vec::new(),
+                            model: None,
+                            footer: None,
+                            thought: None,
+                        });
+                    }
+                }
+                EntryKind::ReplayedUser { text, .. } => {
+                    let body = text.trim();
+                    if !body.is_empty() {
+                        messages.push(PreviewMessage {
+                            role: PreviewRole::User,
+                            label: None,
+                            acp_session_id: None,
+                            text: body.to_string(),
+                            tools: Vec::new(),
+                            model: None,
+                            footer: None,
+                            thought: None,
+                        });
+                    }
+                }
+                EntryKind::Assistant {
+                    harness,
+                    text,
+                    tools,
+                    footer,
+                    thought,
+                }
+                | EntryKind::ReplayedAssistant {
+                    harness,
+                    text,
+                    tools,
+                    footer,
+                    thought,
+                } => {
+                    let replay_tools: Vec<ReplayToolCall> = tools
+                        .iter()
+                        .map(|pill| ReplayToolCall {
+                            tool: pill.tool.clone(),
+                            summary: pill.summary.clone(),
+                            is_error: pill.is_error,
+                            duration_ms: pill.duration_ms,
+                        })
+                        .collect();
+                    let trimmed_thought = thought
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string);
+                    if text.trim().is_empty()
+                        && replay_tools.is_empty()
+                        && trimmed_thought.is_none()
+                    {
+                        continue;
+                    }
+                    let trimmed_footer = footer.trim();
+                    messages.push(PreviewMessage {
+                        role: PreviewRole::Assistant,
+                        label: Some(harness.clone()),
+                        acp_session_id: None,
+                        text: text.trim().to_string(),
+                        tools: replay_tools,
+                        model: None,
+                        footer: (!trimmed_footer.is_empty()).then(|| trimmed_footer.to_string()),
+                        thought: trimmed_thought,
+                    });
+                }
+                EntryKind::Refusal { .. }
+                | EntryKind::Plan { .. }
+                | EntryKind::System { .. }
+                | EntryKind::ContextBoundary { .. } => {}
+            }
+        }
+        if preserve_acp_binding {
+            if let Some((warm_harness, sid)) = self.active_warm_acp_binding() {
+                if let Some(last_matching) = messages.last_mut().filter(|msg| {
+                    msg.role == PreviewRole::Assistant
+                        && msg.label.as_deref() == Some(warm_harness.as_str())
+                }) {
+                    last_matching.acp_session_id = Some(sid);
+                }
+            }
+        }
+        messages
+    }
+
+    fn seed_transcript_from_entries(
+        &self,
+        target_tab: &str,
+        preserve_acp_binding: bool,
+    ) -> Result<bool, RuntimeError> {
+        let messages = self.entries_as_preview_messages(preserve_acp_binding);
+        if messages.is_empty() {
+            return Ok(false);
+        }
+        seed_morpheus_transcript(&self.state_dir, &self.host, target_tab, &messages)
     }
 
     fn current_tab_resume_session(&self) -> ResumableSession {
@@ -14581,6 +15032,7 @@ fn execute_worker(
                         harness: spec.name.to_string(),
                         model: ctx.model.clone(),
                         needs_model: true,
+                        has_history: false,
                         effort: None,
                         permission: ctx.permission,
                         auth_epoch: spawn_epoch,
@@ -14692,6 +15144,7 @@ fn execute_worker(
             },
         ) {
             Ok(text) => {
+                warm.has_history = true;
                 let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
                 let seq = last_seq(&engine);
                 let mut footer = format!(
@@ -15199,6 +15652,23 @@ pub fn run(
                 dirty = true;
             }
         }
+        if let Some(overlay) = state.ask_overlay.as_mut() {
+            if overlay.poll() {
+                dirty = true;
+            }
+        }
+        if let Some(job) = state.ask_fix_job.as_mut() {
+            let poll = job.poll();
+            if poll.changed {
+                dirty = true;
+            }
+            if let Some(toast) = poll.toast {
+                state.role_toast = Some(toast);
+            }
+            if let Some(notify) = poll.notify {
+                emit_terminal_notification("Morpheus · ask fix", &notify);
+            }
+        }
         let now_blocked = state.approval_modal.is_some() || state.pending_plan.is_some();
         if now_blocked && !was_blocked {
             let body = if state.approval_modal.is_some() {
@@ -15244,10 +15714,17 @@ pub fn run(
             );
         }
 
+        let ask_busy = state.ask_overlay.as_ref().is_some_and(AskOverlay::is_busy)
+            || state
+                .ask_fix_job
+                .as_ref()
+                .is_some_and(AskFixJob::is_running);
         let voice_anim = state.voice_overlay.is_some();
         let welcome_anim = state.entries.is_empty() && !state.is_busy();
-        let busy_anim =
-            state.is_busy() || (picker_open && state.session_index.scanning) || auth_busy;
+        let busy_anim = state.is_busy()
+            || (picker_open && state.session_index.scanning)
+            || auth_busy
+            || ask_busy;
         // The pentachoron lives at the top of the transcript and scrolls with
         // it, so keep a 60fps idle tick animating it *only while it is in
         // frame*. `draw_transcript` refreshes `emblem_visible` after every
@@ -15320,7 +15797,7 @@ pub fn run(
         // Compute the exact sleep budget until the next frame or chunk poll.
         let poll = {
             let now = Instant::now();
-            let mut budget = if state.is_busy() || auth_login_active {
+            let mut budget = if state.is_busy() || auth_login_active || ask_busy {
                 Duration::from_millis(8)
             } else {
                 Duration::from_millis(250)
@@ -15359,28 +15836,7 @@ pub fn run(
                         }
                     }
                     Event::Paste(text) => {
-                        if let Some(modal) = state.auth_modal.as_mut() {
-                            if let Some(login) = modal.active_login.as_mut() {
-                                login.session.write_bytes(text.as_bytes());
-                            } else if let Some(prompt) = modal.api_key_prompt.as_mut() {
-                                prompt.value.push_str(text.trim());
-                            }
-                        } else if let Some(picker) = state.model_picker.as_mut() {
-                            picker.insert_str(text.trim());
-                        } else if let Some(picker) = state.resume_picker.as_mut() {
-                            picker.insert_str(text.trim());
-                        } else if state.team_modal.is_some()
-                            || state.tree_modal.is_some()
-                            || state.settings_modal.is_some()
-                            || state.approval_modal.is_some()
-                            || state.report_pane.is_some()
-                        {
-                            // These modals own the keyboard and do not accept
-                            // pasted text; never leak the payload into the
-                            // hidden composer behind them.
-                        } else {
-                            state.handle_paste(text);
-                        }
+                        handle_paste_event(&mut state, text);
                         dirty = true;
                     }
                     Event::Mouse(mouse) => {
@@ -15419,6 +15875,37 @@ pub fn run(
     Ok(0)
 }
 
+fn handle_paste_event(state: &mut TuiState, text: String) {
+    if state.approval_modal.is_some() || state.report_pane.is_some() {
+        return;
+    }
+    if let Some(modal) = state.auth_modal.as_mut() {
+        if let Some(login) = modal.active_login.as_mut() {
+            login.session.write_bytes(text.as_bytes());
+        } else if let Some(prompt) = modal.api_key_prompt.as_mut() {
+            prompt.value.push_str(text.trim());
+        }
+    } else if let Some(overlay) = state.ask_overlay.as_mut() {
+        overlay.handle_paste(&text);
+    } else if let Some(picker) = state.model_picker.as_mut() {
+        picker.insert_str(text.trim());
+    } else if let Some(picker) = state.resume_picker.as_mut() {
+        picker.insert_str(text.trim());
+    } else if state.team_modal.is_some()
+        || state.tree_modal.is_some()
+        || state.settings_modal.is_some()
+        || state.plan_pane.is_some()
+        || state.voice_overlay.is_some()
+        || state.stash_modal.is_some()
+        || state.gitview_modal.is_some()
+    {
+        // These modals own the keyboard and do not accept pasted text; never
+        // leak the payload into the hidden composer behind them.
+    } else {
+        state.handle_paste(text);
+    }
+}
+
 fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
     col >= rect.x
         && col < rect.x.saturating_add(rect.width)
@@ -15434,23 +15921,9 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             let had_selection = state.text_selection.take().is_some();
-            // Active floating modals receive clicks first; clicking outside closes them.
-            if state.plan_pane.is_some() {
-                if let Some(modal_rect) = state.hit_map.modal_rect {
-                    if !rect_contains(modal_rect, col, row) {
-                        state.plan_pane = None;
-                        return true;
-                    }
-                }
-                return false;
-            }
-            if state.agents_pane.open {
-                if let Some(modal_rect) = state.hit_map.modal_rect {
-                    if !rect_contains(modal_rect, col, row) {
-                        state.agents_pane.dismiss();
-                        return true;
-                    }
-                }
+            // Active floating modals receive clicks in exact draw/key z-order:
+            // approval_modal -> auth_modal -> report_pane -> ask_overlay -> plan_pane -> agents_pane.
+            if state.approval_modal.is_some() {
                 return false;
             }
             if state.auth_modal.is_some() {
@@ -15483,6 +15956,36 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                                 return true;
                             }
                         }
+                    }
+                }
+                return false;
+            }
+            if state.report_pane.is_some() {
+                return false;
+            }
+            if state.ask_overlay.is_some() {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.ask_overlay = None;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if state.plan_pane.is_some() {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.plan_pane = None;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if state.agents_pane.open {
+                if let Some(modal_rect) = state.hit_map.modal_rect {
+                    if !rect_contains(modal_rect, col, row) {
+                        state.agents_pane.dismiss();
+                        return true;
                     }
                 }
                 return false;
@@ -15836,15 +16339,8 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
 
     let delta_up = matches!(mouse.kind, MouseEventKind::ScrollUp);
 
-    if state.plan_pane.is_some() {
-        state.plan_pane_move(if delta_up { -1 } else { 1 });
-        return true;
-    }
-    if state.agents_pane.open {
-        state
-            .agents_pane
-            .scroll_selected(if delta_up { -3 } else { 3 });
-        return true;
+    if state.approval_modal.is_some() {
+        return false;
     }
 
     if let Some(modal) = state.auth_modal.as_mut() {
@@ -15853,6 +16349,26 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
         } else if modal.selected + 1 < state.auth_hub.entries.len() {
             modal.selected += 1;
         }
+        return true;
+    }
+
+    if state.report_pane.is_some() {
+        return false;
+    }
+
+    if let Some(overlay) = state.ask_overlay.as_mut() {
+        overlay.scroll_lines(if delta_up { -3 } else { 3 });
+        return true;
+    }
+
+    if state.plan_pane.is_some() {
+        state.plan_pane_move(if delta_up { -1 } else { 1 });
+        return true;
+    }
+    if state.agents_pane.open {
+        state
+            .agents_pane
+            .scroll_selected(if delta_up { -3 } else { 3 });
         return true;
     }
 
@@ -16636,6 +17152,68 @@ fn handle_agents_key(state: &mut TuiState, key: KeyEvent) {
     }
 }
 
+fn handle_ask_overlay_key(state: &mut TuiState, key: KeyEvent) {
+    let fix_running = state
+        .ask_fix_job
+        .as_ref()
+        .is_some_and(AskFixJob::is_running);
+    let action = {
+        let Some(overlay) = state.ask_overlay.as_mut() else {
+            return;
+        };
+        overlay.handle_key(key, fix_running)
+    };
+    match action {
+        AskOverlayAction::None => {}
+        AskOverlayAction::Close => {
+            state.ask_overlay = None;
+        }
+        AskOverlayAction::LaunchFix(proposal) => {
+            if state
+                .ask_fix_job
+                .as_ref()
+                .is_some_and(AskFixJob::is_running)
+            {
+                state.role_toast = Some(
+                    "ask fix: a background fix job is already running (press Ctrl+X to cancel)"
+                        .into(),
+                );
+                return;
+            }
+            let diagnostic_summary = state
+                .ask_overlay
+                .as_ref()
+                .map(|o| o.config.snapshot.render_diagnostics_summary())
+                .unwrap_or_default();
+            let title = proposal.title.clone();
+            let launch = AskFixLaunchConfig {
+                workspace_dir: state.dir.clone(),
+                state_dir: state.state_dir.clone(),
+                proposal,
+                diagnostic_summary,
+                harness: state.harness.clone(),
+                model: state.model.clone(),
+                provider: state.provider.clone(),
+            };
+            state.ask_fix_job = Some(AskFixJob::spawn(launch));
+            state.role_toast = Some(format!("ask fix launched in isolated worktree: {title}"));
+        }
+        AskOverlayAction::CancelFixJob => {
+            if let Some(job) = state.ask_fix_job.as_mut() {
+                job.cancel();
+                state.role_toast = Some("ask fix: cancelling background worker…".into());
+            }
+        }
+        AskOverlayAction::HandoffBug(description) => {
+            state.ask_overlay = None;
+            state.open_issue_report(IssueKind::Bug, &description);
+        }
+        AskOverlayAction::Toast(msg) => {
+            state.role_toast = Some(msg);
+        }
+    }
+}
+
 fn handle_key(state: &mut TuiState, key: KeyEvent) {
     state.text_selection = None;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -16653,6 +17231,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
     }
     if state.report_pane.is_some() {
         handle_report_key(state, key);
+        return;
+    }
+    if state.ask_overlay.is_some() {
+        handle_ask_overlay_key(state, key);
         return;
     }
     if state.plan_pane.is_some() {
@@ -16874,9 +17456,8 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 if let Some(next) = state.take_outbound() {
                     state.steer_prompt(next.display, next.text, next.images);
                 } else {
-                    state.role_toast = Some(
-                        "type a nudge first, then press Alt+S to steer mid-turn".into(),
-                    );
+                    state.role_toast =
+                        Some("type a nudge first, then press Alt+S to steer mid-turn".into());
                 }
                 return;
             }
@@ -17128,6 +17709,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         || state.gitview_modal.is_some()
         || state.plan_pane.is_some()
         || state.report_pane.is_some()
+        || state.ask_overlay.is_some()
         || state.agents_pane.open;
     draw_composer(
         frame,
@@ -17146,6 +17728,16 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         draw_auth_modal(frame, area, state, &p);
     } else if state.report_pane.is_some() {
         draw_report_pane(frame, area, state, &p);
+    } else if let Some(overlay) = state.ask_overlay.as_mut() {
+        let rect = draw_ask_overlay(
+            frame,
+            area,
+            overlay,
+            state.ask_fix_job.as_ref(),
+            state.tick,
+            &p,
+        );
+        state.hit_map.modal_rect = Some(rect);
     } else if state.plan_pane.is_some() {
         draw_plan_pane(frame, area, state, &p);
     } else if state.agents_pane.open {
@@ -17670,10 +18262,7 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
             let pill_w = str_display_width(&label) as u16;
             left.push(Span::styled(
                 label,
-                Style::default()
-                    .fg(fg)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
             ));
             left.push(Span::styled(" ", Style::default().bg(p.surface)));
             state.hit_map.top_bar_auth_pill = Some(Rect {
@@ -21866,9 +22455,7 @@ static TEST_LOGOUT_HOOK: std::sync::Mutex<Option<MockLogoutHook>> = std::sync::M
 
 #[cfg(test)]
 fn set_mock_logout_hook(hook: Option<MockLogoutHook>) {
-    *TEST_LOGOUT_HOOK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = hook;
+    *TEST_LOGOUT_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
 fn run_background_logout(harness: &str, provider: Option<&str>, dir: &PathBuf) -> (bool, String) {

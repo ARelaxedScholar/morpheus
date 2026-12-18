@@ -730,7 +730,10 @@ pub fn execute_compiled_skill<R: SkillRunner>(
     let mut repair_callers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for n in &skill.nodes {
         if let Some(target) = n.repairs.as_deref() {
-            repair_callers.entry(target).or_default().push(n.id.as_str());
+            repair_callers
+                .entry(target)
+                .or_default()
+                .push(n.id.as_str());
         }
     }
 
@@ -962,7 +965,10 @@ pub fn execute_compiled_skill<R: SkillRunner>(
     }
 
     if result.stopped.is_none() && !unhandled_failures.is_empty() {
-        let names = unhandled_failures.into_iter().collect::<Vec<_>>().join(", ");
+        let names = unhandled_failures
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
         result.stopped = Some(format!(
             "upstream failure(s) were not handled by any fired guard: {names}"
         ));
@@ -1561,8 +1567,10 @@ where
         // outputs (>64 KiB pipe buffer) never deadlock while waiting for exit.
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let stdout_handle = std::thread::spawn(move || drain_bounded(stdout_pipe, MAX_EXEC_OUTPUT_BYTES));
-        let stderr_handle = std::thread::spawn(move || drain_bounded(stderr_pipe, MAX_EXEC_OUTPUT_BYTES));
+        let stdout_handle =
+            std::thread::spawn(move || drain_bounded(stdout_pipe, MAX_EXEC_OUTPUT_BYTES));
+        let stderr_handle =
+            std::thread::spawn(move || drain_bounded(stderr_pipe, MAX_EXEC_OUTPUT_BYTES));
 
         let status = if timeout_ms == 0 {
             child
@@ -2150,8 +2158,14 @@ mod tests {
         runner.push_exec("build", 1, "compile error");
 
         let outcome = execute_compiled_skill(&skill, &hash, &BTreeMap::new(), &mut runner, 0);
-        assert!(!outcome.succeeded(), "unfired guard must not mask failed build");
-        assert!(outcome.nodes.iter().any(|n| n.id == "conditional_handler" && n.skipped));
+        assert!(
+            !outcome.succeeded(),
+            "unfired guard must not mask failed build"
+        );
+        assert!(outcome
+            .nodes
+            .iter()
+            .any(|n| n.id == "conditional_handler" && n.skipped));
     }
 
     #[test]
@@ -2211,7 +2225,10 @@ mod tests {
         let mut runner = LocalSkillRunner::deterministic_only(&dir);
         let outcome = execute_compiled_skill(&skill, &hash, &BTreeMap::new(), &mut runner, 2_000);
         assert!(!outcome.succeeded());
-        assert!(!target.exists(), "mutating exec must not run under grant_narrow.read_only=true");
+        assert!(
+            !target.exists(),
+            "mutating exec must not run under grant_narrow.read_only=true"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2234,7 +2251,10 @@ mod tests {
         let mut runner = LocalSkillRunner::deterministic_only(&dir);
         let outcome = execute_compiled_skill(&skill, &hash, &BTreeMap::new(), &mut runner, 2_000);
         assert!(!outcome.succeeded());
-        assert!(!sentinel.exists(), "preflight must fail before side effects run");
+        assert!(
+            !sentinel.exists(),
+            "preflight must fail before side effects run"
+        );
         assert_eq!(outcome.exec_calls, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2254,7 +2274,12 @@ mod tests {
         let mut runner = LocalSkillRunner::deterministic_only(&ws);
         // 1. Absolute cwd outside workspace
         assert!(runner
-            .exec_command("n1", &["pwd".into()], Some(&outside.display().to_string()), 2_000)
+            .exec_command(
+                "n1",
+                &["pwd".into()],
+                Some(&outside.display().to_string()),
+                2_000
+            )
             .is_err());
         // 2. Symlink cwd escaping workspace
         #[cfg(unix)]
@@ -2291,7 +2316,11 @@ mod tests {
         let (skill, hash) = parse_compiled_skill(raw).expect("valid");
         let mut runner = LocalSkillRunner::deterministic_only(&dir);
         let outcome = execute_compiled_skill(&skill, &hash, &BTreeMap::new(), &mut runner, 2_000);
-        assert!(outcome.succeeded(), "large stdout+stderr must not deadlock: {:?}", outcome.stopped);
+        assert!(
+            outcome.succeeded(),
+            "large stdout+stderr must not deadlock: {:?}",
+            outcome.stopped
+        );
         assert_eq!(outcome.nodes[0].exit_code, Some(0));
         assert!(outcome.nodes[0].output.len() <= MAX_EXEC_OUTPUT_BYTES);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2336,10 +2365,18 @@ mod tests {
         }"#;
         let (skill, hash) = parse_compiled_skill(raw).expect("valid");
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut adapter = PlanRunnerSkillAdapter::new(&dir, NoReadOnlyRunner { calls: Arc::clone(&calls) });
+        let mut adapter = PlanRunnerSkillAdapter::new(
+            &dir,
+            NoReadOnlyRunner {
+                calls: Arc::clone(&calls),
+            },
+        );
         let outcome = execute_compiled_skill(&skill, &hash, &BTreeMap::new(), &mut adapter, 0);
         assert!(!outcome.succeeded(), "read_only LLM node must fail closed");
-        assert!(calls.lock().unwrap().is_empty(), "runner must never be dispatched as read-write");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "runner must never be dispatched as read-write"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

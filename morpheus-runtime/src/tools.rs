@@ -2308,7 +2308,8 @@ impl<'a> ToolExecutor<'a> {
         let mut effective_config = config.clone();
         effective_config.read_only = effective_read_only;
 
-        let configured_timeout = optional_u64(input, "timeout_ms")?.unwrap_or(effective_config.timeout_ms);
+        let configured_timeout =
+            optional_u64(input, "timeout_ms")?.unwrap_or(effective_config.timeout_ms);
         let timeout_ms = if configured_timeout == 0 {
             0
         } else {
@@ -2329,9 +2330,9 @@ impl<'a> ToolExecutor<'a> {
             )
         };
         let delegated_task = delegation_task(role, &task_with_steers);
-        let root = self
-            .dispatch_host
-            .and_then(|host| inherited_session_root(self.memory.root(), host, &effective_config.tab));
+        let root = self.dispatch_host.and_then(|host| {
+            inherited_session_root(self.memory.root(), host, &effective_config.tab)
+        });
         let lineage = SessionLineageRecord::delegated(
             &effective_config.tab,
             root.as_deref(),
@@ -2339,7 +2340,8 @@ impl<'a> ToolExecutor<'a> {
             None,
             None,
         );
-        let config = &crate::AgentStore::new(self.memory.root()).monitor(&effective_config, &lineage)?;
+        let config =
+            &crate::AgentStore::new(self.memory.root()).monitor(&effective_config, &lineage)?;
         let started = Instant::now();
         config.emit(DispatchEvent::Started {
             id: role.to_string(),
@@ -3386,11 +3388,6 @@ fn run_session_dispatch_with_watchdog(
         .as_deref()
         .ok_or_else(|| RuntimeError::Tool("missing dispatch role".into()))?;
     let id = lineage.task_id.as_deref().unwrap_or(role);
-    let exe = match config.binary.as_ref() {
-        Some(path) => path.clone(),
-        None => std::env::current_exe()
-            .map_err(|e| RuntimeError::Tool(format!("locate current morpheus binary: {e}")))?,
-    };
     // A plan cancelled between steps must never spawn a child at all.
     if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Ok(InProcessDispatchResult {
@@ -3399,28 +3396,90 @@ fn run_session_dispatch_with_watchdog(
             is_error: true,
         });
     }
+    if !workspace.exists() {
+        return Err(RuntimeError::Tool(format!(
+            "spawn dispatch {role}: workspace directory does not exist: {}",
+            workspace.display()
+        )));
+    }
+    if !workspace.is_dir() {
+        return Err(RuntimeError::Tool(format!(
+            "spawn dispatch {role}: workspace path is not a directory: {}",
+            workspace.display()
+        )));
+    }
+    let self_exec = match config.binary.as_ref() {
+        Some(path) => {
+            if (path.is_absolute() || path.components().count() > 1) && !path.exists() {
+                return Err(RuntimeError::Tool(format!(
+                    "spawn dispatch {role}: dispatch binary does not exist: {}",
+                    path.display()
+                )));
+            }
+            crate::self_exec::SelfExecutable {
+                program: path.clone(),
+                arg0: None,
+            }
+        }
+        None => crate::self_exec::resolve_self_executable()
+            .map_err(|e| RuntimeError::Tool(format!("locate current morpheus binary: {e}")))?,
+    };
     let builtin = matches!(target.harness.as_str(), "morpheus" | "builtin");
     let live = config.monitor.is_some() && config.steers.is_some() && builtin;
     let args = dispatch_args(workspace, config, role, target, delegated_task, lineage)?;
-    let mut command = Command::new(&exe);
-    if config.monitor.is_some() {
-        // Headless built-ins read the file mailbox themselves. Only create
-        // the live stdin bridge for callers with a TUI steering map.
-        command.env(
-            "MORPHEUS_LIVE_CHILD",
-            if builtin && !live { "events" } else { "1" },
-        );
-    }
-    command
-        .args(&args)
-        .current_dir(workspace)
-        .stdin(if live { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("MORPHEUS_DISPATCH_DEPTH", "1");
-    crate::adapters::strip_herdr_env(&mut command);
-    let mut child = spawn_dispatch_child(&mut command)
-        .map_err(|e| RuntimeError::Tool(format!("spawn dispatch {role}: {e}")))?;
+    let build_dispatch_command = |exe: &crate::self_exec::SelfExecutable| {
+        let mut command = exe.command();
+        if config.monitor.is_some() {
+            // Headless built-ins read the file mailbox themselves. Only create
+            // the live stdin bridge for callers with a TUI steering map.
+            command.env(
+                "MORPHEUS_LIVE_CHILD",
+                if builtin && !live { "events" } else { "1" },
+            );
+        }
+        command
+            .args(&args)
+            .current_dir(workspace)
+            .stdin(if live { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("MORPHEUS_DISPATCH_DEPTH", "1");
+        crate::adapters::strip_herdr_env(&mut command);
+        command
+    };
+    let mut command = build_dispatch_command(&self_exec);
+    let spawn_result = spawn_dispatch_child(&mut command);
+    #[cfg(target_os = "linux")]
+    let spawn_result = match spawn_result {
+        Err(err)
+            if config.binary.is_none()
+                && err.kind() == std::io::ErrorKind::NotFound
+                && workspace.is_dir()
+                && self_exec.program != Path::new("/proc/self/exe")
+                && Path::new("/proc/self/exe").exists() =>
+        {
+            let fallback = crate::self_exec::SelfExecutable {
+                program: PathBuf::from("/proc/self/exe"),
+                arg0: Some(self_exec.display_path().to_path_buf()),
+            };
+            let mut retry_cmd = build_dispatch_command(&fallback);
+            spawn_dispatch_child(&mut retry_cmd)
+        }
+        other => other,
+    };
+    let mut child = spawn_result.map_err(|e| {
+        if !workspace.is_dir() {
+            RuntimeError::Tool(format!(
+                "spawn dispatch {role}: workspace directory does not exist: {} ({e})",
+                workspace.display()
+            ))
+        } else {
+            RuntimeError::Tool(format!(
+                "spawn dispatch {role} (binary {}): {e}",
+                self_exec.display_path().display()
+            ))
+        }
+    })?;
     let stdout = child
         .stdout
         .take()
@@ -4622,8 +4681,16 @@ mod tests {
             "load_skill",
             json!({"name": "ro-llm-skill", "run": true}),
         ));
-        assert!(ext_out.is_error, "external harness must fail closed on read_only=true: {}", ext_out.content);
-        assert!(ext_out.content.contains("cannot enforce read-only"), "{}", ext_out.content);
+        assert!(
+            ext_out.is_error,
+            "external harness must fail closed on read_only=true: {}",
+            ext_out.content
+        );
+        assert!(
+            ext_out.content.contains("cannot enforce read-only"),
+            "{}",
+            ext_out.content
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6317,6 +6384,82 @@ echo '{"status":"ok","output":"steered"}'
             AgentEventKind::Waiting {
                 reason: waiting[0].to_string()
             }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_session_dispatch_missing_workspace_names_workspace_path() {
+        let dir = crate::test_support::temp_dir("dispatch-missing-ws");
+        let missing_ws = dir.join("does-not-exist-workspace");
+        let fake_bin = dir.join("fake-morpheus");
+        std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let config = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "reasonix".into(),
+                model: "test".into(),
+                provider: None,
+            }),
+            binary: Some(fake_bin),
+            ..DispatchConfig::default()
+        };
+        let target = config.implementer.clone().unwrap();
+        let lineage =
+            SessionLineageRecord::delegated("main", None, "implementer", Some("s1"), None);
+        let err = run_session_dispatch(&missing_ws, &config, &lineage, &target, "task", 0, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.to_lowercase().contains("workspace"),
+            "expected workspace diagnostic, got: {err}"
+        );
+        assert!(
+            err.contains(&missing_ws.display().to_string()),
+            "expected missing workspace path in error, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_session_dispatch_missing_explicit_binary_names_exe_path() {
+        let dir = crate::test_support::temp_dir("dispatch-missing-bin");
+        let missing_bin = dir.join("nonexistent-morpheus-binary");
+
+        let config = DispatchConfig {
+            implementer: Some(DispatchTarget {
+                harness: "reasonix".into(),
+                model: "test".into(),
+                provider: None,
+            }),
+            binary: Some(missing_bin.clone()),
+            ..DispatchConfig::default()
+        };
+        let target = config.implementer.clone().unwrap();
+        let lineage =
+            SessionLineageRecord::delegated("main", None, "implementer", Some("s1"), None);
+        let err = run_session_dispatch(&dir, &config, &lineage, &target, "task", 0, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&missing_bin.display().to_string()),
+            "expected missing explicit binary path in error, got: {err}"
+        );
+
+        // Bare command name not on PATH must also fail closed and name the binary.
+        let bare_name = "morpheus-definitely-nonexistent-explicit-bin-xyz";
+        let bare_config = DispatchConfig {
+            binary: Some(PathBuf::from(bare_name)),
+            ..config
+        };
+        let bare_err = run_session_dispatch(&dir, &bare_config, &lineage, &target, "task", 0, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bare_err.contains(bare_name),
+            "expected missing bare binary name in error, got: {bare_err}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

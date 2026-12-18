@@ -21,6 +21,7 @@ use morpheus_core::{
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 type InstructionsCache = Arc<Mutex<Option<(bool, Option<String>)>>>;
@@ -615,6 +616,43 @@ impl MorpheusEngine {
             session_id,
             on_stdout_line,
             (!cards.is_empty()).then_some(&commit as &dyn Fn()),
+        )
+    }
+
+    /// Gate and run an official native CLI while streaming each stdout line to
+    /// `on_stdout_line`, killing and reaping the child process group promptly if
+    /// `cancel` becomes `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_native_cli_streaming_cancellable<F>(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        harness: &str,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: impl AsRef<Path>,
+        session_id: Option<&str>,
+        cancel: &AtomicBool,
+        on_stdout_line: F,
+    ) -> Result<NativeCliResult>
+    where
+        F: FnMut(&str),
+    {
+        let spec = adapter_for(harness)?;
+        let (prompt, cards) = self.prepare_prompt(grant, prompt);
+        let commit = || self.memory.commit_delivery(&cards);
+        NativeCli::new(&self.ledger).run_streaming_with_hook_and_cancel(
+            ctx,
+            grant,
+            spec,
+            &prompt,
+            allowed_tools,
+            cwd.as_ref(),
+            self.policy_epoch,
+            session_id,
+            on_stdout_line,
+            (!cards.is_empty()).then_some(&commit as &dyn Fn()),
+            Some(cancel),
         )
     }
 

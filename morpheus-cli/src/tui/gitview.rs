@@ -265,8 +265,7 @@ impl GitViewModal {
                         self.status_toast = Some((format!("staged {}", entry.path), false));
                         self.refresh();
                     } else {
-                        self.status_toast =
-                            Some((format!("failed to stage {}", entry.path), true));
+                        self.status_toast = Some((format!("failed to stage {}", entry.path), true));
                     }
                 }
             }
@@ -294,13 +293,12 @@ impl GitViewModal {
                 }
             }
             KeyCode::Char('c') if self.mode == GitViewMode::Changes => {
-                let has_staged = self
-                    .changes
-                    .iter()
-                    .any(|c| c.section == GitSection::Staged);
+                let has_staged = self.changes.iter().any(|c| c.section == GitSection::Staged);
                 if !has_staged {
-                    self.status_toast =
-                        Some(("nothing staged · press `s` on files to stage first".into(), true));
+                    self.status_toast = Some((
+                        "nothing staged · press `s` on files to stage first".into(),
+                        true,
+                    ));
                 } else {
                     self.commit_draft = Some(String::new());
                     self.status_toast = None;
@@ -493,9 +491,7 @@ fn draw_list_pane(frame: &mut Frame, area: Rect, modal: &GitViewModal, p: &TuiPa
                         };
                         lines.push(Line::from(Span::styled(
                             format!(" ▸ {}", item.section.label()),
-                            Style::default()
-                                .fg(sec_color)
-                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(sec_color).add_modifier(Modifier::BOLD),
                         )));
                     }
                     let sel = idx == modal.selected;
@@ -519,10 +515,11 @@ fn draw_list_pane(frame: &mut Frame, area: Rect, modal: &GitViewModal, p: &TuiPa
                         ),
                         Span::styled(
                             display_path,
-                            Style::default()
-                                .fg(p.text)
-                                .bg(bg)
-                                .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
+                            Style::default().fg(p.text).bg(bg).add_modifier(if sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
                         ),
                         Span::styled(stats, Style::default().fg(p.muted).bg(bg)),
                     ]));
@@ -553,10 +550,11 @@ fn draw_list_pane(frame: &mut Frame, area: Rect, modal: &GitViewModal, p: &TuiPa
                         ),
                         Span::styled(
                             subj,
-                            Style::default()
-                                .fg(p.text)
-                                .bg(bg)
-                                .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
+                            Style::default().fg(p.text).bg(bg).add_modifier(if sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
                         ),
                     ]));
                     if sel && (!item.author.is_empty() || !item.rel_time.is_empty()) {
@@ -619,7 +617,11 @@ fn draw_footer_bar(frame: &mut Frame, area: Rect, modal: &GitViewModal, p: &TuiP
             Span::styled(format!(" {draft}▌"), Style::default().fg(p.text)),
         ]));
     } else if let Some((path, untracked)) = &modal.confirm_discard {
-        let kind = if *untracked { "DELETE untracked" } else { "DISCARD changes to" };
+        let kind = if *untracked {
+            "DELETE untracked"
+        } else {
+            "DISCARD changes to"
+        };
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" {kind} `{path}`? "),
@@ -697,7 +699,11 @@ pub(super) fn render_word_diff_lines(raw: &str, p: &TuiPalette) -> Vec<Line<'sta
     out
 }
 
-fn highlight_word_diff_pair(del: &str, add: &str, p: &TuiPalette) -> (Line<'static>, Line<'static>) {
+fn highlight_word_diff_pair(
+    del: &str,
+    add: &str,
+    p: &TuiPalette,
+) -> (Line<'static>, Line<'static>) {
     let del_body = del.strip_prefix('-').unwrap_or(del);
     let add_body = add.strip_prefix('+').unwrap_or(add);
 
@@ -754,7 +760,11 @@ pub(super) fn resolve_editor_command(path: &Path, line: usize) -> (String, Vec<S
     let editor = std::env::var("VISUAL")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
         .unwrap_or_else(|| "nvim".into());
     let mut parts = editor.split_whitespace();
     let program = parts.next().unwrap_or("nvim").to_string();
@@ -765,7 +775,10 @@ pub(super) fn resolve_editor_command(path: &Path, line: usize) -> (String, Vec<S
         .unwrap_or(&program)
         .to_ascii_lowercase();
     let path_str = path.to_string_lossy().into_owned();
-    if matches!(base.as_str(), "nvim" | "vim" | "vi" | "nano" | "emacs" | "emacsclient") {
+    if matches!(
+        base.as_str(),
+        "nvim" | "vim" | "vi" | "nano" | "emacs" | "emacsclient"
+    ) {
         args.push(format!("+{line}"));
         args.push("--".to_string());
         args.push(path_str);
@@ -781,11 +794,7 @@ fn parse_first_new_line(diff: &str) -> Option<usize> {
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("@@ ") {
             if let Some(plus) = rest.split_whitespace().find(|t| t.starts_with('+')) {
-                let num_str = plus
-                    .trim_start_matches('+')
-                    .split(',')
-                    .next()
-                    .unwrap_or("");
+                let num_str = plus.trim_start_matches('+').split(',').next().unwrap_or("");
                 if let Ok(n) = num_str.parse::<usize>() {
                     return Some(n.max(1));
                 }
@@ -799,9 +808,8 @@ fn collect_git_changes(repo: &Path) -> Vec<GitChangeEntry> {
     let Some(porcelain) = git_output(repo, &["status", "--porcelain=v1", "-z", "-uall"]) else {
         return Vec::new();
     };
-    let staged_stats = parse_numstat(
-        &git_output(repo, &["diff", "--cached", "--numstat"]).unwrap_or_default(),
-    );
+    let staged_stats =
+        parse_numstat(&git_output(repo, &["diff", "--cached", "--numstat"]).unwrap_or_default());
     let unstaged_stats =
         parse_numstat(&git_output(repo, &["diff", "--numstat"]).unwrap_or_default());
 
@@ -928,8 +936,14 @@ fn parse_numstat(raw: &str) -> HashMap<String, (usize, usize)> {
     let mut map = HashMap::new();
     for line in raw.lines() {
         let mut parts = line.splitn(3, '\t');
-        let added = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        let deleted = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        let added = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let deleted = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
         if let Some(path) = parts.next() {
             map.insert(path.trim().to_string(), (added, deleted));
         }
@@ -955,7 +969,10 @@ fn load_untracked_preview(repo: &Path, rel: &str) -> String {
         return format!("(untracked file `{rel}` not readable)");
     };
     if meta.len() > 256 * 1024 {
-        return format!("(untracked file `{rel}` is {} bytes; press Enter to open in $EDITOR)", meta.len());
+        return format!(
+            "(untracked file `{rel}` is {} bytes; press Enter to open in $EDITOR)",
+            meta.len()
+        );
     }
     match std::fs::read_to_string(&path) {
         Ok(text) => {
@@ -1031,8 +1048,14 @@ mod tests {
         let lines = render_word_diff_lines("-let timeout = 10;\n+let timeout = 30;\n", &p);
         assert_eq!(lines.len(), 2);
         // Changed digits `1` and `3` should get bold background emphasis.
-        assert!(lines[0].spans.iter().any(|s| s.content.as_ref() == "1" && s.style.bg.is_some()));
-        assert!(lines[1].spans.iter().any(|s| s.content.as_ref() == "3" && s.style.bg.is_some()));
+        assert!(lines[0]
+            .spans
+            .iter()
+            .any(|s| s.content.as_ref() == "1" && s.style.bg.is_some()));
+        assert!(lines[1]
+            .spans
+            .iter()
+            .any(|s| s.content.as_ref() == "3" && s.style.bg.is_some()));
     }
 
     #[test]
@@ -1070,10 +1093,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn inv_gitview_discard_unlinks_symlink_without_deleting_outside_dir_and_rejects_parent_dir() {
-        let base = std::env::temp_dir().join(format!(
-            "morpheus-gitview-discard-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("morpheus-gitview-discard-{}", std::process::id()));
         let repo = base.join("repo");
         let outside = base.join("outside");
         let _ = std::fs::remove_dir_all(&base);
@@ -1091,8 +1112,14 @@ mod tests {
 
         // 2. Directory symlink must be unlinked via remove_file without deleting target contents.
         modal.run_discard("evil_dir_link", true);
-        assert!(std::fs::symlink_metadata(&link).is_err(), "symlink itself should be unlinked");
-        assert!(secret.exists(), "outside target directory contents must survive symlink discard");
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "symlink itself should be unlinked"
+        );
+        assert!(
+            secret.exists(),
+            "outside target directory contents must survive symlink discard"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1106,17 +1133,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         assert!(git_status_ok(&base, &["init", "-q"]));
-        assert!(git_status_ok(&base, &["config", "user.email", "t@example.com"]));
+        assert!(git_status_ok(
+            &base,
+            &["config", "user.email", "t@example.com"]
+        ));
         assert!(git_status_ok(&base, &["config", "user.name", "Test"]));
 
         std::fs::write(base.join("old name.txt"), "hello\n").unwrap();
         assert!(git_status_ok(&base, &["add", "old name.txt"]));
         assert!(git_status_ok(&base, &["commit", "-q", "-m", "init"]));
-        assert!(git_status_ok(&base, &["mv", "old name.txt", "new \"quoted\".txt"]));
+        assert!(git_status_ok(
+            &base,
+            &["mv", "old name.txt", "new \"quoted\".txt"]
+        ));
 
         let changes = collect_git_changes(&base);
         assert!(
-            changes.iter().any(|c| c.path == "new \"quoted\".txt" && c.section == GitSection::Staged),
+            changes
+                .iter()
+                .any(|c| c.path == "new \"quoted\".txt" && c.section == GitSection::Staged),
             "porcelain -z must parse unquoted renamed filename cleanly, got: {:?}",
             changes
         );

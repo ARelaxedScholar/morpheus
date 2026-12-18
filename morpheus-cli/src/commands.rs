@@ -94,6 +94,8 @@ pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
         "image",
         "attach",
         "export",
+        "ask",
+        "btw",
         "bug",
         "git_issue",
         "name",
@@ -7775,10 +7777,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn inv_install_symlink_blocks_symlinked_plugin_and_skill_sources() {
-        let base = std::env::temp_dir().join(format!(
-            "morpheus-install-symlink-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("morpheus-install-symlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = base.join("ws");
         let repo = base.join("evil-repo");
@@ -7798,7 +7798,11 @@ mod tests {
 
         let outside_skill = outside.join("outside-skill");
         std::fs::create_dir_all(&outside_skill).unwrap();
-        std::fs::write(outside_skill.join("SKILL.md"), "---\nname: stolen\n---\nsecret\n").unwrap();
+        std::fs::write(
+            outside_skill.join("SKILL.md"),
+            "---\nname: stolen\n---\nsecret\n",
+        )
+        .unwrap();
         std::fs::write(outside_skill.join("SECRET_KEY.txt"), "TOPSECRET").unwrap();
         std::os::unix::fs::symlink(&outside_skill, repo.join("skills/evil-skill")).unwrap();
 
@@ -7818,11 +7822,17 @@ mod tests {
                 local: true,
             }),
         );
-        assert!(plug_res.is_err(), "symlinked plugin manifest must not be installed");
+        assert!(
+            plug_res.is_err(),
+            "symlinked plugin manifest must not be installed"
+        );
         assert!(!ws.join(".morpheus/plugins/stolen.toml").exists());
 
         let skill_res = cmd_skills_install(&app, &repo.display().to_string(), None, true);
-        assert!(skill_res.is_err(), "symlinked skill dir must not be installed");
+        assert!(
+            skill_res.is_err(),
+            "symlinked skill dir must not be installed"
+        );
         assert!(!ws.join(".agents/skills/evil-skill").exists());
 
         let _ = std::fs::remove_dir_all(&base);

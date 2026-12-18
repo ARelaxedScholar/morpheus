@@ -50,8 +50,7 @@ impl Drop for ConnSlotGuard {
     }
 }
 
-fn build_headless_stash_command(exe: &Path, run_dir: &Path, item: &StashItem) -> Command {
-    let mut cmd = Command::new(exe);
+fn configure_headless_stash_command(mut cmd: Command, run_dir: &Path, item: &StashItem) -> Command {
     morpheus_runtime::strip_herdr_env(&mut cmd);
     cmd.arg("--dir").arg(run_dir).arg("--json").arg("run");
     if let Some(ref harness) = item.target_harness {
@@ -62,6 +61,11 @@ fn build_headless_stash_command(exe: &Path, run_dir: &Path, item: &StashItem) ->
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
+}
+
+#[cfg(test)]
+fn build_headless_stash_command(exe: &Path, run_dir: &Path, item: &StashItem) -> Command {
+    configure_headless_stash_command(Command::new(exe), run_dir, item)
 }
 
 /// Execute a claimed stash item headlessly via `morpheus run` (optionally in a
@@ -93,9 +97,9 @@ pub fn execute_stash_item_headless(item: &StashItem) -> Result<String, String> {
         run_dir = info.path;
     }
 
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let mut cmd = build_headless_stash_command(&exe, &run_dir, item);
-    morpheus_runtime::strip_herdr_env(&mut cmd);
+    let exe = morpheus_runtime::resolve_self_executable()
+        .map_err(|e| format!("resolve current morpheus binary: {e}"))?;
+    let mut cmd = configure_headless_stash_command(exe.command(), &run_dir, item);
 
     let out = cmd
         .output()
@@ -108,7 +112,14 @@ pub fn execute_stash_item_headless(item: &StashItem) -> Result<String, String> {
                 v.get("reply")
                     .or_else(|| v.get("summary"))
                     .and_then(|s| s.as_str())
-                    .map(|s| s.lines().next().unwrap_or("done").chars().take(120).collect())
+                    .map(|s| {
+                        s.lines()
+                            .next()
+                            .unwrap_or("done")
+                            .chars()
+                            .take(120)
+                            .collect()
+                    })
             })
             .unwrap_or_else(|| format!("completed in {}", run_dir.display()));
         Ok(summary)
@@ -172,9 +183,8 @@ fn generate_token() -> String {
 
 pub fn run_remote_bridge(app: &App, args: RemoteArgs) -> Result<i32, CliError> {
     let token = Arc::new(args.token.unwrap_or_else(generate_token));
-    let default_repo = Arc::new(
-        std::fs::canonicalize(&app.dir).unwrap_or_else(|_| app.dir.clone()),
-    );
+    let default_repo =
+        Arc::new(std::fs::canonicalize(&app.dir).unwrap_or_else(|_| app.dir.clone()));
     let listener = TcpListener::bind(&args.bind)
         .map_err(|e| CliError::Message(format!("bind {}: {e}", args.bind)))?;
 
@@ -334,7 +344,10 @@ fn read_http_headers(reader: &mut BufReader<TcpStream>) -> std::io::Result<Optio
     }))
 }
 
-fn read_http_body(reader: &mut BufReader<TcpStream>, content_len: usize) -> std::io::Result<Vec<u8>> {
+fn read_http_body(
+    reader: &mut BufReader<TcpStream>,
+    content_len: usize,
+) -> std::io::Result<Vec<u8>> {
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
         reader.read_exact(&mut body)?;
@@ -549,11 +562,12 @@ fn handle_connection(
 
             let lexicon = RepoLexicon::build(&repo, &[]);
             let intent = snap_and_parse_intent(text, &lexicon);
-            let target_mode = if new_wt || intent.target_mode_override == Some(StashTargetMode::NewWorktree) {
-                StashTargetMode::NewWorktree
-            } else {
-                StashTargetMode::CurrentSession
-            };
+            let target_mode =
+                if new_wt || intent.target_mode_override == Some(StashTargetMode::NewWorktree) {
+                    StashTargetMode::NewWorktree
+                } else {
+                    StashTargetMode::CurrentSession
+                };
 
             let draft = StashDraft {
                 source: StashSource::Phone,
@@ -917,7 +931,9 @@ mod tests {
         client.flush().expect("flush");
 
         let mut resp = String::new();
-        client.read_to_string(&mut resp).expect("read immediate 401");
+        client
+            .read_to_string(&mut resp)
+            .expect("read immediate 401");
         assert!(
             resp.starts_with("HTTP/1.1 401 Unauthorized"),
             "expected immediate 401 without waiting for body, got: {resp}"
@@ -945,10 +961,8 @@ mod tests {
 
     #[test]
     fn inv_voice_trust_8_untrusted_x_morpheus_repo_falls_back_to_default() {
-        let base = std::env::temp_dir().join(format!(
-            "morpheus-remote-trust-8-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("morpheus-remote-trust-8-{}", std::process::id()));
         let default_repo = base.join("default-repo");
         let untrusted_repo = base.join("untrusted-repo");
         let _ = std::fs::create_dir_all(&default_repo);

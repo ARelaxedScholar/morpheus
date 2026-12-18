@@ -33,9 +33,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -46,10 +46,40 @@ pub const ACP_CLIENT_NAME: &str = "morpheus";
 /// Client version reported to the agent.
 pub const ACP_CLIENT_VERSION: &str = "0.1.0";
 
-/// JSON-RPC ids used by the three requests the client sends.
+/// JSON-RPC ids used by the initial ACP handshake requests.
 const INITIALIZE_ID: u64 = 1;
 const SESSION_NEW_ID: u64 = 2;
-const SESSION_PROMPT_ID: u64 = 3;
+
+/// Maximum bytes retained in the rolling stderr buffer for an ACP child.
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// Maximum bytes appended from trimmed stderr into an EOF error message.
+const MAX_EOF_STDERR_EXCERPT_BYTES: usize = 2048;
+/// Bounded poll window for observing a child's real exit status after stdout EOF.
+const EOF_EXIT_POLL_ATTEMPTS: usize = 20;
+const EOF_EXIT_POLL_STEP: Duration = Duration::from_millis(10);
+/// Bounded wait for the stderr drainer to flush after child exit (never hangs if
+/// a grandchild inherited the stderr pipe).
+const EOF_STDERR_FLUSH_WAIT: Duration = Duration::from_millis(100);
+const NORMAL_STDERR_FLUSH_WAIT: Duration = Duration::from_millis(200);
+
+/// Build the ordered candidate model ids for ACP `session/set_model`.
+///
+/// Mirrors the TUI candidate order: when `thinking_effort` is non-empty and
+/// `model` does not already end with `-{effort}`, try `{model}-{effort}` first
+/// and fall back to `{model}`; otherwise try `{model}` alone.
+pub(crate) fn model_candidates(model: &str, thinking_effort: Option<&str>) -> Vec<String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Vec::new();
+    }
+    if let Some(effort) = thinking_effort.map(str::trim).filter(|e| !e.is_empty()) {
+        let suffix = format!("-{effort}");
+        if !model.ends_with(&suffix) {
+            return vec![format!("{model}-{effort}"), model.to_string()];
+        }
+    }
+    vec![model.to_string()]
+}
 
 /// A defensive cap: a misbehaving agent that asks for permission forever is
 /// stopped instead of pinning the process open.
@@ -244,6 +274,7 @@ pub fn run_acp_prompt_with_hook(
         request_id,
         metrics,
         permission,
+        &[],
         on_turn_accepted,
         |_| {},
     )
@@ -258,78 +289,84 @@ pub(crate) fn run_acp_prompt_streaming(
     request_id: &str,
     metrics: ShapedMetrics,
     permission: PermissionPosture,
+    model_candidates: &[String],
     on_turn_accepted: Option<&dyn Fn()>,
     mut emit: impl FnMut(&str),
 ) -> Result<AcpRunResult> {
-    let mut guard = ChildGuard::spawn(program, args, cwd)?;
-    let child = guard
-        .child_mut()
-        .ok_or_else(|| RuntimeError::Adapter("ACP child was already reaped".into()))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| RuntimeError::Adapter("ACP child has no stdin pipe".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| RuntimeError::Adapter("ACP child has no stdout pipe".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| RuntimeError::Adapter("ACP child has no stderr pipe".into()))?;
+    let mut wire = Wire::spawn(program, args, cwd, permission)?;
+    let mut next_id = INITIALIZE_ID;
 
-    // Drain stderr concurrently so a chatty agent can never fill the pipe and
-    // deadlock the session.
-    let stderr_handle = std::thread::spawn(move || read_to_string(stderr));
-
-    let mut wire = Wire::new(stdin, stdout, permission);
-
-    wire.send(&json!({
-        "jsonrpc": "2.0",
-        "id": INITIALIZE_ID,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": ACP_PROTOCOL_VERSION,
-            "clientCapabilities": {},
-            "clientInfo": {
-                "name": ACP_CLIENT_NAME,
-                "version": ACP_CLIENT_VERSION,
+    let init_id = next_id;
+    next_id += 1;
+    wire.send_or_eof(
+        init_id,
+        "initialize",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": ACP_PROTOCOL_VERSION,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": ACP_CLIENT_NAME,
+                    "version": ACP_CLIENT_VERSION,
+                },
             },
-        },
-    }))?;
-    wire.expect_response(INITIALIZE_ID, "initialize")?;
+        }),
+    )?;
+    wire.expect_response(init_id, "initialize")?;
 
     let abs_cwd = absolute(cwd)?;
-    wire.send(&json!({
-        "jsonrpc": "2.0",
-        "id": SESSION_NEW_ID,
-        "method": "session/new",
-        "params": {
-            "cwd": abs_cwd,
-            "mcpServers": [],
-        },
-    }))?;
-    let session_response = wire.expect_response(SESSION_NEW_ID, "session/new")?;
+    let new_id = next_id;
+    next_id += 1;
+    wire.send_or_eof(
+        new_id,
+        "session/new",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": new_id,
+            "method": "session/new",
+            "params": {
+                "cwd": abs_cwd,
+                "mcpServers": [],
+            },
+        }),
+    )?;
+    let session_response = wire.expect_response(new_id, "session/new")?;
     let session_id = extract_session_id(&session_response).ok_or_else(|| {
         RuntimeError::Adapter("ACP session/new response has no result.sessionId".into())
     })?;
 
-    wire.send(&json!({
-        "jsonrpc": "2.0",
-        "id": SESSION_PROMPT_ID,
-        "method": "session/prompt",
-        "params": {
-            "sessionId": session_id,
-            "prompt": [{"type": "text", "text": prompt}],
-        },
-    }))?;
+    for candidate in model_candidates {
+        let set_model_id = next_id;
+        next_id += 1;
+        if wire.try_set_model(set_model_id, &session_id, candidate)? {
+            break;
+        }
+    }
+
+    let prompt_id = next_id;
+    wire.send_or_eof(
+        prompt_id,
+        "session/prompt",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": prompt_id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": prompt}],
+            },
+        }),
+    )?;
     if let Some(hook) = on_turn_accepted {
         hook();
     }
     // Forward updates while the one-shot child is alive. Keep the final
     // assistant text separate from the transport events used by the monitor.
     let mut active = HashMap::new();
-    let prompt_response = wire.expect_response_streaming(SESSION_PROMPT_ID, "session/prompt", |params| {
+    let prompt_response = wire.expect_response_streaming(prompt_id, "session/prompt", |params| {
         if let Some(update) = params.get("update") {
             let kind = update["sessionUpdate"].as_str();
             if matches!(kind, Some("tool_call" | "tool_call_update")) {
@@ -364,8 +401,8 @@ pub(crate) fn run_acp_prompt_streaming(
     }
 
     wire.close_stdin();
-    let status = guard.wait()?;
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let status = wire.wait()?;
+    let stderr = wire.finish_stderr();
 
     Ok(AcpRunResult {
         request_id: request_id.to_string(),
@@ -382,52 +419,42 @@ pub(crate) fn run_acp_prompt_streaming(
 /// invoke the ACP `logout` JSON-RPC method so the user can sign out cleanly
 /// without leaving Morpheus.
 pub fn run_acp_logout(program: &str, args: &[String], cwd: &Path) -> Result<()> {
-    let mut guard = ChildGuard::spawn(program, args, cwd)?;
-    let child = guard
-        .child_mut()
-        .ok_or_else(|| RuntimeError::Adapter("ACP child was already reaped".into()))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| RuntimeError::Adapter("ACP child has no stdin pipe".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| RuntimeError::Adapter("ACP child has no stdout pipe".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| RuntimeError::Adapter("ACP child has no stderr pipe".into()))?;
+    let mut wire = Wire::spawn(program, args, cwd, PermissionPosture::Ask)?;
 
-    let stderr_handle = std::thread::spawn(move || read_to_string(stderr));
-    let mut wire = Wire::new(stdin, stdout, PermissionPosture::Ask);
-
-    wire.send(&json!({
-        "jsonrpc": "2.0",
-        "id": INITIALIZE_ID,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": ACP_PROTOCOL_VERSION,
-            "clientCapabilities": {},
-            "clientInfo": {
-                "name": ACP_CLIENT_NAME,
-                "version": ACP_CLIENT_VERSION,
+    wire.send_or_eof(
+        INITIALIZE_ID,
+        "initialize",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": INITIALIZE_ID,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": ACP_PROTOCOL_VERSION,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": ACP_CLIENT_NAME,
+                    "version": ACP_CLIENT_VERSION,
+                },
             },
-        },
-    }))?;
+        }),
+    )?;
     wire.expect_response(INITIALIZE_ID, "initialize")?;
 
-    wire.send(&json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "logout",
-        "params": {},
-    }))?;
+    wire.send_or_eof(
+        2,
+        "logout",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "logout",
+            "params": {},
+        }),
+    )?;
     wire.expect_response(2, "logout")?;
 
     wire.close_stdin();
-    let _ = guard.wait();
-    let _ = stderr_handle.join();
+    let _ = wire.wait();
+    let _ = wire.finish_stderr();
     Ok(())
 }
 
@@ -513,10 +540,10 @@ pub struct AcpSession {
     /// `None` once stdin is intentionally closed (including from [`Drop`]).
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     exited: Arc<AtomicBool>,
+    observed_exit: Option<(Option<ExitStatus>, bool)>,
     session_id: String,
     next_id: u64,
-    stderr: Arc<Mutex<String>>,
-    stderr_thread: Option<JoinHandle<()>>,
+    stderr: StderrDrain,
     permission_requests: usize,
     supports_images: bool,
     supports_load_session: bool,
@@ -571,33 +598,7 @@ impl AcpSession {
 
         // Drain stderr concurrently into a bounded ring tail so a chatty
         // long-running warm agent can neither deadlock the pipe nor leak RAM.
-        const MAX_STDERR_BYTES: usize = 64 * 1024;
-        let stderr_text = Arc::new(Mutex::new(String::new()));
-        let sink = Arc::clone(&stderr_text);
-        let stderr_thread = std::thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let chunk = String::from_utf8_lossy(&buf);
-                        if let Ok(mut text) = sink.lock() {
-                            text.push_str(&chunk);
-                            if text.len() > MAX_STDERR_BYTES {
-                                let mut cut = text.len() - (MAX_STDERR_BYTES * 3 / 4);
-                                while cut < text.len() && !text.is_char_boundary(cut) {
-                                    cut += 1;
-                                }
-                                text.drain(..cut);
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        let stderr_drain = StderrDrain::spawn(stderr);
 
         let mut session = Self {
             child,
@@ -605,28 +606,32 @@ impl AcpSession {
             line_buf: Vec::with_capacity(4096),
             stdin: Arc::new(Mutex::new(Some(stdin))),
             exited: Arc::new(AtomicBool::new(false)),
+            observed_exit: None,
             session_id: String::new(),
             next_id: SESSION_NEW_ID,
-            stderr: stderr_text,
-            stderr_thread: Some(stderr_thread),
+            stderr: stderr_drain,
             permission_requests: 0,
             supports_images: false,
             supports_load_session: false,
         };
 
-        session.send(&json!({
-            "jsonrpc": "2.0",
-            "id": INITIALIZE_ID,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "clientCapabilities": {},
-                "clientInfo": {
-                    "name": ACP_CLIENT_NAME,
-                    "version": ACP_CLIENT_VERSION,
+        session.send_or_eof(
+            INITIALIZE_ID,
+            "initialize",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": INITIALIZE_ID,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": ACP_CLIENT_NAME,
+                        "version": ACP_CLIENT_VERSION,
+                    },
                 },
-            },
-        }))?;
+            }),
+        )?;
         let init_response = session.expect_response(INITIALIZE_ID, "initialize")?;
         session.supports_images = extract_supports_images(&init_response);
         session.supports_load_session = extract_supports_load_session(&init_response);
@@ -637,15 +642,19 @@ impl AcpSession {
         let abs_cwd = absolute(cwd)?;
         let id = self.next_id;
         self.next_id += 1;
-        self.send(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "session/new",
-            "params": {
-                "cwd": abs_cwd,
-                "mcpServers": [],
-            },
-        }))?;
+        self.send_or_eof(
+            id,
+            "session/new",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/new",
+                "params": {
+                    "cwd": abs_cwd,
+                    "mcpServers": [],
+                },
+            }),
+        )?;
         let response = self.expect_response(id, "session/new")?;
         self.session_id = extract_session_id(&response).ok_or_else(|| {
             RuntimeError::Adapter("ACP session/new response has no result.sessionId".into())
@@ -724,16 +733,20 @@ impl AcpSession {
         let abs_cwd = absolute(cwd)?;
         let id = self.next_id;
         self.next_id += 1;
-        self.send(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "session/load",
-            "params": {
-                "sessionId": session_id,
-                "cwd": abs_cwd,
-                "mcpServers": [],
-            },
-        }))?;
+        self.send_or_eof(
+            id,
+            "session/load",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/load",
+                "params": {
+                    "sessionId": session_id,
+                    "cwd": abs_cwd,
+                    "mcpServers": [],
+                },
+            }),
+        )?;
         let response = self.expect_response(id, "session/load")?;
         // A load result can be empty. A malformed reply or a different
         // session id must never be reported as a successful attachment.
@@ -824,24 +837,27 @@ impl AcpSession {
 
         let blocks = build_acp_prompt_blocks(prompt, images);
 
-        self.send(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": self.session_id,
-                "prompt": blocks,
-            },
-        }))?;
+        let session_id = self.session_id.clone();
+        self.send_or_eof(
+            id,
+            "session/prompt",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": blocks,
+                },
+            }),
+        )?;
 
         let mut text = String::new();
         let mut active_tools: HashMap<String, String> = HashMap::new();
         loop {
-            let event = self.next_event()?.ok_or_else(|| {
-                RuntimeError::Adapter(format!(
-                    "ACP agent closed stdout before responding to session/prompt (id {id})"
-                ))
-            })?;
+            let Some(event) = self.next_event()? else {
+                return Err(self.eof_error(id, "session/prompt"));
+            };
 
             if response_id(&event) == Some(id) {
                 if let Some(error) = event.get("error") {
@@ -981,6 +997,13 @@ impl AcpSession {
     /// method-not-found). A failure is never fatal: the session stays warm and
     /// subsequent [`Self::prompt_streaming`] turns keep working.
     pub fn set_model(&mut self, model: &str) -> bool {
+        self.try_set_model(model).unwrap_or(false)
+    }
+
+    /// Best-effort model switch for the live session that distinguishes a
+    /// JSON-RPC rejection (`Ok(false)`) from a transport failure or stdout EOF
+    /// (`Err`), surfacing exit status and stderr if the child died.
+    pub fn try_set_model(&mut self, model: &str) -> Result<bool> {
         let id = self.next_id;
         self.next_id += 1;
         let session_id = self.session_id.clone();
@@ -993,27 +1016,21 @@ impl AcpSession {
                 "modelId": model,
             },
         });
-        if self.send(&message).is_err() {
-            return false;
-        }
+        self.send_or_eof(id, "session/set_model", &message)?;
 
         loop {
-            match self.next_event() {
-                Ok(Some(event)) => {
-                    if response_id(&event) == Some(id) {
-                        return event.get("result").is_some() && event.get("error").is_none();
-                    }
-                    // Answer any server-to-client request so the agent cannot
-                    // stall waiting on us.
-                    if let Some(method_name) = event.get("method").and_then(Value::as_str) {
-                        if event.get("id").is_some()
-                            && self.answer_server_request(&event, method_name).is_err()
-                        {
-                            return false;
-                        }
-                    }
+            let Some(event) = self.next_event()? else {
+                return Err(self.eof_error(id, "session/set_model"));
+            };
+            if response_id(&event) == Some(id) {
+                return Ok(event.get("result").is_some() && event.get("error").is_none());
+            }
+            // Answer any server-to-client request so the agent cannot
+            // stall waiting on us.
+            if let Some(method_name) = event.get("method").and_then(Value::as_str) {
+                if event.get("id").is_some() {
+                    self.answer_server_request(&event, method_name)?;
                 }
-                Ok(None) | Err(_) => return false,
             }
         }
     }
@@ -1025,9 +1042,17 @@ impl AcpSession {
 
     /// Whether the child process is still running.
     pub fn is_alive(&mut self) -> bool {
+        if self.exited.load(Ordering::Acquire) {
+            return false;
+        }
         match self.child.try_wait() {
             Ok(None) => true,
-            _ => {
+            Ok(Some(status)) => {
+                self.observed_exit = Some((Some(status), false));
+                self.exited.store(true, Ordering::Release);
+                false
+            }
+            Err(_) => {
                 self.exited.store(true, Ordering::Release);
                 false
             }
@@ -1036,10 +1061,7 @@ impl AcpSession {
 
     /// A snapshot of everything drained from the child's stderr so far.
     pub fn stderr(&self) -> String {
-        self.stderr
-            .lock()
-            .map(|text| text.clone())
-            .unwrap_or_default()
+        self.stderr.snapshot()
     }
 
     fn send(&mut self, message: &Value) -> Result<()> {
@@ -1053,6 +1075,38 @@ impl AcpSession {
         write_message(stdin, message)
     }
 
+    fn send_or_eof(&mut self, id: u64, method: &str, message: &Value) -> Result<()> {
+        match self.send(message) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if is_broken_pipe(&err)
+                    || (self.exited.load(Ordering::Acquire)
+                        && matches!(&err, RuntimeError::Adapter(msg) if msg == "ACP stdin is closed")) =>
+            {
+                Err(self.eof_error(id, method))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn eof_error(&mut self, id: u64, method: &str) -> RuntimeError {
+        if let Ok(mut guard) = self.stdin.lock() {
+            guard.take();
+        }
+        let (status, killed) = if let Some(observed) = self.observed_exit {
+            observed
+        } else if self.exited.load(Ordering::Acquire) {
+            (self.child.try_wait().ok().flatten(), false)
+        } else {
+            let observed = wait_briefly_or_kill(&mut self.child);
+            self.observed_exit = Some(observed);
+            self.exited.store(true, Ordering::Release);
+            observed
+        };
+        let stderr = self.stderr.flush_bounded(EOF_STDERR_FLUSH_WAIT);
+        RuntimeError::Adapter(format_eof_error(method, id, status, killed, &stderr))
+    }
+
     fn next_event(&mut self) -> Result<Option<Value>> {
         read_json_event_buf(&mut self.reader, &mut self.line_buf)
     }
@@ -1061,11 +1115,9 @@ impl AcpSession {
     /// client request on the way.
     fn expect_response(&mut self, id: u64, method: &str) -> Result<Value> {
         loop {
-            let event = self.next_event()?.ok_or_else(|| {
-                RuntimeError::Adapter(format!(
-                    "ACP agent closed stdout before responding to {method} (id {id})"
-                ))
-            })?;
+            let Some(event) = self.next_event()? else {
+                return Err(self.eof_error(id, method));
+            };
 
             if response_id(&event) == Some(id) {
                 if let Some(error) = event.get("error") {
@@ -1124,26 +1176,13 @@ impl Drop for AcpSession {
             guard.take();
         }
 
-        let mut exited = false;
-        for _ in 0..20 {
-            match self.child.try_wait() {
-                Ok(Some(_)) => {
-                    exited = true;
-                    break;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
-            }
+        if !self.exited.load(Ordering::Acquire) {
+            let observed = wait_briefly_or_kill(&mut self.child);
+            self.observed_exit = Some(observed);
+            self.exited.store(true, Ordering::Release);
         }
-        if !exited {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        self.exited.store(true, Ordering::Release);
 
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
-        }
+        let _ = self.stderr.flush_bounded(EOF_STDERR_FLUSH_WAIT);
     }
 }
 
@@ -1299,10 +1338,216 @@ fn absolute(cwd: &Path) -> Result<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn read_to_string<R: Read>(mut reader: R) -> String {
-    let mut bytes = Vec::new();
-    let _ = std::io::copy(&mut reader, &mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
+fn is_broken_pipe(err: &RuntimeError) -> bool {
+    matches!(err, RuntimeError::Io(io_err) if io_err.kind() == std::io::ErrorKind::BrokenPipe)
+}
+
+fn append_bounded_stderr(sink: &Arc<Mutex<String>>, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    if let Ok(mut text) = sink.lock() {
+        text.push_str(chunk);
+        if text.len() > MAX_STDERR_BYTES {
+            let mut cut = text.len().saturating_sub(MAX_STDERR_BYTES * 3 / 4);
+            while cut < text.len() && !text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            text.drain(..cut);
+        }
+    }
+}
+
+/// Bounded background stderr drainer that can flush briefly on shutdown or EOF
+/// without ever hanging if a grandchild process inherited the stderr pipe.
+struct StderrDrain {
+    text: Arc<Mutex<String>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+    detached: bool,
+}
+
+impl StderrDrain {
+    fn spawn(mut stderr: ChildStderr) -> Self {
+        let text = Arc::new(Mutex::new(String::new()));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let sink = Arc::clone(&text);
+        let done_flag = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut pending = Vec::new();
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => {
+                        if !pending.is_empty() {
+                            let tail = String::from_utf8_lossy(&pending);
+                            append_bounded_stderr(&sink, &tail);
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        pending.extend_from_slice(&buf[..n]);
+                        loop {
+                            match std::str::from_utf8(&pending) {
+                                Ok(valid) => {
+                                    append_bounded_stderr(&sink, valid);
+                                    pending.clear();
+                                    break;
+                                }
+                                Err(err) => {
+                                    let valid_up_to = err.valid_up_to();
+                                    if valid_up_to > 0 {
+                                        if let Some(prefix) = pending.get(..valid_up_to) {
+                                            if let Ok(valid) = std::str::from_utf8(prefix) {
+                                                append_bounded_stderr(&sink, valid);
+                                            }
+                                        }
+                                    }
+                                    if let Some(error_len) = err.error_len() {
+                                        append_bounded_stderr(&sink, "\u{FFFD}");
+                                        let drain_end = valid_up_to
+                                            .saturating_add(error_len)
+                                            .min(pending.len());
+                                        pending.drain(..drain_end);
+                                    } else {
+                                        pending.drain(..valid_up_to.min(pending.len()));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if !pending.is_empty() {
+                            let tail = String::from_utf8_lossy(&pending);
+                            append_bounded_stderr(&sink, &tail);
+                        }
+                        break;
+                    }
+                }
+            }
+            let (lock, cvar) = &*done_flag;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *finished = true;
+            cvar.notify_all();
+        });
+        Self {
+            text,
+            done,
+            handle: Some(handle),
+            detached: false,
+        }
+    }
+
+    fn snapshot(&self) -> String {
+        self.text
+            .lock()
+            .map(|text| text.clone())
+            .unwrap_or_default()
+    }
+
+    fn flush_bounded(&mut self, timeout: Duration) -> String {
+        if self.handle.is_some() && !self.detached {
+            let (lock, cvar) = &*self.done;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let finished = if *guard {
+                true
+            } else {
+                let (guard, _) = cvar
+                    .wait_timeout_while(guard, timeout, |done| !*done)
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard
+            };
+            if finished {
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            } else {
+                self.detached = true;
+            }
+        }
+        self.snapshot()
+    }
+}
+
+impl Drop for StderrDrain {
+    fn drop(&mut self) {
+        let _ = self.flush_bounded(EOF_STDERR_FLUSH_WAIT);
+    }
+}
+
+/// Poll `child.try_wait()` briefly to observe the child's real exit code or
+/// Unix signal, killing and reaping it only if it is still running after the
+/// bounded poll window.
+fn wait_briefly_or_kill(child: &mut Child) -> (Option<ExitStatus>, bool) {
+    for attempt in 0..=EOF_EXIT_POLL_ATTEMPTS {
+        match child.try_wait() {
+            Ok(Some(status)) => return (Some(status), false),
+            Ok(None) => {
+                if attempt < EOF_EXIT_POLL_ATTEMPTS {
+                    std::thread::sleep(EOF_EXIT_POLL_STEP);
+                }
+            }
+            Err(_) => return (None, false),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    (None, true)
+}
+
+fn format_exit_status(status: Option<ExitStatus>, killed: bool) -> Option<String> {
+    if let Some(status) = status {
+        if let Some(code) = status.code() {
+            return Some(format!("exit code {code}"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(sig) = status.signal() {
+                return Some(format!("signal {sig}"));
+            }
+        }
+        return Some(format!("status {status}"));
+    }
+    if killed {
+        return Some("still running; terminated".to_string());
+    }
+    None
+}
+
+fn bounded_stderr_excerpt(stderr: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_string());
+    }
+    let keep = max_bytes.saturating_sub(3);
+    let mut start = trimmed.len().saturating_sub(keep);
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = trimmed.get(start..).unwrap_or_default();
+    Some(format!("...{tail}"))
+}
+
+fn format_eof_error(
+    method: &str,
+    id: u64,
+    status: Option<ExitStatus>,
+    killed: bool,
+    stderr: &str,
+) -> String {
+    let mut msg = format!("ACP agent closed stdout before responding to {method} (id {id})");
+    if let Some(detail) = format_exit_status(status, killed) {
+        msg.push_str(&format!(" ({detail})"));
+    }
+    if let Some(excerpt) = bounded_stderr_excerpt(stderr, MAX_EOF_STDERR_EXCERPT_BYTES) {
+        msg.push_str(&format!("; stderr: {excerpt}"));
+    }
+    msg
 }
 
 fn extract_session_id(response: &Value) -> Option<String> {
@@ -1529,9 +1774,15 @@ fn extract_final_text(result: &Value) -> Option<String> {
 
 /// One live stdio wire. Reads are line-oriented; writes are one JSON object
 /// per line, flushed immediately.
+///
+/// Field drop order is deliberate: stdin and stdout close first, then
+/// `ChildGuard` reaps the child if still running, and finally `StderrDrain`
+/// flushes and joins its drainer thread within a bounded window.
 struct Wire {
-    reader: BufReader<std::process::ChildStdout>,
     stdin: Option<ChildStdin>,
+    reader: BufReader<std::process::ChildStdout>,
+    guard: ChildGuard,
+    stderr: StderrDrain,
     raw_events: Vec<Value>,
     text: String,
     permission_requests: usize,
@@ -1539,19 +1790,39 @@ struct Wire {
 }
 
 impl Wire {
-    fn new(
-        stdin: ChildStdin,
-        stdout: std::process::ChildStdout,
+    fn spawn(
+        program: &str,
+        args: &[String],
+        cwd: &Path,
         permission: PermissionPosture,
-    ) -> Self {
-        Self {
-            reader: BufReader::new(stdout),
+    ) -> Result<Self> {
+        let mut guard = ChildGuard::spawn(program, args, cwd)?;
+        let child = guard
+            .child_mut()
+            .ok_or_else(|| RuntimeError::Adapter("ACP child was already reaped".into()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| RuntimeError::Adapter("ACP child has no stdin pipe".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RuntimeError::Adapter("ACP child has no stdout pipe".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| RuntimeError::Adapter("ACP child has no stderr pipe".into()))?;
+        let stderr_drain = StderrDrain::spawn(stderr);
+        Ok(Self {
             stdin: Some(stdin),
+            reader: BufReader::new(stdout),
+            guard,
+            stderr: stderr_drain,
             raw_events: Vec::new(),
             text: String::new(),
             permission_requests: 0,
             permission,
-        }
+        })
     }
 
     fn send(&mut self, message: &Value) -> Result<()> {
@@ -1562,8 +1833,60 @@ impl Wire {
         write_message(stdin, message)
     }
 
+    fn send_or_eof(&mut self, id: u64, method: &str, message: &Value) -> Result<()> {
+        match self.send(message) {
+            Ok(()) => Ok(()),
+            Err(err) if is_broken_pipe(&err) => Err(self.eof_error(id, method)),
+            Err(err) => Err(err),
+        }
+    }
+
     fn close_stdin(&mut self) {
         self.stdin.take();
+    }
+
+    fn wait(&mut self) -> Result<ExitStatus> {
+        self.guard.wait()
+    }
+
+    fn finish_stderr(&mut self) -> String {
+        self.stderr.flush_bounded(NORMAL_STDERR_FLUSH_WAIT)
+    }
+
+    fn eof_error(&mut self, id: u64, method: &str) -> RuntimeError {
+        self.close_stdin();
+        let (status, killed) = self.guard.wait_briefly_or_kill();
+        let stderr = self.stderr.flush_bounded(EOF_STDERR_FLUSH_WAIT);
+        RuntimeError::Adapter(format_eof_error(method, id, status, killed, &stderr))
+    }
+
+    /// Best-effort `session/set_model` on a one-shot wire. Returns `Ok(true)`
+    /// if acknowledged, `Ok(false)` on a JSON-RPC error response, and `Err`
+    /// (with enriched exit status and stderr) if stdout closes before a reply.
+    fn try_set_model(&mut self, id: u64, session_id: &str, model: &str) -> Result<bool> {
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/set_model",
+            "params": {
+                "sessionId": session_id,
+                "modelId": model,
+            },
+        });
+        self.send_or_eof(id, "session/set_model", &message)?;
+        loop {
+            let Some(event) = self.next_event()? else {
+                return Err(self.eof_error(id, "session/set_model"));
+            };
+            if response_id(&event) == Some(id) {
+                return Ok(event.get("result").is_some() && event.get("error").is_none());
+            }
+            if let Some(method_name) = event.get("method").and_then(Value::as_str) {
+                if event.get("id").is_some() {
+                    self.answer_server_request(&event, method_name)?;
+                }
+            }
+        }
     }
 
     /// Read the next parsed JSON-RPC message, skipping blank and non-JSON
@@ -1589,11 +1912,9 @@ impl Wire {
         mut notify: impl FnMut(&Value),
     ) -> Result<Value> {
         loop {
-            let event = self.next_event()?.ok_or_else(|| {
-                RuntimeError::Adapter(format!(
-                    "ACP agent closed stdout before responding to {method} (id {id})"
-                ))
-            })?;
+            let Some(event) = self.next_event()? else {
+                return Err(self.eof_error(id, method));
+            };
 
             if response_id(&event) == Some(id) {
                 if let Some(error) = event.get("error") {
@@ -1673,6 +1994,7 @@ fn response_id(event: &Value) -> Option<u64> {
 /// Owns the child and kills it if the transport returns early with an error.
 struct ChildGuard {
     child: Option<Child>,
+    observed_exit: Option<(Option<ExitStatus>, bool)>,
 }
 
 /// `ETXTBSY` can appear when a freshly written script is exec'd while a
@@ -1719,11 +2041,26 @@ impl ChildGuard {
             .stderr(Stdio::piped());
         crate::adapters::strip_herdr_env(&mut command);
         let child = spawn_with_etxtbsy_retry(command, program)?;
-        Ok(Self { child: Some(child) })
+        Ok(Self {
+            child: Some(child),
+            observed_exit: None,
+        })
     }
 
     fn child_mut(&mut self) -> Option<&mut Child> {
         self.child.as_mut()
+    }
+
+    fn wait_briefly_or_kill(&mut self) -> (Option<ExitStatus>, bool) {
+        if let Some(observed) = self.observed_exit {
+            return observed;
+        }
+        let Some(mut child) = self.child.take() else {
+            return (None, false);
+        };
+        let observed = wait_briefly_or_kill(&mut child);
+        self.observed_exit = Some(observed);
+        observed
     }
 
     fn wait(&mut self) -> Result<std::process::ExitStatus> {
@@ -1731,9 +2068,11 @@ impl ChildGuard {
             .child
             .take()
             .ok_or_else(|| RuntimeError::Adapter("ACP child was already reaped".into()))?;
-        child
+        let status = child
             .wait()
-            .map_err(|error| RuntimeError::Adapter(format!("wait ACP agent: {error}")))
+            .map_err(|error| RuntimeError::Adapter(format!("wait ACP agent: {error}")))?;
+        self.observed_exit = Some((Some(status), false));
+        Ok(status)
     }
 }
 
@@ -1881,6 +2220,12 @@ for raw in sys.stdin:
                 emit({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
                 sys.exit(0)
             sys.exit(2)
+    elif request_id is not None:
+        emit({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32601, "message": "method not found"},
+        })
 "#
         .replace(
             "__MARKER__",
@@ -1963,6 +2308,12 @@ for raw in sys.stdin:
         session_update("chunk-one;")
         session_update("chunk-two")
         emit({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+    elif request_id is not None:
+        emit({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32601, "message": "method not found"},
+        })
 "#
         .replace(
             "__PID_FILE__",
@@ -2263,6 +2614,7 @@ for raw in sys.stdin:
             "req_acp_mock",
             metrics(),
             PermissionPosture::Ask,
+            &[],
             None,
             |line| chunks.push(serde_json::from_str::<Value>(line).unwrap()),
         )
@@ -3211,6 +3563,750 @@ for line in sys.stdin:
         );
         assert_eq!(fallback.next_id, 4, "only session/new was sent");
         drop(fallback);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_candidates_match_tui_effort_order() {
+        assert!(model_candidates("", None).is_empty());
+        assert!(model_candidates("   ", Some("high")).is_empty());
+        assert_eq!(
+            model_candidates("gemini-3-pro", None),
+            vec!["gemini-3-pro".to_string()]
+        );
+        assert_eq!(
+            model_candidates("gemini-3-pro", Some("   ")),
+            vec!["gemini-3-pro".to_string()]
+        );
+        assert_eq!(
+            model_candidates("gemini-3-pro", Some("high")),
+            vec!["gemini-3-pro-high".to_string(), "gemini-3-pro".to_string()]
+        );
+        assert_eq!(
+            model_candidates("gemini-3-pro-high", Some("high")),
+            vec!["gemini-3-pro-high".to_string()]
+        );
+    }
+
+    fn write_crashing_acp_mock(
+        dir: &Path,
+        name: &str,
+        crash_on_method: &str,
+        exit_code: i32,
+        stderr_msg: &str,
+    ) -> PathBuf {
+        let script = dir.join(name);
+        let source = r#"#!/usr/bin/env python3
+import json
+import sys
+
+CRASH_ON = __CRASH_ON__
+EXIT_CODE = __EXIT_CODE__
+STDERR_MSG = __STDERR_MSG__
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == CRASH_ON:
+        sys.stderr.write(STDERR_MSG)
+        sys.stderr.flush()
+        sys.exit(EXIT_CODE)
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess_crash"}})
+    elif rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}})
+"#
+        .replace("__CRASH_ON__", &format!("{crash_on_method:?}"))
+        .replace("__EXIT_CODE__", &exit_code.to_string())
+        .replace("__STDERR_MSG__", &format!("{stderr_msg:?}"));
+        std::fs::write(&script, source).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[test]
+    fn stdout_eof_surfaces_exit_code_and_stderr_on_prompt_and_set_model() {
+        let dir = crate::test_support::temp_dir("acp-eof-enrich");
+
+        // 1. One-shot dying during session/prompt.
+        let prompt_crash = write_crashing_acp_mock(
+            &dir,
+            "crash_prompt.py",
+            "session/prompt",
+            42,
+            "fatal: auth token revoked\n",
+        );
+        let err = run_acp_prompt_streaming(
+            prompt_crash.to_str().unwrap(),
+            &[],
+            &dir,
+            "hello",
+            "req_eof_prompt",
+            metrics(),
+            PermissionPosture::Ask,
+            &[],
+            None,
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with(
+                "adapter error: ACP agent closed stdout before responding to session/prompt (id 3)"
+            ),
+            "unexpected prefix: {err}"
+        );
+        assert!(err.contains("exit code 42"), "missing exit code: {err}");
+        assert!(
+            err.contains("fatal: auth token revoked"),
+            "missing stderr excerpt: {err}"
+        );
+
+        // 2. AcpSession dying during session/prompt.
+        let mut session = AcpSession::spawn(prompt_crash.to_str().unwrap(), &[], &dir).unwrap();
+        let err = session
+            .prompt_streaming("hello", |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(
+                "adapter error: ACP agent closed stdout before responding to session/prompt (id 3)"
+            ),
+            "unexpected prefix: {err}"
+        );
+        assert!(err.contains("exit code 42"), "missing exit code: {err}");
+        assert!(
+            err.contains("fatal: auth token revoked"),
+            "missing stderr excerpt: {err}"
+        );
+        assert!(!session.is_alive());
+        drop(session);
+
+        // 3. One-shot dying during session/set_model.
+        let set_model_crash = write_crashing_acp_mock(
+            &dir,
+            "crash_set_model.py",
+            "session/set_model",
+            17,
+            "quota exhausted on model switch\n",
+        );
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let on_started = || started.store(true, Ordering::Relaxed);
+        let err = run_acp_prompt_streaming(
+            set_model_crash.to_str().unwrap(),
+            &[],
+            &dir,
+            "hello",
+            "req_eof_set_model",
+            metrics(),
+            PermissionPosture::Ask,
+            &["gemini-3-pro-high".into(), "gemini-3-pro".into()],
+            Some(&on_started),
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !started.load(Ordering::Relaxed),
+            "on_started must not fire when child dies during session/set_model"
+        );
+        assert!(
+            err.starts_with(
+                "adapter error: ACP agent closed stdout before responding to session/set_model (id 3)"
+            ),
+            "unexpected prefix: {err}"
+        );
+        assert!(err.contains("exit code 17"), "missing exit code: {err}");
+        assert!(
+            err.contains("quota exhausted on model switch"),
+            "missing stderr excerpt: {err}"
+        );
+
+        // 4. AcpSession::try_set_model dying during session/set_model.
+        let mut session = AcpSession::spawn(set_model_crash.to_str().unwrap(), &[], &dir).unwrap();
+        let err = session
+            .try_set_model("gemini-3-pro-high")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(
+                "adapter error: ACP agent closed stdout before responding to session/set_model (id 3)"
+            ),
+            "unexpected prefix: {err}"
+        );
+        assert!(err.contains("exit code 17"), "missing exit code: {err}");
+        assert!(
+            err.contains("quota exhausted on model switch"),
+            "missing stderr excerpt: {err}"
+        );
+        drop(session);
+
+        // 5. AcpSession::expect_response dying during session/new (also bounds huge stderr to tail).
+        let huge_stderr = format!("{}TAIL_MARKER_END\n", "noise\n".repeat(1000));
+        let new_crash =
+            write_crashing_acp_mock(&dir, "crash_new.py", "session/new", 9, &huge_stderr);
+        let err = match AcpSession::spawn(new_crash.to_str().unwrap(), &[], &dir) {
+            Ok(_) => panic!("expected spawn to fail on session/new EOF"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(
+                "adapter error: ACP agent closed stdout before responding to session/new (id 2)"
+            ),
+            "unexpected prefix: {err}"
+        );
+        assert!(err.contains("exit code 9"), "missing exit code: {err}");
+        assert!(
+            err.contains("TAIL_MARKER_END"),
+            "bounded excerpt must preserve stderr tail: {err}"
+        );
+        assert!(
+            err.len() < MAX_EOF_STDERR_EXCERPT_BYTES + 256,
+            "EOF error must stay bounded, got {} bytes",
+            err.len()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdout_eof_surfaces_unix_signal_and_never_hangs_on_inherited_stderr() {
+        let dir = crate::test_support::temp_dir("acp-eof-signal-grandchild");
+
+        // 1. Child dies from SIGTERM during session/prompt.
+        let sig_script = dir.join("crash_signal.py");
+        std::fs::write(
+            &sig_script,
+            r#"#!/usr/bin/env python3
+import json, os, signal, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess_sig"}})
+    elif method == "session/prompt":
+        sys.stderr.write("killed by signal test\n")
+        sys.stderr.flush()
+        os.kill(os.getpid(), signal.SIGTERM)
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&sig_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&sig_script, perms).unwrap();
+
+        let err = run_acp_prompt(
+            sig_script.to_str().unwrap(),
+            &[],
+            &dir,
+            "go",
+            "req_sig",
+            metrics(),
+            PermissionPosture::Ask,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("signal 15"),
+            "expected Unix SIGTERM (15) in EOF error: {err}"
+        );
+        assert!(
+            err.contains("killed by signal test"),
+            "expected stderr in signal EOF error: {err}"
+        );
+
+        // 2. Child spawns a background grandchild that inherits stderr and sleeps,
+        //    then exits immediately with code 7. EOF handling must return promptly.
+        let gc_script = dir.join("crash_grandchild.py");
+        std::fs::write(
+            &gc_script,
+            r#"#!/usr/bin/env python3
+import json, subprocess, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess_gc"}})
+    elif method == "session/prompt":
+        subprocess.Popen(
+            ["sleep", "2"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=sys.stderr,
+            close_fds=True,
+        )
+        sys.stderr.write("parent dying while grandchild holds stderr\n")
+        sys.stderr.flush()
+        sys.exit(7)
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&gc_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gc_script, perms).unwrap();
+
+        let started = std::time::Instant::now();
+        let err = run_acp_prompt(
+            gc_script.to_str().unwrap(),
+            &[],
+            &dir,
+            "go",
+            "req_gc",
+            metrics(),
+            PermissionPosture::Ask,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "EOF error must not block on grandchild keeping stderr open: {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("exit code 7"), "missing exit code: {err}");
+        assert!(
+            err.contains("parent dying while grandchild holds stderr"),
+            "missing stderr excerpt: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_recording_set_model_acp(
+        dir: &Path,
+        name: &str,
+        log_path: &Path,
+        accepted_models: &[&str],
+    ) -> PathBuf {
+        let script = dir.join(name);
+        let accepted_json = serde_json::to_string(accepted_models).unwrap();
+        let source = r#"#!/usr/bin/env python3
+import json
+import sys
+
+LOG_PATH = __LOG_PATH__
+ACCEPTED = set(__ACCEPTED__)
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+active_model = "default"
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    with open(LOG_PATH, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(msg) + "\n")
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess_rec"}})
+    elif method == "session/set_model":
+        model = msg.get("params", {}).get("modelId")
+        if model in ACCEPTED:
+            active_model = model
+            emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+        else:
+            emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}})
+    elif method == "session/prompt":
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_rec",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"model={active_model}"},
+                },
+            },
+        })
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}})
+"#
+        .replace("__LOG_PATH__", &format!("{:?}", log_path.to_string_lossy().as_ref()))
+        .replace("__ACCEPTED__", &accepted_json);
+        std::fs::write(&script, source).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    fn read_logged_requests(log_path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(log_path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn native_cli_acp_sends_set_model_with_effort_fallback_on_both_cancel_branches() {
+        let dir = crate::test_support::temp_dir("acp-native-set-model");
+        let ledger = SightLedger::open(dir.join("logs"), "host", "tab").unwrap();
+        let cli = NativeCli::new(&ledger);
+
+        // Case A: Effort variant rejected (-32601), base model accepted — tested on
+        // BOTH cancel: None (one-shot) and cancel: Some (AcpSession).
+        for with_cancel in [false, true] {
+            let tag = if with_cancel {
+                "cancel_some"
+            } else {
+                "cancel_none"
+            };
+            let log_path = dir.join(format!("log_fallback_{tag}.jsonl"));
+            let script = write_recording_set_model_acp(
+                &dir,
+                &format!("mock_fallback_{tag}.py"),
+                &log_path,
+                &["gemini-3-pro"],
+            );
+            let program: &'static str =
+                Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+            let spec: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+                name: "agy",
+                aliases: &[],
+                tier: AdapterTier::NativeCli,
+                capabilities: ACP_CAPS,
+                cli: Some(NativeCliSpec {
+                    program,
+                    prefix_args: &[],
+                    prompt_mode: CliPrompt::Acp,
+                    suffix_args: &[],
+                    allowed_tools_flag: None,
+                    model_flag: None,
+                    thinking_flag: None,
+                }),
+            }));
+
+            let mut ctx = crate::adapters::CallContext::new(
+                format!("req_fallback_{tag}"),
+                "agy",
+                "google",
+                "gemini-3-pro",
+                ModelTier::Frontier,
+                open_axes(),
+            );
+            ctx.thinking_effort = Some("high".into());
+            ctx.policy_epoch = 0;
+            ctx.remaining_fuel = 5;
+            ctx.input_prefix_tokens = 10;
+
+            let cancel_flag = AtomicBool::new(false);
+            let cancel_arg = with_cancel.then_some(&cancel_flag);
+            let result = cli
+                .run_streaming_with_hook_and_cancel(
+                    &ctx,
+                    grant(0),
+                    spec,
+                    "say hi",
+                    &[],
+                    &dir,
+                    0,
+                    None,
+                    |_| {},
+                    None,
+                    cancel_arg,
+                )
+                .unwrap();
+            assert_eq!(result.stdout, "model=gemini-3-pro", "branch={tag}");
+
+            let reqs = read_logged_requests(&log_path);
+            let methods_and_ids: Vec<(String, u64)> = reqs
+                .iter()
+                .map(|r| {
+                    (
+                        r["method"].as_str().unwrap().to_string(),
+                        r["id"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                methods_and_ids,
+                vec![
+                    ("initialize".into(), 1),
+                    ("session/new".into(), 2),
+                    ("session/set_model".into(), 3),
+                    ("session/set_model".into(), 4),
+                    ("session/prompt".into(), 5),
+                ],
+                "branch={tag} must send incrementing JSON-RPC ids"
+            );
+            assert_eq!(reqs[2]["params"]["modelId"], "gemini-3-pro-high");
+            assert_eq!(reqs[3]["params"]["modelId"], "gemini-3-pro");
+        }
+
+        // Case B: All session/set_model calls return JSON-RPC -32601; both branches
+        // gracefully continue to session/prompt with the agent's default model.
+        for with_cancel in [false, true] {
+            let tag = if with_cancel {
+                "cancel_some"
+            } else {
+                "cancel_none"
+            };
+            let log_path = dir.join(format!("log_32601_{tag}.jsonl"));
+            let script = write_recording_set_model_acp(
+                &dir,
+                &format!("mock_32601_{tag}.py"),
+                &log_path,
+                &[],
+            );
+            let program: &'static str =
+                Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+            let spec: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+                name: "agy",
+                aliases: &[],
+                tier: AdapterTier::NativeCli,
+                capabilities: ACP_CAPS,
+                cli: Some(NativeCliSpec {
+                    program,
+                    prefix_args: &[],
+                    prompt_mode: CliPrompt::Acp,
+                    suffix_args: &[],
+                    allowed_tools_flag: None,
+                    model_flag: None,
+                    thinking_flag: None,
+                }),
+            }));
+
+            let mut ctx = crate::adapters::CallContext::new(
+                format!("req_32601_{tag}"),
+                "agy",
+                "google",
+                "gemini-3-pro",
+                ModelTier::Frontier,
+                open_axes(),
+            );
+            ctx.thinking_effort = Some("high".into());
+            ctx.policy_epoch = 0;
+            ctx.remaining_fuel = 5;
+            ctx.input_prefix_tokens = 10;
+
+            let cancel_flag = AtomicBool::new(false);
+            let cancel_arg = with_cancel.then_some(&cancel_flag);
+            let result = cli
+                .run_streaming_with_hook_and_cancel(
+                    &ctx,
+                    grant(0),
+                    spec,
+                    "say hi",
+                    &[],
+                    &dir,
+                    0,
+                    None,
+                    |_| {},
+                    None,
+                    cancel_arg,
+                )
+                .unwrap();
+            assert_eq!(result.stdout, "model=default", "branch={tag}");
+        }
+
+        // Case C: Child dies during session/set_model on NativeCli (both branches)
+        // must fail fast with enriched EOF error and never invoke on_started.
+        let crash_script = write_crashing_acp_mock(
+            &dir,
+            "native_crash_set_model.py",
+            "session/set_model",
+            23,
+            "native worker set_model crash\n",
+        );
+        let program: &'static str =
+            Box::leak(crash_script.to_string_lossy().into_owned().into_boxed_str());
+        let spec: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+            name: "agy",
+            aliases: &[],
+            tier: AdapterTier::NativeCli,
+            capabilities: ACP_CAPS,
+            cli: Some(NativeCliSpec {
+                program,
+                prefix_args: &[],
+                prompt_mode: CliPrompt::Acp,
+                suffix_args: &[],
+                allowed_tools_flag: None,
+                model_flag: None,
+                thinking_flag: None,
+            }),
+        }));
+        for with_cancel in [false, true] {
+            let tag = if with_cancel {
+                "cancel_some"
+            } else {
+                "cancel_none"
+            };
+            let mut ctx = crate::adapters::CallContext::new(
+                format!("req_crash_{tag}"),
+                "agy",
+                "google",
+                "gemini-3-pro",
+                ModelTier::Frontier,
+                open_axes(),
+            );
+            ctx.policy_epoch = 0;
+            ctx.remaining_fuel = 5;
+            ctx.input_prefix_tokens = 10;
+
+            let started = AtomicBool::new(false);
+            let on_started = || started.store(true, Ordering::Relaxed);
+            let cancel_flag = AtomicBool::new(false);
+            let cancel_arg = with_cancel.then_some(&cancel_flag);
+            let err = cli
+                .run_streaming_with_hook_and_cancel(
+                    &ctx,
+                    grant(0),
+                    spec,
+                    "say hi",
+                    &[],
+                    &dir,
+                    0,
+                    None,
+                    |_| {},
+                    Some(&on_started),
+                    cancel_arg,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(!started.load(Ordering::Relaxed), "branch={tag}");
+            assert!(
+                err.contains("ACP agent closed stdout before responding to session/set_model"),
+                "branch={tag}: {err}"
+            );
+            assert!(err.contains("exit code 23"), "branch={tag}: {err}");
+            assert!(
+                err.contains("native worker set_model crash"),
+                "branch={tag}: {err}"
+            );
+        }
+
+        // Case D: Stalled session/set_model on cancel: Some branch is unblocked promptly.
+        #[cfg(unix)]
+        {
+            let stall_script = dir.join("mock_stall_set_model.py");
+            std::fs::write(
+                &stall_script,
+                r#"#!/usr/bin/env python3
+import json, sys, time
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess_stall"}})
+    elif method == "session/set_model":
+        time.sleep(30)
+"#,
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&stall_script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stall_script, perms).unwrap();
+
+            let program: &'static str =
+                Box::leak(stall_script.to_string_lossy().into_owned().into_boxed_str());
+            let stall_spec: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+                name: "agy",
+                aliases: &[],
+                tier: AdapterTier::NativeCli,
+                capabilities: ACP_CAPS,
+                cli: Some(NativeCliSpec {
+                    program,
+                    prefix_args: &[],
+                    prompt_mode: CliPrompt::Acp,
+                    suffix_args: &[],
+                    allowed_tools_flag: None,
+                    model_flag: None,
+                    thinking_flag: None,
+                }),
+            }));
+
+            let mut ctx = crate::adapters::CallContext::new(
+                "req_cancel_set_model",
+                "agy",
+                "google",
+                "gemini-3-pro",
+                ModelTier::Frontier,
+                open_axes(),
+            );
+            ctx.policy_epoch = 0;
+            ctx.remaining_fuel = 5;
+            ctx.input_prefix_tokens = 10;
+
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let trigger_flag = Arc::clone(&cancel_flag);
+            let started = std::time::Instant::now();
+            let trigger = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                trigger_flag.store(true, Ordering::Relaxed);
+            });
+            let err = cli
+                .run_streaming_with_hook_and_cancel(
+                    &ctx,
+                    grant(0),
+                    stall_spec,
+                    "never reached",
+                    &[],
+                    &dir,
+                    0,
+                    None,
+                    |_| {},
+                    None,
+                    Some(cancel_flag.as_ref()),
+                )
+                .unwrap_err();
+            trigger.join().unwrap();
+            assert!(
+                matches!(err, RuntimeError::Cancelled),
+                "expected Cancelled during stalled set_model, got {err:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "cancelling stalled set_model took too long: {:?}",
+                started.elapsed()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

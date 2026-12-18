@@ -409,6 +409,104 @@ pub fn list_checkpoints(dir: &Path, tab: &str) -> Result<Vec<GitCheckpoint>> {
     Ok(out)
 }
 
+/// Atomically move `refs/morpheus/checkpoints/<old_seg>/*` to
+/// `refs/morpheus/checkpoints/<new_seg>/*` via `git update-ref --stdin`.
+///
+/// Returns `Ok(0)` outside a Git repository, when `old_seg == new_seg`, or when
+/// `old_tab` has no checkpoints. Refuses without mutating any refs if a target
+/// checkpoint ref already exists under `new_seg`.
+pub fn rename_checkpoints(dir: &Path, old_tab: &str, new_tab: &str) -> Result<usize> {
+    let Some(root) = git_repo_root(dir) else {
+        return Ok(0);
+    };
+    let old_seg = sanitize_ref_segment(old_tab, "main");
+    let new_seg = sanitize_ref_segment(new_tab, "main");
+    if old_seg == new_seg {
+        return Ok(0);
+    }
+
+    let old_base = format!("refs/morpheus/checkpoints/{old_seg}");
+    let old_prefix = format!("{old_base}/");
+    let new_base = format!("refs/morpheus/checkpoints/{new_seg}");
+    let new_prefix = format!("{new_base}/");
+
+    let mut list_old = git_cmd(&root);
+    list_old.args([
+        "for-each-ref",
+        "--format=%(refname)\t%(objectname)",
+        &old_base,
+    ]);
+    let old_text = run_git_text(list_old, "git for-each-ref (old checkpoints)")?;
+    let mut moves: Vec<(String, String, String)> = Vec::new();
+    for line in old_text.lines() {
+        let Some((ref_name, oid)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(suffix) = ref_name.strip_prefix(&old_prefix) else {
+            continue;
+        };
+        if suffix.is_empty() || oid.trim().is_empty() {
+            continue;
+        }
+        moves.push((
+            ref_name.to_string(),
+            format!("{new_prefix}{suffix}"),
+            oid.trim().to_string(),
+        ));
+    }
+    if moves.is_empty() {
+        return Ok(0);
+    }
+
+    let mut list_new = git_cmd(&root);
+    list_new.args(["for-each-ref", "--format=%(refname)", &new_base]);
+    let existing_new = run_git_text(list_new, "git for-each-ref (target checkpoints)")?;
+    if existing_new
+        .lines()
+        .map(str::trim)
+        .any(|line| line == new_base || line.starts_with(&new_prefix))
+    {
+        return Err(RuntimeError::Adapter(format!(
+            "target checkpoint refs already exist under {new_base}"
+        )));
+    }
+
+    let mut update = git_cmd(&root);
+    update
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = update
+        .spawn()
+        .map_err(|err| RuntimeError::Adapter(format!("git update-ref --stdin spawn: {err}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for (old_ref, new_ref, oid) in &moves {
+            writeln!(stdin, "create {new_ref} {oid}").map_err(|err| {
+                RuntimeError::Adapter(format!("git update-ref --stdin write: {err}"))
+            })?;
+            writeln!(stdin, "delete {old_ref} {oid}").map_err(|err| {
+                RuntimeError::Adapter(format!("git update-ref --stdin write: {err}"))
+            })?;
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|err| RuntimeError::Adapter(format!("git update-ref --stdin wait: {err}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(RuntimeError::Adapter(format!(
+            "git update-ref --stdin failed: {}",
+            if stderr.is_empty() {
+                format!("git exited with {}", out.status)
+            } else {
+                stderr
+            }
+        )));
+    }
+    Ok(moves.len())
+}
+
 fn find_checkpoint(checkpoints: &[GitCheckpoint], target: Option<&str>) -> Option<GitCheckpoint> {
     let Some(query) = target.map(str::trim).filter(|s| !s.is_empty()) else {
         return checkpoints.first().cloned();
@@ -2189,5 +2287,51 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&wt_root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn rename_checkpoints_moves_refs_atomically_and_refuses_target_collision() {
+        // Outside a git repository -> Ok(0).
+        let non_git = crate::test_support::temp_dir("rename-cp-nongit");
+        assert_eq!(rename_checkpoints(&non_git, "alpha", "beta").unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&non_git);
+
+        let repo = init_temp_repo("rename-checkpoints");
+
+        // No checkpoints yet -> Ok(0).
+        assert_eq!(rename_checkpoints(&repo, "alpha", "beta").unwrap(), 0);
+
+        std::fs::write(repo.join("file.txt"), "v1\n").unwrap();
+        let cp1 = create_checkpoint(&repo, "alpha", "turn 1").unwrap();
+        std::fs::write(repo.join("file.txt"), "v2\n").unwrap();
+        let cp2 = create_checkpoint(&repo, "alpha", "turn 2").unwrap();
+
+        // Same segment is a no-op.
+        assert_eq!(rename_checkpoints(&repo, "alpha", "alpha").unwrap(), 0);
+        assert_eq!(list_checkpoints(&repo, "alpha").unwrap().len(), 2);
+
+        // Move alpha -> beta.
+        assert_eq!(rename_checkpoints(&repo, "alpha", "beta").unwrap(), 2);
+        assert!(list_checkpoints(&repo, "alpha").unwrap().is_empty());
+        let moved = list_checkpoints(&repo, "beta").unwrap();
+        assert_eq!(moved.len(), 2);
+        let moved_oids: HashSet<String> = moved.iter().map(|c| c.commit_oid.clone()).collect();
+        assert!(moved_oids.contains(&cp1.commit_oid));
+        assert!(moved_oids.contains(&cp2.commit_oid));
+
+        // Target collision refuses without mutating either tab's checkpoints.
+        std::fs::write(repo.join("file.txt"), "v3\n").unwrap();
+        let cp_gamma = create_checkpoint(&repo, "gamma", "gamma turn").unwrap();
+        let err = rename_checkpoints(&repo, "beta", "gamma").unwrap_err();
+        assert!(
+            err.to_string().contains("already exist"),
+            "unexpected collision error: {err}"
+        );
+        assert_eq!(list_checkpoints(&repo, "beta").unwrap().len(), 2);
+        let gamma_cps = list_checkpoints(&repo, "gamma").unwrap();
+        assert_eq!(gamma_cps.len(), 1);
+        assert_eq!(gamma_cps[0].commit_oid, cp_gamma.commit_oid);
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

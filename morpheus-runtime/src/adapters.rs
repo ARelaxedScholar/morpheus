@@ -27,12 +27,22 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 /// Receipts larger than this are elided to handles when handle mode is active.
 pub const RECEIPT_ELISION_THRESHOLD_BYTES: usize = 1024;
+
+/// Hard per-line byte ceiling when reading untrusted native CLI stdout streams.
+/// Any excess bytes before `\n`/EOF are drained without buffering.
+const MAX_NATIVE_CLI_LINE_BYTES: usize = 64 * 1024;
+/// Hard total byte ceiling on collected native CLI stdout.
+const MAX_NATIVE_CLI_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+/// Hard total byte ceiling on collected native CLI stderr.
+const MAX_NATIVE_CLI_STDERR_BYTES: usize = 256 * 1024;
+/// Bounded channel capacity between the stdout reader thread and consumer loop.
+const NATIVE_CLI_LINE_CHANNEL_CAP: usize = 256;
 
 /// How much tool authority Morpheus grants a wrapped harness.
 ///
@@ -2001,10 +2011,7 @@ pub fn strip_herdr_env(command: &mut Command) {
         command.env_remove(key);
     }
     for (key, _) in std::env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(|name| name.starts_with("HERDR_"))
-        {
+        if key.to_str().is_some_and(|name| name.starts_with("HERDR_")) {
             command.env_remove(key);
         }
     }
@@ -2485,12 +2492,52 @@ impl<'a> NativeCli<'a> {
         cwd: &Path,
         current_epoch: u64,
         session_id: Option<&str>,
-        mut on_stdout_line: F,
+        on_stdout_line: F,
         on_started: Option<&dyn Fn()>,
     ) -> Result<NativeCliResult>
     where
         F: FnMut(&str),
     {
+        self.run_streaming_with_hook_and_cancel(
+            ctx,
+            grant,
+            spec,
+            prompt,
+            allowed_tools,
+            cwd,
+            current_epoch,
+            session_id,
+            on_stdout_line,
+            on_started,
+            None,
+        )
+    }
+
+    /// Like [`Self::run_streaming_with_hook`], with optional cooperative
+    /// cancellation. When `cancel` flips to `true`, the child process group is
+    /// immediately terminated and reaped and [`RuntimeError::Cancelled`] is
+    /// returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streaming_with_hook_and_cancel<F>(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        spec: &'static HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        current_epoch: u64,
+        session_id: Option<&str>,
+        mut on_stdout_line: F,
+        on_started: Option<&dyn Fn()>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<NativeCliResult>
+    where
+        F: FnMut(&str),
+    {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(RuntimeError::Cancelled);
+        }
         let metrics = match evaluate(ctx, grant, spec, current_epoch)? {
             Ok(metrics) => metrics,
             Err(reason) => {
@@ -2527,6 +2574,13 @@ impl<'a> NativeCli<'a> {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if cancel.is_some() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+        }
 
         let shape = ShapeAccounting {
             prefix_bytes: prompt.len() as u64,
@@ -2549,12 +2603,139 @@ impl<'a> NativeCli<'a> {
         // ACP is a JSON-RPC conversation, not a line stream of assistant text.
         // Run the normal ACP turn, then replay its text line by line so callers
         // get the callback without a second code path.
-        if spec.cli.map(|cli| cli.prompt_mode) == Some(CliPrompt::Acp) {
+        if let Some(cli) = spec.cli.filter(|cli| cli.prompt_mode == CliPrompt::Acp) {
             let program = command.get_program().to_string_lossy().into_owned();
             let args: Vec<String> = command
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
+            let model_candidates = if cli.model_flag.is_none() {
+                crate::acp::model_candidates(&ctx.model, ctx.thinking_effort.as_deref())
+            } else {
+                Vec::new()
+            };
+            if let Some(cancel_flag) = cancel {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err(RuntimeError::Cancelled);
+                }
+                let mut session = crate::acp::AcpSession::spawn(&program, &args, cwd)?;
+                let cancel_handle = session.cancel_handle();
+                if cancel_flag.load(Ordering::Relaxed) {
+                    let _ = cancel_handle.cancel();
+                    cancel_handle.terminate();
+                    drop(session);
+                    return Err(RuntimeError::Cancelled);
+                }
+
+                let done_pair = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+                let mut saw_text = false;
+                let prompt_res = std::thread::scope(|scope| {
+                    let watcher = scope.spawn(|| {
+                        let (lock, cvar) = &done_pair;
+                        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*finished {
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                drop(finished);
+                                let _ = cancel_handle.cancel();
+                                cancel_handle.terminate();
+                                break;
+                            }
+                            let (guard, _) = cvar
+                                .wait_timeout(finished, Duration::from_millis(15))
+                                .unwrap_or_else(|e| e.into_inner());
+                            finished = guard;
+                        }
+                    });
+
+                    let res = (|| -> Result<String> {
+                        for candidate in &model_candidates {
+                            if session.try_set_model(candidate)? {
+                                break;
+                            }
+                        }
+                        if let Some(hook) = on_started {
+                            hook();
+                        }
+                        session.prompt_events_with_images_answering(
+                            prompt,
+                            &[],
+                            |ev| match ev {
+                                crate::acp::AcpEvent::Text(text) => {
+                                    saw_text = true;
+                                    on_stdout_line(
+                                        &serde_json::json!({"type":"delta","text":text})
+                                            .to_string(),
+                                    );
+                                }
+                                crate::acp::AcpEvent::ToolStart { name, title } => {
+                                    on_stdout_line(
+                                        &serde_json::json!({
+                                            "type":"tool_execution_start",
+                                            "name":name,
+                                            "title":title
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                crate::acp::AcpEvent::ToolEnd { name, ok } => {
+                                    on_stdout_line(
+                                        &serde_json::json!({
+                                            "type":"tool_execution_end",
+                                            "name":name,
+                                            "is_error":!ok
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                crate::acp::AcpEvent::Thought(_)
+                                | crate::acp::AcpEvent::Commands(_)
+                                | crate::acp::AcpEvent::Usage(_) => {}
+                            },
+                            |request| {
+                                if ctx.permission == PermissionPosture::Allow {
+                                    request.first_allow_answer()
+                                } else {
+                                    crate::acp::AcpPermissionAnswer::Cancelled
+                                }
+                            },
+                        )
+                    })();
+                    {
+                        let (lock, cvar) = &done_pair;
+                        if let Ok(mut finished) = lock.lock() {
+                            *finished = true;
+                        }
+                        cvar.notify_all();
+                    }
+                    let _ = watcher.join();
+                    res
+                });
+
+                if cancel_flag.load(Ordering::Relaxed) {
+                    drop(session);
+                    return Err(RuntimeError::Cancelled);
+                }
+                let text = prompt_res?;
+                if !saw_text && !text.is_empty() {
+                    on_stdout_line(&serde_json::json!({"type":"delta","text":text}).to_string());
+                }
+                let stderr = session.stderr();
+                drop(session);
+
+                self.ledger.append(LedgerRow::response_observed(
+                    ctx.request_id.clone(),
+                    ctx.harness.clone(),
+                    1,
+                ))?;
+                return Ok(NativeCliResult {
+                    request_id: ctx.request_id.clone(),
+                    status_code: Some(0),
+                    stdout: text,
+                    stderr,
+                    metrics,
+                });
+            }
+
             let acp = crate::acp::run_acp_prompt_streaming(
                 &program,
                 &args,
@@ -2563,6 +2744,7 @@ impl<'a> NativeCli<'a> {
                 &ctx.request_id,
                 metrics,
                 ctx.permission,
+                &model_candidates,
                 on_started,
                 &mut on_stdout_line,
             )?;
@@ -2623,36 +2805,153 @@ impl<'a> NativeCli<'a> {
             )));
         };
 
-        // Drain stderr concurrently (lossy UTF-8 so non-UTF-8 bytes never stall
-        // the pipe and deadlock the child).
+        // Drain stderr concurrently to EOF with a strict byte cap so an
+        // untrusted child can neither deadlock the pipe nor OOM the process.
         let stderr_handle = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let mut reader = BufReader::new(stderr);
-            let _ = reader.read_to_end(&mut bytes);
-            String::from_utf8_lossy(&bytes).into_owned()
+            let bytes = drain_pipe_bounded(stderr, MAX_NATIVE_CLI_STDERR_BYTES);
+            let lossy = String::from_utf8_lossy(&bytes);
+            truncate_str_to_bytes(&lossy, MAX_NATIVE_CLI_STDERR_BYTES).to_string()
         });
 
         let mut collected = String::new();
-        let mut reader = BufReader::with_capacity(32 * 1024, stdout);
-        let mut raw_line = Vec::with_capacity(4096);
         let mut read_err = None;
         let mut turn_closed = false;
-        loop {
-            raw_line.clear();
-            match reader.read_until(b'\n', &mut raw_line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if raw_line.ends_with(b"\n") {
-                        raw_line.pop();
-                        if raw_line.ends_with(b"\r") {
-                            raw_line.pop();
+        let mut cancelled = false;
+
+        if let Some(cancel_flag) = cancel {
+            enum LineChunk {
+                Line(String),
+                Eof,
+                Err(std::io::Error),
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel::<LineChunk>(NATIVE_CLI_LINE_CHANNEL_CAP);
+            let stdout_handle = std::thread::spawn(move || {
+                let mut reader = BufReader::with_capacity(32 * 1024, stdout);
+                let mut raw_line = Vec::with_capacity(4096);
+                loop {
+                    match read_bounded_line(&mut reader, &mut raw_line, MAX_NATIVE_CLI_LINE_BYTES) {
+                        Ok(false) => {
+                            let _ = tx.send(LineChunk::Eof);
+                            break;
+                        }
+                        Ok(true) => {
+                            let lossy = String::from_utf8_lossy(&raw_line);
+                            let line = truncate_str_to_bytes(&lossy, MAX_NATIVE_CLI_LINE_BYTES)
+                                .to_string();
+                            if tx.send(LineChunk::Line(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(LineChunk::Err(e));
+                            break;
                         }
                     }
-                    let line = String::from_utf8_lossy(&raw_line);
-                    on_stdout_line(&line);
-                    collected.push_str(&line);
-                    collected.push('\n');
-                    if terminal_stream_event(&line) {
+                }
+            });
+
+            loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(LineChunk::Line(line)) => {
+                        if collected.len() < MAX_NATIVE_CLI_STDOUT_BYTES {
+                            on_stdout_line(&line);
+                            append_bounded_stdout(
+                                &mut collected,
+                                &line,
+                                MAX_NATIVE_CLI_STDOUT_BYTES,
+                            );
+                        }
+                        if terminal_stream_event(&line) {
+                            turn_closed = true;
+                            break;
+                        }
+                    }
+                    Ok(LineChunk::Eof) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        break;
+                    }
+                    Ok(LineChunk::Err(e)) => {
+                        read_err = Some(e);
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            drop(rx);
+
+            if cancelled {
+                interrupt_native_child(&mut child);
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(RuntimeError::Cancelled);
+            }
+            if let Some(err) = read_err {
+                interrupt_native_child(&mut child);
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(RuntimeError::Adapter(format!(
+                    "read {} stdout: {err}",
+                    spec.name
+                )));
+            }
+            if turn_closed {
+                let deadline = Instant::now() + TERMINAL_EVENT_EXIT_GRACE;
+                while Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if child.try_wait().ok().flatten().is_none() {
+                    interrupt_native_child(&mut child);
+                }
+            }
+            let status = child
+                .wait()
+                .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?;
+            if let Some(handle) = stdin_handle {
+                let _ = handle.join();
+            }
+            let _ = stdout_handle.join();
+            let stderr = stderr_handle.join().unwrap_or_default();
+
+            self.ledger.append(LedgerRow::response_observed(
+                ctx.request_id.clone(),
+                ctx.harness.clone(),
+                1,
+            ))?;
+
+            return Ok(NativeCliResult {
+                request_id: ctx.request_id.clone(),
+                status_code: status.code().or(turn_closed.then_some(0)),
+                stdout: collected,
+                stderr,
+                metrics,
+            });
+        }
+
+        let mut reader = BufReader::with_capacity(32 * 1024, stdout);
+        let mut raw_line = Vec::with_capacity(4096);
+        loop {
+            match read_bounded_line(&mut reader, &mut raw_line, MAX_NATIVE_CLI_LINE_BYTES) {
+                Ok(false) => break,
+                Ok(true) => {
+                    let lossy = String::from_utf8_lossy(&raw_line);
+                    let line = truncate_str_to_bytes(&lossy, MAX_NATIVE_CLI_LINE_BYTES);
+                    if collected.len() < MAX_NATIVE_CLI_STDOUT_BYTES {
+                        on_stdout_line(line);
+                        append_bounded_stdout(&mut collected, line, MAX_NATIVE_CLI_STDOUT_BYTES);
+                    }
+                    if terminal_stream_event(line) {
                         turn_closed = true;
                         break;
                     }
@@ -3087,6 +3386,103 @@ impl<'a> NativeCli<'a> {
                 metrics,
             });
         }
+    }
+}
+
+/// Read one `\n`-delimited line into `out`, capping buffered bytes at
+/// `max_bytes` and draining any excess bytes before `\n`/EOF without buffering
+/// them so an adversarial newline-free stream cannot OOM the reader.
+/// Returns `Ok(true)` if any bytes or a newline were read, `Ok(false)` at EOF.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<bool> {
+    out.clear();
+    let mut read_any = false;
+    let mut truncated = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return Ok(read_any);
+        }
+        read_any = true;
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..nl_pos];
+            if out.len() < max_bytes {
+                let take = (max_bytes - out.len()).min(chunk.len());
+                out.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    truncated = true;
+                }
+            } else if !chunk.is_empty() {
+                truncated = true;
+            }
+            reader.consume(nl_pos + 1);
+            if !truncated && out.ends_with(b"\r") {
+                out.pop();
+            }
+            return Ok(true);
+        }
+        if out.len() < max_bytes {
+            let take = (max_bytes - out.len()).min(available.len());
+            out.extend_from_slice(&available[..take]);
+            if take < available.len() {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+        let len = available.len();
+        reader.consume(len);
+    }
+}
+
+/// Drain a pipe completely to EOF while retaining at most `max_bytes`.
+fn drain_pipe_bounded(mut reader: impl Read, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = (max_bytes - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn truncate_str_to_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn append_bounded_stdout(collected: &mut String, line: &str, max_bytes: usize) {
+    if collected.len() >= max_bytes {
+        return;
+    }
+    let remaining = max_bytes - collected.len();
+    if line.len() < remaining {
+        collected.push_str(line);
+        collected.push('\n');
+    } else {
+        collected.push_str(truncate_str_to_bytes(line, remaining));
     }
 }
 
@@ -5007,11 +5403,215 @@ allow = ["--auto"]
 
         let envs: std::collections::HashMap<_, _> = cmd
             .get_envs()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned())))
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
             .collect();
         assert_eq!(envs.get("HERDR_ENV"), Some(&None));
         assert_eq!(envs.get("HERDR_PANE_ID"), Some(&None));
         assert_eq!(envs.get("HERDR_SOCKET_PATH"), Some(&None));
         assert_eq!(envs.get("MORPHEUS_KEEP_ME"), Some(&Some("yes".to_string())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_cli_streaming_bounds_oversized_stdout_stderr_and_newline_free_lines() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("native-cli-bounds");
+        let script = dir.join("oversized_child.sh");
+        // Emit:
+        // 1) A single newline-free 128 KiB line (exceeds 64 KiB line cap), followed by \n
+        // 2) > 4.5 MiB of stdout lines (exceeds 4 MiB total stdout cap)
+        // 3) > 384 KiB of stderr (exceeds 256 KiB stderr cap)
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             set -eu\n\
+             dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'A'\n\
+             printf '\\n'\n\
+             dd if=/dev/zero bs=1024 count=384 2>/dev/null | tr '\\0' 'E' >&2\n\
+             python3 -c 'import sys; line = (\"B\" * 4095) + \"\\n\"; sys.stdout.write(line * 1200)'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let program: &'static str =
+            Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+        let spec: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+            name: "claude",
+            aliases: &[],
+            tier: AdapterTier::NativeCli,
+            capabilities: CLAUDE_CAPS,
+            cli: Some(NativeCliSpec {
+                program,
+                prefix_args: &[],
+                prompt_mode: CliPrompt::Positional,
+                suffix_args: &[],
+                allowed_tools_flag: None,
+                model_flag: None,
+                thinking_flag: None,
+            }),
+        }));
+
+        let ledger = SightLedger::open(dir.join("logs"), "claude", "t").unwrap();
+        let cli = NativeCli::new(&ledger);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        ctx.harness = "claude".into();
+
+        // Test both cancellable (sync_channel) and non-cancellable paths.
+        for use_cancel in [true, false] {
+            let cancel_flag = AtomicBool::new(false);
+            let mut max_seen_line = 0usize;
+            let mut line_count = 0usize;
+            let res = cli
+                .run_streaming_with_hook_and_cancel(
+                    &ctx,
+                    full_grant(7),
+                    spec,
+                    "bounded test",
+                    &[],
+                    &dir,
+                    7,
+                    None,
+                    |line| {
+                        line_count += 1;
+                        max_seen_line = max_seen_line.max(line.len());
+                    },
+                    None,
+                    use_cancel.then_some(&cancel_flag),
+                )
+                .unwrap();
+
+            assert_eq!(res.status_code, Some(0));
+            assert!(line_count > 0);
+            assert!(
+                max_seen_line <= MAX_NATIVE_CLI_LINE_BYTES,
+                "single line exceeded cap: {max_seen_line} > {MAX_NATIVE_CLI_LINE_BYTES}"
+            );
+            assert!(
+                res.stdout.len() <= MAX_NATIVE_CLI_STDOUT_BYTES,
+                "stdout exceeded cap: {} > {MAX_NATIVE_CLI_STDOUT_BYTES}",
+                res.stdout.len()
+            );
+            assert!(
+                res.stderr.len() <= MAX_NATIVE_CLI_STDERR_BYTES,
+                "stderr exceeded cap: {} > {MAX_NATIVE_CLI_STDERR_BYTES}",
+                res.stderr.len()
+            );
+            assert!(
+                res.stdout.starts_with("AAAA"),
+                "first oversized line prefix should be preserved"
+            );
+            assert!(
+                res.stderr.starts_with("EEEE"),
+                "stderr prefix should be preserved"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_cli_acp_branch_honors_cancel_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("native-cli-acp-cancel");
+        let script = dir.join("mock_acp_blocking.sh");
+        // Completes ACP initialize + session/new, then blocks on session/prompt
+        // via `exec sleep 30` so cancelling must terminate it promptly.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/new\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-block-1\"}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/prompt\"'*)\n\
+                   exec sleep 30\n\
+                   ;;\n\
+                 *)\n\
+                   req_id=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+                   if [ -n \"$req_id\" ]; then\n\
+                     printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\\n' \"$req_id\"\n\
+                   fi\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let program: &'static str =
+            Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+        let spec: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+            name: "agy",
+            aliases: &[],
+            tier: AdapterTier::NativeCli,
+            capabilities: AGY_CAPS,
+            cli: Some(NativeCliSpec {
+                program,
+                prefix_args: &[],
+                prompt_mode: CliPrompt::Acp,
+                suffix_args: &[],
+                allowed_tools_flag: None,
+                model_flag: None,
+                thinking_flag: None,
+            }),
+        }));
+
+        let ledger = SightLedger::open(dir.join("logs"), "agy", "t").unwrap();
+        let cli = NativeCli::new(&ledger);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        ctx.harness = "agy".into();
+
+        let cancel_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger_flag = std::sync::Arc::clone(&cancel_flag);
+        let started = Instant::now();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            trigger_flag.store(true, Ordering::Relaxed);
+        });
+
+        let err = cli
+            .run_streaming_with_hook_and_cancel(
+                &ctx,
+                full_grant(7),
+                spec,
+                "block until cancelled",
+                &[],
+                &dir,
+                7,
+                None,
+                |_line| {},
+                None,
+                Some(cancel_flag.as_ref()),
+            )
+            .unwrap_err();
+        trigger.join().unwrap();
+
+        assert!(
+            matches!(err, RuntimeError::Cancelled),
+            "expected RuntimeError::Cancelled, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "ACP cancellation took too long: {:?}",
+            started.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

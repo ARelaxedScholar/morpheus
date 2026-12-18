@@ -11,7 +11,7 @@
 //! intent and rules survive into the next harness.
 
 use crate::engine::MorpheusEngine;
-use crate::error::Result;
+use crate::error::{Result, RuntimeError};
 use crate::handoff::{HandoffMessage, HandoffPacket};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -182,6 +182,388 @@ pub fn morpheus_transcript_path(state_dir: &Path, host: &str, tab: &str) -> Path
     state_dir
         .join("transcripts")
         .join(format!("{host}-{tab}.jsonl"))
+}
+
+/// Stable path for a Morpheus tab's sight ledger log.
+pub fn morpheus_ledger_path(state_dir: &Path, host: &str, tab: &str) -> PathBuf {
+    state_dir.join("logs").join(format!("{host}-{tab}.jsonl"))
+}
+
+/// Outcome of migrating a Morpheus tab's persisted transcript and sight ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabRenameReport {
+    pub moved_transcript: bool,
+    pub moved_ledger: bool,
+}
+
+fn validate_tab_segment(label: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('\0')
+        || value == "."
+        || value == ".."
+    {
+        return Err(RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid {label}: {value:?}"),
+        )));
+    }
+    let mut comps = Path::new(value).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid {label}: {value:?}"),
+        ))),
+    }
+}
+
+fn path_exists_no_follow(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(RuntimeError::Io(err)),
+    }
+}
+
+/// Return `true` if either the visual transcript or sight ledger for `(host, tab)`
+/// already exists on disk (including symlinks).
+pub fn morpheus_tab_exists(state_dir: &Path, host: &str, tab: &str) -> Result<bool> {
+    validate_tab_segment("host", host)?;
+    validate_tab_segment("tab", tab)?;
+    Ok(
+        path_exists_no_follow(&morpheus_transcript_path(state_dir, host, tab))?
+            || path_exists_no_follow(&morpheus_ledger_path(state_dir, host, tab))?,
+    )
+}
+
+fn open_and_lock_existing(path: &Path) -> Result<Option<File>> {
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => {
+            file.lock()?;
+            Ok(Some(file))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            let file = File::open(path)?;
+            file.lock()?;
+            Ok(Some(file))
+        }
+        Err(err) => Err(RuntimeError::Io(err)),
+    }
+}
+
+fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(code) = err.raw_os_error() {
+            if matches!(code, 18 | 31 | 38 | 45 | 78 | 95) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Migrate a Morpheus tab's visual transcript and sight ledger from `old_tab`
+/// to `new_tab` without clobbering existing files or splitting history.
+///
+/// Fails closed with `ErrorKind::AlreadyExists` if either destination file
+/// (or symlink) already exists. Preserves exact ledger bytes so
+/// `SightLedger::verify_chain()` stays valid.
+pub fn rename_morpheus_tab(
+    state_dir: &Path,
+    host: &str,
+    old_tab: &str,
+    new_tab: &str,
+) -> Result<TabRenameReport> {
+    validate_tab_segment("host", host)?;
+    validate_tab_segment("old_tab", old_tab)?;
+    validate_tab_segment("new_tab", new_tab)?;
+    if old_tab == new_tab {
+        return Ok(TabRenameReport {
+            moved_transcript: false,
+            moved_ledger: false,
+        });
+    }
+
+    let old_transcript = morpheus_transcript_path(state_dir, host, old_tab);
+    let new_transcript = morpheus_transcript_path(state_dir, host, new_tab);
+    let old_ledger = morpheus_ledger_path(state_dir, host, old_tab);
+    let new_ledger = morpheus_ledger_path(state_dir, host, new_tab);
+
+    if path_exists_no_follow(&new_transcript)? {
+        return Err(RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "target tab '{new_tab}' transcript already exists: {}",
+                new_transcript.display()
+            ),
+        )));
+    }
+    if path_exists_no_follow(&new_ledger)? {
+        return Err(RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "target tab '{new_tab}' ledger already exists: {}",
+                new_ledger.display()
+            ),
+        )));
+    }
+
+    let transcript_lock = open_and_lock_existing(&old_transcript)?;
+    let ledger_lock = open_and_lock_existing(&old_ledger)?;
+    let moved_transcript = transcript_lock.is_some();
+    let moved_ledger = ledger_lock.is_some();
+
+    let mut moves: Vec<(&Path, &Path)> = Vec::with_capacity(2);
+    if moved_transcript {
+        moves.push((&old_transcript, &new_transcript));
+    }
+    if moved_ledger {
+        moves.push((&old_ledger, &new_ledger));
+    }
+    if moves.is_empty() {
+        return Ok(TabRenameReport {
+            moved_transcript: false,
+            moved_ledger: false,
+        });
+    }
+
+    // Phase 1: hard-link all existing source files to their destinations first.
+    let mut linked: Vec<(&Path, &Path)> = Vec::with_capacity(moves.len());
+    let mut hard_link_err: Option<std::io::Error> = None;
+    for &(src, dst) in &moves {
+        match std::fs::hard_link(src, dst) {
+            Ok(()) => linked.push((src, dst)),
+            Err(err) => {
+                for &(_, prev_dst) in &linked {
+                    let _ = std::fs::remove_file(prev_dst);
+                }
+                hard_link_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    if let Some(err) = hard_link_err {
+        if !is_hard_link_unsupported(&err) {
+            return Err(RuntimeError::Io(err));
+        }
+        // Fallback for filesystems without hard-link support: non-clobbering
+        // rename with rollback.
+        let mut renamed: Vec<(&Path, &Path)> = Vec::with_capacity(moves.len());
+        for &(src, dst) in &moves {
+            if path_exists_no_follow(dst)? {
+                for &(prev_src, prev_dst) in renamed.iter().rev() {
+                    let _ = std::fs::rename(prev_dst, prev_src);
+                }
+                return Err(RuntimeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("target path already exists: {}", dst.display()),
+                )));
+            }
+            if let Err(rename_err) = std::fs::rename(src, dst) {
+                for &(prev_src, prev_dst) in renamed.iter().rev() {
+                    let _ = std::fs::rename(prev_dst, prev_src);
+                }
+                return Err(RuntimeError::Io(rename_err));
+            }
+            renamed.push((src, dst));
+        }
+        drop(ledger_lock);
+        drop(transcript_lock);
+        return Ok(TabRenameReport {
+            moved_transcript,
+            moved_ledger,
+        });
+    }
+
+    // Phase 2: unlink source paths only after every destination link succeeded.
+    let mut unlinked: Vec<(&Path, &Path)> = Vec::with_capacity(moves.len());
+    for (idx, &(src, dst)) in moves.iter().enumerate() {
+        if let Err(err) = std::fs::remove_file(src) {
+            for &(prev_src, prev_dst) in unlinked.iter().rev() {
+                if std::fs::hard_link(prev_dst, prev_src).is_ok() {
+                    let _ = std::fs::remove_file(prev_dst);
+                }
+            }
+            let _ = std::fs::remove_file(dst);
+            for &(_, rem_dst) in moves.iter().skip(idx + 1) {
+                let _ = std::fs::remove_file(rem_dst);
+            }
+            return Err(RuntimeError::Io(err));
+        }
+        unlinked.push((src, dst));
+    }
+
+    drop(ledger_lock);
+    drop(transcript_lock);
+    Ok(TabRenameReport {
+        moved_transcript,
+        moved_ledger,
+    })
+}
+
+fn normalize_preview_message(mut record: PreviewMessage) -> Option<PreviewMessage> {
+    let trimmed = record.text.trim();
+    if trimmed.is_empty()
+        && record.tools.is_empty()
+        && record
+            .thought
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty())
+    {
+        return None;
+    }
+    if trimmed.len() != record.text.len() {
+        record.text = trimmed.to_string();
+    }
+    for field in [&mut record.footer, &mut record.thought] {
+        if let Some(value) = field {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                *field = None;
+            } else if trimmed.len() != value.len() {
+                *value = trimmed.to_string();
+            }
+        }
+    }
+    Some(record)
+}
+
+fn write_transcript_lines_create_new(path: &Path, messages: &[PreviewMessage]) -> Result<bool> {
+    let mut payload = Vec::new();
+    for msg in messages {
+        let Some(clean) = normalize_preview_message(msg.clone()) else {
+            continue;
+        };
+        serde_json::to_writer(&mut payload, &clean)?;
+        payload.push(b'\n');
+    }
+    if payload.is_empty() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(err) = file
+        .lock()
+        .and_then(|()| file.write_all(&payload))
+        .and_then(|()| file.flush())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(RuntimeError::Io(err));
+    }
+    Ok(true)
+}
+
+/// Write a brand-new visual transcript file for `(host, tab)` without clobbering
+/// an existing transcript. Returns `Ok(false)` when `messages` contains no
+/// non-empty entries.
+pub fn seed_morpheus_transcript(
+    state_dir: &Path,
+    host: &str,
+    tab: &str,
+    messages: &[PreviewMessage],
+) -> Result<bool> {
+    validate_tab_segment("host", host)?;
+    validate_tab_segment("tab", tab)?;
+    let path = morpheus_transcript_path(state_dir, host, tab);
+    if path_exists_no_follow(&path)? {
+        return Err(RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("target transcript already exists: {}", path.display()),
+        )));
+    }
+    write_transcript_lines_create_new(&path, messages)
+}
+
+/// Copy conversation `PreviewMessage` rows from `old_tab` into a brand-new fork
+/// tab transcript `new_tab` with `acp_session_id` cleared and any child
+/// `session_lineage` header omitted.
+///
+/// Fails closed with `ErrorKind::AlreadyExists` if either destination transcript
+/// or destination ledger already exists (or `old_tab == new_tab`). Returns
+/// `Ok(false)` if the source transcript does not exist or has no messages.
+pub fn copy_morpheus_transcript_for_fork(
+    state_dir: &Path,
+    host: &str,
+    old_tab: &str,
+    new_tab: &str,
+) -> Result<bool> {
+    validate_tab_segment("host", host)?;
+    validate_tab_segment("old_tab", old_tab)?;
+    validate_tab_segment("new_tab", new_tab)?;
+    if old_tab == new_tab {
+        return Err(RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("cannot fork tab '{old_tab}' onto itself"),
+        )));
+    }
+    let old_transcript = morpheus_transcript_path(state_dir, host, old_tab);
+    let new_transcript = morpheus_transcript_path(state_dir, host, new_tab);
+    let new_ledger = morpheus_ledger_path(state_dir, host, new_tab);
+
+    if path_exists_no_follow(&new_transcript)? {
+        return Err(RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "target fork tab '{new_tab}' transcript already exists: {}",
+                new_transcript.display()
+            ),
+        )));
+    }
+    if path_exists_no_follow(&new_ledger)? {
+        return Err(RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "target fork tab '{new_tab}' ledger already exists: {}",
+                new_ledger.display()
+            ),
+        )));
+    }
+
+    let file = match File::open(&old_transcript) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(RuntimeError::Io(err)),
+    };
+    file.lock_shared()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut raw = Vec::with_capacity(4096);
+    let mut messages: Vec<PreviewMessage> = Vec::new();
+    loop {
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw)?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&raw);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if bytes_contain(trimmed.as_bytes(), b"\"session_lineage\"") {
+            if let Ok(row) = serde_json::from_str::<Value>(trimmed) {
+                if row["kind"] == "session_lineage" {
+                    continue;
+                }
+            }
+        }
+        let Ok(mut msg) = serde_json::from_str::<PreviewMessage>(trimmed) else {
+            continue;
+        };
+        msg.acp_session_id = None;
+        messages.push(msg);
+    }
+    write_transcript_lines_create_new(&new_transcript, &messages)
 }
 
 /// Append one user or assistant message to a Morpheus tab's visual transcript.
@@ -5143,5 +5525,290 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_morpheus_tab_migrates_transcript_and_ledger_preserving_chain_and_removing_ghost() {
+        use crate::ledger::{LedgerRow, SightLedger};
+
+        let state = crate::test_support::temp_dir("rename-tab-full");
+        let home = crate::test_support::temp_dir("rename-tab-home");
+
+        let ledger = SightLedger::open(state.join("logs"), "host", "alpha").unwrap();
+        ledger
+            .append(LedgerRow::response_observed("r1", "claude", 1))
+            .unwrap();
+        ledger
+            .append(LedgerRow::response_observed("r2", "claude", 2))
+            .unwrap();
+        assert!(ledger.verify_chain().unwrap().verified);
+
+        append_morpheus_transcript_message(
+            &state,
+            "host",
+            "alpha",
+            PreviewMessage {
+                role: PreviewRole::User,
+                label: None,
+                acp_session_id: None,
+                text: "turn one".into(),
+                tools: Vec::new(),
+                model: None,
+                footer: None,
+                thought: None,
+            },
+        )
+        .unwrap();
+        append_morpheus_transcript_message(
+            &state,
+            "host",
+            "alpha",
+            PreviewMessage {
+                role: PreviewRole::Assistant,
+                label: Some("agy".into()),
+                acp_session_id: Some("acp-session-1".into()),
+                text: "reply one".into(),
+                tools: Vec::new(),
+                model: None,
+                footer: Some("done".into()),
+                thought: None,
+            },
+        )
+        .unwrap();
+
+        let report = rename_morpheus_tab(&state, "host", "alpha", "beta").unwrap();
+        assert_eq!(
+            report,
+            TabRenameReport {
+                moved_transcript: true,
+                moved_ledger: true,
+            }
+        );
+
+        assert!(!morpheus_transcript_path(&state, "host", "alpha").exists());
+        assert!(!morpheus_ledger_path(&state, "host", "alpha").exists());
+        assert!(morpheus_transcript_path(&state, "host", "beta").is_file());
+        assert!(morpheus_ledger_path(&state, "host", "beta").is_file());
+
+        // Appending after rename must preserve the hash chain.
+        let new_ledger = SightLedger::open(state.join("logs"), "host", "beta").unwrap();
+        new_ledger
+            .append(LedgerRow::response_observed("r3", "claude", 3))
+            .unwrap();
+        let chain = new_ledger.verify_chain().unwrap();
+        assert!(chain.verified);
+        assert_eq!(chain.rows, 3);
+
+        // Replay and discovery reflect only `beta` with preserved acp_session_id.
+        let replay = extract_conversation_replay(
+            &morpheus_ledger_path(&state, "host", "beta"),
+            SessionSource::MorpheusTab,
+        )
+        .unwrap();
+        assert_eq!(replay.messages.len(), 2);
+        assert_eq!(replay.messages[0].text, "turn one");
+        assert_eq!(replay.messages[1].text, "reply one");
+        assert_eq!(
+            replay.messages[1].acp_session_id.as_deref(),
+            Some("acp-session-1")
+        );
+
+        let discovered = discover_resumable_sessions_in(&state, "host", &home);
+        assert!(
+            discovered
+                .iter()
+                .any(|s| s.source == SessionSource::MorpheusTab && s.id == "beta"),
+            "renamed tab must appear in discovery"
+        );
+        assert!(
+            !discovered
+                .iter()
+                .any(|s| s.source == SessionSource::MorpheusTab && s.id == "alpha"),
+            "old tab must not linger as a ghost tab in discovery"
+        );
+
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rename_morpheus_tab_validates_inputs_noop_and_fails_closed_on_collisions() {
+        let state = crate::test_support::temp_dir("rename-tab-collisions");
+
+        // Invalid path segments fail with InvalidInput.
+        for bad in ["", ".", "..", "a/b", "a\\b", "../escape"] {
+            let err = rename_morpheus_tab(&state, "host", "alpha", bad).unwrap_err();
+            assert!(
+                matches!(err, RuntimeError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+                "expected InvalidInput for new_tab={bad:?}, got {err:?}"
+            );
+            let err = rename_morpheus_tab(&state, bad, "alpha", "beta").unwrap_err();
+            assert!(
+                matches!(err, RuntimeError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+                "expected InvalidInput for host={bad:?}, got {err:?}"
+            );
+        }
+
+        // No-op rename to same tab returns false/false.
+        let noop = rename_morpheus_tab(&state, "host", "alpha", "alpha").unwrap();
+        assert_eq!(
+            noop,
+            TabRenameReport {
+                moved_transcript: false,
+                moved_ledger: false,
+            }
+        );
+
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "alpha",
+            PreviewRole::User,
+            None,
+            "alpha msg",
+        )
+        .unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "taken-tx",
+            PreviewRole::User,
+            None,
+            "taken msg",
+        )
+        .unwrap();
+
+        // Collision against existing transcript fails closed and leaves both intact.
+        let err = rename_morpheus_tab(&state, "host", "alpha", "taken-tx").unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists),
+            "expected AlreadyExists, got {err:?}"
+        );
+        assert!(morpheus_transcript_path(&state, "host", "alpha").is_file());
+        assert!(
+            std::fs::read_to_string(morpheus_transcript_path(&state, "host", "taken-tx"))
+                .unwrap()
+                .contains("taken msg")
+        );
+
+        // Collision against existing ledger fails closed even without a target transcript.
+        std::fs::create_dir_all(state.join("logs")).unwrap();
+        std::fs::write(morpheus_ledger_path(&state, "host", "taken-log"), "{}\n").unwrap();
+        let err = rename_morpheus_tab(&state, "host", "alpha", "taken-log").unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists),
+            "expected AlreadyExists for ledger collision, got {err:?}"
+        );
+        assert!(morpheus_transcript_path(&state, "host", "alpha").is_file());
+        assert!(!morpheus_transcript_path(&state, "host", "taken-log").exists());
+
+        // Dangling symlink at target is still detected via symlink_metadata.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dangling = morpheus_transcript_path(&state, "host", "dangling");
+            symlink(state.join("nonexistent-target"), &dangling).unwrap();
+            let err = rename_morpheus_tab(&state, "host", "alpha", "dangling").unwrap_err();
+            assert!(
+                matches!(err, RuntimeError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists),
+                "expected AlreadyExists for dangling symlink, got {err:?}"
+            );
+            assert!(morpheus_transcript_path(&state, "host", "alpha").is_file());
+        }
+
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn copy_morpheus_transcript_for_fork_clears_acp_and_skips_child_lineage() {
+        let state = crate::test_support::temp_dir("fork-copy");
+        let home = crate::test_support::temp_dir("fork-copy-home");
+
+        record_session_lineage(
+            &state,
+            "host",
+            "parent-worker",
+            &SessionLineage {
+                parent_conversation_id: Some("parent".into()),
+                agent_id: Some("parent-worker".into()),
+                task_id: Some("s1".into()),
+                run_id: Some("run-1".into()),
+                role: Some("implementer".into()),
+            },
+        )
+        .unwrap();
+        append_morpheus_transcript_turn(
+            &state,
+            "host",
+            "parent-worker",
+            PreviewRole::User,
+            None,
+            "implement feature X",
+        )
+        .unwrap();
+        append_morpheus_transcript_message(
+            &state,
+            "host",
+            "parent-worker",
+            PreviewMessage {
+                role: PreviewRole::Assistant,
+                label: Some("agy".into()),
+                acp_session_id: Some("acp-parent-99".into()),
+                text: "feature X implemented".into(),
+                tools: Vec::new(),
+                model: None,
+                footer: Some("ok".into()),
+                thought: None,
+            },
+        )
+        .unwrap();
+
+        let copied =
+            copy_morpheus_transcript_for_fork(&state, "host", "parent-worker", "user-fork")
+                .unwrap();
+        assert!(copied);
+
+        let replay = extract_conversation_replay(
+            &morpheus_ledger_path(&state, "host", "user-fork"),
+            SessionSource::MorpheusTab,
+        )
+        .unwrap();
+        assert_eq!(replay.messages.len(), 2);
+        assert_eq!(replay.messages[0].text, "implement feature X");
+        assert_eq!(replay.messages[1].text, "feature X implemented");
+        assert_eq!(replay.messages[1].acp_session_id, None);
+        assert!(
+            inherited_session_root(&state, "host", "user-fork").is_none(),
+            "forked tab must not inherit child session_lineage header"
+        );
+
+        let discovered = discover_resumable_sessions_in(&state, "host", &home);
+        let fork_session = discovered
+            .iter()
+            .find(|s| s.source == SessionSource::MorpheusTab && s.id == "user-fork")
+            .expect("forked tab discovered");
+        assert!(!fork_session.is_child);
+
+        // Parent transcript remains untouched with original acp_session_id.
+        let parent_replay = extract_conversation_replay(
+            &morpheus_ledger_path(&state, "host", "parent-worker"),
+            SessionSource::MorpheusTab,
+        )
+        .unwrap();
+        assert_eq!(
+            parent_replay.messages[1].acp_session_id.as_deref(),
+            Some("acp-parent-99")
+        );
+
+        // Re-forking onto an existing target fails closed.
+        let err = copy_morpheus_transcript_for_fork(&state, "host", "parent-worker", "user-fork")
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists),
+            "expected AlreadyExists, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

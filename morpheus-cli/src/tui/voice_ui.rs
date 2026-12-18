@@ -158,7 +158,11 @@ impl VoiceOverlay {
         self.repo_idx = ((self.repo_idx as isize + delta).rem_euclid(len)) as usize;
     }
 
-    pub(super) fn finish_capture(&mut self, auto_action: Option<VoiceCommit>, recent_terms: Vec<String>) {
+    pub(super) fn finish_capture(
+        &mut self,
+        auto_action: Option<VoiceCommit>,
+        recent_terms: Vec<String>,
+    ) {
         if self.phase != VoicePhase::Listening {
             return;
         }
@@ -314,7 +318,12 @@ pub(super) fn dim_backdrop(frame: &mut Frame, area: Rect, p: &TuiPalette) {
     for y in area.y..area.y.saturating_add(area.height) {
         for x in area.x..area.x.saturating_add(area.width) {
             if let Some(cell) = buf.cell_mut((x, y)) {
-                cell.set_style(Style::default().fg(p.text_dim).bg(p.bg).add_modifier(Modifier::DIM));
+                cell.set_style(
+                    Style::default()
+                        .fg(p.text_dim)
+                        .bg(p.bg)
+                        .add_modifier(Modifier::DIM),
+                );
             }
         }
     }
@@ -577,9 +586,9 @@ fn voice_stream_worker(
     let mut last_raw = String::new();
 
     let process_segment = |mut pcm: Vec<u8>,
-                               endpoint_cache: &mut Option<morpheus_runtime::SttEndpoint>,
-                               committed: &mut String,
-                               last_raw: &mut String| {
+                           endpoint_cache: &mut Option<morpheus_runtime::SttEndpoint>,
+                           committed: &mut String,
+                           last_raw: &mut String| {
         if cancel.load(Ordering::Acquire) {
             return;
         }
@@ -751,12 +760,7 @@ impl StashModal {
     }
 }
 
-pub(super) fn draw_stash_modal(
-    frame: &mut Frame,
-    area: Rect,
-    modal: &StashModal,
-    p: &TuiPalette,
-) {
+pub(super) fn draw_stash_modal(frame: &mut Frame, area: Rect, modal: &StashModal, p: &TuiPalette) {
     let w = area.width.saturating_sub(8).clamp(40, 88).min(area.width);
     let h = area.height.saturating_sub(6).clamp(8, 20).min(area.height);
     let rect = Rect {
@@ -817,10 +821,7 @@ pub(super) fn draw_stash_modal(
                     format!("{repo_name} ({}) ", it.target_mode.encode()),
                     Style::default().fg(p.text_dim).bg(bg),
                 ),
-                Span::styled(
-                    it.cleaned_text.clone(),
-                    Style::default().fg(p.text).bg(bg),
-                ),
+                Span::styled(it.cleaned_text.clone(), Style::default().fg(p.text).bg(bg)),
             ]));
         }
     }

@@ -3022,6 +3022,8 @@ fn plan_test_state(dir: &std::path::Path) -> (App, MorpheusEngine, TuiState) {
     .unwrap();
     // The external harness is what makes this path plan-protocol driven; the
     // validation gate itself is harness-independent.
+    state.state_dir = dir.to_path_buf();
+    state.host = "testhost".into();
     state.harness = "codex".into();
     state.plan_mode = PlanMode::AwaitingPlan;
     (app, engine, state)
@@ -4805,6 +4807,7 @@ fn cross_pane_epoch_invalidation_for_warm_acp_preserves_handoff() {
         harness: "agy".into(),
         model: "gemini-2.5-pro".into(),
         needs_model: false,
+        has_history: true,
         effort: None,
         permission: PermissionPosture::Ask,
         auth_epoch: 0,
@@ -6577,4 +6580,1425 @@ fn inv_ua_6_apply_role_binding_updates_undelivered_handoff_target_model_on_same_
     assert_eq!(bucket.handoff_count, 1);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ask_and_btw_slash_commands_open_isolated_overlay_without_mutating_main_state() {
+    let dir = std::env::temp_dir().join(format!("morpheus-ask-open-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.entries.push(EntryKind::User {
+        text: "main conversation turn".into(),
+        expanded: None,
+    });
+    state.last_prompt = Some("main conversation turn".into());
+    let entries_before = state.entries.len();
+
+    // `/ask` opens overlay without mutating main transcript or last_prompt.
+    state.handle_slash("ask");
+    assert!(state.ask_overlay.is_some());
+    assert_eq!(state.entries.len(), entries_before);
+    assert_eq!(state.last_prompt.as_deref(), Some("main conversation turn"));
+
+    // Esc closes idle overlay.
+    handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(state.ask_overlay.is_none());
+
+    // `/btw` aliases to `/ask`.
+    state.handle_slash("btw");
+    assert!(state.ask_overlay.is_some());
+    assert_eq!(state.entries.len(), entries_before);
+    state.ask_overlay = None;
+
+    // `alt+?` keybinding opens `/ask` overlay when bound to `app.ask`.
+    state.keymap = morpheus_runtime::keybindings::Keymap::parse(
+        r#"[{"key":"alt+?","command":"app.ask","when":"!modalOpen"}]"#,
+    )
+    .unwrap();
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT),
+    );
+    assert!(state.ask_overlay.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ask_overlay_proposal_card_renders_gates_fix_and_hands_off_to_bug_pane() {
+    let dir = std::env::temp_dir().join(format!("morpheus-ask-proposal-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.handle_slash("ask");
+    let raw_reply = "Found a bug in slash menu rendering.\n\n\
+```morpheus-bug-proposal\n\
+{\"title\":\"Fix slash menu crash\",\"summary\":\"Panics on empty query\",\"area\":\"tui\",\"repro\":\"Press / then Enter\",\"files\":[\"morpheus-cli/src/tui/mod.rs\"]}\n\
+```\n";
+    state
+        .ask_overlay
+        .as_mut()
+        .expect("ask overlay should open")
+        .apply_completed_reply(
+            "why does slash menu crash?".into(),
+            raw_reply.into(),
+            Some("morpheus · read-only · 0.2s".into()),
+            false,
+        );
+
+    let backend = ratatui::backend::TestBackend::new(110, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+    let buf = terminal.backend().buffer();
+    let rendered: String = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Fix slash menu crash"),
+        "proposal card should render in TUI frame:\n{rendered}"
+    );
+    assert!(state.hit_map.modal_rect.is_some());
+
+    // Pressing `f` opens the opt-in confirmation gate WITHOUT spawning any fix job.
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+    );
+    assert!(state.ask_overlay.as_ref().unwrap().confirm_fix.is_some());
+    assert!(state.ask_fix_job.is_none());
+
+    // Pressing `Esc` cancels confirmation with zero side effects.
+    handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(state.ask_overlay.as_ref().unwrap().confirm_fix.is_none());
+    assert!(state.ask_fix_job.is_none());
+
+    // Pressing `b` hands off cleanly to `state.report_pane` and closes `ask_overlay`.
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+    );
+    assert!(state.ask_overlay.is_none());
+    let report = state
+        .report_pane
+        .as_ref()
+        .expect("report_pane should open on /bug handoff");
+    assert!(
+        report.body.contains("Fix slash menu crash")
+            || report.title.contains("Fix slash menu crash"),
+        "report pane should carry proposal details: title={} body={}",
+        report.title,
+        report.body
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closing_ask_overlay_cancels_in_flight_flag_and_snapshot_bounds_turns() {
+    let dir = std::env::temp_dir().join(format!("morpheus-ask-snap-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    // Seed 20 oversized main turns to verify AskSessionSnapshot enforces turn/byte caps.
+    for i in 0..20 {
+        state.entries.push(EntryKind::User {
+            text: format!("user-turn-{i}-{}", "a".repeat(2500)),
+            expanded: None,
+        });
+    }
+    state.harness = "morpheus".into();
+    state.model = "test-frontier".into();
+
+    let snap = ask_ui::build_ask_snapshot(&state);
+    let build = morpheus_runtime::BuildInfo::current();
+    assert_eq!(snap.meta.version, build.version);
+    assert_eq!(snap.meta.git_short_sha, build.git_short_sha);
+    assert_eq!(snap.meta.harness.as_deref(), Some("morpheus"));
+    assert_eq!(snap.meta.model.as_deref(), Some("test-frontier"));
+    assert!(snap.turns_truncated);
+    assert!(snap.recent_turns.len() <= morpheus_runtime::MAX_ASK_RECENT_TURNS);
+    let total_bytes: usize = snap
+        .recent_turns
+        .iter()
+        .map(|t| t.role.len() + t.text.len())
+        .sum();
+    assert!(total_bytes <= morpheus_runtime::MAX_ASK_TURNS_TOTAL_BYTES);
+
+    // Closing AskOverlay cancels its cancel_flag immediately via Drop.
+    state.handle_slash("ask");
+    let flag = Arc::clone(&state.ask_overlay.as_ref().unwrap().cancel_flag);
+    assert!(!flag.load(Ordering::Relaxed));
+    state.ask_overlay = None;
+    assert!(flag.load(Ordering::Relaxed));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn handle_mouse_respects_modal_z_order_above_ask_overlay() {
+    let dir = std::env::temp_dir().join(format!("morpheus-ask-zorder-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.handle_slash("ask");
+    {
+        let overlay = state.ask_overlay.as_mut().expect("ask overlay should open");
+        overlay.last_max_scroll = 50;
+        overlay.scroll = 20;
+        overlay.auto_scroll = false;
+    }
+    state.hit_map.modal_rect = Some(Rect::new(10, 5, 40, 20));
+
+    let click_outside = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    let scroll_up = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollUp,
+        column: 20,
+        row: 10,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // 1. With approval_modal open on top, clicks and scrolls must NOT dismiss or scroll ask_overlay.
+    state.approval_modal = Some(ApprovalModal {
+        request: morpheus_runtime::AcpPermissionRequest {
+            title: "Run tool".into(),
+            tool_name: Some("bash".into()),
+            tool_kind: Some("execute".into()),
+            options: Vec::new(),
+        },
+        selected: 0,
+        reply: None,
+    });
+    assert!(!handle_mouse(&mut state, click_outside));
+    assert!(state.ask_overlay.is_some());
+    assert!(!handle_mouse(&mut state, scroll_up));
+    assert_eq!(state.ask_overlay.as_ref().unwrap().scroll, 20);
+    state.approval_modal = None;
+
+    // 2. With report_pane open on top, clicks and scrolls must NOT dismiss or scroll ask_overlay.
+    state.open_issue_report(IssueKind::Bug, "test report above ask");
+    assert!(state.report_pane.is_some());
+    assert!(!handle_mouse(&mut state, click_outside));
+    assert!(state.ask_overlay.is_some());
+    assert!(!handle_mouse(&mut state, scroll_up));
+    assert_eq!(state.ask_overlay.as_ref().unwrap().scroll, 20);
+    state.report_pane = None;
+
+    // 3. Once higher-priority modals close, ask_overlay receives scroll and outside-click dismiss.
+    assert!(handle_mouse(&mut state, scroll_up));
+    assert_eq!(state.ask_overlay.as_ref().unwrap().scroll, 17);
+    assert!(handle_mouse(&mut state, click_outside));
+    assert!(state.ask_overlay.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn rename_test_state(workspace_dir: &Path, state_dir: &Path, tab: &str, harness: &str) -> TuiState {
+    let app = App {
+        dir: workspace_dir.to_path_buf(),
+        tab: tab.to_string(),
+        json: false,
+        theme: theme::Theme::detect(true),
+        tui_theme_name: None,
+        permission: Some(PermissionPosture::Ask),
+    };
+    let engine = MorpheusEngine::open(state_dir, "testhost", tab).unwrap();
+    let mut state = TuiState::new(
+        &app,
+        &engine,
+        Some("free".to_string()),
+        Some(harness.to_string()),
+        None,
+        None,
+    )
+    .unwrap();
+    state.state_dir = state_dir.to_path_buf();
+    state.host = "testhost".into();
+    state.tab = tab.to_string();
+    state.harness = harness.to_string();
+    state.clear_entries();
+    state
+}
+
+fn append_test_ledger_row(state_dir: &Path, host: &str, tab: &str, req_id: &str) {
+    let ledger = morpheus_runtime::SightLedger::open(state_dir.join("logs"), host, tab).unwrap();
+    ledger
+        .append(morpheus_runtime::LedgerRow::response_observed(
+            req_id, "claude", 1,
+        ))
+        .unwrap();
+}
+
+fn init_test_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init"]);
+    run(&["config", "user.name", "Morpheus Test"]);
+    run(&["config", "user.email", "test@morpheus.local"]);
+    std::fs::write(dir.join("README.md"), "initial\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-m", "initial"]);
+}
+
+#[test]
+fn tab_rename_preserves_full_history_acp_id_ledger_chain_and_removes_ghost() {
+    let root = std::env::temp_dir().join(format!("morpheus-rename-full-{}", new_req_id()));
+    let workspace = root.join("workspace");
+    let state_dir = root.join("state");
+    let home = root.join("home");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let mut state = rename_test_state(&workspace, &state_dir, "alpha", "claude");
+    state.drafts.insert(
+        draft_key(&workspace, "alpha"),
+        DraftState {
+            text: "unsent draft".into(),
+            images: Vec::new(),
+            pasted_blocks: Vec::new(),
+        },
+    );
+
+    // Pre-rename ledger row + async visual transcript turns (with acp_session_id).
+    // Flush the user turn before recording the assistant reply (matching real
+    // turn sequencing), while leaving the assistant write in-flight across `/name`.
+    append_test_ledger_row(&state_dir, "testhost", "alpha", "req-pre");
+    state.record_visual_transcript(
+        PreviewRole::User,
+        None,
+        None,
+        "pre-rename prompt 1".into(),
+        Vec::new(),
+        None,
+        None,
+    );
+    flush_transcript_writes();
+    state.record_visual_transcript(
+        PreviewRole::Assistant,
+        Some("claude".into()),
+        Some("acp-conv-42".into()),
+        "pre-rename reply 1".into(),
+        Vec::new(),
+        Some("ok".into()),
+        None,
+    );
+
+    // Rename without manually flushing the assistant write first: `/name` must flush.
+    state.handle_slash("name beta");
+    assert_eq!(state.tab, "beta");
+    assert_eq!(
+        state
+            .drafts
+            .get(&draft_key(&workspace, "beta"))
+            .map(|d| d.text.as_str()),
+        Some("unsent draft")
+    );
+    assert!(!state.drafts.contains_key(&draft_key(&workspace, "alpha")));
+
+    // Post-rename ledger row + async visual transcript turns.
+    append_test_ledger_row(&state_dir, "testhost", "beta", "req-post");
+    state.record_visual_transcript(
+        PreviewRole::User,
+        None,
+        None,
+        "post-rename prompt 2".into(),
+        Vec::new(),
+        None,
+        None,
+    );
+    flush_transcript_writes();
+    state.record_visual_transcript(
+        PreviewRole::Assistant,
+        Some("claude".into()),
+        Some("acp-conv-42".into()),
+        "post-rename reply 2".into(),
+        Vec::new(),
+        Some("ok".into()),
+        None,
+    );
+    flush_transcript_writes();
+
+    // Old files must be gone; discovery must show `beta` and no ghost `alpha`.
+    assert!(!morpheus_runtime::morpheus_transcript_path(&state_dir, "testhost", "alpha").exists());
+    assert!(!morpheus_ledger_path(&state_dir, "testhost", "alpha").exists());
+    let mut discovered = Vec::new();
+    morpheus_runtime::discover_resumable_sessions_streaming_with_home(
+        &state_dir,
+        "testhost",
+        Some(&home),
+        |s| {
+            discovered.push(s);
+            true
+        },
+    );
+    assert!(discovered
+        .iter()
+        .any(|s| s.source == SessionSource::MorpheusTab && s.id == "beta"));
+    assert!(!discovered
+        .iter()
+        .any(|s| s.source == SessionSource::MorpheusTab && s.id == "alpha"));
+
+    // SightLedger hash chain must remain valid across pre + post rename rows.
+    let ledger =
+        morpheus_runtime::SightLedger::open(state_dir.join("logs"), "testhost", "beta").unwrap();
+    let chain = ledger.verify_chain().unwrap();
+    assert!(chain.verified);
+    assert_eq!(chain.rows, 2);
+
+    // Reopen via restore_tab_history -> all 4 turns replayed in exact order.
+    let mut reopened = rename_test_state(&workspace, &state_dir, "beta", "claude");
+    reopened.restore_tab_history();
+    let replayed: Vec<(&str, &str)> = reopened
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            EntryKind::ReplayedUser { text, .. } => Some(("user", text.as_str())),
+            EntryKind::ReplayedAssistant { text, .. } => Some(("assistant", text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        replayed,
+        vec![
+            ("user", "pre-rename prompt 1"),
+            ("assistant", "pre-rename reply 1"),
+            ("user", "post-rename prompt 2"),
+            ("assistant", "post-rename reply 2"),
+        ]
+    );
+
+    // Reopen via apply_resume_session -> replays all 4 turns and preserves acp_session_id.
+    let beta_session = discovered
+        .into_iter()
+        .find(|s| s.source == SessionSource::MorpheusTab && s.id == "beta")
+        .unwrap();
+    let replay =
+        extract_conversation_replay(&beta_session.path, SessionSource::MorpheusTab).unwrap();
+    assert_eq!(
+        beta_session.acp_session_id("claude", replay.messages.last()),
+        Some("acp-conv-42")
+    );
+
+    let mut resumed = rename_test_state(&workspace, &state_dir, "other", "claude");
+    resumed.apply_resume_session(beta_session);
+    assert_eq!(resumed.tab, "beta");
+    assert_eq!(
+        resumed
+            .resumed_meta
+            .as_ref()
+            .map(|m| m.session_label.as_str()),
+        Some("morpheus/beta")
+    );
+
+    // A second `/rename gamma` must update resumed_meta and ContextBoundary labels & file_path.
+    resumed.handle_slash("rename gamma");
+    assert_eq!(resumed.tab, "gamma");
+    assert_eq!(
+        resumed
+            .resumed_meta
+            .as_ref()
+            .map(|m| m.session_label.as_str()),
+        Some("morpheus/gamma")
+    );
+    let expected_gamma_path = morpheus_ledger_path(&state_dir, "testhost", "gamma")
+        .display()
+        .to_string();
+    let boundary = resumed.entries.iter().find_map(|e| match e {
+        EntryKind::ContextBoundary {
+            session_label,
+            file_path,
+            ..
+        } => Some((session_label.as_str(), file_path.as_str())),
+        _ => None,
+    });
+    assert_eq!(
+        boundary,
+        Some(("morpheus/gamma", expected_gamma_path.as_str()))
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tab_rename_with_no_subsequent_turns_replays_pre_rename_turns_and_acp_id() {
+    let root = std::env::temp_dir().join(format!("morpheus-rename-noturns-{}", new_req_id()));
+    let workspace = root.join("workspace");
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut state = rename_test_state(&workspace, &state_dir, "before", "claude");
+    state.record_visual_transcript(
+        PreviewRole::User,
+        None,
+        None,
+        "only pre-rename prompt".into(),
+        Vec::new(),
+        None,
+        None,
+    );
+    flush_transcript_writes();
+    state.record_visual_transcript(
+        PreviewRole::Assistant,
+        Some("claude".into()),
+        Some("acp-keep-99".into()),
+        "only pre-rename reply".into(),
+        Vec::new(),
+        Some("done".into()),
+        None,
+    );
+
+    state.handle_slash("name after");
+    assert_eq!(state.tab, "after");
+
+    // No subsequent turns at all; reopening `after` must replay everything + acp_session_id.
+    let mut reopened = rename_test_state(&workspace, &state_dir, "after", "claude");
+    let session = reopened.current_tab_resume_session();
+    let replay = extract_conversation_replay(&session.path, SessionSource::MorpheusTab).unwrap();
+    assert_eq!(replay.messages.len(), 2);
+    assert_eq!(replay.messages[0].text, "only pre-rename prompt");
+    assert_eq!(replay.messages[1].text, "only pre-rename reply");
+    assert_eq!(
+        session.acp_session_id("claude", replay.messages.last()),
+        Some("acp-keep-99")
+    );
+
+    reopened.restore_tab_history();
+    assert!(reopened.entries.iter().any(|e| matches!(
+        e,
+        EntryKind::ReplayedUser { text, .. } if text == "only pre-rename prompt"
+    )));
+    assert!(reopened.entries.iter().any(|e| matches!(
+        e,
+        EntryKind::ReplayedAssistant { text, .. } if text == "only pre-rename reply"
+    )));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tab_rename_refuses_collisions_and_handles_noop_and_busy_guard() {
+    let root = std::env::temp_dir().join(format!("morpheus-rename-guards-{}", new_req_id()));
+    let workspace = root.join("workspace");
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut state = rename_test_state(&workspace, &state_dir, "alpha", "claude");
+    state.drafts.insert(
+        draft_key(&workspace, "alpha"),
+        DraftState {
+            text: "keep me".into(),
+            images: Vec::new(),
+            pasted_blocks: Vec::new(),
+        },
+    );
+    morpheus_runtime::append_morpheus_transcript_turn(
+        &state_dir,
+        "testhost",
+        "alpha",
+        PreviewRole::User,
+        None,
+        "alpha turn",
+    )
+    .unwrap();
+
+    // 1. No-op rename to same name.
+    state.handle_slash("name alpha");
+    assert_eq!(state.tab, "alpha");
+    assert!(state
+        .role_toast
+        .as_deref()
+        .is_some_and(|t| t.contains("already named alpha")));
+
+    // 2. Collision against existing transcript on disk.
+    morpheus_runtime::append_morpheus_transcript_turn(
+        &state_dir,
+        "testhost",
+        "existing-tx",
+        PreviewRole::User,
+        None,
+        "existing tx turn",
+    )
+    .unwrap();
+    state.handle_slash("name existing-tx");
+    assert_eq!(state.tab, "alpha");
+    assert_eq!(
+        state
+            .drafts
+            .get(&draft_key(&workspace, "alpha"))
+            .map(|d| d.text.as_str()),
+        Some("keep me")
+    );
+    assert!(morpheus_runtime::morpheus_transcript_path(&state_dir, "testhost", "alpha").is_file());
+    assert!(
+        std::fs::read_to_string(morpheus_runtime::morpheus_transcript_path(
+            &state_dir,
+            "testhost",
+            "existing-tx"
+        ))
+        .unwrap()
+        .contains("existing tx turn")
+    );
+
+    // 3. Collision against existing ledger-only tab on disk.
+    append_test_ledger_row(&state_dir, "testhost", "existing-log", "req-existing");
+    state.handle_slash("name existing-log");
+    assert_eq!(state.tab, "alpha");
+    assert!(morpheus_runtime::morpheus_transcript_path(&state_dir, "testhost", "alpha").is_file());
+    assert!(
+        !morpheus_runtime::morpheus_transcript_path(&state_dir, "testhost", "existing-log")
+            .exists()
+    );
+
+    // 4. Collision against existing saved /tree branch.
+    state.branches.push(SavedBranch {
+        tab: "saved-branch".into(),
+        entries: Vec::new(),
+        archived_turns: 0,
+        usage_ledger: SessionUsageLedger::default(),
+        context_usage: None,
+        last_handoff: None,
+    });
+    state.handle_slash("name saved-branch");
+    assert_eq!(state.tab, "alpha");
+    assert!(morpheus_runtime::morpheus_transcript_path(&state_dir, "testhost", "alpha").is_file());
+
+    // 5. Busy guard refuses while is_busy().
+    let (_tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    assert!(state.is_busy());
+    state.handle_slash("name while-busy");
+    assert_eq!(state.tab, "alpha");
+    assert!(state.entries.iter().any(|e| matches!(
+        e,
+        EntryKind::System { body, .. }
+            if body.contains("Finish or cancel the current request before renaming.")
+    )));
+    assert!(morpheus_runtime::morpheus_transcript_path(&state_dir, "testhost", "alpha").is_file());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tab_rename_migrates_git_checkpoints() {
+    let root = std::env::temp_dir().join(format!("morpheus-rename-gitcp-{}", new_req_id()));
+    let repo = root.join("repo");
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    init_test_git_repo(&repo);
+
+    std::fs::write(repo.join("README.md"), "after edit\n").unwrap();
+    let cp = morpheus_runtime::create_checkpoint(&repo, "alpha", "pre-rename edit").unwrap();
+
+    let mut state = rename_test_state(&repo, &state_dir, "alpha", "claude");
+    state.handle_slash("name beta");
+    assert_eq!(state.tab, "beta");
+
+    assert!(morpheus_runtime::list_checkpoints(&repo, "alpha")
+        .unwrap()
+        .is_empty());
+    let moved = morpheus_runtime::list_checkpoints(&repo, "beta").unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].commit_oid, cp.commit_oid);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn foreign_resume_then_rename_seeds_full_history_without_clobbering_prior_tab() {
+    let root = std::env::temp_dir().join(format!("morpheus-rename-foreign-{}", new_req_id()));
+    let repo = root.join("repo");
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    init_test_git_repo(&repo);
+
+    // Unrelated prior Morpheus tab `main` has transcript, ledger, and git checkpoint.
+    append_test_ledger_row(&state_dir, "testhost", "main", "req-main");
+    morpheus_runtime::append_morpheus_transcript_turn(
+        &state_dir,
+        "testhost",
+        "main",
+        PreviewRole::User,
+        None,
+        "unrelated main turn",
+    )
+    .unwrap();
+    std::fs::write(repo.join("README.md"), "main tab work\n").unwrap();
+    let main_cp = morpheus_runtime::create_checkpoint(&repo, "main", "main cp").unwrap();
+
+    // Create a foreign Claude session on disk and resume it in the TUI.
+    let foreign_path = root.join("foreign-claude.jsonl");
+    std::fs::write(
+        &foreign_path,
+        concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"foreign question 1\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"foreign answer 1\"}]}}\n",
+        ),
+    )
+    .unwrap();
+    let foreign_session = ResumableSession {
+        is_child: false,
+        id: "claude-abc".into(),
+        source: SessionSource::Claude,
+        source_label: "claude-abc".into(),
+        title: "foreign question 1".into(),
+        excerpt: String::new(),
+        path: foreign_path,
+        updated_unix_ms: 0,
+        turns: 2,
+        lineage: None,
+    };
+
+    let mut state = rename_test_state(&repo, &state_dir, "main", "claude");
+    state.apply_resume_session(foreign_session);
+    assert_eq!(state.tab, "main");
+    assert!(state.is_foreign_resumed());
+
+    // Simulate a live follow-up turn added after the foreign resume.
+    state.push_entry(EntryKind::User {
+        text: "live follow-up 2".into(),
+        expanded: None,
+    });
+    state.push_entry(EntryKind::Assistant {
+        harness: "claude".into(),
+        text: "live answer 2".into(),
+        tools: Vec::new(),
+        footer: "done".into(),
+        thought: None,
+    });
+
+    // Collision check on foreign rename must also refuse existing target tab.
+    morpheus_runtime::append_morpheus_transcript_turn(
+        &state_dir,
+        "testhost",
+        "taken",
+        PreviewRole::User,
+        None,
+        "taken content",
+    )
+    .unwrap();
+    state.handle_slash("name taken");
+    assert_eq!(state.tab, "main");
+
+    // Rename foreign-resumed conversation into a new tab `claude-work`.
+    state.handle_slash("name claude-work");
+    assert_eq!(state.tab, "claude-work");
+
+    // Unrelated `main` files and git checkpoint must be completely untouched.
+    assert!(morpheus_ledger_path(&state_dir, "testhost", "main").is_file());
+    assert!(
+        std::fs::read_to_string(morpheus_runtime::morpheus_transcript_path(
+            &state_dir, "testhost", "main"
+        ))
+        .unwrap()
+        .contains("unrelated main turn")
+    );
+    let main_cps = morpheus_runtime::list_checkpoints(&repo, "main").unwrap();
+    assert_eq!(main_cps.len(), 1);
+    assert_eq!(main_cps[0].commit_oid, main_cp.commit_oid);
+    assert!(morpheus_runtime::list_checkpoints(&repo, "claude-work")
+        .unwrap()
+        .is_empty());
+
+    // Reopening `claude-work` must replay the full foreign + live conversation.
+    let mut reopened = rename_test_state(&repo, &state_dir, "claude-work", "claude");
+    reopened.restore_tab_history();
+    let replayed: Vec<(&str, &str)> = reopened
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            EntryKind::ReplayedUser { text, .. } => Some(("user", text.as_str())),
+            EntryKind::ReplayedAssistant { text, .. } => Some(("assistant", text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        replayed,
+        vec![
+            ("user", "foreign question 1"),
+            ("assistant", "foreign answer 1"),
+            ("user", "live follow-up 2"),
+            ("assistant", "live answer 2"),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fork_copies_prefork_history_without_parent_acp_id_and_refuses_collisions() {
+    let root = std::env::temp_dir().join(format!("morpheus-fork-history-{}", new_req_id()));
+    let workspace = root.join("workspace");
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut state = rename_test_state(&workspace, &state_dir, "origin", "claude");
+    morpheus_runtime::record_session_lineage(
+        &state_dir,
+        "testhost",
+        "origin",
+        &morpheus_runtime::SessionLineage {
+            parent_conversation_id: Some("root-tab".into()),
+            agent_id: Some("origin".into()),
+            task_id: None,
+            run_id: None,
+            role: Some("worker".into()),
+        },
+    )
+    .unwrap();
+    state.record_visual_transcript(
+        PreviewRole::User,
+        None,
+        None,
+        "shared pre-fork question".into(),
+        Vec::new(),
+        None,
+        None,
+    );
+    flush_transcript_writes();
+    state.record_visual_transcript(
+        PreviewRole::Assistant,
+        Some("claude".into()),
+        Some("acp-parent-secret".into()),
+        "shared pre-fork answer".into(),
+        Vec::new(),
+        Some("ok".into()),
+        None,
+    );
+    state.push_entry(EntryKind::User {
+        text: "shared pre-fork question".into(),
+        expanded: None,
+    });
+    state.push_entry(EntryKind::Assistant {
+        harness: "claude".into(),
+        text: "shared pre-fork answer".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+
+    // Collision against active tab name -> refused.
+    state.handle_slash("fork origin");
+    assert_eq!(state.tab, "origin");
+    assert!(state.branches.is_empty());
+
+    // Collision against existing tab on disk -> refused, existing tab untouched.
+    morpheus_runtime::append_morpheus_transcript_turn(
+        &state_dir,
+        "testhost",
+        "already-exists",
+        PreviewRole::User,
+        None,
+        "do not append here",
+    )
+    .unwrap();
+    state.handle_slash("fork already-exists");
+    assert_eq!(state.tab, "origin");
+    assert!(state.branches.is_empty());
+    let existing_replay = extract_conversation_replay(
+        &morpheus_ledger_path(&state_dir, "testhost", "already-exists"),
+        SessionSource::MorpheusTab,
+    )
+    .unwrap();
+    assert_eq!(existing_replay.messages.len(), 1);
+    assert_eq!(existing_replay.messages[0].text, "do not append here");
+
+    // Valid fork copies pre-fork transcript with acp_session_id cleared.
+    state.handle_slash("fork branch-a");
+    assert_eq!(state.tab, "branch-a");
+    assert_eq!(state.branches.len(), 1);
+    assert_eq!(state.branches[0].tab, "origin");
+
+    // Collision against saved branch in self.branches -> refused.
+    state.handle_slash("fork origin");
+    assert_eq!(state.tab, "branch-a");
+
+    // Verify forked transcript has pre-fork turns, NO parent acp_session_id, and NO child lineage.
+    let fork_replay = extract_conversation_replay(
+        &morpheus_ledger_path(&state_dir, "testhost", "branch-a"),
+        SessionSource::MorpheusTab,
+    )
+    .unwrap();
+    assert_eq!(fork_replay.messages.len(), 2);
+    assert_eq!(fork_replay.messages[0].text, "shared pre-fork question");
+    assert_eq!(fork_replay.messages[1].text, "shared pre-fork answer");
+    assert_eq!(fork_replay.messages[1].acp_session_id, None);
+    let raw_fork = std::fs::read_to_string(morpheus_runtime::morpheus_transcript_path(
+        &state_dir, "testhost", "branch-a",
+    ))
+    .unwrap();
+    assert!(!raw_fork.contains("session_lineage"));
+    assert!(!raw_fork.contains("acp-parent-secret"));
+
+    // Parent transcript remains untouched with its acp_session_id.
+    let origin_replay = extract_conversation_replay(
+        &morpheus_ledger_path(&state_dir, "testhost", "origin"),
+        SessionSource::MorpheusTab,
+    )
+    .unwrap();
+    assert_eq!(
+        origin_replay.messages[1].acp_session_id.as_deref(),
+        Some("acp-parent-secret")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn spawn_mock_acp_for_binding_test(
+    dir: &Path,
+    name: &str,
+    supports_load_session: bool,
+    new_session_id: &str,
+) -> AcpSession {
+    let script = dir.join(format!("{name}.py"));
+    let caps = if supports_load_session {
+        r#"{"loadSession": True}"#
+    } else {
+        "{}"
+    };
+    let body = format!(
+        r#"import json, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentCapabilities": {caps}}}}})
+    elif method == "session/new":
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "{new_session_id}"}}}})
+    elif method == "session/load":
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+"#
+    );
+    std::fs::write(&script, body).unwrap();
+    AcpSession::spawn("python3", &[script.to_string_lossy().into_owned()], dir).unwrap()
+}
+
+#[test]
+fn warm_acp_binding_blocks_empty_fallback_and_undelivered_non_native_but_stamps_loaded() {
+    let root = std::env::temp_dir().join(format!("morpheus-acp-binding-{}", new_req_id()));
+    let workspace = root.join("workspace");
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // 1. Empty prewarmed WarmAcp (has_history = false) must NOT leak acp_session_id on !moved_transcript /name.
+    let mut prewarm_state = rename_test_state(&workspace, &state_dir, "alpha", "agy");
+    let prewarm_session =
+        spawn_mock_acp_for_binding_test(&root, "mock_prewarm", false, "acp-prewarm-empty");
+    *prewarm_state.warm_acp.lock().unwrap() = Some(WarmAcp {
+        harness: "agy".into(),
+        model: prewarm_state.model.clone(),
+        needs_model: false,
+        has_history: false,
+        effort: None,
+        permission: prewarm_state.permission,
+        auth_epoch: 0,
+        session: prewarm_session,
+        last_thread_total: TokenTotals::default(),
+    });
+    prewarm_state.push_entry(EntryKind::User {
+        text: "hello prewarm".into(),
+        expanded: None,
+    });
+    prewarm_state.push_entry(EntryKind::Assistant {
+        harness: "agy".into(),
+        text: "hi prewarm".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+    assert_eq!(prewarm_state.active_warm_acp_binding(), None);
+    prewarm_state.handle_slash("name prewarm-renamed");
+    assert_eq!(prewarm_state.tab, "prewarm-renamed");
+    let prewarm_replay = extract_conversation_replay(
+        &morpheus_ledger_path(&state_dir, "testhost", "prewarm-renamed"),
+        SessionSource::MorpheusTab,
+    )
+    .unwrap();
+    assert_eq!(prewarm_replay.messages.len(), 2);
+    assert!(prewarm_replay
+        .messages
+        .iter()
+        .all(|m| m.acp_session_id.is_none()));
+
+    // 2. AcpResume::Unsupported fallback via WarmAcp::resume sets has_history = false and must NOT leak on foreign /name.
+    let prev_unsupported = WarmAcp {
+        harness: "agy".into(),
+        model: prewarm_state.model.clone(),
+        needs_model: false,
+        has_history: true,
+        effort: None,
+        permission: prewarm_state.permission,
+        auth_epoch: 0,
+        session: spawn_mock_acp_for_binding_test(
+            &root,
+            "mock_unsupported",
+            false,
+            "acp-fallback-empty",
+        ),
+        last_thread_total: TokenTotals::default(),
+    };
+    let (unsupported_warm, outcome) = WarmAcp::resume(
+        Some(prev_unsupported),
+        "agy".into(),
+        prewarm_state.model.clone(),
+        prewarm_state.permission,
+        None,
+        &workspace,
+        "acp-old-target",
+    )
+    .unwrap();
+    assert_eq!(outcome, AcpResume::Unsupported);
+    assert!(!unsupported_warm.has_history);
+
+    let mut unsupported_state = rename_test_state(&workspace, &state_dir, "main", "agy");
+    unsupported_state.resumed_meta = Some(ResumedSessionMeta {
+        session_label: "agy/foreign-1".into(),
+        turns: 2,
+        tools: 0,
+        source_bytes: 64,
+        mode_label: "handoff fallback".into(),
+        wire_payload_chars: 120,
+        is_native: false,
+        delivered: true,
+    });
+    *unsupported_state.warm_acp.lock().unwrap() = Some(unsupported_warm);
+    unsupported_state.push_entry(EntryKind::ReplayedUser {
+        text: "foreign q".into(),
+        in_handoff: true,
+    });
+    unsupported_state.push_entry(EntryKind::ReplayedAssistant {
+        harness: "agy".into(),
+        text: "foreign a".into(),
+        tools: Vec::new(),
+        footer: String::new(),
+        thought: None,
+    });
+    assert_eq!(unsupported_state.active_warm_acp_binding(), None);
+    unsupported_state.handle_slash("name foreign-unsupported");
+    assert_eq!(unsupported_state.tab, "foreign-unsupported");
+    let unsupported_replay = extract_conversation_replay(
+        &morpheus_ledger_path(&state_dir, "testhost", "foreign-unsupported"),
+        SessionSource::MorpheusTab,
+    )
+    .unwrap();
+    assert_eq!(unsupported_replay.messages.len(), 2);
+    assert!(unsupported_replay
+        .messages
+        .iter()
+        .all(|m| m.acp_session_id.is_none()));
+
+    // 3. Undelivered non-native resumed_meta must block binding even if WarmAcp has_history = true.
+    let mut undelivered_state = rename_test_state(&workspace, &state_dir, "main", "agy");
+    undelivered_state.resumed_meta = Some(ResumedSessionMeta {
+        session_label: "agy/foreign-2".into(),
+        turns: 2,
+        tools: 0,
+        source_bytes: 64,
+        mode_label: "sealed handoff".into(),
+        wire_payload_chars: 120,
+        is_native: false,
+        delivered: false,
+    });
+    *undelivered_state.warm_acp.lock().unwrap() = Some(WarmAcp {
+        harness: "agy".into(),
+        model: undelivered_state.model.clone(),
+        needs_model: false,
+        has_history: true,
+        effort: None,
+        permission: undelivered_state.permission,
+        auth_epoch: 0,
+        session: spawn_mock_acp_for_binding_test(
+            &root,
+            "mock_undelivered",
+            true,
+            "acp-stale-history",
+        ),
+        last_thread_total: TokenTotals::default(),
+    });
+    undelivered_state.push_entry(EntryKind::ReplayedUser {
+        text: "undelivered q".into(),
+        in_handoff: true,
+    });
+    undelivered_state.push_entry(EntryKind::ReplayedAssistant {
+        harness: "agy".into(),
+        text: "undelivered a".into(),
+        tools: Vec::new(),
+        footer: String::new(),
+        thought: None,
+    });
+    assert_eq!(undelivered_state.active_warm_acp_binding(), None);
+    undelivered_state.handle_slash("name foreign-undelivered");
+    assert_eq!(undelivered_state.tab, "foreign-undelivered");
+    let undelivered_replay = extract_conversation_replay(
+        &morpheus_ledger_path(&state_dir, "testhost", "foreign-undelivered"),
+        SessionSource::MorpheusTab,
+    )
+    .unwrap();
+    assert_eq!(undelivered_replay.messages.len(), 2);
+    assert!(undelivered_replay
+        .messages
+        .iter()
+        .all(|m| m.acp_session_id.is_none()));
+
+    // 4. Loaded WarmAcp (has_history = true via AcpResume::Loaded) DOES stamp acp_session_id
+    //    when the last entry is a matching Assistant turn (both foreign native resume and !moved_transcript /name).
+    let prev_loaded = WarmAcp {
+        harness: "agy".into(),
+        model: prewarm_state.model.clone(),
+        needs_model: false,
+        has_history: false,
+        effort: None,
+        permission: prewarm_state.permission,
+        auth_epoch: 0,
+        session: spawn_mock_acp_for_binding_test(&root, "mock_loaded", true, "acp-initial-unused"),
+        last_thread_total: TokenTotals::default(),
+    };
+    let (loaded_warm, loaded_outcome) = WarmAcp::resume(
+        Some(prev_loaded),
+        "agy".into(),
+        prewarm_state.model.clone(),
+        prewarm_state.permission,
+        None,
+        &workspace,
+        "acp-loaded-77",
+    )
+    .unwrap();
+    assert_eq!(loaded_outcome, AcpResume::Loaded);
+    assert!(loaded_warm.has_history);
+
+    let mut loaded_state = rename_test_state(&workspace, &state_dir, "main", "agy");
+    loaded_state.resumed_meta = Some(ResumedSessionMeta {
+        session_label: "agy/acp-loaded-77".into(),
+        turns: 2,
+        tools: 0,
+        source_bytes: 64,
+        mode_label: "native ACP reload".into(),
+        wire_payload_chars: 120,
+        is_native: true,
+        delivered: false,
+    });
+    *loaded_state.warm_acp.lock().unwrap() = Some(loaded_warm);
+    loaded_state.push_entry(EntryKind::ReplayedUser {
+        text: "loaded q".into(),
+        in_handoff: true,
+    });
+    loaded_state.push_entry(EntryKind::ReplayedAssistant {
+        harness: "agy".into(),
+        text: "loaded a".into(),
+        tools: Vec::new(),
+        footer: String::new(),
+        thought: None,
+    });
+    assert_eq!(
+        loaded_state.active_warm_acp_binding(),
+        Some(("agy".to_string(), "acp-loaded-77".to_string()))
+    );
+    loaded_state.handle_slash("name native-loaded");
+    assert_eq!(loaded_state.tab, "native-loaded");
+    let loaded_session = loaded_state.current_tab_resume_session();
+    let loaded_replay =
+        extract_conversation_replay(&loaded_session.path, SessionSource::MorpheusTab).unwrap();
+    assert_eq!(loaded_replay.messages.len(), 2);
+    assert_eq!(loaded_replay.messages[0].acp_session_id, None);
+    assert_eq!(
+        loaded_replay.messages[1].acp_session_id.as_deref(),
+        Some("acp-loaded-77")
+    );
+    assert_eq!(
+        loaded_session.acp_session_id("agy", loaded_replay.messages.last()),
+        Some("acp-loaded-77")
+    );
+
+    // 5. Non-foreign !moved_transcript /name with has_history = true WarmAcp also stamps acp_session_id.
+    let mut local_loaded_state = rename_test_state(&workspace, &state_dir, "local-no-tx", "agy");
+    *local_loaded_state.warm_acp.lock().unwrap() = Some(WarmAcp {
+        harness: "agy".into(),
+        model: local_loaded_state.model.clone(),
+        needs_model: false,
+        has_history: true,
+        effort: None,
+        permission: local_loaded_state.permission,
+        auth_epoch: 0,
+        session: spawn_mock_acp_for_binding_test(&root, "mock_local_loaded", true, "acp-live-88"),
+        last_thread_total: TokenTotals::default(),
+    });
+    local_loaded_state.push_entry(EntryKind::User {
+        text: "local q".into(),
+        expanded: None,
+    });
+    local_loaded_state.push_entry(EntryKind::Assistant {
+        harness: "agy".into(),
+        text: "local a".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+    local_loaded_state.handle_slash("name local-renamed");
+    assert_eq!(local_loaded_state.tab, "local-renamed");
+    let local_session = local_loaded_state.current_tab_resume_session();
+    let local_replay =
+        extract_conversation_replay(&local_session.path, SessionSource::MorpheusTab).unwrap();
+    assert_eq!(local_replay.messages.len(), 2);
+    assert_eq!(
+        local_session.acp_session_id("agy", local_replay.messages.last()),
+        Some("acp-live-88")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn entries_as_preview_messages_only_stamps_trailing_matching_assistant() {
+    let root = std::env::temp_dir().join(format!("morpheus-preview-stamp-{}", new_req_id()));
+    let workspace = root.join("workspace");
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut state = rename_test_state(&workspace, &state_dir, "alpha", "agy");
+    *state.warm_acp.lock().unwrap() = Some(WarmAcp {
+        harness: "agy".into(),
+        model: state.model.clone(),
+        needs_model: false,
+        has_history: true,
+        effort: None,
+        permission: state.permission,
+        auth_epoch: 0,
+        session: spawn_mock_acp_for_binding_test(&root, "mock_preview", true, "acp-valid-55"),
+        last_thread_total: TokenTotals::default(),
+    });
+
+    // Case 1: trailing User turn must NOT walk backwards and stamp earlier Assistant("agy").
+    state.push_entry(EntryKind::User {
+        text: "q1".into(),
+        expanded: None,
+    });
+    state.push_entry(EntryKind::Assistant {
+        harness: "agy".into(),
+        text: "a1".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+    state.push_entry(EntryKind::User {
+        text: "trailing unanswered q2".into(),
+        expanded: None,
+    });
+    let trailing_user = state.entries_as_preview_messages(true);
+    assert_eq!(trailing_user.len(), 3);
+    assert!(trailing_user.iter().all(|m| m.acp_session_id.is_none()));
+
+    // Case 2: trailing Assistant from a different harness must NOT stamp earlier Assistant("agy").
+    state.push_entry(EntryKind::Assistant {
+        harness: "claude".into(),
+        text: "a2 from claude".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+    let trailing_other = state.entries_as_preview_messages(true);
+    assert_eq!(trailing_other.len(), 4);
+    assert!(trailing_other.iter().all(|m| m.acp_session_id.is_none()));
+
+    // Case 3: trailing Assistant from matching harness stamps ONLY the last message.
+    state.push_entry(EntryKind::User {
+        text: "q3".into(),
+        expanded: None,
+    });
+    state.push_entry(EntryKind::Assistant {
+        harness: "agy".into(),
+        text: "a3 from agy".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+    let trailing_match = state.entries_as_preview_messages(true);
+    assert_eq!(trailing_match.len(), 6);
+    assert!(trailing_match[..5]
+        .iter()
+        .all(|m| m.acp_session_id.is_none()));
+    assert_eq!(
+        trailing_match[5].acp_session_id.as_deref(),
+        Some("acp-valid-55")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fork_collision_while_worker_active_is_side_effect_free() {
+    let root = std::env::temp_dir().join(format!("morpheus-fork-busy-coll-{}", new_req_id()));
+    let workspace = root.join("workspace");
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut state = rename_test_state(&workspace, &state_dir, "origin", "claude");
+    state.branches.push(SavedBranch {
+        tab: "saved-branch".into(),
+        entries: Vec::new(),
+        archived_turns: 0,
+        usage_ledger: SessionUsageLedger::default(),
+        context_usage: None,
+        last_handoff: None,
+    });
+    morpheus_runtime::append_morpheus_transcript_turn(
+        &state_dir,
+        "testhost",
+        "existing-disk",
+        PreviewRole::User,
+        None,
+        "disk turn",
+    )
+    .unwrap();
+
+    let (_tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    state.live_text = "partial streamed reply".into();
+
+    for cmd in ["fork existing-disk", "fork origin", "fork saved-branch"] {
+        state.handle_slash(cmd);
+        assert!(
+            state.worker_rx.is_some(),
+            "{cmd} collision must not cancel active worker_rx"
+        );
+        assert_eq!(
+            state.live_text, "partial streamed reply",
+            "{cmd} collision must leave live_text untouched"
+        );
+        assert_eq!(state.tab, "origin");
+        assert_eq!(state.branches.len(), 1);
+        assert_eq!(state.branches[0].tab, "saved-branch");
+    }
+
+    let existing_replay = extract_conversation_replay(
+        &morpheus_ledger_path(&state_dir, "testhost", "existing-disk"),
+        SessionSource::MorpheusTab,
+    )
+    .unwrap();
+    assert_eq!(existing_replay.messages.len(), 1);
+    assert_eq!(existing_replay.messages[0].text, "disk turn");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fork_refuses_while_plan_thread_or_acp_resume_is_active() {
+    let root = std::env::temp_dir().join(format!("morpheus-fork-plan-acp-{}", new_req_id()));
+    let workspace = root.join("workspace");
+    let state_dir = root.join("state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // 1. Active plan_thread must refuse both bare /fork and named /fork without mutating state or creating transcripts.
+    let mut plan_state = rename_test_state(&workspace, &state_dir, "origin", "claude");
+    plan_state.push_entry(EntryKind::User {
+        text: "plan prompt".into(),
+        expanded: None,
+    });
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    plan_state.plan_thread = Some(std::thread::spawn(move || {
+        let _ = gate_rx.recv();
+    }));
+
+    plan_state.handle_slash("fork");
+    plan_state.handle_slash("fork plan-fork");
+    assert_eq!(plan_state.tab, "origin");
+    assert!(plan_state.branches.is_empty());
+    assert!(plan_state
+        .plan_thread
+        .as_ref()
+        .is_some_and(|handle| !handle.is_finished()));
+    assert!(
+        !morpheus_runtime::morpheus_transcript_path(&state_dir, "testhost", "plan-fork").exists()
+    );
+    let tx_dir = state_dir.join("transcripts");
+    assert!(
+        !tx_dir.exists() || std::fs::read_dir(&tx_dir).unwrap().count() == 0,
+        "refused /fork during plan_thread must not create any transcript file"
+    );
+    assert!(plan_state.entries.iter().any(|e| matches!(
+        e,
+        EntryKind::System { title, .. } if title == "busy"
+    )));
+    drop(gate_tx);
+    plan_state.finish_plan_thread();
+
+    // 2. Active acp_resume must refuse both bare /fork and named /fork without mutating state or creating transcripts.
+    let mut acp_state = rename_test_state(&workspace, &state_dir, "origin", "agy");
+    acp_state.push_entry(EntryKind::User {
+        text: "acp prompt".into(),
+        expanded: None,
+    });
+    let (_tx, rx) = mpsc::channel();
+    acp_state.worker_rx = Some(rx);
+    acp_state.acp_resume = Some(Box::new(PendingAcpResume {
+        session: acp_state.current_tab_resume_session(),
+        replay: ResumeReplay {
+            turns: 1,
+            tools: 0,
+            source_bytes: 32,
+            acp_session_id: Some("acp-pending-1".into()),
+        },
+        generation: 1,
+        harness: "agy".into(),
+        tab: "origin".into(),
+    }));
+
+    acp_state.handle_slash("fork");
+    acp_state.handle_slash("fork acp-fork");
+    assert_eq!(acp_state.tab, "origin");
+    assert!(acp_state.branches.is_empty());
+    assert!(acp_state.acp_resume.is_some());
+    assert!(acp_state.worker_rx.is_some());
+    assert!(
+        !morpheus_runtime::morpheus_transcript_path(&state_dir, "testhost", "acp-fork").exists()
+    );
+    assert!(
+        !tx_dir.exists() || std::fs::read_dir(&tx_dir).unwrap().count() == 0,
+        "refused /fork during acp_resume must not create any transcript file"
+    );
+    assert!(acp_state.entries.iter().any(|e| matches!(
+        e,
+        EntryKind::System { title, .. } if title == "busy"
+    )));
+
+    let _ = std::fs::remove_dir_all(&root);
 }

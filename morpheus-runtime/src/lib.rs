@@ -12,6 +12,7 @@
 pub mod acp;
 pub mod adapters;
 pub mod agents;
+pub mod ask;
 pub mod barricade;
 pub mod builtin_loop;
 pub mod codex;
@@ -38,6 +39,7 @@ pub mod plugins;
 pub mod profiles;
 pub mod providers;
 pub mod secrets;
+pub mod self_exec;
 pub mod sessions;
 pub mod skill_dag;
 pub mod skill_mine;
@@ -61,18 +63,32 @@ pub use adapters::{
     harness_spec, is_acp_harness, map_toolsets_to_native_tools, read_only_native_tools,
     register_custom_harness_manifest, reload_custom_harnesses, resolve_unenforced_axes,
     save_user_harness_manifest, strip_herdr_env, supports_interrupt_resume_steering,
-    supports_native_read_only,
-    supports_native_structured_output, user_harnesses_dir, CallContext, CliPrompt,
-    HarnessCapabilities, HarnessManifest, HarnessPermissionsManifest, HarnessSpec, NativeCli,
-    NativeCliPreview, NativeCliResult, NativeCliSpec, ObservedResponse, PermissionPosture,
-    ResolvedAxes, SchemaFileGuard, ShapedRequest, StructuredOutputSpec, Support, WireOverlay,
-    HARNESS_REGISTRY, RECEIPT_ELISION_THRESHOLD_BYTES,
+    supports_native_read_only, supports_native_structured_output, user_harnesses_dir, CallContext,
+    CliPrompt, HarnessCapabilities, HarnessManifest, HarnessPermissionsManifest, HarnessSpec,
+    NativeCli, NativeCliPreview, NativeCliResult, NativeCliSpec, ObservedResponse,
+    PermissionPosture, ResolvedAxes, SchemaFileGuard, ShapedRequest, StructuredOutputSpec, Support,
+    WireOverlay, HARNESS_REGISTRY, RECEIPT_ELISION_THRESHOLD_BYTES,
 };
 pub use agents::{
     Agent, AgentMessage, AgentMessageDraft, AgentMessageKind, AgentStore, NativeSubagentTracker,
     AGENT_MESSAGE_INBOX_LIMIT, AGENT_MESSAGE_INLINE_LIMIT_BYTES, AGENT_MESSAGE_MAX_ARTIFACT_REFS,
     AGENT_MESSAGE_MAX_BODY_BYTES, AGENT_MESSAGE_MAX_REF_BYTES, AGENT_MESSAGE_MAX_SUMMARY_BYTES,
     MAX_NATIVE_SUBAGENTS_PER_PARENT,
+};
+pub use ask::{
+    build_ask_prompt, build_fix_worker_args, build_fix_worker_prompt, ensure_morpheus_git_checkout,
+    ensure_morpheus_source_checkout, format_fix_next_steps, format_keybindings_summary,
+    is_valid_morpheus_checkout, morpheus_source_cache_dir, parse_bug_proposal,
+    prepare_fix_worktree, read_morpheus_source_file, resolve_morpheus_source, run_ask_fix_worker,
+    search_morpheus_source, AskDiagnosticEvent, AskFixWorkerConfig, AskFixWorkerResult,
+    AskPromptInput, AskRuntimeMeta, AskSessionSnapshot, AskSourceExcerpt, AskTurnExcerpt,
+    BugFixProposal, BuildInfo, FixWorktreePrep, MorpheusSearchHit, MorpheusSource,
+    MorpheusSourceKind, SelfKnowledge, DEFAULT_FIX_WORKER_MAX_OUTPUT_BYTES,
+    DEFAULT_FIX_WORKER_TIMEOUT, DEFAULT_MORPHEUS_SOURCE_REPO, DEFAULT_SOURCE_CLONE_TIMEOUT,
+    MAX_ASK_DIAGNOSTIC_EVENTS, MAX_ASK_HISTORY_TURNS, MAX_ASK_PROMPT_BYTES, MAX_ASK_RECENT_TURNS,
+    MAX_ASK_TURNS_TOTAL_BYTES, MAX_ASK_TURN_EXCERPT_BYTES, MAX_PROPOSAL_AREA_CHARS,
+    MAX_PROPOSAL_FILES, MAX_PROPOSAL_REPRO_CHARS, MAX_PROPOSAL_SUMMARY_CHARS,
+    MAX_PROPOSAL_TITLE_CHARS, MAX_SOURCE_FILE_BYTES, MAX_SOURCE_SEARCH_HITS,
 };
 pub use barricade::{reviewer_verdict_schema, BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
 pub use builtin_loop::{CompactionDecision, CompactionKind, DEDUP_TOOL_OUTPUT_MIN_BYTES};
@@ -94,8 +110,8 @@ pub use error::{Result, RuntimeError};
 pub use git_safety::{
     checkpoint_label, create_checkpoint, create_worktree, git_branch_label, git_diff,
     git_repo_root, has_git_head, list_checkpoints, list_worktrees, remove_worktree,
-    resolve_worktree, restore_checkpoint, DiffMode, DiffReport, GitCheckpoint, RestoreOutcome,
-    WorktreeInfo, WorktreeIntegrationOutcome, WorktreeWave,
+    rename_checkpoints, resolve_worktree, restore_checkpoint, DiffMode, DiffReport, GitCheckpoint,
+    RestoreOutcome, WorktreeInfo, WorktreeIntegrationOutcome, WorktreeWave,
 };
 pub use handoff::{HandoffAudit, HandoffMessage, HandoffPacket};
 pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
@@ -155,18 +171,24 @@ pub use providers::{
     MAX_IMAGE_ATTACHMENT_BYTES,
 };
 pub use secrets::{has_key, SecretStore};
+pub use self_exec::{
+    resolve_self_executable, sanitize_deleted_exe_path, strip_deleted_exe_suffix, SelfExecutable,
+};
 pub use sessions::{
     append_morpheus_transcript_turn, append_morpheus_transcript_turn_rich,
-    discover_resumable_sessions_streaming, discover_resumable_sessions_streaming_with_cache,
+    copy_morpheus_transcript_for_fork, discover_resumable_sessions_streaming,
+    discover_resumable_sessions_streaming_with_cache,
     discover_resumable_sessions_streaming_with_home,
     discover_resumable_sessions_streaming_with_home_and_cache, extract_conversation_preview,
-    extract_conversation_replay, extract_verbatim_intent, morpheus_transcript_path,
-    record_session_lineage, resolve_resumable_session, resume_foreign_session,
-    search_resumable_sessions, search_resumable_sessions_with_home, search_session_content,
+    extract_conversation_replay, extract_verbatim_intent, morpheus_ledger_path,
+    morpheus_tab_exists, morpheus_transcript_path, record_session_lineage, rename_morpheus_tab,
+    resolve_resumable_session, resume_foreign_session, search_resumable_sessions,
+    search_resumable_sessions_with_home, search_session_content, seed_morpheus_transcript,
     session_metadata_matches, session_search_text, ContentSearch, ConversationPreview,
     ConversationReplay, ParsedSessionQuery, PreviewMessage, PreviewRole, ReplayToolCall,
     ResumableSession, SessionLineage, SessionLineageRecord, SessionResolution, SessionSearchQuery,
-    SessionSearchReport, SessionSearchStop, SessionSource, HANDOFF_MAX_USER_MESSAGES,
+    SessionSearchReport, SessionSearchStop, SessionSource, TabRenameReport,
+    HANDOFF_MAX_USER_MESSAGES,
 };
 pub use skill_dag::{
     evaluate_guard, execute_compiled_skill, parse_compiled_skill, parse_step_out, render_template,

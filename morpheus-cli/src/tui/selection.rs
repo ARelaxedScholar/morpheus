@@ -825,7 +825,11 @@ mod tests {
         }
         // Row 1: blank line must not paint a full-width bar.
         for x in 0..24 {
-            assert_ne!(buf[(x, 1)].bg, sel_bg, "blank row col {x} must not highlight");
+            assert_ne!(
+                buf[(x, 1)].bg,
+                sel_bg,
+                "blank row col {x} must not highlight"
+            );
         }
         // Row 2: `  ` (cols 0..2) margin skipped, `world` (cols 2..7) highlighted,
         // cols 7..24 not highlighted.

@@ -8775,3 +8775,132 @@ EOF\n\
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+fn run_self_dispatch_mutation_test(label: &str, mutate_binary_script: &str) {
+    use morpheus_runtime::{
+        DispatchConfig, DispatchTarget, PlanJournal, PlanRun, PlanRunStatus, TeamPlan,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir(label);
+    let copied_bin_dir = temp_dir(&format!("{label}-bin"));
+    let harness_dir = temp_dir(&format!("{label}-harness"));
+
+    assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+
+    let copied_morpheus = copied_bin_dir.join("morpheus");
+    std::fs::copy(env!("CARGO_BIN_EXE_morpheus"), &copied_morpheus).unwrap();
+    let mut perms = std::fs::metadata(&copied_morpheus).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&copied_morpheus, perms).unwrap();
+
+    let profile = profile_state_dir(&dir);
+    let plan: TeamPlan = serde_json::from_value(json!({
+        "goal": "self-dispatch after binary mutation",
+        "steps": [
+            {"role": "implementer", "id": "s1", "task": "mutate parent binary"},
+            {"role": "reviewer", "id": "s2", "task": "verify post-mutation dispatch", "depends_on": ["s1"]}
+        ]
+    }))
+    .unwrap();
+    let config = DispatchConfig {
+        tab: "main".into(),
+        implementer: Some(DispatchTarget {
+            harness: "codex".into(),
+            model: "o4-mini".into(),
+            provider: None,
+        }),
+        reviewer: Some(DispatchTarget {
+            harness: "claude".into(),
+            model: "claude-opus".into(),
+            provider: None,
+        }),
+        ..DispatchConfig::default()
+    };
+    let mut plan_run = PlanRun::new(&dir, "main", &plan, "self-dispatch survival", &config);
+    plan_run.status = PlanRunStatus::Interrupted;
+    let run_id = plan_run.id.clone();
+    let _journal = PlanJournal::create(&profile, plan_run).unwrap();
+
+    // Step 1 (codex) mutates the parent morpheus binary on disk before exiting 0,
+    // so step 2 (claude) is dispatched by the already-running parent after its
+    // executable inode has been replaced or unlinked.
+    let codex_script = format!(
+        "#!/bin/sh\nset -e\nBIN='{}'\n{mutate_binary_script}\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"mutated binary\"}}}}'\n",
+        copied_morpheus.display()
+    );
+    write_fake_harness(&harness_dir, "codex", &codex_script);
+    write_fake_harness(
+        &harness_dir,
+        "claude",
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{\\\"verdict\\\":\\\"PASS\\\",\\\"findings\\\":[]}\"}'\n",
+    );
+
+    // Strip every PATH entry that contains a `morpheus` binary so dispatch cannot
+    // accidentally succeed by falling back to PATH.
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut clean_entries = vec![harness_dir.clone()];
+    for entry in std::env::split_paths(&existing_path) {
+        if !entry.join("morpheus").exists() {
+            clean_entries.push(entry);
+        }
+    }
+    let clean_path = std::env::join_paths(clean_entries).unwrap();
+
+    let output = Command::new(&copied_morpheus)
+        .env("PATH", clean_path)
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .env("HOME", dir.join(".home"))
+        .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
+        .env("XDG_DATA_HOME", dir.join(".xdg-data"))
+        .env("XDG_CACHE_HOME", dir.join(".xdg-cache"))
+        .env_remove("MORPHEUS_PROFILE")
+        .env_remove("CODEX_HOME")
+        .env_remove("MORPHEUS_DISPATCH_DEPTH")
+        .env_remove("MORPHEUS_LIVE_CHILD")
+        .args(["--dir"])
+        .arg(&dir)
+        .args(["--json", "plan", "resume", &run_id])
+        .output()
+        .expect("spawn copied morpheus for plan resume");
+
+    assert!(
+        output.status.success(),
+        "{label} failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body = json_of(&output);
+    assert_eq!(
+        body["status"], "pass",
+        "{label} expected pass plan, got: {body}"
+    );
+    if label.contains("unlink") {
+        assert!(
+            !copied_morpheus.exists(),
+            "unlink test expected copied binary to be removed on disk"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&copied_bin_dir);
+    let _ = std::fs::remove_dir_all(&harness_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn self_dispatch_survives_atomic_binary_replace() {
+    run_self_dispatch_mutation_test(
+        "dsp-001-atomic-replace",
+        "cp \"$BIN\" \"$BIN.next\" && mv -f \"$BIN.next\" \"$BIN\"",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn self_dispatch_survives_unlinked_binary() {
+    run_self_dispatch_mutation_test("dsp-001-unlink-binary", "rm -f \"$BIN\"");
+}

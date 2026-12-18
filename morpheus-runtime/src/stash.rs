@@ -898,7 +898,10 @@ mod tests {
         assert_eq!(c1.state, StashState::Claimed);
 
         // While first is claimed in current_session, second must not be claimed.
-        assert!(store.claim_next(&repo, None, true, false).unwrap().is_none());
+        assert!(store
+            .claim_next(&repo, None, true, false)
+            .unwrap()
+            .is_none());
 
         store.mark_running(&c1.id).unwrap();
         store.mark_done(&c1.id, "tests green").unwrap();
@@ -920,35 +923,59 @@ mod tests {
         std::fs::create_dir_all(&repo_a).unwrap();
         std::fs::create_dir_all(&repo_b).unwrap();
 
-        let a1 = store.enqueue(StashDraft::simple(&repo_a, "step 1")).unwrap();
-        let a2 = store.enqueue(StashDraft::simple(&repo_a, "step 2")).unwrap();
+        let a1 = store
+            .enqueue(StashDraft::simple(&repo_a, "step 1"))
+            .unwrap();
+        let a2 = store
+            .enqueue(StashDraft::simple(&repo_a, "step 2"))
+            .unwrap();
         let mut wt_draft = StashDraft::simple(&repo_a, "independent worktree");
         wt_draft.target_mode = StashTargetMode::NewWorktree;
         wt_draft.target_worktree = Some("feat-x".into());
         let a_wt = store.enqueue(wt_draft).unwrap();
-        let b1 = store.enqueue(StashDraft::simple(&repo_b, "other repo")).unwrap();
+        let b1 = store
+            .enqueue(StashDraft::simple(&repo_b, "other repo"))
+            .unwrap();
 
-        let c1 = store.claim_next(&repo_a, None, false, false).unwrap().unwrap();
+        let c1 = store
+            .claim_next(&repo_a, None, false, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(c1.id, a1.id);
 
         let paused_count = store.mark_failed(&a1.id, "gate_failed", true).unwrap();
         assert_eq!(paused_count, 1);
 
         // a2 is now paused and cannot be claimed until resumed.
-        assert_eq!(store.get(&a2.id).unwrap().unwrap().state, StashState::Paused);
-        assert!(store.claim_next(&repo_a, None, false, false).unwrap().is_none());
+        assert_eq!(
+            store.get(&a2.id).unwrap().unwrap().state,
+            StashState::Paused
+        );
+        assert!(store
+            .claim_next(&repo_a, None, false, false)
+            .unwrap()
+            .is_none());
 
         // Independent new_worktree lane in repo_a is still runnable.
-        let c_wt = store.claim_next(&repo_a, None, true, false).unwrap().unwrap();
+        let c_wt = store
+            .claim_next(&repo_a, None, true, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(c_wt.id, a_wt.id);
 
         // Other repo is still runnable.
-        let c_b = store.claim_next(&repo_b, None, true, false).unwrap().unwrap();
+        let c_b = store
+            .claim_next(&repo_b, None, true, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(c_b.id, b1.id);
 
         // Resuming a2 lets it drain.
         assert!(store.resume(&a2.id).unwrap());
-        let c2 = store.claim_next(&repo_a, None, false, false).unwrap().unwrap();
+        let c2 = store
+            .claim_next(&repo_a, None, false, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(c2.id, a2.id);
 
         let _ = std::fs::remove_dir_all(&dir);
