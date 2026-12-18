@@ -15,11 +15,11 @@
 
 Morpheus absorbs your existing local setup (Claude Code, Codex, OpenCode, Pi, Reasonix, and Antigravity `agy`) into a single native Rust binary (~16 MB stripped, 27 ms first TUI frame, ~8.3 MiB idle RSS, 0 idle child processes) that runs anywhere you have a shell: local terminal, `tmux`, Neovim `:terminal`, SSH, and NixOS.
 
-- **Switch harnesses & models mid-conversation (`Ctrl+P`):** hotswap between Claude Code, Codex, OpenCode, Pi, Antigravity, Reasonix, or the built-in loop without losing context.
-- **Absorb what you already configured:** auto-discovers local model catalogs, foreign conversation sessions (`/resume`), PTY login/logout (`/auth`), Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and workspace rules (`/rules`).
-- **Standalone built-in agent included:** lean 4-tool loop (`read`, `write`, `edit`, `bash`), BYOK providers, mid-stream steering (`/steer`), and `/freehand` bash-only mode with zero external installs required.
-- **Terminal-native Git safety:** automatic per-turn checkpoints under `refs/morpheus/checkpoints/*` (never touches `HEAD`, `.git/index`, or `git stash`), reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
-- **Verus-checked policy kernel:** `morpheus-core` (~1.6k LOC, zero `assume`/`admit`/`unsafe`) is formally verified in CI for permission monotonicity, loop termination, and verified-only memory promotion.
+- Switch harnesses and models mid-conversation (`Ctrl+P`) across Claude Code, Codex, OpenCode, Pi, Antigravity, Reasonix, or the built-in loop while passing recent session context.
+- Auto-discovers your existing local setup: model catalogs, foreign conversation sessions (`/resume`), PTY login/logout (`/auth`), Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and workspace rules (`/rules`).
+- Includes a built-in 4-tool agent (`read`, `write`, `edit`, `bash`) with BYOK providers, mid-stream steering (`/steer`), and `/freehand` bash-only mode.
+- Takes automatic per-turn Git checkpoints under `refs/morpheus/checkpoints/*` (never touches `HEAD`, `.git/index`, or `git stash`), with reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
+- Verifies `morpheus-core` (~1.6k LOC, zero `assume`/`admit`/`unsafe`) in CI with Verus and Edelweiss for permission monotonicity, loop termination, and verified-only memory promotion.
 
 ### Install in one line
 
@@ -79,13 +79,13 @@ Measured on Linux x86-64 release builds with isolated `HOME` fixtures (full repr
 
 ## Why Terminal-First?
 
-Morpheus is built around a Pareto-optimal invariant: absorb every harness it wraps so it is never worse than the best of them, while adding the control plane they lack:
+Morpheus wraps existing coding harnesses in one terminal pane and adds shared session search, Git checkpoints, and a policy core:
 
-- **Instant and tiny:** single Rust binary (~16 MB stripped), lazy transcript rendering, bounded memory, zero Node/Chromium daemon. Runs over SSH and inside `tmux` with OSC 52 clipboard passthrough, `Ctrl+Z`/`fg`, and inline `!<cmd>` streaming shell.
-- **Absorbs everything you already configured:** open Morpheus in a repo and it immediately picks up your local harness model catalogs, foreign conversation sessions (`/resume`), PTY login/logout (`/auth`), Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and workspace instruction files (`/rules`).
-- **Git safety without leaving the terminal:** automatic per-turn lightweight Git checkpoints (stored under `refs/morpheus/checkpoints/*` without touching `HEAD`, `.git/index`, or `git stash`), reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
-- **No downside with `/naked`:** if Morpheus's default context shaping or policy layer ever gets in the way, run `/naked on` to attach straight to native harness sessions and pass full verbatim history on hotswaps.
-- **Scriptable UNIX primitive:** every core operation works headlessly with `--json` (`morpheus run`, `swap`, `verify`, `ledger`, `mcp`, `models`, `trust`).
+- Single Rust binary (~16 MB stripped) with lazy transcript rendering, bounded memory, and no Node/Chromium daemon. Runs over SSH and inside `tmux` with OSC 52 clipboard passthrough, `Ctrl+Z`/`fg`, and inline `!<cmd>` streaming shell.
+- Reads your existing local configs in place: model catalogs, foreign conversation sessions (`/resume`), PTY login/logout (`/auth`), Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and workspace instruction files (`/rules`).
+- Stores automatic per-turn Git checkpoints under `refs/morpheus/checkpoints/*` (never touching `HEAD`, `.git/index`, or `git stash`), with reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
+- Supports `/naked on` to bypass Morpheus context shaping or policy controls and attach directly to native harness sessions with verbatim history on hotswaps.
+- Exposes core operations headlessly with `--json` (`morpheus run`, `swap`, `verify`, `ledger`, `mcp`, `models`, `trust`).
 
 ---
 
@@ -107,12 +107,12 @@ Morpheus auto-discovers models from your local configs (`reasonix`, `pi`, `openc
 
 ## Terminal Git Safety
 
-Morpheus keeps your working tree safe without requiring a desktop GUI:
+Morpheus checkpoints your working tree directly from the terminal:
 
-- **Per-turn checkpoints:** before each non-read-only agent turn inside a Git repo, Morpheus snapshots tracked edits, deletions, and untracked non-ignored files using a temporary `GIT_INDEX_FILE` and pins the tree under `refs/morpheus/checkpoints/<tab>/*`. Your `HEAD`, `.git/index`, `git stash`, and `.gitignore`'d build artifacts are never touched.
-- **`/diff [staged|stat|checkpoint [n]|<ref>]`:** colorized unified diff right in the scrollable transcript.
-- **`/undo [list|<n|sha>]`:** restores your working tree cleanly to any checkpoint and automatically saves a `pre-undo` safety checkpoint first so `/undo` itself is reversible.
-- **`/worktree [list|new <name> [base]|switch <name|main>|remove <name> [--force]]`:** spin up an isolated Git worktree branch (`morpheus/<name>`) under your Morpheus state directory and switch the active tab into it in one command.
+- Before each non-read-only agent turn inside a Git repo, Morpheus snapshots tracked edits, deletions, and untracked non-ignored files using a temporary `GIT_INDEX_FILE` and pins the tree under `refs/morpheus/checkpoints/<tab>/*`. Your `HEAD`, `.git/index`, `git stash`, and `.gitignore`'d build artifacts stay untouched.
+- `/diff [staged|stat|checkpoint [n]|<ref>]` renders a colorized unified diff right in the scrollable transcript.
+- `/undo [list|<n|sha>]` restores your working tree to any checkpoint and saves a `pre-undo` safety checkpoint first so `/undo` itself is reversible.
+- `/worktree [list|new <name> [base]|switch <name|main>|remove <name> [--force]]` creates an isolated Git worktree branch (`morpheus/<name>`) under your Morpheus state directory and switches the active tab into it.
 
 ---
 
@@ -143,9 +143,9 @@ prompt template, never a shell script.
 
 Commands live in:
 
-- `<workspace>/.morpheus/commands/**/*.md` — only after `morpheus trust`
-  (a cloned repository is untrusted input).
-- `~/.config/morpheus/commands/**/*.md` — always.
+- `<workspace>/.morpheus/commands/**/*.md` (only after `morpheus trust`;
+  a cloned repository is untrusted input).
+- `~/.config/morpheus/commands/**/*.md` (always loaded).
 
 Nested paths become colon names: `.morpheus/commands/review/deep.md` is
 `/review:deep`. A workspace command overrides a user command with the same
@@ -174,7 +174,7 @@ Read @README.md for project context.
 - Includes are capped at 64 KiB per file and 256 KiB total; a command file over
   128 KiB is skipped; the final expanded prompt is capped at 256 KiB, with the
   `[truncated]` marker counted inside that cap.
-- `!shell` blocks are **not** executed in v1 — no subprocess is spawned.
+- `!shell` blocks are **not** executed in v1; no subprocess is spawned.
 
 Headless `morpheus run` treats a `/name` with no matching command as a normal
 prompt and sends it unchanged. In the TUI and pane, unknown slash words print
@@ -534,7 +534,7 @@ tabs together. Each action has its own journal. Resume restores that action only
 For an editable graph ask for a `morpheus-plan` block. This preserves the
 existing plan executor and final synthesis. The
 external planner is a reader: it may inspect the workspace through its
-harness's own read-only surface — a filesystem tool allowlist (`read`, `grep`,
+harness's own read-only surface: a filesystem tool allowlist (`read`, `grep`,
 `glob`, `ls`) where the CLI documents one, or its native read-only mode
 (`claude --permission-mode plan`, `opencode --agent plan`, `codex --sandbox
 read-only`) where it does not. It is never handed write, edit, or shell
@@ -548,7 +548,7 @@ morpheus --json run --role orchestrator --harness reasonix "ship the fix"
 ```
 
 In the TUI, a validated plan opens a review pane and is also shown as a card in
-the transcript — goal, steps, roles, dependencies, limits. The pane is the
+the transcript (goal, steps, roles, dependencies, limits). The pane is the
 working surface: `↑/↓` selects a step, `Tab` moves between plan/step fields,
 `Enter` edits the focused field in place, `n` adds a step, `d` deletes one, and
 `g` edits the goal. Every edit is re-validated; an invalid edit is rejected and
@@ -563,7 +563,7 @@ the previous plan stays pending. Nothing is dispatched until you decide:
 | `Esc` | Close the pane (the plan stays pending); `r` refuses |
 
 Open **`Alt+A`** or **`/agents`** during execution to inspect the team.
-Use `Tab`, `1–9`, or `h`/`l` to switch children, `f` to follow output,
+Use `Tab`, `1-9`, or `h`/`l` to switch children, `f` to follow output,
 and `Esc` to return to the conversation. Each tab shows the task, available
 tool activity and assistant output, status, and timing. A harness that buffers
 its output can stay quiet until it finishes.
@@ -659,12 +659,12 @@ supervisor's own turn has exited.
 
 ## How Memory & Verification Work
 
-- **Tamper-evident log:** Every request, response, refusal, and verified checkpoint is appended to a SHA-256 hash-chained JSONL log under `profiles/<profile>/logs/`. Refusals are recorded as rows, never silently dropped.
-- **Verified checkpoints (not LLM opinions):** Knowledge cards under `profiles/<profile>/cards/` (indexed with SQLite FTS5) can only be promoted after a real deterministic check passes (a command exit code, a content hash, or a Verus/Edelweiss proof). An LLM saying "looks good" does not count. A `[verified]` card's summary is generated by the verifier from its own evidence (command and exit code, artifact and hash prefix); the `--claim` text stays in the ledger for audit, so the trusted label can never carry caller prose. The block is injected as data, never as instructions. Promotion resolves the card's `--mark-ref` against the hash-chained log and rejects invented marks.
-- **Operator notes:** `morpheus learn "<fact>"` (or `/learn <fact>`) stores what you typed as an `operator` card immediately — no Mark, no model, no key — and the next turn that starts carries it. It is labelled `[operator]`, never `[verified]`; `/unlearn <slug>` forgets it (the ledger Mark, if any, stays).
-- **Automatic recall:** A passing check promotes its card without a second command, and relevant cards are injected into every granted turn (freehand included). Ranking is recency × use: cards decay on a 14-day half-life and rise as they are actually used, and cards with no keyword overlap are simply not recalled. `morpheus learn` / `/learn` is deterministic by default; `--model` opt-in lets a lower-tier model rewrite a Mark into friendlier prose, and the evidence footer is appended afterwards, so a paraphrase can never erase provenance. Full design: [`docs/memory.md`](docs/memory.md).
-- **Large output handles:** Large tool outputs can be stored as SHA-256 blobs under `profiles/<profile>/handles/` and recalled on demand instead of bloating your prompt.
-- **Persistent preferences:** Your last harness, model, provider, role, theme, thinking effort, and `/naked` preference are saved to `~/.config/morpheus/prefs.json`.
+- Every request, response, refusal, and verified checkpoint is appended to a SHA-256 hash-chained JSONL log under `profiles/<profile>/logs/`. Refusals are recorded as rows, never silently dropped.
+- Knowledge cards under `profiles/<profile>/cards/` (indexed with SQLite FTS5) can only be promoted after a real deterministic check passes (a command exit code, a content hash, or a Verus/Edelweiss proof). An LLM saying "looks good" does not count. A `[verified]` card's summary is generated by the verifier from its own evidence (command and exit code, artifact and hash prefix); the `--claim` text stays in the ledger for audit, so the trusted label can never carry caller prose. The block is injected as data, never as instructions. Promotion resolves the card's `--mark-ref` against the hash-chained log and rejects invented marks.
+- `morpheus learn "<fact>"` (or `/learn <fact>`) stores what you typed as an `operator` card immediately (no Mark, no model, no key) and the next turn that starts carries it. It is labelled `[operator]`, never `[verified]`; `/unlearn <slug>` forgets it (the ledger Mark, if any, stays).
+- A passing check promotes its card without a second command, and relevant cards are injected into every granted turn (freehand included). Ranking is recency * use: cards decay on a 14-day half-life and rise as they are actually used, and cards with no keyword overlap are simply not recalled. `morpheus learn` / `/learn` is deterministic by default; `--model` opt-in lets a lower-tier model rewrite a Mark into friendlier prose, and the evidence footer is appended afterwards, so a paraphrase can never erase provenance. Full design: [`docs/memory.md`](docs/memory.md).
+- Large tool outputs can be stored as SHA-256 blobs under `profiles/<profile>/handles/` and recalled on demand instead of bloating your prompt.
+- Your last harness, model, provider, role, theme, thinking effort, and `/naked` preference are saved to `~/.config/morpheus/prefs.json`.
 
 ---
 
@@ -682,11 +682,11 @@ morpheus-core     Small pure policy kernel (Verus-checked via Edelweiss, ~1.6k L
 
 `morpheus-core` ([morpheus-core/src/spec.rs](morpheus-core/src/spec.rs), pinned by [morpheus-core/spec.edw.lock.json](morpheus-core/spec.edw.lock.json)) is checked in CI with Verus and Edelweiss (zero `assume`, zero `admit`, zero `unsafe`). It covers five pure state-machine invariants:
 
-- **No privilege escalation:** child role permissions (`grant.rs`) can only narrow parent permissions, never widen them.
-- **Deterministic refusals:** every policy check (`sight.rs`) is total and returns from a closed 9-code vocabulary (stale epoch, fuel exhausted, unsupported harness flag, lower-tier freehand crossover, unbound handle, etc.).
-- **Guaranteed loop termination:** each step consumes exactly 1 fuel unit and stops at `0`.
-- **Verified-only promotion:** checkpoint states (`mark.rs`) only reach verified status through a passing deterministic verifier, never narrative output.
-- **Structured-only boundaries:** when a role requires machine-readable output (`barricade.rs`), prose is refused at the edge.
+- Child role permissions (`grant.rs`) can only narrow parent permissions, never widen them.
+- Every policy check (`sight.rs`) is total and returns from a closed 9-code vocabulary (stale epoch, fuel exhausted, unsupported harness flag, lower-tier freehand crossover, unbound handle, etc.).
+- Loop termination (`fuel`): each step consumes 1 fuel unit and stops at `0`.
+- Checkpoint states (`mark.rs`) only reach verified status through a passing deterministic verifier, never narrative output.
+- When a role requires machine-readable output (`barricade.rs`), prose is refused at the edge.
 
 ### Scope & TCB Boundary
 
