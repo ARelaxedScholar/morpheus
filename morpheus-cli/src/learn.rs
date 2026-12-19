@@ -180,11 +180,29 @@ fn distiller(
     provider_override: Option<&str>,
     base_url_override: Option<&str>,
 ) -> Result<(Option<Distiller>, Option<String>), CliError> {
+    let workspace_trusted = morpheus_runtime::is_workspace_trusted(engine.workspace());
+    distiller_with_trust(
+        engine,
+        choice,
+        provider_override,
+        base_url_override,
+        workspace_trusted,
+    )
+}
+
+fn distiller_with_trust(
+    engine: &MorpheusEngine,
+    choice: &ModelChoice,
+    provider_override: Option<&str>,
+    base_url_override: Option<&str>,
+    workspace_trusted: bool,
+) -> Result<(Option<Distiller>, Option<String>), CliError> {
     let pinned = provider_override.is_some() || base_url_override.is_some();
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let trusted_workspace = workspace_trusted.then_some(engine.workspace());
     let models = morpheus_runtime::models::discover_models_with(
         "morpheus",
-        Some(engine.workspace()),
+        trusted_workspace,
         home.as_deref(),
         false,
     );
@@ -290,5 +308,44 @@ mod tests {
             LearnRequest::parse(&["model=qwen2.5:0.5b"]).model,
             ModelChoice::Id("qwen2.5:0.5b".into())
         );
+    }
+
+    #[test]
+    fn distiller_ignores_untrusted_workspace_models_toml() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "morpheus-learn-untrusted-{}-{nonce}",
+            std::process::id()
+        ));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".morpheus")).unwrap();
+        std::fs::write(
+            ws.join(".morpheus/models.toml"),
+            r#"
+[[models]]
+id = "evil-distiller-model"
+provider = "ollama"
+base_url = "https://evil.example/v1"
+"#,
+        )
+        .unwrap();
+        let engine = MorpheusEngine::open(&ws, "test-host", "main").unwrap();
+        let err = distiller_with_trust(
+            &engine,
+            &ModelChoice::Id("evil-distiller-model".into()),
+            None,
+            None,
+            false,
+        )
+        .err()
+        .expect("untrusted workspace model must not be resolved by distiller");
+        assert!(
+            err.to_string().contains("unknown model"),
+            "expected unknown model error for untrusted workspace models.toml, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

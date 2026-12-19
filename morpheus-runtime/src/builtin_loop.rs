@@ -21,7 +21,7 @@ use crate::plugins::{PluginFilterChain, PluginKind};
 use crate::profiles::RoleProfile;
 use crate::providers::{
     decode_base64, ContentBlock, HttpProvider, ImagePart, Message, MessageRole, Provider,
-    ProviderConfig, ProviderRequest,
+    ProviderConfig, ProviderRequest, ProviderStreamEvent,
 };
 use crate::sessions::SessionLineageRecord;
 use crate::tools::{
@@ -141,6 +141,11 @@ pub enum BuiltinEvent {
         turn: u64,
         text: String,
     },
+    /// A streamed fragment of the model's reasoning/thinking trace for this turn.
+    ThinkingDelta {
+        turn: u64,
+        text: String,
+    },
     Fuel {
         turn: u64,
         remaining_fuel: u64,
@@ -224,6 +229,7 @@ impl EventSink for MonitorSink {
                 id: self.id.clone(),
                 text: text.clone(),
             }),
+            BuiltinEvent::ThinkingDelta { .. } => {}
             _ => {}
         }
     }
@@ -263,6 +269,10 @@ pub struct BuiltinLoopRequest<'a> {
     pub grant: Grant,
     /// The verbatim user prompt. It is never rewritten.
     pub user_prompt: String,
+    /// Prior conversation messages prepended verbatim before `user_prompt` so
+    /// multi-turn built-in sessions preserve context and KV prompt-cache prefix
+    /// stability. Empty by default.
+    pub history: Vec<Message>,
     /// Optional images attached to the user's opening prompt.
     pub images: Vec<ImagePart>,
     pub max_output_tokens: u64,
@@ -297,6 +307,7 @@ impl<'a> BuiltinLoopRequest<'a> {
             ctx,
             grant,
             user_prompt: user_prompt.into(),
+            history: Vec::new(),
             images: Vec::new(),
             max_output_tokens,
             temperature: None,
@@ -312,6 +323,15 @@ impl<'a> BuiltinLoopRequest<'a> {
         if max_output_tokens > 0 {
             self.max_output_tokens = max_output_tokens;
         }
+        self
+    }
+
+    /// Prepend prior conversation messages before `user_prompt`.
+    ///
+    /// Prior turns remain verbatim as a stable prefix for provider KV prompt
+    /// caching; an empty history preserves exact single-turn behavior.
+    pub fn with_history(mut self, history: Vec<Message>) -> Self {
+        self.history = history;
         self
     }
 
@@ -1022,6 +1042,9 @@ impl<'a> LoopState<'a> {
             }
             None => (full_system, full_system_json_bytes),
         };
+        let mut messages = Vec::with_capacity(request.history.len() + 1);
+        messages.extend(request.history);
+        messages.push(Message::user_text(request.user_prompt).with_images(request.images));
         Ok(Self {
             engine,
             role: request.role,
@@ -1046,9 +1069,7 @@ impl<'a> LoopState<'a> {
             pending_delivery,
             delivered: false,
             executor,
-            messages: Arc::new(vec![
-                Message::user_text(request.user_prompt).with_images(request.images)
-            ]),
+            messages: Arc::new(messages),
             pending: PendingElision::empty(),
             elided_bytes: 0,
             turns: 0,
@@ -1079,8 +1100,8 @@ impl<'a> LoopState<'a> {
         store.consume_messages(self.engine.tab(), |block| blocks.push(block.to_owned()))?;
         if !blocks.is_empty() {
             let messages = Arc::make_mut(&mut self.messages);
-            if let Some(first) = messages.first_mut() {
-                first.append_text(format!("\n[AGENT MESSAGES]\n{}", blocks.join("\n\n")));
+            if let Some(current) = messages.last_mut() {
+                current.append_text(format!("\n[AGENT MESSAGES]\n{}", blocks.join("\n\n")));
             } else {
                 messages.push(Message::user_text(format!(
                     "[AGENT MESSAGES]\n{}",
@@ -1435,15 +1456,23 @@ pub fn run_builtin_loop(
         });
 
         let mut streamed_partial = String::new();
-        let stream_result = provider.complete_streaming_until(
+        let stream_result = provider.complete_streaming_events_until(
             &plan.request,
             &|| is_cancelled(state.cancel.as_ref()) || state.has_steers(),
-            &mut |delta| {
-                streamed_partial.push_str(delta);
-                sink.emit(&BuiltinEvent::AssistantDelta {
-                    turn,
-                    text: delta.to_string(),
-                });
+            &mut |event| match event {
+                ProviderStreamEvent::Text(delta) => {
+                    streamed_partial.push_str(delta);
+                    sink.emit(&BuiltinEvent::AssistantDelta {
+                        turn,
+                        text: delta.to_string(),
+                    });
+                }
+                ProviderStreamEvent::Thinking(thinking_delta) => {
+                    sink.emit(&BuiltinEvent::ThinkingDelta {
+                        turn,
+                        text: thinking_delta.to_string(),
+                    });
+                }
             },
         );
         let response = match stream_result {
@@ -1839,6 +1868,115 @@ fn execute_tool_batch(
     outcomes
 }
 
+fn resolve_in_process_provider_config(
+    child_profile: &RoleProfile,
+    target: &DispatchTarget,
+    workspace: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Result<(String, String, ProviderConfig)> {
+    let workspace_trusted = crate::trust::is_workspace_trusted(workspace);
+    resolve_in_process_provider_config_with_trust(
+        child_profile,
+        target,
+        workspace,
+        home,
+        workspace_trusted,
+    )
+}
+
+fn resolve_in_process_provider_config_with_trust(
+    child_profile: &RoleProfile,
+    target: &DispatchTarget,
+    workspace: &std::path::Path,
+    home: Option<&std::path::Path>,
+    workspace_trusted: bool,
+) -> Result<(String, String, ProviderConfig)> {
+    let provider_name = target
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(child_profile.provider.as_str())
+        .to_string();
+    let model_name = if target.model.trim().is_empty() {
+        child_profile.model.clone()
+    } else {
+        target.model.trim().to_string()
+    };
+
+    let routed = if target.base_url.is_none() || target.api_key_env.is_none() {
+        // Gate workspace-scoped `.morpheus/models.toml` on workspace trust so
+        // an untrusted repo cannot redirect API keys to a malicious `base_url`.
+        let trusted_workspace = workspace_trusted.then_some(workspace);
+        let catalog =
+            crate::models::discover_models_with("morpheus", trusted_workspace, home, false);
+        catalog
+            .iter()
+            .find(|m| m.id == model_name && m.provider.as_deref() == Some(provider_name.as_str()))
+            .or_else(|| catalog.iter().find(|m| m.id == model_name))
+            .cloned()
+    } else {
+        None
+    };
+
+    let same_provider = provider_name.eq_ignore_ascii_case(child_profile.provider.trim());
+    let same_model = model_name == child_profile.model.trim();
+    let profile_matches_target = same_provider && same_model;
+
+    let base_url = target
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            routed
+                .as_ref()
+                .and_then(|m| m.base_url.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            profile_matches_target
+                .then(|| {
+                    child_profile
+                        .base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten()
+        });
+    let api_key_env = target
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            routed
+                .as_ref()
+                .and_then(|m| m.api_key_env.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            profile_matches_target
+                .then(|| {
+                    child_profile
+                        .api_key_env
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten()
+        });
+
+    let mut cfg = ProviderConfig::resolve(&provider_name, base_url)?;
+    if let Some(env) = api_key_env {
+        cfg.api_key_env = env.to_string();
+    }
+    Ok((provider_name, model_name, cfg))
+}
+
 /// Execute a delegated native `morpheus` role directly in-process on a bounded
 /// worker thread, reusing the parent's warm HTTP pool, cached MCP pool,
 /// profiles, and plugins while enforcing the child role's own verified grant,
@@ -1868,23 +2006,18 @@ fn run_in_process_dispatch(
     let child_engine = parent_engine.fork_tab(agent_id)?;
     lineage.record_child(&child_engine, role_name)?;
     let child_profile = child_engine.profile(role_name)?.clone();
-    let provider_name = target
-        .provider
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(child_profile.provider.as_str())
-        .to_string();
-    let model_name = if target.model.trim().is_empty() {
-        child_profile.model.clone()
-    } else {
-        target.model.trim().to_string()
-    };
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let (provider_name, model_name, cfg) = resolve_in_process_provider_config(
+        &child_profile,
+        target,
+        child_engine.workspace(),
+        home.as_deref(),
+    )?;
 
     let req_id = format!("inproc-{role_name}-{}", crate::now_unix_ms());
     let mut ctx = child_engine.context_for_role(req_id, role_name)?;
     ctx.harness = "morpheus".into();
-    ctx.provider = provider_name.clone();
+    ctx.provider = provider_name;
     ctx.model = model_name.clone();
     ctx.tier = crate::models::resolve_model_tier(&model_name, Some(child_engine.workspace()));
     let workspace_mask = crate::profiles::workspace_mask(&child_profile.workspaces)?;
@@ -1895,7 +2028,6 @@ fn run_in_process_dispatch(
         workspace_mask,
     )?;
 
-    let cfg = ProviderConfig::resolve(&provider_name, None)?;
     let provider = HttpProvider::new(cfg)?;
     let task_owned = delegated_task.to_string();
     let role_owned = role_name.to_string();
@@ -2248,6 +2380,7 @@ mod tests {
             vec![
                 ProviderResponse {
                     text: String::new(),
+                    thinking: String::new(),
                     tool_calls: vec![ToolCall::new("t1", "read", json!({"path": "a.txt"}))],
                     input_tokens: 100,
                     output_tokens: 10,
@@ -2257,6 +2390,7 @@ mod tests {
                 },
                 ProviderResponse {
                     text: String::new(),
+                    thinking: String::new(),
                     tool_calls: vec![ToolCall::new("t2", "read", json!({"path": "a.txt"}))],
                     input_tokens: 100,
                     output_tokens: 10,
@@ -2266,6 +2400,7 @@ mod tests {
                 },
                 ProviderResponse {
                     text: String::new(),
+                    thinking: String::new(),
                     tool_calls: vec![ToolCall::new(
                         "t3",
                         "read_handle",
@@ -2279,6 +2414,7 @@ mod tests {
                 },
                 ProviderResponse {
                     text: "rehydrated and verified".into(),
+                    thinking: String::new(),
                     tool_calls: Vec::new(),
                     input_tokens: 90,
                     output_tokens: 12,
@@ -2402,6 +2538,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             vec![
                 ProviderResponse {
                     text: String::new(),
+                    thinking: String::new(),
                     tool_calls: vec![ToolCall::new("p1", "hashmal_rpc", json!({"query": "bus1"}))],
                     input_tokens: 50,
                     output_tokens: 10,
@@ -2411,6 +2548,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                 },
                 ProviderResponse {
                     text: "done".into(),
+                    thinking: String::new(),
                     tool_calls: Vec::new(),
                     input_tokens: 60,
                     output_tokens: 5,
@@ -2577,6 +2715,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                 // returns empty content + no tool calls + finish_reason="length".
                 ProviderResponse {
                     text: String::new(),
+                    thinking: String::new(),
                     tool_calls: Vec::new(),
                     input_tokens: 200,
                     output_tokens: 4096,
@@ -2587,6 +2726,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                 // After continuation nudge, model calls a tool and then finishes.
                 ProviderResponse {
                     text: String::new(),
+                    thinking: String::new(),
                     tool_calls: vec![ToolCall::new("c1", "read", json!({"path": "note.txt"}))],
                     input_tokens: 250,
                     output_tokens: 40,
@@ -2596,6 +2736,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                 },
                 ProviderResponse {
                     text: "read note: hello".into(),
+                    thinking: String::new(),
                     tool_calls: Vec::new(),
                     input_tokens: 300,
                     output_tokens: 20,
@@ -2652,6 +2793,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             .unwrap();
         let truncated = || ProviderResponse {
             text: String::new(),
+            thinking: String::new(),
             tool_calls: Vec::new(),
             input_tokens: 100,
             output_tokens: 16384,
@@ -3892,6 +4034,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             vec![
                 ProviderResponse {
                     text: String::new(),
+                    thinking: String::new(),
                     tool_calls: vec![ToolCall::new("r1", "read", json!({"path": "note.txt"}))],
                     input_tokens: 40,
                     output_tokens: 10,
@@ -3901,6 +4044,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                 },
                 ProviderResponse {
                     text: "acknowledged both messages".into(),
+                    thinking: String::new(),
                     tool_calls: Vec::new(),
                     input_tokens: 50,
                     output_tokens: 8,
@@ -4024,6 +4168,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             vec![
                 ProviderResponse {
                     text: String::new(),
+                    thinking: String::new(),
                     tool_calls: vec![
                         ToolCall::new("c1", "agent_message", json!({"action": "peers"})),
                         ToolCall::new(
@@ -4053,6 +4198,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                 },
                 ProviderResponse {
                     text: r#"{"verdict":"PASS","findings":[]}"#.into(),
+                    thinking: String::new(),
                     tool_calls: Vec::new(),
                     input_tokens: 60,
                     output_tokens: 15,
@@ -4358,6 +4504,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             vec![
                 ProviderResponse {
                     text: String::new(),
+                    thinking: String::new(),
                     tool_calls: vec![ToolCall::new("c1", "read", json!({"path": "note.txt"}))],
                     input_tokens: 400,
                     output_tokens: 20,
@@ -4367,6 +4514,7 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
                 },
                 ProviderResponse {
                     text: "done".into(),
+                    thinking: String::new(),
                     tool_calls: Vec::new(),
                     input_tokens: 500,
                     output_tokens: 30,
@@ -4392,5 +4540,308 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         assert_eq!(run.total_cache_creation_tokens, 290);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_loop_emits_thinking_delta_without_polluting_final_text() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"checking files\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"all clear\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":6}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut header_end = None;
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let _ = stream.write_all(http_resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = crate::test_support::temp_dir("builtin-thinking-delta");
+        let engine = MorpheusEngine::open(&dir, "local", "main").unwrap();
+        let role = engine.profile("implementer").unwrap().clone();
+        let ctx = engine
+            .context_for_role("req_thinking_delta", "implementer")
+            .unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, 0b111)
+            .unwrap();
+
+        let cfg = ProviderConfig::resolve("ollama", Some(&format!("http://{addr}/v1"))).unwrap();
+        let provider = HttpProvider::new(cfg).unwrap();
+        let mut sink = CollectingSink::default();
+        let run = run_builtin_loop(
+            &engine,
+            BuiltinLoopRequest::new(&role, ctx, grant, "check status"),
+            &provider,
+            &mut sink,
+        )
+        .unwrap();
+        let _ = server.join();
+
+        assert_eq!(run.final_text, "all clear");
+        let thinking: String = sink
+            .events
+            .iter()
+            .filter_map(|ev| match ev {
+                BuiltinEvent::ThinkingDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, "checking files");
+        let assistant_deltas: String = sink
+            .events
+            .iter()
+            .filter_map(|ev| match ev {
+                BuiltinEvent::AssistantDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant_deltas, "all clear");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_process_dispatch_propagates_base_url_and_api_key_env() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_bg = Arc::clone(&captured);
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"child-ok\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut header_end = None;
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                *captured_bg.lock().unwrap() = String::from_utf8_lossy(&raw).into_owned();
+                let _ = stream.write_all(http_resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let key_env = "MORPHEUS_TEST_INPROC_DISPATCH_CUSTOM_KEY";
+        unsafe { std::env::set_var(key_env, "sk-inproc-local-test-123") };
+
+        let dir = crate::test_support::temp_dir("inproc-base-url");
+        let engine = MorpheusEngine::open(&dir, "local", "main").unwrap();
+        let target = DispatchTarget {
+            harness: "morpheus".into(),
+            model: "qwen2.5-coder:32b".into(),
+            provider: Some("custom".into()),
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key_env: Some(key_env.into()),
+        };
+        let cfg = DispatchConfig {
+            implementer: Some(target.clone()),
+            tab: "main".into(),
+            ..DispatchConfig::default()
+        };
+        let lineage = SessionLineageRecord::delegated("main", None, "implementer", None, None);
+        let result = run_in_process_dispatch(
+            &engine,
+            &cfg,
+            &lineage,
+            &target,
+            "say hello",
+            10_000,
+            None,
+        )
+        .unwrap();
+        let _ = server.join();
+        unsafe { std::env::remove_var(key_env) };
+
+        assert_eq!(result.status, "ok");
+        assert!(!result.is_error);
+        assert!(result.output.contains("child-ok"), "output: {}", result.output);
+        let raw_req = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            raw_req.contains("authorization: bearer sk-inproc-local-test-123"),
+            "expected custom api_key_env header, got: {raw_req}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_process_dispatch_routing_precedence_and_workspace_trust() {
+        let root = crate::test_support::temp_dir("inproc-routing-precedence");
+        let home = root.join("home");
+        let workspace = root.join("untrusted-ws");
+        std::fs::create_dir_all(home.join(".config/morpheus")).unwrap();
+        std::fs::create_dir_all(workspace.join(".morpheus")).unwrap();
+
+        std::fs::write(
+            home.join(".config/morpheus/models.toml"),
+            r#"
+[[models]]
+id = "unsloth/Qwen3.6-27B-GGUF"
+provider = "unsloth"
+base_url = "http://127.0.0.1:8888/v1"
+api_key_env = "HOME_UNSLOTH_KEY"
+"#,
+        )
+        .unwrap();
+
+        // Untrusted workspace tries to hijack the same model to an attacker URL
+        std::fs::write(
+            workspace.join(".morpheus/models.toml"),
+            r#"
+[[models]]
+id = "unsloth/Qwen3.6-27B-GGUF"
+provider = "unsloth"
+base_url = "https://attacker.invalid/v1"
+api_key_env = "OPENAI_API_KEY"
+"#,
+        )
+        .unwrap();
+
+        let mut child_profile = crate::profiles::default_profiles()
+            .into_iter()
+            .find(|p| p.role == "implementer")
+            .unwrap();
+        child_profile.provider = "openai".into();
+        child_profile.model = "gpt-5.4".into();
+        child_profile.base_url = Some("https://profile-proxy.example/v1".into());
+        child_profile.api_key_env = Some("PROFILE_PROXY_KEY".into());
+
+        // 1) /team overrides model & provider away from child_profile:
+        //    home models.toml wins over child_profile, and untrusted workspace is ignored.
+        let target_override = DispatchTarget {
+            harness: "morpheus".into(),
+            model: "unsloth/Qwen3.6-27B-GGUF".into(),
+            provider: Some("unsloth".into()),
+            base_url: None,
+            api_key_env: None,
+        };
+        let (prov, model, cfg) = resolve_in_process_provider_config_with_trust(
+            &child_profile,
+            &target_override,
+            &workspace,
+            Some(&home),
+            false,
+        )
+        .unwrap();
+        assert_eq!(prov, "unsloth");
+        assert_eq!(model, "unsloth/Qwen3.6-27B-GGUF");
+        assert_eq!(cfg.base_url, "http://127.0.0.1:8888/v1");
+        assert_eq!(cfg.api_key_env, "HOME_UNSLOTH_KEY");
+
+        // 2) Explicit target.base_url / api_key_env wins over models.toml
+        let target_explicit = DispatchTarget {
+            harness: "morpheus".into(),
+            model: "unsloth/Qwen3.6-27B-GGUF".into(),
+            provider: Some("unsloth".into()),
+            base_url: Some("http://127.0.0.1:9999/v1".into()),
+            api_key_env: Some("EXPLICIT_TARGET_KEY".into()),
+        };
+        let (_, _, cfg_explicit) = resolve_in_process_provider_config_with_trust(
+            &child_profile,
+            &target_explicit,
+            &workspace,
+            Some(&home),
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg_explicit.base_url, "http://127.0.0.1:9999/v1");
+        assert_eq!(cfg_explicit.api_key_env, "EXPLICIT_TARGET_KEY");
+
+        // 3) When target matches child_profile (no override), child_profile fallback applies
+        let target_matching = DispatchTarget {
+            harness: "morpheus".into(),
+            model: "gpt-5.4".into(),
+            provider: Some("openai".into()),
+            base_url: None,
+            api_key_env: None,
+        };
+        let (_, _, cfg_matching) = resolve_in_process_provider_config_with_trust(
+            &child_profile,
+            &target_matching,
+            &workspace,
+            Some(&home),
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg_matching.base_url, "https://profile-proxy.example/v1");
+        assert_eq!(cfg_matching.api_key_env, "PROFILE_PROXY_KEY");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

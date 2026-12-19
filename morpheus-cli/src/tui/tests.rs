@@ -2156,6 +2156,8 @@ fn orchestrator_team_slots_and_delegation_state_update_cleanly() {
         model: "gemini-4-neon".into(),
         model_tier: "frontier".into(),
         provider: None,
+        base_url: None,
+        api_key_env: None,
     };
     team.set(TeamSlot::Supervisor, Some(sup));
     assert_eq!(team.configured_count(), 1);
@@ -2167,6 +2169,8 @@ fn orchestrator_team_slots_and_delegation_state_update_cleanly() {
         model: "gpt-5.4".into(),
         model_tier: "frontier".into(),
         provider: None,
+        base_url: None,
+        api_key_env: None,
     };
     team.set(TeamSlot::Implementer, Some(imp));
     assert_eq!(team.configured_count(), 2);
@@ -2191,6 +2195,8 @@ fn dispatch_config_prefers_team_bindings_and_falls_back_to_profiles() {
             model: "gpt-5.4".into(),
             model_tier: "frontier".into(),
             provider: Some("openai".into()),
+            base_url: None,
+            api_key_env: None,
         }),
         ..Default::default()
     };
@@ -2731,6 +2737,8 @@ fn orchestrator_role_integrates_team_strip_modal_shortcuts_and_role_cmd() {
         model: "deepseek-flash".into(),
         model_tier: "frontier".into(),
         provider: None,
+        base_url: None,
+        api_key_env: None,
     });
     state.handle_slash("role orchestrator");
     assert_eq!(state.role, "orchestrator");
@@ -6533,6 +6541,8 @@ fn inv_ua_6_apply_role_binding_updates_undelivered_handoff_target_model_on_same_
         model: "claude-opus-4-6".into(),
         model_tier: "frontier".into(),
         provider: None,
+        base_url: None,
+        api_key_env: None,
     };
     state.apply_role_binding(&binding);
     let updated = state.last_handoff.as_ref().expect("still queued");
@@ -8001,4 +8011,419 @@ fn fork_refuses_while_plan_thread_or_acp_resume_is_active() {
     )));
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tui_handles_builtin_thinking_delta_and_propagates_team_base_url() {
+    let dir = std::env::temp_dir().join(format!("morpheus-tui-thinking-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::ThinkingDelta {
+        turn: 1,
+        text: "analyzing module ".into(),
+    }))
+    .unwrap();
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::AssistantDelta {
+        turn: 1,
+        text: "done".into(),
+    }))
+    .unwrap();
+    assert!(state.poll_worker());
+    assert_eq!(state.live_thought, "analyzing module ");
+    assert_eq!(state.turn_thought, "analyzing module ");
+    assert_eq!(state.live_text, "done");
+
+    let binding = RoleBinding {
+        harness: "morpheus".into(),
+        model: "qwen2.5-coder:32b".into(),
+        model_tier: "frontier".into(),
+        provider: Some("ollama".into()),
+        base_url: Some("http://192.168.1.50:11434/v1".into()),
+        api_key_env: Some("LAN_OLLAMA_KEY".into()),
+    };
+    let member: morpheus_runtime::TeamMember = (&binding).into();
+    assert_eq!(
+        member.base_url.as_deref(),
+        Some("http://192.168.1.50:11434/v1")
+    );
+    assert_eq!(member.api_key_env.as_deref(), Some("LAN_OLLAMA_KEY"));
+    let roundtrip: RoleBinding = (&member).into();
+    assert_eq!(roundtrip.base_url, binding.base_url);
+    assert_eq!(roundtrip.api_key_env, binding.api_key_env);
+
+    let team = OrchestratorTeam {
+        implementer: Some(binding.clone()),
+        ..OrchestratorTeam::default()
+    };
+    let cfg = dispatch_config_for_team(
+        &team,
+        &morpheus_runtime::profiles::default_profiles(),
+        "main",
+        PermissionPosture::Ask,
+        &dir,
+        None,
+    );
+    let imp = cfg.implementer.expect("implementer target");
+    assert_eq!(
+        imp.base_url.as_deref(),
+        Some("http://192.168.1.50:11434/v1")
+    );
+    assert_eq!(imp.api_key_env.as_deref(), Some("LAN_OLLAMA_KEY"));
+
+    state.apply_role_binding(&binding);
+    assert_eq!(
+        state.base_url.as_deref(),
+        Some("http://192.168.1.50:11434/v1")
+    );
+    assert_eq!(state.api_key_env.as_deref(), Some("LAN_OLLAMA_KEY"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compatible_model_choice_reconciles_unavailable_cloud_placeholder_to_live_local_model() {
+    let unavailable_cloud = model_choice("morpheus", "qwen3.5:cloud", Some("ollama"), false);
+    let mut live_unsloth = model_choice(
+        "morpheus",
+        "unsloth/Qwen3.6-27B-GGUF",
+        Some("unsloth · local"),
+        true,
+    );
+    live_unsloth.provider = Some("unsloth".into());
+    live_unsloth.base_url = Some("http://localhost:8888/v1".into());
+    let choices = vec![live_unsloth.clone(), unavailable_cloud.clone()];
+
+    // Unavailable `qwen3.5:cloud` must reconcile to the available Unsloth Studio model.
+    let picked = compatible_model_choice(&choices, "qwen3.5:cloud")
+        .expect("unavailable cloud placeholder should reconcile to available local model");
+    assert_eq!(picked.model_id, "unsloth/Qwen3.6-27B-GGUF");
+    assert_eq!(picked.provider.as_deref(), Some("unsloth"));
+    assert_eq!(
+        picked.base_url.as_deref(),
+        Some("http://localhost:8888/v1")
+    );
+
+    // If every listed model is unavailable, keep the current listed model rather than churning.
+    let all_unavailable = vec![
+        model_choice("morpheus", "deepseek-v4.1-pro", Some("deepseek"), false),
+        unavailable_cloud,
+    ];
+    assert!(compatible_model_choice(&all_unavailable, "qwen3.5:cloud").is_none());
+}
+
+#[test]
+fn resolve_worker_provider_config_precedence_does_not_leak_profile_on_override() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "morpheus-tui-worker-precedence-{}-{nonce}",
+        std::process::id()
+    ));
+    let home = root.join("home");
+    std::fs::create_dir_all(home.join(".config/morpheus")).unwrap();
+    std::fs::write(
+        home.join(".config/morpheus/models.toml"),
+        r#"
+[[models]]
+id = "deepseek-v4.1-pro"
+provider = "deepseek"
+base_url = "https://models-toml.example/v1"
+api_key_env = "MODELS_TOML_KEY"
+"#,
+    )
+    .unwrap();
+
+    let mut profile = morpheus_runtime::profiles::default_profiles()
+        .into_iter()
+        .find(|p| p.role == "implementer")
+        .unwrap();
+    profile.provider = "deepseek".into();
+    profile.model = "deepseek-v4.1-pro".into();
+    profile.base_url = Some("https://profile-proxy.example/v1".into());
+    profile.api_key_env = Some("PROFILE_PROXY_KEY".into());
+
+    // 1) Selecting a live-discovered local model in TUI `/model` must never inherit
+    // `profile.base_url` or `profile.api_key_env` from a different RoleProfile.
+    let cfg_local = resolve_worker_provider_config(
+        &profile,
+        "unsloth",
+        "unsloth/Qwen3.6-27B-GGUF",
+        None,
+        None,
+        None,
+        Some(&home),
+    )
+    .unwrap();
+    assert_ne!(cfg_local.base_url, "https://profile-proxy.example/v1");
+    assert_ne!(cfg_local.api_key_env, "PROFILE_PROXY_KEY");
+
+    // 2) models.toml beats profile when (provider, model) matches.
+    let cfg_routed = resolve_worker_provider_config(
+        &profile,
+        "deepseek",
+        "deepseek-v4.1-pro",
+        None,
+        None,
+        None,
+        Some(&home),
+    )
+    .unwrap();
+    assert_eq!(cfg_routed.base_url, "https://models-toml.example/v1");
+    assert_eq!(cfg_routed.api_key_env, "MODELS_TOML_KEY");
+
+    // 3) Explicit TUI active choice beats models.toml and profile.
+    let cfg_explicit = resolve_worker_provider_config(
+        &profile,
+        "deepseek",
+        "deepseek-v4.1-pro",
+        Some("https://explicit-tui.example/v1"),
+        Some("EXPLICIT_TUI_KEY"),
+        None,
+        Some(&home),
+    )
+    .unwrap();
+    assert_eq!(cfg_explicit.base_url, "https://explicit-tui.example/v1");
+    assert_eq!(cfg_explicit.api_key_env, "EXPLICIT_TUI_KEY");
+
+    // 4) Without models.toml, matching (provider, model) still uses profile.
+    let empty_home = root.join("empty-home");
+    std::fs::create_dir_all(&empty_home).unwrap();
+    let cfg_profile = resolve_worker_provider_config(
+        &profile,
+        "deepseek",
+        "deepseek-v4.1-pro",
+        None,
+        None,
+        None,
+        Some(&empty_home),
+    )
+    .unwrap();
+    assert_eq!(cfg_profile.base_url, "https://profile-proxy.example/v1");
+    assert_eq!(cfg_profile.api_key_env, "PROFILE_PROXY_KEY");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn harness_swap_clears_stale_base_url_and_api_key_env() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "morpheus-tui-swap-stale-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.base_url = Some("http://stale-proxy:9999/v1".into());
+    state.api_key_env = Some("STALE_KEY".into());
+
+    state.handle_slash("swap morpheus");
+    assert_eq!(state.harness, "morpheus");
+    assert_ne!(
+        state.base_url.as_deref(),
+        Some("http://stale-proxy:9999/v1"),
+        "/swap must not leave stale base_url behind"
+    );
+    assert_ne!(
+        state.api_key_env.as_deref(),
+        Some("STALE_KEY"),
+        "/swap must not leave stale api_key_env behind"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn builtin_multiturn_thinking_tool_call_turn_started_advances_live_steps() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "morpheus-tui-multiturn-thought-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.worker_rx = Some(rx);
+
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::ThinkingDelta {
+        turn: 1,
+        text: "first thought".into(),
+    }))
+    .unwrap();
+    assert!(state.poll_worker());
+    assert_eq!(state.live_steps, 1);
+    assert!(state.live_phase_thought);
+
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::ToolCall {
+        turn: 1,
+        call_id: "call-1".into(),
+        tool: "read_file".into(),
+        arguments: serde_json::json!({"path": "Cargo.toml"}),
+    }))
+    .unwrap();
+    assert!(state.poll_worker());
+    assert!(
+        !state.live_phase_thought,
+        "BuiltinEvent::ToolCall must reset live_phase_thought"
+    );
+
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::ToolResult {
+        turn: 1,
+        call_id: "call-1".into(),
+        tool: "read_file".into(),
+        is_error: false,
+        elided: None,
+        bytes: 12,
+        preview: "ok".into(),
+    }))
+    .unwrap();
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::TurnStarted {
+        turn: 2,
+        remaining_fuel: 95,
+    }))
+    .unwrap();
+    assert!(state.poll_worker());
+    assert!(
+        !state.live_phase_thought,
+        "BuiltinEvent::TurnStarted must reset live_phase_thought"
+    );
+
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::ThinkingDelta {
+        turn: 2,
+        text: "second thought".into(),
+    }))
+    .unwrap();
+    assert!(state.poll_worker());
+    assert_eq!(
+        state.live_steps, 2,
+        "second turn thinking after ToolCall/TurnStarted must advance live_steps"
+    );
+    assert_eq!(state.live_thought, "second thought");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emblem_intro_settles_to_static_pose_after_intro_duration() {
+    // IntroThenStatic animates briefly during launch, then stops ticking so
+    // the idle welcome screen drops to ~0.0% CPU.
+    assert!(should_animate_emblem(
+        Duration::from_millis(500),
+        true,
+        false,
+        EmblemAnimMode::IntroThenStatic,
+    ));
+    assert!(!should_animate_emblem(
+        EMBLEM_INTRO_DURATION,
+        true,
+        false,
+        EmblemAnimMode::IntroThenStatic,
+    ));
+    assert!(!should_animate_emblem(
+        Duration::from_secs(60),
+        true,
+        false,
+        EmblemAnimMode::IntroThenStatic,
+    ));
+    // Off-screen emblem never animates when voice is inactive.
+    assert!(!should_animate_emblem(
+        Duration::from_millis(100),
+        false,
+        false,
+        EmblemAnimMode::IntroThenStatic,
+    ));
+    // Voice overlay always animates reactively; Static mode never animates
+    // when idle; Continuous mode stays opt-in.
+    assert!(should_animate_emblem(
+        Duration::from_secs(60),
+        false,
+        true,
+        EmblemAnimMode::Static,
+    ));
+    assert!(!should_animate_emblem(
+        Duration::from_millis(100),
+        true,
+        false,
+        EmblemAnimMode::Static,
+    ));
+    assert!(should_animate_emblem(
+        Duration::from_secs(60),
+        true,
+        false,
+        EmblemAnimMode::Continuous,
+    ));
+    // Settled pose clamps cleanly so later typing/resizes do not jump angles.
+    assert_eq!(
+        emblem_pose_secs(Duration::from_secs(120), EmblemAnimMode::IntroThenStatic),
+        EMBLEM_INTRO_DURATION.as_secs_f64()
+    );
+}
+
+#[test]
+fn builtin_conversation_history_extracts_alternating_completed_turns() {
+    let entries = vec![
+        EntryKind::User {
+            text: "turn 1 display".into(),
+            expanded: Some("turn 1 expanded payload".into()),
+        },
+        EntryKind::Assistant {
+            harness: "morpheus".into(),
+            text: "answer 1".into(),
+            tools: Vec::new(),
+            footer: String::new(),
+            thought: None,
+        },
+        EntryKind::User {
+            text: "errored turn".into(),
+            expanded: None,
+        },
+        EntryKind::System {
+            title: "error".into(),
+            body: "transient error".into(),
+            tone: SystemTone::Error,
+        },
+        EntryKind::User {
+            text: "turn 2".into(),
+            expanded: None,
+        },
+        EntryKind::Assistant {
+            harness: "morpheus".into(),
+            text: "answer 2".into(),
+            tools: Vec::new(),
+            footer: String::new(),
+            thought: None,
+        },
+        // Unpaired trailing user prompt (e.g., cancelled turn) must not break
+        // user/assistant alternation before the new prompt.
+        EntryKind::User {
+            text: "cancelled turn".into(),
+            expanded: None,
+        },
+    ];
+    let history = builtin_conversation_history(&entries);
+    assert_eq!(history.len(), 4, "expected 2 completed (user, assistant) pairs");
+    assert_eq!(history[0], Message::user_text("turn 1 expanded payload"));
+    assert_eq!(history[1], Message::assistant_text("answer 1"));
+    assert_eq!(history[2], Message::user_text("turn 2"));
+    assert_eq!(history[3], Message::assistant_text("answer 2"));
+}
+
+#[test]
+fn missing_harness_binary_preflight_is_plain_english_without_third_party_setup() {
+    let msg = missing_harness_binary_message("reasonix", "reasonix");
+    assert!(msg.contains("not installed on PATH"), "{msg}");
+    assert!(msg.contains("Ctrl+P"), "{msg}");
+    assert!(msg.contains("/auth"), "{msg}");
+    assert!(!msg.contains("reasonix setup"), "{msg}");
+    assert!(!program_on_path("morpheus-definitely-nonexistent-binary-xyz"));
 }

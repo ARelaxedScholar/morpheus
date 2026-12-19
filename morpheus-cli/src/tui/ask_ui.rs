@@ -2061,6 +2061,8 @@ pub(super) fn build_read_only_ask_profile(
         harness: "morpheus".to_string(),
         adapter_tier: ProfileAdapterTier::WireOverlay,
         provider: provider.to_string(),
+        base_url: None,
+        api_key_env: None,
         model: model.to_string(),
         model_tier: match model_tier {
             ModelTier::Lower => ProfileModelTier::Lower,

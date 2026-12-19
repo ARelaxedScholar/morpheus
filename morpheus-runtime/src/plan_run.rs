@@ -48,6 +48,10 @@ pub struct PlanRunTarget {
     pub model: String,
     #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
 }
 
 impl From<&DispatchTarget> for PlanRunTarget {
@@ -56,6 +60,8 @@ impl From<&DispatchTarget> for PlanRunTarget {
             harness: target.harness.clone(),
             model: target.model.clone(),
             provider: target.provider.clone(),
+            base_url: target.base_url.clone(),
+            api_key_env: target.api_key_env.clone(),
         }
     }
 }
@@ -66,6 +72,8 @@ impl From<&PlanRunTarget> for DispatchTarget {
             harness: target.harness.clone(),
             model: target.model.clone(),
             provider: target.provider.clone(),
+            base_url: target.base_url.clone(),
+            api_key_env: target.api_key_env.clone(),
         }
     }
 }
@@ -1031,6 +1039,8 @@ mod tests {
             harness: "reasonix".into(),
             model: "fixture".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         };
         let config = DispatchConfig {
             implementer: Some(target.clone()),

@@ -12,10 +12,37 @@ use support::TestWorkspace;
 
 const START: Duration = Duration::from_secs(25);
 
+fn set_toml_string(toml: &str, key: &str, value: &str) -> String {
+    let prefix = format!("{key} = ");
+    let mut replaced = false;
+    let mut out: Vec<String> = toml
+        .lines()
+        .map(|line| {
+            if !replaced && line.trim_start().starts_with(&prefix) {
+                replaced = true;
+                format!("{key} = \"{value}\"")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !replaced {
+        out.push(format!("{key} = \"{value}\""));
+    }
+    out.join("\n") + "\n"
+}
+
 #[test]
 fn the_model_picker_changes_the_model_and_tab_cycles_the_harness() {
     let ws = TestWorkspace::new("tui-switch");
     ws.init();
+    // Ensure the implementer profile explicitly declares an external harness
+    // distinct from `morpheus`, so the Tab-cycle assertion holds deterministically
+    // regardless of which CLIs happen to be installed on the test host's PATH.
+    let implementer = ws.read(".morpheus/profiles/implementer.toml");
+    let implementer = set_toml_string(&implementer, "harness", "claude");
+    let implementer = set_toml_string(&implementer, "adapter_tier", "native_cli");
+    ws.write(".morpheus/profiles/implementer.toml", &implementer);
     let added = ws.run(&[
         "models",
         "add",
@@ -71,12 +98,12 @@ fn the_model_picker_changes_the_model_and_tab_cycles_the_harness() {
     );
 
     // Harness switch: free -> orchestrator -> implementer. The implementer
-    // profile declares reasonix, so the harness line must change.
+    // profile declares claude, so the harness line must change.
     tui.write_bytes(b"\t").expect("tab");
     tui.wait_for_text("orchestrator", Duration::from_secs(10));
     tui.write_bytes(b"\t").expect("tab");
     tui.wait_for_text("implementer", Duration::from_secs(10));
-    let switched = tui.wait_for("reasonix", Duration::from_secs(10));
+    let switched = tui.wait_for("claude", Duration::from_secs(10));
     assert!(
         switched.is_some(),
         "the harness line never changed to the role's harness\n{}",

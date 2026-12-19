@@ -572,7 +572,7 @@ impl From<BudgetMeterArg> for BudgetMeterMode {
 #[derive(Debug, clap::Args)]
 pub struct RunArgs {
     /// Role profile to narrow from.
-    #[arg(long, value_name = "ROLE")]
+    #[arg(long, default_value = "free", value_name = "ROLE")]
     pub role: String,
 
     /// Override the profile's harness. `morpheus` (alias `builtin`) runs the
@@ -587,6 +587,10 @@ pub struct RunArgs {
     /// Override the provider base URL (custom or proxied routes).
     #[arg(long = "base-url", value_name = "URL")]
     pub base_url: Option<String>,
+
+    /// Override the environment variable holding the provider API key.
+    #[arg(long = "api-key-env", value_name = "ENV")]
+    pub api_key_env: Option<String>,
 
     /// Override the profile's model.
     #[arg(long, value_name = "NAME")]

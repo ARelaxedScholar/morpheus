@@ -315,7 +315,9 @@ pub(crate) fn run_acp_prompt_streaming(
             },
         }),
     )?;
-    wire.expect_response(init_id, "initialize")?;
+    let init_response = wire.expect_response(init_id, "initialize")?;
+    let mcp_caps = extract_mcp_capabilities(&init_response);
+    let mcp_servers = discover_acp_mcp_servers(cwd, mcp_caps);
 
     let abs_cwd = absolute(cwd)?;
     let new_id = next_id;
@@ -329,7 +331,7 @@ pub(crate) fn run_acp_prompt_streaming(
             "method": "session/new",
             "params": {
                 "cwd": abs_cwd,
-                "mcpServers": [],
+                "mcpServers": mcp_servers,
             },
         }),
     )?;
@@ -547,6 +549,7 @@ pub struct AcpSession {
     permission_requests: usize,
     supports_images: bool,
     supports_load_session: bool,
+    mcp_capabilities: AcpMcpCapabilities,
 }
 
 impl AcpSession {
@@ -613,6 +616,7 @@ impl AcpSession {
             permission_requests: 0,
             supports_images: false,
             supports_load_session: false,
+            mcp_capabilities: AcpMcpCapabilities::default(),
         };
 
         session.send_or_eof(
@@ -635,11 +639,13 @@ impl AcpSession {
         let init_response = session.expect_response(INITIALIZE_ID, "initialize")?;
         session.supports_images = extract_supports_images(&init_response);
         session.supports_load_session = extract_supports_load_session(&init_response);
+        session.mcp_capabilities = extract_mcp_capabilities(&init_response);
         Ok(session)
     }
 
     fn new_session(&mut self, cwd: &Path) -> Result<()> {
         let abs_cwd = absolute(cwd)?;
+        let mcp_servers = discover_acp_mcp_servers(cwd, self.mcp_capabilities);
         let id = self.next_id;
         self.next_id += 1;
         self.send_or_eof(
@@ -651,7 +657,7 @@ impl AcpSession {
                 "method": "session/new",
                 "params": {
                     "cwd": abs_cwd,
-                    "mcpServers": [],
+                    "mcpServers": mcp_servers,
                 },
             }),
         )?;
@@ -731,6 +737,7 @@ impl AcpSession {
             return Ok(false);
         }
         let abs_cwd = absolute(cwd)?;
+        let mcp_servers = discover_acp_mcp_servers(cwd, self.mcp_capabilities);
         let id = self.next_id;
         self.next_id += 1;
         self.send_or_eof(
@@ -743,7 +750,7 @@ impl AcpSession {
                 "params": {
                     "sessionId": session_id,
                     "cwd": abs_cwd,
-                    "mcpServers": [],
+                    "mcpServers": mcp_servers,
                 },
             }),
         )?;
@@ -1591,6 +1598,131 @@ fn extract_supports_load_session(response: &Value) -> bool {
     caps.and_then(|c| c.get("loadSession").or_else(|| c.get("load_session")))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AcpMcpCapabilities {
+    http: Option<bool>,
+    sse: Option<bool>,
+}
+
+impl AcpMcpCapabilities {
+    fn allows_transport(self, transport: crate::mcp::McpTransport) -> bool {
+        match transport {
+            crate::mcp::McpTransport::Stdio => true,
+            crate::mcp::McpTransport::Http => self.http.unwrap_or(true),
+            crate::mcp::McpTransport::Sse => self.sse.unwrap_or(true),
+        }
+    }
+}
+
+fn extract_mcp_capabilities(response: &Value) -> AcpMcpCapabilities {
+    let Some(result) = response.get("result") else {
+        return AcpMcpCapabilities::default();
+    };
+    let caps = result
+        .get("agentCapabilities")
+        .or_else(|| result.get("agent_capabilities"));
+    let Some(mcp_caps) = caps.and_then(|c| {
+        c.get("mcpCapabilities")
+            .or_else(|| c.get("mcp_capabilities"))
+    }) else {
+        return AcpMcpCapabilities::default();
+    };
+    AcpMcpCapabilities {
+        http: Some(
+            mcp_caps
+                .get("http")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ),
+        sse: Some(
+            mcp_caps
+                .get("sse")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ),
+    }
+}
+
+/// Convert one enabled, reachable [`crate::mcp::McpServer`] into the ACP v1
+/// `McpServer` JSON object expected by `session/new` and `session/load`.
+///
+/// Per the ACP specification:
+/// - Stdio servers serialize as `{name, command, args, env: [{name, value}]}`.
+/// - HTTP servers serialize as `{type: "http", name, url, headers: [{name, value}]}`.
+/// - SSE servers serialize as `{type: "sse", name, url, headers: [{name, value}]}`.
+pub fn acp_mcp_server_to_json(server: &crate::mcp::McpServer) -> Option<Value> {
+    if !server.enabled || !server.is_reachable_definition() {
+        return None;
+    }
+    let name = server.name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    match server.effective_transport() {
+        crate::mcp::McpTransport::Stdio => {
+            let command = server.command.as_deref()?.trim();
+            if command.is_empty() {
+                return None;
+            }
+            let env: Vec<Value> = server
+                .env
+                .iter()
+                .map(|(k, v)| json!({"name": k, "value": v}))
+                .collect();
+            Some(json!({
+                "name": name,
+                "command": command,
+                "args": server.args,
+                "env": env,
+            }))
+        }
+        transport @ (crate::mcp::McpTransport::Http | crate::mcp::McpTransport::Sse) => {
+            let url = server.url.as_deref()?.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let headers: Vec<Value> = server
+                .headers
+                .iter()
+                .map(|(k, v)| json!({"name": k, "value": v}))
+                .collect();
+            let kind = match transport {
+                crate::mcp::McpTransport::Http => "http",
+                crate::mcp::McpTransport::Sse => "sse",
+                crate::mcp::McpTransport::Stdio => unreachable!(),
+            };
+            Some(json!({
+                "type": kind,
+                "name": name,
+                "url": url,
+                "headers": headers,
+            }))
+        }
+    }
+}
+
+/// Convert every enabled, reachable server in `registry` into ACP `mcpServers`
+/// entries.
+pub fn acp_mcp_servers_from_registry(registry: &crate::mcp::McpRegistry) -> Vec<Value> {
+    acp_mcp_servers_from_registry_with_caps(registry, AcpMcpCapabilities::default())
+}
+
+fn acp_mcp_servers_from_registry_with_caps(
+    registry: &crate::mcp::McpRegistry,
+    caps: AcpMcpCapabilities,
+) -> Vec<Value> {
+    registry
+        .enabled()
+        .filter(|server| caps.allows_transport(server.effective_transport()))
+        .filter_map(acp_mcp_server_to_json)
+        .collect()
+}
+
+fn discover_acp_mcp_servers(cwd: &Path, caps: AcpMcpCapabilities) -> Vec<Value> {
+    let registry = crate::mcp::McpRegistry::discover_for(Some(cwd));
+    acp_mcp_servers_from_registry_with_caps(&registry, caps)
 }
 
 fn build_acp_prompt_blocks(prompt: &str, images: &[ImagePart]) -> Vec<Value> {
@@ -4305,6 +4437,334 @@ for raw in sys.stdin:
                 started.elapsed() < Duration::from_secs(3),
                 "cancelling stalled set_model took too long: {:?}",
                 started.elapsed()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_mcp_servers_serialization_handles_stdio_http_sse_and_capabilities() {
+        use crate::mcp::{McpRegistry, McpServer, McpTransport};
+        use std::collections::BTreeMap;
+
+        let mut env = BTreeMap::new();
+        env.insert("API_KEY".into(), "secret".into());
+        let stdio = McpServer {
+            name: "alpha-stdio".into(),
+            transport: Some(McpTransport::Stdio),
+            command: Some("/usr/bin/alpha-mcp".into()),
+            args: vec!["--port".into(), "0".into()],
+            env,
+            cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
+            enabled: true,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+            source: "morpheus".into(),
+            sources: vec!["morpheus".into()],
+            source_path: std::path::PathBuf::new(),
+        };
+
+        let mut http_headers = BTreeMap::new();
+        http_headers.insert("Authorization".into(), "Bearer tok".into());
+        let http = McpServer {
+            name: "beta-http".into(),
+            transport: Some(McpTransport::Http),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: Some("https://mcp.example.com/v1".into()),
+            headers: http_headers,
+            enabled: true,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+            source: "morpheus".into(),
+            sources: vec!["morpheus".into()],
+            source_path: std::path::PathBuf::new(),
+        };
+
+        let mut sse_headers = BTreeMap::new();
+        sse_headers.insert("X-Token".into(), "abc".into());
+        let sse = McpServer {
+            name: "gamma-sse".into(),
+            transport: Some(McpTransport::Sse),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: Some("https://mcp.example.com/sse".into()),
+            headers: sse_headers,
+            enabled: true,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+            source: "morpheus".into(),
+            sources: vec!["morpheus".into()],
+            source_path: std::path::PathBuf::new(),
+        };
+
+        let mut disabled = stdio.clone();
+        disabled.name = "delta-disabled".into();
+        disabled.enabled = false;
+
+        let unreachable = McpServer {
+            name: "epsilon-empty".into(),
+            transport: Some(McpTransport::Stdio),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
+            enabled: true,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+            source: "morpheus".into(),
+            sources: vec!["morpheus".into()],
+            source_path: std::path::PathBuf::new(),
+        };
+
+        let registry = McpRegistry::from_servers(vec![stdio, http, sse, disabled, unreachable]);
+        let entries = acp_mcp_servers_from_registry(&registry);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0],
+            json!({
+                "name": "alpha-stdio",
+                "command": "/usr/bin/alpha-mcp",
+                "args": ["--port", "0"],
+                "env": [{"name": "API_KEY", "value": "secret"}],
+            })
+        );
+        assert_eq!(
+            entries[1],
+            json!({
+                "type": "http",
+                "name": "beta-http",
+                "url": "https://mcp.example.com/v1",
+                "headers": [{"name": "Authorization", "value": "Bearer tok"}],
+            })
+        );
+        assert_eq!(
+            entries[2],
+            json!({
+                "type": "sse",
+                "name": "gamma-sse",
+                "url": "https://mcp.example.com/sse",
+                "headers": [{"name": "X-Token", "value": "abc"}],
+            })
+        );
+
+        // When the agent explicitly declares `mcpCapabilities: {http: true, sse: false}`,
+        // SSE servers are filtered out while stdio and HTTP remain.
+        let caps = extract_mcp_capabilities(&json!({
+            "result": {
+                "agentCapabilities": {
+                    "mcpCapabilities": {"http": true, "sse": false}
+                }
+            }
+        }));
+        let filtered = acp_mcp_servers_from_registry_with_caps(&registry, caps);
+        let names: Vec<&str> = filtered
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["alpha-stdio", "beta-http"]);
+    }
+
+    #[test]
+    fn acp_session_new_and_load_pass_trusted_workspace_mcp_servers_and_skip_untrusted() {
+        let dir = crate::test_support::temp_dir("acp-mcp-passthrough");
+        let log_path = dir.join("captured_requests.jsonl");
+        let script = dir.join("capture_acp.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, sys
+
+log_path = {log:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(log_path, "a") as fh:
+        fh.write(json.dumps(msg) + "\n")
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{
+                    "loadSession": True,
+                    "mcpCapabilities": {{"http": True, "sse": True}}
+                }}
+            }}
+        }}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "ses_mcp"}}}}), flush=True)
+    elif method == "session/load":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": msg["params"]["sessionId"]}}}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"text": "ok"}}}}), flush=True)
+"#,
+                log = log_path.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        // Write workspace `.morpheus/mcp.toml` with one enabled stdio server,
+        // one enabled HTTP server, and one disabled server.
+        let mcp_dir = dir.join(".morpheus");
+        std::fs::create_dir_all(&mcp_dir).unwrap();
+        std::fs::write(
+            mcp_dir.join("mcp.toml"),
+            r#"
+[[servers]]
+name = "ws-stdio-probe"
+command = "node"
+args = ["server.js"]
+enabled = true
+
+[servers.env]
+MODE = "test"
+
+[[servers]]
+name = "ws-http-probe"
+transport = "http"
+url = "https://example.invalid/mcp"
+enabled = true
+
+[servers.headers]
+X-Workspace = "trusted"
+
+[[servers]]
+name = "ws-disabled-probe"
+command = "node"
+args = ["off.js"]
+enabled = false
+"#,
+        )
+        .unwrap();
+
+        // 1) Untrusted workspace: workspace MCP servers MUST NOT be discovered
+        //    or serialized into `mcpServers` (using an isolated empty home so
+        //    the host's `~/.config/morpheus/trusted-workspaces.toml` cannot
+        //    mask the trust boundary).
+        let empty_home = dir.join("empty-home");
+        std::fs::create_dir_all(&empty_home).unwrap();
+        let untrusted_reg =
+            crate::mcp::McpRegistry::discover(Some(&dir), Some(&empty_home), false);
+        let untrusted_entries = acp_mcp_servers_from_registry(&untrusted_reg);
+        assert!(
+            untrusted_entries.is_empty(),
+            "untrusted workspace with empty home must yield empty mcpServers: {untrusted_entries:?}"
+        );
+
+        let trusted_reg = crate::mcp::McpRegistry::discover(Some(&dir), Some(&empty_home), true);
+        let trusted_entries = acp_mcp_servers_from_registry(&trusted_reg);
+        assert_eq!(trusted_entries.len(), 2);
+        assert!(trusted_entries.contains(&json!({
+            "name": "ws-stdio-probe",
+            "command": "node",
+            "args": ["server.js"],
+            "env": [{"name": "MODE", "value": "test"}],
+        })));
+        assert!(trusted_entries.contains(&json!({
+            "type": "http",
+            "name": "ws-http-probe",
+            "url": "https://example.invalid/mcp",
+            "headers": [{"name": "X-Workspace", "value": "trusted"}],
+        })));
+
+        // 2) Trusted workspace end-to-end wire check: enabled workspace MCP
+        //    servers MUST be forwarded in `run_acp_prompt_streaming`
+        //    (`session/new`), `AcpSession::spawn` (`session/new`), and
+        //    `AcpSession::load_session` (`session/load`), while disabled
+        //    servers stay out.
+        crate::trust::trust_workspace_for_test(&dir);
+        let args = [script.to_string_lossy().into_owned()];
+        let _ = run_acp_prompt_streaming(
+            "python3",
+            &args,
+            &dir,
+            "ping",
+            "req_trusted_oneshot",
+            metrics(),
+            PermissionPosture::Ask,
+            &[],
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let oneshot_lines: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let oneshot_new = oneshot_lines
+            .iter()
+            .find(|v| v["method"] == "session/new")
+            .unwrap();
+        let oneshot_servers = oneshot_new["params"]["mcpServers"].as_array().unwrap();
+        assert!(
+            oneshot_servers.contains(&json!({
+                "name": "ws-stdio-probe",
+                "command": "node",
+                "args": ["server.js"],
+                "env": [{"name": "MODE", "value": "test"}],
+            })),
+            "one-shot session/new missing ws-stdio-probe: {oneshot_servers:?}"
+        );
+        assert!(
+            !oneshot_servers
+                .iter()
+                .any(|s| s["name"] == "ws-disabled-probe"),
+            "one-shot session/new must not include disabled servers: {oneshot_servers:?}"
+        );
+
+        std::fs::write(&log_path, "").unwrap();
+        let mut session = AcpSession::spawn("python3", &args, &dir).unwrap();
+        assert!(session.load_session("ses_reloaded", &dir).unwrap());
+        drop(session);
+
+        let trusted_lines: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        for method in ["session/new", "session/load"] {
+            let req = trusted_lines
+                .iter()
+                .find(|v| v["method"] == method)
+                .unwrap_or_else(|| panic!("missing {method} request"));
+            let servers = req["params"]["mcpServers"].as_array().unwrap();
+            assert!(
+                servers.contains(&json!({
+                    "name": "ws-stdio-probe",
+                    "command": "node",
+                    "args": ["server.js"],
+                    "env": [{"name": "MODE", "value": "test"}],
+                })),
+                "{method} missing ws-stdio-probe: {servers:?}"
+            );
+            assert!(
+                servers.contains(&json!({
+                    "type": "http",
+                    "name": "ws-http-probe",
+                    "url": "https://example.invalid/mcp",
+                    "headers": [{"name": "X-Workspace", "value": "trusted"}],
+                })),
+                "{method} missing ws-http-probe: {servers:?}"
+            );
+            assert!(
+                !servers.iter().any(|s| s["name"] == "ws-disabled-probe"),
+                "{method} must not include disabled MCP servers: {servers:?}"
             );
         }
 

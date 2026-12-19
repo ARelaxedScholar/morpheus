@@ -244,3 +244,113 @@ fn wheel_during_reverse_drag_copies_rows_that_left_the_screen() {
     );
     quit(&mut tui);
 }
+
+#[test]
+fn live_builtin_session_carries_turn_one_into_turn_two_without_restart() {
+    let ws = TestWorkspace::new("live-multiturn-builtin");
+    ws.init();
+
+    const TURN_ONE_USER: &str = "remember the obsidian compass code 7741";
+    const TURN_ONE_ASSISTANT: &str = "OBSIDIAN-ACK-7741";
+    const TURN_TWO_USER: &str = "what was the obsidian compass code?";
+    const TURN_TWO_ASSISTANT: &str = "COMPASS-CONFIRMED-7741";
+
+    let provider = FakeProvider::start(|body, _index| {
+        let messages = body
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let last_user_text = messages
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("user"))
+            .and_then(|m| m.get("content"))
+            .map(|c| c.to_string())
+            .unwrap_or_default();
+        let answer = if last_user_text.contains(TURN_TWO_USER) {
+            TURN_TWO_ASSISTANT
+        } else {
+            TURN_ONE_ASSISTANT
+        };
+        vec![Chunk::text(answer), Chunk::Finish("stop"), Chunk::Done]
+    });
+
+    let mut tui = launch(&ws, &provider);
+
+    // Turn 1
+    tui.write_text(TURN_ONE_USER).expect("type turn 1");
+    tui.enter().expect("submit turn 1");
+    tui.wait_for_text(TURN_ONE_ASSISTANT, START);
+
+    // Turn 2 in the SAME live session (no quit, no /resume)
+    tui.write_text(TURN_TWO_USER).expect("type turn 2");
+    tui.enter().expect("submit turn 2");
+    tui.wait_for_text(TURN_TWO_ASSISTANT, START);
+
+    quit(&mut tui);
+
+    let requests = provider.requests();
+    assert!(
+        requests.len() >= 2,
+        "expected at least 2 provider requests, got {}",
+        requests.len()
+    );
+    let turn_two_req = requests
+        .iter()
+        .find(|req| {
+            req.get("messages")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                            && m.get("content")
+                                .map(|c| c.to_string())
+                                .is_some_and(|s| s.contains(TURN_TWO_USER))
+                    })
+                })
+        })
+        .expect("Turn 2 request must reach provider");
+
+    let messages = turn_two_req["messages"]
+        .as_array()
+        .expect("Turn 2 messages array");
+    let turn1_user_idx = messages
+        .iter()
+        .position(|m| {
+            m.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                && m.get("content")
+                    .map(|c| c.to_string())
+                    .is_some_and(|s| s.contains(TURN_ONE_USER))
+        })
+        .unwrap_or_else(|| {
+            panic!("Turn 2 request missing Turn 1 user message: {turn_two_req:#}")
+        });
+    let turn1_assistant_idx = messages
+        .iter()
+        .position(|m| {
+            m.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
+                && m.get("content")
+                    .map(|c| c.to_string())
+                    .is_some_and(|s| s.contains(TURN_ONE_ASSISTANT))
+        })
+        .unwrap_or_else(|| {
+            panic!("Turn 2 request missing Turn 1 assistant reply: {turn_two_req:#}")
+        });
+    let turn2_user_idx = messages
+        .iter()
+        .position(|m| {
+            m.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                && m.get("content")
+                    .map(|c| c.to_string())
+                    .is_some_and(|s| s.contains(TURN_TWO_USER))
+        })
+        .unwrap_or_else(|| {
+            panic!("Turn 2 request missing Turn 2 user message: {turn_two_req:#}")
+        });
+
+    assert!(
+        turn1_user_idx < turn1_assistant_idx && turn1_assistant_idx < turn2_user_idx,
+        "Turn 1 (user -> assistant) must precede Turn 2 user message in live built-in history: {turn_two_req:#}"
+    );
+}

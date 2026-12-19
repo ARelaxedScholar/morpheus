@@ -130,7 +130,7 @@ fn release_metrics() {
         String::from_utf8(output.stdout).expect("git output")
     };
     git(&["init", "-q"]);
-    git(&["add", "profiles"]);
+    git(&["add", ".morpheus"]);
     git(&[
         "-c",
         "user.name=Test",

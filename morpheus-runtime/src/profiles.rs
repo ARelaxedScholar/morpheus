@@ -9,6 +9,7 @@ use morpheus_core::{
     AdapterTier, BudgetMeterMode, EdgMode, FreehandMode, Grant, ModelTier, PolicyAxes, ReceiptsMode,
 };
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Fixed toolset catalogue. Bit `i` is the `i`-th entry.
@@ -164,6 +165,10 @@ pub struct RoleProfile {
     pub harness: String,
     pub adapter_tier: ProfileAdapterTier,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
     pub model: String,
     pub model_tier: ProfileModelTier,
     #[serde(default)]
@@ -363,16 +368,189 @@ pub fn load_profiles(dir: impl AsRef<Path>) -> Result<Vec<RoleProfile>> {
     files.into_iter().map(load_profile).collect()
 }
 
+/// Result of zero-config harness and provider auto-detection (pure `PATH` and
+/// environment variable inspection, zero subprocesses).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedDefault {
+    pub harness: String,
+    pub adapter_tier: ProfileAdapterTier,
+    pub provider: String,
+    pub model: String,
+    pub api_key_env: Option<String>,
+    /// `true` when an installed external harness binary was found on `PATH` or
+    /// a cloud provider API key env var was detected for built-in `morpheus`.
+    /// `false` on the zero-config local `ollama` fallback.
+    pub has_detected_backend: bool,
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn binary_on_path_in(program: &str, path_var: Option<&OsStr>) -> bool {
+    let Some(paths) = path_var else {
+        return false;
+    };
+    std::env::split_paths(paths).any(|dir| {
+        #[cfg(windows)]
+        {
+            is_executable_file(&dir.join(program))
+                || ["exe", "cmd", "bat"]
+                    .iter()
+                    .any(|ext| is_executable_file(&dir.join(format!("{program}.{ext}"))))
+        }
+        #[cfg(not(windows))]
+        {
+            is_executable_file(&dir.join(program))
+        }
+    })
+}
+
+fn env_var_present<F>(env_lookup: &F, name: &str) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    env_lookup(name).is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Pure env-var detection for the built-in `morpheus` harness.
+pub fn detect_default_builtin_provider() -> DetectedDefault {
+    detect_default_builtin_provider_with(|name| std::env::var(name).ok())
+}
+
+/// Deterministic variant of [`detect_default_builtin_provider`] with injected
+/// environment lookup.
+pub fn detect_default_builtin_provider_with<F>(env_lookup: F) -> DetectedDefault
+where
+    F: Fn(&str) -> Option<String>,
+{
+    const KEY_DEFAULTS: &[(&str, &str, &str, Option<&str>)] = &[
+        ("ANTHROPIC_API_KEY", "anthropic", "claude-sonnet-5-5", None),
+        ("OPENAI_API_KEY", "openai", "gpt-6-luna", None),
+        ("GEMINI_API_KEY", "gemini", "gemini-4-neon", None),
+        (
+            "GOOGLE_API_KEY",
+            "gemini",
+            "gemini-4-neon",
+            Some("GOOGLE_API_KEY"),
+        ),
+        ("DEEPSEEK_API_KEY", "deepseek", "deepseek-chat", None),
+        (
+            "OPENROUTER_API_KEY",
+            "openrouter",
+            "anthropic/claude-sonnet-4.5",
+            None,
+        ),
+    ];
+
+    for &(env_var, provider, model, api_key_env) in KEY_DEFAULTS {
+        if env_var_present(&env_lookup, env_var) {
+            return DetectedDefault {
+                harness: "morpheus".into(),
+                adapter_tier: ProfileAdapterTier::WireOverlay,
+                provider: provider.into(),
+                model: model.into(),
+                api_key_env: api_key_env.map(str::to_string),
+                has_detected_backend: true,
+            };
+        }
+    }
+
+    DetectedDefault {
+        harness: "morpheus".into(),
+        adapter_tier: ProfileAdapterTier::WireOverlay,
+        provider: "ollama".into(),
+        model: "qwen3.5:cloud".into(),
+        api_key_env: None,
+        has_detected_backend: false,
+    }
+}
+
+/// Auto-detect the best default harness, provider, and model using only `PATH`
+/// and API-key environment variables (zero subprocesses, <5 ms).
+///
+/// Installed external harnesses are checked in priority order:
+/// `claude` -> `codex` -> `agy` -> `opencode` -> `pi` -> built-in `morpheus`.
+/// When falling back to `morpheus`, cloud API keys are checked in order:
+/// `ANTHROPIC_API_KEY` -> `OPENAI_API_KEY` -> `GEMINI_API_KEY`/`GOOGLE_API_KEY`
+/// -> `DEEPSEEK_API_KEY` -> `OPENROUTER_API_KEY` -> local `ollama`.
+pub fn detect_default_harness_and_provider() -> DetectedDefault {
+    let path_var = std::env::var_os("PATH");
+    detect_default_harness_and_provider_with(path_var.as_deref(), |name| std::env::var(name).ok())
+}
+
+/// Deterministic variant of [`detect_default_harness_and_provider`] with
+/// injected `PATH` and environment lookup.
+pub fn detect_default_harness_and_provider_with<F>(
+    path_var: Option<&OsStr>,
+    env_lookup: F,
+) -> DetectedDefault
+where
+    F: Fn(&str) -> Option<String>,
+{
+    const EXTERNAL_HARNESSES: &[(&str, &str, &str, &str)] = &[
+        ("claude", "claude", "anthropic", "claude-sonnet-5-5"),
+        ("codex", "codex", "openai", "gpt-6-luna"),
+        ("agy", "agy", "google", "gemini-4-neon-medium"),
+        ("opencode", "opencode", "openai", "openai/gpt-5.6-luna"),
+        ("pi", "pi", "deepseek", "deepseek/deepseek-v4-pro"),
+    ];
+
+    for &(harness, binary, provider, model) in EXTERNAL_HARNESSES {
+        if binary_on_path_in(binary, path_var) {
+            return DetectedDefault {
+                harness: harness.into(),
+                adapter_tier: ProfileAdapterTier::NativeCli,
+                provider: provider.into(),
+                model: model.into(),
+                api_key_env: None,
+                has_detected_backend: true,
+            };
+        }
+    }
+
+    detect_default_builtin_provider_with(env_lookup)
+}
+
 /// The built-in roles from `docs/contracts-spec.md` §3.2, plus the
 /// zero-friction full-access `free` role.
+///
+/// Defaults resolve dynamically against installed harnesses on `PATH` and
+/// available API keys (via [`detect_default_harness_and_provider`]) instead of
+/// hardcoding a private harness binary or missing provider key.
 pub fn default_profiles() -> Vec<RoleProfile> {
+    let detected = detect_default_harness_and_provider();
+    let builtin = detect_default_builtin_provider();
+    default_profiles_with(&detected, &builtin)
+}
+
+fn default_profiles_with(
+    detected: &DetectedDefault,
+    builtin: &DetectedDefault,
+) -> Vec<RoleProfile> {
     vec![
         RoleProfile {
             role: "orchestrator".into(),
             harness: "morpheus".into(),
             adapter_tier: ProfileAdapterTier::WireOverlay,
-            provider: "deepseek".into(),
-            model: "deepseek-v4.1-pro".into(),
+            provider: builtin.provider.clone(),
+            base_url: None,
+            api_key_env: builtin.api_key_env.clone(),
+            model: builtin.model.clone(),
             model_tier: ProfileModelTier::Frontier,
             toolsets: vec![
                 "search".into(),
@@ -409,10 +587,12 @@ pub fn default_profiles() -> Vec<RoleProfile> {
         },
         RoleProfile {
             role: "implementer".into(),
-            harness: "reasonix".into(),
-            adapter_tier: ProfileAdapterTier::WireOverlay,
-            provider: "deepseek".into(),
-            model: "deepseek-v4.1-pro".into(),
+            harness: detected.harness.clone(),
+            adapter_tier: detected.adapter_tier,
+            provider: detected.provider.clone(),
+            base_url: None,
+            api_key_env: detected.api_key_env.clone(),
+            model: detected.model.clone(),
             model_tier: ProfileModelTier::Frontier,
             toolsets: vec![
                 "terminal".into(),
@@ -454,10 +634,12 @@ pub fn default_profiles() -> Vec<RoleProfile> {
         },
         RoleProfile {
             role: "reviewer".into(),
-            harness: "claude".into(),
-            adapter_tier: ProfileAdapterTier::NativeCli,
-            provider: "anthropic".into(),
-            model: "claude-opus".into(),
+            harness: detected.harness.clone(),
+            adapter_tier: detected.adapter_tier,
+            provider: detected.provider.clone(),
+            base_url: None,
+            api_key_env: detected.api_key_env.clone(),
+            model: detected.model.clone(),
             model_tier: ProfileModelTier::Frontier,
             toolsets: vec![
                 "file".into(),
@@ -496,9 +678,11 @@ pub fn default_profiles() -> Vec<RoleProfile> {
         },
         RoleProfile {
             role: "verifier".into(),
-            harness: "reasonix".into(),
+            harness: "morpheus".into(),
             adapter_tier: ProfileAdapterTier::WireOverlay,
             provider: "local".into(),
+            base_url: None,
+            api_key_env: None,
             model: "deterministic".into(),
             model_tier: ProfileModelTier::Frontier,
             toolsets: vec!["terminal".into(), "file".into()],
@@ -523,10 +707,12 @@ pub fn default_profiles() -> Vec<RoleProfile> {
         },
         RoleProfile {
             role: "free".into(),
-            harness: "reasonix".into(),
-            adapter_tier: ProfileAdapterTier::WireOverlay,
-            provider: "deepseek".into(),
-            model: "deepseek-v4.1-pro".into(),
+            harness: detected.harness.clone(),
+            adapter_tier: detected.adapter_tier,
+            provider: detected.provider.clone(),
+            base_url: None,
+            api_key_env: detected.api_key_env.clone(),
+            model: detected.model.clone(),
             model_tier: ProfileModelTier::Frontier,
             toolsets: vec![
                 "file".into(),
@@ -758,5 +944,142 @@ mod tests {
             "the error must say parsing failed: {error}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn role_profile_round_trips_base_url_and_api_key_env() {
+        let mut profile = default_profiles().into_iter().next().unwrap();
+        profile.provider = "sglang".into();
+        profile.base_url = Some("http://192.168.1.50:30000/v1".into());
+        profile.api_key_env = Some("LAN_SGLANG_KEY".into());
+        let encoded = toml::to_string_pretty(&profile).unwrap();
+        assert!(encoded.contains("base_url = \"http://192.168.1.50:30000/v1\""));
+        assert!(encoded.contains("api_key_env = \"LAN_SGLANG_KEY\""));
+        let decoded: RoleProfile = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.base_url, profile.base_url);
+        assert_eq!(decoded.api_key_env, profile.api_key_env);
+    }
+
+    fn write_fake_bin(dir: &Path, name: &str, executable: bool) {
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    #[test]
+    fn detect_default_harness_priority_order_and_env_fallback() {
+        let bin = crate::test_support::temp_dir("detect-harness");
+        let empty_env = |_: &str| None;
+
+        // No external binaries and no API keys -> built-in morpheus + ollama fallback.
+        let none = detect_default_harness_and_provider_with(Some(bin.as_os_str()), empty_env);
+        assert_eq!(none.harness, "morpheus");
+        assert_eq!(none.provider, "ollama");
+        assert!(!none.has_detected_backend);
+
+        // Non-executable file named `claude` on Unix must be ignored.
+        #[cfg(unix)]
+        {
+            write_fake_bin(&bin, "claude", false);
+            let ignored =
+                detect_default_harness_and_provider_with(Some(bin.as_os_str()), empty_env);
+            assert_eq!(ignored.harness, "morpheus");
+            std::fs::remove_file(bin.join("claude")).unwrap();
+        }
+
+        // Priority order: pi < opencode < agy < codex < claude.
+        write_fake_bin(&bin, "pi", true);
+        let d = detect_default_harness_and_provider_with(Some(bin.as_os_str()), empty_env);
+        assert_eq!(d.harness, "pi");
+        assert!(d.has_detected_backend);
+
+        write_fake_bin(&bin, "opencode", true);
+        let d = detect_default_harness_and_provider_with(Some(bin.as_os_str()), empty_env);
+        assert_eq!(d.harness, "opencode");
+
+        write_fake_bin(&bin, "agy", true);
+        let d = detect_default_harness_and_provider_with(Some(bin.as_os_str()), empty_env);
+        assert_eq!(d.harness, "agy");
+
+        write_fake_bin(&bin, "codex", true);
+        let d = detect_default_harness_and_provider_with(Some(bin.as_os_str()), empty_env);
+        assert_eq!(d.harness, "codex");
+
+        write_fake_bin(&bin, "claude", true);
+        let d = detect_default_harness_and_provider_with(Some(bin.as_os_str()), empty_env);
+        assert_eq!(d.harness, "claude");
+        assert_eq!(d.provider, "anthropic");
+
+        let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn detect_default_builtin_provider_key_priority() {
+        let with_keys = |present: &[&str]| {
+            let owned: Vec<String> = present.iter().map(|s| (*s).to_string()).collect();
+            detect_default_builtin_provider_with(move |name| {
+                owned.iter().any(|k| k == name).then(|| "test-key".into())
+            })
+        };
+
+        let d = with_keys(&["OPENROUTER_API_KEY"]);
+        assert_eq!(d.provider, "openrouter");
+        assert!(d.has_detected_backend);
+
+        let d = with_keys(&["DEEPSEEK_API_KEY", "OPENROUTER_API_KEY"]);
+        assert_eq!(d.provider, "deepseek");
+        assert_eq!(d.model, "deepseek-chat");
+
+        let d = with_keys(&["GOOGLE_API_KEY", "DEEPSEEK_API_KEY"]);
+        assert_eq!(d.provider, "gemini");
+        assert_eq!(d.api_key_env.as_deref(), Some("GOOGLE_API_KEY"));
+
+        let d = with_keys(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
+        assert_eq!(d.provider, "gemini");
+        assert_eq!(d.api_key_env, None);
+
+        let d = with_keys(&["OPENAI_API_KEY", "GEMINI_API_KEY"]);
+        assert_eq!(d.provider, "openai");
+
+        let d = with_keys(&["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]);
+        assert_eq!(d.provider, "anthropic");
+        assert_eq!(d.model, "claude-sonnet-5-5");
+
+        let d = with_keys(&[]);
+        assert_eq!(d.harness, "morpheus");
+        assert_eq!(d.provider, "ollama");
+        assert!(!d.has_detected_backend);
+    }
+
+    #[test]
+    fn default_profiles_never_hardcode_reasonix_and_detect_fast() {
+        let started = std::time::Instant::now();
+        let detected = detect_default_harness_and_provider();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "pure PATH/env auto-detection must stay fast (took {:?})",
+            started.elapsed()
+        );
+        assert_ne!(detected.harness, "reasonix");
+
+        let profiles = default_profiles();
+        for profile in &profiles {
+            assert_ne!(
+                profile.harness, "reasonix",
+                "role {} must not hardcode private reasonix harness",
+                profile.role
+            );
+        }
+        let orchestrator = find_profile(&profiles, "orchestrator").unwrap();
+        assert_eq!(orchestrator.harness, "morpheus");
+        let verifier = find_profile(&profiles, "verifier").unwrap();
+        assert_eq!(verifier.harness, "morpheus");
+        assert_eq!(verifier.provider, "local");
+        assert_eq!(verifier.model, "deterministic");
     }
 }

@@ -81,8 +81,11 @@ use morpheus_runtime::plan::{
     execute_plan, render_results_block, strip_plan_blocks, validate_plan, PlanOutcome, PlanParse,
     PlanStep, TeamPlan, DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_STEPS, MAX_PLAN_STEP_TIMEOUT_MS,
 };
-use morpheus_runtime::profiles::{workspace_mask, RoleProfile};
-use morpheus_runtime::providers::{provider_for, ProviderConfig};
+use morpheus_runtime::profiles::{
+    detect_default_builtin_provider, detect_default_harness_and_provider, workspace_mask,
+    RoleProfile,
+};
+use morpheus_runtime::providers::{provider_for, Message, ProviderConfig};
 use morpheus_runtime::sessions::{
     append_morpheus_transcript_message, copy_morpheus_transcript_for_fork,
     discover_resumable_sessions_streaming_with_cache, extract_conversation_replay,
@@ -1838,20 +1841,32 @@ impl ModelChoice {
 }
 
 /// Pick the harness-resolved replacement for an automatically selected model
-/// that the live catalog no longer offers. `None` means the current model is
-/// valid (or there is nothing safer to switch to).
+/// that the live catalog no longer offers (or marks unavailable while another
+/// model is available). `None` means the current model is valid and available
+/// (or there is nothing safer to switch to).
 fn compatible_model_choice<'a>(
     choices: &'a [ModelChoice],
     current: &str,
 ) -> Option<&'a ModelChoice> {
-    if choices.is_empty() || choices.iter().any(|choice| choice.model_id == current) {
+    if choices.is_empty() {
         return None;
     }
-    choices
+    if choices
+        .iter()
+        .any(|choice| choice.model_id == current && choice.available)
+    {
+        return None;
+    }
+    let current_listed = choices.iter().any(|choice| choice.model_id == current);
+    let available = choices
         .iter()
         .find(|choice| choice.is_default && choice.available)
-        .or_else(|| choices.iter().find(|choice| choice.available))
-        .or_else(|| choices.first())
+        .or_else(|| choices.iter().find(|choice| choice.available));
+    if current_listed {
+        available
+    } else {
+        available.or_else(|| choices.first())
+    }
 }
 
 /// Replace one harness's rows in a published catalog, keeping the others.
@@ -1965,6 +1980,7 @@ impl ModelCatalog {
         // Live harness commands (agy, opencode) are slow and independent.
         // Run them concurrently so the catalog is ready after the slowest
         // harness, not after the sum of all of them.
+        let workspace_trusted = morpheus_runtime::is_workspace_trusted(workspace);
         let mut results: Vec<(usize, Vec<_>)> = if live {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = specs
@@ -1972,11 +1988,15 @@ impl ModelCatalog {
                     .enumerate()
                     .map(|(index, spec)| {
                         let home = home.clone();
-                        let workspace = workspace.to_path_buf();
+                        let ws = if spec.name == "morpheus" && !workspace_trusted {
+                            None
+                        } else {
+                            Some(workspace.to_path_buf())
+                        };
                         scope.spawn(move || {
                             let models = discover_models_with(
                                 spec.name,
-                                Some(&workspace),
+                                ws.as_deref(),
                                 home.as_deref(),
                                 true,
                             );
@@ -1994,8 +2014,12 @@ impl ModelCatalog {
                 .iter()
                 .enumerate()
                 .map(|(index, spec)| {
-                    let models =
-                        discover_models_with(spec.name, Some(workspace), home.as_deref(), false);
+                    let ws = if spec.name == "morpheus" && !workspace_trusted {
+                        None
+                    } else {
+                        Some(workspace)
+                    };
+                    let models = discover_models_with(spec.name, ws, home.as_deref(), false);
                     (index, models)
                 })
                 .collect()
@@ -2053,7 +2077,14 @@ impl ModelCatalog {
             }
         }
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        discover_models_with(harness, Some(&self.workspace), home.as_deref(), false)
+        let ws = if harness == "morpheus"
+            && !morpheus_runtime::is_workspace_trusted(&self.workspace)
+        {
+            None
+        } else {
+            Some(self.workspace.as_path())
+        };
+        discover_models_with(harness, ws, home.as_deref(), false)
             .into_iter()
             .map(|m| m.id)
             .collect()
@@ -3090,6 +3121,10 @@ struct RoleBinding {
     model_tier: String,
     #[serde(default)]
     provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_key_env: Option<String>,
 }
 
 impl RoleBinding {
@@ -3105,6 +3140,8 @@ impl From<&RoleBinding> for team_config::TeamMember {
             model: binding.model.clone(),
             model_tier: (!binding.model_tier.trim().is_empty()).then(|| binding.model_tier.clone()),
             provider: binding.provider.clone(),
+            base_url: binding.base_url.clone(),
+            api_key_env: binding.api_key_env.clone(),
         }
     }
 }
@@ -3123,6 +3160,8 @@ impl From<&team_config::TeamMember> for RoleBinding {
             model: member.model.clone(),
             model_tier,
             provider: member.provider.clone(),
+            base_url: member.base_url.clone(),
+            api_key_env: member.api_key_env.clone(),
         }
     }
 }
@@ -3407,21 +3446,43 @@ fn dispatch_config_for_team(
                 harness: binding.harness.clone(),
                 model: binding.model.clone(),
                 provider: binding.provider.clone(),
+                base_url: binding.base_url.clone(),
+                api_key_env: binding.api_key_env.clone(),
             });
         }
         let profile = profiles.iter().find(|profile| profile.role == role)?;
-        let picked = default_model_with(&profile.harness, Some(workspace), home, false);
+        let ws = if profile.harness == "morpheus"
+            && !morpheus_runtime::is_workspace_trusted(workspace)
+        {
+            None
+        } else {
+            Some(workspace)
+        };
+        let picked = default_model_with(&profile.harness, ws, home, false);
         let model = picked
             .as_ref()
             .map(|model| model.id.clone())
             .unwrap_or_else(|| profile.model.clone());
         let provider = picked
-            .and_then(|model| model.provider)
+            .as_ref()
+            .and_then(|model| model.provider.clone())
             .or_else(|| (!profile.provider.trim().is_empty()).then(|| profile.provider.clone()));
+        let base_url = profile
+            .base_url
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| picked.as_ref().and_then(|model| model.base_url.clone()));
+        let api_key_env = profile
+            .api_key_env
+            .clone()
+            .filter(|env| !env.trim().is_empty())
+            .or_else(|| picked.and_then(|model| model.api_key_env));
         Some(DispatchTarget {
             harness: profile.harness.clone(),
             model,
             provider,
+            base_url,
+            api_key_env,
         })
     };
     DispatchConfig {
@@ -4416,9 +4477,13 @@ struct TuiState {
     /// projected again just to know how many rows to skip.
     welcome_rows_cache: Option<(u16, u16, String, usize)>,
     /// Whether the pentachoron emblem intersects the transcript viewport.
-    /// Updated by `draw_transcript`; drives the idle animation so an
-    /// off-screen pentachoron stops rendering (and ticking) entirely.
+    /// Updated by `draw_transcript`; drives the intro / voice animation so an
+    /// off-screen or settled pentachoron stops rendering (and ticking) entirely.
     emblem_visible: bool,
+    emblem_anim_mode: EmblemAnimMode,
+    /// Shown on the empty welcome screen when no coding CLI harness or built-in
+    /// provider key is detected yet on a clean machine.
+    onboarding_notice: Option<String>,
     queued_prompts: VecDeque<QueuedPrompt>,
     live_tools: Vec<ToolPill>,
     live_text: String,
@@ -4607,9 +4672,22 @@ impl TuiState {
             .unwrap_or(default_role);
         let profile = engine.profile(&role)?.clone();
 
+        let explicit_harness = harness.is_some();
+        let explicit_provider = provider.is_some();
+        let explicit_base_url = base_url.is_some();
+        let detected_default = detect_default_harness_and_provider();
         let resolved_harness = harness
-            .or_else(|| prefs.harness.clone().filter(|h| adapter_for(h).is_ok()))
-            .unwrap_or_else(|| profile.harness.clone());
+            .or_else(|| {
+                prefs
+                    .harness
+                    .clone()
+                    .filter(|h| adapter_for(h).is_ok() && harness_is_available(h))
+            })
+            .or_else(|| {
+                (adapter_for(&profile.harness).is_ok() && harness_is_available(&profile.harness))
+                    .then(|| profile.harness.clone())
+            })
+            .unwrap_or_else(|| detected_default.harness.clone());
         let spec = adapter_for(&resolved_harness)?;
         let mark = engine.latest_mark_state()?;
 
@@ -4619,15 +4697,59 @@ impl TuiState {
             .and_then(|h| adapter_for(h).ok())
             .map(|s| s.name)
             == Some(spec.name);
-        let provider = provider.or_else(|| {
+        let mut provider = provider.or_else(|| {
             if same_saved_harness {
                 prefs.provider.clone()
             } else {
                 None
             }
         });
-        let base_url = base_url.or_else(|| prefs.base_url.clone());
-        let api_key_env = prefs.api_key_env.clone();
+        let mut base_url = base_url.or_else(|| {
+            if same_saved_harness {
+                prefs.base_url.clone()
+            } else {
+                None
+            }
+        });
+        let mut api_key_env = if same_saved_harness {
+            prefs.api_key_env.clone()
+        } else {
+            None
+        };
+        let detected_builtin = (spec.name == "morpheus").then(detect_default_builtin_provider);
+        if spec.name == "morpheus" && provider.is_none() && base_url.is_none() {
+            if let Some(ref builtin) = detected_builtin {
+                if builtin.has_detected_backend {
+                    provider = Some(builtin.provider.clone());
+                    if api_key_env.is_none() {
+                        api_key_env = builtin.api_key_env.clone();
+                    }
+                }
+            }
+        }
+        let onboarding_notice = if !explicit_harness
+            && !explicit_provider
+            && !explicit_base_url
+            && spec.name == "morpheus"
+            && !detected_default.has_detected_backend
+            && detected_builtin
+                .as_ref()
+                .is_none_or(|b| !b.has_detected_backend)
+            && std::env::var("OLLAMA_HOST")
+                .ok()
+                .is_none_or(|v| v.trim().is_empty())
+            && provider
+                .as_deref()
+                .and_then(|p| ProviderConfig::resolve(p, base_url.as_deref()).ok())
+                .is_none_or(|cfg| !cfg.has_api_key())
+        {
+            Some(
+                "No coding CLI or API key detected yet. Set an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or DEEPSEEK_API_KEY), run /auth, install claude/codex/opencode, or start Ollama."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
         let discovery_home = std::env::var_os("HOME").map(PathBuf::from);
         let (model, model_tier, model_auto) =
             if let Some(saved_model) = prefs.model.clone().filter(|_| same_saved_harness) {
@@ -4640,12 +4762,34 @@ impl TuiState {
                 // an operator pick (or an older prefs file with no marker) does
                 // not.
                 (saved_model, tier, prefs.model_auto.unwrap_or(false))
-            } else if let Some(discovered) =
-                default_model_with(spec.name, Some(&app.dir), discovery_home.as_deref(), false)
-            {
+            } else if let Some(discovered) = default_model_with(
+                spec.name,
+                if spec.name == "morpheus" && !morpheus_runtime::is_workspace_trusted(&app.dir) {
+                    None
+                } else {
+                    Some(&app.dir)
+                },
+                discovery_home.as_deref(),
+                false,
+            ) {
+                if provider.is_none() {
+                    provider = discovered.provider.clone();
+                }
+                if base_url.is_none() {
+                    base_url = discovered.base_url.clone();
+                }
+                if api_key_env.is_none() {
+                    api_key_env = discovered.api_key_env.clone();
+                }
                 (discovered.id, discovered.tier, true)
             } else {
                 let tier = profile.model_tier();
+                if base_url.is_none() {
+                    base_url = profile.base_url.clone();
+                }
+                if api_key_env.is_none() {
+                    api_key_env = profile.api_key_env.clone();
+                }
                 (profile.model.clone(), tier, true)
             };
         let freehand_override = prefs.freehand.map(|on| {
@@ -4825,6 +4969,8 @@ impl TuiState {
             transcript_width: 0,
             welcome_rows_cache: None,
             emblem_visible: true,
+            emblem_anim_mode: emblem_anim_mode_from_env(),
+            onboarding_notice,
             queued_prompts: VecDeque::new(),
             live_tools: Vec::new(),
             live_text: String::new(),
@@ -4951,6 +5097,8 @@ impl TuiState {
             model: self.model.clone(),
             model_tier: theme::model_tier_label(self.model_tier).to_string(),
             provider: self.provider.clone(),
+            base_url: self.base_url.clone(),
+            api_key_env: self.api_key_env.clone(),
         }
     }
 
@@ -4985,6 +5133,8 @@ impl TuiState {
             if binding.provider.is_some() {
                 self.provider = binding.provider.clone();
             }
+            self.base_url = binding.base_url.clone();
+            self.api_key_env = binding.api_key_env.clone();
             if changed {
                 // Only a harness change invalidates the native session; a
                 // model-only change resumes it with the new model.
@@ -5003,7 +5153,14 @@ impl TuiState {
     /// `dispatch` tool) instead of silently inheriting the previous role.
     fn apply_profile_default(&mut self, profile: &RoleProfile) {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let picked = default_model_with(&profile.harness, Some(&self.dir), home.as_deref(), false);
+        let ws = if profile.harness == "morpheus"
+            && !morpheus_runtime::is_workspace_trusted(&self.dir)
+        {
+            None
+        } else {
+            Some(self.dir.as_path())
+        };
+        let picked = default_model_with(&profile.harness, ws, home.as_deref(), false);
         let model = picked
             .as_ref()
             .map(|model| model.id.clone())
@@ -5016,13 +5173,26 @@ impl TuiState {
                 ModelTier::Frontier => "frontier".into(),
             });
         let provider = picked
-            .and_then(|model| model.provider)
+            .as_ref()
+            .and_then(|model| model.provider.clone())
             .or_else(|| (!profile.provider.trim().is_empty()).then(|| profile.provider.clone()));
+        let base_url = profile
+            .base_url
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| picked.as_ref().and_then(|model| model.base_url.clone()));
+        let api_key_env = profile
+            .api_key_env
+            .clone()
+            .filter(|env| !env.trim().is_empty())
+            .or_else(|| picked.and_then(|model| model.api_key_env));
         let binding = RoleBinding {
             harness: profile.harness.clone(),
             model,
             model_tier,
             provider,
+            base_url,
+            api_key_env,
         };
         self.apply_role_binding(&binding);
         // This binding was resolved from the profile, not chosen by the
@@ -6620,9 +6790,13 @@ impl TuiState {
             self.model = m.id;
             self.model_tier = m.tier;
             self.model_auto = true;
-            if let Some(prov) = m.provider {
-                self.provider = Some(prov);
-            }
+            self.provider = m.provider;
+            self.base_url = m.base_url;
+            self.api_key_env = m.api_key_env;
+        } else {
+            self.provider = None;
+            self.base_url = None;
+            self.api_key_env = None;
         }
         self.reset_cli_session();
         self.reset_warm_acp();
@@ -7420,6 +7594,8 @@ impl TuiState {
             model: choice.model_id.clone(),
             model_tier: theme::model_tier_label(choice.tier).to_string(),
             provider: choice.provider.clone(),
+            base_url: choice.base_url.clone(),
+            api_key_env: choice.api_key_env.clone(),
         };
         let label = binding.label();
         self.orchestrator_team.set(slot, Some(binding.clone()));
@@ -8072,6 +8248,7 @@ impl TuiState {
                                 remaining_fuel,
                             } => {
                                 self.fuel = remaining_fuel;
+                                self.live_phase_thought = false;
                                 self.live_status =
                                     Some(format!("turn {turn} · fuel {remaining_fuel}"));
                             }
@@ -8079,6 +8256,7 @@ impl TuiState {
                                 tool, arguments, ..
                             } => {
                                 let summary = compact_tool_args(&tool, &arguments);
+                                self.live_phase_thought = false;
                                 self.live_status = Some(format!("running {tool}"));
                                 self.live_tools.push(ToolPill {
                                     tool,
@@ -8123,6 +8301,21 @@ impl TuiState {
                                 self.live_phase_thought = false;
                                 self.live_last_event_at = Some(Instant::now());
                                 self.live_status = Some("streaming".into());
+                            }
+                            BuiltinEvent::ThinkingDelta { text, .. } => {
+                                record_live_thought(
+                                    &text,
+                                    &mut self.live_phase_thought,
+                                    &mut self.live_tools,
+                                    &mut self.live_thought,
+                                    &mut self.live_thought_chars,
+                                    &mut self.live_stream_chars,
+                                    &mut self.live_steps,
+                                    &mut self.live_thought_version,
+                                    &mut self.live_last_event_at,
+                                    &mut self.turn_thought,
+                                    &mut self.live_status,
+                                );
                             }
                             BuiltinEvent::Fuel { remaining_fuel, .. } => {
                                 self.fuel = remaining_fuel;
@@ -8193,43 +8386,19 @@ impl TuiState {
                         changed = true;
                     }
                     Ok(WorkerMsg::ThoughtChunk(chunk)) => {
-                        if !self.live_phase_thought {
-                            // Starting a fresh thinking step after tool execution:
-                            // reap any unclosed tools and reset stale thought text
-                            // so the live view reflects the current step immediately.
-                            reap_stale_running_tools(&mut self.live_tools);
-                            self.live_thought.clear();
-                            self.live_thought_chars = 0;
-                            self.live_steps = self.live_steps.saturating_add(1);
-                        }
-                        let added = chunk.chars().count();
-                        self.live_thought_chars = self.live_thought_chars.saturating_add(added);
-                        self.live_stream_chars = self.live_stream_chars.saturating_add(added);
-                        self.live_thought.push_str(&chunk);
-                        self.live_thought_version = self.live_thought_version.wrapping_add(1);
-                        self.live_phase_thought = true;
-                        self.live_last_event_at = Some(Instant::now());
-                        // Keep live_thought bounded to the trailing 3 KB for fast rendering.
-                        if self.live_thought.len() > 3072 {
-                            let mut start = self.live_thought.len() - 2048;
-                            while !self.live_thought.is_char_boundary(start) {
-                                start += 1;
-                            }
-                            self.live_thought.drain(..start);
-                        }
-                        // Keep a larger tail of the same stream for the saved
-                        // entry. It is bounded so a runaway reasoner cannot grow
-                        // the process without limit.
-                        self.turn_thought.push_str(&chunk);
-                        if self.turn_thought.len() > TURN_THOUGHT_MAX_BYTES {
-                            let mut start =
-                                self.turn_thought.len() - TURN_THOUGHT_MAX_BYTES * 3 / 4;
-                            while !self.turn_thought.is_char_boundary(start) {
-                                start += 1;
-                            }
-                            self.turn_thought.drain(..start);
-                        }
-                        self.live_status = Some("thinking".into());
+                        record_live_thought(
+                            &chunk,
+                            &mut self.live_phase_thought,
+                            &mut self.live_tools,
+                            &mut self.live_thought,
+                            &mut self.live_thought_chars,
+                            &mut self.live_stream_chars,
+                            &mut self.live_steps,
+                            &mut self.live_thought_version,
+                            &mut self.live_last_event_at,
+                            &mut self.turn_thought,
+                            &mut self.live_status,
+                        );
                         changed = true;
                     }
                     Ok(WorkerMsg::ToolStart { tool, summary }) => {
@@ -10496,11 +10665,18 @@ impl TuiState {
                         return;
                     };
                     let tier = morpheus_runtime::models::resolve_model_tier(m, Some(&self.dir));
+                    let matched = self
+                        .model_catalog
+                        .choices_for_harness(spec.name)
+                        .into_iter()
+                        .find(|c| c.model_id == m);
                     RoleBinding {
                         harness: spec.name.to_string(),
                         model: m.to_string(),
                         model_tier: theme::model_tier_label(tier).to_string(),
-                        provider: None,
+                        provider: matched.as_ref().and_then(|c| c.provider.clone()),
+                        base_url: matched.as_ref().and_then(|c| c.base_url.clone()),
+                        api_key_env: matched.and_then(|c| c.api_key_env),
                     }
                 } else {
                     self.current_binding()
@@ -11417,9 +11593,13 @@ impl TuiState {
                     self.model = m.id;
                     self.model_tier = m.tier;
                     self.model_auto = true;
-                    if let Some(prov) = m.provider {
-                        self.provider = Some(prov);
-                    }
+                    self.provider = m.provider;
+                    self.base_url = m.base_url;
+                    self.api_key_env = m.api_key_env;
+                } else {
+                    self.provider = None;
+                    self.base_url = None;
+                    self.api_key_env = None;
                 }
                 self.reset_cli_session();
                 self.reset_warm_acp();
@@ -12524,9 +12704,7 @@ impl TuiState {
         let previous = self.model.clone();
         self.model = choice.model_id.clone();
         self.model_tier = choice.tier;
-        if let Some(provider) = choice.provider.clone() {
-            self.provider = Some(provider);
-        }
+        self.provider = choice.provider.clone();
         self.base_url = choice.base_url.clone();
         self.api_key_env = choice.api_key_env.clone();
         // The harness rejected the auto-selected id; it is safe to restart the
@@ -14266,6 +14444,11 @@ impl TuiState {
             prompt: prompt.clone(),
             internal,
         });
+        let builtin_history = if !internal && is_builtin_harness(&self.harness) {
+            builtin_conversation_history(&self.entries)
+        } else {
+            Vec::new()
+        };
         if !internal {
             // If the warm ACP or Codex child died unexpectedly (or the shared
             // auth epoch changed in another pane) before this turn (so the
@@ -14478,6 +14661,7 @@ impl TuiState {
                 fuel,
                 dispatch_config,
                 &effective_prompt,
+                builtin_history,
                 &images,
                 warm_acp,
                 warm_codex,
@@ -14507,6 +14691,100 @@ impl TuiState {
     }
 }
 
+/// Resolve the built-in provider config for a TUI worker turn using the exact
+/// precedence of `resolve_in_process_provider_config`:
+/// 1. Explicit active TUI choice (`base_url_override` / `api_key_env_override`)
+/// 2. `models.toml` entry (`routed`) for the resolved `(provider, model)`
+/// 3. `profile.base_url` / `profile.api_key_env` ONLY when `(provider, model)`
+///    still matches `(profile.provider, profile.model)`.
+fn resolve_worker_provider_config(
+    profile: &morpheus_runtime::profiles::RoleProfile,
+    provider: &str,
+    model: &str,
+    base_url_override: Option<&str>,
+    api_key_env_override: Option<&str>,
+    trusted_workspace: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<ProviderConfig, morpheus_runtime::RuntimeError> {
+    let explicit_base_url = base_url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let explicit_api_key_env = api_key_env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let routed = if explicit_base_url.is_none() || explicit_api_key_env.is_none() {
+        let catalog = morpheus_runtime::models::discover_models_with(
+            "morpheus",
+            trusted_workspace,
+            home,
+            false,
+        );
+        catalog
+            .iter()
+            .find(|m| {
+                m.id == model
+                    && (provider.trim().is_empty() || m.provider.as_deref() == Some(provider))
+            })
+            .or_else(|| catalog.iter().find(|m| m.id == model))
+            .cloned()
+    } else {
+        None
+    };
+    let same_provider = provider.trim().eq_ignore_ascii_case(profile.provider.trim());
+    let same_model = model.trim() == profile.model.trim();
+    let profile_matches_target = same_provider && same_model;
+
+    let final_base_url = explicit_base_url
+        .or_else(|| {
+            routed
+                .as_ref()
+                .and_then(|m| m.base_url.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            profile_matches_target
+                .then(|| {
+                    profile
+                        .base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten()
+        });
+    let final_api_key_env = explicit_api_key_env
+        .or_else(|| {
+            routed
+                .as_ref()
+                .and_then(|m| m.api_key_env.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            profile_matches_target
+                .then(|| {
+                    profile
+                        .api_key_env
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten()
+        });
+    let mut cfg = ProviderConfig::resolve(provider, final_base_url.as_deref())?;
+    if let Some(env) = final_api_key_env {
+        cfg.api_key_env = env;
+    }
+    Ok(cfg)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_worker(
     dir: &PathBuf,
@@ -14528,6 +14806,7 @@ fn execute_worker(
     current_fuel: u64,
     dispatch: DispatchConfig,
     prompt: &str,
+    builtin_history: Vec<Message>,
     images: &[AttachedImage],
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
@@ -14625,6 +14904,7 @@ fn execute_worker(
             let mut preview_ctx = ctx.clone();
             preview_ctx.remaining_fuel = grant.max_fuel;
             let preview_req = BuiltinLoopRequest::new(&profile, preview_ctx.clone(), grant, prompt)
+                .with_history(builtin_history.clone())
                 .with_images(image_parts.clone())
                 .with_dispatch(Some(dispatch.clone()));
             match preview_builtin_turn(&engine, preview_req) {
@@ -14651,13 +14931,21 @@ fn execute_worker(
             }
         }
 
-        let mut cfg = match ProviderConfig::resolve(&ctx.provider, base_url_override) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let trusted_workspace =
+            morpheus_runtime::is_workspace_trusted(engine.workspace()).then_some(engine.workspace());
+        let cfg = match resolve_worker_provider_config(
+            &profile,
+            &ctx.provider,
+            &ctx.model,
+            base_url_override,
+            api_key_env_override,
+            trusted_workspace,
+            home.as_deref(),
+        ) {
             Ok(c) => c,
             Err(e) => return WorkerResult::Error(e.to_string()),
         };
-        if let Some(env) = api_key_env_override.filter(|env| !env.trim().is_empty()) {
-            cfg.api_key_env = env.trim().to_string();
-        }
         let provider = match provider_for(&cfg) {
             Ok(p) => p,
             Err(e) => return WorkerResult::Error(e.to_string()),
@@ -14670,6 +14958,7 @@ fn execute_worker(
             });
         }
         let req = BuiltinLoopRequest::new(&profile, ctx.clone(), grant, prompt)
+            .with_history(builtin_history)
             .with_images(image_parts)
             .with_dispatch(Some(dispatch))
             .with_cancel(cancel_flag)
@@ -14775,6 +15064,21 @@ fn execute_worker(
                 };
             }
             Err(e) => return map_runtime_error(&engine, e),
+        }
+    }
+
+    // Preflight external CLI binary availability before gating/recording on the
+    // ledger so a missing binary never decrements fuel or spams ledger errors.
+    let required_program = if spec.name == "codex" {
+        Some(spec.cli.map(|cli| cli.program).unwrap_or("codex"))
+    } else if is_acp_harness(spec.name) {
+        Some(acp_launch(spec.name, ctx.permission, &ctx.model).0)
+    } else {
+        spec.cli.map(|cli| cli.program)
+    };
+    if let Some(program) = required_program {
+        if !program_on_path(program) {
+            return WorkerResult::Error(missing_harness_binary_message(spec.name, program));
         }
     }
 
@@ -15720,21 +16024,23 @@ pub fn run(
                 .as_ref()
                 .is_some_and(AskFixJob::is_running);
         let voice_anim = state.voice_overlay.is_some();
-        let welcome_anim = state.entries.is_empty() && !state.is_busy();
         let busy_anim = state.is_busy()
             || (picker_open && state.session_index.scanning)
             || auth_busy
             || ask_busy;
-        // The pentachoron lives at the top of the transcript and scrolls with
-        // it, so keep a 60fps idle tick animating it *only while it is in
-        // frame*. `draw_transcript` refreshes `emblem_visible` after every
-        // scroll/layout change, and an off-screen emblem costs neither a
-        // projection nor a tick.
-        let emblem_anim = (!welcome_anim && state.emblem_visible) || voice_anim;
-        let mut anim_interval = None;
         let now = Instant::now();
-        if welcome_anim || busy_anim || emblem_anim {
-            let tick_interval = if welcome_anim || emblem_anim {
+        // Animate the pentachoron briefly on launch (1.5s intro) or while voice
+        // mode is active, then settle to a crisp static emblem so idle CPU
+        // drops to ~0.0% and the event loop sleeps cleanly.
+        let emblem_anim = should_animate_emblem(
+            now.saturating_duration_since(state.started_at),
+            state.emblem_visible,
+            voice_anim,
+            state.emblem_anim_mode,
+        );
+        let mut anim_interval = None;
+        if busy_anim || emblem_anim {
+            let tick_interval = if emblem_anim {
                 EMBLEM_FRAME_INTERVAL
             } else {
                 BUSY_FRAME_INTERVAL
@@ -18876,13 +19182,25 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
 
     if state.entries.is_empty() && !state.is_busy() {
         state.emblem_visible = true;
-        let welcome = welcome_lines(
+        let mut welcome = welcome_lines(
             &state.role,
-            state.started_at.elapsed().as_secs_f64(),
+            emblem_pose_secs(state.started_at.elapsed(), state.emblem_anim_mode),
             inner.width,
             inner.height,
             p,
         );
+        if let Some(notice) = state.onboarding_notice.as_deref() {
+            welcome.push(Line::default());
+            let mut note = Line::from(vec![
+                Span::styled(
+                    "setup  ",
+                    Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(notice.to_string(), Style::default().fg(p.text_dim)),
+            ]);
+            note.alignment = Some(ratatui::layout::Alignment::Center);
+            welcome.push(note);
+        }
         let content_h = welcome.len() as u16;
         let top_pad = inner.height.saturating_sub(content_h) / 2;
         let centered_area = Rect {
@@ -18893,7 +19211,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         };
         // Avoid running WordWrapper over the emblem on wide terminals where
         // every welcome line already fits in `inner.width`.
-        let needs_wrap = inner.width < 76;
+        let needs_wrap = inner.width < 76 || state.onboarding_notice.is_some();
         let para = if needs_wrap {
             Paragraph::new(welcome).wrap(Wrap { trim: false })
         } else {
@@ -19206,7 +19524,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
     let hero = if title_in_frame {
         let mut hero = welcome_lines_culled(
             &state.role,
-            state.started_at.elapsed().as_secs_f64(),
+            emblem_pose_secs(state.started_at.elapsed(), state.emblem_anim_mode),
             inner.width,
             inner.height,
             p,
@@ -20027,6 +20345,58 @@ fn render_entry_inner(
 /// Reap any lingering `running` tool pills when the agent advances to a new
 /// reasoning/output phase so dropped `ToolEnd` notifications never pin zombie
 /// spinners into the live tool window.
+#[allow(clippy::too_many_arguments)]
+fn record_live_thought(
+    chunk: &str,
+    live_phase_thought: &mut bool,
+    live_tools: &mut [ToolPill],
+    live_thought: &mut String,
+    live_thought_chars: &mut usize,
+    live_stream_chars: &mut usize,
+    live_steps: &mut usize,
+    live_thought_version: &mut u64,
+    live_last_event_at: &mut Option<Instant>,
+    turn_thought: &mut String,
+    live_status: &mut Option<String>,
+) {
+    if !*live_phase_thought {
+        // Starting a fresh thinking step after tool execution:
+        // reap any unclosed tools and reset stale thought text
+        // so the live view reflects the current step immediately.
+        reap_stale_running_tools(live_tools);
+        live_thought.clear();
+        *live_thought_chars = 0;
+        *live_steps = live_steps.saturating_add(1);
+    }
+    let added = chunk.chars().count();
+    *live_thought_chars = live_thought_chars.saturating_add(added);
+    *live_stream_chars = live_stream_chars.saturating_add(added);
+    live_thought.push_str(chunk);
+    *live_thought_version = live_thought_version.wrapping_add(1);
+    *live_phase_thought = true;
+    *live_last_event_at = Some(Instant::now());
+    // Keep live_thought bounded to the trailing 3 KB for fast rendering.
+    if live_thought.len() > 3072 {
+        let mut start = live_thought.len() - 2048;
+        while !live_thought.is_char_boundary(start) {
+            start += 1;
+        }
+        live_thought.drain(..start);
+    }
+    // Keep a larger tail of the same stream for the saved
+    // entry. It is bounded so a runaway reasoner cannot grow
+    // the process without limit.
+    turn_thought.push_str(chunk);
+    if turn_thought.len() > TURN_THOUGHT_MAX_BYTES {
+        let mut start = turn_thought.len() - TURN_THOUGHT_MAX_BYTES * 3 / 4;
+        while !turn_thought.is_char_boundary(start) {
+            start += 1;
+        }
+        turn_thought.drain(..start);
+    }
+    *live_status = Some("thinking".into());
+}
+
 fn reap_stale_running_tools(tools: &mut [ToolPill]) {
     for tool in tools {
         if tool.running {
@@ -23902,6 +24272,13 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                                 state.model = m.id;
                                 state.model_tier = m.tier;
                                 state.model_auto = true;
+                                state.provider = m.provider;
+                                state.base_url = m.base_url;
+                                state.api_key_env = m.api_key_env;
+                            } else {
+                                state.provider = None;
+                                state.base_url = None;
+                                state.api_key_env = None;
                             }
                             state.reset_cli_session();
                             state.refresh_harness_commands();
@@ -28069,6 +28446,54 @@ fn draw_model_picker(
     ));
 }
 
+fn program_on_path(program: &str) -> bool {
+    let path = Path::new(program);
+    if path.is_absolute() || program.contains(std::path::MAIN_SEPARATOR) {
+        return path.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(program).is_file())
+}
+
+fn missing_harness_binary_message(harness: &str, program: &str) -> String {
+    format!(
+        "{harness} CLI (`{program}`) is not installed on PATH. Press Ctrl+P to switch to an available harness or built-in Morpheus, run /auth to configure a provider key, or install `{program}` and run `morpheus doctor`."
+    )
+}
+
+/// Extract completed live user/assistant turns from the active tab for the
+/// built-in `morpheus` loop so Turn 2+ sees Turn 1 without restarting or
+/// running `/resume`. Emits strictly alternating `(user, assistant)` pairs to
+/// satisfy provider role-alternation rules and keep earlier turns immutable for
+/// KV prompt caching.
+fn builtin_conversation_history(entries: &[EntryKind]) -> Vec<Message> {
+    let mut history = Vec::new();
+    let mut pending_user: Option<String> = None;
+    for entry in entries {
+        match entry {
+            EntryKind::User { text, expanded } => {
+                let full = expanded.as_deref().unwrap_or(text.as_str()).trim();
+                if !full.is_empty() {
+                    pending_user = Some(full.to_string());
+                }
+            }
+            EntryKind::Assistant { text, .. } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && trimmed != "(no output)" {
+                    if let Some(user_text) = pending_user.take() {
+                        history.push(Message::user_text(user_text));
+                        history.push(Message::assistant_text(trimmed.to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    history
+}
+
 fn harness_is_available(name: &str) -> bool {
     if name == "morpheus" {
         return true;
@@ -28079,10 +28504,7 @@ fn harness_is_available(name: &str) -> bool {
     let Some(cli) = spec.cli else {
         return false;
     };
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(cli.program).is_file())
+    program_on_path(cli.program)
 }
 
 /// Space-separated multi-token fuzzy subsequence matcher. Higher score = better match.

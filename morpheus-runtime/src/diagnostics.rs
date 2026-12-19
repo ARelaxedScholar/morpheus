@@ -1054,4 +1054,13 @@ mod tests {
         assert_ne!(a, payload_digest("title", "body "));
         assert_ne!(a, payload_digest("Title", "body"));
     }
+
+    #[test]
+    fn sanitize_text_redacts_unsloth_tokens() {
+        let text = "Unsloth auth failed with sk-unsloth-abc1234567890xyz and UNSLOTH_STUDIO_AUTH_TOKEN=secretvalue123";
+        let clean = sanitize_text(text);
+        assert!(!clean.contains("sk-unsloth-abc1234567890xyz"));
+        assert!(!clean.contains("secretvalue123"));
+        assert!(clean.contains("[REDACTED]"));
+    }
 }

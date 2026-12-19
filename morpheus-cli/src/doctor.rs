@@ -458,6 +458,14 @@ fn collect(app: &App, deep: bool, auth: bool) -> Result<Report, CliError> {
             installed.push("morpheus (built-in)");
             continue;
         }
+        if spec.name == "hashmal-py"
+            && !spec
+                .cli
+                .as_ref()
+                .is_some_and(|cli| find_on_path(cli.program).is_some())
+        {
+            continue;
+        }
         let Some(cli) = spec.cli.as_ref() else {
             missing.push(spec.name);
             continue;
@@ -488,48 +496,13 @@ fn collect(app: &App, deep: bool, auth: bool) -> Result<Report, CliError> {
     );
 
     let t = Instant::now();
+    let (provider_targets, bad_provider) = collect_provider_targets(app, engine.as_ref());
     let mut have_key = Vec::new();
     let mut keyless = Vec::new();
-    let mut bad_provider = Vec::new();
-    if let Some(engine) = engine.as_ref() {
-        // Only providers that Morpheus itself calls need a key. External
-        // harnesses authenticate through their own CLIs; a profile's provider
-        // field is inert for them. This keeps the check truthful instead of
-        // demanding keys for credentials the operator does not need.
-        let mut used: Vec<String> = engine
-            .profiles()
-            .iter()
-            .filter(|profile| is_builtin(&profile.harness))
-            .map(|profile| profile.provider.trim().to_string())
-            .filter(|provider| !provider.is_empty())
-            .collect();
-        if let Ok(load) = morpheus_runtime::load_team(&app.dir) {
-            for slot in [
-                morpheus_runtime::TeamSlot::Supervisor,
-                morpheus_runtime::TeamSlot::Implementer,
-                morpheus_runtime::TeamSlot::Reviewer,
-            ] {
-                if let Some(member) = load.config.member(slot) {
-                    if is_builtin(&member.harness) {
-                        if let Some(provider) = member.provider.as_deref() {
-                            used.push(provider.trim().to_string());
-                        }
-                    }
-                }
-            }
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for provider in used.into_iter().filter(|provider| !provider.is_empty()) {
-            if !seen.insert(provider.clone()) {
-                continue;
-            }
-            match morpheus_runtime::providers::ProviderConfig::resolve(&provider, None) {
-                Ok(config) => match config.api_key() {
-                    Ok(_) => have_key.push(provider),
-                    Err(_) => keyless.push(format!("{provider} ({})", config.api_key_env)),
-                },
-                Err(error) => bad_provider.push(format!("{provider}: {error}")),
-            }
+    for config in &provider_targets {
+        match config.api_key() {
+            Ok(_) => have_key.push(config.name.clone()),
+            Err(_) => keyless.push(format!("{} ({})", config.name, config.api_key_env)),
         }
     }
     let status = if !bad_provider.is_empty() {
@@ -541,18 +514,22 @@ fn collect(app: &App, deep: bool, auth: bool) -> Result<Report, CliError> {
     } else {
         Status::Ok
     };
-    let mut detail = if have_key.is_empty() && keyless.is_empty() && bad_provider.is_empty() {
+    let mut parts: Vec<String> = Vec::new();
+    if !have_key.is_empty() {
+        parts.push(format!("ready: {}", have_key.join(", ")));
+    }
+    if !keyless.is_empty() {
+        parts.push(format!("needs a key: {}", keyless.join(", ")));
+    }
+    if !bad_provider.is_empty() {
+        parts.push(format!("invalid: {}", bad_provider.join(", ")));
+    }
+    let detail = if parts.is_empty() {
         "the built-in loop has no provider configured (external harnesses authenticate themselves)"
             .to_string()
     } else {
-        format!("ready: {}", have_key.join(", "))
+        parts.join(" · ")
     };
-    if !keyless.is_empty() {
-        detail.push_str(&format!(" · needs a key: {}", keyless.join(", ")));
-    }
-    if !bad_provider.is_empty() {
-        detail.push_str(&format!(" · invalid: {}", bad_provider.join(", ")));
-    }
     report.push("provider.keys", t, status, detail);
 
     // --- frozen core lockfile ----------------------------------------------
@@ -619,22 +596,15 @@ fn collect(app: &App, deep: bool, auth: bool) -> Result<Report, CliError> {
         let t = Instant::now();
         let mut reachable = Vec::new();
         let mut unreachable = Vec::new();
-        if let Some(engine) = engine.as_ref() {
-            let mut seen = std::collections::BTreeSet::new();
-            for profile in engine.profiles() {
-                let provider = profile.provider.trim();
-                if provider.is_empty() || !seen.insert(provider.to_string()) {
-                    continue;
-                }
-                let Ok(config) =
-                    morpheus_runtime::providers::ProviderConfig::resolve(provider, None)
-                else {
-                    continue;
-                };
-                match tcp_reachable(&config.base_url, Duration::from_secs(3)) {
-                    Some(addr) => reachable.push(format!("{provider} → {addr}")),
-                    None => unreachable.push(provider.to_string()),
-                }
+        let mut seen_endpoints = std::collections::BTreeSet::new();
+        for config in &provider_targets {
+            let key = (config.name.clone(), config.base_url.clone());
+            if !seen_endpoints.insert(key) {
+                continue;
+            }
+            match tcp_reachable(&config.base_url, Duration::from_secs(3)) {
+                Some(addr) => reachable.push(format!("{} → {addr}", config.name)),
+                None => unreachable.push(format!("{} ({})", config.name, config.base_url)),
             }
         }
         report.push(
@@ -677,7 +647,8 @@ fn collect(app: &App, deep: bool, auth: bool) -> Result<Report, CliError> {
     // --- opt-in authenticated provider probe (network I/O, 0 tokens) -------
     if auth {
         let t = Instant::now();
-        let (targets, invalid) = collect_auth_probe_targets(app, engine.as_ref());
+        let targets = &provider_targets;
+        let invalid = &bad_provider;
         if targets.is_empty() && invalid.is_empty() {
             report.push(
                 "provider.auth",
@@ -691,13 +662,21 @@ fn collect(app: &App, deep: bool, auth: bool) -> Result<Report, CliError> {
             let mut unsupported = Vec::new();
             let mut unreachable = Vec::new();
             let mut skipped_no_key = Vec::new();
-            for config in &targets {
+            for config in targets {
                 let label = config.name.as_str();
                 // Providers without a configured credential are already
                 // surfaced by `provider.keys`; only send authenticated probes
-                // when a key is present (or the local endpoint is key-optional).
-                if !config.key_optional && config.api_key().is_err() {
-                    skipped_no_key.push(format!("{label} (missing {})", config.api_key_env));
+                // when a non-empty credential is actually present (key-optional
+                // local endpoints like fallback `ollama` are probed for
+                // reachability by `--deep` / `provider.reach`, not `--auth`).
+                let has_key = config
+                    .api_key()
+                    .map(|k| !k.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_key {
+                    if !config.key_optional {
+                        skipped_no_key.push(format!("{label} (missing {})", config.api_key_env));
+                    }
                     continue;
                 }
                 match probe_provider_auth(config, Duration::from_secs(5)) {
@@ -773,7 +752,7 @@ fn collect(app: &App, deep: bool, auth: bool) -> Result<Report, CliError> {
     Ok(report)
 }
 
-fn collect_auth_probe_targets(
+fn collect_provider_targets(
     app: &App,
     engine: Option<&MorpheusEngine>,
 ) -> (Vec<ProviderConfig>, Vec<String>) {
@@ -811,12 +790,18 @@ fn collect_auth_probe_targets(
             } else {
                 routed.and_then(|m| m.provider.clone()).unwrap_or_default()
             };
-            if !provider.is_empty() {
-                raw_targets.push((
-                    provider,
-                    routed.and_then(|m| m.base_url.clone()),
-                    routed.and_then(|m| m.api_key_env.clone()),
-                ));
+            if !provider.is_empty() && !provider.eq_ignore_ascii_case("local") {
+                let base_url = profile
+                    .base_url
+                    .clone()
+                    .filter(|url| !url.trim().is_empty())
+                    .or_else(|| routed.and_then(|m| m.base_url.clone()));
+                let api_key_env = profile
+                    .api_key_env
+                    .clone()
+                    .filter(|env| !env.trim().is_empty())
+                    .or_else(|| routed.and_then(|m| m.api_key_env.clone()));
+                raw_targets.push((provider, base_url, api_key_env));
             }
         }
     }
@@ -841,12 +826,18 @@ fn collect_auth_probe_targets(
                 } else {
                     routed.and_then(|m| m.provider.clone()).unwrap_or_default()
                 };
-                if !provider.is_empty() {
-                    raw_targets.push((
-                        provider,
-                        routed.and_then(|m| m.base_url.clone()),
-                        routed.and_then(|m| m.api_key_env.clone()),
-                    ));
+                if !provider.is_empty() && !provider.eq_ignore_ascii_case("local") {
+                    let base_url = member
+                        .base_url
+                        .clone()
+                        .filter(|url| !url.trim().is_empty())
+                        .or_else(|| routed.and_then(|m| m.base_url.clone()));
+                    let api_key_env = member
+                        .api_key_env
+                        .clone()
+                        .filter(|env| !env.trim().is_empty())
+                        .or_else(|| routed.and_then(|m| m.api_key_env.clone()));
+                    raw_targets.push((provider, base_url, api_key_env));
                 }
             }
         }
@@ -926,16 +917,14 @@ fn find_on_path(program: &str) -> Option<PathBuf> {
 }
 
 fn find_core_lockfile(workspace: &Path) -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok();
-    for start in [Some(workspace), cwd.as_deref()].into_iter().flatten() {
-        let mut current = Some(start);
-        while let Some(dir) = current {
-            let candidate = dir.join("morpheus-core").join("spec.edw.lock.json");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-            current = dir.parent();
+    let start = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut current = Some(start.as_path());
+    while let Some(dir) = current {
+        let candidate = dir.join("morpheus-core").join("spec.edw.lock.json");
+        if candidate.is_file() {
+            return Some(candidate);
         }
+        current = dir.parent();
     }
     None
 }
@@ -984,11 +973,22 @@ fn tcp_reachable(base_url: &str, timeout: Duration) -> Option<String> {
         (80u16, rest)
     };
     let authority = rest.split('/').next().unwrap_or(rest);
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
-            (host, port.parse::<u16>().ok()?)
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (ipv6_host, tail) = after_bracket.split_once(']')?;
+        if let Some(port_str) = tail.strip_prefix(':') {
+            (ipv6_host, port_str.parse::<u16>().ok()?)
+        } else if tail.is_empty() {
+            (ipv6_host, default_port)
+        } else {
+            return None;
         }
-        _ => (authority, default_port),
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
+                (host, port.parse::<u16>().ok()?)
+            }
+            _ => (authority, default_port),
+        }
     };
     let addrs = (host, port).to_socket_addrs().ok()?;
     for addr in addrs {

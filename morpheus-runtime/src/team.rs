@@ -39,6 +39,12 @@ pub struct TeamMember {
     /// BYOK provider for the built-in loop; ignored by external harnesses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Optional OpenAI-compatible endpoint URL override for the built-in loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Optional API key env var override for the built-in loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
 }
 
 impl TeamMember {
@@ -356,6 +362,8 @@ mod tests {
             model: model.into(),
             model_tier: None,
             provider: None,
+            base_url: None,
+            api_key_env: None,
         }
     }
 
@@ -421,6 +429,8 @@ mod tests {
                 model: "deepseek-v4-flash".into(),
                 model_tier: Some("lower".into()),
                 provider: Some("deepseek".into()),
+                base_url: None,
+                api_key_env: None,
             }),
             ..TeamConfig::default()
         };
@@ -440,6 +450,8 @@ mod tests {
                 model: "m".into(),
                 model_tier: Some("middle".into()),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             ..TeamConfig::default()
         };
@@ -457,5 +469,25 @@ mod tests {
         assert!(!config.delegation_active());
         config.reviewer = Some(member("pi", "m"));
         assert!(config.delegation_active());
+    }
+
+    #[test]
+    fn team_member_round_trips_base_url_and_api_key_env() {
+        let config = TeamConfig {
+            implementer: Some(TeamMember {
+                harness: "morpheus".into(),
+                model: "qwen2.5-coder:32b".into(),
+                model_tier: Some("frontier".into()),
+                provider: Some("ollama".into()),
+                base_url: Some("http://192.168.1.20:11434/v1".into()),
+                api_key_env: Some("CUSTOM_LOCAL_KEY".into()),
+            }),
+            ..TeamConfig::default()
+        };
+        let encoded = config.to_toml().unwrap();
+        assert!(encoded.contains("base_url = \"http://192.168.1.20:11434/v1\""));
+        assert!(encoded.contains("api_key_env = \"CUSTOM_LOCAL_KEY\""));
+        let decoded = TeamConfig::from_toml(&encoded).unwrap();
+        assert_eq!(decoded, config);
     }
 }

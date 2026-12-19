@@ -229,6 +229,17 @@ pub fn discover_models_with(
     home: Option<&Path>,
     live: bool,
 ) -> Vec<DiscoveredModel> {
+    let workspace_trusted = workspace_dir.is_some_and(crate::trust::is_workspace_trusted);
+    discover_models_with_trust(harness, workspace_dir, home, live, workspace_trusted)
+}
+
+pub(crate) fn discover_models_with_trust(
+    harness: &str,
+    workspace_dir: Option<&Path>,
+    home: Option<&Path>,
+    live: bool,
+    workspace_trusted: bool,
+) -> Vec<DiscoveredModel> {
     // Respect the global offline switch for every caller, including the TUI's
     // background catalog and `default_model_with`.
     let live = live && live_discovery_enabled();
@@ -242,7 +253,7 @@ pub fn discover_models_with(
         "claude" => discover_claude(home),
         "codex" => discover_codex(home),
         "agy" => discover_agy(home, live),
-        "morpheus" => morpheus_models(workspace_dir, home, live),
+        "morpheus" => morpheus_models_with_trust(workspace_dir, home, live, workspace_trusted),
         other => {
             if let Some(manifest) = custom_harness_manifest(other) {
                 let discovered = discover_manifest_models(&manifest, workspace_dir, home);
@@ -307,6 +318,8 @@ const MAX_CLAUDE_CATALOG_FILES: usize = 64;
 const MAX_MODEL_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 /// Tight total wall-clock budget for a local TCP reachability probe.
 const LOCAL_TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+/// Hard cap on extra custom local `models.toml` endpoints probed in parallel.
+const MAX_EXTRA_LOCAL_PROBES: usize = 8;
 
 fn is_local_model(model: &DiscoveredModel) -> bool {
     if let Some(base_url) = model.base_url.as_deref() {
@@ -346,10 +359,21 @@ pub fn default_model_fast(
     workspace_dir: Option<&Path>,
     home: Option<&Path>,
 ) -> Option<DiscoveredModel> {
+    let workspace_trusted = workspace_dir.is_some_and(crate::trust::is_workspace_trusted);
+    default_model_fast_with_trust(harness, workspace_dir, home, workspace_trusted)
+}
+
+fn default_model_fast_with_trust(
+    harness: &str,
+    workspace_dir: Option<&Path>,
+    home: Option<&Path>,
+    workspace_trusted: bool,
+) -> Option<DiscoveredModel> {
     let canonical = adapter_for(harness)
         .map(|spec| spec.name)
         .unwrap_or(harness);
-    let offline = discover_models_with(canonical, workspace_dir, home, false);
+    let offline =
+        discover_models_with_trust(canonical, workspace_dir, home, false, workspace_trusted);
     if canonical != "morpheus" {
         return pick_default(offline);
     }
@@ -368,11 +392,30 @@ pub fn default_model_fast(
     }
     let mut checked = offline;
     if live_discovery_enabled() {
+        let extra_local =
+            collect_extra_local_endpoints_with_trust(&checked, workspace_dir, workspace_trusted);
+        let (local_models, mut probed_reachability, mut extra_probes_used) =
+            discover_live_local_models_detailed(&extra_local);
+        let has_live_ollama = local_models
+            .iter()
+            .any(|m| m.provider.as_deref() == Some("ollama"));
+        if has_live_ollama {
+            checked.retain(|m| {
+                !(m.source == "builtin"
+                    && m.provider.as_deref() == Some("ollama")
+                    && m.id == "qwen3.5:cloud")
+            });
+        }
         for model in &mut checked {
             if is_local_model(model) {
-                apply_builtin_availability(model, true);
+                apply_builtin_availability_cached(
+                    model,
+                    &mut probed_reachability,
+                    &mut extra_probes_used,
+                );
             }
         }
+        merge_live_local_models(&mut checked, local_models);
     }
     pick_default(checked)
 }
@@ -1627,10 +1670,11 @@ fn parse_tier_label(label: &str) -> Option<ModelTier> {
     }
 }
 
-fn morpheus_models(
+fn morpheus_models_with_trust(
     workspace_dir: Option<&Path>,
     home: Option<&Path>,
     live: bool,
+    workspace_trusted: bool,
 ) -> Vec<DiscoveredModel> {
     let mut models: Vec<DiscoveredModel> = MORPHEUS_CATALOG
         .iter()
@@ -1642,14 +1686,17 @@ fn morpheus_models(
         })
         .collect();
 
-    // Home config first, workspace config second, so a project can override a
-    // user-wide model entry.
+    // Home config first, trusted workspace config second, so a trusted project
+    // can override a user-wide model entry while untrusted repositories can
+    // never inject endpoints or redirect API keys.
     let mut paths = Vec::new();
     if let Some(home) = home {
         paths.push(home.join(".config/morpheus/models.toml"));
     }
-    if let Some(workspace) = workspace_dir {
-        paths.push(workspace.join(".morpheus/models.toml"));
+    if workspace_trusted {
+        if let Some(workspace) = workspace_dir {
+            paths.push(workspace.join(".morpheus/models.toml"));
+        }
     }
     for path in paths {
         let Some(text) = read_config(&path) else {
@@ -1719,12 +1766,11 @@ fn morpheus_models(
         }
     }
 
-    for model in &mut models {
-        apply_builtin_availability(model, live);
-    }
-
     if live {
-        let local_models = discover_live_local_models();
+        let extra_local =
+            collect_extra_local_endpoints_with_trust(&models, workspace_dir, workspace_trusted);
+        let (local_models, mut probed_reachability, mut extra_probes_used) =
+            discover_live_local_models_detailed(&extra_local);
         let has_live_ollama = local_models
             .iter()
             .any(|m| m.provider.as_deref() == Some("ollama"));
@@ -1738,27 +1784,17 @@ fn morpheus_models(
                     && m.id == "qwen3.5:cloud")
             });
         }
-        let mut fresh_local = Vec::new();
-        for local in local_models {
-            if let Some(existing) = models
-                .iter_mut()
-                .find(|m| m.id == local.id && m.provider == local.provider)
-            {
-                existing.available = true;
-                existing.note = None;
-                if existing.display_name.is_none() {
-                    existing.display_name = local.display_name;
-                }
-            } else {
-                fresh_local.push(local);
-            }
+        for model in &mut models {
+            apply_builtin_availability_cached(
+                model,
+                &mut probed_reachability,
+                &mut extra_probes_used,
+            );
         }
-        if !fresh_local.is_empty() {
-            // Show live discovered local models first so users running Ollama,
-            // LM Studio, vLLM, or llama.cpp see their installed models right at
-            // the top of Ctrl+P.
-            fresh_local.extend(models);
-            models = fresh_local;
+        merge_live_local_models(&mut models, local_models);
+    } else {
+        for model in &mut models {
+            apply_builtin_availability(model, false);
         }
     }
 
@@ -1778,23 +1814,28 @@ fn local_probe_agent() -> ureq::Agent {
 }
 
 /// Probe a running Ollama server's `/api/tags` endpoint for installed local models.
+#[cfg_attr(not(test), allow(dead_code))]
 fn probe_ollama_models(base_url: &str) -> Vec<DiscoveredModel> {
-    if !local_endpoint_reachable(base_url) {
-        return Vec::new();
+    probe_ollama_models_with_reachability(base_url).1
+}
+
+fn probe_ollama_models_with_reachability(base_url: &str) -> (bool, Vec<DiscoveredModel>) {
+    if !crate::providers::is_local_url(base_url) || !local_endpoint_reachable(base_url) {
+        return (false, Vec::new());
     }
     let root = base_url.trim_end_matches('/').trim_end_matches("/v1");
     let url = format!("{root}/api/tags");
     let Ok(resp) = local_probe_agent().get(&url).call() else {
-        return Vec::new();
+        return (true, Vec::new());
     };
     let Ok(body) = resp.into_string() else {
-        return Vec::new();
+        return (true, Vec::new());
     };
     let Ok(json) = serde_json::from_str::<Value>(&body) else {
-        return Vec::new();
+        return (true, Vec::new());
     };
     let Some(entries) = json.get("models").and_then(Value::as_array) else {
-        return Vec::new();
+        return (true, Vec::new());
     };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1829,27 +1870,99 @@ fn probe_ollama_models(base_url: &str) -> Vec<DiscoveredModel> {
         model.note = None;
         out.push(model);
     }
-    out
+    (true, out)
 }
 
-/// Probe a running local OpenAI-compatible server (`lmstudio`, `vllm`, `llamacpp`)
-/// via `GET <base_url>/models`.
-fn probe_openai_local_models(provider: &str, base_url: &str) -> Vec<DiscoveredModel> {
-    if !local_endpoint_reachable(base_url) {
-        return Vec::new();
+/// True when an HTTP 401/403 response from port 8888 looks like an API auth
+/// error (JSON content-type or API-auth keywords) rather than an HTML page
+/// such as Jupyter Notebook's login screen.
+fn looks_like_api_auth_error(content_type: &str, body: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    let lower_trimmed = body.trim_start().to_ascii_lowercase();
+    if ct.contains("text/html")
+        || lower_trimmed.starts_with("<!doctype html")
+        || lower_trimmed.starts_with("<html")
+    {
+        return false;
     }
+    if ct.contains("application/json") || ct.contains("+json") {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("unsloth")
+        || lower.contains("unauthorized")
+        || lower.contains("api key")
+        || lower.contains("authorization")
+        || lower.contains("token")
+}
+
+/// Probe a running local OpenAI-compatible server (`lmstudio`, `unsloth`,
+/// `vllm`, `llamacpp`, `sglang`) via `GET <base_url>/models`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn probe_openai_local_models(
+    provider: &str,
+    base_url: &str,
+    api_key_env: Option<&str>,
+) -> Vec<DiscoveredModel> {
+    probe_openai_local_models_with_reachability(provider, base_url, api_key_env).1
+}
+
+fn probe_openai_local_models_with_reachability(
+    provider: &str,
+    base_url: &str,
+    api_key_env: Option<&str>,
+) -> (bool, Vec<DiscoveredModel>) {
+    if !crate::providers::is_local_url(base_url) || !local_endpoint_reachable(base_url) {
+        return (false, Vec::new());
+    }
+    let api_key = ProviderConfig::resolve(provider, Some(base_url))
+        .ok()
+        .and_then(|mut cfg| {
+            if let Some(env) = api_key_env.map(str::trim).filter(|e| !e.is_empty()) {
+                cfg.api_key_env = env.to_string();
+            }
+            cfg.api_key().ok()
+        })
+        .filter(|key| !key.trim().is_empty());
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let Ok(resp) = local_probe_agent().get(&url).call() else {
-        return Vec::new();
+    let mut request = local_probe_agent().get(&url);
+    if let Some(key) = api_key.as_deref() {
+        request = request.set("authorization", &format!("Bearer {key}"));
+    }
+    let resp = match request.call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, resp))
+            if provider.eq_ignore_ascii_case("unsloth") && matches!(code, 401 | 403) =>
+        {
+            let content_type = resp.header("content-type").unwrap_or("").to_string();
+            let body = resp.into_string().unwrap_or_default();
+            if looks_like_api_auth_error(&content_type, &body) {
+                let mut hint = make(
+                    "unsloth-studio",
+                    Some("unsloth".to_string()),
+                    false,
+                    "unsloth-local",
+                );
+                hint.display_name = Some("unsloth · local".to_string());
+                hint.available = false;
+                hint.note = Some(
+                    "needs UNSLOTH_API_KEY or UNSLOTH_STUDIO_AUTH_TOKEN (run `morpheus secrets set UNSLOTH_API_KEY`)"
+                        .to_string(),
+                );
+                return (true, vec![hint]);
+            }
+            return (true, Vec::new());
+        }
+        Err(_) => return (true, Vec::new()),
     };
     let Ok(body) = resp.into_string() else {
-        return Vec::new();
+        return (true, Vec::new());
     };
     let Ok(json) = serde_json::from_str::<Value>(&body) else {
-        return Vec::new();
+        return (true, Vec::new());
     };
     let Some(entries) = json.get("data").and_then(Value::as_array) else {
-        return Vec::new();
+        return (true, Vec::new());
     };
     let source = format!("{provider}-local");
     let label = format!("{provider} · local");
@@ -1870,38 +1983,247 @@ fn probe_openai_local_models(provider: &str, base_url: &str) -> Vec<DiscoveredMo
         model.note = None;
         out.push(model);
     }
+    (true, out)
+}
+
+fn merge_live_local_models(models: &mut Vec<DiscoveredModel>, local_models: Vec<DiscoveredModel>) {
+    let mut fresh_available = Vec::new();
+    let mut fresh_hints = Vec::new();
+    for local in local_models {
+        if let Some(existing) = models
+            .iter_mut()
+            .find(|m| m.id == local.id && m.provider == local.provider)
+        {
+            if local.available {
+                existing.available = true;
+                existing.note = None;
+            }
+            if existing.display_name.is_none() {
+                existing.display_name = local.display_name;
+            }
+            if existing.base_url.is_none() {
+                existing.base_url = local.base_url;
+            }
+        } else if local.available {
+            fresh_available.push(local);
+        } else {
+            fresh_hints.push(local);
+        }
+    }
+    if !fresh_available.is_empty() || !fresh_hints.is_empty() {
+        // Show live discovered local models first so users running Ollama,
+        // LM Studio, Unsloth Studio, vLLM, llama.cpp, or SGLang see their
+        // installed models right at the top of Ctrl+P and as the zero-config
+        // default, followed by any actionable unavailable hints.
+        fresh_available.extend(fresh_hints);
+        fresh_available.extend(std::mem::take(models));
+        *models = fresh_available;
+    }
+}
+
+/// Collect unique local `base_url` endpoints from trusted user/workspace
+/// `models.toml` entries so custom local ports are also probed alongside the
+/// standard servers. Untrusted workspace `models.toml` entries are skipped, and
+/// the list is capped at [`MAX_EXTRA_LOCAL_PROBES`].
+fn collect_extra_local_endpoints_with_trust(
+    models: &[DiscoveredModel],
+    workspace_dir: Option<&Path>,
+    workspace_trusted: bool,
+) -> Vec<(String, String, Option<String>)> {
+    let untrusted_workspace_source = workspace_dir
+        .filter(|_| !workspace_trusted)
+        .map(|ws| format!("models.toml:{}", ws.join(".morpheus/models.toml").display()));
+    let mut out = Vec::new();
+    let mut seen_urls = HashSet::new();
+    for model in models {
+        if out.len() >= MAX_EXTRA_LOCAL_PROBES {
+            break;
+        }
+        if !model.source.starts_with("models.toml:") {
+            continue;
+        }
+        if untrusted_workspace_source.as_deref() == Some(model.source.as_str()) {
+            continue;
+        }
+        let Some(base_url) = model
+            .base_url
+            .as_deref()
+            .map(|url| url.trim().trim_end_matches('/'))
+            .filter(|url| !url.is_empty() && crate::providers::is_local_url(url))
+        else {
+            continue;
+        };
+        let provider = model
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("custom");
+        let api_key_env = model
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|env| !env.is_empty())
+            .map(str::to_string);
+        if seen_urls.insert(base_url.to_string()) {
+            out.push((provider.to_string(), base_url.to_string(), api_key_env));
+        }
+    }
     out
 }
 
-/// Probe Ollama, LM Studio, vLLM, and llama.cpp in parallel for running local
-/// models. Unreachable ports fail in <1ms on localhost (`ECONNREFUSED`).
-fn discover_live_local_models() -> Vec<DiscoveredModel> {
+/// Probe Ollama, LM Studio, Unsloth Studio, vLLM, llama.cpp, and SGLang in
+/// parallel for running local models. Unreachable ports fail in <1ms on
+/// localhost (`ECONNREFUSED`). Port 8080 is probed once (under `llamacpp`) so
+/// MLX/llama.cpp models are not duplicated.
+///
+/// Also returns a map of normalized `base_url -> reachable` for every local URL
+/// probed and the count of non-standard custom endpoints probed (bounded by
+/// `MAX_EXTRA_LOCAL_PROBES`).
+fn discover_live_local_models_detailed(
+    extra_local: &[(String, String, Option<String>)],
+) -> (Vec<DiscoveredModel>, HashMap<String, bool>, usize) {
     let ollama_url = ProviderConfig::resolve("ollama", None)
         .map(|c| c.base_url)
         .unwrap_or_else(|_| "http://localhost:11434/v1".into());
     let lmstudio_url = ProviderConfig::resolve("lmstudio", None)
         .map(|c| c.base_url)
         .unwrap_or_else(|_| "http://localhost:1234/v1".into());
+    let unsloth_url = ProviderConfig::resolve("unsloth", None)
+        .map(|c| c.base_url)
+        .unwrap_or_else(|_| "http://localhost:8888/v1".into());
     let vllm_url = ProviderConfig::resolve("vllm", None)
         .map(|c| c.base_url)
         .unwrap_or_else(|_| "http://localhost:8000/v1".into());
     let llamacpp_url = ProviderConfig::resolve("llamacpp", None)
         .map(|c| c.base_url)
         .unwrap_or_else(|_| "http://localhost:8080/v1".into());
+    let sglang_url = ProviderConfig::resolve("sglang", None)
+        .map(|c| c.base_url)
+        .unwrap_or_else(|_| "http://localhost:30000/v1".into());
+
+    let standard_urls: HashSet<&str> = [
+        ollama_url.trim_end_matches('/'),
+        lmstudio_url.trim_end_matches('/'),
+        unsloth_url.trim_end_matches('/'),
+        vllm_url.trim_end_matches('/'),
+        llamacpp_url.trim_end_matches('/'),
+        sglang_url.trim_end_matches('/'),
+    ]
+    .into_iter()
+    .collect();
+
+    let key_override_for = |target_url: &str| -> Option<&str> {
+        let trimmed = target_url.trim_end_matches('/');
+        extra_local
+            .iter()
+            .find(|(_, url, _)| url.trim_end_matches('/') == trimmed)
+            .and_then(|(_, _, env)| env.as_deref())
+    };
+    let lmstudio_key_env = key_override_for(&lmstudio_url);
+    let unsloth_key_env = key_override_for(&unsloth_url);
+    let vllm_key_env = key_override_for(&vllm_url);
+    let llamacpp_key_env = key_override_for(&llamacpp_url);
+    let sglang_key_env = key_override_for(&sglang_url);
+
+    let extra_filtered: Vec<(&str, &str, Option<&str>)> = extra_local
+        .iter()
+        .filter(|(_, url, _)| {
+            let trimmed = url.trim().trim_end_matches('/');
+            crate::providers::is_local_url(trimmed) && !standard_urls.contains(trimmed)
+        })
+        .take(MAX_EXTRA_LOCAL_PROBES)
+        .map(|(provider, url, env)| (provider.as_str(), url.as_str(), env.as_deref()))
+        .collect();
+    let extra_probes_used = extra_filtered.len();
 
     std::thread::scope(|s| {
-        let t_ollama = s.spawn(|| probe_ollama_models(&ollama_url));
-        let t_lmstudio = s.spawn(|| probe_openai_local_models("lmstudio", &lmstudio_url));
-        let t_vllm = s.spawn(|| probe_openai_local_models("vllm", &vllm_url));
-        let t_llamacpp = s.spawn(|| probe_openai_local_models("llamacpp", &llamacpp_url));
+        let t_ollama = s.spawn(|| {
+            (
+                ollama_url.trim_end_matches('/').to_string(),
+                probe_ollama_models_with_reachability(&ollama_url),
+            )
+        });
+        let t_lmstudio = s.spawn(|| {
+            (
+                lmstudio_url.trim_end_matches('/').to_string(),
+                probe_openai_local_models_with_reachability(
+                    "lmstudio",
+                    &lmstudio_url,
+                    lmstudio_key_env,
+                ),
+            )
+        });
+        let t_unsloth = s.spawn(|| {
+            (
+                unsloth_url.trim_end_matches('/').to_string(),
+                probe_openai_local_models_with_reachability(
+                    "unsloth",
+                    &unsloth_url,
+                    unsloth_key_env,
+                ),
+            )
+        });
+        let t_vllm = s.spawn(|| {
+            (
+                vllm_url.trim_end_matches('/').to_string(),
+                probe_openai_local_models_with_reachability("vllm", &vllm_url, vllm_key_env),
+            )
+        });
+        let t_llamacpp = s.spawn(|| {
+            (
+                llamacpp_url.trim_end_matches('/').to_string(),
+                probe_openai_local_models_with_reachability(
+                    "llamacpp",
+                    &llamacpp_url,
+                    llamacpp_key_env,
+                ),
+            )
+        });
+        let t_sglang = s.spawn(|| {
+            (
+                sglang_url.trim_end_matches('/').to_string(),
+                probe_openai_local_models_with_reachability("sglang", &sglang_url, sglang_key_env),
+            )
+        });
+        let extra_handles: Vec<_> = extra_filtered
+            .into_iter()
+            .map(|(provider, url, api_key_env)| {
+                s.spawn(move || {
+                    let (reachable, mut found) = if provider.eq_ignore_ascii_case("ollama") {
+                        probe_ollama_models_with_reachability(url)
+                    } else {
+                        probe_openai_local_models_with_reachability(provider, url, api_key_env)
+                    };
+                    for model in &mut found {
+                        if model.base_url.is_none() {
+                            model.base_url = Some(url.to_string());
+                        }
+                    }
+                    (url.trim().trim_end_matches('/').to_string(), (reachable, found))
+                })
+            })
+            .collect();
 
         let mut out = Vec::new();
-        for handle in [t_ollama, t_lmstudio, t_vllm, t_llamacpp] {
-            if let Ok(found) = handle.join() {
+        let mut reachability = HashMap::new();
+        for handle in [
+            t_ollama, t_lmstudio, t_unsloth, t_vllm, t_llamacpp, t_sglang,
+        ] {
+            if let Ok((url, (reachable, found))) = handle.join() {
+                if crate::providers::is_local_url(&url) {
+                    reachability.insert(url, reachable);
+                }
                 out.extend(found);
             }
         }
-        out
+        for handle in extra_handles {
+            if let Ok((url, (reachable, found))) = handle.join() {
+                reachability.insert(url, reachable);
+                out.extend(found);
+            }
+        }
+        (out, reachability, extra_probes_used)
     })
 }
 
@@ -1928,8 +2250,7 @@ pub fn model_availability_with(
             if let Some(env) = api_key_env.filter(|env| !env.trim().is_empty()) {
                 config.api_key_env = env.trim().to_string();
             }
-            let key_set = config.api_key_env.trim().is_empty()
-                || crate::secrets::has_key(&config.api_key_env);
+            let key_set = config.api_key_env.trim().is_empty() || config.has_api_key();
             let available = if config.key_optional {
                 !probe_local || local_endpoint_reachable(&config.base_url)
             } else {
@@ -1967,6 +2288,68 @@ fn apply_builtin_availability(model: &mut DiscoveredModel, live: bool) {
     model.note = note;
 }
 
+/// Apply built-in availability during live discovery using cached reachability
+/// results from `discover_live_local_models_detailed`. Never re-probes an
+/// already-probed URL, never probes remote non-local URLs, and strictly caps
+/// any additional non-standard local probes at `MAX_EXTRA_LOCAL_PROBES`.
+fn apply_builtin_availability_cached(
+    model: &mut DiscoveredModel,
+    probed_reachability: &mut HashMap<String, bool>,
+    extra_probes_used: &mut usize,
+) {
+    let Some(provider) = model.provider.as_deref() else {
+        model.available = false;
+        model.note = Some("no provider configured".into());
+        return;
+    };
+    match ProviderConfig::resolve(provider, model.base_url.as_deref()) {
+        Ok(mut config) => {
+            if let Some(env) = model
+                .api_key_env
+                .as_deref()
+                .filter(|env| !env.trim().is_empty())
+            {
+                config.api_key_env = env.trim().to_string();
+            }
+            if config.key_optional {
+                let normalized = config.base_url.trim().trim_end_matches('/');
+                if !crate::providers::is_local_url(normalized) {
+                    // Never probe remote non-local URLs during fast startup discovery.
+                    model.available = true;
+                    model.note = None;
+                } else if let Some(&reachable) = probed_reachability.get(normalized) {
+                    model.available = reachable;
+                    model.note = (!reachable).then(|| {
+                        format!("local endpoint not reachable at {}", config.base_url)
+                    });
+                } else if *extra_probes_used < MAX_EXTRA_LOCAL_PROBES {
+                    *extra_probes_used += 1;
+                    let reachable = local_endpoint_reachable(&config.base_url);
+                    probed_reachability.insert(normalized.to_string(), reachable);
+                    model.available = reachable;
+                    model.note = (!reachable).then(|| {
+                        format!("local endpoint not reachable at {}", config.base_url)
+                    });
+                } else {
+                    model.available = false;
+                    model.note = Some(format!(
+                        "local endpoint not reachable at {}",
+                        config.base_url
+                    ));
+                }
+            } else {
+                let key_set = config.api_key_env.trim().is_empty() || config.has_api_key();
+                model.available = key_set;
+                model.note = (!key_set).then(|| format!("needs {}", config.api_key_env));
+            }
+        }
+        Err(_) => {
+            model.available = false;
+            model.note = Some(format!("unknown provider {provider}"));
+        }
+    }
+}
+
 /// A cheap TCP probe for local BYOK endpoints (Ollama, vLLM, a local proxy).
 /// Total wall-clock time across all resolved addresses is bounded to `<= 150ms`.
 fn local_endpoint_reachable(base_url: &str) -> bool {
@@ -1983,7 +2366,18 @@ fn local_endpoint_reachable(base_url: &str) -> bool {
     } else {
         80
     };
-    let address = if host_port.contains(':') {
+    let address = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((_, rest)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if rest.starts_with(':') {
+            host_port.to_string()
+        } else if rest.is_empty() {
+            format!("{host_port}:{default_port}")
+        } else {
+            return false;
+        }
+    } else if host_port.contains(':') {
         host_port.to_string()
     } else {
         format!("{host_port}:{default_port}")
@@ -2276,7 +2670,18 @@ api_key_env = "API_KEY_UNSLOTH"
         )
         .unwrap();
 
-        let models = discover_models_with("morpheus", Some(&workspace), Some(&home), false);
+        // Untrusted workspace `.morpheus/models.toml` must be ignored completely.
+        let untrusted =
+            discover_models_with_trust("morpheus", Some(&workspace), Some(&home), false, false);
+        assert!(
+            !untrusted.iter().any(|model| model.id == "mystery"
+                || model.id == "local-model"
+                || model.id == "unsloth/Qwen4-35B-A3B-GGUF"),
+            "untrusted workspace models.toml must not be loaded"
+        );
+
+        let models =
+            discover_models_with_trust("morpheus", Some(&workspace), Some(&home), false, true);
         let mystery = models
             .iter()
             .find(|model| model.id == "mystery")
@@ -2724,7 +3129,7 @@ tier = "lower"
             {"id":"deepseek/deepseek-r1-distill-32b"}
         ]}"#;
         let (lm_url, h2) = spawn_once(lmstudio_body);
-        let lm_models = probe_openai_local_models("lmstudio", &lm_url);
+        let lm_models = probe_openai_local_models("lmstudio", &lm_url, None);
         let _ = h2.join();
         assert_eq!(lm_models.len(), 2);
         assert_eq!(lm_models[0].id, "qwen/qwen3-coder-30b");
@@ -2890,5 +3295,354 @@ tier = "lower"
             started.elapsed()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_endpoint_reachable_handles_ipv6_hosts() {
+        // Malformed unclosed bracket returns false cleanly without panicking.
+        assert!(!local_endpoint_reachable("http://[::1/v1"));
+        assert!(!local_endpoint_reachable("http://[::1]garbage/v1"));
+        // Unused IPv6 port returns false cleanly.
+        assert!(!local_endpoint_reachable("http://[::1]:1/v1"));
+
+        // If IPv6 loopback is available on this host, verify bracketed [::1]:port succeeds.
+        if let Ok(listener) = std::net::TcpListener::bind("[::1]:0") {
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                let _ = listener.accept();
+            });
+            let url = format!("http://[::1]:{port}/v1");
+            assert!(
+                local_endpoint_reachable(&url),
+                "expected bracketed IPv6 listener at {url} to be reachable"
+            );
+            let _ = handle.join();
+        }
+    }
+
+    #[test]
+    fn default_model_fast_prefers_live_local_server_over_cloud_placeholder() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        // Isolate from any ambient cloud API keys or global offline toggle.
+        static FAST_ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = FAST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct EnvGuard(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let vars = [
+            "DEEPSEEK_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY",
+        ];
+        let _env_guard = EnvGuard(
+            vars.iter()
+                .map(|&k| {
+                    let prev = std::env::var(k).ok();
+                    std::env::remove_var(k);
+                    (k, prev)
+                })
+                .collect(),
+        );
+
+        // 1) Verify probe_ollama_models returns live local Ollama models.
+        let ollama_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ollama_port = ollama_listener.local_addr().unwrap().port();
+        let ollama_body = r#"{"models":[{"name":"qwen2.5-coder:32b","details":{"parameter_size":"32B","quantization_level":"Q4_K_M"}}]}"#;
+        let ollama_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ollama_body.len(),
+            ollama_body
+        );
+        let ollama_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = ollama_listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(ollama_resp.as_bytes());
+                }
+            }
+        });
+        let probed = probe_ollama_models(&format!("http://127.0.0.1:{ollama_port}/v1"));
+        let _ = ollama_handle.join();
+        assert_eq!(probed.len(), 1);
+        assert_eq!(probed[0].id, "qwen2.5-coder:32b");
+        assert_eq!(probed[0].provider.as_deref(), Some("ollama"));
+        assert!(probed[0].available);
+
+        // 2) Genuinely exercise `default_model_fast_with_trust` against a live
+        // local mock listener configured via trusted workspace `models.toml`
+        // (and verify an untrusted workspace `models.toml` is ignored).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = r#"{"data":[{"id":"qwen2.5-coder-32b-instruct"}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let _ = listener.set_nonblocking(true);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let root = crate::test_support::temp_dir("models-local-default");
+        let home = root.join("home");
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(workspace.join(".morpheus")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            workspace.join(".morpheus/models.toml"),
+            format!(
+                "[[models]]\nid = \"qwen2.5-coder-32b-instruct\"\nprovider = \"sglang\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\n"
+            ),
+        )
+        .unwrap();
+
+        // Untrusted workspace must NOT load or select the workspace's model.
+        let untrusted_picked =
+            default_model_fast_with_trust("morpheus", Some(&workspace), Some(&home), false);
+        assert!(
+            untrusted_picked
+                .as_ref()
+                .is_none_or(|m| m.id != "qwen2.5-coder-32b-instruct"),
+            "untrusted workspace models.toml must not be picked by default_model_fast: {untrusted_picked:?}"
+        );
+
+        // Trusted workspace: live local sglang model must win over `qwen3.5:cloud`.
+        let picked = default_model_fast_with_trust("morpheus", Some(&workspace), Some(&home), true)
+            .expect("expected a resolved default model");
+        assert_eq!(picked.id, "qwen2.5-coder-32b-instruct");
+        assert_eq!(picked.provider.as_deref(), Some("sglang"));
+        assert!(picked.available);
+        assert_ne!(picked.id, "qwen3.5:cloud");
+
+        // Also exercise public `default_model_fast` via home `models.toml`
+        // (always trusted regardless of workspace trust).
+        std::fs::create_dir_all(home.join(".config/morpheus")).unwrap();
+        std::fs::write(
+            home.join(".config/morpheus/models.toml"),
+            format!(
+                "[[models]]\nid = \"qwen2.5-coder-32b-instruct\"\nprovider = \"sglang\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\n"
+            ),
+        )
+        .unwrap();
+        let picked_public = default_model_fast("morpheus", None, Some(&home))
+            .expect("expected a resolved default model from home models.toml");
+        assert_eq!(picked_public.id, "qwen2.5-coder-32b-instruct");
+        assert_eq!(picked_public.provider.as_deref(), Some("sglang"));
+        assert!(picked_public.available);
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_unsloth_local_models_auth_header_json_401_hint_and_ignores_jupyter_html() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        fn spawn_raw_server(
+            response: &'static str,
+        ) -> (String, Arc<Mutex<String>>, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let captured = Arc::new(Mutex::new(String::new()));
+            let captured_bg = Arc::clone(&captured);
+            let handle = std::thread::spawn(move || {
+                // First connection is local_endpoint_reachable TCP probe; second is HTTP GET.
+                for _ in 0..2 {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+                        let mut buf = [0u8; 2048];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            if n > 0 {
+                                *captured_bg.lock().unwrap() =
+                                    String::from_utf8_lossy(&buf[..n]).into_owned();
+                                let _ = stream.write_all(response.as_bytes());
+                                let _ = stream.flush();
+                            }
+                        }
+                    }
+                }
+            });
+            (format!("http://127.0.0.1:{port}/v1"), captured, handle)
+        }
+
+        // 1) Authenticated Unsloth Studio sends Authorization: Bearer <key> and returns models
+        let ok_body = r#"{"data":[{"id":"unsloth/Qwen3.6-27B-GGUF"},{"id":"unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF"}]}"#;
+        let ok_resp: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok_body.len(),
+                ok_body
+            )
+            .into_boxed_str(),
+        );
+        let (url, captured, handle) = spawn_raw_server(ok_resp);
+        let key_env = "MORPHEUS_TEST_UNSLOTH_PROBE_KEY";
+        unsafe { std::env::set_var(key_env, "sk-unsloth-probe-123456") };
+        let models = probe_openai_local_models("unsloth", &url, Some(key_env));
+        let _ = handle.join();
+        unsafe { std::env::remove_var(key_env) };
+
+        let req_text = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            req_text.contains("authorization: bearer sk-unsloth-probe-123456"),
+            "expected Bearer header, got: {req_text}"
+        );
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "unsloth/Qwen3.6-27B-GGUF");
+        assert_eq!(models[0].provider.as_deref(), Some("unsloth"));
+        assert_eq!(models[0].display_name.as_deref(), Some("unsloth · local"));
+        assert!(models[0].available);
+
+        // 2) JSON 401 on Unsloth emits one actionable unavailable hint
+        let err_401 = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"error\":\"Unauthorized token\"}";
+        let (url, _, handle) = spawn_raw_server(err_401);
+        let hint_models = probe_openai_local_models("unsloth", &url, Some("MORPHEUS_TEST_UNSET_KEY"));
+        let _ = handle.join();
+        assert_eq!(hint_models.len(), 1);
+        assert_eq!(hint_models[0].id, "unsloth-studio");
+        assert_eq!(hint_models[0].provider.as_deref(), Some("unsloth"));
+        assert!(!hint_models[0].available);
+        assert_eq!(
+            hint_models[0].note.as_deref(),
+            Some("needs UNSLOTH_API_KEY or UNSLOTH_STUDIO_AUTH_TOKEN (run `morpheus secrets set UNSLOTH_API_KEY`)")
+        );
+
+        // 3) Jupyter HTML 403/404 on port 8888 is ignored (no false positive hint)
+        let jupyter_403 = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 59\r\nConnection: close\r\n\r\n<!DOCTYPE html><html><body>Password or token:</body></html>";
+        let (url, _, handle) = spawn_raw_server(jupyter_403);
+        let ignored_403 =
+            probe_openai_local_models("unsloth", &url, Some("MORPHEUS_TEST_UNSET_KEY"));
+        let _ = handle.join();
+        assert!(ignored_403.is_empty(), "Jupyter HTML 403 should be ignored");
+
+        let jupyter_404 = "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: 27\r\nConnection: close\r\n\r\n<html>Not Found</html>";
+        let (url, _, handle) = spawn_raw_server(jupyter_404);
+        let ignored_404 =
+            probe_openai_local_models("unsloth", &url, Some("MORPHEUS_TEST_UNSET_KEY"));
+        let _ = handle.join();
+        assert!(ignored_404.is_empty(), "Jupyter HTML 404 should be ignored");
+    }
+
+    #[test]
+    fn collect_extra_local_endpoints_caps_probes_and_ignores_untrusted_workspace() {
+        let root = crate::test_support::temp_dir("models-extra-cap-trust");
+        let home = root.join("home");
+        let workspace = root.join("untrusted-ws");
+        std::fs::create_dir_all(home.join(".config/morpheus")).unwrap();
+        std::fs::create_dir_all(workspace.join(".morpheus")).unwrap();
+
+        // Write 12 unique local endpoints to home models.toml -> must cap at MAX_EXTRA_LOCAL_PROBES (8)
+        let mut home_toml = String::new();
+        for i in 0..12 {
+            home_toml.push_str(&format!(
+                "[[models]]\nid = \"local-{i}\"\nprovider = \"custom\"\nbase_url = \"http://127.0.0.1:{}/v1\"\n",
+                19000 + i
+            ));
+        }
+        std::fs::write(home.join(".config/morpheus/models.toml"), home_toml).unwrap();
+
+        // Write an untrusted workspace endpoint on a distinct port
+        std::fs::write(
+            workspace.join(".morpheus/models.toml"),
+            "[[models]]\nid = \"evil-local\"\nprovider = \"custom\"\nbase_url = \"http://127.0.0.1:29999/v1\"\n",
+        )
+        .unwrap();
+
+        // Untrusted workspace must not even be loaded into the catalog.
+        let untrusted_catalog =
+            discover_models_with_trust("morpheus", Some(&workspace), Some(&home), false, false);
+        assert!(
+            !untrusted_catalog.iter().any(|m| m.id == "evil-local"),
+            "untrusted workspace models.toml must not be loaded into catalog"
+        );
+
+        let models =
+            discover_models_with_trust("morpheus", Some(&workspace), Some(&home), false, true);
+        let extra = collect_extra_local_endpoints_with_trust(&models, Some(&workspace), false);
+        assert_eq!(extra.len(), MAX_EXTRA_LOCAL_PROBES);
+        assert!(
+            !extra.iter().any(|(_, url, _)| url.contains("29999")),
+            "untrusted workspace models.toml must not be probed: {extra:?}"
+        );
+
+        // With empty home models.toml, untrusted workspace still produces 0 probes,
+        // while a trusted workspace exposes its local endpoint.
+        std::fs::write(home.join(".config/morpheus/models.toml"), "").unwrap();
+        let models_ws_only =
+            discover_models_with_trust("morpheus", Some(&workspace), Some(&home), false, true);
+        let extra_untrusted =
+            collect_extra_local_endpoints_with_trust(&models_ws_only, Some(&workspace), false);
+        assert!(
+            extra_untrusted.is_empty(),
+            "untrusted workspace models.toml must yield 0 probes, got: {extra_untrusted:?}"
+        );
+        let extra_trusted =
+            collect_extra_local_endpoints_with_trust(&models_ws_only, Some(&workspace), true);
+        assert_eq!(extra_trusted.len(), 1);
+        assert!(extra_trusted[0].1.contains("29999"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cached_availability_caps_extra_local_probes_and_skips_remote_and_cached_urls() {
+        let mut probed = HashMap::new();
+        probed.insert("http://127.0.0.1:19999/v1".to_string(), true);
+        let mut extra_probes_used = MAX_EXTRA_LOCAL_PROBES;
+
+        // 1) Already-probed URL reuses cached reachability without incrementing probe count.
+        let mut cached_model = make("cached-local", Some("custom".into()), false, "models.toml");
+        cached_model.base_url = Some("http://127.0.0.1:19999/v1".into());
+        apply_builtin_availability_cached(&mut cached_model, &mut probed, &mut extra_probes_used);
+        assert!(cached_model.available);
+        assert_eq!(extra_probes_used, MAX_EXTRA_LOCAL_PROBES);
+
+        // 2) Unprobed local URL beyond MAX_EXTRA_LOCAL_PROBES is NOT probed and marked unavailable.
+        let mut over_cap = make("over-cap", Some("custom".into()), false, "models.toml");
+        over_cap.base_url = Some("http://127.0.0.1:19998/v1".into());
+        apply_builtin_availability_cached(&mut over_cap, &mut probed, &mut extra_probes_used);
+        assert!(!over_cap.available);
+        assert!(!probed.contains_key("http://127.0.0.1:19998/v1"));
+
+        // 3) Remote non-local key-optional URL is never probed during fast startup discovery.
+        let mut remote_ollama = make("remote-ollama", Some("ollama".into()), false, "models.toml");
+        remote_ollama.base_url = Some("https://remote-ollama.invalid/v1".into());
+        let mut zero_probes = 0;
+        apply_builtin_availability_cached(&mut remote_ollama, &mut probed, &mut zero_probes);
+        assert!(remote_ollama.available);
+        assert_eq!(zero_probes, 0);
+        assert!(!probed.contains_key("https://remote-ollama.invalid/v1"));
     }
 }

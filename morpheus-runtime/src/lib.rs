@@ -161,8 +161,10 @@ pub use plugins::{
     PluginKind, PluginManifest, DEFAULT_PLUGIN_TIMEOUT_MS, MAX_PLUGIN_TIMEOUT_MS,
 };
 pub use profiles::{
-    default_profiles, find_profile, load_profile, load_profiles, prompt_section_granted,
-    prompt_section_names, write_default_profiles, PolicyConfig, RoleProfile,
+    default_profiles, detect_default_builtin_provider, detect_default_builtin_provider_with,
+    detect_default_harness_and_provider, detect_default_harness_and_provider_with, find_profile,
+    load_profile, load_profiles, prompt_section_granted, prompt_section_names,
+    write_default_profiles, DetectedDefault, PolicyConfig, RoleProfile,
 };
 pub use providers::{
     decode_base64, detect_image_media_type, encode_base64, image_extension_for_mime,

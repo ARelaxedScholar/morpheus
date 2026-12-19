@@ -792,11 +792,16 @@ pub fn tool_names(tools: &[ToolDefinition]) -> Vec<String> {
 }
 
 /// One allowed delegation target for the orchestrator's `dispatch` tool.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchTarget {
     pub harness: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
 }
 
 /// One observable event from a delegated sub-agent.
@@ -3687,6 +3692,17 @@ fn run_session_dispatch_with_watchdog(
     })
 }
 
+/// True when `name` is a safe environment variable identifier (non-empty,
+/// ASCII alphanumeric or underscore, never starting with `-`).
+pub fn is_valid_api_key_env_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// Build the argv for one delegated child run. Pure and testable; the task is
 /// always a single argument after `--`, never interpolated into a shell.
 fn dispatch_args(
@@ -3720,6 +3736,20 @@ fn dispatch_args(
         if !provider.trim().is_empty() {
             args.push("--provider".to_string());
             args.push(provider.to_string());
+        }
+    }
+    if let Some(base_url) = target.base_url.as_deref() {
+        let trimmed = base_url.trim();
+        if !trimmed.is_empty() {
+            args.push("--base-url".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
+    if let Some(api_key_env) = target.api_key_env.as_deref() {
+        let trimmed = api_key_env.trim();
+        if is_valid_api_key_env_name(trimmed) {
+            args.push("--api-key-env".to_string());
+            args.push(trimmed.to_string());
         }
     }
     if let Some(permission) = config.permission {
@@ -4612,6 +4642,8 @@ mod tests {
                 harness: "morpheus".into(),
                 model: "test-model".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             ..DispatchConfig::default()
         };
@@ -4670,6 +4702,8 @@ mod tests {
                 harness: "claude".into(),
                 model: "sonnet".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             ..DispatchConfig::default()
         };
@@ -4792,6 +4826,8 @@ mod tests {
                 harness: "reasonix".into(),
                 model: "deepseek-v4.1-pro".into(),
                 provider: Some("deepseek".into()),
+                base_url: None,
+                api_key_env: None,
             }),
             reviewer: None,
             tab: "main".into(),
@@ -4849,6 +4885,8 @@ mod tests {
                 harness: "morpheus".into(),
                 model: "fake".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             tab: "main".into(),
             read_only: true,
@@ -4951,6 +4989,8 @@ mod tests {
                 harness: "reasonix".into(),
                 model: "deepseek-v4.1-pro".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             reviewer: None,
             tab: "main".into(),
@@ -5013,6 +5053,8 @@ mod tests {
                 harness: "reasonix".into(),
                 model: "deepseek-v4.1-pro".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             reviewer: None,
             tab: "main".into(),
@@ -5092,6 +5134,8 @@ mod tests {
                 harness: "reasonix".into(),
                 model: "deepseek-v4.1-pro".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             reviewer: None,
             tab: "main".into(),
@@ -5186,6 +5230,8 @@ mod tests {
                 harness: "reasonix".into(),
                 model: "deepseek-v4.1-pro".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             reviewer: None,
             tab: "main".into(),
@@ -5236,6 +5282,8 @@ mod tests {
                 harness: "codex".into(),
                 model: "gpt".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             reviewer: None,
             tab: "main".into(),
@@ -5306,6 +5354,8 @@ echo '{"status":"ok","output":"steered"}'
             harness: "morpheus".into(),
             model: "test".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         };
         let result =
             run_monitored_dispatch(&dir, &config, "reviewer", &target, "test", 3000, None, "r2")
@@ -5339,6 +5389,8 @@ echo '{"status":"ok","output":"steered"}'
                     harness: "morpheus".into(),
                     model: "fake-model".into(),
                     provider: None,
+                    base_url: None,
+                    api_key_env: None,
                 }),
                 tab: "main".into(),
                 timeout_ms: 5_000,
@@ -5987,6 +6039,8 @@ echo '{"status":"ok","output":"steered"}'
                 harness: "morpheus".into(),
                 model: "deepseek-chat".into(),
                 provider: Some("deepseek".into()),
+                base_url: None,
+                api_key_env: None,
             }),
             reviewer: None,
             tab: "main".into(),
@@ -6233,6 +6287,8 @@ echo '{"status":"ok","output":"steered"}'
                 harness: "reasonix".into(),
                 model: "test".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             binary: Some(script),
             monitor: None,
@@ -6321,6 +6377,8 @@ echo '{"status":"ok","output":"steered"}'
                 harness: "reasonix".into(),
                 model: "test".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             binary: Some(script),
             monitor: Some(Arc::new(move |event| {
@@ -6401,6 +6459,8 @@ echo '{"status":"ok","output":"steered"}'
                 harness: "reasonix".into(),
                 model: "test".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             binary: Some(fake_bin),
             ..DispatchConfig::default()
@@ -6433,6 +6493,8 @@ echo '{"status":"ok","output":"steered"}'
                 harness: "reasonix".into(),
                 model: "test".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             binary: Some(missing_bin.clone()),
             ..DispatchConfig::default()
@@ -6462,6 +6524,48 @@ echo '{"status":"ok","output":"steered"}'
             "expected missing bare binary name in error, got: {bare_err}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_args_propagates_base_url_flag() {
+        let dir = crate::test_support::temp_dir("dispatch-args-base-url");
+        let target = DispatchTarget {
+            harness: "morpheus".into(),
+            model: "qwen2.5-coder:32b".into(),
+            provider: Some("ollama".into()),
+            base_url: Some("http://192.168.1.99:11434/v1".into()),
+            api_key_env: Some("CUSTOM_KEY".into()),
+        };
+        let cfg = DispatchConfig {
+            implementer: Some(target.clone()),
+            tab: "main".into(),
+            ..DispatchConfig::default()
+        };
+        let lineage = SessionLineageRecord::delegated("main", None, "implementer", None, None);
+        let args = dispatch_args(&dir, &cfg, "implementer", &target, "do work", &lineage).unwrap();
+        let pos = args
+            .iter()
+            .position(|a| a == "--base-url")
+            .expect("expected --base-url in dispatch args");
+        assert_eq!(args[pos + 1], "http://192.168.1.99:11434/v1");
+        let key_pos = args
+            .iter()
+            .position(|a| a == "--api-key-env")
+            .expect("expected --api-key-env in dispatch args");
+        assert_eq!(args[key_pos + 1], "CUSTOM_KEY");
+
+        // Invalid api_key_env values (leading dash, spaces, shell metachars) must not be forwarded.
+        for bad in ["-BAD", "FOO BAR", "FOO;rm", ""] {
+            let mut bad_target = target.clone();
+            bad_target.api_key_env = Some(bad.into());
+            let bad_args =
+                dispatch_args(&dir, &cfg, "implementer", &bad_target, "do work", &lineage).unwrap();
+            assert!(
+                !bad_args.iter().any(|a| a == "--api-key-env"),
+                "invalid api_key_env {bad:?} must not be forwarded: {bad_args:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

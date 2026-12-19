@@ -377,6 +377,8 @@ pub fn team_overrides(fallback: DispatchConfig, team: &team_config::TeamConfig) 
                 harness: member.harness.clone(),
                 model: member.model.clone(),
                 provider: member.provider.clone(),
+                base_url: member.base_url.clone(),
+                api_key_env: member.api_key_env.clone(),
             })
             .or(current)
     };
@@ -1171,11 +1173,15 @@ mod tests {
                 harness: "codex".into(),
                 model: "gpt-5.4".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             reviewer: Some(DispatchTarget {
                 harness: "claude".into(),
                 model: "opus".into(),
                 provider: None,
+                base_url: None,
+                api_key_env: None,
             }),
             tab: "main".into(),
             permission: Some(PermissionPosture::Ask),
@@ -1714,6 +1720,8 @@ mod tests {
             harness: "morpheus".into(),
             model: "builtin-model".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         });
         assert!(runner.supports_read_only());
         assert!(runner.supports_step_read_only());
@@ -1724,6 +1732,8 @@ mod tests {
             harness: "claude".into(),
             model: "opus".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         });
         assert!(!runner.supports_read_only());
         assert!(runner.supports_step_read_only());
@@ -1732,6 +1742,8 @@ mod tests {
             harness: "pi".into(),
             model: "pi-model".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         });
         assert!(!runner.supports_read_only());
         assert!(!runner.supports_step_read_only());
@@ -2012,6 +2024,8 @@ esac
             harness: "morpheus".into(),
             model: "builtin-model".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         });
         let plan = TeamPlan {
             goal: "one reader".into(),

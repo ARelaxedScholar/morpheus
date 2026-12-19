@@ -26,6 +26,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 type InstructionsCache = Arc<Mutex<Option<(bool, Option<String>)>>>;
 
+/// Marker file created by [`MorpheusEngine::write_default_profiles`] inside
+/// `<workspace>/.morpheus/profiles/` so `open_inner` distinguishes an
+/// initialized workspace profile set (authoritative, replacing defaults) from
+/// ad-hoc overlay files (which augment built-in defaults).
+pub const PROFILES_INITIALIZED_MARKER: &str = ".initialized";
+
 /// One Morpheus workspace. Layout:
 ///
 /// ```text
@@ -127,9 +133,19 @@ impl MorpheusEngine {
         // freehand authority, so they are honored only after the operator
         // trusts this workspace.
         let workspace_trusted = crate::trust::is_workspace_trusted(&workspace);
-        let profiles_dir = workspace.join("profiles");
-        let mut profiles = if workspace_trusted && profiles_dir.is_dir() {
-            let loaded = profiles::load_profiles(&profiles_dir)?;
+        let dot_profiles_dir = workspace.join(".morpheus").join("profiles");
+        let dot_profiles_authoritative =
+            dot_profiles_dir.join(PROFILES_INITIALIZED_MARKER).is_file();
+        let legacy_profiles_dir = workspace.join("profiles");
+        let mut profiles = if workspace_trusted && dot_profiles_authoritative {
+            let loaded = profiles::load_profiles(&dot_profiles_dir)?;
+            if loaded.is_empty() {
+                profiles::default_profiles()
+            } else {
+                loaded
+            }
+        } else if workspace_trusted && legacy_profiles_dir.is_dir() {
+            let loaded = profiles::load_profiles(&legacy_profiles_dir)?;
             if loaded.is_empty() {
                 profiles::default_profiles()
             } else {
@@ -139,13 +155,14 @@ impl MorpheusEngine {
             profiles::default_profiles()
         };
         // Overlay role profiles from `<workspace>/.morpheus/profiles/*.toml`
-        // and `<state_dir>/.morpheus/profiles/*.toml` without replacing the
+        // (when not already loaded authoritatively via `.initialized`) and
+        // `<state_dir>/.morpheus/profiles/*.toml` without replacing the
         // built-in roles. This lets projects define a dedicated role (such as
         // a plugin-only role without bash/read clutter) right alongside
         // `.morpheus/plugins/`.
         let mut overlay_dirs = Vec::new();
-        if workspace_trusted {
-            overlay_dirs.push(workspace.join(".morpheus").join("profiles"));
+        if workspace_trusted && !dot_profiles_authoritative {
+            overlay_dirs.push(dot_profiles_dir);
         }
         if state_dir != workspace {
             let state_root =
@@ -341,7 +358,10 @@ impl MorpheusEngine {
     }
 
     pub fn write_default_profiles(&self) -> Result<Vec<PathBuf>> {
-        profiles::write_default_profiles(self.workspace.join("profiles"))
+        let dir = self.workspace.join(".morpheus").join("profiles");
+        let written = profiles::write_default_profiles(&dir)?;
+        std::fs::write(dir.join(PROFILES_INITIALIZED_MARKER), b"")?;
+        Ok(written)
     }
 
     /// Form a role's grant through the verified narrowing rule.
@@ -1306,5 +1326,50 @@ enum = ["bus", "transformer", "breaker"]
         assert!(engine.plugins_initialized());
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn write_default_profiles_uses_dot_morpheus_profiles_and_supports_legacy() {
+        let workspace = crate::test_support::temp_dir("engine-init-profiles");
+        let state = crate::test_support::temp_dir("engine-init-state");
+        crate::trust::trust_workspace_for_test(&workspace);
+        let engine =
+            MorpheusEngine::open_with_state_dir(&workspace, &state, "host-a", "tab-init").unwrap();
+
+        let written = engine.write_default_profiles().unwrap();
+        assert_eq!(written.len(), 5);
+        assert!(
+            !workspace.join("profiles").exists(),
+            "init must not pollute repo root with profiles/"
+        );
+        let dot_dir = workspace.join(".morpheus").join("profiles");
+        assert!(dot_dir.join(PROFILES_INITIALIZED_MARKER).is_file());
+        assert!(dot_dir.join("implementer.toml").is_file());
+
+        // Removing a profile from an initialized `.morpheus/profiles/` removes
+        // that role authoritatively on reload.
+        std::fs::remove_file(dot_dir.join("implementer.toml")).unwrap();
+        let reloaded =
+            MorpheusEngine::open_with_state_dir(&workspace, &state, "host-a", "tab-init").unwrap();
+        assert!(reloaded.profile("implementer").is_err());
+        assert!(reloaded.profile("orchestrator").is_ok());
+
+        // Legacy `<workspace>/profiles/` still loads when `.morpheus/profiles/.initialized`
+        // is absent.
+        let legacy_ws = crate::test_support::temp_dir("engine-legacy-profiles");
+        let legacy_state = crate::test_support::temp_dir("engine-legacy-state");
+        crate::trust::trust_workspace_for_test(&legacy_ws);
+        crate::profiles::write_default_profiles(legacy_ws.join("profiles")).unwrap();
+        std::fs::remove_file(legacy_ws.join("profiles").join("reviewer.toml")).unwrap();
+        let legacy_engine =
+            MorpheusEngine::open_with_state_dir(&legacy_ws, &legacy_state, "host-a", "tab-legacy")
+                .unwrap();
+        assert!(legacy_engine.profile("reviewer").is_err());
+        assert!(legacy_engine.profile("implementer").is_ok());
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&legacy_ws);
+        let _ = std::fs::remove_dir_all(&legacy_state);
     }
 }

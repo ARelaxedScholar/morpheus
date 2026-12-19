@@ -96,6 +96,26 @@ fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+fn set_toml_string(toml: &str, key: &str, value: &str) -> String {
+    let prefix = format!("{key} = ");
+    let mut replaced = false;
+    let mut out: Vec<String> = toml
+        .lines()
+        .map(|line| {
+            if !replaced && line.trim_start().starts_with(&prefix) {
+                replaced = true;
+                format!("{key} = \"{value}\"")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !replaced {
+        out.push(format!("{key} = \"{value}\""));
+    }
+    out.join("\n") + "\n"
+}
+
 fn ledger_rows(dir: &Path) -> Vec<Value> {
     let output = run_json(dir, &["ledger", "tail", "-n", "100"]);
     assert!(
@@ -126,10 +146,17 @@ fn init_creates_profiles_and_workspace_layout() {
         "free",
     ] {
         assert!(
-            dir.join("profiles").join(format!("{role}.toml")).is_file(),
+            dir.join(".morpheus")
+                .join("profiles")
+                .join(format!("{role}.toml"))
+                .is_file(),
             "missing profile {role}"
         );
     }
+    assert!(
+        !dir.join("profiles").exists(),
+        "morpheus init must not pollute repo root with profiles/"
+    );
     for sub in ["logs", "cards", "handles", ".morpheus"] {
         assert!(
             profile_state_dir(&dir).join(sub).is_dir(),
@@ -221,6 +248,8 @@ fn builtin_dry_run_shows_four_tools_when_freehand_is_off() {
             "implementer",
             "--harness",
             "morpheus",
+            "--provider",
+            "deepseek",
             "--receipts",
             "full",
             "--dry-run",
@@ -383,7 +412,7 @@ esac
         .env("PATH", path)
         .env_remove("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY")
         .arg("--json")
-        .args(["run", "--role", "free", "--dry-run", "hello"])
+        .args(["run", "--role", "free", "--harness", "reasonix", "--dry-run", "hello"])
         .output()
         .expect("spawn morpheus");
     assert!(output.status.success(), "{}", stdout(&output));
@@ -644,8 +673,8 @@ fn read_only_external_harnesses_use_their_native_mode_even_under_allow() {
                 "--json",
                 "--sandbox",
                 "read-only",
-                "--ask-for-approval",
-                "never",
+                "-c",
+                "approval_policy=\"never\"",
                 "inspect only",
                 "-m",
                 "gpt-5.4",
@@ -942,7 +971,13 @@ fn profiles_list_and_show_expose_policy_and_narrowed_grant() {
     assert!(show.status.success());
     let value = json_of(&show);
     assert_eq!(value["profile"]["role"], "implementer");
-    assert_eq!(value["profile"]["adapter_tier"], "wire_overlay");
+    assert!(
+        matches!(
+            value["profile"]["adapter_tier"].as_str(),
+            Some("wire_overlay" | "native_cli")
+        ),
+        "unexpected adapter_tier: {value}"
+    );
     assert_eq!(value["profile"]["barricade"], false);
     assert_eq!(value["profile"]["narrowed_grant"]["allow_freehand"], true);
     assert!(value["profile"]["narrowed_grant"]["toolsets"]
@@ -1453,6 +1488,17 @@ fn capabilities_json_exposes_typed_harness_matrix_and_filters_by_alias() {
     assert_eq!(filtered_list.len(), 1);
     assert_eq!(filtered_list[0]["name"], "morpheus");
 
+    // Private wire-only `hashmal-py` is hidden from the default capabilities
+    // list unless explicitly installed or requested via `--harness`.
+    assert!(
+        !harnesses.iter().any(|h| h["name"] == "hashmal-py"),
+        "hashmal-py must be hidden from default capabilities list: {harnesses:?}"
+    );
+    let explicit_hashmal = run_json(&dir, &["capabilities", "--harness", "hashmal-py"]);
+    assert!(explicit_hashmal.status.success(), "{}", stdout(&explicit_hashmal));
+    let hashmal_val = json_of(&explicit_hashmal);
+    assert_eq!(hashmal_val["harnesses"][0]["name"], "hashmal-py");
+
     // Unknown harness fails cleanly with structured JSON error.
     let bad = run_json(&dir, &["capabilities", "--harness", "does-not-exist"]);
     assert!(!bad.status.success());
@@ -1942,8 +1988,13 @@ fn external_orchestrator_missing_team_target_exits_one_without_dispatch() {
     assert!(run(&dir, &["init"]).status.success());
     // Remove the worker profiles: the plan validator reports a stable
     // configuration tag, which must not enter the repair loop.
-    std::fs::remove_file(dir.join("profiles").join("implementer.toml")).unwrap();
-    std::fs::remove_file(dir.join("profiles").join("reviewer.toml")).unwrap();
+    std::fs::remove_file(
+        dir.join(".morpheus")
+            .join("profiles")
+            .join("implementer.toml"),
+    )
+    .unwrap();
+    std::fs::remove_file(dir.join(".morpheus").join("profiles").join("reviewer.toml")).unwrap();
     let sentinel = dir.join("dispatched.sentinel");
     let plan = "```morpheus-plan\n{\"goal\":\"ship it\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"}]}\n```";
     let bin = fake_plan_bins(plan, &sentinel);
@@ -2105,6 +2156,13 @@ fn fake_full_plan_bins_with_reviewer_repairs(plan_result: &str, sentinel: &Path)
 fn a_plan_without_a_reviewer_reports_unverified_not_pass() {
     let dir = temp_dir("orchestrator-unreviewed");
     assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus").join("team.toml"),
+        "implementer = { harness = \"reasonix\", model = \"deepseek-v4.1-pro\" }\n",
+    )
+    .unwrap();
     let sentinel = dir.join("dispatched.sentinel");
     let plan = "```morpheus-plan\n{\"goal\":\"ship it\",\"steps\":[{\"id\":\"s1\",\"role\":\"implementer\",\"task\":\"do it\"}]}\n```";
     let bin = fake_full_plan_bins(plan, &sentinel);
@@ -2131,7 +2189,7 @@ fn external_orchestrator_repairs_a_reviewer_verdict() {
     let dir = temp_dir("orchestrator-verdict-repair");
     assert!(run(&dir, &["init"]).status.success());
     assert!(run(&dir, &["trust"]).status.success());
-    let reviewer_profile = dir.join("profiles").join("reviewer.toml");
+    let reviewer_profile = dir.join(".morpheus").join("profiles").join("reviewer.toml");
     let profile = std::fs::read_to_string(&reviewer_profile)
         .unwrap()
         .replace("barricade = true", "barricade = false");
@@ -2342,6 +2400,13 @@ fn top_level_and_malformed_dispatch_context_leave_primary_tabs_alone() {
 fn pane_live_turn_prints_clean_text_and_one_muted_footer() {
     let dir = temp_dir("pane-live");
     assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    let imp_path = dir.join(".morpheus").join("profiles").join("implementer.toml");
+    let imp = std::fs::read_to_string(&imp_path).unwrap();
+    let imp = set_toml_string(&imp, "harness", "reasonix");
+    let imp = set_toml_string(&imp, "adapter_tier", "wire_overlay");
+    let imp = set_toml_string(&imp, "model", "deepseek-v4.1-pro");
+    std::fs::write(&imp_path, imp).unwrap();
     let bin = fake_reasonix();
     let path = format!(
         "{}:{}",
@@ -2405,7 +2470,9 @@ fn opencode_dry_run_builds_the_official_headless_command() {
     // not request toolset or prompt-section restriction so the official
     // command is exactly the documented one.
     std::fs::write(
-        dir.join("profiles").join("opencode_probe.toml"),
+        dir.join(".morpheus")
+            .join("profiles")
+            .join("opencode_probe.toml"),
         r#"
 role = "opencode_probe"
 harness = "opencode"
@@ -2960,6 +3027,13 @@ fn learn_turns_a_mark_into_memory_without_duplicating_it() {
 fn pane_runs_a_scripted_session_under_the_same_chrome() {
     let dir = temp_dir("pane");
     assert!(run(&dir, &["init"]).status.success());
+    assert!(run(&dir, &["trust"]).status.success());
+    let imp_path = dir.join(".morpheus").join("profiles").join("implementer.toml");
+    let imp = std::fs::read_to_string(&imp_path).unwrap();
+    let imp = set_toml_string(&imp, "harness", "reasonix");
+    let imp = set_toml_string(&imp, "adapter_tier", "wire_overlay");
+    let imp = set_toml_string(&imp, "model", "deepseek-v4.1-pro");
+    std::fs::write(&imp_path, imp).unwrap();
     let output = run_with_stdin(
         &dir,
         &["pane"],
@@ -3867,6 +3941,7 @@ fn builtin_run_uses_a_model_specific_base_url() {
         }
     });
 
+    assert!(run(&dir, &["trust"]).status.success());
     std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
     std::fs::write(
         dir.join(".morpheus/models.toml"),
@@ -4405,11 +4480,13 @@ fn builtin_orchestrator_in_process_dispatch_has_no_default_deadline() {
 
     // Route the implementer slot to the built-in harness so the orchestrator's
     // `dispatch` uses the in-process fast path.
-    let profile_path = dir.join("profiles").join("implementer.toml");
+    let profile_path = dir
+        .join(".morpheus")
+        .join("profiles")
+        .join("implementer.toml");
     let profile = std::fs::read_to_string(&profile_path).unwrap();
-    let profile = profile
-        .replace("harness = \"reasonix\"", "harness = \"morpheus\"")
-        .replace("provider = \"deepseek\"", "provider = \"ollama\"");
+    let profile = set_toml_string(&profile, "harness", "morpheus");
+    let profile = set_toml_string(&profile, "provider", "ollama");
     std::fs::write(&profile_path, profile).unwrap();
 
     let (base_url, stop, child_requests, server) = spawn_dispatch_script_server();
@@ -4736,7 +4813,7 @@ fn external_read_only_plan_step_enforces_the_native_flag() {
     assert!(run(&dir, &["trust"]).status.success());
     // The default reviewer is Claude. Disable the artifact barricade so the
     // fake transport envelope is the only thing under test.
-    let reviewer_profile = dir.join("profiles").join("reviewer.toml");
+    let reviewer_profile = dir.join(".morpheus").join("profiles").join("reviewer.toml");
     let profile = std::fs::read_to_string(&reviewer_profile)
         .unwrap()
         .replace("barricade = true", "barricade = false");
@@ -6109,11 +6186,13 @@ fn live_peer_message_reaches_paused_builtin_worker_directly_once() {
     std::fs::write(dir.join("target.txt"), "hello workspace\n").unwrap();
 
     // Route the implementer slot to the built-in harness on our local provider.
-    let profile_path = dir.join("profiles").join("implementer.toml");
+    let profile_path = dir
+        .join(".morpheus")
+        .join("profiles")
+        .join("implementer.toml");
     let profile_toml = std::fs::read_to_string(&profile_path).unwrap();
-    let profile_toml = profile_toml
-        .replace("harness = \"reasonix\"", "harness = \"morpheus\"")
-        .replace("provider = \"deepseek\"", "provider = \"ollama\"");
+    let profile_toml = set_toml_string(&profile_toml, "harness", "morpheus");
+    let profile_toml = set_toml_string(&profile_toml, "provider", "ollama");
     std::fs::write(&profile_path, profile_toml).unwrap();
 
     // Register an active sibling reviewer under the same parent tab ("main")
@@ -6399,11 +6478,15 @@ fn external_harness_plan_step_drains_queued_pending_messages_before_launch() {
             harness: "codex".into(),
             model: "o4-mini".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         }),
         reviewer: Some(DispatchTarget {
             harness: "claude".into(),
             model: "claude-opus".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         }),
         ..DispatchConfig::default()
     };
@@ -6527,11 +6610,15 @@ fn external_harness_retry_after_failure_delivers_unread_messages() {
             harness: "codex".into(),
             model: "o4-mini".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         }),
         reviewer: Some(DispatchTarget {
             harness: "claude".into(),
             model: "claude-opus".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         }),
         ..DispatchConfig::default()
     };
@@ -8052,10 +8139,12 @@ fn quiet_alive_delegated_child_emits_waiting_in_agents_watch_while_crashed_child
     let dir = temp_dir("quiet-watchdog-cli");
     assert!(run(&dir, &["init"]).status.success());
     assert!(run(&dir, &["trust"]).status.success());
-    let profile_path = dir.join("profiles/implementer.toml");
-    let profile = std::fs::read_to_string(&profile_path)
-        .unwrap()
-        .replace("harness = \"reasonix\"", "harness = \"claude\"");
+    let profile_path = dir.join(".morpheus/profiles/implementer.toml");
+    let profile = set_toml_string(
+        &std::fs::read_to_string(&profile_path).unwrap(),
+        "harness",
+        "claude",
+    );
     std::fs::write(&profile_path, profile).unwrap();
 
     let bin = dir.join("bin");
@@ -8504,10 +8593,12 @@ fn native_cli_interrupt_resume_steering_records_receipts_and_rejects_without_ses
     let dir = temp_dir("ki4-steer-cli");
     assert!(run(&dir, &["init"]).status.success());
     assert!(run(&dir, &["trust"]).status.success());
-    let profile_path = dir.join("profiles/implementer.toml");
-    let profile = std::fs::read_to_string(&profile_path)
-        .unwrap()
-        .replace("harness = \"reasonix\"", "harness = \"claude\"");
+    let profile_path = dir.join(".morpheus/profiles/implementer.toml");
+    let profile = set_toml_string(
+        &std::fs::read_to_string(&profile_path).unwrap(),
+        "harness",
+        "claude",
+    );
     std::fs::write(&profile_path, profile).unwrap();
 
     let bin = dir.join("bin");
@@ -8811,11 +8902,15 @@ fn run_self_dispatch_mutation_test(label: &str, mutate_binary_script: &str) {
             harness: "codex".into(),
             model: "o4-mini".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         }),
         reviewer: Some(DispatchTarget {
             harness: "claude".into(),
             model: "claude-opus".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         }),
         ..DispatchConfig::default()
     };
@@ -8903,4 +8998,144 @@ fn self_dispatch_survives_atomic_binary_replace() {
 #[test]
 fn self_dispatch_survives_unlinked_binary() {
     run_self_dispatch_mutation_test("dsp-001-unlink-binary", "rm -f \"$BIN\"");
+}
+
+#[test]
+fn cli_dry_run_and_doctor_honor_base_url_and_api_key_env() {
+    use std::net::TcpListener;
+
+    let dir = temp_dir("cli-local-base-url-doctor");
+    // Trust workspace so .morpheus/team.toml and .morpheus/models.toml are active.
+    let trust = base(&dir).args(["trust"]).output().unwrap();
+    assert!(trust.status.success(), "trust failed: {}", stdout(&trust));
+
+    // Bind a local TCP listener so doctor --deep provider.reach sees it reachable.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+
+    // 1) Profile with base_url -> `run --dry-run` honors it without --base-url flag.
+    let profiles_dir = dir.join(".morpheus/profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    let mut profile = morpheus_runtime::profiles::default_profiles()
+        .into_iter()
+        .find(|p| p.role == "free")
+        .unwrap();
+    profile.harness = "morpheus".into();
+    profile.provider = "sglang".into();
+    profile.base_url = Some(base_url.clone());
+    profile.model = "qwen2.5-coder:32b".into();
+    std::fs::write(
+        profiles_dir.join("free.toml"),
+        toml::to_string_pretty(&profile).unwrap(),
+    )
+    .unwrap();
+
+    let dry_out = base(&dir)
+        .args([
+            "--json",
+            "run",
+            "--role",
+            "free",
+            "--harness",
+            "morpheus",
+            "--dry-run",
+            "hello local",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "dry-run failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&dry_out),
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json = json_of(&dry_out);
+    assert_eq!(dry_json["provider"], "sglang");
+    assert_eq!(dry_json["base_url"], base_url);
+
+    // 2) team.toml with custom local base_url -> doctor --deep --json sees it
+    // as ready in provider.keys and reachable in provider.reach.
+    std::fs::write(
+        dir.join(".morpheus/team.toml"),
+        format!(
+            "[implementer]\nharness = \"morpheus\"\nmodel = \"qwen3-32b\"\nprovider = \"custom\"\nbase_url = \"{base_url}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let doc_out = base(&dir)
+        .args(["--json", "doctor", "--deep"])
+        .output()
+        .unwrap();
+    let doc_json = json_of(&doc_out);
+    let checks = doc_json["checks"].as_array().unwrap();
+    let keys_check = checks.iter().find(|c| c["id"] == "provider.keys").unwrap();
+    let keys_detail = keys_check["detail"].as_str().unwrap();
+    assert!(
+        keys_detail.contains("sglang") && keys_detail.contains("custom"),
+        "expected sglang and custom in provider.keys detail: {keys_detail}"
+    );
+    let reach_check = checks.iter().find(|c| c["id"] == "provider.reach").unwrap();
+    let reach_detail = reach_check["detail"].as_str().unwrap();
+    assert!(
+        reach_detail.contains("sglang →") && reach_detail.contains("custom →"),
+        "expected sglang and custom reachable in provider.reach: {reach_detail}"
+    );
+
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_defaults_to_free_role_when_role_flag_is_omitted() {
+    let dir = temp_dir("run-default-role");
+    let output = run_json(&dir, &["run", "--harness", "morpheus", "--dry-run", "hello"]);
+    assert!(
+        output.status.success(),
+        "morpheus run without --role must default to free:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["role"], "free", "{value:#}");
+
+    // Default `--role free` must also work cleanly against external harnesses
+    // whose adapter lacks toolset/prompt-section restrictions (e.g., codex).
+    let codex_out = run_json(&dir, &["run", "--harness", "codex", "--dry-run", "hello"]);
+    assert!(
+        codex_out.status.success(),
+        "morpheus run --harness codex without --role must succeed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&codex_out),
+        String::from_utf8_lossy(&codex_out.stderr)
+    );
+    let codex_val = json_of(&codex_out);
+    assert_eq!(codex_val["role"], "free", "{codex_val:#}");
+    assert_eq!(codex_val["harness"], "codex", "{codex_val:#}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_preserves_legacy_profiles_directory_for_backwards_compatibility() {
+    let dir = temp_dir("init-legacy-profiles");
+    let legacy = dir.join("profiles");
+    std::fs::create_dir_all(&legacy).unwrap();
+    morpheus_runtime::write_default_profiles(&legacy).unwrap();
+
+    let output = run_json(&dir, &["init"]);
+    assert!(
+        output.status.success(),
+        "init with legacy profiles/ failed: {}",
+        stdout(&output)
+    );
+    let value = json_of(&output);
+    assert_eq!(value["profiles"]["kept_existing"], true);
+    assert_eq!(value["profiles"]["count"], 5);
+    assert!(
+        !dir.join(".morpheus").join("profiles").exists(),
+        "must not duplicate profiles into .morpheus/profiles when legacy profiles/ already exists"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

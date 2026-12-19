@@ -24,6 +24,61 @@ use std::time::{Duration, Instant};
 // chrome (spinners, elapsed timers) stays at a cheaper 60ms grid.
 pub(super) const EMBLEM_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 pub(super) const BUSY_FRAME_INTERVAL: Duration = Duration::from_millis(60);
+/// Brief intro spin on launch so the emblem settles into a crisp static pose
+/// instead of burning idle CPU at 60 FPS indefinitely.
+pub(super) const EMBLEM_INTRO_DURATION: Duration = Duration::from_millis(1500);
+
+/// Animation mode for the welcome pentachoron emblem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EmblemAnimMode {
+    /// Animate for [`EMBLEM_INTRO_DURATION`] after launch, then settle static.
+    IntroThenStatic,
+    /// Render static immediately on launch (`MORPHEUS_EMBLEM_ANIM=0|off|static`).
+    Static,
+    /// Opt-in continuous 60 FPS animation (`MORPHEUS_EMBLEM_ANIM=1|true|on|continuous`).
+    Continuous,
+}
+
+pub(super) fn emblem_anim_mode_from_env() -> EmblemAnimMode {
+    match std::env::var("MORPHEUS_EMBLEM_ANIM")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("1" | "true" | "yes" | "on" | "continuous" | "always") => EmblemAnimMode::Continuous,
+        Some("0" | "false" | "no" | "off" | "static") => EmblemAnimMode::Static,
+        _ => EmblemAnimMode::IntroThenStatic,
+    }
+}
+
+pub(super) fn should_animate_emblem(
+    elapsed: Duration,
+    emblem_visible: bool,
+    voice_active: bool,
+    mode: EmblemAnimMode,
+) -> bool {
+    if voice_active {
+        return true;
+    }
+    if !emblem_visible {
+        return false;
+    }
+    match mode {
+        EmblemAnimMode::Continuous => true,
+        EmblemAnimMode::Static => false,
+        EmblemAnimMode::IntroThenStatic => elapsed < EMBLEM_INTRO_DURATION,
+    }
+}
+
+pub(super) fn emblem_pose_secs(elapsed: Duration, mode: EmblemAnimMode) -> f64 {
+    match mode {
+        EmblemAnimMode::Continuous => elapsed.as_secs_f64(),
+        EmblemAnimMode::Static => EMBLEM_INTRO_DURATION.as_secs_f64(),
+        EmblemAnimMode::IntroThenStatic => elapsed.min(EMBLEM_INTRO_DURATION).as_secs_f64(),
+    }
+}
 
 /// Advance the emblem's animation clock by one frame.
 ///

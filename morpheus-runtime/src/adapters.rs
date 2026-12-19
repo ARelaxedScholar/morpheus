@@ -97,7 +97,7 @@ impl PermissionPosture {
 /// `Ask` deliberately stays close to the harness default: Morpheus has no
 /// out-of-band prompt bridge for a non-interactive CLI, so it at least prevents
 /// a prompt that nobody can answer (Claude `--permission-prompts none`, Codex
-/// `--ask-for-approval never`).
+/// `-c approval_policy="never"`).
 pub fn cli_permission_args(harness: &str, posture: PermissionPosture) -> &'static [&'static str] {
     use PermissionPosture::{Allow, Ask, Reject};
     match (harness, posture) {
@@ -111,8 +111,8 @@ pub fn cli_permission_args(harness: &str, posture: PermissionPosture) -> &'stati
         ],
         ("claude", Ask) => &["--permission-prompts", "none"],
         ("claude", Allow) => &["--dangerously-skip-permissions"],
-        ("codex", Reject) => &["--sandbox", "read-only", "--ask-for-approval", "never"],
-        ("codex", Ask) => &["--ask-for-approval", "never"],
+        ("codex", Reject) => &["--sandbox", "read-only", "-c", "approval_policy=\"never\""],
+        ("codex", Ask) => &["-c", "approval_policy=\"never\""],
         ("codex", Allow) => &["--dangerously-bypass-approvals-and-sandbox"],
         ("opencode", Allow) => &["--auto"],
         _ => &[],
@@ -1939,6 +1939,43 @@ fn tool_allowed(tool: &Value, mask: u64) -> bool {
 /// gets killed.
 const TERMINAL_EVENT_EXIT_GRACE: Duration = Duration::from_millis(500);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalStreamEvent {
+    /// Turn ended cleanly (e.g. `pi` `agent_settled` or `claude` `result` with `is_error != true`).
+    Ok { lingering_process: bool },
+    /// Turn ended with an explicit error (e.g. `claude` `result` with `is_error: true`
+    /// or `subtype` starting with `"error"`). Must never synthesize exit code 0.
+    Error,
+}
+
+impl TerminalStreamEvent {
+    fn exit_grace(self) -> Duration {
+        match self {
+            // `pi` intentionally keeps its stdout pipe open after `agent_settled`;
+            // reap it quickly once the turn is settled.
+            Self::Ok {
+                lingering_process: true,
+            } => TERMINAL_EVENT_EXIT_GRACE,
+            // `claude` exits on its own (~1s teardown) after emitting `result`;
+            // give it enough grace to report its real exit code instead of
+            // killing it prematurely.
+            Self::Ok {
+                lingering_process: false,
+            }
+            | Self::Error => Duration::from_millis(2_000),
+        }
+    }
+
+    fn resolve_status_code(status: std::process::ExitStatus, event: Option<Self>) -> Option<i32> {
+        match (status.code(), event) {
+            (Some(code), _) => Some(code),
+            (None, Some(Self::Ok { .. })) => Some(0),
+            (None, Some(Self::Error)) => Some(1),
+            (None, None) => None,
+        }
+    }
+}
+
 /// Does this stdout line close the turn, even if the child keeps running?
 ///
 /// A turn ends when the harness *says* it ended, not when the process happens
@@ -1947,23 +1984,40 @@ const TERMINAL_EVENT_EXIT_GRACE: Duration = Duration::from_millis(500);
 /// so an EOF-only reader kept the turn — and the TUI's "streaming" block —
 /// alive long after the answer was complete. Only documented markers count; an
 /// unknown event, or an unparseable line, keeps the plain EOF contract.
-fn terminal_stream_event(line: &str) -> bool {
+fn terminal_stream_event(line: &str) -> Option<TerminalStreamEvent> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
-        return false;
+        return None;
     }
     let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-        return false;
+        return None;
     };
     match value.get("type").and_then(Value::as_str) {
         // pi: "Pi will not continue automatically". `agent_end` does not close
         // the turn — retries, compaction recovery or steering may follow.
-        Some("agent_settled") => true,
+        Some("agent_settled") => Some(TerminalStreamEvent::Ok {
+            lingering_process: true,
+        }),
         // claude `-p --output-format stream-json`: the turn's result carries a
         // `subtype`. A bare `{"type": "result"}` from some other payload must
-        // not be mistaken for the end of a live turn.
-        Some("result") => value.get("subtype").is_some(),
-        _ => false,
+        // not be mistaken for the end of a live turn. When `is_error` is true
+        // (or `subtype` is an error subtype), never forge exit code 0.
+        Some("result") => {
+            let subtype = value.get("subtype").and_then(Value::as_str)?;
+            let is_error = value
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || subtype.starts_with("error");
+            if is_error {
+                Some(TerminalStreamEvent::Error)
+            } else {
+                Some(TerminalStreamEvent::Ok {
+                    lingering_process: false,
+                })
+            }
+        }
+        _ => None,
     }
 }
 
@@ -2191,7 +2245,7 @@ impl<'a> NativeCli<'a> {
         if read_only_role && spec.name == "codex" {
             permission_args.clear();
             permission_args.extend(
-                ["--sandbox", "read-only", "--ask-for-approval", "never"].map(str::to_string),
+                ["--sandbox", "read-only", "-c", "approval_policy=\"never\""].map(str::to_string),
             );
         }
         // opencode documents a read-only `plan` agent and no tool allowlist.
@@ -2237,7 +2291,19 @@ impl<'a> NativeCli<'a> {
             if let Some(effort) = effort {
                 args.extend(["-c".to_string(), format!("model_reasoning_effort={effort}")]);
             }
-            args.extend(permission_args);
+            // `codex exec resume` rejects `--sandbox <mode>`; translate it to
+            // the `-c sandbox_mode="<mode>"` config override it accepts.
+            let mut idx = 0;
+            while idx < permission_args.len() {
+                if permission_args[idx] == "--sandbox" && idx + 1 < permission_args.len() {
+                    args.push("-c".to_string());
+                    args.push(format!("sandbox_mode=\"{}\"", permission_args[idx + 1]));
+                    idx += 2;
+                } else {
+                    args.push(permission_args[idx].clone());
+                    idx += 1;
+                }
+            }
             if let Some(sid) = session_id {
                 args.push(sid.to_string());
             }
@@ -2815,7 +2881,7 @@ impl<'a> NativeCli<'a> {
 
         let mut collected = String::new();
         let mut read_err = None;
-        let mut turn_closed = false;
+        let mut terminal_event: Option<TerminalStreamEvent> = None;
         let mut cancelled = false;
 
         if let Some(cancel_flag) = cancel {
@@ -2865,8 +2931,8 @@ impl<'a> NativeCli<'a> {
                                 MAX_NATIVE_CLI_STDOUT_BYTES,
                             );
                         }
-                        if terminal_stream_event(&line) {
-                            turn_closed = true;
+                        if let Some(event) = terminal_stream_event(&line) {
+                            terminal_event = Some(event);
                             break;
                         }
                     }
@@ -2903,8 +2969,8 @@ impl<'a> NativeCli<'a> {
                     spec.name
                 )));
             }
-            if turn_closed {
-                let deadline = Instant::now() + TERMINAL_EVENT_EXIT_GRACE;
+            if let Some(event) = terminal_event {
+                let deadline = Instant::now() + event.exit_grace();
                 while Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
                     if cancel_flag.load(Ordering::Relaxed) {
                         break;
@@ -2932,7 +2998,7 @@ impl<'a> NativeCli<'a> {
 
             return Ok(NativeCliResult {
                 request_id: ctx.request_id.clone(),
-                status_code: status.code().or(turn_closed.then_some(0)),
+                status_code: TerminalStreamEvent::resolve_status_code(status, terminal_event),
                 stdout: collected,
                 stderr,
                 metrics,
@@ -2951,8 +3017,8 @@ impl<'a> NativeCli<'a> {
                         on_stdout_line(line);
                         append_bounded_stdout(&mut collected, line, MAX_NATIVE_CLI_STDOUT_BYTES);
                     }
-                    if terminal_stream_event(line) {
-                        turn_closed = true;
+                    if let Some(event) = terminal_stream_event(line) {
+                        terminal_event = Some(event);
                         break;
                     }
                 }
@@ -2978,8 +3044,8 @@ impl<'a> NativeCli<'a> {
         // The turn is already over and recorded; a one-shot child that keeps
         // running afterwards (pi holds its stdout pipe open forever) must not
         // keep the caller waiting for an EOF that is never coming.
-        if turn_closed {
-            let deadline = Instant::now() + TERMINAL_EVENT_EXIT_GRACE;
+        if let Some(event) = terminal_event {
+            let deadline = Instant::now() + event.exit_grace();
             while Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -3004,10 +3070,10 @@ impl<'a> NativeCli<'a> {
 
         Ok(NativeCliResult {
             request_id: ctx.request_id.clone(),
-            // A child killed after its own terminal event ended the turn
-            // successfully; reporting "no exit code" here would make callers
-            // treat a good turn as a crash (`exit_ok` is a real gate).
-            status_code: status.code().or(turn_closed.then_some(0)),
+            // A child killed after a clean terminal event ended the turn
+            // successfully; an error terminal event (`is_error: true`) must
+            // never synthesize exit code 0.
+            status_code: TerminalStreamEvent::resolve_status_code(status, terminal_event),
             stdout: collected,
             stderr,
             metrics,
@@ -3271,7 +3337,7 @@ impl<'a> NativeCli<'a> {
 
             let mut collected = String::new();
             let mut read_err = None;
-            let mut turn_closed = false;
+            let mut terminal_event: Option<TerminalStreamEvent> = None;
             let mut interrupted_steers: Option<Vec<String>> = None;
 
             loop {
@@ -3294,8 +3360,8 @@ impl<'a> NativeCli<'a> {
                         on_stdout_line(&line);
                         collected.push_str(&line);
                         collected.push('\n');
-                        if terminal_stream_event(&line) {
-                            turn_closed = true;
+                        if let Some(event) = terminal_stream_event(&line) {
+                            terminal_event = Some(event);
                             break;
                         }
                     }
@@ -3352,8 +3418,8 @@ impl<'a> NativeCli<'a> {
                 )));
             }
 
-            if turn_closed {
-                let deadline = Instant::now() + TERMINAL_EVENT_EXIT_GRACE;
+            if let Some(event) = terminal_event {
+                let deadline = Instant::now() + event.exit_grace();
                 while Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
                     std::thread::sleep(Duration::from_millis(25));
                 }
@@ -3380,7 +3446,7 @@ impl<'a> NativeCli<'a> {
 
             return Ok(NativeCliResult {
                 request_id: ctx.request_id.clone(),
-                status_code: status.code().or(turn_closed.then_some(0)),
+                status_code: TerminalStreamEvent::resolve_status_code(status, terminal_event),
                 stdout: collected,
                 stderr,
                 metrics,
@@ -3641,7 +3707,7 @@ mod tests {
         );
         assert_eq!(
             cli_permission_args("codex", Reject),
-            &["--sandbox", "read-only", "--ask-for-approval", "never"]
+            &["--sandbox", "read-only", "-c", "approval_policy=\"never\""]
         );
         assert_eq!(
             cli_permission_args("codex", Allow),
@@ -4231,8 +4297,8 @@ program = "wire"
             vec![
                 "exec",
                 "--json",
-                "--ask-for-approval",
-                "never",
+                "-c",
+                "approval_policy=\"never\"",
                 "do the thing",
                 "-m",
                 "gpt-5.4",
@@ -4265,11 +4331,43 @@ program = "wire"
                 "gpt-5.4",
                 "-c",
                 "model_reasoning_effort=high",
-                "--ask-for-approval",
-                "never",
+                "-c",
+                "approval_policy=\"never\"",
                 "sess_123",
                 "next turn"
             ]
+        );
+
+        // Read-only `codex exec resume` translates `--sandbox read-only` to
+        // `-c sandbox_mode="read-only"` because `codex exec resume` rejects `--sandbox`.
+        let resumed_ro = NativeCli::build_command_with_options(
+            harness_spec("codex").unwrap(),
+            "inspect turn",
+            &[],
+            &cwd,
+            Some("gpt-5.4"),
+            None,
+            Some("sess_123"),
+            PermissionPosture::Reject,
+            true,
+        )
+        .unwrap();
+        let ro_args = args_of(&resumed_ro);
+        assert!(
+            !ro_args.iter().any(|arg| arg == "--sandbox" || arg == "--ask-for-approval"),
+            "codex exec resume must not pass rejected flags: {ro_args:?}"
+        );
+        assert!(
+            ro_args
+                .windows(2)
+                .any(|pair| pair == ["-c", "sandbox_mode=\"read-only\""]),
+            "codex exec resume read-only must pass sandbox_mode config: {ro_args:?}"
+        );
+        assert!(
+            ro_args
+                .windows(2)
+                .any(|pair| pair == ["-c", "approval_policy=\"never\""]),
+            "codex exec resume read-only must pass approval_policy config: {ro_args:?}"
         );
     }
 
@@ -4432,11 +4530,11 @@ program = "wire"
         let args = args_of(&codex);
         let sandbox = args.iter().position(|arg| arg == "--sandbox").unwrap();
         assert_eq!(args[sandbox + 1], "read-only", "{args:?}");
-        let approval = args
-            .iter()
-            .position(|arg| arg == "--ask-for-approval")
-            .unwrap();
-        assert_eq!(args[approval + 1], "never", "{args:?}");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "approval_policy=\"never\""]),
+            "{args:?}"
+        );
 
         // A planner does not inherit an `allow` posture in codex either.
         let codex_allow = NativeCli::build_command_with_options(
@@ -4642,7 +4740,13 @@ program = "wire"
             .collect();
         assert_eq!(
             args,
-            vec!["exec", "--json", "--ask-for-approval", "never", "prompt"]
+            vec![
+                "exec",
+                "--json",
+                "-c",
+                "approval_policy=\"never\"",
+                "prompt"
+            ]
         );
 
         let agy = NativeCli::build_command(spec("agy"), "prompt", &[], &cwd, None).unwrap();
@@ -5612,6 +5716,86 @@ allow = ["--auto"]
             started.elapsed()
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_error_result_never_forges_exit_zero() {
+        assert_eq!(
+            terminal_stream_event(
+                r#"{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error"}"#
+            ),
+            Some(TerminalStreamEvent::Error)
+        );
+        assert_eq!(
+            terminal_stream_event(r#"{"type":"result","subtype":"error_during_execution"}"#),
+            Some(TerminalStreamEvent::Error)
+        );
+        assert_eq!(
+            terminal_stream_event(r#"{"type":"result","subtype":"success","is_error":false}"#),
+            Some(TerminalStreamEvent::Ok {
+                lingering_process: false
+            })
+        );
+        assert_eq!(
+            terminal_stream_event(r#"{"type":"agent_settled"}"#),
+            Some(TerminalStreamEvent::Ok {
+                lingering_process: true
+            })
+        );
+
+        let dir = crate::test_support::temp_dir("claude-is-error");
+        let script = dir.join("fake_claude_403.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"api_error\"}'\nsleep 0.7\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let program: &'static str =
+            Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+        let spec: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+            name: "claude",
+            aliases: &[],
+            tier: AdapterTier::NativeCli,
+            capabilities: CLAUDE_CAPS,
+            cli: Some(NativeCliSpec {
+                program,
+                prefix_args: &[],
+                prompt_mode: CliPrompt::Positional,
+                suffix_args: &[],
+                allowed_tools_flag: None,
+                model_flag: None,
+                thinking_flag: None,
+            }),
+        }));
+        let ledger = SightLedger::open(dir.join("logs"), "claude", "t").unwrap();
+        let cli = NativeCli::new(&ledger);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        ctx.harness = "claude".into();
+
+        let result = cli
+            .run_streaming(
+                &ctx,
+                full_grant(7),
+                spec,
+                "Reply PONG",
+                &[],
+                &dir,
+                7,
+                None,
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            result.status_code,
+            Some(1),
+            "Claude result with is_error: true must never report exit code 0"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

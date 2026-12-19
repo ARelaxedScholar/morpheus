@@ -491,6 +491,7 @@ fn dispatch_text(
         harness: Some(state.harness.clone()),
         provider: state.provider.clone(),
         base_url: state.base_url.clone(),
+        api_key_env: None,
         model: None,
         tier: None,
         freehand: None,

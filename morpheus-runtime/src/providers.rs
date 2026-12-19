@@ -360,6 +360,11 @@ pub struct ProviderRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderResponse {
     pub text: String,
+    /// Accumulated reasoning/thinking text returned separately from visible
+    /// assistant output (e.g. OpenAI `reasoning_content`/`reasoning` or
+    /// Anthropic `thinking` blocks).
+    #[serde(default)]
+    pub thinking: String,
     pub tool_calls: Vec<ToolCall>,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -374,6 +379,7 @@ impl ProviderResponse {
     pub fn final_text(text: impl Into<String>, input_tokens: u64, output_tokens: u64) -> Self {
         Self {
             text: text.into(),
+            thinking: String::new(),
             tool_calls: Vec::new(),
             input_tokens,
             output_tokens,
@@ -391,6 +397,7 @@ impl ProviderResponse {
     ) -> Self {
         Self {
             text: text.into(),
+            thinking: String::new(),
             tool_calls,
             input_tokens,
             output_tokens,
@@ -399,6 +406,15 @@ impl ProviderResponse {
             stop_reason: Some("tool_use".into()),
         }
     }
+}
+
+/// One live delta emitted during provider streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderStreamEvent<'a> {
+    /// Visible assistant text delta.
+    Text(&'a str),
+    /// Reasoning/thinking delta kept separate from visible assistant text.
+    Thinking(&'a str),
 }
 
 /// A BYOK provider connector.
@@ -442,6 +458,21 @@ pub trait Provider: Send + Sync {
             return Err(RuntimeError::Cancelled);
         }
         self.complete_streaming(request, on_delta)
+    }
+
+    /// Complete a turn while forwarding both visible assistant text deltas and
+    /// reasoning/thinking deltas, checking `should_stop` cooperatively.
+    /// Defaults to [`Provider::complete_streaming_until`] so existing providers
+    /// remain source-compatible.
+    fn complete_streaming_events_until(
+        &self,
+        request: &ProviderRequest,
+        should_stop: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
+    ) -> Result<ProviderResponse> {
+        self.complete_streaming_until(request, should_stop, &mut |delta| {
+            on_event(ProviderStreamEvent::Text(delta));
+        })
     }
 }
 
@@ -538,6 +569,41 @@ const PRESETS: &[Preset] = &[
         api_key_env: "LLAMACPP_API_KEY",
     },
     Preset {
+        name: "sglang",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "http://localhost:30000/v1",
+        api_key_env: "SGLANG_API_KEY",
+    },
+    Preset {
+        name: "mlx",
+        aliases: &["mlx-lm", "mlx_lm"],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "http://localhost:8080/v1",
+        api_key_env: "MLX_API_KEY",
+    },
+    Preset {
+        name: "unsloth",
+        aliases: &["unsloth-studio", "unsloth_studio"],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "http://localhost:8888/v1",
+        api_key_env: "UNSLOTH_API_KEY",
+    },
+    Preset {
+        name: "fireworks",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.fireworks.ai/inference/v1",
+        api_key_env: "FIREWORKS_API_KEY",
+    },
+    Preset {
+        name: "cerebras",
+        aliases: &[],
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.cerebras.ai/v1",
+        api_key_env: "CEREBRAS_API_KEY",
+    },
+    Preset {
         name: "gemini-openai",
         aliases: &["gemini"],
         kind: ProviderKind::OpenAiCompatible,
@@ -580,10 +646,10 @@ impl ProviderConfig {
         });
         match preset {
             Some(preset) => {
-                let default_url = if preset.name == "ollama" {
-                    ollama_default_base_url()
-                } else {
-                    preset.base_url.to_string()
+                let default_url = match preset.name {
+                    "ollama" => ollama_default_base_url(),
+                    "unsloth" => unsloth_default_base_url(),
+                    _ => preset.base_url.to_string(),
                 };
                 let base_url = base_url_override
                     .map(str::trim)
@@ -597,7 +663,16 @@ impl ProviderConfig {
                     name: preset.name.to_string(),
                     kind: preset.kind,
                     key_optional: is_local_url(&base_url)
-                        || matches!(preset.name, "ollama" | "lmstudio" | "vllm" | "llamacpp"),
+                        || matches!(
+                            preset.name,
+                            "ollama"
+                                | "lmstudio"
+                                | "vllm"
+                                | "llamacpp"
+                                | "sglang"
+                                | "mlx"
+                                | "unsloth"
+                        ),
                     base_url,
                     api_key_env: preset.api_key_env.to_string(),
                 })
@@ -625,17 +700,45 @@ impl ProviderConfig {
         }
     }
 
+    /// Fallback environment variable names checked after `self.api_key_env`.
+    fn fallback_api_key_envs(&self) -> &'static [&'static str] {
+        if self.name == "unsloth" && self.api_key_env == "UNSLOTH_API_KEY" {
+            &["UNSLOTH_STUDIO_AUTH_TOKEN"]
+        } else {
+            &[]
+        }
+    }
+
+    /// True when a non-empty API key is configured for this provider in the
+    /// environment or the local secret store (including preset fallback vars).
+    pub fn has_api_key(&self) -> bool {
+        if !self.api_key_env.trim().is_empty() && crate::secrets::has_key(&self.api_key_env) {
+            return true;
+        }
+        self.fallback_api_key_envs()
+            .iter()
+            .any(|env| crate::secrets::has_key(env))
+    }
+
     /// Read the API key from the environment, then the local secret store. A
     /// missing key is a clean error, never a silently empty Authorization
     /// header.
     pub fn api_key(&self) -> Result<String> {
-        if let Ok(value) = std::env::var(&self.api_key_env) {
-            if !value.trim().is_empty() {
-                return Ok(value);
+        let mut store: Option<crate::secrets::SecretStore> = None;
+        for env in std::iter::once(self.api_key_env.as_str())
+            .chain(self.fallback_api_key_envs().iter().copied())
+        {
+            if env.trim().is_empty() {
+                continue;
             }
-        }
-        if let Ok(store) = crate::secrets::SecretStore::load() {
-            if let Some(value) = store.get(&self.api_key_env) {
+            if let Ok(value) = std::env::var(env) {
+                if !value.trim().is_empty() {
+                    return Ok(value);
+                }
+            }
+            let loaded =
+                store.get_or_insert_with(|| crate::secrets::SecretStore::load().unwrap_or_default());
+            if let Some(value) = loaded.get(env) {
                 if !value.trim().is_empty() {
                     return Ok(value.to_string());
                 }
@@ -687,6 +790,100 @@ fn ollama_default_base_url() -> String {
         .unwrap_or_else(|| "http://localhost:11434/v1".to_string())
 }
 
+fn map_bind_all_authority(authority: &str) -> Option<String> {
+    if authority == "0.0.0.0" {
+        return Some("127.0.0.1".to_string());
+    }
+    if let Some(rest) = authority.strip_prefix("0.0.0.0:") {
+        return Some(format!("127.0.0.1:{rest}"));
+    }
+    if authority == "[::]" {
+        return Some("127.0.0.1".to_string());
+    }
+    if let Some(rest) = authority.strip_prefix("[::]:") {
+        return Some(format!("127.0.0.1:{rest}"));
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let host = &after_open[..close];
+        let after = &after_open[close + 1..];
+        if host.is_empty() || (!after.is_empty() && !after.starts_with(':')) {
+            return None;
+        }
+        return Some(authority.to_string());
+    }
+    // Bare IPv6 literal (e.g. `::`, `::1`, `fe80::1`): never misparse colons as a port.
+    if let Ok(ip) = authority.parse::<std::net::Ipv6Addr>() {
+        if ip.is_unspecified() {
+            return Some("127.0.0.1".to_string());
+        }
+        return Some(format!("[{authority}]"));
+    }
+    Some(authority.to_string())
+}
+
+fn authority_has_port(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        authority.contains("]:")
+    } else {
+        authority.contains(':')
+    }
+}
+
+fn normalize_unsloth_host(raw: &str) -> Option<String> {
+    if raw.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_whitespace()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, rest, explicit_scheme) = if lower.starts_with("http://") {
+        ("http://", &trimmed["http://".len()..], true)
+    } else if lower.starts_with("https://") {
+        ("https://", &trimmed["https://".len()..], true)
+    } else if trimmed.contains("://") {
+        // Reject non-HTTP(S) schemes such as ftp://, ws://, file://, etc.
+        return None;
+    } else {
+        ("http://", trimmed, false)
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let mut mapped_authority = map_bind_all_authority(authority)?;
+    if !explicit_scheme && !authority_has_port(&mapped_authority) {
+        mapped_authority.push_str(":8888");
+    }
+    let with_scheme = format!("{scheme}{mapped_authority}{path}");
+    let final_url = if with_scheme.ends_with("/v1") {
+        with_scheme
+    } else {
+        format!("{with_scheme}/v1")
+    };
+    validate_base_url(&final_url).ok()?;
+    Some(final_url)
+}
+
+fn unsloth_default_base_url() -> String {
+    std::env::var("UNSLOTH_BASE_URL")
+        .ok()
+        .as_deref()
+        .and_then(normalize_unsloth_host)
+        .or_else(|| {
+            std::env::var("UNSLOTH_HOST")
+                .ok()
+                .as_deref()
+                .and_then(normalize_unsloth_host)
+        })
+        .unwrap_or_else(|| "http://localhost:8888/v1".to_string())
+}
+
 /// A provider endpoint must be an explicit HTTP(S) URL: a bare host or an
 /// `ftp://` typo should fail when the route is built, not on first request.
 fn validate_base_url(base_url: &str) -> Result<()> {
@@ -707,13 +904,14 @@ fn validate_base_url(base_url: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_local_url(url: &str) -> bool {
+pub(crate) fn is_local_url(url: &str) -> bool {
     let has_boundary = |prefix: &str| {
         url.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
     };
     has_boundary("http://localhost")
         || has_boundary("http://127.0.0.1")
+        || has_boundary("http://0.0.0.0")
         || has_boundary("http://[::1]")
 }
 
@@ -779,9 +977,10 @@ fn backoff_delay(base: Duration, retry_index: usize) -> Duration {
 /// Plugin children have these removed so a repo-authored plugin cannot read
 /// the operator's model API keys.
 pub fn is_provider_secret_env(key: &str) -> bool {
-    PRESETS
-        .iter()
-        .any(|preset| !preset.api_key_env.is_empty() && preset.api_key_env == key)
+    key == "UNSLOTH_STUDIO_AUTH_TOKEN"
+        || PRESETS
+            .iter()
+            .any(|preset| !preset.api_key_env.is_empty() && preset.api_key_env == key)
 }
 
 /// The ureq-backed live connector. Synchronous and tokio-free on purpose.
@@ -1086,6 +1285,8 @@ impl HttpProvider {
                 let text = response.into_string().map_err(|err| HttpAttemptError {
                     retryable: is_retryable_io_kind(err.kind()),
                     retry_after: None,
+                    status_code: None,
+                    raw_detail: None,
                     message: format_transport_io_error(
                         &format!("{} read response body", self.config.name),
                         &err,
@@ -1094,6 +1295,8 @@ impl HttpProvider {
                 serde_json::from_str::<Value>(&text).map_err(|err| HttpAttemptError {
                     retryable: err.is_eof(),
                     retry_after: None,
+                    status_code: None,
+                    raw_detail: None,
                     message: format!("{} decode response: {err}", self.config.name),
                 })
             }
@@ -1105,6 +1308,8 @@ impl HttpProvider {
                 Err(HttpAttemptError {
                     retryable: is_retryable_http_status(code),
                     retry_after,
+                    status_code: Some(code),
+                    raw_detail: Some(detail.clone()),
                     message: format!(
                         "{} returned HTTP {code}: {}",
                         self.config.name,
@@ -1115,6 +1320,8 @@ impl HttpProvider {
             Err(ureq::Error::Transport(transport)) => Err(HttpAttemptError {
                 retryable: is_retryable_transport_kind(transport.kind()),
                 retry_after: None,
+                status_code: None,
+                raw_detail: None,
                 message: format_ureq_transport_error(&self.config.name, &transport),
             }),
         }
@@ -1127,13 +1334,29 @@ impl HttpProvider {
     fn post_json_until(&self, body: &Value, should_stop: &dyn Fn() -> bool) -> Result<Value> {
         let endpoint = self.config.endpoint();
         let total_attempts = self.max_retries.saturating_add(1);
-        for attempt in 0..total_attempts {
+        let mut current_body = body.clone();
+        let mut stripped_extensions = false;
+        let mut attempt = 0usize;
+        while attempt < total_attempts {
             if should_stop() {
                 return Err(RuntimeError::Cancelled);
             }
-            match self.post_json_once(&endpoint, body) {
+            match self.post_json_once(&endpoint, &current_body) {
                 Ok(value) => return Ok(value),
                 Err(err) => {
+                    if self.config.kind == ProviderKind::OpenAiCompatible
+                        && !stripped_extensions
+                        && err.status_code.is_some_and(|code| {
+                            is_unsupported_param_error(
+                                code,
+                                err.raw_detail.as_deref().unwrap_or_default(),
+                            )
+                        })
+                        && strip_optional_openai_extensions(&mut current_body)
+                    {
+                        stripped_extensions = true;
+                        continue;
+                    }
                     if err.retryable && attempt + 1 < total_attempts {
                         let delay = err
                             .retry_after
@@ -1141,6 +1364,7 @@ impl HttpProvider {
                         if !delay.is_zero() && !sleep_until(delay, should_stop) {
                             return Err(RuntimeError::Cancelled);
                         }
+                        attempt += 1;
                         continue;
                     }
                     let msg = if attempt > 0 {
@@ -1157,6 +1381,76 @@ impl HttpProvider {
             self.config.name
         )))
     }
+}
+
+/// True when an OpenAI-compatible server rejected an optional request extension
+/// (such as `stream_options` or `reasoning_effort`) with HTTP 400 or 422.
+fn is_unsupported_param_error(code: u16, detail: &str) -> bool {
+    if !matches!(code, 400 | 422) {
+        return false;
+    }
+    let mentions_optional_extension = |text: &str| {
+        text.contains("stream_options")
+            || text.contains("include_usage")
+            || text.contains("reasoning_effort")
+    };
+    let lower = detail.to_ascii_lowercase();
+    if mentions_optional_extension(&lower) {
+        return true;
+    }
+    let message_indicates_unknown_param = |msg_lower: &str| {
+        let rejection = msg_lower.contains("unknown")
+            || msg_lower.contains("unsupported")
+            || msg_lower.contains("unrecognized")
+            || msg_lower.contains("extra_forbidden")
+            || msg_lower.contains("extra field")
+            || msg_lower.contains("extra input")
+            || msg_lower.contains("unexpected")
+            || msg_lower.contains("not allowed")
+            || msg_lower.contains("not permitted")
+            || msg_lower.contains("additional properties");
+        let target = msg_lower.contains("param")
+            || msg_lower.contains("field")
+            || msg_lower.contains("propert")
+            || msg_lower.contains("argument")
+            || msg_lower.contains("option");
+        rejection && target
+    };
+
+    // Parse JSON error bodies structurally so the JSON key `"param"` in
+    // standard OpenAI error payloads never triggers false-positive retries.
+    if let Ok(json) = serde_json::from_str::<Value>(detail) {
+        let error_obj = json.get("error").and_then(Value::as_object);
+        let param = error_obj
+            .and_then(|err| err.get("param"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(p) = param {
+            return mentions_optional_extension(&p.to_ascii_lowercase());
+        }
+        let message = error_obj
+            .and_then(|err| err.get("message"))
+            .and_then(Value::as_str)
+            .or_else(|| json.get("message").and_then(Value::as_str))
+            .or_else(|| json.get("detail").and_then(Value::as_str));
+        return message
+            .map(|msg| message_indicates_unknown_param(&msg.to_ascii_lowercase()))
+            .unwrap_or(false);
+    }
+
+    message_indicates_unknown_param(&lower)
+}
+
+/// Remove optional OpenAI request extensions (`stream_options`, `reasoning_effort`).
+/// Returns `true` if at least one field was removed.
+fn strip_optional_openai_extensions(body: &mut Value) -> bool {
+    let Some(map) = body.as_object_mut() else {
+        return false;
+    };
+    let removed_stream_opts = map.remove("stream_options").is_some();
+    let removed_reasoning = map.remove("reasoning_effort").is_some();
+    removed_stream_opts || removed_reasoning
 }
 
 /// Sleep for `delay`, waking every 25ms to observe `should_stop`. Returns
@@ -1178,6 +1472,8 @@ fn sleep_until(delay: Duration, should_stop: &dyn Fn() -> bool) -> bool {
 struct HttpAttemptError {
     retryable: bool,
     retry_after: Option<Duration>,
+    status_code: Option<u16>,
+    raw_detail: Option<String>,
     message: String,
 }
 
@@ -1215,14 +1511,28 @@ impl Provider for HttpProvider {
         should_stop: &dyn Fn() -> bool,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<ProviderResponse> {
+        self.complete_streaming_events_until(request, should_stop, &mut |event| {
+            if let ProviderStreamEvent::Text(delta) = event {
+                on_delta(delta);
+            }
+        })
+    }
+
+    fn complete_streaming_events_until(
+        &self,
+        request: &ProviderRequest,
+        should_stop: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
+    ) -> Result<ProviderResponse> {
         if should_stop() {
             return Err(RuntimeError::Cancelled);
         }
         let endpoint = self.config.endpoint();
-        let body = match self.config.kind {
+        let mut body = match self.config.kind {
             ProviderKind::OpenAiCompatible => {
                 let mut body = openai_body(request);
                 body["stream"] = Value::Bool(true);
+                body["stream_options"] = json!({"include_usage": true});
                 body
             }
             ProviderKind::Anthropic => {
@@ -1231,61 +1541,95 @@ impl Provider for HttpProvider {
                 body
             }
         };
-        let mut http = self
-            .agent
-            .post(&endpoint)
-            .set("content-type", "application/json");
-        match self.config.kind {
-            ProviderKind::OpenAiCompatible => {
-                if !self.api_key.is_empty() {
-                    http = http.set("authorization", &format!("Bearer {}", self.api_key));
+        let total_attempts = self.max_retries.saturating_add(1);
+        let mut attempt = 0usize;
+        let mut stripped_extensions = false;
+        let response = loop {
+            if should_stop() {
+                return Err(RuntimeError::Cancelled);
+            }
+            let mut http = self
+                .agent
+                .post(&endpoint)
+                .set("content-type", "application/json");
+            match self.config.kind {
+                ProviderKind::OpenAiCompatible => {
+                    if !self.api_key.is_empty() {
+                        http = http.set("authorization", &format!("Bearer {}", self.api_key));
+                    }
+                }
+                ProviderKind::Anthropic => {
+                    http = http
+                        .set("x-api-key", &self.api_key)
+                        .set("anthropic-version", "2023-06-01");
                 }
             }
-            ProviderKind::Anthropic => {
-                http = http
-                    .set("x-api-key", &self.api_key)
-                    .set("anthropic-version", "2023-06-01");
-            }
-        }
-        let response = match http.send_json(&body) {
-            Ok(response) => response,
-            Err(ureq::Error::Status(code, response)) => {
-                let detail = response
-                    .into_string()
-                    .unwrap_or_else(|_| "(unreadable error body)".into());
-                return Err(RuntimeError::Provider(format!(
-                    "{} returned HTTP {code}: {}",
-                    self.config.name,
-                    truncate(&detail, 800)
-                )));
-            }
-            Err(error) => {
-                // A streaming request that never started is safe to retry as a
-                // normal completion unless the caller already stopped.
-                let _ = error;
-                if should_stop() {
-                    return Err(RuntimeError::Cancelled);
+            match http.send_json(&body) {
+                Ok(response) => break response,
+                Err(ureq::Error::Status(code, response)) => {
+                    let retry_after = parse_retry_after_header(response.header("retry-after"));
+                    let detail = response
+                        .into_string()
+                        .unwrap_or_else(|_| "(unreadable error body)".into());
+                    if self.config.kind == ProviderKind::OpenAiCompatible
+                        && !stripped_extensions
+                        && is_unsupported_param_error(code, &detail)
+                        && strip_optional_openai_extensions(&mut body)
+                    {
+                        stripped_extensions = true;
+                        continue;
+                    }
+                    if is_retryable_http_status(code) && attempt + 1 < total_attempts {
+                        let delay = retry_after
+                            .unwrap_or_else(|| backoff_delay(self.retry_base_delay, attempt));
+                        if !delay.is_zero() && !sleep_until(delay, should_stop) {
+                            return Err(RuntimeError::Cancelled);
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    let base_msg = format!(
+                        "{} returned HTTP {code}: {}",
+                        self.config.name,
+                        truncate(&detail, 800)
+                    );
+                    let msg = if attempt > 0 {
+                        format!("{base_msg} (after {} attempts)", attempt + 1)
+                    } else {
+                        base_msg
+                    };
+                    return Err(RuntimeError::Provider(msg));
                 }
-                return match self.config.kind {
-                    ProviderKind::OpenAiCompatible => {
-                        let body = openai_body(request);
-                        let value = self.post_json_until(&body, should_stop)?;
-                        parse_openai_response(&value)
+                Err(error) => {
+                    // A streaming request that never started is safe to retry as a
+                    // normal completion unless the caller already stopped.
+                    let _ = error;
+                    if should_stop() {
+                        return Err(RuntimeError::Cancelled);
                     }
-                    ProviderKind::Anthropic => {
-                        let body = anthropic_body(request);
-                        let value = self.post_json_until(&body, should_stop)?;
-                        parse_anthropic_response(&value)
-                    }
-                };
+                    return match self.config.kind {
+                        ProviderKind::OpenAiCompatible => {
+                            let body = openai_body(request);
+                            let value = self.post_json_until(&body, should_stop)?;
+                            parse_openai_response(&value)
+                        }
+                        ProviderKind::Anthropic => {
+                            let body = anthropic_body(request);
+                            let value = self.post_json_until(&body, should_stop)?;
+                            parse_anthropic_response(&value)
+                        }
+                    };
+                }
             }
         };
         let reader = BufReader::new(response.into_reader());
         match self.config.kind {
             ProviderKind::OpenAiCompatible => {
-                parse_openai_stream_until(reader, should_stop, on_delta)
+                parse_openai_stream_events_until(reader, should_stop, on_event)
             }
-            ProviderKind::Anthropic => parse_anthropic_stream_until(reader, should_stop, on_delta),
+            ProviderKind::Anthropic => {
+                parse_anthropic_stream_events_until(reader, should_stop, on_event)
+            }
         }
     }
 }
@@ -1546,10 +1890,19 @@ fn read_sse_events_until<R: BufRead>(
 
 fn tool_calls_from_stream(tools: BTreeMap<usize, (String, String, String)>) -> Vec<ToolCall> {
     tools
-        .into_values()
-        .filter(|(_, name, _)| !name.trim().is_empty())
-        .map(|(id, name, arguments)| {
-            let input = serde_json::from_str(&arguments).unwrap_or(Value::Null);
+        .into_iter()
+        .filter(|(_, (_, name, _))| !name.trim().is_empty())
+        .map(|(index, (id, name, arguments))| {
+            let id = if id.trim().is_empty() {
+                format!("call_{index}")
+            } else {
+                id
+            };
+            let input = if arguments.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&arguments).unwrap_or(Value::Null)
+            };
             ToolCall::new(id, name, input)
         })
         .collect()
@@ -1579,12 +1932,26 @@ fn openai_cache_read_tokens(usage: &Value) -> Option<u64> {
         .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
 }
 
+#[cfg(test)]
 fn parse_openai_stream_until<R: BufRead>(
     reader: R,
     should_stop: &dyn Fn() -> bool,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<ProviderResponse> {
+    parse_openai_stream_events_until(reader, should_stop, &mut |event| {
+        if let ProviderStreamEvent::Text(delta) = event {
+            on_delta(delta);
+        }
+    })
+}
+
+fn parse_openai_stream_events_until<R: BufRead>(
+    reader: R,
+    should_stop: &dyn Fn() -> bool,
+    on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
+) -> Result<ProviderResponse> {
     let mut text = String::new();
+    let mut thinking = String::new();
     let mut tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
@@ -1622,31 +1989,70 @@ fn parse_openai_stream_until<R: BufRead>(
         };
         for choice in choices {
             if let Some(delta) = choice.get("delta") {
+                if let Some(chunk) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(Value::as_str)
+                {
+                    if !chunk.is_empty() {
+                        thinking.push_str(chunk);
+                        on_event(ProviderStreamEvent::Thinking(chunk));
+                    }
+                }
                 if let Some(chunk) = delta.get("content").and_then(Value::as_str) {
                     if !chunk.is_empty() {
                         text.push_str(chunk);
-                        on_delta(chunk);
+                        on_event(ProviderStreamEvent::Text(chunk));
                     }
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
-                        let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        let entry = tools.entry(index).or_default();
-                        if let Some(id) = call.get("id").and_then(Value::as_str) {
-                            if !id.is_empty() {
-                                entry.0 = id.to_string();
-                            }
-                        }
-                        if let Some(function) = call.get("function") {
-                            if let Some(name) = function.get("name").and_then(Value::as_str) {
-                                if !name.is_empty() {
-                                    entry.1.push_str(name);
+                        let raw_id = call
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty());
+                        let raw_name = call
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty());
+                        let index = match call.get("index").and_then(Value::as_u64) {
+                            Some(idx) => idx as usize,
+                            None => {
+                                if let Some(id) = raw_id {
+                                    tools
+                                        .iter()
+                                        .find(|(_, (existing_id, _, _))| existing_id == id)
+                                        .map(|(&idx, _)| idx)
+                                        .unwrap_or_else(|| {
+                                            tools.keys().next_back().map(|idx| idx + 1).unwrap_or(0)
+                                        })
+                                } else if raw_name.is_some() {
+                                    tools.keys().next_back().map(|idx| idx + 1).unwrap_or(0)
+                                } else {
+                                    tools.keys().next_back().copied().unwrap_or(0)
                                 }
                             }
-                            if let Some(arguments) =
-                                function.get("arguments").and_then(Value::as_str)
-                            {
-                                entry.2.push_str(arguments);
+                        };
+                        let entry = tools.entry(index).or_default();
+                        if let Some(id) = raw_id {
+                            entry.0 = id.to_string();
+                        }
+                        if let Some(function) = call.get("function") {
+                            if let Some(name) = raw_name {
+                                entry.1.push_str(name);
+                            }
+                            match function.get("arguments") {
+                                Some(Value::String(arguments)) => {
+                                    entry.2.push_str(arguments);
+                                }
+                                Some(Value::Null) | None => {}
+                                Some(other) => {
+                                    if let Ok(serialized) = serde_json::to_string(other) {
+                                        entry.2.push_str(&serialized);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1660,13 +2066,15 @@ fn parse_openai_stream_until<R: BufRead>(
         }
         Ok(true)
     })?;
-    if !done && stop_reason.is_none() && text.is_empty() && tools.is_empty() {
+    if !done && stop_reason.is_none() && text.is_empty() && thinking.is_empty() && tools.is_empty()
+    {
         return Err(RuntimeError::Provider(
             "streaming response ended without content".into(),
         ));
     }
     Ok(ProviderResponse {
         text,
+        thinking,
         tool_calls: tool_calls_from_stream(tools),
         input_tokens,
         output_tokens,
@@ -1693,12 +2101,26 @@ fn parse_anthropic_stream_cancellable<R: BufRead>(
     parse_anthropic_stream_until(reader, &|| is_cancelled(cancel), on_delta)
 }
 
+#[cfg(test)]
 fn parse_anthropic_stream_until<R: BufRead>(
     reader: R,
     should_stop: &dyn Fn() -> bool,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<ProviderResponse> {
+    parse_anthropic_stream_events_until(reader, should_stop, &mut |event| {
+        if let ProviderStreamEvent::Text(delta) = event {
+            on_delta(delta);
+        }
+    })
+}
+
+fn parse_anthropic_stream_events_until<R: BufRead>(
+    reader: R,
+    should_stop: &dyn Fn() -> bool,
+    on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
+) -> Result<ProviderResponse> {
     let mut text = String::new();
+    let mut thinking = String::new();
     let mut tools: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
@@ -1753,7 +2175,15 @@ fn parse_anthropic_stream_until<R: BufRead>(
                         if let Some(chunk) = block.get("text").and_then(Value::as_str) {
                             if !chunk.is_empty() {
                                 text.push_str(chunk);
-                                on_delta(chunk);
+                                on_event(ProviderStreamEvent::Text(chunk));
+                            }
+                        }
+                    }
+                    Some("thinking") => {
+                        if let Some(chunk) = block.get("thinking").and_then(Value::as_str) {
+                            if !chunk.is_empty() {
+                                thinking.push_str(chunk);
+                                on_event(ProviderStreamEvent::Thinking(chunk));
                             }
                         }
                     }
@@ -1770,7 +2200,15 @@ fn parse_anthropic_stream_until<R: BufRead>(
                         if let Some(chunk) = delta.get("text").and_then(Value::as_str) {
                             if !chunk.is_empty() {
                                 text.push_str(chunk);
-                                on_delta(chunk);
+                                on_event(ProviderStreamEvent::Text(chunk));
+                            }
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(chunk) = delta.get("thinking").and_then(Value::as_str) {
+                            if !chunk.is_empty() {
+                                thinking.push_str(chunk);
+                                on_event(ProviderStreamEvent::Thinking(chunk));
                             }
                         }
                     }
@@ -1812,6 +2250,7 @@ fn parse_anthropic_stream_until<R: BufRead>(
     })?;
     Ok(ProviderResponse {
         text,
+        thinking,
         tool_calls: tool_calls_from_stream(tools),
         input_tokens,
         output_tokens,
@@ -1844,6 +2283,12 @@ fn parse_openai_response(value: &Value) -> Result<ProviderResponse> {
         }
         _ => String::new(),
     };
+    let thinking = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let mut tool_calls = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         for (index, call) in calls.iter().enumerate() {
@@ -1852,16 +2297,26 @@ fn parse_openai_response(value: &Value) -> Result<ProviderResponse> {
                 .and_then(|function| function.get("name"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| RuntimeError::Provider("tool call has no name".into()))?;
-            let arguments = call
+            let input = match call
                 .get("function")
                 .and_then(|function| function.get("arguments"))
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            let input = serde_json::from_str::<Value>(arguments)
-                .unwrap_or_else(|_| Value::String(arguments.to_string()));
+            {
+                Some(Value::String(arguments)) => {
+                    if arguments.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str::<Value>(arguments)
+                            .unwrap_or_else(|_| Value::String(arguments.clone()))
+                    }
+                }
+                Some(Value::Null) | None => json!({}),
+                Some(other) => other.clone(),
+            };
             let id = call
                 .get("id")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("call_{index}"));
             tool_calls.push(ToolCall::new(id, name, input));
@@ -1885,6 +2340,7 @@ fn parse_openai_response(value: &Value) -> Result<ProviderResponse> {
         .map(str::to_string);
     Ok(ProviderResponse {
         text,
+        thinking,
         tool_calls,
         input_tokens,
         output_tokens,
@@ -2078,6 +2534,7 @@ fn parse_anthropic_response(value: &Value) -> Result<ProviderResponse> {
         .and_then(Value::as_array)
         .ok_or_else(|| RuntimeError::Provider("response has no content blocks".into()))?;
     let mut text = String::new();
+    let mut thinking = String::new();
     let mut tool_calls = Vec::new();
     for (index, block) in content.iter().enumerate() {
         match block.get("type").and_then(Value::as_str) {
@@ -2089,6 +2546,14 @@ fn parse_anthropic_response(value: &Value) -> Result<ProviderResponse> {
                     text.push_str(chunk);
                 }
             }
+            Some("thinking") => {
+                if let Some(chunk) = block.get("thinking").and_then(Value::as_str) {
+                    if !thinking.is_empty() && !chunk.is_empty() {
+                        thinking.push('\n');
+                    }
+                    thinking.push_str(chunk);
+                }
+            }
             Some("tool_use") => {
                 let name = block
                     .get("name")
@@ -2097,6 +2562,8 @@ fn parse_anthropic_response(value: &Value) -> Result<ProviderResponse> {
                 let id = block
                     .get("id")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("toolu_{index}"));
                 let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
@@ -2127,6 +2594,7 @@ fn parse_anthropic_response(value: &Value) -> Result<ProviderResponse> {
         .map(str::to_string);
     Ok(ProviderResponse {
         text,
+        thinking,
         tool_calls,
         input_tokens,
         output_tokens,
@@ -3086,6 +3554,650 @@ mod tests {
                 disconnected.contains("retry") || disconnected.contains("resume"),
                 "expected recovery guidance for {kind:?}, got: {disconnected}"
             );
+        }
+    }
+
+    #[test]
+    fn openai_and_anthropic_parse_reasoning_without_polluting_text() {
+        // 1) OpenAI SSE with reasoning_content + content
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step 1. \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"step 2.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"final answer\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut text_deltas = String::new();
+        let mut thinking_deltas = String::new();
+        let resp = parse_openai_stream_events_until(
+            std::io::Cursor::new(sse.as_bytes()),
+            &|| false,
+            &mut |ev| match ev {
+                ProviderStreamEvent::Text(t) => text_deltas.push_str(t),
+                ProviderStreamEvent::Thinking(t) => thinking_deltas.push_str(t),
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.text, "final answer");
+        assert_eq!(text_deltas, "final answer");
+        assert_eq!(resp.thinking, "step 1. step 2.");
+        assert_eq!(thinking_deltas, "step 1. step 2.");
+
+        // 2) Reasoning-only truncated stream (empty content, no tool_calls, finish_reason=length)
+        // must NOT fail with "streaming response ended without content".
+        let reasoning_only_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"deep thought\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"
+        );
+        let resp = parse_openai_stream_events_until(
+            std::io::Cursor::new(reasoning_only_sse.as_bytes()),
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(resp.text, "");
+        assert_eq!(resp.thinking, "deep thought");
+        assert_eq!(resp.stop_reason.as_deref(), Some("length"));
+
+        // 3) Non-streaming OpenAI response with reasoning_content and reasoning
+        let non_stream = json!({
+            "choices": [{
+                "message": {
+                    "content": "visible",
+                    "reasoning_content": "hidden chain"
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 4}
+        });
+        let resp = parse_openai_response(&non_stream).unwrap();
+        assert_eq!(resp.text, "visible");
+        assert_eq!(resp.thinking, "hidden chain");
+
+        let non_stream_alt = json!({
+            "choices": [{
+                "message": {
+                    "content": "visible2",
+                    "reasoning": "alt chain"
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let resp = parse_openai_response(&non_stream_alt).unwrap();
+        assert_eq!(resp.text, "visible2");
+        assert_eq!(resp.thinking, "alt chain");
+
+        // 4) Anthropic streaming + non-streaming thinking blocks
+        let anth_sse = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"plan \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"carefully\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let mut anth_text = String::new();
+        let mut anth_think = String::new();
+        let resp = parse_anthropic_stream_events_until(
+            std::io::Cursor::new(anth_sse.as_bytes()),
+            &|| false,
+            &mut |ev| match ev {
+                ProviderStreamEvent::Text(t) => anth_text.push_str(t),
+                ProviderStreamEvent::Thinking(t) => anth_think.push_str(t),
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.text, "answer");
+        assert_eq!(anth_text, "answer");
+        assert_eq!(resp.thinking, "plan carefully");
+        assert_eq!(anth_think, "plan carefully");
+
+        let anth_non_stream = json!({
+            "content": [
+                {"type": "thinking", "thinking": "internal"},
+                {"type": "text", "text": "external"}
+            ],
+            "stop_reason": "end_turn"
+        });
+        let resp = parse_anthropic_response(&anth_non_stream).unwrap();
+        assert_eq!(resp.text, "external");
+        assert_eq!(resp.thinking, "internal");
+    }
+
+    #[test]
+    fn openai_tool_call_quirks_for_ollama_and_llamacpp() {
+        // Streaming: parallel tool calls omitting `index`, blank `id`, object `arguments`,
+        // zero-arg empty string `arguments`, and truncated invalid JSON.
+        let sse = concat!(
+            // Call 0: no index, empty id, object arguments (Ollama quirk)
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"\",\"function\":{\"name\":\"read\",\"arguments\":{\"path\":\"a.rs\"}}}]}}]}\n\n",
+            // Call 1: no index, explicit id, split across two chunks
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"ollama_1\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"ollama_1\",\"function\":{\"arguments\":\"\\\"*.rs\\\"}\"}}]}}]}\n\n",
+            // Call 2: no index, missing id, empty string arguments (zero-arg tool)
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"pwd\",\"arguments\":\"\"}}]}}]}\n\n",
+            // Call 3: explicit index, truncated malformed JSON arguments
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":3,\"id\":\"  \",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"x\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = parse_openai_stream(std::io::Cursor::new(sse.as_bytes()), &mut |_| {}).unwrap();
+        assert_eq!(resp.tool_calls.len(), 4);
+        assert_eq!(resp.tool_calls[0].id, "call_0");
+        assert_eq!(resp.tool_calls[0].name, "read");
+        assert_eq!(resp.tool_calls[0].input, json!({"path": "a.rs"}));
+
+        assert_eq!(resp.tool_calls[1].id, "ollama_1");
+        assert_eq!(resp.tool_calls[1].name, "glob");
+        assert_eq!(resp.tool_calls[1].input, json!({"pattern": "*.rs"}));
+
+        assert_eq!(resp.tool_calls[2].id, "call_2");
+        assert_eq!(resp.tool_calls[2].name, "pwd");
+        assert_eq!(resp.tool_calls[2].input, json!({}));
+
+        assert_eq!(resp.tool_calls[3].id, "call_3");
+        assert_eq!(resp.tool_calls[3].name, "edit");
+        assert_eq!(resp.tool_calls[3].input, Value::Null);
+
+        // Non-streaming: blank id, object arguments, empty string arguments
+        let non_stream = json!({
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "  ", "function": {"name": "read", "arguments": {"path": "b.rs"}}},
+                        {"function": {"name": "pwd", "arguments": ""}}
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let resp = parse_openai_response(&non_stream).unwrap();
+        assert_eq!(resp.tool_calls.len(), 2);
+        assert_eq!(resp.tool_calls[0].id, "call_0");
+        assert_eq!(resp.tool_calls[0].input, json!({"path": "b.rs"}));
+        assert_eq!(resp.tool_calls[1].id, "call_1");
+        assert_eq!(resp.tool_calls[1].input, json!({}));
+    }
+
+    #[test]
+    fn streaming_sends_include_usage_and_retries_once_on_unsupported_param_400_and_429() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        fn spawn_capturing_server(
+            responses: Vec<Vec<u8>>,
+        ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let bodies_bg = Arc::clone(&bodies);
+            let handle = std::thread::spawn(move || {
+                for resp in responses {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut content_len = 0usize;
+                    let mut header_end = None;
+                    while let Ok(n) = stream.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&raw[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let body = header_end
+                        .map(|end| String::from_utf8_lossy(&raw[end..]).into_owned())
+                        .unwrap_or_default();
+                    bodies_bg.lock().unwrap().push(body);
+                    let _ = stream.write_all(&resp);
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}/v1"), bodies, handle)
+        }
+
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let sse_ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        )
+        .into_bytes();
+
+        // 1) Server rejects stream_options with 400 -> single compatibility retry strips it & succeeds
+        let err_unsupported = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 45\r\nConnection: close\r\n\r\n{\"error\":\"unknown parameter: stream_options\"}".to_vec();
+        let (base_url, bodies, handle) =
+            spawn_capturing_server(vec![err_unsupported, sse_ok.clone()]);
+        let provider = local_http_provider(base_url);
+        let mut req = request();
+        req.thinking_effort = Some("high".into());
+        let resp = provider
+            .complete_streaming_until(&req, &|| false, &mut |_| {})
+            .unwrap();
+        let _ = handle.join();
+        assert_eq!(resp.text, "ok");
+        assert_eq!(resp.input_tokens, 7);
+        let captured = bodies.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        let first: Value = serde_json::from_str(&captured[0]).unwrap();
+        assert_eq!(first["stream_options"]["include_usage"], json!(true));
+        assert_eq!(first["reasoning_effort"], json!("high"));
+        let second: Value = serde_json::from_str(&captured[1]).unwrap();
+        assert!(second.get("stream_options").is_none());
+        assert!(second.get("reasoning_effort").is_none());
+
+        // 2) Ordinary 400 on streaming is NOT retried
+        let err_ordinary = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nConnection: close\r\n\r\ncontext too big".to_vec();
+        let (base_url, bodies, handle) = spawn_capturing_server(vec![err_ordinary]);
+        let provider = local_http_provider(base_url);
+        let err = provider
+            .complete_streaming_until(&request(), &|| false, &mut |_| {})
+            .unwrap_err();
+        let _ = handle.join();
+        assert!(err.to_string().contains("HTTP 400"));
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+
+        // 3) Pre-first-byte 429 on SSE open IS retried and succeeds
+        let err_429 = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwait".to_vec();
+        let (base_url, bodies, handle) = spawn_capturing_server(vec![err_429, sse_ok]);
+        let provider = local_http_provider(base_url);
+        let resp = provider
+            .complete_streaming_until(&request(), &|| false, &mut |_| {})
+            .unwrap();
+        let _ = handle.join();
+        assert_eq!(resp.text, "ok");
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn local_and_oss_presets_and_zero_host_local_detection() {
+        let sglang = ProviderConfig::resolve("sglang", None).unwrap();
+        assert_eq!(sglang.name, "sglang");
+        assert_eq!(sglang.base_url, "http://localhost:30000/v1");
+        assert_eq!(sglang.api_key_env, "SGLANG_API_KEY");
+        assert!(sglang.key_optional);
+
+        for alias in ["mlx", "mlx-lm", "mlx_lm"] {
+            let mlx = ProviderConfig::resolve(alias, None).unwrap();
+            assert_eq!(mlx.name, "mlx");
+            assert_eq!(mlx.base_url, "http://localhost:8080/v1");
+            assert_eq!(mlx.api_key_env, "MLX_API_KEY");
+            assert!(mlx.key_optional);
+        }
+
+        // All local presets stay key_optional=true even on a remote/LAN base_url
+        for local_preset in ["ollama", "lmstudio", "vllm", "llamacpp", "sglang", "mlx"] {
+            let lan = ProviderConfig::resolve(local_preset, Some("http://192.168.1.42:8000/v1"))
+                .unwrap();
+            assert!(lan.key_optional, "{local_preset} on LAN should be key_optional");
+        }
+
+        let fireworks = ProviderConfig::resolve("fireworks", None).unwrap();
+        assert_eq!(fireworks.base_url, "https://api.fireworks.ai/inference/v1");
+        assert_eq!(fireworks.api_key_env, "FIREWORKS_API_KEY");
+        assert!(!fireworks.key_optional);
+
+        let cerebras = ProviderConfig::resolve("cerebras", None).unwrap();
+        assert_eq!(cerebras.base_url, "https://api.cerebras.ai/v1");
+        assert_eq!(cerebras.api_key_env, "CEREBRAS_API_KEY");
+        assert!(!cerebras.key_optional);
+
+        let zero_host = ProviderConfig::resolve("custom", Some("http://0.0.0.0:8000/v1")).unwrap();
+        assert!(zero_host.key_optional, "0.0.0.0 should be treated as local");
+    }
+
+    #[test]
+    fn unsloth_preset_normalization_auth_fallback_and_secret_scrubbing() {
+        // Pure URL normalization cases
+        assert_eq!(
+            normalize_unsloth_host("0.0.0.0").as_deref(),
+            Some("http://127.0.0.1:8888/v1")
+        );
+        assert_eq!(
+            normalize_unsloth_host("0.0.0.0:9000").as_deref(),
+            Some("http://127.0.0.1:9000/v1")
+        );
+        assert_eq!(
+            normalize_unsloth_host("127.0.0.1").as_deref(),
+            Some("http://127.0.0.1:8888/v1")
+        );
+        assert_eq!(
+            normalize_unsloth_host("gpu-box.local").as_deref(),
+            Some("http://gpu-box.local:8888/v1")
+        );
+        assert_eq!(
+            normalize_unsloth_host("http://192.168.1.50:8888/v1").as_deref(),
+            Some("http://192.168.1.50:8888/v1")
+        );
+        assert_eq!(
+            normalize_unsloth_host("https://unsloth.internal/v1").as_deref(),
+            Some("https://unsloth.internal/v1")
+        );
+        assert_eq!(
+            normalize_unsloth_host("http://0.0.0.0:8888/v1").as_deref(),
+            Some("http://127.0.0.1:8888/v1")
+        );
+
+        // Secret scrubbing includes both Unsloth env vars
+        assert!(is_provider_secret_env("UNSLOTH_API_KEY"));
+        assert!(is_provider_secret_env("UNSLOTH_STUDIO_AUTH_TOKEN"));
+
+        static UNSLOTH_ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = UNSLOTH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_base = std::env::var_os("UNSLOTH_BASE_URL");
+        let prev_host = std::env::var_os("UNSLOTH_HOST");
+        let prev_key = std::env::var_os("UNSLOTH_API_KEY");
+        let prev_tok = std::env::var_os("UNSLOTH_STUDIO_AUTH_TOKEN");
+
+        unsafe {
+            std::env::remove_var("UNSLOTH_BASE_URL");
+            std::env::remove_var("UNSLOTH_HOST");
+            std::env::remove_var("UNSLOTH_API_KEY");
+            std::env::remove_var("UNSLOTH_STUDIO_AUTH_TOKEN");
+        }
+
+        for alias in ["unsloth", "unsloth-studio", "unsloth_studio"] {
+            let cfg = ProviderConfig::resolve(alias, None).unwrap();
+            assert_eq!(cfg.name, "unsloth");
+            assert_eq!(cfg.kind, ProviderKind::OpenAiCompatible);
+            assert_eq!(cfg.base_url, "http://localhost:8888/v1");
+            assert_eq!(cfg.api_key_env, "UNSLOTH_API_KEY");
+            assert!(cfg.key_optional);
+        }
+        let lan = ProviderConfig::resolve("unsloth", Some("http://192.168.1.50:8888/v1")).unwrap();
+        assert!(lan.key_optional, "unsloth on LAN must remain key_optional");
+
+        unsafe { std::env::set_var("UNSLOTH_HOST", "0.0.0.0") };
+        assert_eq!(
+            ProviderConfig::resolve("unsloth", None).unwrap().base_url,
+            "http://127.0.0.1:8888/v1"
+        );
+        unsafe { std::env::set_var("UNSLOTH_BASE_URL", "https://unsloth.internal/v1") };
+        assert_eq!(
+            ProviderConfig::resolve("unsloth", None).unwrap().base_url,
+            "https://unsloth.internal/v1"
+        );
+
+        let cfg = ProviderConfig::resolve("unsloth", None).unwrap();
+        // Fallback to UNSLOTH_STUDIO_AUTH_TOKEN when UNSLOTH_API_KEY is unset
+        unsafe { std::env::set_var("UNSLOTH_STUDIO_AUTH_TOKEN", "sk-unsloth-fallback-token") };
+        assert!(cfg.has_api_key());
+        assert_eq!(cfg.api_key().unwrap(), "sk-unsloth-fallback-token");
+        // UNSLOTH_API_KEY takes precedence over UNSLOTH_STUDIO_AUTH_TOKEN
+        unsafe { std::env::set_var("UNSLOTH_API_KEY", "sk-unsloth-primary-key") };
+        assert_eq!(cfg.api_key().unwrap(), "sk-unsloth-primary-key");
+
+        unsafe {
+            match prev_base {
+                Some(v) => std::env::set_var("UNSLOTH_BASE_URL", v),
+                None => std::env::remove_var("UNSLOTH_BASE_URL"),
+            }
+            match prev_host {
+                Some(v) => std::env::set_var("UNSLOTH_HOST", v),
+                None => std::env::remove_var("UNSLOTH_HOST"),
+            }
+            match prev_key {
+                Some(v) => std::env::set_var("UNSLOTH_API_KEY", v),
+                None => std::env::remove_var("UNSLOTH_API_KEY"),
+            }
+            match prev_tok {
+                Some(v) => std::env::set_var("UNSLOTH_STUDIO_AUTH_TOKEN", v),
+                None => std::env::remove_var("UNSLOTH_STUDIO_AUTH_TOKEN"),
+            }
+        }
+    }
+
+    #[test]
+    fn openai_stream_tool_calls_omit_index_and_continuation_id() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\\\"src/lib.rs\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"\",\"arguments\":\"\\\"unsloth\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\\\"dir\\\":\\\".\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = parse_openai_stream_events_until(
+            std::io::Cursor::new(sse.as_bytes()),
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(resp.tool_calls.len(), 3, "got: {:?}", resp.tool_calls);
+        assert_eq!(resp.tool_calls[0].id, "call_a");
+        assert_eq!(resp.tool_calls[0].name, "read");
+        assert_eq!(resp.tool_calls[0].input, json!({"path": "src/lib.rs"}));
+        assert_eq!(resp.tool_calls[1].id, "call_b");
+        assert_eq!(resp.tool_calls[1].name, "grep");
+        assert_eq!(resp.tool_calls[1].input, json!({"q": "unsloth"}));
+        assert_eq!(resp.tool_calls[2].name, "ls");
+        assert_eq!(resp.tool_calls[2].input, json!({"dir": "."}));
+    }
+
+    #[test]
+    fn non_streaming_post_json_retries_unsupported_reasoning_effort_only() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        fn spawn_capturing_server(
+            responses: Vec<Vec<u8>>,
+        ) -> (
+            String,
+            Arc<Mutex<Vec<String>>>,
+            std::thread::JoinHandle<()>,
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let bodies_bg = Arc::clone(&bodies);
+            let handle = std::thread::spawn(move || {
+                for resp in responses {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&raw[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let body = header_end
+                        .map(|end| String::from_utf8_lossy(&raw[end..]).into_owned())
+                        .unwrap_or_default();
+                    bodies_bg.lock().unwrap().push(body);
+                    let _ = stream.write_all(&resp);
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}/v1"), bodies, handle)
+        }
+
+        let json_ok_body =
+            r#"{"choices":[{"message":{"content":"non-stream-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#;
+        let json_ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json_ok_body.len(),
+            json_ok_body
+        )
+        .into_bytes();
+
+        // 1) 422 rejecting reasoning_effort triggers single compatibility retry without reasoning_effort
+        let err_422_body = r#"{"error":"extra_forbidden: reasoning_effort"}"#;
+        let err_422 = format!(
+            "HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_422_body.len(),
+            err_422_body
+        )
+        .into_bytes();
+        let (base_url, bodies, handle) = spawn_capturing_server(vec![err_422, json_ok]);
+        let provider = local_http_provider(base_url);
+        let mut req = request();
+        req.thinking_effort = Some("high".into());
+        let resp = provider.complete(&req).unwrap();
+        let _ = handle.join();
+        assert_eq!(resp.text, "non-stream-ok");
+        let captured = bodies.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        let first: Value = serde_json::from_str(&captured[0]).unwrap();
+        assert_eq!(first["reasoning_effort"], json!("high"));
+        let second: Value = serde_json::from_str(&captured[1]).unwrap();
+        assert!(second.get("reasoning_effort").is_none());
+
+        // 2) Plain HTTP 400 is never retried
+        let err_400 = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 16\r\nConnection: close\r\n\r\ninvalid messages".to_vec();
+        let (base_url, bodies, handle) = spawn_capturing_server(vec![err_400]);
+        let provider = local_http_provider(base_url);
+        let err = provider.complete(&request()).unwrap_err();
+        let _ = handle.join();
+        assert!(err.to_string().contains("HTTP 400"));
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+
+        // 3) Standard OpenAI JSON 400 for Unknown model with `"param":"model"` must NOT retry.
+        let unknown_model_body = r#"{"error":{"message":"Unknown model 'nonexistent-model'","type":"invalid_request_error","param":"model","code":"model_not_found"}}"#;
+        assert!(
+            !is_unsupported_param_error(400, unknown_model_body),
+            "standard OpenAI Unknown model JSON 400 must not be classified as unsupported optional param"
+        );
+        let err_unknown_model = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            unknown_model_body.len(),
+            unknown_model_body
+        )
+        .into_bytes();
+        let (base_url, bodies, handle) = spawn_capturing_server(vec![err_unknown_model]);
+        let provider = local_http_provider(base_url);
+        let mut req = request();
+        req.thinking_effort = Some("high".into());
+        let err = provider.complete(&req).unwrap_err();
+        let _ = handle.join();
+        assert!(err.to_string().contains("HTTP 400"));
+        assert_eq!(
+            bodies.lock().unwrap().len(),
+            1,
+            "standard OpenAI Unknown model 400 must trigger exactly 1 POST (no retry)"
+        );
+
+        // 4) Structural JSON checks: null/absent param with unknown-parameter message retries,
+        // while core fields like `messages` or `temperature` do not.
+        assert!(is_unsupported_param_error(
+            400,
+            r#"{"error":{"message":"Additional properties are not allowed","type":"invalid_request_error","param":null}}"#
+        ));
+        assert!(is_unsupported_param_error(
+            400,
+            r#"{"error":{"message":"Unrecognized request argument supplied: stream_options","param":"stream_options"}}"#
+        ));
+        assert!(!is_unsupported_param_error(
+            400,
+            r#"{"error":{"message":"Unknown parameter value","param":"temperature"}}"#
+        ));
+    }
+
+    #[test]
+    fn normalize_unsloth_host_handles_ipv6_and_rejects_non_http_schemes() {
+        // Bare and bracketed IPv6 hosts
+        assert_eq!(
+            normalize_unsloth_host("::1").as_deref(),
+            Some("http://[::1]:8888/v1")
+        );
+        assert_eq!(
+            normalize_unsloth_host("[::1]").as_deref(),
+            Some("http://[::1]:8888/v1")
+        );
+        assert_eq!(
+            normalize_unsloth_host("[::1]:9999").as_deref(),
+            Some("http://[::1]:9999/v1")
+        );
+        assert_eq!(
+            normalize_unsloth_host("::").as_deref(),
+            Some("http://127.0.0.1:8888/v1")
+        );
+        assert_eq!(
+            normalize_unsloth_host("[::]").as_deref(),
+            Some("http://127.0.0.1:8888/v1")
+        );
+        assert_eq!(
+            normalize_unsloth_host("[::]:9999").as_deref(),
+            Some("http://127.0.0.1:9999/v1")
+        );
+
+        // Non-HTTP(S) schemes and whitespace/control characters must return None
+        assert_eq!(normalize_unsloth_host("ftp://localhost:8888"), None);
+        assert_eq!(normalize_unsloth_host("FTP://localhost:8888/v1"), None);
+        assert_eq!(normalize_unsloth_host("ws://localhost:8888"), None);
+        assert_eq!(normalize_unsloth_host("http://localhost:8888/v1\n"), None);
+        assert_eq!(normalize_unsloth_host("localhost 8888"), None);
+        assert_eq!(normalize_unsloth_host("[::1"), None);
+
+        // Verify unsloth_default_base_url falls back from invalid UNSLOTH_BASE_URL to UNSLOTH_HOST
+        static UNSLOTH_FALLBACK_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = UNSLOTH_FALLBACK_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_base = std::env::var("UNSLOTH_BASE_URL").ok();
+        let prev_host = std::env::var("UNSLOTH_HOST").ok();
+        std::env::set_var("UNSLOTH_BASE_URL", "ftp://bad-scheme:8888/v1");
+        std::env::set_var("UNSLOTH_HOST", "::1");
+        assert_eq!(unsloth_default_base_url(), "http://[::1]:8888/v1");
+        match prev_base {
+            Some(v) => std::env::set_var("UNSLOTH_BASE_URL", v),
+            None => std::env::remove_var("UNSLOTH_BASE_URL"),
+        }
+        match prev_host {
+            Some(v) => std::env::set_var("UNSLOTH_HOST", v),
+            None => std::env::remove_var("UNSLOTH_HOST"),
         }
     }
 }

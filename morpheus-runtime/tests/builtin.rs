@@ -887,6 +887,8 @@ fn orchestrator_dispatch_runs_a_child_and_returns_its_output() {
             harness: "morpheus".into(),
             model: "fake-model".into(),
             provider: None,
+            base_url: None,
+            api_key_env: None,
         }),
         tab: "main".into(),
         binary: Some(script),
@@ -924,6 +926,148 @@ fn orchestrator_dispatch_runs_a_child_and_returns_its_output() {
         event,
         BuiltinEvent::ToolResult { tool, is_error, .. } if tool == "dispatch" && !*is_error
     )));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_turn_history_reaches_provider_with_stable_prefix() {
+    use morpheus_runtime::{ContentBlock, Message, MessageRole};
+
+    let dir = temp_dir("multi-turn-history");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+
+    // Turn 1: empty history preserves exact single-turn behavior.
+    let ctx1 = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Handle,
+    );
+    let provider1 = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text(
+            "Noted: the secret codename is ZETA-9.",
+            12,
+            8,
+        )],
+    );
+    let mut sink1 = CollectingSink::default();
+    let turn1_prompt = "Remember the secret codename ZETA-9.";
+    let res1 = run_builtin_loop(
+        &engine,
+        request(&engine, &profile, ctx1, grant, turn1_prompt),
+        &provider1,
+        &mut sink1,
+    )
+    .unwrap();
+    assert_eq!(res1.final_text, "Noted: the secret codename is ZETA-9.");
+    let reqs1 = provider1.requests();
+    assert_eq!(reqs1.len(), 1);
+    assert_eq!(
+        reqs1[0].messages.len(),
+        1,
+        "empty history must keep exact single-turn behavior"
+    );
+
+    // Turn 2: pass Turn 1's user + assistant messages via `with_history`.
+    let mut ctx2 = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Handle,
+    );
+    ctx2.request_id = "req_builtin_turn2".into();
+    let history = vec![
+        Message::user_text(turn1_prompt),
+        Message::assistant_text(&res1.final_text),
+    ];
+    let provider2 = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text("The codename is ZETA-9.", 24, 6)],
+    );
+    let mut sink2 = CollectingSink::default();
+    let turn2_prompt = "What was the secret codename?";
+    let req2 =
+        request(&engine, &profile, ctx2, grant, turn2_prompt).with_history(history.clone());
+    let res2 = run_builtin_loop(&engine, req2, &provider2, &mut sink2).unwrap();
+    assert_eq!(res2.final_text, "The codename is ZETA-9.");
+
+    let reqs2 = provider2.requests();
+    assert_eq!(reqs2.len(), 1);
+    let sent = &reqs2[0].messages;
+    assert_eq!(sent.len(), 3, "Turn 2 must see [turn1_user, turn1_assistant, turn2_user]");
+    // Exact prefix stability for provider KV prompt caching.
+    assert_eq!(sent[0], reqs1[0].messages[0]);
+    assert_eq!(sent[1], history[1]);
+    assert_eq!(sent[2].role, MessageRole::User);
+    assert_eq!(sent[2].content, vec![ContentBlock::text(turn2_prompt)]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_turn_history_with_handle_receipts_elides_stale_tool_results_cleanly() {
+    use morpheus_runtime::{ContentBlock, Message, MessageRole};
+
+    let dir = temp_dir("multi-turn-history-elision");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 10);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Handle,
+    );
+
+    let big_output = "x".repeat(20_000);
+    let history = vec![
+        Message::user_text("read huge.log"),
+        Message::assistant_turn(
+            "",
+            &[ToolCall::new("old_c1", "read", json!({"path": "huge.log"}))],
+        ),
+        Message::tool_results(&[("old_c1".into(), big_output, false)]),
+        Message::assistant_text("I read huge.log."),
+        Message::user_text("turn 2"),
+        Message::assistant_text("reply 2"),
+        Message::user_text("turn 3"),
+        Message::assistant_text("reply 3"),
+        Message::user_text("turn 4"),
+        Message::assistant_text("reply 4"),
+    ];
+
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text("still working cleanly", 30, 5)],
+    );
+    let mut sink = CollectingSink::default();
+    let req = request(&engine, &profile, ctx, grant, "turn 5").with_history(history);
+    let res = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+    assert_eq!(res.final_text, "still working cleanly");
+    assert!(
+        res.elided_bytes >= 20_000,
+        "stale tool output in prior history should elide cleanly under Handle receipts"
+    );
+    let sent = &provider.requests()[0].messages;
+    assert_eq!(sent[0], Message::user_text("read huge.log"));
+    assert_eq!(sent[2].role, MessageRole::Tool);
+    match &sent[2].content[0] {
+        ContentBlock::ToolResult { content, .. } => {
+            assert!(
+                content.contains("[receipt elided:"),
+                "expected elided receipt stub, got: {content}"
+            );
+        }
+        other => panic!("expected ToolResult, got {other:?}"),
+    }
+    assert_eq!(sent.last().unwrap(), &Message::user_text("turn 5"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
