@@ -12,6 +12,10 @@ use crate::error::{Result, RuntimeError};
 use crate::hash::sha256_hex;
 use crate::mark::{verify_command, verify_file_hash};
 use crate::plan::PlanRunner;
+use crate::sandbox::{
+    build_bwrap_args, command_allowed_by_rules, generate_sbpl_profile, SandboxBackend, SandboxMode,
+    SandboxPolicy, SandboxProbe, SandboxedCommand,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1408,9 +1412,163 @@ fn llm_result_to_outcome(id: &str, lres: LlmNodeResult, started: Instant) -> Ski
 /// guard), delegates to the optional `llm_handler`; if none is attached, fails
 /// closed with an explicit error so zero-token paths work offline without any
 /// model configured.
+/// True when an environment variable must be stripped before spawning a
+/// compiled-skill subprocess so host credentials and Herdr session handles
+/// never leak into skill commands.
+pub fn is_skill_stripped_env(key: &str) -> bool {
+    crate::hooks::is_hook_stripped_env(key) || key.to_ascii_uppercase().starts_with("HERDR_")
+}
+
+/// Wrap an explicit skill `argv` according to `mode` and `policy` using the
+/// live host [`SandboxProbe::detect`], preserving direct `argv` execution
+/// without shell interpolation.
+pub fn wrap_skill_exec_argv(
+    mode: SandboxMode,
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    argv: &[String],
+) -> Result<SandboxedCommand> {
+    if argv.is_empty() {
+        return Err(RuntimeError::Tool("empty argv".into()));
+    }
+    if !command_allowed_by_rules(&policy.command_allow_rules, &argv.join(" ")) {
+        return Err(RuntimeError::Tool(format!(
+            "skill exec command rejected by sandbox command_allow_rules: {argv:?}"
+        )));
+    }
+    if mode == SandboxMode::Off {
+        return Ok(SandboxedCommand {
+            program: PathBuf::from(&argv[0]),
+            args: argv[1..].to_vec(),
+            backend: None,
+            sandboxed: false,
+            warning: None,
+        });
+    }
+    let probe = SandboxProbe::detect();
+    wrap_skill_exec_argv_with_probe(mode, policy, cwd, argv, &probe)
+}
+
+/// Deterministic wrapper taking an explicit [`SandboxProbe`] so cross-platform
+/// tests can verify `bwrap`, `sandbox-exec`, `command_allow_rules`, and
+/// `unsupported` fail-closed / fallback behavior for `LocalSkillRunner`.
+pub fn wrap_skill_exec_argv_with_probe(
+    mode: SandboxMode,
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    argv: &[String],
+    probe: &SandboxProbe,
+) -> Result<SandboxedCommand> {
+    if argv.is_empty() {
+        return Err(RuntimeError::Tool("empty argv".into()));
+    }
+    if !command_allowed_by_rules(&policy.command_allow_rules, &argv.join(" ")) {
+        return Err(RuntimeError::Tool(format!(
+            "skill exec command rejected by sandbox command_allow_rules: {argv:?}"
+        )));
+    }
+    if mode == SandboxMode::Off {
+        return Ok(SandboxedCommand {
+            program: PathBuf::from(&argv[0]),
+            args: argv[1..].to_vec(),
+            backend: None,
+            sandboxed: false,
+            warning: None,
+        });
+    }
+
+    match probe.backend {
+        SandboxBackend::Bwrap => {
+            let program = probe
+                .executable
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("bwrap"));
+            let mut args = build_bwrap_args(policy, cwd, "");
+            // `build_bwrap_args` ends with `["--", "sh", "-c", ""]`; replace the
+            // shell invocation with the explicit argv so there is no shell interpolation.
+            if let Some(sep) = args.iter().rposition(|a| a == "--") {
+                args.truncate(sep + 1);
+            } else {
+                args.push("--".into());
+            }
+            args.extend(argv.iter().cloned());
+            Ok(SandboxedCommand {
+                program,
+                args,
+                backend: Some(SandboxBackend::Bwrap),
+                sandboxed: true,
+                warning: None,
+            })
+        }
+        SandboxBackend::SandboxExec => {
+            let program = probe
+                .executable
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/usr/bin/sandbox-exec"));
+            let profile = generate_sbpl_profile(policy);
+            let mut args = Vec::with_capacity(argv.len() + 2);
+            args.push("-p".into());
+            args.push(profile);
+            args.extend(argv.iter().cloned());
+            Ok(SandboxedCommand {
+                program,
+                args,
+                backend: Some(SandboxBackend::SandboxExec),
+                sandboxed: true,
+                warning: None,
+            })
+        }
+        SandboxBackend::Unsupported => match mode {
+            SandboxMode::Strict => Err(RuntimeError::Tool(format!(
+                "sandbox strict mode refused skill exec (no OS sandbox backend): {}",
+                probe.detail
+            ))),
+            SandboxMode::Auto => {
+                let warning = format!(
+                    "sandbox auto mode running skill exec unsandboxed (backend=unsupported): {}",
+                    probe.detail
+                );
+                crate::diagnostics::record(
+                    crate::diagnostics::DiagnosticEventKind::Phase,
+                    Some("sandbox"),
+                    warning.clone(),
+                );
+                Ok(SandboxedCommand {
+                    program: PathBuf::from(&argv[0]),
+                    args: argv[1..].to_vec(),
+                    backend: Some(SandboxBackend::Unsupported),
+                    sandboxed: false,
+                    warning: Some(warning),
+                })
+            }
+            SandboxMode::Off => unreachable!(),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn spawn_skill_in_own_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn spawn_skill_in_own_process_group(_cmd: &mut Command) {}
+
+fn kill_skill_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub struct LocalSkillRunner<F = fn(&str, &str, &str, bool, u64) -> Result<LlmNodeResult>> {
     workspace: PathBuf,
     llm_handler: Option<F>,
+    sandbox_mode: SandboxMode,
+    sandbox_policy: Option<SandboxPolicy>,
 }
 
 impl LocalSkillRunner {
@@ -1420,7 +1578,24 @@ impl LocalSkillRunner {
         Self {
             workspace: workspace.into(),
             llm_handler: None,
+            sandbox_mode: SandboxMode::Off,
+            sandbox_policy: None,
         }
+    }
+}
+
+impl<F> LocalSkillRunner<F> {
+    /// Configure the OS-level sandbox posture applied to `exec_command`.
+    pub fn with_sandbox_mode(mut self, mode: SandboxMode) -> Self {
+        self.sandbox_mode = mode;
+        self
+    }
+
+    /// Supply an explicit [`SandboxPolicy`] (including `command_allow_rules`
+    /// and network posture) enforced by `exec_command`.
+    pub fn with_sandbox_policy(mut self, policy: SandboxPolicy) -> Self {
+        self.sandbox_policy = Some(policy);
+        self
     }
 }
 
@@ -1432,6 +1607,8 @@ where
         Self {
             workspace: workspace.into(),
             llm_handler: Some(handler),
+            sandbox_mode: SandboxMode::Off,
+            sandbox_policy: None,
         }
     }
 
@@ -1554,8 +1731,19 @@ where
             return Err(RuntimeError::Tool("empty argv".into()));
         }
         let workdir = self.resolve_cwd(cwd)?;
-        let mut cmd = Command::new(&argv[0]);
-        cmd.args(&argv[1..]).current_dir(&workdir);
+        let policy = self
+            .sandbox_policy
+            .clone()
+            .unwrap_or_else(|| SandboxPolicy::for_workspace(&self.workspace));
+        let wrapped = wrap_skill_exec_argv(self.sandbox_mode, &policy, &workdir, argv)?;
+        let mut cmd = Command::new(&wrapped.program);
+        cmd.args(&wrapped.args).current_dir(&workdir);
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(is_skill_stripped_env) {
+                cmd.env_remove(&key);
+            }
+        }
+        spawn_skill_in_own_process_group(&mut cmd);
         let mut child = cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -1583,8 +1771,7 @@ where
                     Ok(Some(st)) => break st,
                     Ok(None) => {
                         if Instant::now() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            kill_skill_process_tree(&mut child);
                             let _ = stdout_handle.join();
                             let _ = stderr_handle.join();
                             return Err(RuntimeError::Tool(format!(
@@ -1595,8 +1782,7 @@ where
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(err) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_skill_process_tree(&mut child);
                         let _ = stdout_handle.join();
                         let _ = stderr_handle.join();
                         return Err(RuntimeError::Tool(format!("wait {:?}: {err}", argv[0])));
@@ -1695,6 +1881,19 @@ impl<R: PlanRunner> PlanRunnerSkillAdapter<R> {
             local: LocalSkillRunner::deterministic_only(workspace),
             plan_runner,
         }
+    }
+
+    /// Configure the OS-level sandbox posture applied to deterministic `exec`
+    /// nodes run through this adapter.
+    pub fn with_sandbox_mode(mut self, mode: SandboxMode) -> Self {
+        self.local = self.local.with_sandbox_mode(mode);
+        self
+    }
+
+    /// Supply an explicit [`SandboxPolicy`] for deterministic `exec` nodes.
+    pub fn with_sandbox_policy(mut self, policy: SandboxPolicy) -> Self {
+        self.local = self.local.with_sandbox_policy(policy);
+        self
     }
 }
 
@@ -2377,6 +2576,229 @@ mod tests {
             calls.lock().unwrap().is_empty(),
             "runner must never be dispatched as read-write"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_skill_runner_exec_command_strips_secret_and_herdr_env_vars() {
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "HERDR_ENV",
+            "HERDR_SOCKET_PATH",
+            "HERDR_PANE_ID",
+            "CUSTOM_API_KEY",
+            "CUSTOM_SECRET_KEY",
+            "CUSTOM_AUTH_TOKEN",
+            "CUSTOM_ACCESS_TOKEN",
+            "CUSTOM_PRIVATE_KEY",
+        ] {
+            assert!(
+                is_skill_stripped_env(key),
+                "is_skill_stripped_env must return true for {key}"
+            );
+        }
+        assert!(!is_skill_stripped_env("PATH"));
+        assert!(!is_skill_stripped_env("HOME"));
+        assert!(!is_skill_stripped_env("MORPHEUS_SKILL_SAFE_MARKER_991"));
+
+        let dir = crate::test_support::temp_dir("skill-env-strip");
+        let secret_vars = [
+            ("MORPHEUS_SKILL_TEST_API_KEY", "sk-skill-api-secret-991"),
+            ("MORPHEUS_SKILL_TEST_SECRET_KEY", "sk-skill-secret-991"),
+            ("MORPHEUS_SKILL_TEST_AUTH_TOKEN", "tok-skill-auth-991"),
+            ("MORPHEUS_SKILL_TEST_ACCESS_TOKEN", "tok-skill-access-991"),
+            ("MORPHEUS_SKILL_TEST_PRIVATE_KEY", "priv-skill-key-991"),
+            ("HERDR_SKILL_TEST_ENV", "herdr-env-secret-991"),
+            ("HERDR_SKILL_TEST_SOCKET", "/tmp/herdr-sock-secret-991"),
+        ];
+        let safe_key = "MORPHEUS_SKILL_SAFE_MARKER_991";
+        let safe_val = "skill-safe-marker-visible";
+
+        for (k, v) in &secret_vars {
+            unsafe { std::env::set_var(k, v) };
+        }
+        unsafe { std::env::set_var(safe_key, safe_val) };
+
+        let mut runner = LocalSkillRunner::deterministic_only(&dir);
+        let res = runner
+            .exec_command("env_check", &["env".into()], None, 5_000)
+            .expect("env command should succeed");
+
+        for (k, _) in &secret_vars {
+            unsafe { std::env::remove_var(k) };
+        }
+        unsafe { std::env::remove_var(safe_key) };
+
+        assert_eq!(res.exit_code, 0);
+        for (k, v) in &secret_vars {
+            assert!(
+                !res.stdout.contains(v),
+                "LocalSkillRunner::exec_command leaked {k} value into child stdout"
+            );
+            assert!(
+                !res.stdout.lines().any(|line| line.starts_with(&format!("{k}="))),
+                "LocalSkillRunner::exec_command must strip env var {k}"
+            );
+        }
+        assert!(
+            res.stdout.contains(&format!("{safe_key}={safe_val}")),
+            "benign env var should remain visible; stdout={}",
+            res.stdout
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_skill_runner_exec_command_enforces_sandbox_policy_and_strict_mode() {
+        let dir = crate::test_support::temp_dir("skill-sandbox-enforce");
+        let policy = SandboxPolicy::for_workspace(&dir)
+            .with_command_allow_rules(vec!["command(echo *)".into()]);
+
+        // 1. `command_allow_rules` enforced deterministically via wrap helper AND live runner.
+        let unsupported = SandboxProbe {
+            backend: SandboxBackend::Unsupported,
+            executable: None,
+            landlock_available: false,
+            userns_available: false,
+            detail: "test unsupported backend".into(),
+        };
+        assert!(wrap_skill_exec_argv_with_probe(
+            SandboxMode::Off,
+            &policy,
+            &dir,
+            &["cat".into(), "/etc/passwd".into()],
+            &unsupported,
+        )
+        .is_err());
+        let allowed = wrap_skill_exec_argv_with_probe(
+            SandboxMode::Off,
+            &policy,
+            &dir,
+            &["echo".into(), "ok".into()],
+            &unsupported,
+        )
+        .unwrap();
+        assert_eq!(allowed.program, PathBuf::from("echo"));
+        assert_eq!(allowed.args, vec!["ok".to_string()]);
+
+        // 2. Strict mode fails closed when OS backend is unsupported.
+        let strict_err = wrap_skill_exec_argv_with_probe(
+            SandboxMode::Strict,
+            &policy,
+            &dir,
+            &["echo".into(), "ok".into()],
+            &unsupported,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            strict_err.contains("sandbox strict mode refused skill exec"),
+            "unexpected strict error: {strict_err}"
+        );
+
+        // 3. Auto mode falls back with explicit warning when unsupported.
+        let auto_fallback = wrap_skill_exec_argv_with_probe(
+            SandboxMode::Auto,
+            &policy,
+            &dir,
+            &["echo".into(), "ok".into()],
+            &unsupported,
+        )
+        .unwrap();
+        assert!(!auto_fallback.sandboxed);
+        assert!(auto_fallback.warning.is_some());
+
+        // 4. Bwrap backend wraps explicit argv directly (zero `sh -c` shell interpolation).
+        let open_policy = SandboxPolicy::for_workspace(&dir);
+        let bwrap_probe = SandboxProbe {
+            backend: SandboxBackend::Bwrap,
+            executable: Some(PathBuf::from("/usr/bin/bwrap")),
+            landlock_available: true,
+            userns_available: true,
+            detail: "bwrap".into(),
+        };
+        let bwrap_cmd = wrap_skill_exec_argv_with_probe(
+            SandboxMode::Strict,
+            &open_policy,
+            &dir,
+            &["echo".into(), "hello; rm -rf /".into()],
+            &bwrap_probe,
+        )
+        .unwrap();
+        assert!(bwrap_cmd.sandboxed);
+        assert_eq!(bwrap_cmd.program, PathBuf::from("/usr/bin/bwrap"));
+        let sep = bwrap_cmd
+            .args
+            .iter()
+            .rposition(|a| a == "--")
+            .expect("bwrap separator");
+        assert_eq!(
+            &bwrap_cmd.args[sep + 1..],
+            &["echo".to_string(), "hello; rm -rf /".to_string()]
+        );
+
+        // 5. macOS sandbox-exec backend wraps explicit argv directly.
+        let sbpl_probe = SandboxProbe {
+            backend: SandboxBackend::SandboxExec,
+            executable: Some(PathBuf::from("/usr/bin/sandbox-exec")),
+            landlock_available: false,
+            userns_available: false,
+            detail: "sbpl".into(),
+        };
+        let sbpl_cmd = wrap_skill_exec_argv_with_probe(
+            SandboxMode::Strict,
+            &policy,
+            &dir,
+            &["echo".into(), "hello".into()],
+            &sbpl_probe,
+        )
+        .unwrap();
+        assert!(sbpl_cmd.sandboxed);
+        assert_eq!(sbpl_cmd.args[0], "-p");
+        assert_eq!(&sbpl_cmd.args[2..], &["echo".to_string(), "hello".to_string()]);
+
+        // 6. Live LocalSkillRunner rejects disallowed commands before spawning.
+        let sentinel = dir.join("blocked_by_policy.txt");
+        let mut policy_runner = LocalSkillRunner::deterministic_only(&dir)
+            .with_sandbox_policy(policy);
+        assert!(policy_runner
+            .exec_command(
+                "blocked",
+                &["touch".into(), sentinel.display().to_string()],
+                None,
+                2_000
+            )
+            .is_err());
+        assert!(!sentinel.exists());
+
+        // 7. Live LocalSkillRunner in Strict mode fails closed if no OS backend exists.
+        if !SandboxProbe::detect().is_supported() {
+            let strict_sentinel = dir.join("blocked_by_strict.txt");
+            let mut strict_runner = LocalSkillRunner::deterministic_only(&dir)
+                .with_sandbox_mode(SandboxMode::Strict);
+            let err = strict_runner
+                .exec_command(
+                    "strict_block",
+                    &["touch".into(), strict_sentinel.display().to_string()],
+                    None,
+                    2_000,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("sandbox strict mode refused"),
+                "expected strict refusal, got: {err}"
+            );
+            assert!(!strict_sentinel.exists());
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

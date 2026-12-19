@@ -1346,8 +1346,7 @@ mod tests {
             timeout_ms: 5_000,
             read_only: false,
             binary,
-            monitor: None,
-            steers: None,
+            ..DispatchConfig::default()
         }
     }
 

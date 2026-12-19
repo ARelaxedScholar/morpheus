@@ -634,6 +634,7 @@ fn cmd_skills(app: &App, action: Option<crate::cli::SkillsCmd>) -> Result<i32, C
                 }
             };
 
+            let sandbox_mode = crate::cli::effective_sandbox_mode();
             let outcome = if let Some(config) = team_config {
                 let state_dir = app
                     .engine()
@@ -650,10 +651,12 @@ fn cmd_skills(app: &App, action: Option<crate::cli::SkillsCmd>) -> Result<i32, C
                     journal: None,
                     worktree_wave: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 };
-                let mut runner = PlanRunnerSkillAdapter::new(&app.dir, plan_runner);
+                let mut runner =
+                    PlanRunnerSkillAdapter::new(&app.dir, plan_runner).with_sandbox_mode(sandbox_mode);
                 execute_compiled_skill(dag, dag_hash, &inputs, &mut runner, timeout_ms)
             } else {
-                let mut runner = LocalSkillRunner::deterministic_only(&app.dir);
+                let mut runner = LocalSkillRunner::deterministic_only(&app.dir)
+                    .with_sandbox_mode(sandbox_mode);
                 execute_compiled_skill(dag, dag_hash, &inputs, &mut runner, timeout_ms)
             };
             let mut human = vec![format!(

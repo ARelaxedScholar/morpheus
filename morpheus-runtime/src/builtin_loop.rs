@@ -1002,6 +1002,7 @@ impl<'a> LoopState<'a> {
         let policy = if request.read_only {
             PolicyAxes {
                 freehand: FreehandMode::Off,
+                toolsets: request.ctx.policy.toolsets & grant.toolsets,
                 ..request.ctx.policy
             }
         } else {
@@ -1179,6 +1180,8 @@ impl<'a> LoopState<'a> {
         let has_filters = plugins.iter().any(|m| m.kind == PluginKind::Filter);
         let dispatch_cancel = request.cancel.clone();
         let tool_cancel = request.cancel.clone();
+        let parent_sandbox_mode = request.sandbox_mode;
+        let parent_read_only = request.read_only;
         let sandbox_policy = SandboxPolicy::for_workspace(engine.workspace())
             .with_allow_network(workspace_granted(grant.workspaces, "remote"));
         let mut executor = ToolExecutor::with_shared_tools(
@@ -1203,6 +1206,8 @@ impl<'a> LoopState<'a> {
                     delegated_task,
                     timeout_ms,
                     dispatch_cancel.clone(),
+                    parent_sandbox_mode,
+                    parent_read_only,
                 )
             },
         );
@@ -2526,10 +2531,36 @@ fn resolve_in_process_provider_config_with_trust(
     Ok((provider_name, model_name, cfg))
 }
 
+/// Construct the child [`BuiltinLoopRequest`] for an in-process delegation,
+/// propagating both the effective read-only boundary and the parent's OS
+/// sandbox posture so a child can never widen its capabilities or drop out of
+/// `SandboxMode::Auto` / `SandboxMode::Strict`.
+#[allow(clippy::too_many_arguments)]
+fn build_in_process_child_request<'a>(
+    child_profile: &'a RoleProfile,
+    ctx: CallContext,
+    grant: Grant,
+    task: String,
+    read_only: bool,
+    sandbox_mode: SandboxMode,
+    cancel: Arc<AtomicBool>,
+    steer_mailbox: Option<SteerMailbox>,
+) -> BuiltinLoopRequest<'a> {
+    let mut request = BuiltinLoopRequest::new(child_profile, ctx, grant, task)
+        .with_read_only(read_only)
+        .with_sandbox_mode(sandbox_mode)
+        .with_cancel(cancel);
+    if let Some(mailbox) = steer_mailbox {
+        request = request.with_steer(mailbox);
+    }
+    request
+}
+
 /// Execute a delegated native `morpheus` role directly in-process on a bounded
 /// worker thread, reusing the parent's warm HTTP pool, cached MCP pool,
 /// profiles, and plugins while enforcing the child role's own verified grant,
-/// workspace boundary, ledger tab, barricade, and wall-clock timeout.
+/// workspace boundary, ledger tab, barricade, read-only boundary, parent
+/// sandbox posture, and wall-clock timeout.
 #[allow(clippy::too_many_arguments)]
 fn run_in_process_dispatch(
     parent_engine: &MorpheusEngine,
@@ -2539,6 +2570,8 @@ fn run_in_process_dispatch(
     delegated_task: &str,
     timeout_ms: u64,
     parent_cancel: Option<Arc<AtomicBool>>,
+    parent_sandbox_mode: SandboxMode,
+    parent_read_only: bool,
 ) -> Result<InProcessDispatchResult> {
     if is_cancelled(parent_cancel.as_ref()) {
         return Err(RuntimeError::Cancelled);
@@ -2554,7 +2587,11 @@ fn run_in_process_dispatch(
         .ok_or_else(|| RuntimeError::Integrity("delegated lineage missing agent_id".into()))?;
     let child_engine = parent_engine.fork_tab(agent_id)?;
     lineage.record_child(&child_engine, role_name)?;
-    let child_profile = child_engine.profile(role_name)?.clone();
+    let effective_read_only = config.read_only || parent_read_only;
+    let mut child_profile = child_engine.profile(role_name)?.clone();
+    if effective_read_only {
+        child_profile = child_profile.read_only();
+    }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let (provider_name, model_name, cfg) = resolve_in_process_provider_config(
         &child_profile,
@@ -2565,17 +2602,23 @@ fn run_in_process_dispatch(
 
     let req_id = format!("inproc-{role_name}-{}", crate::now_unix_ms());
     let mut ctx = child_engine.context_for_role(req_id, role_name)?;
+    if effective_read_only {
+        ctx.policy = child_profile.policy_axes()?;
+    }
     ctx.harness = "morpheus".into();
     ctx.provider = provider_name;
     ctx.model = model_name.clone();
     ctx.tier = crate::models::resolve_model_tier(&model_name, Some(child_engine.workspace()));
     let workspace_mask = crate::profiles::workspace_mask(&child_profile.workspaces)?;
-    let grant = child_engine.grant_for_role(
+    let mut grant = child_engine.grant_for_role(
         child_engine.operator_grant(),
         role_name,
         ctx.tier,
         workspace_mask,
     )?;
+    if effective_read_only {
+        grant = crate::tools::read_only_grant(grant);
+    }
 
     let provider = HttpProvider::new(cfg)?;
     let task_owned = delegated_task.to_string();
@@ -2596,11 +2639,16 @@ fn run_in_process_dispatch(
         .name(format!("morpheus-inproc-{role_owned}"))
         .spawn(move || {
             let _depth_guard = enter_in_process_dispatch();
-            let mut request = BuiltinLoopRequest::new(&child_profile, ctx, grant, task_owned)
-                .with_cancel(worker_cancel);
-            if let Some(mailbox) = steer_mailbox {
-                request = request.with_steer(mailbox);
-            }
+            let request = build_in_process_child_request(
+                &child_profile,
+                ctx,
+                grant,
+                task_owned,
+                effective_read_only,
+                parent_sandbox_mode,
+                worker_cancel,
+                steer_mailbox,
+            );
             let monitor_id = role_owned.clone();
             let mut sink: Box<dyn EventSink> = match monitor {
                 Some(monitor) => Box::new(MonitorSink {
@@ -2775,21 +2823,566 @@ fn goal_mode_system_directive(goal: &str) -> String {
     )
 }
 
-/// True when `text` contains an explicit `<goal_complete>` evidence checklist
-/// with non-empty verification content.
+/// True when `text` contains a properly closed `<goal_complete>...</goal_complete>`
+/// evidence checklist with non-empty verification content.
 pub fn has_goal_complete_checklist(text: &str) -> bool {
+    const OPEN: &str = "<goal_complete>";
+    const CLOSE: &str = "</goal_complete>";
     let lower = text.to_ascii_lowercase();
-    let Some(start_idx) = lower.find("<goal_complete>") else {
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find(OPEN) {
+        let body_start = cursor + rel_start + OPEN.len();
+        let Some(rel_end) = lower[body_start..].find(CLOSE) else {
+            return false;
+        };
+        let body = &text[body_start..body_start + rel_end];
+        if !body.trim().is_empty() {
+            return true;
+        }
+        cursor = body_start + rel_end + CLOSE.len();
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellSep {
+    End,
+    Seq,
+    And,
+    Or,
+    Pipe,
+    Bg,
+}
+
+#[derive(Debug, Clone)]
+struct ShellSegment {
+    words: Vec<String>,
+    next_sep: ShellSep,
+}
+
+/// Tokenize a POSIX shell command string into simple-command word vectors,
+/// ignoring `#` comments, quoted argument payloads, and I/O redirections.
+fn split_shell_commands(cmd: &str) -> Vec<ShellSegment> {
+    let mut segments: Vec<ShellSegment> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut skip_next_redir_target = false;
+
+    let flush_word = |words: &mut Vec<String>,
+                      cur: &mut String,
+                      in_word: &mut bool,
+                      skip_next: &mut bool| {
+        if *in_word {
+            if *skip_next {
+                *skip_next = false;
+            } else {
+                words.push(std::mem::take(cur));
+            }
+            cur.clear();
+            *in_word = false;
+        }
+    };
+
+    let flush_segment = |segments: &mut Vec<ShellSegment>,
+                         words: &mut Vec<String>,
+                         cur: &mut String,
+                         in_word: &mut bool,
+                         skip_next: &mut bool,
+                         sep: ShellSep| {
+        flush_word(words, cur, in_word, skip_next);
+        *skip_next = false;
+        if !words.is_empty() {
+            segments.push(ShellSegment {
+                words: std::mem::take(words),
+                next_sep: sep,
+            });
+        }
+    };
+
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '\'' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    cur.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1; // closing '\''
+                }
+            }
+            '"' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        let next = chars[i + 1];
+                        if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                            if next != '\n' {
+                                cur.push(next);
+                            }
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    cur.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1; // closing '"'
+                }
+            }
+            '\\' => {
+                if i + 1 < chars.len() {
+                    if chars[i + 1] == '\n' {
+                        i += 2;
+                    } else {
+                        in_word = true;
+                        cur.push(chars[i + 1]);
+                        i += 2;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            '#' if !in_word => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            ' ' | '\t' | '\r' => {
+                flush_word(&mut words, &mut cur, &mut in_word, &mut skip_next_redir_target);
+                i += 1;
+            }
+            '\n' | ';' | '(' | ')' | '{' | '}' => {
+                flush_segment(
+                    &mut segments,
+                    &mut words,
+                    &mut cur,
+                    &mut in_word,
+                    &mut skip_next_redir_target,
+                    ShellSep::Seq,
+                );
+                i += 1;
+            }
+            '&' => {
+                if i + 1 < chars.len() && chars[i + 1] == '&' {
+                    flush_segment(
+                        &mut segments,
+                        &mut words,
+                        &mut cur,
+                        &mut in_word,
+                        &mut skip_next_redir_target,
+                        ShellSep::And,
+                    );
+                    i += 2;
+                } else {
+                    flush_segment(
+                        &mut segments,
+                        &mut words,
+                        &mut cur,
+                        &mut in_word,
+                        &mut skip_next_redir_target,
+                        ShellSep::Bg,
+                    );
+                    i += 1;
+                }
+            }
+            '|' => {
+                if i + 1 < chars.len() && chars[i + 1] == '|' {
+                    flush_segment(
+                        &mut segments,
+                        &mut words,
+                        &mut cur,
+                        &mut in_word,
+                        &mut skip_next_redir_target,
+                        ShellSep::Or,
+                    );
+                    i += 2;
+                } else {
+                    flush_segment(
+                        &mut segments,
+                        &mut words,
+                        &mut cur,
+                        &mut in_word,
+                        &mut skip_next_redir_target,
+                        ShellSep::Pipe,
+                    );
+                    i += 1;
+                }
+            }
+            '>' | '<' => {
+                // Leading file descriptor digits like `2>&1` or `2>/dev/null`
+                // belong to the redirection, not the command arguments.
+                if in_word && cur.bytes().all(|b| b.is_ascii_digit()) {
+                    cur.clear();
+                    in_word = false;
+                } else {
+                    flush_word(&mut words, &mut cur, &mut in_word, &mut skip_next_redir_target);
+                }
+                i += 1;
+                if i < chars.len() && matches!(chars[i], '>' | '<' | '&') {
+                    i += 1;
+                }
+                skip_next_redir_target = true;
+            }
+            _ => {
+                in_word = true;
+                cur.push(ch);
+                i += 1;
+            }
+        }
+    }
+    flush_segment(
+        &mut segments,
+        &mut words,
+        &mut cur,
+        &mut in_word,
+        &mut skip_next_redir_target,
+        ShellSep::End,
+    );
+    segments
+}
+
+fn is_shell_env_assignment(word: &str) -> bool {
+    let Some((key, _)) = word.split_once('=') else {
         return false;
     };
-    let after_open = &text[start_idx + "<goal_complete>".len()..];
-    let after_lower = &lower[start_idx + "<goal_complete>".len()..];
-    let body = if let Some(end_idx) = after_lower.find("</goal_complete>") {
-        &after_open[..end_idx]
-    } else {
-        after_open
-    };
-    !body.trim().is_empty()
+    !key.is_empty()
+        && key.bytes().enumerate().all(|(idx, b)| {
+            if idx == 0 {
+                b.is_ascii_alphabetic() || b == b'_'
+            } else {
+                b.is_ascii_alphanumeric() || b == b'_'
+            }
+        })
+}
+
+fn command_basename_lower(raw: &str) -> String {
+    std::path::Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw)
+        .to_ascii_lowercase()
+}
+
+fn args_request_help_or_version(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_simple_command_verification(words: &[String], depth: usize) -> bool {
+    let mut idx = 0usize;
+    while idx < words.len() {
+        if is_shell_env_assignment(&words[idx]) {
+            idx += 1;
+            continue;
+        }
+        let name = command_basename_lower(&words[idx]);
+        match name.as_str() {
+            "env" => {
+                idx += 1;
+                while idx < words.len() {
+                    let w = words[idx].as_str();
+                    if w == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(w, "-u" | "--unset" | "-C" | "--chdir") {
+                        idx += 2;
+                    } else if w.starts_with('-') || is_shell_env_assignment(w) {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "command" | "time" | "nohup" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    if words[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            "nice" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    let w = words[idx].as_str();
+                    idx += if w == "-n" || w == "--adjustment" {
+                        2
+                    } else {
+                        1
+                    };
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    let w = words[idx].as_str();
+                    idx += if matches!(w, "-k" | "-s" | "--kill-after" | "--signal") {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                // Consume the required duration positional argument.
+                if idx < words.len() {
+                    idx += 1;
+                }
+            }
+            "stdbuf" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    let w = words[idx].as_str();
+                    idx += if matches!(w, "-i" | "-o" | "-e") {
+                        2
+                    } else {
+                        1
+                    };
+                }
+            }
+            _ => break,
+        }
+    }
+
+    if idx >= words.len() {
+        return false;
+    }
+    let cmd = command_basename_lower(&words[idx]);
+    let rest = &words[idx + 1..];
+    if args_request_help_or_version(rest) {
+        return false;
+    }
+
+    match cmd.as_str() {
+        "pytest" | "vitest" | "jest" | "verus" | "rspec" | "ctest" => true,
+        "cargo" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                if a.starts_with('+') {
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "-C" | "-Z" | "--color" | "--config" | "--manifest-path" | "--target-dir"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                return matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "test" | "check" | "clippy" | "nextest"
+                );
+            }
+            false
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let mut i = 0usize;
+            while i < rest.len() && rest[i].starts_with('-') {
+                let a = rest[i].as_str();
+                i += if matches!(a, "--prefix" | "-C" | "--cwd" | "--filter") {
+                    2
+                } else {
+                    1
+                };
+            }
+            let Some(sub) = rest.get(i).map(|s| s.to_ascii_lowercase()) else {
+                return false;
+            };
+            if sub == "test" {
+                return true;
+            }
+            if sub == "run" {
+                if let Some(script) = rest.get(i + 1).map(|s| s.to_ascii_lowercase()) {
+                    return matches!(script.as_str(), "test" | "check" | "lint" | "typecheck");
+                }
+            }
+            if sub == "exec" {
+                if let Some(bin) = rest.get(i + 1).map(|s| command_basename_lower(s)) {
+                    return matches!(bin.as_str(), "vitest" | "jest");
+                }
+            }
+            false
+        }
+        "npx" | "pnpx" | "bunx" => {
+            let mut i = 0usize;
+            while i < rest.len() && rest[i].starts_with('-') {
+                i += 1;
+            }
+            rest.get(i)
+                .map(|s| command_basename_lower(s))
+                .is_some_and(|bin| matches!(bin.as_str(), "vitest" | "jest"))
+        }
+        "go" => rest
+            .first()
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "test" | "vet")),
+        "make" | "gmake" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                if matches!(a, "-f" | "-C" | "-j" | "-I" | "-o" | "-W") {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') || is_shell_env_assignment(a) {
+                    i += 1;
+                    continue;
+                }
+                if matches!(a.to_ascii_lowercase().as_str(), "test" | "check") {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        "morpheus" => {
+            let mut i = 0usize;
+            while i < rest.len() && rest[i].starts_with('-') {
+                let a = rest[i].as_str();
+                i += if matches!(
+                    a,
+                    "--dir" | "--tab" | "--permission" | "--sandbox" | "--profile" | "--theme"
+                ) {
+                    2
+                } else {
+                    1
+                };
+            }
+            rest.get(i)
+                .is_some_and(|s| s.eq_ignore_ascii_case("verify"))
+        }
+        "zig" => {
+            matches!(
+                rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
+                Some("test")
+            ) || (rest
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case("build"))
+                && rest
+                    .get(1)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("test")))
+        }
+        "swift" | "dotnet" => rest
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case("test")),
+        "python" | "python3" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                if rest[i] == "-m" {
+                    return rest.get(i + 1).is_some_and(|m| {
+                        matches!(m.to_ascii_lowercase().as_str(), "pytest" | "unittest")
+                    });
+                }
+                if rest[i].starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            false
+        }
+        "uv" | "poetry" => {
+            if rest.first().is_some_and(|s| s.eq_ignore_ascii_case("run")) && rest.len() > 1 {
+                is_simple_command_verification(&rest[1..], depth)
+            } else {
+                false
+            }
+        }
+        "bundle" => {
+            if rest.first().is_some_and(|s| s.eq_ignore_ascii_case("exec")) && rest.len() > 1 {
+                is_simple_command_verification(&rest[1..], depth)
+            } else {
+                false
+            }
+        }
+        "sh" | "bash" | "zsh" | "dash" if depth < 2 => {
+            for i in 0..rest.len() {
+                let flag = rest[i].as_str();
+                if flag == "-c"
+                    || (flag.starts_with('-')
+                        && !flag.starts_with("--")
+                        && flag.ends_with('c')
+                        && flag[1..].bytes().all(|b| b.is_ascii_alphabetic()))
+                {
+                    if let Some(script) = rest.get(i + 1) {
+                        return bash_command_runs_verification(script, depth + 1);
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_noop_masking_command(words: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < words.len() && is_shell_env_assignment(&words[idx]) {
+        idx += 1;
+    }
+    words
+        .get(idx)
+        .map(|s| command_basename_lower(s))
+        .is_some_and(|cmd| matches!(cmd.as_str(), "true" | ":"))
+}
+
+fn bash_command_runs_verification(cmd: &str, depth: usize) -> bool {
+    let segments = split_shell_commands(cmd);
+    let mut i = 0usize;
+    while i < segments.len() {
+        // Group consecutive `||` fallback segments together: an `a || b` chain
+        // only proves verification passed if every fallback branch is also a
+        // verification command (rejects `cargo test || true`).
+        let chain_start = i;
+        while i < segments.len() && segments[i].next_sep == ShellSep::Or {
+            i += 1;
+        }
+        let chain_end = (i + 1).min(segments.len());
+        let chain = &segments[chain_start..chain_end];
+        if chain.len() == 1 {
+            let seg = &chain[0];
+            if is_simple_command_verification(&seg.words, depth) {
+                // Reject `cargo test | true` / `cargo test | :` which masks
+                // non-zero exit status from the upstream verification command.
+                let masked_by_pipe_noop = seg.next_sep == ShellSep::Pipe
+                    && segments
+                        .get(chain_end)
+                        .is_some_and(|next| is_noop_masking_command(&next.words));
+                if !masked_by_pipe_noop {
+                    return true;
+                }
+            }
+        } else if !chain.is_empty()
+            && chain
+                .iter()
+                .all(|seg| is_simple_command_verification(&seg.words, depth))
+        {
+            return true;
+        }
+        i = chain_end;
+    }
+    false
 }
 
 fn is_verification_tool_evidence(call: &ToolCall, outcome: &ToolOutcome) -> Option<String> {
@@ -2807,30 +3400,7 @@ fn is_verification_tool_evidence(call: &ToolCall, outcome: &ToolOutcome) -> Opti
     }
     if call.name == "bash" {
         if let Some(cmd) = call.input.get("command").and_then(Value::as_str) {
-            let lower = cmd.to_ascii_lowercase();
-            const VERIFY_MARKERS: &[&str] = &[
-                "cargo test",
-                "cargo check",
-                "cargo clippy",
-                "pytest",
-                "npm test",
-                "pnpm test",
-                "yarn test",
-                "bun test",
-                "vitest",
-                "jest",
-                "go test",
-                "make test",
-                "make check",
-                "morpheus verify",
-                "verus",
-                "rspec",
-                "ctest",
-                "zig build test",
-                "swift test",
-                "dotnet test",
-            ];
-            if VERIFY_MARKERS.iter().any(|marker| lower.contains(marker)) {
+            if bash_command_runs_verification(cmd, 0) {
                 return Some(format!("bash verification passed: {}", cmd.trim()));
             }
         }
@@ -5357,6 +5927,8 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
             "say hello",
             10_000,
             None,
+            SandboxMode::Off,
+            false,
         )
         .unwrap();
         let _ = server.join();
@@ -5477,5 +6049,328 @@ api_key_env = "OPENAI_API_KEY"
         assert_eq!(cfg_matching.api_key_env, "PROFILE_PROXY_KEY");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_in_process_child_request_propagates_read_only_and_sandbox_mode() {
+        let dir = crate::test_support::temp_dir("inproc-child-req");
+        let engine = MorpheusEngine::open(&dir, "local", "main").unwrap();
+        let profile = engine.profile("implementer").unwrap().clone();
+        let ctx = engine.context_for_role("req-1", "implementer").unwrap();
+        let ws = crate::profiles::workspace_mask(&profile.workspaces).unwrap();
+        let grant = engine
+            .grant_for_role(engine.operator_grant(), "implementer", ctx.tier, ws)
+            .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let req_strict_ro = build_in_process_child_request(
+            &profile,
+            ctx.clone(),
+            grant,
+            "audit".into(),
+            true,
+            SandboxMode::Strict,
+            Arc::clone(&cancel),
+            None,
+        );
+        assert!(req_strict_ro.read_only);
+        assert_eq!(req_strict_ro.sandbox_mode, SandboxMode::Strict);
+
+        let req_auto_rw = build_in_process_child_request(
+            &profile,
+            ctx,
+            grant,
+            "edit".into(),
+            false,
+            SandboxMode::Auto,
+            cancel,
+            None,
+        );
+        assert!(!req_auto_rw.read_only);
+        assert_eq!(req_auto_rw.sandbox_mode, SandboxMode::Auto);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_process_dispatch_read_only_hides_and_blocks_mutating_tools() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = crate::test_support::temp_dir("inproc-ro-enforce");
+        std::fs::write(dir.join("existing.txt"), "a").unwrap();
+        let engine = MorpheusEngine::open(&dir, "local", "main").unwrap();
+        let key_env = "MORPHEUS_TEST_INPROC_RO_KEY";
+        unsafe { std::env::set_var(key_env, "sk-inproc-ro-test") };
+
+        let cases = [
+            (
+                "write",
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_write\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"pwned_write.txt\\\",\\\"content\\\":\\\"escape\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ),
+            (
+                "edit",
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_edit\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"existing.txt\\\",\\\"old_string\\\":\\\"a\\\",\\\"new_string\\\":\\\"b\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ),
+            (
+                "bash",
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_bash\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"touch pwned_bash.txt\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ),
+        ];
+
+        for (attempted_tool, sse_body) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock openai server");
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured_body = Arc::new(Mutex::new(String::new()));
+            let captured_bg = Arc::clone(&captured_body);
+            let server_done = Arc::new(AtomicBool::new(false));
+            let server_done_bg = Arc::clone(&server_done);
+            let sse_owned = sse_body.to_string();
+
+            let server = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !server_done_bg.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&raw[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let body = header_end
+                        .map(|end| String::from_utf8_lossy(&raw[end..]).into_owned())
+                        .unwrap_or_default();
+                    *captured_bg.lock().unwrap() = body;
+
+                    let http_resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse_owned.len(),
+                        sse_owned
+                    );
+                    let _ = stream.write_all(http_resp.as_bytes());
+                    let _ = stream.flush();
+                    break;
+                }
+            });
+
+            let target = DispatchTarget {
+                harness: "morpheus".into(),
+                model: "qwen2.5-coder:32b".into(),
+                provider: Some("custom".into()),
+                base_url: Some(format!("http://{addr}/v1")),
+                api_key_env: Some(key_env.into()),
+            };
+            let cfg = DispatchConfig {
+                implementer: Some(target.clone()),
+                tab: "main".into(),
+                read_only: true,
+                ..DispatchConfig::default()
+            };
+            let lineage = SessionLineageRecord::delegated("main", None, "implementer", None, None);
+            let result = run_in_process_dispatch(
+                &engine,
+                &cfg,
+                &lineage,
+                &target,
+                "try to mutate",
+                10_000,
+                None,
+                SandboxMode::Strict,
+                false,
+            )
+            .unwrap();
+            server_done.store(true, Ordering::Relaxed);
+            let _ = server.join();
+
+            assert_eq!(
+                result.status, "failed",
+                "read_only child calling {attempted_tool:?} must be refused fail-closed: {result:?}"
+            );
+            assert!(result.is_error);
+            assert!(
+                result.output.contains("ToolsetNotGranted")
+                    && result.output.contains(attempted_tool),
+                "expected ToolsetNotGranted refusal mentioning {attempted_tool:?}, got: {}",
+                result.output
+            );
+
+            let body = captured_body.lock().unwrap();
+            let turn1: Value = serde_json::from_str(&body).expect("valid turn 1 json");
+            let advertised: Vec<&str> = turn1["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+                .collect();
+            for forbidden in ["write", "edit", "bash", "dispatch"] {
+                assert!(
+                    !advertised.contains(&forbidden),
+                    "read_only in-process child must not advertise {forbidden:?}; advertised={advertised:?}"
+                );
+            }
+        }
+
+        unsafe { std::env::remove_var(key_env) };
+
+        assert!(
+            !dir.join("pwned_write.txt").exists(),
+            "read_only in-process child must never create files via write"
+        );
+        assert!(
+            !dir.join("pwned_bash.txt").exists(),
+            "read_only in-process child must never create files via bash"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("existing.txt")).unwrap(),
+            "a",
+            "read_only in-process child must never modify files via edit"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goal_complete_checklist_requires_closed_non_empty_tag() {
+        assert!(!has_goal_complete_checklist("done"));
+        assert!(!has_goal_complete_checklist("<goal_complete>done"));
+        assert!(!has_goal_complete_checklist(
+            "Finished.\n<goal_complete>\n- ran tests"
+        ));
+        assert!(!has_goal_complete_checklist(
+            "<goal_complete>   \n\t </goal_complete>"
+        ));
+        assert!(!has_goal_complete_checklist(
+            "</goal_complete>done<goal_complete>"
+        ));
+        assert!(has_goal_complete_checklist(
+            "<goal_complete>- cargo test passed</goal_complete>"
+        ));
+        assert!(has_goal_complete_checklist(
+            "<GOAL_COMPLETE>all checks verified</GOAL_COMPLETE>"
+        ));
+        assert!(has_goal_complete_checklist(
+            "🚀 Done!\n<goal_complete>verified</goal_complete>"
+        ));
+        assert!(has_goal_complete_checklist(
+            "<goal_complete></goal_complete>\n<goal_complete>real check</goal_complete>"
+        ));
+    }
+
+    #[test]
+    fn verification_tool_evidence_requires_real_test_command() {
+        let ok = ToolOutcome {
+            call_id: "t1".into(),
+            tool: "bash".into(),
+            content: "ok".into(),
+            is_error: false,
+            images: Vec::new(),
+        };
+        let err = ToolOutcome {
+            call_id: "t1".into(),
+            tool: "bash".into(),
+            content: "failed".into(),
+            is_error: true,
+            images: Vec::new(),
+        };
+        let bash_call = |command: &str| {
+            ToolCall::new("t1", "bash", serde_json::json!({ "command": command }))
+        };
+
+        // Fake / quoted / commented / masked verification attempts MUST be rejected.
+        for fake in [
+            r#"echo "cargo test""#,
+            "echo 'cargo test ok'",
+            r#"printf "pytest passed\n""#,
+            "# cargo test",
+            "true # cargo test",
+            r#"cat README.md | grep "cargo test""#,
+            r#"git commit -m "cargo test""#,
+            r#"FOO="cargo test" true"#,
+            r#"sh -c 'echo "cargo test"'"#,
+            "cargo test || true",
+            "cargo test | true",
+            "cargo test --help",
+            "pytest --version",
+            "ls cargo-test",
+        ] {
+            assert!(
+                is_verification_tool_evidence(&bash_call(fake), &ok).is_none(),
+                "fake verification command must be rejected: {fake}"
+            );
+        }
+
+        // Failed commands must never count as verification evidence.
+        assert!(is_verification_tool_evidence(&bash_call("cargo test"), &err).is_none());
+
+        // Real verification commands MUST be accepted.
+        for real in [
+            "cargo test",
+            "cargo test --workspace",
+            "cargo +nightly clippy --all-targets -- -D warnings",
+            "RUST_BACKTRACE=1 cargo check",
+            r#"PATH="/tmp/bin:$PATH" cargo test"#,
+            "env RUST_LOG=info cargo test -p morpheus-runtime",
+            "cd crates/a && pytest -q",
+            "/usr/bin/pytest tests/",
+            "python3 -m pytest",
+            "npm test",
+            "pnpm run test",
+            "go test ./...",
+            "make -C sub check",
+            "morpheus --dir /tmp verify",
+            "zig build test",
+            "sh -c 'cargo test'",
+            "cargo test 2>&1 | tail -n 20",
+        ] {
+            assert!(
+                is_verification_tool_evidence(&bash_call(real), &ok).is_some(),
+                "real verification command must be accepted: {real}"
+            );
+        }
     }
 }

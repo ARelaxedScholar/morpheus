@@ -2283,6 +2283,17 @@ fn goal_mode_blocks_premature_stop_until_evidence_or_checklist_and_bounds_by_fue
     assert!(format!("{:?}", reqs_a[1].messages).contains("GOAL GATE: verification incomplete"));
 
     // Case B: concrete verification tool evidence (`cargo test` via bash) unlocks clean stop.
+    let bin_dir = dir.join("fake-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let stub_cargo = bin_dir.join("cargo");
+    std::fs::write(&stub_cargo, "#!/bin/sh\necho 'test result: ok'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&stub_cargo).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub_cargo, perms).unwrap();
+    }
     let grant_b = narrow_grant(&engine, "implementer", ModelTier::Frontier, 4);
     let ctx_b = context(
         &engine,
@@ -2299,7 +2310,7 @@ fn goal_mode_blocks_premature_stop_until_evidence_or_checklist_and_bounds_by_fue
                 vec![ToolCall::new(
                     "t1",
                     "bash",
-                    json!({"command": "echo 'cargo test ok'"}),
+                    json!({"command": format!("PATH=\"{}:$PATH\" cargo test", bin_dir.display())}),
                 )],
                 10,
                 4,
@@ -2513,6 +2524,375 @@ fn sandbox_strict_fail_closed_and_command_allow_rules_in_tool_executor() {
     ));
     assert!(denied.is_error, "chained command must be rejected");
     assert!(denied.content.contains("command_allow_rules"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn goal_mode_rejects_fake_echo_verification_and_unclosed_goal_complete_tag() {
+    use morpheus_runtime::hooks::HookRegistry;
+    use std::sync::Arc;
+
+    let dir = temp_dir("goal-mode-fake-verify");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let empty_hooks = Arc::new(HookRegistry::empty(true));
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 4);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+
+    // Exact Bug #12a repro:
+    // Turn 1 runs `echo "cargo test"` (NOT real verification).
+    // Turn 2 emits unclosed `<goal_complete>done` (MUST be rejected and nudged).
+    // Turn 3 emits properly closed `<goal_complete>...</goal_complete>` (accepted).
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "pretending to test",
+                vec![ToolCall::new(
+                    "t1",
+                    "bash",
+                    json!({"command": r#"echo "cargo test""#}),
+                )],
+                10,
+                4,
+            ),
+            ProviderResponse::final_text("<goal_complete>done", 12, 4),
+            ProviderResponse::final_text(
+                "<goal_complete>- verified with real checks</goal_complete>",
+                14,
+                6,
+            ),
+        ],
+    );
+    let mut sink = CollectingSink::default();
+    let req = request(&engine, &profile, ctx, grant, "fix and verify")
+        .with_hooks(empty_hooks)
+        .with_goal_mode(Some("fix and verify".into()));
+    let res = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+
+    assert_eq!(
+        res.turns, 3,
+        "loop must reject echo \"cargo test\" + unclosed <goal_complete> and nudge for turn 3"
+    );
+    assert!(res.final_text.contains("</goal_complete>"));
+    let reqs = provider.requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        format!("{:?}", reqs[2].messages).contains("GOAL GATE: verification incomplete"),
+        "expected GOAL GATE nudge after unclosed <goal_complete>: {:?}",
+        reqs[2].messages
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn in_process_dispatch_read_only_and_strict_sandbox_enforced_end_to_end() {
+    use morpheus_runtime::hooks::HookRegistry;
+    use morpheus_runtime::{DispatchConfig, DispatchTarget, SandboxMode, SandboxProbe};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn read_http_body(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if raw.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        header_end
+            .map(|end| String::from_utf8_lossy(&raw[end..]).into_owned())
+            .unwrap_or_default()
+    }
+
+    fn write_sse_response(stream: &mut std::net::TcpStream, sse_body: &str) {
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        let _ = stream.write_all(http_resp.as_bytes());
+        let _ = stream.flush();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock child provider");
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_ro = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_rw = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_ro_bg = Arc::clone(&captured_ro);
+    let captured_rw_bg = Arc::clone(&captured_rw);
+    let server_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_done_bg = Arc::clone(&server_done);
+
+    let accept_next = move |listener: &TcpListener,
+                            done: &std::sync::atomic::AtomicBool,
+                            deadline: std::time::Instant|
+          -> Option<std::net::TcpStream> {
+        while !done.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    return Some(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    };
+
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        // Dispatch 1 (read_only=true): child attempts `write`, which is
+        // refused fail-closed on turn 1 with `ToolsetNotGranted`.
+        {
+            let Some(mut stream) = accept_next(&listener, &server_done_bg, deadline) else {
+                return;
+            };
+            captured_ro_bg.lock().unwrap().push(read_http_body(&mut stream));
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_write\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"ro_escaped.txt\\\",\\\"content\\\":\\\"bad\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write_sse_response(&mut stream, sse);
+        }
+
+        // Dispatch 2 (read_only=false, parent SandboxMode::Strict): child calls bash.
+        for turn in 0..2 {
+            let Some(mut stream) = accept_next(&listener, &server_done_bg, deadline) else {
+                return;
+            };
+            captured_rw_bg.lock().unwrap().push(read_http_body(&mut stream));
+            let sse = if turn == 0 {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_strict_bash\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo strict_test > strict_child_out.txt\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            } else {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"strict-complete\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            };
+            write_sse_response(&mut stream, sse);
+        }
+    });
+
+    let key_env = "MORPHEUS_TEST_INPROC_STRICT_KEY";
+    unsafe { std::env::set_var(key_env, "sk-strict-inproc-key") };
+
+    let dir = temp_dir("inproc-ro-strict-e2e");
+    let engine = MorpheusEngine::open(&dir, "host", "main").unwrap();
+    let orch_profile = engine.profile("orchestrator").unwrap().clone();
+    let empty_hooks = Arc::new(HookRegistry::empty(true));
+    let target = DispatchTarget {
+        harness: "morpheus".into(),
+        model: "qwen2.5-coder:32b".into(),
+        provider: Some("custom".into()),
+        base_url: Some(format!("http://{addr}/v1")),
+        api_key_env: Some(key_env.into()),
+    };
+    let dispatch_cfg = DispatchConfig {
+        implementer: Some(target),
+        tab: "main".into(),
+        ..DispatchConfig::default()
+    };
+
+    // Run 1: parent in SandboxMode::Strict dispatches in-process with read_only=true.
+    let grant_1 = narrow_grant(&engine, "orchestrator", ModelTier::Frontier, 4);
+    let ctx_1 = context(
+        &engine,
+        "orchestrator",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let parent_1 = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "dispatch read-only child",
+                vec![ToolCall::new(
+                    "d1",
+                    "dispatch",
+                    json!({"role": "implementer", "task": "audit only", "read_only": true}),
+                )],
+                10,
+                4,
+            ),
+            ProviderResponse::final_text("parent-1-done", 12, 4),
+        ],
+    );
+    let mut sink = CollectingSink::default();
+    let req_1 = request(&engine, &orch_profile, ctx_1, grant_1, "audit")
+        .with_hooks(Arc::clone(&empty_hooks))
+        .with_sandbox_mode(SandboxMode::Strict)
+        .with_dispatch(Some(dispatch_cfg.clone()));
+    let res_1 = run_builtin_loop(&engine, req_1, &parent_1, &mut sink).unwrap();
+    assert_eq!(res_1.final_text, "parent-1-done");
+
+    // Run 2: parent in SandboxMode::Strict dispatches in-process with read_only=false.
+    let grant_2 = narrow_grant(&engine, "orchestrator", ModelTier::Frontier, 4);
+    let ctx_2 = context(
+        &engine,
+        "orchestrator",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let parent_2 = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "dispatch rw child under strict sandbox",
+                vec![ToolCall::new(
+                    "d2",
+                    "dispatch",
+                    json!({"role": "implementer", "task": "run bash", "read_only": false}),
+                )],
+                10,
+                4,
+            ),
+            ProviderResponse::final_text("parent-2-done", 12, 4),
+        ],
+    );
+    let req_2 = request(&engine, &orch_profile, ctx_2, grant_2, "run under strict")
+        .with_hooks(empty_hooks)
+        .with_sandbox_mode(SandboxMode::Strict)
+        .with_dispatch(Some(dispatch_cfg));
+    let res_2 = run_builtin_loop(&engine, req_2, &parent_2, &mut sink).unwrap();
+    assert_eq!(res_2.final_text, "parent-2-done");
+
+    server_done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server.join();
+    unsafe { std::env::remove_var(key_env) };
+
+    // Assert Run 1 (read_only=true): mutating tools never advertised, fail-closed refusal, no files created.
+    assert!(!dir.join("ro_escaped.txt").exists());
+    let ro_bodies = captured_ro.lock().unwrap();
+    assert_eq!(ro_bodies.len(), 1);
+    let ro_turn1: serde_json::Value = serde_json::from_str(&ro_bodies[0]).unwrap();
+    let ro_tools: Vec<&str> = ro_turn1["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
+        .collect();
+    for forbidden in ["write", "edit", "bash", "dispatch"] {
+        assert!(
+            !ro_tools.contains(&forbidden),
+            "read_only child must not advertise {forbidden:?}: {ro_tools:?}"
+        );
+    }
+    let parent1_reqs = parent_1.requests();
+    assert!(
+        format!("{:?}", parent1_reqs[1].messages).contains("ToolsetNotGranted"),
+        "expected parent dispatch tool result to report ToolsetNotGranted refusal: {:?}",
+        parent1_reqs[1].messages
+    );
+
+    // Assert Run 2 (read_only=false, parent SandboxMode::Strict):
+    // When host has no OS sandbox backend, strict mode MUST fail closed in the child.
+    let rw_bodies = captured_rw.lock().unwrap();
+    assert_eq!(rw_bodies.len(), 2);
+    if !SandboxProbe::detect().is_supported() {
+        assert!(
+            !dir.join("strict_child_out.txt").exists(),
+            "in-process child must inherit SandboxMode::Strict and refuse unsandboxed bash"
+        );
+        assert!(
+            rw_bodies[1].contains("sandbox strict mode refused"),
+            "expected strict sandbox refusal in child turn 2 tool result, got: {}",
+            rw_bodies[1]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_skill_runner_live_exec_strips_provider_and_herdr_secrets() {
+    use morpheus_runtime::skill_dag::{LocalSkillRunner, SkillRunner};
+
+    let dir = temp_dir("skill-live-secret-strip");
+    let secrets = [
+        ("ANTHROPIC_API_KEY", "sk-ant-builtin-live-secret"),
+        ("OPENAI_API_KEY", "sk-openai-builtin-live-secret"),
+        ("GH_TOKEN", "ghp_builtin_live_secret_123456"),
+        ("AWS_SECRET_ACCESS_KEY", "aws-builtin-live-secret"),
+        ("HERDR_ENV", "herdr-builtin-live-secret"),
+        ("HERDR_SOCKET_PATH", "/tmp/herdr-builtin-live.sock"),
+    ];
+    let prev: Vec<(&str, Option<std::ffi::OsString>)> = secrets
+        .iter()
+        .map(|(k, _)| (*k, std::env::var_os(k)))
+        .collect();
+    for (k, v) in &secrets {
+        unsafe { std::env::set_var(k, v) };
+    }
+
+    let mut runner = LocalSkillRunner::deterministic_only(&dir);
+    let res = runner
+        .exec_command("live_env", &["env".into()], None, 5_000)
+        .expect("env command should succeed");
+
+    for (k, old) in prev {
+        match old {
+            Some(val) => unsafe { std::env::set_var(k, val) },
+            None => unsafe { std::env::remove_var(k) },
+        }
+    }
+
+    assert_eq!(res.exit_code, 0);
+    for (k, v) in &secrets {
+        assert!(
+            !res.stdout.contains(v),
+            "LocalSkillRunner::exec_command leaked {k} value"
+        );
+        assert!(
+            !res.stdout.lines().any(|line| line.starts_with(&format!("{k}="))),
+            "LocalSkillRunner::exec_command failed to strip {k}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

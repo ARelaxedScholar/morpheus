@@ -50,22 +50,51 @@ impl Drop for ConnSlotGuard {
     }
 }
 
-fn configure_headless_stash_command(mut cmd: Command, run_dir: &Path, item: &StashItem) -> Command {
+fn configure_headless_stash_command_with_sandbox(
+    mut cmd: Command,
+    run_dir: &Path,
+    item: &StashItem,
+    sandbox_mode: morpheus_runtime::SandboxMode,
+) -> Command {
     morpheus_runtime::strip_herdr_env(&mut cmd);
-    cmd.arg("--dir").arg(run_dir).arg("--json").arg("run");
+    cmd.arg("--dir").arg(run_dir).arg("--json");
+    if sandbox_mode.is_enabled() {
+        cmd.arg("--sandbox").arg(sandbox_mode.as_str());
+        cmd.env("MORPHEUS_SANDBOX", sandbox_mode.as_str());
+    }
+    cmd.arg("run");
     if let Some(ref harness) = item.target_harness {
         cmd.arg("--harness").arg(harness);
     }
-    cmd.arg(&item.cleaned_text);
+    cmd.arg("--").arg(&item.cleaned_text);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
 }
 
+fn configure_headless_stash_command(cmd: Command, run_dir: &Path, item: &StashItem) -> Command {
+    configure_headless_stash_command_with_sandbox(
+        cmd,
+        run_dir,
+        item,
+        crate::cli::effective_sandbox_mode(),
+    )
+}
+
 #[cfg(test)]
 fn build_headless_stash_command(exe: &Path, run_dir: &Path, item: &StashItem) -> Command {
     configure_headless_stash_command(Command::new(exe), run_dir, item)
+}
+
+#[cfg(test)]
+fn build_headless_stash_command_with_sandbox(
+    exe: &Path,
+    run_dir: &Path,
+    item: &StashItem,
+    sandbox_mode: morpheus_runtime::SandboxMode,
+) -> Command {
+    configure_headless_stash_command_with_sandbox(Command::new(exe), run_dir, item, sandbox_mode)
 }
 
 /// Execute a claimed stash item headlessly via `morpheus run` (optionally in a
@@ -1044,6 +1073,79 @@ mod tests {
                 Some(&None),
                 "headless stash command must strip {key}"
             );
+        }
+    }
+
+    #[test]
+    fn configure_headless_stash_command_propagates_sandbox_and_parses_in_cli() {
+        use clap::Parser;
+
+        let make_item = |text: &str| StashItem {
+            id: "stash-sandbox-1".into(),
+            sort_order: 1,
+            created_at_ms: 0,
+            source: StashSource::Phone,
+            target_repo: PathBuf::from("/tmp/repo"),
+            target_mode: StashTargetMode::CurrentSession,
+            target_worktree: None,
+            target_harness: Some("morpheus".into()),
+            spawn_headless: true,
+            raw_text: text.into(),
+            cleaned_text: text.into(),
+            actions: vec![],
+            state: morpheus_runtime::StashState::Queued,
+            claimed_by_pid: None,
+            claimed_at_ms: None,
+            pause_reason: None,
+            completed_at_ms: None,
+            result_summary: None,
+        };
+
+        let item = make_item("--leading-dash-prompt fix bug");
+
+        for (mode, expected_arg) in [
+            (
+                morpheus_runtime::SandboxMode::Strict,
+                Some(crate::cli::SandboxArg::Strict),
+            ),
+            (
+                morpheus_runtime::SandboxMode::Auto,
+                Some(crate::cli::SandboxArg::Auto),
+            ),
+            (morpheus_runtime::SandboxMode::Off, None),
+        ] {
+            let cmd = build_headless_stash_command_with_sandbox(
+                Path::new("/usr/bin/morpheus"),
+                Path::new("/tmp/repo"),
+                &item,
+                mode,
+            );
+            let argv: Vec<String> = std::iter::once("morpheus".to_string())
+                .chain(cmd.get_args().map(|a| a.to_string_lossy().into_owned()))
+                .collect();
+
+            if mode.is_enabled() {
+                let pos = argv
+                    .iter()
+                    .position(|a| a == "--sandbox")
+                    .expect("expected --sandbox flag in headless stash argv");
+                assert_eq!(argv.get(pos + 1).map(String::as_str), Some(mode.as_str()));
+                let env_val = cmd
+                    .get_envs()
+                    .find(|(k, _)| *k == "MORPHEUS_SANDBOX")
+                    .and_then(|(_, v)| v)
+                    .map(|v| v.to_string_lossy().into_owned());
+                assert_eq!(env_val.as_deref(), Some(mode.as_str()));
+            } else {
+                assert!(
+                    !argv.iter().any(|a| a == "--sandbox"),
+                    "SandboxMode::Off should not emit --sandbox: {argv:?}"
+                );
+            }
+
+            let parsed = crate::cli::Cli::try_parse_from(&argv)
+                .unwrap_or_else(|e| panic!("CLI must parse generated stash argv {argv:?}: {e}"));
+            assert_eq!(parsed.sandbox, expected_arg);
         }
     }
 }

@@ -115,9 +115,7 @@ impl PlanRunRoster {
             permission: PermissionPosture::parse(&self.permission),
             timeout_ms: self.timeout_ms,
             read_only: self.read_only,
-            binary: None,
-            monitor: None,
-            steers: None,
+            ..DispatchConfig::default()
         }
     }
 }
