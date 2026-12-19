@@ -1,5 +1,17 @@
 # Performance baseline
 
+## Binary size, CLI boot, and TCB measurements on 2026-12-19
+
+Measured on the Linux x86-64 release build (`target/release/morpheus`, `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`, version `0.2.0-beta.4`):
+
+| Metric | Measured | Notes |
+|---|---:|---|
+| Stripped release binary (`target/release/morpheus`) | **17.0 MiB** (17,816,528 bytes) | `readelf -S` confirms no `.symtab` or debug sections |
+| Gzipped release tarball (`morpheus-<target>.tar.gz`) | **7.3 MiB** (7,698,605 bytes) | `tar -czf` of the stripped binary |
+| CLI boot (`morpheus --version`, 50 runs after 5 warmups) | **2.7 ms** median | min 2.4 ms, p95 3.2 ms |
+| Verified policy core (`morpheus-core/src/*.rs`) | **1,615 LOC** | Verus + Edelweiss checked (0 `assume`, 0 `admit`, 0 `unsafe`) |
+| Unverified imperative shell (`morpheus-runtime/src` + `morpheus-cli/src`) | **147,979 LOC** (~148k LOC) | 80,325 LOC runtime + 67,654 LOC CLI (outside formal proof) |
+
 ## Release measurements on 2026-12-13
 
 The baseline is the incoming working tree on `82d4127`, including the

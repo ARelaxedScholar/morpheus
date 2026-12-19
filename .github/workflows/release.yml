@@ -20,13 +20,29 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
+            build_target: x86_64-unknown-linux-gnu.2.17
             os: ubuntu-latest
+            use_zigbuild: true
           - target: aarch64-unknown-linux-gnu
+            build_target: aarch64-unknown-linux-gnu.2.17
             os: ubuntu-latest
+            use_zigbuild: true
+          - target: x86_64-unknown-linux-musl
+            build_target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            use_zigbuild: true
+          - target: aarch64-unknown-linux-musl
+            build_target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            use_zigbuild: true
           - target: x86_64-apple-darwin
+            build_target: x86_64-apple-darwin
             os: macos-latest
+            use_zigbuild: false
           - target: aarch64-apple-darwin
+            build_target: aarch64-apple-darwin
             os: macos-latest
+            use_zigbuild: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -36,16 +52,43 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - name: Install aarch64 Linux cross linker
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
-      - name: Point Cargo at the cross linker
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
-      - name: Build
+      - name: Set up Zig (for glibc 2.17 / static musl Linux builds)
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Build (Linux portable via cargo-zigbuild)
+        if: matrix.use_zigbuild
+        run: cargo zigbuild --release --locked -p morpheus-cli --target ${{ matrix.build_target }}
+      - name: Build (macOS native)
+        if: ${{ !matrix.use_zigbuild }}
         run: cargo build --release --locked -p morpheus-cli --target ${{ matrix.target }}
-      # site/install.sh downloads morpheus-<target>.tar.gz and expects the
-      # binary at the archive root.
+      - name: Verify Linux binary portability
+        if: matrix.use_zigbuild
+        run: |
+          bin="target/${{ matrix.target }}/release/morpheus"
+          if [[ "${{ matrix.target }}" == *-musl ]]; then
+            if readelf -l "$bin" | grep -q 'INTERP'; then
+              echo "ERROR: expected static musl binary without PT_INTERP" >&2
+              readelf -l "$bin" >&2
+              exit 1
+            fi
+            echo "Verified static musl binary (no dynamic linker)"
+          else
+            max_glibc="$({ readelf --version-info "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' || true; } | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)"
+            echo "Max required GLIBC symbol: ${max_glibc:-none}"
+            if [ -n "$max_glibc" ] && [ "$(printf '%s\n2.17\n' "$max_glibc" | sort -V | tail -n 1)" != "2.17" ]; then
+              echo "ERROR: binary requires GLIBC_${max_glibc}, exceeding 2.17 floor" >&2
+              exit 1
+            fi
+          fi
+      # site/install.sh and `morpheus update` download morpheus-<target>.tar.gz
+      # and expect the binary at the archive root.
       - name: Package
         run: |
           mkdir -p dist
@@ -85,6 +128,8 @@ jobs:
           for target in \
             x86_64-unknown-linux-gnu \
             aarch64-unknown-linux-gnu \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl \
             x86_64-apple-darwin \
             aarch64-apple-darwin; do
             test -f "release-assets/morpheus-${target}.tar.gz"
@@ -93,6 +138,7 @@ jobs:
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             release-assets/morpheus-*.tar.gz
             release-assets/morpheus-*.tar.gz.sha256

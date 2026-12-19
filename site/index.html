@@ -14,7 +14,7 @@
     </title>
     <meta
       name="description"
-      content="One fast native Rust terminal UI (~16 MB, 8.3 MiB idle RSS, zero Electron, local-first) absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, with built-in 4-tool loop, cross-harness MCP/skills, and terminal Git safety."
+      content="One fast native Rust terminal UI (17.0 MiB stripped, 8.3 MiB idle RSS, zero Electron, local-first) absorbing Claude Code, Codex, Antigravity, Pi, OpenCode, and Reasonix, with built-in 4-tool loop, cross-harness MCP/skills, and terminal Git safety."
     />
     <link rel="canonical" href="https://getmorpheus.dev/" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -239,7 +239,7 @@
             <div class="hero-meta-row">
               <span class="meta-pill">
                 <i aria-hidden="true"></i>
-                0.2 beta &middot; Rust TUI &middot; ~16 MB
+                0.2 beta &middot; Rust TUI &middot; 17.0 MiB
               </span>
               <span class="meta-spec"
                 >0 Electron &middot; 8.3 MiB idle RSS &middot; 27 ms TUI
@@ -326,11 +326,11 @@
                   <div class="console-row">
                     <pre
                       class="console-cmd"
-                    ><span class="prompt">$</span>cargo install --git https://github.com/ARelaxedScholar/morpheus morpheus-cli</pre>
+                    ><span class="prompt">$</span>cargo install --locked --git https://github.com/ARelaxedScholar/morpheus morpheus-cli</pre>
                     <button
                       type="button"
                       class="copy-btn"
-                      data-copy="cargo install --git https://github.com/ARelaxedScholar/morpheus morpheus-cli"
+                      data-copy="cargo install --locked --git https://github.com/ARelaxedScholar/morpheus morpheus-cli"
                     >
                       Copy
                     </button>
@@ -359,7 +359,7 @@
             </h2>
             <p class="sec-lead">
               Built for engineers who live in <code>tmux</code>, Neovim, SSH,
-              and NixOS. One ~16 MB binary opens its first interactive frame in
+              and NixOS. One 17.0 MiB stripped binary opens its first interactive frame in
               27 ms at ~8.3 MiB idle RSS with zero Electron and zero daemon
               bloat, absorbing Claude Code, Codex, Antigravity, Pi, OpenCode,
               and Reasonix alongside a standalone 4-tool loop.
@@ -453,15 +453,15 @@
           >
             <div class="footprint-cell">
               <dt class="footprint-label">Stripped binary</dt>
-              <dd class="footprint-val accent">11.3 MB</dd>
+              <dd class="footprint-val accent">17.0 MiB</dd>
             </div>
             <div class="footprint-cell">
               <dt class="footprint-label">Gzipped tarball</dt>
-              <dd class="footprint-val">5.0 MB</dd>
+              <dd class="footprint-val">7.3 MiB</dd>
             </div>
             <div class="footprint-cell">
               <dt class="footprint-label">CLI boot median</dt>
-              <dd class="footprint-val accent">3.6 ms</dd>
+              <dd class="footprint-val accent">2.7 ms</dd>
             </div>
             <div class="footprint-cell">
               <dt class="footprint-label">Electron / Node</dt>
@@ -676,9 +676,10 @@
               Small verified policy core. Honest boundaries.
             </h2>
             <p class="sec-lead">
-              Most of Morpheus is ordinary, well-tested Rust (TUI, adapters,
-              MCP, Git safety). The pure policy kernel in
-              <code>morpheus-core</code> (~1.6k LOC) is isolated and checked in
+              Most of Morpheus (~148k LOC across <code>morpheus-runtime</code>
+              and <code>morpheus-cli</code>) is unverified, well-tested Rust
+              (TUI, adapters, MCP, Git safety). The pure policy kernel in
+              <code>morpheus-core</code> (1,615 LOC) is isolated and checked in
               CI with Verus and Edelweiss (zero <code>assume</code>, zero
               <code>admit</code>, zero <code>unsafe</code>).
             </p>
@@ -689,7 +690,7 @@
               <div class="tier">
                 <div class="tier-head">
                   <span class="tier-name">morpheus-cli</span>
-                  <span class="tier-role">imperative shell</span>
+                  <span class="tier-role">unverified shell &middot; ~68k LOC</span>
                 </div>
                 <p>
                   Ratatui control pane, interactive modals, mouse &amp; keyboard
@@ -702,7 +703,7 @@
               <div class="tier">
                 <div class="tier-head">
                   <span class="tier-name">morpheus-runtime</span>
-                  <span class="tier-role">imperative shell</span>
+                  <span class="tier-role">unverified shell &middot; ~80k LOC</span>
                 </div>
                 <p>
                   ACP and CLI adapters, SHA-256 hash-chained Sight ledger,
@@ -717,7 +718,7 @@
               <div class="tier tier-verified">
                 <div class="tier-head">
                   <span class="tier-name">morpheus-core</span>
-                  <span class="tier-role">Verus + Edelweiss Locked</span>
+                  <span class="tier-role">Verus + Edelweiss &middot; 1,615 LOC</span>
                 </div>
                 <p>
                   Pure total policy engine pinned by
@@ -727,10 +728,12 @@
               </div>
 
               <p class="tcb-boundary">
-                <strong>TCB boundary:</strong> <code>morpheus-runtime</code>,
-                <code>morpheus-cli</code>, HTTP/subprocess/filesystem/SQLite
-                I/O, token heuristics, the Verus/Z3/Edelweiss toolchain, and the
-                OS sit outside the formal proof.
+                <strong>TCB boundary:</strong> ~148k LOC across
+                <code>morpheus-runtime</code> (~80k LOC) and
+                <code>morpheus-cli</code> (~68k LOC), including
+                HTTP/subprocess/filesystem/SQLite I/O, token heuristics, the
+                Verus/Z3/Edelweiss toolchain, and the OS, sit outside the
+                1,615 LOC formal proof.
               </p>
             </div>
 

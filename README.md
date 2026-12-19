@@ -13,13 +13,13 @@
 
 **One fast Rust terminal control plane for every coding harness. Zero Electron.**
 
-Morpheus absorbs your existing local setup (Claude Code, Codex, OpenCode, Pi, Reasonix, and Antigravity `agy`) into a single native Rust binary (~16 MB stripped, 27 ms first TUI frame, ~8.3 MiB idle RSS, 0 idle child processes) that runs anywhere you have a shell: local terminal, `tmux`, Neovim `:terminal`, SSH, and NixOS.
+Morpheus absorbs your existing local setup (Claude Code, Codex, OpenCode, Pi, Reasonix, and Antigravity `agy`) into a single native Rust binary (17.0 MiB stripped, 27 ms first TUI frame, ~8.3 MiB idle RSS, 0 idle child processes) that runs anywhere you have a shell: local terminal, `tmux`, Neovim `:terminal`, SSH, and NixOS.
 
 - **Switch harnesses & models mid-conversation (`Ctrl+P`):** hotswap between Claude Code, Codex, OpenCode, Pi, Antigravity, Reasonix, or the built-in loop without losing context.
 - **Absorb what you already configured:** auto-discovers local model catalogs, foreign conversation sessions (`/resume`), PTY login/logout (`/auth`), Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and workspace rules (`/rules`).
 - **Standalone built-in agent included:** lean 4-tool loop (`read`, `write`, `edit`, `bash`), BYOK providers, mid-stream steering (`/steer`), and `/freehand` bash-only mode with zero external installs required.
 - **Terminal-native Git safety:** automatic per-turn checkpoints under `refs/morpheus/checkpoints/*` (never touches `HEAD`, `.git/index`, or `git stash`), reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
-- **Verus-checked policy kernel:** `morpheus-core` (~1.6k LOC, zero `assume`/`admit`/`unsafe`) is formally verified in CI for permission monotonicity, loop termination, and verified-only memory promotion.
+- **Verus-checked policy kernel (explicit TCB):** `morpheus-core` (1,615 LOC, zero `assume`/`admit`/`unsafe`) is formally verified in CI for permission monotonicity, loop termination, and verified-only memory promotion. The imperative runtime and CLI (`morpheus-runtime` + `morpheus-cli`, ~148k LOC) sit outside the formal proof and are defended by tests, workspace trust, and clippy.
 
 ### Install in one line
 
@@ -32,7 +32,7 @@ Or via Nix / Cargo:
 ```sh
 nix run github:ARelaxedScholar/morpheus          # try without installing
 nix profile install github:ARelaxedScholar/morpheus
-cargo install --git https://github.com/ARelaxedScholar/morpheus morpheus-cli
+cargo install --locked --git https://github.com/ARelaxedScholar/morpheus morpheus-cli
 ```
 
 Then run `morpheus` in any repo. Live demo & interactive walkthrough at **[getmorpheus.dev](https://getmorpheus.dev)**.
@@ -53,13 +53,13 @@ Desktop Agent Development Environments (like Orca or Conductor) are great if you
 
 | Capability | Morpheus | Electron ADEs (e.g. Orca) | Single-vendor CLI (Claude Code, Codex, etc.) |
 |---|---|---|---|
-| **Runtime & footprint** | Single Rust binary (~16 MB), ~8.3 MiB idle RSS, 0 daemons | Electron + Node/Chromium desktop app | Node/Python/Go per vendor |
+| **Runtime & footprint** | Single Rust binary (17.0 MiB stripped), ~8.3 MiB idle RSS, 0 daemons | Electron + Node/Chromium desktop app | Node/Python/Go per vendor |
 | **SSH / `tmux` / Neovim `:terminal`** | Native (OSC 52, `Ctrl+Z`/`fg`, inline `!<cmd>`) | Desktop GUI required (remote via companion/SSH bridge) | Native, one vendor at a time |
 | **Mid-conversation harness swap** | `Ctrl+P` / `/swap` (13 ms sealed handoff) | Separate agent pods per worktree | Locked to one vendor |
 | **Absorbs foreign sessions, MCP & skills** | Unified `/resume`, `/mcp`, `/skills`, `/rules` | Per-pod CLI configs | Own ecosystem only |
 | **Git undo without touching `HEAD`/stash** | Per-turn `refs/morpheus/checkpoints/*` + `/undo` | Worktree/branch isolation | Varies / manual |
 | **Scriptable UNIX primitive** | Every core command supports `--json` headlessly | GUI-first | Varies |
-| **Formal policy kernel** | Verus-verified `morpheus-core` (0 `assume`/`unsafe`) | None | None |
+| **Formal policy kernel** | Verus-verified `morpheus-core` (1,615 LOC; ~148k LOC runtime/CLI unverified) | None | None |
 
 ### Measured performance ([docs/PERFORMANCE.md](docs/PERFORMANCE.md))
 
@@ -67,6 +67,8 @@ Measured on Linux x86-64 release builds with isolated `HOME` fixtures (full repr
 
 | Metric | Measured | Budget |
 |---|---:|---:|
+| Stripped release binary (`.tar.gz`) | **17.0 MiB** (7.3 MiB tarball) | |
+| CLI boot (`morpheus --version` median) | **2.7 ms** | |
 | First interactive TUI frame | **27 ms** | < 1,500 ms |
 | Typed text visible | **4 ms** | < 250 ms |
 | Idle RSS (0 idle child processes) | **8.3 MiB** | < 150 MiB |
@@ -81,7 +83,7 @@ Measured on Linux x86-64 release builds with isolated `HOME` fixtures (full repr
 
 Morpheus is built around a Pareto-optimal invariant: absorb every harness it wraps so it is never worse than the best of them, while adding the control plane they lack:
 
-- **Instant and tiny:** single Rust binary (~16 MB stripped), lazy transcript rendering, bounded memory, zero Node/Chromium daemon. Runs over SSH and inside `tmux` with OSC 52 clipboard passthrough, `Ctrl+Z`/`fg`, and inline `!<cmd>` streaming shell.
+- **Instant and tiny:** single Rust binary (17.0 MiB stripped), lazy transcript rendering, bounded memory, zero Node/Chromium daemon. Runs over SSH and inside `tmux` with OSC 52 clipboard passthrough, `Ctrl+Z`/`fg`, and inline `!<cmd>` streaming shell.
 - **Absorbs everything you already configured:** open Morpheus in a repo and it immediately picks up your local harness model catalogs, foreign conversation sessions (`/resume`), PTY login/logout (`/auth`), Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and workspace instruction files (`/rules`).
 - **Git safety without leaving the terminal:** automatic per-turn lightweight Git checkpoints (stored under `refs/morpheus/checkpoints/*` without touching `HEAD`, `.git/index`, or `git stash`), reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
 - **No downside with `/naked`:** if Morpheus's default context shaping or policy layer ever gets in the way, run `/naked on` to attach straight to native harness sessions and pass full verbatim history on hotswaps.
@@ -297,18 +299,42 @@ snapshot:
 | `agy` | live `agy models` (falls back to a current-built-in list) |
 | `reasonix` | `~/.reasonix/config.toml` provider `models` (legacy `~/.config/reasonix/config.toml` last) |
 | `pi` | `~/.pi/agent/models.json` |
-| `morpheus` | built-in BYOK seed + `~/.config/morpheus/models.toml` / `<workspace>/.morpheus/models.toml` |
+| `morpheus` | live local servers (Ollama, LM Studio, Unsloth Studio, vLLM, llama.cpp, SGLang) + built-in BYOK seed + `~/.config/morpheus/models.toml` / `<workspace>/.morpheus/models.toml` |
 
 `morpheus models list` prints every discovered model and whether it is usable
 right now (`needs OPENAI_API_KEY`, `local endpoint not reachable`, and so on).
 The TUI `/model` picker puts usable models first, marks no-key rows, and refuses
 to select them. `morpheus models list --json` returns the same data for scripts.
 
-Add or override a built-in BYOK model without recompiling:
+**First-class local & open-weight models:** with no cloud API keys configured,
+Morpheus probes local servers in parallel (Ollama on `:11434`, LM Studio on
+`:1234`, Unsloth Studio on `:8888`, vLLM on `:8000`, llama.cpp/MLX on `:8080`,
+SGLang on `:30000`; `<1ms` fail-fast on unused ports, zero subprocesses) and
+automatically selects your running local model (e.g. `qwen2.5-coder:32b`,
+`unsloth/Qwen3.6-27B-GGUF`, `deepseek-r1`, Llama, Mistral). For authenticated
+Unsloth Studio servers, set `UNSLOTH_API_KEY` or `UNSLOTH_STUDIO_AUTH_TOKEN`
+(or store it with `morpheus secrets set UNSLOTH_API_KEY`) so Morpheus
+automatically discovers loaded Unsloth models and authenticates requests.
+Reasoning/thinking streams (`reasoning_content` / `reasoning` on
+OpenAI-compatible servers and Anthropic `thinking` blocks) render live in the
+TUI without mixing into visible assistant text. Point at any custom or LAN
+OpenAI-compatible endpoint with `--base-url` (or `base_url` in `models.toml`,
+role profiles, or `team.toml`):
+
+```sh
+morpheus run --harness morpheus --provider ollama --model qwen2.5-coder:32b "audit src/"
+morpheus secrets set UNSLOTH_API_KEY
+morpheus run --harness morpheus --provider unsloth --model unsloth/Qwen3.6-27B-GGUF "audit src/"
+morpheus run --harness morpheus --provider custom --base-url http://192.168.1.50:8000/v1 --model qwen3-32b "summarize"
+morpheus models add sglang qwen3-coder --base-url http://localhost:30000/v1
+```
+
+Add or override any built-in BYOK or local model without recompiling:
 
 ```sh
 morpheus models add openai gpt-6-luna --label "GPT-6 Luna"
 morpheus models add anthropic claude-opus-5-5 --tier frontier --workspace
+morpheus models add mlx mlx-community/Qwen3-Coder-30B-A3B --base-url http://localhost:8080/v1
 ```
 
 That appends to `~/.config/morpheus/models.toml` (or
@@ -316,10 +342,11 @@ That appends to `~/.config/morpheus/models.toml` (or
 
 ```toml
 [[models]]
-id = "gpt-6-luna"
-provider = "openai"     # any provider preset: openai, anthropic, deepseek, gemini, ollama, ...
-label = "GPT-6 Luna"
+id = "qwen2.5-coder:32b"
+provider = "ollama"     # presets: openai, anthropic, deepseek, gemini, ollama, lmstudio, unsloth, vllm, llamacpp, sglang, mlx, fireworks, cerebras, custom
+label = "Qwen 2.5 Coder 32B"
 tier = "frontier"       # optional; otherwise inferred
+base_url = "http://192.168.1.50:11434/v1" # optional custom/LAN endpoint
 ```
 
 Set `MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY=1` to keep discovery fully offline
@@ -673,11 +700,11 @@ supervisor's own turn has exited.
 Morpheus separates a small, pure policy kernel from the imperative Rust runtime and TUI:
 
 ```
-morpheus-cli      Terminal UI and CLI commands (unverified, ~24k LOC)
+morpheus-cli      Terminal UI and CLI commands (unverified, ~68k LOC)
       |
-morpheus-runtime  I/O, ledger, adapters, MCP, skills, Git safety (unverified, ~29k LOC)
+morpheus-runtime  I/O, ledger, adapters, MCP, skills, Git safety (unverified, ~80k LOC)
       |
-morpheus-core     Small pure policy kernel (Verus-checked via Edelweiss, ~1.6k LOC)
+morpheus-core     Small pure policy kernel (Verus-checked via Edelweiss, 1,615 LOC)
 ```
 
 `morpheus-core` ([morpheus-core/src/spec.rs](morpheus-core/src/spec.rs), pinned by [morpheus-core/spec.edw.lock.json](morpheus-core/spec.edw.lock.json)) is checked in CI with Verus and Edelweiss (zero `assume`, zero `admit`, zero `unsafe`). It covers five pure state-machine invariants:
@@ -690,7 +717,7 @@ morpheus-core     Small pure policy kernel (Verus-checked via Edelweiss, ~1.6k L
 
 ### Scope & TCB Boundary
 
-Be clear about what formal verification does and does not prove: the vast majority of Morpheus (`morpheus-runtime`, `morpheus-cli`, HTTP/subprocess/filesystem/SQLite/Git I/O, terminal rendering, token heuristics, the Verus/Z3/Edelweiss toolchain, and the OS) sits **outside** the verified core and is defended by unit tests, integration tests, explicit workspace trust, and clippy (`-D warnings`).
+Be clear about what formal verification does and does not prove: the vast majority of Morpheus (~148k LOC across `morpheus-runtime` at ~80k LOC and `morpheus-cli` at ~68k LOC, covering HTTP/subprocess/filesystem/SQLite/Git I/O, terminal rendering, token heuristics, plus the Verus/Z3/Edelweiss toolchain and the OS) sits **outside** the verified 1,615 LOC core and is defended by unit tests, integration tests, explicit workspace trust, and clippy (`-D warnings`).
 
 ---
 
