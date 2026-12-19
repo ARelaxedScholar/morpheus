@@ -2125,18 +2125,25 @@ fn extract_pre_tool_reason(val: &Value) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// True when an environment variable should be stripped before spawning any
-/// hook subprocess so provider API keys and tokens never leak.
+/// untrusted child subprocess (`bash`, lifecycle hooks, plugins, stdio MCP
+/// servers) so host secrets and `HERDR_*` multiplexer variables never leak.
 pub fn is_hook_stripped_env(key: &str) -> bool {
     if crate::providers::is_provider_secret_env(key) {
         return true;
     }
     let upper = key.to_ascii_uppercase();
+    if upper.starts_with("HERDR_") {
+        return true;
+    }
     matches!(
         upper.as_str(),
         "ANTHROPIC_API_KEY"
+            | "ANTHROPIC_AUTH_TOKEN"
             | "OPENAI_API_KEY"
+            | "OPENAI_ADMIN_KEY"
             | "GEMINI_API_KEY"
             | "GOOGLE_API_KEY"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
             | "DEEPSEEK_API_KEY"
             | "OPENROUTER_API_KEY"
             | "GROQ_API_KEY"
@@ -2146,15 +2153,51 @@ pub fn is_hook_stripped_env(key: &str) -> bool {
             | "FIREWORKS_API_KEY"
             | "PERPLEXITY_API_KEY"
             | "COHERE_API_KEY"
+            | "AWS_ACCESS_KEY_ID"
             | "AWS_SECRET_ACCESS_KEY"
             | "AWS_SESSION_TOKEN"
             | "GITHUB_TOKEN"
             | "GH_TOKEN"
+            | "GITLAB_TOKEN"
+            | "NPM_TOKEN"
+            | "CARGO_REGISTRY_TOKEN"
+            | "PYPI_TOKEN"
+            | "HF_TOKEN"
+            | "HUGGING_FACE_HUB_TOKEN"
+            | "AZURE_CLIENT_SECRET"
+            | "DOCKER_PASSWORD"
     ) || upper.ends_with("_API_KEY")
         || upper.ends_with("_SECRET_KEY")
         || upper.ends_with("_AUTH_TOKEN")
         || upper.ends_with("_ACCESS_TOKEN")
+        || upper.ends_with("_REFRESH_TOKEN")
+        || upper.ends_with("_API_TOKEN")
         || upper.ends_with("_PRIVATE_KEY")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_PASSWORD")
+}
+
+/// Remove all sensitive secret env vars (matching [`is_hook_stripped_env`])
+/// and `HERDR_*` multiplexer variables from `command` before spawning a child.
+pub fn strip_sensitive_env(command: &mut Command) {
+    const KNOWN_HERDR_KEYS: &[&str] = &[
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_SOCKET_PATH",
+        "HERDR_TAB_ID",
+        "HERDR_WORKSPACE_ID",
+        "HERDR_SESSION_NAME",
+        "HERDR_BIN_PATH",
+        "HERDR_STARTUP_CWD",
+    ];
+    for key in KNOWN_HERDR_KEYS {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(is_hook_stripped_env) {
+            command.env_remove(&key);
+        }
+    }
 }
 
 enum HookExecResult {
@@ -2188,12 +2231,8 @@ fn invoke_hook_process(hook: &HookDefinition, workspace: &Path, input: &Value) -
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Strip all provider API keys and credential env vars before spawning.
-    for (key, _) in std::env::vars_os() {
-        if key.to_str().is_some_and(is_hook_stripped_env) {
-            cmd.env_remove(&key);
-        }
-    }
+    // Strip all provider API keys, credential env vars, and HERDR_* vars before spawning.
+    strip_sensitive_env(&mut cmd);
     cmd.env("MORPHEUS_HOOK_EVENT", hook.event.as_str());
     cmd.env("MORPHEUS_WORKSPACE", workspace);
     spawn_in_own_process_group(&mut cmd);
@@ -2202,6 +2241,7 @@ fn invoke_hook_process(hook: &HookDefinition, workspace: &Path, input: &Value) -
         Ok(child) => child,
         Err(e) => return HookExecResult::Failed(format!("spawn hook: {e}")),
     };
+    let child_pid = child.id();
     let Some(mut stdin) = child.stdin.take() else {
         let _ = kill_process_tree(&mut child);
         return HookExecResult::Failed("hook stdin unavailable".into());
@@ -2228,7 +2268,10 @@ fn invoke_hook_process(hook: &HookDefinition, workspace: &Path, input: &Value) -
     let mut poll_ms = 1u64;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => {
+                terminate_process_group(child_pid);
+                break Some(status);
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
@@ -2333,26 +2376,70 @@ fn drain_bounded(mut handle: impl Read) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn spawn_in_own_process_group(command: &mut Command) {
+pub(crate) fn spawn_in_own_process_group(command: &mut Command) {
     use std::os::unix::process::CommandExt;
-    unsafe {
-        command.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
+    command.process_group(0);
 }
 
 #[cfg(not(unix))]
-fn spawn_in_own_process_group(_command: &mut Command) {}
+pub(crate) fn spawn_in_own_process_group(_command: &mut Command) {}
 
-fn kill_process_tree(child: &mut Child) -> Option<std::process::ExitStatus> {
+/// Terminate any surviving background descendants in the dedicated process
+/// group `pid` after the leader exits, escalating from `SIGTERM` to `SIGKILL`
+/// only when processes remain in the group.
+#[cfg(unix)]
+pub(crate) fn terminate_process_group(pid: u32) {
+    let pgid = pid as libc::pid_t;
+    if pgid <= 0 {
+        return;
+    }
+    // SAFETY: `pid` was spawned in its own dedicated process group via
+    // `CommandExt::process_group(0)`. Signaling `-pgid` targets only that group.
+    let rc = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(50);
+    while Instant::now() < deadline {
+        let probe = unsafe { libc::kill(-pgid, 0) };
+        if probe != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+}
+
+#[cfg(not(unix))]
+pub(crate) fn terminate_process_group(_pid: u32) {}
+
+/// Terminate the child and every process in its dedicated process group
+/// (`SIGTERM`, brief grace window, then `SIGKILL`) and reap the direct child.
+pub(crate) fn kill_process_tree(child: &mut Child) -> Option<std::process::ExitStatus> {
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
         if pid > 0 {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
+            // SAFETY: `pid` was spawned in its own process group (`process_group(0)`).
+            let _ = unsafe { libc::kill(-pid, libc::SIGTERM) };
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let mut status = None;
+            while Instant::now() < deadline {
+                if status.is_none() {
+                    if let Ok(Some(st)) = child.try_wait() {
+                        status = Some(st);
+                    }
+                }
+                let pg_gone = unsafe { libc::kill(-pid, 0) } != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                if status.is_some() && pg_gone {
+                    return status;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+            if let Some(st) = status {
+                return Some(st);
             }
         }
     }
@@ -2547,6 +2634,90 @@ mod tests {
             .unwrap_or("")
             .contains("fail-closed"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_hook_stripped_env_covers_secrets_and_herdr_vars() {
+        for secret in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "HERDR_ENV",
+            "HERDR_PANE_ID",
+            "HERDR_SOCKET_PATH",
+            "herdr_custom_var",
+            "CUSTOM_API_KEY",
+            "SERVICE_SECRET",
+            "DB_PASSWORD",
+        ] {
+            assert!(
+                is_hook_stripped_env(secret),
+                "expected {secret} to be stripped"
+            );
+        }
+        for safe in ["PATH", "HOME", "TERM", "USER", "MORPHEUS_WORKSPACE"] {
+            assert!(
+                !is_hook_stripped_env(safe),
+                "expected {safe} NOT to be stripped"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_with_backgrounded_sleep_returns_promptly_and_leaves_no_orphan() {
+        let root = crate::test_support::temp_dir("hooks-bg-pgid");
+        let pid_file = root.join("bg.pid");
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; echo '{{\"decision\":\"allow\"}}'",
+            pid_file.display()
+        );
+        let hook = HookDefinition::new(
+            HookEvent::PreToolUse,
+            Some("^bash$"),
+            script,
+            HookSource::MorpheusUser,
+            root.join("hooks.json"),
+        )
+        .unwrap();
+        let reg = HookRegistry::from_hooks(vec![hook], true);
+        let started = Instant::now();
+        let outcome = reg.run_pre_tool_use(
+            &root,
+            &PreToolUseInput {
+                call_id: "c-bg".into(),
+                tool_name: "bash".into(),
+                tool_input: json!({"command": "echo hi"}),
+            },
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.decision, PreToolDecision::Allow);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hook with backgrounded sleep hung for {:?}",
+            elapsed
+        );
+
+        let bg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("background pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let mut dead = false;
+        for _ in 0..40 {
+            let rc = unsafe { libc::kill(bg_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(dead, "background sleep child (pid {bg_pid}) leaked as orphan");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

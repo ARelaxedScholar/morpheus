@@ -298,31 +298,38 @@ fn run_plugin(manifest: &PluginManifest, input: &Value, cwd: &Path) -> Result<Pl
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Never hand Morpheus's own provider credentials to a plugin subprocess.
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(crate::providers::is_provider_secret_env)
-        {
-            command.env_remove(&key);
-        }
-    }
+    // Never hand Morpheus's host secrets or HERDR_* variables to a plugin subprocess.
+    crate::hooks::strip_sensitive_env(&mut command);
+    crate::hooks::spawn_in_own_process_group(&mut command);
     let mut child = command.spawn().map_err(|error| {
         RuntimeError::Tool(format!(
             "spawn plugin {:?} ({}): {error}",
             manifest.name, manifest.command
         ))
     })?;
+    let child_pid = child.id();
 
-    let mut stdin = child.stdin.take().ok_or_else(|| {
-        RuntimeError::Tool(format!("plugin {:?} stdin unavailable", manifest.name))
-    })?;
-    let stdout = child.stdout.take().ok_or_else(|| {
-        RuntimeError::Tool(format!("plugin {:?} stdout unavailable", manifest.name))
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        RuntimeError::Tool(format!("plugin {:?} stderr unavailable", manifest.name))
-    })?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = crate::hooks::kill_process_tree(&mut child);
+        return Err(RuntimeError::Tool(format!(
+            "plugin {:?} stdin unavailable",
+            manifest.name
+        )));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = crate::hooks::kill_process_tree(&mut child);
+        return Err(RuntimeError::Tool(format!(
+            "plugin {:?} stdout unavailable",
+            manifest.name
+        )));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = crate::hooks::kill_process_tree(&mut child);
+        return Err(RuntimeError::Tool(format!(
+            "plugin {:?} stderr unavailable",
+            manifest.name
+        )));
+    };
 
     // All three pipes are serviced concurrently so a plugin can never block on
     // a full pipe while we wait for it to exit.
@@ -338,18 +345,19 @@ fn run_plugin(manifest: &PluginManifest, input: &Value, cwd: &Path) -> Result<Pl
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => {
+                crate::hooks::terminate_process_group(child_pid);
+                break Some(status);
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
-                    break child.wait().ok();
+                    break crate::hooks::kill_process_tree(&mut child);
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = crate::hooks::kill_process_tree(&mut child);
                 let _ = writer.join();
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
@@ -1064,6 +1072,57 @@ printf '{"output":"%s!!!"}\n' "$upper"
             discovered.iter().all(|m| m.name != "symlinked_plugin"),
             "symlinked plugin manifest must be skipped"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_with_backgrounded_sleep_returns_promptly_and_leaves_no_orphan() {
+        let root = trusted_temp("plugins-bg-pgid");
+        let dir = plugin_dir(&root);
+        let pid_file = root.join("bg.pid");
+        let script = write_script(
+            &dir,
+            "bg_plugin.sh",
+            &format!(
+                "#!/bin/sh\nIFS= read -r _line\nsleep 30 &\necho $! > '{}'\nprintf '{{\"output\":\"ok\"}}\\n'\n",
+                pid_file.display()
+            ),
+        );
+        let manifest = PluginManifest {
+            name: "bg_plugin".into(),
+            kind: PluginKind::Tool,
+            command: "sh".into(),
+            args: vec![script.display().to_string()],
+            description: "spawns background child".into(),
+            toolset: Some("terminal".into()),
+            parameters: None,
+            profiles: Vec::new(),
+            timeout_ms: 10_000,
+        };
+        let started = Instant::now();
+        let out = invoke_plugin_json(&manifest, &json!({}), &root).expect("plugin ok");
+        assert_eq!(out, json!({"output": "ok"}));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "plugin hung for {:?}",
+            started.elapsed()
+        );
+        let bg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut dead = false;
+        for _ in 0..40 {
+            let rc = unsafe { libc::kill(bg_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(dead, "plugin background child (pid {bg_pid}) leaked as orphan");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

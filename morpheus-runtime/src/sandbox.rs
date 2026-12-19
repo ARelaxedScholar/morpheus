@@ -265,20 +265,102 @@ pub fn default_read_only_paths() -> Vec<PathBuf> {
 }
 
 pub fn default_denied_paths(home: Option<&Path>, xdg: Option<&Path>) -> Vec<PathBuf> {
+    const HOME_ENTRIES: &[&[&str]] = &[
+        &[".ssh"],
+        &[".aws"],
+        &[".gnupg"],
+        &[".kube"],
+        &[".docker"],
+        &[".netrc"],
+        &[".git-credentials"],
+        &[".config", "morpheus", "secrets.toml"],
+        &[".config", "morpheus", "auth.json"],
+        &[".config", "gh", "hosts.yml"],
+    ];
+    const XDG_ENTRIES: &[&[&str]] = &[
+        &["morpheus", "secrets.toml"],
+        &["morpheus", "auth.json"],
+        &["gh", "hosts.yml"],
+    ];
+
     let mut paths = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+    };
+    let mut push_with_canonical = |candidate: PathBuf| {
+        if let Some(canon) = canonicalize_best_effort(&candidate) {
+            push_unique(candidate);
+            push_unique(canon);
+        } else {
+            push_unique(candidate);
+        }
+    };
+
     if let Some(home) = home {
-        paths.push(home.join(".ssh"));
-        paths.push(home.join(".aws"));
-        paths.push(home.join(".gnupg"));
-        paths.push(home.join(".config").join("morpheus").join("secrets.toml"));
-    }
-    if let Some(xdg) = xdg {
-        let xdg_secrets = xdg.join("morpheus").join("secrets.toml");
-        if !paths.contains(&xdg_secrets) {
-            paths.push(xdg_secrets);
+        let mut home_roots = vec![home.to_path_buf()];
+        if let Some(canon) = canonicalize_best_effort(home) {
+            if !home_roots.contains(&canon) {
+                home_roots.push(canon);
+            }
+        }
+        for root in home_roots {
+            for entry in HOME_ENTRIES {
+                let mut path = root.clone();
+                for segment in *entry {
+                    path.push(segment);
+                }
+                push_with_canonical(path);
+            }
         }
     }
+
+    if let Some(xdg) = xdg {
+        let mut xdg_roots = vec![xdg.to_path_buf()];
+        if let Some(canon) = canonicalize_best_effort(xdg) {
+            if !xdg_roots.contains(&canon) {
+                xdg_roots.push(canon);
+            }
+        }
+        for root in xdg_roots {
+            for entry in XDG_ENTRIES {
+                let mut path = root.clone();
+                for segment in *entry {
+                    path.push(segment);
+                }
+                push_with_canonical(path);
+            }
+        }
+    }
+
     paths
+}
+
+/// Resolve symlinks in `path`, falling back to canonicalizing the deepest
+/// existing ancestor so non-existent leaf paths under symlinked roots (such as
+/// `/var -> /private/var` or `/home -> /var/home`) are still canonicalized.
+fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        suffix.push(name.to_os_string());
+        let parent = cursor.parent()?;
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon_parent) = std::fs::canonicalize(parent) {
+            for comp in suffix.into_iter().rev() {
+                canon_parent.push(comp);
+            }
+            return Some(canon_parent);
+        }
+        cursor = parent;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -288,9 +370,11 @@ pub fn default_denied_paths(home: Option<&Path>, xdg: Option<&Path>) -> Vec<Path
 /// Evaluate one granular command allow-rule (such as `command(cargo test *)`,
 /// `bash(git status *)`, or a bare glob `cargo test *`) against `command`.
 ///
-/// Rejects shell chaining metacharacters (`;`, `&&`, `||`, `|`, `` ` ``, `$(`,
-/// newlines) when the rule itself does not explicitly contain them, so
-/// `cargo test && rm -rf /` can never bypass `command(cargo test *)`.
+/// Rejects shell chaining, backgrounding, redirection, and substitution
+/// metacharacters (`;`, `&&`, `||`, `|`, `&`, `>`, `>>`, `<`, `<(`, `>(`,
+/// `` ` ``, `$(`, newlines) when the rule itself does not explicitly contain
+/// them, so `cargo test && rm -rf /` or `cargo test > ~/.bashrc` can never
+/// bypass `command(cargo test *)`.
 pub fn command_matches_allow_rule(rule: &str, command: &str) -> bool {
     let trimmed_rule = rule.trim();
     if trimmed_rule.is_empty() {
@@ -344,14 +428,158 @@ fn strip_ascii_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-fn contains_disallowed_shell_chaining(pattern: &str, command: &str) -> bool {
-    const CHAIN_TOKENS: &[&str] = &[";", "&&", "||", "|", "`", "$(", "\n", "\r"];
-    for token in CHAIN_TOKENS {
-        if command.contains(token) && !pattern.contains(token) {
-            return true;
+/// Collect distinct shell control, chaining, redirection, and command-substitution
+/// operators present in `text`. Returns `None` on unclosed quotes or a trailing
+/// backslash escape so callers fail closed.
+fn extract_shell_operators(text: &str) -> Option<Vec<&'static str>> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut ops: Vec<&'static str> = Vec::new();
+    let mut record = |op: &'static str| {
+        if !ops.contains(&op) {
+            ops.push(op);
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            record("\n");
+            i += 1;
+            continue;
+        }
+        if b == b'\r' {
+            record("\r");
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            match b {
+                b'\\' => {
+                    let &next = bytes.get(i + 1)?;
+                    if next == b'\n' || next == b'\r' {
+                        i += 1;
+                    } else {
+                        i += 2;
+                    }
+                }
+                b'"' => {
+                    in_double = false;
+                    i += 1;
+                }
+                b'`' => {
+                    record("`");
+                    i += 1;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                    record("$(");
+                    i += 2;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        match b {
+            b'\\' => {
+                let &next = bytes.get(i + 1)?;
+                if next == b'\n' || next == b'\r' {
+                    i += 1;
+                } else {
+                    i += 2;
+                }
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b';' => {
+                record(";");
+                i += 1;
+            }
+            b'&' => {
+                if bytes.get(i + 1) == Some(&b'&') {
+                    record("&&");
+                    i += 2;
+                } else {
+                    record("&");
+                    i += 1;
+                }
+            }
+            b'|' => {
+                if bytes.get(i + 1) == Some(&b'|') {
+                    record("||");
+                    i += 2;
+                } else {
+                    record("|");
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if bytes.get(i + 1) == Some(&b'>') {
+                    record(">>");
+                    i += 2;
+                } else if bytes.get(i + 1) == Some(&b'(') {
+                    record(">(");
+                    i += 2;
+                } else {
+                    record(">");
+                    i += 1;
+                }
+            }
+            b'<' => {
+                if bytes.get(i + 1) == Some(&b'(') {
+                    record("<(");
+                    i += 2;
+                } else {
+                    record("<");
+                    i += 1;
+                }
+            }
+            b'`' => {
+                record("`");
+                i += 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                record("$(");
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
-    false
+
+    if in_single || in_double {
+        return None;
+    }
+    Some(ops)
+}
+
+fn contains_disallowed_shell_chaining(pattern: &str, command: &str) -> bool {
+    let Some(cmd_ops) = extract_shell_operators(command) else {
+        return pattern != command;
+    };
+    if cmd_ops.is_empty() {
+        return false;
+    }
+    let pattern_ops = extract_shell_operators(pattern).unwrap_or_default();
+    cmd_ops.iter().any(|op| !pattern_ops.contains(op))
 }
 
 /// Simple deterministic `*` / `?` glob matching.
@@ -448,9 +676,10 @@ fn looks_like_file_path(path: &Path) -> bool {
     if let Ok(meta) = std::fs::metadata(path) {
         return meta.is_file();
     }
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| !name.starts_with('.') && name.contains('.'))
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+        matches!(name, ".netrc" | ".git-credentials")
+            || (!name.starts_with('.') && name.contains('.'))
+    })
 }
 
 /// Generate a strict macOS Seatbelt SBPL profile string for `/usr/bin/sandbox-exec`.
@@ -839,5 +1068,164 @@ mod tests {
             "cargo test -p foo && rm -rf /"
         ));
         assert!(!command_allowed_by_rules(&rules, "cargo test; cat ~/.ssh/id_rsa"));
+    }
+
+    #[test]
+    fn allow_rules_block_backgrounding_redirections_process_subst_and_allow_quoted_literals() {
+        let rules = vec!["command(cargo test *)".to_string()];
+
+        for dangerous in [
+            "cargo test & rm -rf /",
+            "cargo test -p foo &",
+            "cargo test > /tmp/out",
+            "cargo test >> /tmp/out",
+            "cargo test < /etc/passwd",
+            "cargo test <(cat /etc/passwd)",
+            "cargo test >(sh)",
+            "cargo test 2>&1",
+            "cargo test <<< secret",
+            "cargo test \"$(id)\"",
+            "cargo test \"`id`\"",
+            "cargo test 'unclosed & evil",
+            "cargo test \"unclosed > out",
+            "cargo test \\\nrm -rf /",
+        ] {
+            assert!(
+                !command_allowed_by_rules(&rules, dangerous),
+                "expected allow-rule to block dangerous command: {dangerous:?}"
+            );
+        }
+
+        // Legitimate quoted literal arguments must still match cleanly.
+        assert!(command_allowed_by_rules(
+            &rules,
+            "cargo test -- \"a > b & c\""
+        ));
+        assert!(command_allowed_by_rules(
+            &rules,
+            "cargo test -- 'a < b & c'"
+        ));
+
+        // A rule that explicitly mentions `&&` must NOT permit single `&`.
+        let chained_rule = vec!["command(cargo test && echo *)".to_string()];
+        assert!(command_allowed_by_rules(
+            &chained_rule,
+            "cargo test && echo ok"
+        ));
+        assert!(!command_allowed_by_rules(
+            &chained_rule,
+            "cargo test & echo pwn"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_denied_paths_canonicalize_symlinked_home_and_mask_credential_stores() {
+        let root = crate::test_support::temp_dir("sandbox-symlink-home");
+        let real_home = root.join("private_home");
+        let link_home = root.join("symlink_home");
+        let real_xdg = root.join("private_xdg");
+        let link_xdg = root.join("symlink_xdg");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::create_dir_all(&real_xdg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+        std::os::unix::fs::symlink(&real_xdg, &link_xdg).unwrap();
+
+        let canon_home = std::fs::canonicalize(&real_home).unwrap();
+        let canon_xdg = std::fs::canonicalize(&real_xdg).unwrap();
+
+        let policy = SandboxPolicy::for_workspace_with_home(&ws, Some(&link_home));
+        for base in [&link_home, &canon_home] {
+            for rel in [
+                ".ssh",
+                ".aws",
+                ".gnupg",
+                ".kube",
+                ".docker",
+                ".netrc",
+                ".git-credentials",
+                ".config/morpheus/secrets.toml",
+                ".config/morpheus/auth.json",
+                ".config/gh/hosts.yml",
+            ] {
+                let expected = base.join(rel);
+                assert!(
+                    policy.denied_paths.contains(&expected),
+                    "denied_paths missing {}: {:?}",
+                    expected.display(),
+                    policy.denied_paths
+                );
+            }
+        }
+
+        // Verify bwrap masks file credential stores with /dev/null and dirs with tmpfs.
+        let bwrap_args = build_bwrap_args(&policy, &ws, "echo hi");
+        for file_rel in [
+            ".netrc",
+            ".git-credentials",
+            ".config/morpheus/auth.json",
+            ".config/gh/hosts.yml",
+        ] {
+            let canon_file = canon_home.join(file_rel).to_string_lossy().into_owned();
+            assert!(
+                bwrap_args
+                    .windows(3)
+                    .any(|w| w == ["--ro-bind-try", "/dev/null", canon_file.as_str()]),
+                "bwrap missing /dev/null bind for {canon_file}"
+            );
+        }
+        for dir_rel in [".kube", ".docker"] {
+            let canon_dir = canon_home.join(dir_rel).to_string_lossy().into_owned();
+            assert!(
+                bwrap_args
+                    .windows(2)
+                    .any(|w| w == ["--tmpfs", canon_dir.as_str()]),
+                "bwrap missing --tmpfs for {canon_dir}"
+            );
+        }
+
+        // Verify SBPL denies canonicalized paths with literal (files) and subpath (dirs).
+        let sbpl = generate_sbpl_profile(&policy);
+        assert!(sbpl.contains(&format!(
+            "(literal \"{}\")",
+            canon_home.join(".netrc").display()
+        )));
+        assert!(sbpl.contains(&format!(
+            "(literal \"{}\")",
+            canon_home.join(".git-credentials").display()
+        )));
+        assert!(sbpl.contains(&format!(
+            "(literal \"{}\")",
+            canon_home.join(".config/morpheus/auth.json").display()
+        )));
+        assert!(sbpl.contains(&format!(
+            "(literal \"{}\")",
+            canon_home.join(".config/gh/hosts.yml").display()
+        )));
+        assert!(sbpl.contains(&format!(
+            "(subpath \"{}\")",
+            canon_home.join(".kube").display()
+        )));
+        assert!(sbpl.contains(&format!(
+            "(subpath \"{}\")",
+            canon_home.join(".docker").display()
+        )));
+
+        // Verify symlinked XDG_CONFIG_HOME is also canonicalized for auth.json / hosts.yml / secrets.toml.
+        let xdg_denied = default_denied_paths(Some(&link_home), Some(&link_xdg));
+        for base in [&link_xdg, &canon_xdg] {
+            for rel in ["morpheus/secrets.toml", "morpheus/auth.json", "gh/hosts.yml"] {
+                let expected = base.join(rel);
+                assert!(
+                    xdg_denied.contains(&expected),
+                    "xdg denied_paths missing {}",
+                    expected.display()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

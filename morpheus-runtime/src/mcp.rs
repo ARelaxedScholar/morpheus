@@ -1864,7 +1864,7 @@ fn expand_map(map: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 }
 
 struct StdioClient {
-    child: Child,
+    child: Option<Child>,
     stdin: ChildStdin,
     rx: Receiver<Value>,
     next_id: u64,
@@ -1887,6 +1887,9 @@ impl StdioClient {
             .collect::<Vec<_>>();
         let env = expand_map(&server.env);
         let mut process = Command::new(&command);
+        // Strip inherited host secrets and HERDR_* vars before applying explicit
+        // per-server env overrides configured by the operator.
+        crate::hooks::strip_sensitive_env(&mut process);
         process
             .args(&args)
             .envs(&env)
@@ -1896,17 +1899,18 @@ impl StdioClient {
         if let Some(cwd) = &server.cwd {
             process.current_dir(expand_env(&cwd.display().to_string()));
         }
+        crate::hooks::spawn_in_own_process_group(&mut process);
         let mut child = process.spawn().map_err(|error| {
             RuntimeError::Mcp(format!("{}: cannot start {command}: {error}", server.name))
         })?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| RuntimeError::Mcp(format!("{}: no stdin pipe", server.name)))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| RuntimeError::Mcp(format!("{}: no stdout pipe", server.name)))?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = crate::hooks::kill_process_tree(&mut child);
+            return Err(RuntimeError::Mcp(format!("{}: no stdin pipe", server.name)));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = crate::hooks::kill_process_tree(&mut child);
+            return Err(RuntimeError::Mcp(format!("{}: no stdout pipe", server.name)));
+        };
         let (tx, rx) = mpsc::sync_channel(256);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -1922,7 +1926,7 @@ impl StdioClient {
             }
         });
         let mut client = Self {
-            child,
+            child: Some(child),
             stdin,
             rx,
             next_id: 0,
@@ -1930,7 +1934,9 @@ impl StdioClient {
             call_timeout: server.call_timeout(),
         };
         if let Err(error) = client.initialize(server.startup_timeout()) {
-            let _ = client.child.kill();
+            if let Some(mut child) = client.child.take() {
+                let _ = crate::hooks::kill_process_tree(&mut child);
+            }
             return Err(error);
         }
         Ok(client)
@@ -2041,8 +2047,9 @@ impl StdioClient {
 
 impl Drop for StdioClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = crate::hooks::kill_process_tree(&mut child);
+        }
     }
 }
 
@@ -5128,5 +5135,77 @@ for line in sys.stdin:
         drop(manager);
         let _ = server_thread.join();
         clear_mcp_caches();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_client_drop_terminates_entire_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("mcp-stdio-pgid");
+        let pid_file = dir.join("bg.pid");
+        let script = dir.join("mcp-bg-server.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+sleep 30 &
+echo $! > '{}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"bg","version":"1.0"}}}}}}\n'
+      ;;
+  esac
+done
+"#,
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let server = McpServer {
+            name: "bg-pgid".into(),
+            transport: Some(McpTransport::Stdio),
+            command: Some(script.display().to_string()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: Some(dir.clone()),
+            url: None,
+            headers: BTreeMap::new(),
+            enabled: true,
+            startup_timeout_ms: Some(5_000),
+            call_timeout_ms: Some(5_000),
+            source: "test".into(),
+            sources: vec!["test".into()],
+            source_path: PathBuf::new(),
+        };
+
+        let client = StdioClient::connect(&server).expect("stdio mcp connect");
+        let bg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("background pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert_eq!(
+            unsafe { libc::kill(bg_pid, 0) },
+            0,
+            "background child should be alive while client is active"
+        );
+
+        drop(client);
+
+        let mut dead = false;
+        for _ in 0..40 {
+            let rc = unsafe { libc::kill(bg_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(dead, "MCP stdio background child (pid {bg_pid}) leaked as orphan");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -592,12 +592,12 @@ impl AcpCancelHandle {
         }
         #[cfg(unix)]
         {
-            let _ = Command::new("kill")
-                .args(["-TERM", &self.child_pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let pgid = self.child_pid as libc::pid_t;
+            if pgid > 0 {
+                // SAFETY: ACP children are spawned in their own process group
+                // (`process_group(0)`), and `self.exited` guards against PID reuse.
+                let _ = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+            }
         }
     }
 }
@@ -667,6 +667,7 @@ impl AcpSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::adapters::strip_herdr_env(&mut command);
+        crate::hooks::spawn_in_own_process_group(&mut command);
         let mut child = spawn_with_etxtbsy_retry(command, program)?;
 
         let (stdin, stdout, stderr) =
@@ -675,8 +676,7 @@ impl AcpSession {
                 _ => {
                     // Never leave a spawned child behind if its pipes could not
                     // be taken over.
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = crate::hooks::kill_process_tree(&mut child);
                     return Err(RuntimeError::Adapter(
                         "ACP child is missing a stdio pipe".into(),
                     ));
@@ -1560,9 +1560,13 @@ impl Drop for StderrDrain {
 /// Unix signal, killing and reaping it only if it is still running after the
 /// bounded poll window.
 fn wait_briefly_or_kill(child: &mut Child) -> (Option<ExitStatus>, bool) {
+    let child_pid = child.id();
     for attempt in 0..=EOF_EXIT_POLL_ATTEMPTS {
         match child.try_wait() {
-            Ok(Some(status)) => return (Some(status), false),
+            Ok(Some(status)) => {
+                crate::hooks::terminate_process_group(child_pid);
+                return (Some(status), false);
+            }
             Ok(None) => {
                 if attempt < EOF_EXIT_POLL_ATTEMPTS {
                     std::thread::sleep(EOF_EXIT_POLL_STEP);
@@ -1571,8 +1575,7 @@ fn wait_briefly_or_kill(child: &mut Child) -> (Option<ExitStatus>, bool) {
             Err(_) => return (None, false),
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = crate::hooks::kill_process_tree(child);
     (None, true)
 }
 
@@ -2238,6 +2241,7 @@ impl ChildGuard {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::adapters::strip_herdr_env(&mut command);
+        crate::hooks::spawn_in_own_process_group(&mut command);
         let child = spawn_with_etxtbsy_retry(command, program)?;
         Ok(Self {
             child: Some(child),
@@ -2266,9 +2270,11 @@ impl ChildGuard {
             .child
             .take()
             .ok_or_else(|| RuntimeError::Adapter("ACP child was already reaped".into()))?;
+        let child_pid = child.id();
         let status = child
             .wait()
             .map_err(|error| RuntimeError::Adapter(format!("wait ACP agent: {error}")))?;
+        crate::hooks::terminate_process_group(child_pid);
         self.observed_exit = Some((Some(status), false));
         Ok(status)
     }
@@ -2277,8 +2283,7 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = crate::hooks::kill_process_tree(&mut child);
         }
     }
 }
@@ -4875,5 +4880,57 @@ enabled = false
             metrics: metrics(),
         };
         assert_eq!(ok_result.detect_failover(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_session_drop_terminates_entire_process_group() {
+        let dir = crate::test_support::temp_dir("acp-pgid");
+        let pid_file = dir.join("bg.pid");
+        let script = dir.join("acp-bg.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+sleep 30 &
+echo $! > '{}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}\n'
+      ;;
+    *'"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s-pgid"}}}}\n'
+      ;;
+  esac
+done
+"#,
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let session = AcpSession::spawn(script.to_str().unwrap(), &[], &dir).expect("acp spawn");
+        let bg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("background pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert_eq!(unsafe { libc::kill(bg_pid, 0) }, 0);
+
+        drop(session);
+
+        let mut dead = false;
+        for _ in 0..40 {
+            let rc = unsafe { libc::kill(bg_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(dead, "ACP background child (pid {bg_pid}) leaked as orphan");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

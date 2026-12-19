@@ -3069,13 +3069,7 @@ impl<'a> NativeCli<'a> {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if cancel.is_some() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                command.process_group(0);
-            }
-        }
+        crate::hooks::spawn_in_own_process_group(&mut command);
 
         let shape = ShapeAccounting {
             prefix_bytes: prompt.len() as u64,
@@ -3261,6 +3255,7 @@ impl<'a> NativeCli<'a> {
         let mut child = command
             .spawn()
             .map_err(|e| RuntimeError::Adapter(format!("spawn {}: {e}", spec.name)))?;
+        let child_pid = child.id();
         if let Some(hook) = on_started {
             hook();
         }
@@ -3278,8 +3273,7 @@ impl<'a> NativeCli<'a> {
         };
 
         let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+            interrupt_native_child(&mut child);
             if let Some(h) = stdin_handle {
                 let _ = h.join();
             }
@@ -3289,8 +3283,7 @@ impl<'a> NativeCli<'a> {
             )));
         };
         let Some(stderr) = child.stderr.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+            interrupt_native_child(&mut child);
             if let Some(h) = stdin_handle {
                 let _ = h.join();
             }
@@ -3312,157 +3305,96 @@ impl<'a> NativeCli<'a> {
         let mut read_err = None;
         let mut terminal_event: Option<TerminalStreamEvent> = None;
         let mut cancelled = false;
+        let mut observed_status: Option<std::process::ExitStatus> = None;
 
-        if let Some(cancel_flag) = cancel {
-            enum LineChunk {
-                Line(String),
-                Eof,
-                Err(std::io::Error),
-            }
-            let (tx, rx) = std::sync::mpsc::sync_channel::<LineChunk>(NATIVE_CLI_LINE_CHANNEL_CAP);
-            let stdout_handle = std::thread::spawn(move || {
-                let mut reader = BufReader::with_capacity(32 * 1024, stdout);
-                let mut raw_line = Vec::with_capacity(4096);
-                loop {
-                    match read_bounded_line(&mut reader, &mut raw_line, MAX_NATIVE_CLI_LINE_BYTES) {
-                        Ok(false) => {
-                            let _ = tx.send(LineChunk::Eof);
-                            break;
-                        }
-                        Ok(true) => {
-                            let lossy = String::from_utf8_lossy(&raw_line);
-                            let line = truncate_str_to_bytes(&lossy, MAX_NATIVE_CLI_LINE_BYTES)
-                                .to_string();
-                            if tx.send(LineChunk::Line(line)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(LineChunk::Err(e));
-                            break;
-                        }
-                    }
-                }
-            });
-
-            loop {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    break;
-                }
-                match rx.recv_timeout(Duration::from_millis(25)) {
-                    Ok(LineChunk::Line(line)) => {
-                        if collected.len() < MAX_NATIVE_CLI_STDOUT_BYTES {
-                            on_stdout_line(&line);
-                            append_bounded_stdout(
-                                &mut collected,
-                                &line,
-                                MAX_NATIVE_CLI_STDOUT_BYTES,
-                            );
-                        }
-                        if let Some(event) = terminal_stream_event(&line) {
-                            terminal_event = Some(event);
-                            break;
-                        }
-                    }
-                    Ok(LineChunk::Eof) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        break;
-                    }
-                    Ok(LineChunk::Err(e)) => {
-                        read_err = Some(e);
-                        break;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                }
-            }
-            drop(rx);
-
-            if cancelled {
-                interrupt_native_child(&mut child);
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
-                }
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(RuntimeError::Cancelled);
-            }
-            if let Some(err) = read_err {
-                interrupt_native_child(&mut child);
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
-                }
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(RuntimeError::Adapter(format!(
-                    "read {} stdout: {err}",
-                    spec.name
-                )));
-            }
-            if let Some(event) = terminal_event {
-                let deadline = Instant::now() + event.exit_grace();
-                while Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
-                    if cancel_flag.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                if child.try_wait().ok().flatten().is_none() {
-                    interrupt_native_child(&mut child);
-                }
-            }
-            let status = child
-                .wait()
-                .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?;
-            if let Some(handle) = stdin_handle {
-                let _ = handle.join();
-            }
-            let _ = stdout_handle.join();
-            let stderr = stderr_handle.join().unwrap_or_default();
-
-            self.ledger.append(LedgerRow::response_observed(
-                ctx.request_id.clone(),
-                ctx.harness.clone(),
-                1,
-            ))?;
-
-            return Ok(NativeCliResult {
-                request_id: ctx.request_id.clone(),
-                status_code: TerminalStreamEvent::resolve_status_code(status, terminal_event),
-                stdout: collected,
-                stderr,
-                metrics,
-            });
+        enum LineChunk {
+            Line(String),
+            Eof,
+            Err(std::io::Error),
         }
-
-        let mut reader = BufReader::with_capacity(32 * 1024, stdout);
-        let mut raw_line = Vec::with_capacity(4096);
-        loop {
-            match read_bounded_line(&mut reader, &mut raw_line, MAX_NATIVE_CLI_LINE_BYTES) {
-                Ok(false) => break,
-                Ok(true) => {
-                    let lossy = String::from_utf8_lossy(&raw_line);
-                    let line = truncate_str_to_bytes(&lossy, MAX_NATIVE_CLI_LINE_BYTES);
-                    if collected.len() < MAX_NATIVE_CLI_STDOUT_BYTES {
-                        on_stdout_line(line);
-                        append_bounded_stdout(&mut collected, line, MAX_NATIVE_CLI_STDOUT_BYTES);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<LineChunk>(NATIVE_CLI_LINE_CHANNEL_CAP);
+        let stdout_handle = std::thread::spawn(move || {
+            let mut reader = BufReader::with_capacity(32 * 1024, stdout);
+            let mut raw_line = Vec::with_capacity(4096);
+            loop {
+                match read_bounded_line(&mut reader, &mut raw_line, MAX_NATIVE_CLI_LINE_BYTES) {
+                    Ok(false) => {
+                        let _ = tx.send(LineChunk::Eof);
+                        break;
                     }
-                    if let Some(event) = terminal_stream_event(line) {
+                    Ok(true) => {
+                        let lossy = String::from_utf8_lossy(&raw_line);
+                        let line = truncate_str_to_bytes(&lossy, MAX_NATIVE_CLI_LINE_BYTES)
+                            .to_string();
+                        if tx.send(LineChunk::Line(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(LineChunk::Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                cancelled = true;
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(LineChunk::Line(line)) => {
+                    if collected.len() < MAX_NATIVE_CLI_STDOUT_BYTES {
+                        on_stdout_line(&line);
+                        append_bounded_stdout(
+                            &mut collected,
+                            &line,
+                            MAX_NATIVE_CLI_STDOUT_BYTES,
+                        );
+                    }
+                    if let Some(event) = terminal_stream_event(&line) {
                         terminal_event = Some(event);
                         break;
                     }
                 }
-                Err(e) => {
+                Ok(LineChunk::Eof) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break;
+                }
+                Ok(LineChunk::Err(e)) => {
                     read_err = Some(e);
                     break;
                 }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // If the direct child already exited while a backgrounded
+                    // descendant still holds stdout/stderr open, terminate the
+                    // rest of its process group so pipes reach EOF promptly.
+                    if observed_status.is_none() {
+                        if let Ok(Some(st)) = child.try_wait() {
+                            observed_status = Some(st);
+                            crate::hooks::terminate_process_group(child_pid);
+                        }
+                    }
+                }
             }
         }
-        if let Some(err) = read_err {
-            let _ = child.kill();
-            let _ = child.wait();
+        drop(rx);
+
+        if cancelled {
+            interrupt_native_child(&mut child);
             if let Some(h) = stdin_handle {
                 let _ = h.join();
             }
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(RuntimeError::Cancelled);
+        }
+        if let Some(err) = read_err {
+            interrupt_native_child(&mut child);
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
+            let _ = stdout_handle.join();
             let _ = stderr_handle.join();
             return Err(RuntimeError::Adapter(format!(
                 "read {} stdout: {err}",
@@ -3475,20 +3407,36 @@ impl<'a> NativeCli<'a> {
         // keep the caller waiting for an EOF that is never coming.
         if let Some(event) = terminal_event {
             let deadline = Instant::now() + event.exit_grace();
-            while Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
+            while Instant::now() < deadline && observed_status.is_none() {
+                if let Ok(Some(st)) = child.try_wait() {
+                    observed_status = Some(st);
+                    break;
+                }
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            if child.try_wait().ok().flatten().is_none() {
-                let _ = child.kill();
+            if observed_status.is_none() {
+                if let Ok(Some(st)) = child.try_wait() {
+                    observed_status = Some(st);
+                } else {
+                    interrupt_native_child(&mut child);
+                }
             }
         }
 
-        let status = child
-            .wait()
-            .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?;
+        let status = match observed_status {
+            Some(st) => st,
+            None => child
+                .wait()
+                .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?,
+        };
+        crate::hooks::terminate_process_group(child_pid);
         if let Some(handle) = stdin_handle {
             let _ = handle.join();
         }
+        let _ = stdout_handle.join();
         let stderr = stderr_handle.join().unwrap_or_default();
 
         self.ledger.append(LedgerRow::response_observed(
@@ -3667,11 +3615,7 @@ impl<'a> NativeCli<'a> {
                 })
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                command.process_group(0);
-            }
+            crate::hooks::spawn_in_own_process_group(&mut command);
 
             let mut child = match command.spawn() {
                 Ok(child) => child,
@@ -3682,6 +3626,7 @@ impl<'a> NativeCli<'a> {
                     return Err(RuntimeError::Adapter(format!("spawn {}: {e}", spec.name)));
                 }
             };
+            let child_pid = child.id();
 
             if turn_count == 0 {
                 if let Some(hook) = on_started {
@@ -3768,6 +3713,7 @@ impl<'a> NativeCli<'a> {
             let mut read_err = None;
             let mut terminal_event: Option<TerminalStreamEvent> = None;
             let mut interrupted_steers: Option<Vec<String>> = None;
+            let mut observed_status: Option<std::process::ExitStatus> = None;
 
             loop {
                 match rx.recv_timeout(STEER_POLL_INTERVAL) {
@@ -3801,7 +3747,14 @@ impl<'a> NativeCli<'a> {
                         read_err = Some(e);
                         break;
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if observed_status.is_none() {
+                            if let Ok(Some(st)) = child.try_wait() {
+                                observed_status = Some(st);
+                                crate::hooks::terminate_process_group(child_pid);
+                            }
+                        }
+                    }
                 }
 
                 if active_session_id.is_some() && resumes < MAX_STEER_RESUMES {
@@ -3849,17 +3802,29 @@ impl<'a> NativeCli<'a> {
 
             if let Some(event) = terminal_event {
                 let deadline = Instant::now() + event.exit_grace();
-                while Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
+                while Instant::now() < deadline && observed_status.is_none() {
+                    if let Ok(Some(st)) = child.try_wait() {
+                        observed_status = Some(st);
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                if child.try_wait().ok().flatten().is_none() {
-                    interrupt_native_child(&mut child);
+                if observed_status.is_none() {
+                    if let Ok(Some(st)) = child.try_wait() {
+                        observed_status = Some(st);
+                    } else {
+                        interrupt_native_child(&mut child);
+                    }
                 }
             }
 
-            let status = child
-                .wait()
-                .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?;
+            let status = match observed_status {
+                Some(st) => st,
+                None => child
+                    .wait()
+                    .map_err(|e| RuntimeError::Adapter(format!("wait {}: {e}", spec.name)))?,
+            };
+            crate::hooks::terminate_process_group(child_pid);
             if let Some(handle) = stdin_handle {
                 let _ = handle.join();
             }
@@ -3988,18 +3953,29 @@ fn interrupt_native_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pgid = -(child.id() as libc::pid_t);
-        // SAFETY: `pgid` targets the dedicated process group created with
-        // `CommandExt::process_group(0)` for this child.
-        let _ = unsafe { libc::kill(pgid, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_millis(120);
-        while Instant::now() < deadline {
-            if child.try_wait().ok().flatten().is_some() {
+        if pgid < 0 {
+            // SAFETY: `pgid` targets the dedicated process group created with
+            // `CommandExt::process_group(0)` for this child.
+            let _ = unsafe { libc::kill(pgid, libc::SIGTERM) };
+            let deadline = Instant::now() + Duration::from_millis(120);
+            let mut reaped = false;
+            while Instant::now() < deadline {
+                if !reaped && child.try_wait().ok().flatten().is_some() {
+                    reaped = true;
+                }
+                let pg_gone = unsafe { libc::kill(pgid, 0) } != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                if reaped && pg_gone {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // SAFETY: same dedicated process group.
+            let _ = unsafe { libc::kill(pgid, libc::SIGKILL) };
+            if reaped {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
-        // SAFETY: same dedicated process group.
-        let _ = unsafe { libc::kill(pgid, libc::SIGKILL) };
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -6609,5 +6585,85 @@ allow = ["--auto"]
             quota_err.detect_failover(),
             Some(FailoverReason::QuotaExceeded)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_cli_terminates_backgrounded_descendants_on_exit_even_without_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("adapters-bg-pgid");
+        let pid_file = dir.join("bg.pid");
+        let script = dir.join("fake-cli.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nprintf '{{\"type\":\"result\",\"result\":\"done\"}}\\n'\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let program: &'static str =
+            Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+        let spec: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+            name: "test-bg-cli",
+            aliases: &[],
+            tier: AdapterTier::NativeCli,
+            capabilities: CODEX_CAPS,
+            cli: Some(NativeCliSpec {
+                program,
+                prefix_args: &[],
+                prompt_mode: CliPrompt::Positional,
+                suffix_args: &[],
+                allowed_tools_flag: None,
+                model_flag: None,
+                thinking_flag: None,
+            }),
+        }));
+
+        let ledger = SightLedger::open(dir.join("logs"), "h", "t").unwrap();
+        let cli = NativeCli::new(&ledger);
+        let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+        ctx.harness = "test-bg-cli".into();
+
+        let started = Instant::now();
+        let result = cli
+            .run_streaming(
+                &ctx,
+                full_grant(7),
+                spec,
+                "hello",
+                &[],
+                &dir,
+                7u64,
+                None,
+                |_| {},
+            )
+            .expect("native cli run");
+        assert!(result.stdout.contains("done"), "stdout={}", result.stdout);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "native cli hung for {:?}",
+            started.elapsed()
+        );
+
+        let bg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("background pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let mut dead = false;
+        for _ in 0..40 {
+            let rc = unsafe { libc::kill(bg_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(dead, "NativeCli background child (pid {bg_pid}) leaked as orphan");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

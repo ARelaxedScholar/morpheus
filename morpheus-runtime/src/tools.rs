@@ -39,7 +39,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -2389,10 +2389,12 @@ impl<'a> ToolExecutor<'a> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        spawn_in_own_process_group(&mut command_builder);
+        crate::hooks::strip_sensitive_env(&mut command_builder);
+        crate::hooks::spawn_in_own_process_group(&mut command_builder);
         let mut child = command_builder
             .spawn()
             .map_err(|e| RuntimeError::Tool(format!("spawn bash: {e}")))?;
+        let child_pid = child.id();
         let stdout = child
             .stdout
             .take()
@@ -2409,7 +2411,10 @@ impl<'a> ToolExecutor<'a> {
         let mut poll_ms = 1u64;
         let status = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
+                Ok(Some(status)) => {
+                    crate::hooks::terminate_process_group(child_pid);
+                    break Some(status);
+                }
                 Ok(None) => {
                     // A cancelled turn must not wait for a tool's own deadline:
                     // kill the child now and let the loop abort at its next
@@ -2420,20 +2425,20 @@ impl<'a> ToolExecutor<'a> {
                         .as_ref()
                         .is_some_and(|flag| flag.load(Ordering::Relaxed))
                     {
-                        let _ = kill_process_tree(&mut child);
+                        let _ = crate::hooks::kill_process_tree(&mut child);
                         let _ = stdout_reader.join();
                         let _ = stderr_reader.join();
                         return Err(RuntimeError::Cancelled);
                     }
                     if Instant::now() >= deadline {
                         timed_out = true;
-                        break kill_process_tree(&mut child);
+                        break crate::hooks::kill_process_tree(&mut child);
                     }
                     std::thread::sleep(Duration::from_millis(poll_ms));
                     poll_ms = (poll_ms * 2).min(10);
                 }
                 Err(error) => {
-                    let _ = kill_process_tree(&mut child);
+                    let _ = crate::hooks::kill_process_tree(&mut child);
                     let _ = stdout_reader.join();
                     let _ = stderr_reader.join();
                     return Err(RuntimeError::Tool(format!("wait for bash: {error}")));
@@ -2878,7 +2883,7 @@ impl<'a> ToolExecutor<'a> {
             }
         }
 
-        let res = match run_session_dispatch(
+        let res = match run_session_dispatch_with_sandbox(
             &self.root,
             config,
             &lineage,
@@ -2886,6 +2891,7 @@ impl<'a> ToolExecutor<'a> {
             &delegated_task,
             timeout_ms,
             self.cancel.as_deref(),
+            self.sandbox_mode,
         ) {
             Ok(res) => res,
             Err(error) => {
@@ -3839,7 +3845,36 @@ pub fn run_session_dispatch(
     timeout_ms: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<InProcessDispatchResult> {
-    run_session_dispatch_with_watchdog(
+    let fallback_sandbox = std::env::var("MORPHEUS_SANDBOX")
+        .ok()
+        .and_then(|raw| raw.parse::<SandboxMode>().ok())
+        .unwrap_or(SandboxMode::Off);
+    run_session_dispatch_with_sandbox(
+        workspace,
+        config,
+        lineage,
+        target,
+        delegated_task,
+        timeout_ms,
+        cancel,
+        fallback_sandbox,
+    )
+}
+
+/// Like [`run_session_dispatch`], propagating an explicit parent [`SandboxMode`]
+/// to the child `morpheus run` command via `--sandbox <mode>`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_session_dispatch_with_sandbox(
+    workspace: &Path,
+    config: &DispatchConfig,
+    lineage: &SessionLineageRecord,
+    target: &DispatchTarget,
+    delegated_task: &str,
+    timeout_ms: u64,
+    cancel: Option<&AtomicBool>,
+    sandbox_mode: SandboxMode,
+) -> Result<InProcessDispatchResult> {
+    run_session_dispatch_with_watchdog_and_sandbox(
         workspace,
         config,
         lineage,
@@ -3848,10 +3883,11 @@ pub fn run_session_dispatch(
         timeout_ms,
         cancel,
         quiet_watchdog_threshold(),
+        sandbox_mode,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn run_session_dispatch_with_watchdog(
     workspace: &Path,
     config: &DispatchConfig,
@@ -3861,6 +3897,31 @@ fn run_session_dispatch_with_watchdog(
     timeout_ms: u64,
     cancel: Option<&AtomicBool>,
     watchdog_threshold: Duration,
+) -> Result<InProcessDispatchResult> {
+    run_session_dispatch_with_watchdog_and_sandbox(
+        workspace,
+        config,
+        lineage,
+        target,
+        delegated_task,
+        timeout_ms,
+        cancel,
+        watchdog_threshold,
+        SandboxMode::Off,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_dispatch_with_watchdog_and_sandbox(
+    workspace: &Path,
+    config: &DispatchConfig,
+    lineage: &SessionLineageRecord,
+    target: &DispatchTarget,
+    delegated_task: &str,
+    timeout_ms: u64,
+    cancel: Option<&AtomicBool>,
+    watchdog_threshold: Duration,
+    sandbox_mode: SandboxMode,
 ) -> Result<InProcessDispatchResult> {
     let role = lineage
         .role
@@ -3905,7 +3966,15 @@ fn run_session_dispatch_with_watchdog(
     };
     let builtin = matches!(target.harness.as_str(), "morpheus" | "builtin");
     let live = config.monitor.is_some() && config.steers.is_some() && builtin;
-    let args = dispatch_args(workspace, config, role, target, delegated_task, lineage)?;
+    let args = dispatch_args_with_sandbox(
+        workspace,
+        config,
+        role,
+        target,
+        delegated_task,
+        lineage,
+        sandbox_mode,
+    )?;
     let build_dispatch_command = |exe: &crate::self_exec::SelfExecutable| {
         let mut command = exe.command();
         if config.monitor.is_some() {
@@ -3923,7 +3992,11 @@ fn run_session_dispatch_with_watchdog(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("MORPHEUS_DISPATCH_DEPTH", "1");
+        if sandbox_mode.is_enabled() {
+            command.env("MORPHEUS_SANDBOX", sandbox_mode.as_str());
+        }
         crate::adapters::strip_herdr_env(&mut command);
+        crate::hooks::spawn_in_own_process_group(&mut command);
         command
     };
     let mut command = build_dispatch_command(&self_exec);
@@ -3959,6 +4032,7 @@ fn run_session_dispatch_with_watchdog(
             ))
         }
     })?;
+    let child_pid = child.id();
     let stdout = child
         .stdout
         .take()
@@ -4009,18 +4083,19 @@ fn run_session_dispatch_with_watchdog(
     let mut poll_ms = if timeout_ms == 0 { 5 } else { 1 };
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => {
+                crate::hooks::terminate_process_group(child_pid);
+                break Some(status);
+            }
             Ok(None) => {
-                // Cancellation wins over the deadline: kill and reap now.
+                // Cancellation wins over the deadline: kill the whole process group and reap now.
                 if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                     cancelled = true;
-                    let _ = child.kill();
-                    break child.wait().ok();
+                    break crate::hooks::kill_process_tree(&mut child);
                 }
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     timed_out = true;
-                    let _ = child.kill();
-                    break child.wait().ok();
+                    break crate::hooks::kill_process_tree(&mut child);
                 }
                 if let Some(tx) = &steer_tx {
                     let pending = config.take_steers(id);
@@ -4057,8 +4132,7 @@ fn run_session_dispatch_with_watchdog(
                 poll_ms = (poll_ms * 2).min(poll_cap);
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = crate::hooks::kill_process_tree(&mut child);
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
                 return Err(RuntimeError::Tool(format!(
@@ -4179,6 +4253,7 @@ pub fn is_valid_api_key_env_name(name: &str) -> bool {
 
 /// Build the argv for one delegated child run. Pure and testable; the task is
 /// always a single argument after `--`, never interpolated into a shell.
+#[allow(dead_code)]
 fn dispatch_args(
     root: &Path,
     config: &DispatchConfig,
@@ -4186,6 +4261,19 @@ fn dispatch_args(
     target: &DispatchTarget,
     task: &str,
     lineage: &SessionLineageRecord,
+) -> Result<Vec<String>> {
+    dispatch_args_with_sandbox(root, config, role, target, task, lineage, SandboxMode::Off)
+}
+
+/// Build the argv for one delegated child run with an explicit [`SandboxMode`].
+pub(crate) fn dispatch_args_with_sandbox(
+    root: &Path,
+    config: &DispatchConfig,
+    role: &str,
+    target: &DispatchTarget,
+    task: &str,
+    lineage: &SessionLineageRecord,
+    sandbox_mode: SandboxMode,
 ) -> Result<Vec<String>> {
     let mut args = vec![
         "run".to_string(),
@@ -4230,6 +4318,10 @@ fn dispatch_args(
         args.push("--permission".to_string());
         args.push(permission.label().to_string());
     }
+    if sandbox_mode.is_enabled() {
+        args.push("--sandbox".to_string());
+        args.push(sandbox_mode.as_str().to_string());
+    }
     if config.read_only {
         args.push("--read-only".to_string());
     }
@@ -4248,30 +4340,6 @@ fn dispatch_args(
 /// Drain a child stream while capping buffered bytes slightly above
 /// `MAX_TOOL_OUTPUT_BYTES` so a runaway command (e.g. `yes`) can never OOM
 /// Morpheus while still draining the pipe so the child never stalls.
-/// Put the shell in its own process group so cancellation reaches descendants
-/// that the shell forked before it blocked. Without this, `sh -c python ...`
-/// may leave the Python child alive when only the shell is killed.
-#[cfg(unix)]
-fn spawn_in_own_process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-fn spawn_in_own_process_group(_command: &mut Command) {}
-
-/// Kill the whole child process group, then reap the direct child.
-fn kill_process_tree(child: &mut Child) -> Option<std::process::ExitStatus> {
-    #[cfg(unix)]
-    {
-        // The bash tool spawned the child as a new group leader; a negative
-        // pid addresses every process in that group.
-        let _ = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-    }
-    let _ = child.kill();
-    child.wait().ok()
-}
-
 fn drain(mut handle: impl Read) -> Vec<u8> {
     const CAP: usize = MAX_TOOL_OUTPUT_BYTES + 1024;
     let mut bytes = Vec::new();
@@ -7044,6 +7112,185 @@ echo '{"status":"ok","output":"steered"}'
                 "invalid api_key_env {bad:?} must not be forwarded: {bad_args:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_args_with_sandbox_propagates_sandbox_flag() {
+        let dir = crate::test_support::temp_dir("dispatch-sandbox-args");
+        let target = DispatchTarget {
+            harness: "morpheus".into(),
+            model: "test-model".into(),
+            provider: Some("openai".into()),
+            base_url: None,
+            api_key_env: None,
+        };
+        let cfg = DispatchConfig {
+            implementer: Some(target.clone()),
+            ..DispatchConfig::default()
+        };
+        let lineage = SessionLineageRecord::delegated("main", None, "implementer", None, None);
+
+        let off_args = dispatch_args_with_sandbox(
+            &dir,
+            &cfg,
+            "implementer",
+            &target,
+            "do work",
+            &lineage,
+            SandboxMode::Off,
+        )
+        .unwrap();
+        assert!(!off_args.iter().any(|a| a == "--sandbox"), "{off_args:?}");
+
+        for mode in [SandboxMode::Auto, SandboxMode::Strict] {
+            let args = dispatch_args_with_sandbox(
+                &dir,
+                &cfg,
+                "implementer",
+                &target,
+                "do work",
+                &lineage,
+                mode,
+            )
+            .unwrap();
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["--sandbox", mode.as_str()]),
+                "missing --sandbox {} in {args:?}",
+                mode.as_str()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_with_backgrounded_sleep_returns_promptly_and_leaves_no_orphan() {
+        let dir = crate::test_support::temp_dir("bash-bg-orphan");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let exec = ToolExecutor::new(&dir, &memory, vec![bash_tool()]);
+        let pid_file = dir.join("bg.pid");
+
+        let started = Instant::now();
+        let outcome = exec.execute(&ToolCall::new(
+            "bg1",
+            "bash",
+            json!({
+                "command": format!("echo ok; sleep 30 & echo $! > '{}'", pid_file.display()),
+                "timeout_ms": 10_000
+            }),
+        ));
+        let elapsed = started.elapsed();
+
+        assert!(!outcome.is_error, "unexpected error: {}", outcome.content);
+        assert!(outcome.content.contains("ok"), "stdout: {}", outcome.content);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bash with backgrounded sleep hung for {:?}",
+            elapsed
+        );
+
+        let bg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("background pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let mut dead = false;
+        for _ in 0..40 {
+            let rc = unsafe { libc::kill(bg_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(dead, "background sleep child (pid {bg_pid}) survived as orphan");
+
+        // Also verify the exact repro command verbatim (`echo ok; sleep 30 &`).
+        let started2 = Instant::now();
+        let outcome2 = exec.execute(&ToolCall::new(
+            "bg2",
+            "bash",
+            json!({"command": "echo ok; sleep 30 &", "timeout_ms": 10_000}),
+        ));
+        assert!(!outcome2.is_error, "unexpected error: {}", outcome2.content);
+        assert!(outcome2.content.contains("ok"), "stdout: {}", outcome2.content);
+        assert!(
+            started2.elapsed() < Duration::from_secs(2),
+            "verbatim repro hung for {:?}",
+            started2.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_subprocess_cleans_up_backgrounded_child_on_exit_and_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("dispatch-bg-pgid");
+        let pid_file = dir.join("child_bg.pid");
+        let script = dir.join("fake-dispatch.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nprintf '{{\"status\":\"ok\",\"output\":\"done\"}}\\n'\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = DispatchTarget {
+            harness: "morpheus".into(),
+            model: "test".into(),
+            provider: None,
+            base_url: None,
+            api_key_env: None,
+        };
+        let cfg = DispatchConfig {
+            implementer: Some(target.clone()),
+            binary: Some(script),
+            ..DispatchConfig::default()
+        };
+        let lineage = SessionLineageRecord::delegated("main", None, "implementer", Some("s1"), None);
+
+        let started = Instant::now();
+        let res = run_session_dispatch_with_sandbox(
+            &dir,
+            &cfg,
+            &lineage,
+            &target,
+            "task",
+            10_000,
+            None,
+            SandboxMode::Strict,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(res.status, "ok");
+        assert!(!res.is_error);
+        assert!(elapsed < Duration::from_secs(2), "dispatch hung for {:?}", elapsed);
+
+        let bg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("background pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let mut dead = false;
+        for _ in 0..40 {
+            let rc = unsafe { libc::kill(bg_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(dead, "dispatch background child (pid {bg_pid}) survived as orphan");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -19,13 +19,14 @@ use crate::diagnostics::{sanitize_text, BufferSnapshot, RecordedEvent};
 use crate::error::{Result, RuntimeError};
 use crate::git_safety::{create_worktree, git_repo_root};
 use crate::keybindings::Keymap;
+use crate::sandbox::SandboxMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -762,6 +763,27 @@ fn ensure_morpheus_source_checkout_inner(
     )
 }
 
+/// Shallow-clone or fetch a Morpheus source repository from an explicit
+/// `repo_url` into `cache_dir` using hardened `git` invocations.
+#[doc(hidden)]
+pub fn ensure_morpheus_source_checkout_from_url(
+    repo_url: &str,
+    cache_dir: &Path,
+    target_sha: &str,
+    target_version: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<MorpheusSource> {
+    ensure_morpheus_source_checkout_with(
+        repo_url,
+        cache_dir,
+        target_sha,
+        target_version,
+        timeout,
+        cancel,
+    )
+}
+
 fn ensure_morpheus_source_checkout_with(
     repo_url: &str,
     cache_dir: &Path,
@@ -829,9 +851,8 @@ fn ensure_morpheus_source_checkout_with(
     // Attempt 3: shallow clone of default branch.
     if !checked_out {
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        let mut cmd = Command::new("git");
-        cmd.env("GIT_TERMINAL_PROMPT", "0")
-            .args(["clone", "--depth", "1", "--no-tags", "--"])
+        let mut cmd = hardened_git_command();
+        cmd.args(["clone", "--depth", "1", "--no-tags", "--"])
             .arg(repo_url)
             .arg(&tmp_dir);
         let out = run_cancellable_command(cmd, remaining_until(deadline)?, 64 * 1024, cancel)?;
@@ -891,11 +912,8 @@ fn try_shallow_fetch_ref(
     }
     std::fs::create_dir_all(tmp_dir)?;
 
-    let mut init = Command::new("git");
-    init.env("GIT_TERMINAL_PROMPT", "0")
-        .arg("-C")
-        .arg(tmp_dir)
-        .arg("init");
+    let mut init = hardened_git_command();
+    init.arg("-C").arg(tmp_dir).arg("init");
     let init_out = run_cancellable_command(init, remaining_until(deadline)?, 16 * 1024, cancel)?;
     if init_out.cancelled {
         return Err(RuntimeError::Cancelled);
@@ -909,9 +927,8 @@ fn try_shallow_fetch_ref(
         return Ok(false);
     }
 
-    let mut remote = Command::new("git");
+    let mut remote = hardened_git_command();
     remote
-        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(tmp_dir)
         .args(["remote", "add", "origin", "--"])
@@ -930,9 +947,8 @@ fn try_shallow_fetch_ref(
         return Ok(false);
     }
 
-    let mut fetch = Command::new("git");
+    let mut fetch = hardened_git_command();
     fetch
-        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(tmp_dir)
         .args(["fetch", "--depth", "1", "--no-tags", "origin", git_ref]);
@@ -949,9 +965,8 @@ fn try_shallow_fetch_ref(
         return Ok(false);
     }
 
-    let mut checkout = Command::new("git");
+    let mut checkout = hardened_git_command();
     checkout
-        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(tmp_dir)
         .args(["checkout", "--detach", "FETCH_HEAD"]);
@@ -1625,12 +1640,24 @@ pub fn prepare_fix_worktree(
     })
 }
 
+fn hardened_git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0").args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
+    cmd
+}
+
 fn git_head_oid(worktree_path: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = hardened_git_command()
         .arg("-C")
         .arg(worktree_path)
         .args(["rev-parse", "HEAD"])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .ok()?;
     if !out.status.success() {
@@ -1688,11 +1715,10 @@ fn fix_slug_taken(repo_root: &Path, worktrees_dir: &Path, slug: &str) -> bool {
         return true;
     }
     let ref_name = format!("refs/heads/morpheus/{wt_name}");
-    Command::new("git")
+    hardened_git_command()
         .arg("-C")
         .arg(repo_root)
         .args(["show-ref", "--verify", "--quiet", &ref_name])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .is_ok_and(|out| out.status.success())
 }
@@ -1817,6 +1843,8 @@ pub struct AskFixWorkerConfig {
     pub provider: Option<String>,
     /// Optional permission posture passed to the child `morpheus run`.
     pub permission: Option<PermissionPosture>,
+    /// OS-level bash sandbox mode propagated to the child `morpheus run`.
+    pub sandbox_mode: SandboxMode,
     /// Wall-clock timeout for the worker subprocess.
     pub timeout: Duration,
     /// Hard byte cap per captured stream (`stdout` and `stderr`).
@@ -1832,6 +1860,7 @@ impl Default for AskFixWorkerConfig {
             model: None,
             provider: None,
             permission: Some(PermissionPosture::Allow),
+            sandbox_mode: SandboxMode::Off,
             timeout: DEFAULT_FIX_WORKER_TIMEOUT,
             max_output_bytes: DEFAULT_FIX_WORKER_MAX_OUTPUT_BYTES,
         }
@@ -1873,10 +1902,16 @@ pub fn build_fix_worker_args(
         "--dir".to_string(),
         worktree_path.display().to_string(),
         "--json".to_string(),
+    ];
+    if config.sandbox_mode.is_enabled() {
+        args.push("--sandbox".to_string());
+        args.push(config.sandbox_mode.as_str().to_string());
+    }
+    args.extend([
         "run".to_string(),
         "--role".to_string(),
         role.to_string(),
-    ];
+    ]);
     if let Some(harness) = config
         .harness
         .as_deref()
@@ -1945,6 +1980,9 @@ pub fn run_ask_fix_worker(
     // never trip nested-dispatch guards.
     cmd.env_remove("MORPHEUS_DISPATCH_DEPTH")
         .env_remove("MORPHEUS_LIVE_CHILD");
+    if config.sandbox_mode.is_enabled() {
+        cmd.env("MORPHEUS_SANDBOX", config.sandbox_mode.as_str());
+    }
     cmd.args(&args);
 
     let max_out = config.max_output_bytes.max(1024);
@@ -2016,11 +2054,10 @@ pub fn format_fix_next_steps(
 
 fn collect_worktree_diff_stat(worktree_path: &Path, base_head: Option<&str>) -> String {
     let run_git_stat = |args: &[&str]| -> Option<String> {
-        let out = Command::new("git")
+        let out = hardened_git_command()
             .arg("-C")
             .arg(worktree_path)
             .args(args)
-            .env("GIT_TERMINAL_PROMPT", "0")
             .output()
             .ok()?;
         if !out.status.success() {
@@ -2115,27 +2152,6 @@ struct CancellableOutput {
     stderr_truncated: bool,
 }
 
-#[cfg(unix)]
-fn spawn_in_own_process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-fn spawn_in_own_process_group(_command: &mut Command) {}
-
-fn kill_process_tree(child: &mut Child) -> Option<ExitStatus> {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as libc::pid_t;
-        if pid > 0 {
-            let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-        }
-    }
-    let _ = child.kill();
-    child.wait().ok()
-}
-
 fn drain_bounded(mut handle: impl Read, cap: usize) -> (Vec<u8>, bool) {
     let mut bytes = Vec::new();
     let mut truncated = false;
@@ -2181,11 +2197,12 @@ fn run_cancellable_command(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    spawn_in_own_process_group(&mut cmd);
+    crate::hooks::spawn_in_own_process_group(&mut cmd);
 
     let mut child = cmd
         .spawn()
         .map_err(|err| RuntimeError::Adapter(format!("failed to spawn subprocess: {err}")))?;
+    let child_pid = child.id();
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -2201,19 +2218,22 @@ fn run_cancellable_command(
     let status: Option<ExitStatus> = loop {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
-            break kill_process_tree(&mut child);
+            break crate::hooks::kill_process_tree(&mut child);
         }
         match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
+            Ok(Some(st)) => {
+                crate::hooks::terminate_process_group(child_pid);
+                break Some(st);
+            }
             Ok(None) => {
                 if started.elapsed() >= timeout {
                     timed_out = true;
-                    break kill_process_tree(&mut child);
+                    break crate::hooks::kill_process_tree(&mut child);
                 }
                 thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
-                break kill_process_tree(&mut child);
+                break crate::hooks::kill_process_tree(&mut child);
             }
         }
     };
@@ -2827,6 +2847,7 @@ mod tests {
             model: None,
             provider: None,
             permission: Some(PermissionPosture::Allow),
+            sandbox_mode: SandboxMode::Off,
             timeout: Duration::from_secs(15),
             max_output_bytes: 4096,
         };
@@ -3227,5 +3248,54 @@ mod tests {
         assert!(!ro.is_git_repo);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hardened_git_command_includes_all_security_flags() {
+        let cmd = hardened_git_command();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for pair in [
+            ["-c", "core.hooksPath=/dev/null"],
+            ["-c", "core.fsmonitor=false"],
+            ["-c", "protocol.ext.allow=never"],
+        ] {
+            assert!(
+                args.windows(2).any(|w| w == pair),
+                "missing git hardening flag {:?} in {args:?}",
+                pair
+            );
+        }
+    }
+
+    #[test]
+    fn build_fix_worker_args_propagates_sandbox_mode() {
+        let repo = PathBuf::from("/tmp/fake-morpheus-repo");
+        let off_cfg = AskFixWorkerConfig::default();
+        let off_args = build_fix_worker_args(&repo, "fix it", &off_cfg);
+        assert!(
+            !off_args.iter().any(|a| a == "--sandbox"),
+            "off mode should omit --sandbox: {off_args:?}"
+        );
+
+        for mode in [SandboxMode::Auto, SandboxMode::Strict] {
+            let cfg = AskFixWorkerConfig {
+                sandbox_mode: mode,
+                ..AskFixWorkerConfig::default()
+            };
+            let args = build_fix_worker_args(&repo, "fix it", &cfg);
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["--sandbox", mode.as_str()]),
+                "expected --sandbox {} in {args:?}",
+                mode.as_str()
+            );
+            // --sandbox must precede `run` (global flag) and `--` (prompt separator).
+            let sb_pos = args.iter().position(|a| a == "--sandbox").unwrap();
+            let run_pos = args.iter().position(|a| a == "run").unwrap();
+            assert!(sb_pos < run_pos, "expected --sandbox before run: {args:?}");
+        }
     }
 }
