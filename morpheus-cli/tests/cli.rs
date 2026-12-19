@@ -9139,3 +9139,74 @@ fn init_preserves_legacy_profiles_directory_for_backwards_compatibility() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn help_uses_plain_english_and_hides_internal_subcommands_while_keeping_them_callable() {
+    let dir = temp_dir("help-surface");
+    let help = run(&dir, &["--help"]);
+    assert!(
+        help.status.success(),
+        "morpheus --help failed:\n{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let text = stdout(&help);
+    assert!(
+        text.contains("Claude Code")
+            && text.contains("Codex")
+            && text.contains("non-invasive git /undo")
+            && text.contains("deterministic verification"),
+        "top-level --help must explain Morpheus in plain developer English:\n{text}"
+    );
+    for jargon in ["barricade", "sighting", "gdr_ccs"] {
+        assert!(
+            !text.to_ascii_lowercase().contains(jargon),
+            "top-level --help must not lead with undefined jargon ({jargon}):\n{text}"
+        );
+    }
+
+    // Internal / power-user subcommands stay hidden from top-level `--help`.
+    let commands_section = text.split("Commands:").nth(1).unwrap_or_default();
+    let visible_cmds: Vec<&str> = commands_section
+        .lines()
+        .take_while(|line| !line.starts_with("Options:"))
+        .filter_map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.split_whitespace().next()
+            }
+        })
+        .collect();
+    for hidden in ["cards", "handles", "remote"] {
+        assert!(
+            !visible_cmds.contains(&hidden),
+            "subcommand `{hidden}` should be hidden from top-level --help, got: {visible_cmds:?}"
+        );
+    }
+
+    // Hidden subcommands remain 100% callable for scripts and power users.
+    let cards_out = run_json(&dir, &["cards", "list"]);
+    assert!(
+        cards_out.status.success(),
+        "hidden `cards list` must still execute:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&cards_out),
+        String::from_utf8_lossy(&cards_out.stderr)
+    );
+    let handles_out = run_json(&dir, &["handles", "list"]);
+    assert!(
+        handles_out.status.success(),
+        "hidden `handles list` must still execute:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&handles_out),
+        String::from_utf8_lossy(&handles_out.stderr)
+    );
+    let remote_help = run(&dir, &["remote", "--help"]);
+    assert!(
+        remote_help.status.success(),
+        "hidden `remote --help` must still execute:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&remote_help),
+        String::from_utf8_lossy(&remote_help.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

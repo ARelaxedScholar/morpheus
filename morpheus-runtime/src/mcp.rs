@@ -38,6 +38,9 @@ pub const DEFAULT_MCP_CALL_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_MCP_TIMEOUT_MS: u64 = 600_000;
 /// Cap on tools fetched from one server.
 pub const MAX_MCP_TOOLS: usize = 512;
+/// Tool count above which the built-in loop switches from eager MCP schema
+/// injection to lazy `<mcp_servers>` inventory + `mcp_search_tools` / `mcp_call`.
+pub const LAZY_MCP_TOOL_THRESHOLD: usize = 12;
 /// Maximum number of plugin subdirectories inspected per ambient MCP plugin tree.
 const MAX_MCP_PLUGIN_DIRS: usize = 128;
 /// Maximum size in bytes accepted for a single ambient MCP config file.
@@ -603,6 +606,250 @@ impl McpRegistry {
                 )
             })
             .collect()
+    }
+
+    /// Return `true` when enabled MCP tools exceed [`LAZY_MCP_TOOL_THRESHOLD`]
+    /// so the built-in loop should advertise a compact `<mcp_servers>`
+    /// inventory plus `mcp_search_tools`/`mcp_call` instead of dumping every
+    /// raw tool schema on every turn.
+    ///
+    /// Inspects in-memory and disk tool caches first without spawning servers.
+    /// If cached counts (or the enabled server count itself) already exceed the
+    /// threshold, returns `true` immediately with zero blocking connects.
+    pub fn should_use_lazy_mode(&self, read_only: bool) -> bool {
+        let enabled: Vec<&McpServer> = self.enabled().collect();
+        if enabled.is_empty() {
+            return false;
+        }
+        let mut total = 0usize;
+        let mut uncached: Vec<McpServer> = Vec::new();
+        for server in &enabled {
+            if let Some(tools) = cached_tools_without_connect(server) {
+                total = total.saturating_add(
+                    tools
+                        .iter()
+                        .filter(|tool| !read_only || tool.read_only)
+                        .count(),
+                );
+                if total > LAZY_MCP_TOOL_THRESHOLD {
+                    return true;
+                }
+            } else if !is_in_failure_cache(server) {
+                uncached.push((*server).clone());
+            }
+        }
+        if uncached.is_empty() {
+            return total > LAZY_MCP_TOOL_THRESHOLD;
+        }
+        // More enabled servers than the tool threshold guarantees slow cold
+        // connects and (typically) more than LAZY_MCP_TOOL_THRESHOLD tools.
+        if enabled.len() > LAZY_MCP_TOOL_THRESHOLD {
+            return true;
+        }
+        let probed: Vec<Result<Vec<McpToolInfo>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = uncached
+                .iter()
+                .cloned()
+                .map(|server| scope.spawn(move || list_tools_cached(&server)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(RuntimeError::Mcp("MCP tool discovery panicked".into()))
+                    })
+                })
+                .collect()
+        });
+        for tools in probed.into_iter().flatten() {
+            total = total.saturating_add(
+                tools
+                    .iter()
+                    .filter(|tool| !read_only || tool.read_only)
+                    .count(),
+            );
+            if total > LAZY_MCP_TOOL_THRESHOLD {
+                return true;
+            }
+        }
+        total > LAZY_MCP_TOOL_THRESHOLD
+    }
+
+    /// Compact `<mcp_servers>` inventory block listing each enabled server and
+    /// its cached tool count (or `lazy` when not yet probed). Never blocks to
+    /// connect to uncached servers.
+    pub fn lazy_server_inventory(&self, read_only: bool) -> Option<String> {
+        let mut lines = Vec::new();
+        for server in self.enabled() {
+            match cached_tools_without_connect(server) {
+                Some(tools) => {
+                    let count = tools
+                        .iter()
+                        .filter(|tool| !read_only || tool.read_only)
+                        .count();
+                    if read_only && count == 0 {
+                        continue;
+                    }
+                    let noun = if count == 1 { "tool" } else { "tools" };
+                    lines.push(format!("- {} ({count} {noun})", server.name));
+                }
+                None => {
+                    if !is_in_failure_cache(server) {
+                        lines.push(format!("- {} (lazy)", server.name));
+                    }
+                }
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        let mode_hint = if read_only {
+            " (read-only tools only)"
+        } else {
+            ""
+        };
+        let mut out = format!(
+            "<mcp_servers>\nMCP tools are loaded lazily{mode_hint}. Use `mcp_search_tools` to find tools and inspect schemas, then `mcp_call` to invoke them.\n"
+        );
+        for line in lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.push_str("</mcp_servers>");
+        Some(out)
+    }
+
+    /// Fast case-insensitive token/substring ranked search across enabled MCP
+    /// servers' cached/discovered tools, respecting `read_only` (`readOnlyHint`).
+    pub fn search_tools(&self, query: &str, read_only: bool, limit: usize) -> Vec<McpToolMatch> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let servers: Vec<McpServer> = self.enabled().cloned().collect();
+        if servers.is_empty() {
+            return Vec::new();
+        }
+        let results: Vec<Result<Vec<McpToolInfo>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = servers
+                .iter()
+                .cloned()
+                .map(|server| scope.spawn(move || list_tools_cached(&server)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(RuntimeError::Mcp("MCP tool discovery panicked".into()))
+                    })
+                })
+                .collect()
+        });
+
+        let query_lc = query.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = query_lc.split_whitespace().collect();
+        let mut scored: Vec<(u32, String, String, McpToolMatch)> = Vec::new();
+
+        for (server, tools) in servers.iter().zip(results) {
+            let Ok(tools) = tools else {
+                continue;
+            };
+            let server_lc = server.name.to_ascii_lowercase();
+            for tool in tools {
+                if read_only && !tool.read_only {
+                    continue;
+                }
+                let qualified_name = exposed_tool_name(&server.name, &tool.name);
+                let score = if query_lc.is_empty() {
+                    1
+                } else {
+                    score_tool_match(&query_lc, &tokens, &server_lc, &tool, &qualified_name)
+                };
+                if score == 0 {
+                    continue;
+                }
+                let name_lc = tool.name.to_ascii_lowercase();
+                scored.push((
+                    score,
+                    server_lc.clone(),
+                    name_lc,
+                    McpToolMatch {
+                        server: server.name.clone(),
+                        name: tool.name,
+                        qualified_name,
+                        description: tool.description,
+                        input_schema: tool.input_schema,
+                        read_only: tool.read_only,
+                    },
+                ));
+            }
+        }
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, _, item)| item)
+            .collect()
+    }
+
+    /// Invoke a tool directly by `(server, tool_name)`, enforcing server enable
+    /// state and `readOnlyHint` when `read_only` is true.
+    pub fn call_tool_direct(
+        &self,
+        server: &str,
+        tool_name: &str,
+        args: Value,
+        read_only: bool,
+    ) -> std::result::Result<String, String> {
+        let result = self
+            .call_tool_direct_rich(server, tool_name, args, read_only)
+            .map_err(|error| error.to_string())?;
+        if result.is_error {
+            Err(result.content)
+        } else {
+            Ok(result.content)
+        }
+    }
+
+    /// Rich variant of [`Self::call_tool_direct`] returning [`McpCallResult`]
+    /// (preserving any returned images and error flag).
+    pub fn call_tool_direct_rich(
+        &self,
+        server: &str,
+        tool_name: &str,
+        args: Value,
+        read_only: bool,
+    ) -> Result<McpCallResult> {
+        let server_cfg = self
+            .get(server)
+            .ok_or_else(|| RuntimeError::Mcp(format!("unknown MCP server {server:?}")))?;
+        if !server_cfg.enabled {
+            return Err(RuntimeError::Mcp(format!(
+                "MCP server {:?} is disabled",
+                server_cfg.name
+            )));
+        }
+        let tool_name = tool_name.trim();
+        if tool_name.is_empty() {
+            return Err(RuntimeError::Tool("MCP tool name must not be empty".into()));
+        }
+        if read_only {
+            let tools = list_tools_cached(server_cfg)?;
+            let Some(tool) = tools.iter().find(|candidate| candidate.name == tool_name) else {
+                return Err(RuntimeError::Tool(format!(
+                    "unknown MCP tool {tool_name:?} on server {:?}",
+                    server_cfg.name
+                )));
+            };
+            if !tool.read_only {
+                return Err(RuntimeError::Tool(format!(
+                    "MCP tool {tool_name:?} on server {:?} is not marked read-only (readOnlyHint=true required)",
+                    server_cfg.name
+                )));
+            }
+        }
+        let normalized_args = if args.is_null() { json!({}) } else { args };
+        call_tool_raw(server_cfg, tool_name, normalized_args)
     }
 
     fn read_morpheus(&mut self, path: &Path, source: &str) {
@@ -1370,6 +1617,17 @@ pub struct McpToolInfo {
     pub input_schema: Value,
     /// MCP tool annotation. Read-only roles only see tools that declare it.
     #[serde(default)]
+    pub read_only: bool,
+}
+
+/// One ranked search hit returned by [`McpRegistry::search_tools`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpToolMatch {
+    pub server: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub description: String,
+    pub input_schema: Value,
     pub read_only: bool,
 }
 
@@ -2916,6 +3174,112 @@ fn session_for(server: &McpServer) -> Result<SharedClient> {
         .clone())
 }
 
+fn cached_tools_without_connect(server: &McpServer) -> Option<Vec<McpToolInfo>> {
+    let key = server.fingerprint();
+    if let Ok(cache) = tool_cache().lock() {
+        if let Some((at, tools)) = cache.get(&key) {
+            if at.elapsed() < TOOL_CACHE_TTL {
+                return Some(tools.clone());
+            }
+        }
+    }
+    if let Some(dir) = disk_tool_cache_dir() {
+        if let Some(Ok(tools)) = read_disk_tools_in(&dir, &key) {
+            if let Ok(mut cache) = tool_cache().lock() {
+                cache.insert(key, (Instant::now(), tools.clone()));
+            }
+            return Some(tools);
+        }
+    }
+    None
+}
+
+fn is_in_failure_cache(server: &McpServer) -> bool {
+    let key = server.fingerprint();
+    if let Ok(cache) = failure_cache().lock() {
+        if let Some((at, _)) = cache.get(&key) {
+            if at.elapsed() < TOOL_FAILURE_TTL {
+                return true;
+            }
+        }
+    }
+    if let Some(dir) = disk_tool_cache_dir() {
+        if matches!(read_disk_tools_in(&dir, &key), Some(Err(_))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn score_tool_match(
+    query_lc: &str,
+    tokens: &[&str],
+    server_lc: &str,
+    tool: &McpToolInfo,
+    qualified_name: &str,
+) -> u32 {
+    let name_lc = tool.name.to_ascii_lowercase();
+    let qualified_lc = qualified_name.to_ascii_lowercase();
+    let desc_lc = tool.description.to_ascii_lowercase();
+
+    let mut score = 0u32;
+    if name_lc == query_lc || qualified_lc == query_lc {
+        score += 1000;
+    } else if name_lc.starts_with(query_lc) {
+        score += 500;
+    } else if name_lc.contains(query_lc) {
+        score += 300;
+    }
+    if server_lc == query_lc {
+        score += 250;
+    } else if server_lc.contains(query_lc) {
+        score += 150;
+    }
+    if qualified_lc.contains(query_lc) {
+        score += 200;
+    }
+    if desc_lc.contains(query_lc) {
+        score += 100;
+    }
+
+    if !tokens.is_empty() {
+        let mut matched_tokens = 0usize;
+        for token in tokens {
+            let mut token_score = 0u32;
+            if name_lc == *token {
+                token_score += 160;
+            } else if name_lc
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|seg| seg == *token)
+            {
+                token_score += 120;
+            } else if name_lc.contains(token) {
+                token_score += 80;
+            }
+            if server_lc == *token {
+                token_score += 90;
+            } else if server_lc.contains(token) {
+                token_score += 50;
+            }
+            if qualified_lc.contains(token) {
+                token_score += 40;
+            }
+            if desc_lc.contains(token) {
+                token_score += 25;
+            }
+            if token_score > 0 {
+                matched_tokens += 1;
+                score = score.saturating_add(token_score);
+            }
+        }
+        if matched_tokens == tokens.len() && tokens.len() > 1 {
+            score = score.saturating_add(200);
+        }
+    }
+
+    score
+}
+
 fn list_tools_cached(server: &McpServer) -> Result<Vec<McpToolInfo>> {
     let key = server.fingerprint();
     if let Ok(cache) = tool_cache().lock() {
@@ -3023,6 +3387,28 @@ struct ExposedTool {
 /// Connects to discovered servers, caches their live tool schemas, and routes
 /// calls from the built-in loop. Cheap to construct: no process starts until a
 /// tool surface is built or a tool is invoked.
+///
+/// How MCP tools are exposed to a built-in loop turn.
+#[derive(Debug, Clone)]
+pub enum McpSurface {
+    /// No enabled, reachable MCP tools match the role's grant.
+    Empty,
+    /// Small setup (`<= lazy_threshold` tools): expose direct
+    /// `mcp__<server>__<tool>` schemas with zero extra search turn.
+    Direct(Vec<ToolDefinition>),
+    /// Large setup (`> lazy_threshold` tools): emit a compact `<mcp_servers>`
+    /// inventory in the system prompt and expose `mcp_search_tools` + `mcp_call`.
+    Lazy {
+        inventory_block: String,
+        total_tools: usize,
+        server_count: usize,
+    },
+}
+
+/// Live MCP session pool shared across built-in turns.
+///
+/// Connections stay lazy: constructing a manager spawns nothing until the
+/// tool surface is built or a tool is invoked.
 #[derive(Clone)]
 pub struct McpManager {
     registry: Arc<McpRegistry>,
@@ -3115,36 +3501,178 @@ impl McpManager {
     /// keeps tools that declare `readOnlyHint` and is what read-only roles
     /// (orchestrator, reviewer, verifier) see.
     pub fn tool_definitions(&self, read_only_only: bool) -> Vec<ToolDefinition> {
-        let mut definitions = Vec::new();
-        let servers: Vec<McpServer> = self.registry.enabled().cloned().collect();
-        let results: Vec<Result<Vec<McpToolInfo>>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = servers
-                .iter()
-                .cloned()
-                .map(|server| scope.spawn(move || list_tools_cached(&server)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or_else(|_| {
-                        Err(RuntimeError::Mcp("MCP tool discovery panicked".into()))
-                    })
-                })
-                .collect()
+        let discovered = self.discover_enabled_tools(read_only_only);
+        self.build_direct_definitions(&discovered)
+    }
+
+    /// Resolve the MCP tool surface using [`LAZY_MCP_TOOL_THRESHOLD`].
+    pub fn tool_surface_default(&self, read_only_only: bool) -> McpSurface {
+        self.tool_surface(read_only_only, LAZY_MCP_TOOL_THRESHOLD)
+    }
+
+    /// Resolve whether the built-in loop should attach direct MCP schemas
+    /// (`<= lazy_threshold`) or defer them behind `<mcp_servers>` +
+    /// `mcp_search_tools`/`mcp_call` (`> lazy_threshold`).
+    ///
+    /// Inspects in-memory and disk tool caches first so setups with more than
+    /// `lazy_threshold` cached tools or enabled servers enter lazy mode
+    /// immediately without blocking on cold server connects.
+    pub fn tool_surface(&self, read_only_only: bool, lazy_threshold: usize) -> McpSurface {
+        let enabled: Vec<McpServer> = self.registry.enabled().cloned().collect();
+        if enabled.is_empty() {
+            return McpSurface::Empty;
+        }
+        let mut discovered: Vec<(McpServer, Vec<McpToolInfo>)> = Vec::new();
+        let mut uncached: Vec<McpServer> = Vec::new();
+        let mut cached_total = 0usize;
+        for server in &enabled {
+            if let Some(tools) = cached_tools_without_connect(server) {
+                let filtered: Vec<McpToolInfo> = tools
+                    .into_iter()
+                    .filter(|tool| !read_only_only || tool.read_only)
+                    .take(MAX_MCP_TOOLS)
+                    .collect();
+                cached_total = cached_total.saturating_add(filtered.len());
+                if !filtered.is_empty() {
+                    discovered.push((server.clone(), filtered));
+                }
+            } else if !is_in_failure_cache(server) {
+                uncached.push(server.clone());
+            }
+        }
+        if cached_total > lazy_threshold || (!uncached.is_empty() && enabled.len() > lazy_threshold)
+        {
+            discovered.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+            uncached.sort_by(|a, b| a.name.cmp(&b.name));
+            let server_count = discovered.len() + uncached.len();
+            if server_count == 0 {
+                return McpSurface::Empty;
+            }
+            let inventory_block = render_lazy_mcp_inventory_with_uncached(
+                &discovered,
+                &uncached,
+                cached_total,
+                read_only_only,
+            );
+            return McpSurface::Lazy {
+                inventory_block,
+                total_tools: cached_total,
+                server_count,
+            };
+        }
+        if !uncached.is_empty() {
+            discovered.extend(probe_servers_filtered(&uncached, read_only_only));
+        }
+        discovered.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+        let total_tools: usize = discovered.iter().map(|(_, tools)| tools.len()).sum();
+        if total_tools == 0 {
+            return McpSurface::Empty;
+        }
+        if total_tools <= lazy_threshold {
+            return McpSurface::Direct(self.build_direct_definitions(&discovered));
+        }
+        let server_count = discovered.len();
+        let inventory_block = render_lazy_mcp_inventory(&discovered, total_tools, read_only_only);
+        McpSurface::Lazy {
+            inventory_block,
+            total_tools,
+            server_count,
+        }
+    }
+
+    /// Search cached/discovered MCP tools by case-insensitive keyword/token
+    /// matching, optionally scoped to one server, strictly honoring
+    /// `read_only_only`.
+    pub fn search_tools(
+        &self,
+        query: &str,
+        server_filter: Option<&str>,
+        read_only_only: bool,
+        limit: usize,
+    ) -> Vec<McpToolMatch> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let limit = limit.clamp(1, 50);
+        let query_lower = query.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = query_lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .filter(|token| !token.is_empty())
+            .collect();
+        let server_filter = server_filter
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        let servers: Vec<McpServer> = self
+            .registry
+            .enabled()
+            .filter(|server| {
+                server_filter.is_none_or(|filter| server.name.eq_ignore_ascii_case(filter))
+            })
+            .cloned()
+            .collect();
+        if servers.is_empty() {
+            return Vec::new();
+        }
+        let discovered = probe_servers_filtered(&servers, read_only_only);
+        let mut scored: Vec<(u32, McpToolMatch)> = Vec::new();
+        for (server, tools) in discovered {
+            let server_lower = server.name.to_ascii_lowercase();
+            for tool in tools {
+                let name_lower = tool.name.to_ascii_lowercase();
+                let desc_lower = tool.description.to_ascii_lowercase();
+                let score = if tokens.is_empty() {
+                    1
+                } else {
+                    score_mcp_tool_match(&query_lower, &tokens, &server_lower, &name_lower, &desc_lower)
+                };
+                if score == 0 {
+                    continue;
+                }
+                let qualified_name = exposed_tool_name(&server.name, &tool.name);
+                scored.push((
+                    score,
+                    McpToolMatch {
+                        server: server.name.clone(),
+                        name: tool.name.clone(),
+                        qualified_name,
+                        description: truncate_text(tool.description.trim(), 240),
+                        input_schema: tool.input_schema.clone(),
+                        read_only: tool.read_only,
+                    },
+                ));
+            }
+        }
+        scored.sort_by(|(score_a, a), (score_b, b)| {
+            score_b
+                .cmp(score_a)
+                .then_with(|| a.server.cmp(&b.server))
+                .then_with(|| a.name.cmp(&b.name))
         });
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, matched)| matched)
+            .collect()
+    }
+
+    fn discover_enabled_tools(&self, read_only_only: bool) -> Vec<(McpServer, Vec<McpToolInfo>)> {
+        let servers: Vec<McpServer> = self.registry.enabled().cloned().collect();
+        probe_servers_filtered(&servers, read_only_only)
+    }
+
+    fn build_direct_definitions(
+        &self,
+        discovered: &[(McpServer, Vec<McpToolInfo>)],
+    ) -> Vec<ToolDefinition> {
+        let mut definitions = Vec::new();
         let mut mapping = self.exposed.lock().ok();
         let mut schema_bytes = 0usize;
-        for (server, tools) in servers.iter().zip(results) {
-            let Ok(tools) = tools else {
-                continue;
-            };
+        for (server, tools) in discovered {
             if definitions.len() >= MAX_MCP_TOOLS {
                 break;
             }
             for tool in tools {
-                if read_only_only && !tool.read_only {
-                    continue;
-                }
                 if definitions.len() >= MAX_MCP_TOOLS {
                     break;
                 }
@@ -3195,6 +3723,50 @@ impl McpManager {
         definitions
     }
 
+    /// Execute a tool by native MCP `(server, tool)` while enforcing enabled
+    /// state and `read_only_only` (`readOnlyHint`) for lazy `mcp_call`.
+    pub fn call_tool_checked(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: Value,
+        read_only_only: bool,
+    ) -> Result<McpCallResult> {
+        let server = self
+            .registry
+            .get(server_name)
+            .ok_or_else(|| RuntimeError::Tool(format!("unknown MCP server {server_name:?}")))?;
+        if !server.enabled {
+            return Err(RuntimeError::Tool(format!(
+                "MCP server {:?} is disabled",
+                server.name
+            )));
+        }
+        let tool_name = tool_name.trim();
+        if tool_name.is_empty() {
+            return Err(RuntimeError::Tool("MCP tool name must not be empty".into()));
+        }
+        if read_only_only {
+            let tools = list_tools_cached(server)?;
+            let allowed = tools
+                .iter()
+                .find(|info| info.name == tool_name)
+                .is_some_and(|info| info.read_only);
+            if !allowed {
+                return Err(RuntimeError::Tool(format!(
+                    "MCP tool {:?} on {:?} is not allowed under a read-only grant (requires readOnlyHint)",
+                    tool_name, server.name
+                )));
+            }
+        }
+        let arguments = if arguments.is_null() {
+            json!({})
+        } else {
+            arguments
+        };
+        call_tool_raw(server, tool_name, arguments)
+    }
+
     pub fn handles(&self, exposed: &str) -> bool {
         self.exposed
             .lock()
@@ -3225,6 +3797,175 @@ impl McpManager {
             .ok_or_else(|| RuntimeError::Mcp(format!("unknown MCP server {server:?}")))?;
         call_tool_raw(server, tool, arguments)
     }
+
+    /// Delegates to [`McpRegistry::should_use_lazy_mode`].
+    pub fn should_use_lazy_mode(&self, read_only: bool) -> bool {
+        self.registry.should_use_lazy_mode(read_only)
+    }
+
+    /// Delegates to [`McpRegistry::lazy_server_inventory`].
+    pub fn lazy_server_inventory(&self, read_only: bool) -> Option<String> {
+        self.registry.lazy_server_inventory(read_only)
+    }
+
+    /// Delegates to [`McpRegistry::call_tool_direct`].
+    pub fn call_tool_direct(
+        &self,
+        server: &str,
+        tool_name: &str,
+        args: Value,
+        read_only: bool,
+    ) -> std::result::Result<String, String> {
+        self.registry
+            .call_tool_direct(server, tool_name, args, read_only)
+    }
+
+    /// Delegates to [`McpRegistry::call_tool_direct_rich`].
+    pub fn call_tool_direct_rich(
+        &self,
+        server: &str,
+        tool_name: &str,
+        args: Value,
+        read_only: bool,
+    ) -> Result<McpCallResult> {
+        self.registry
+            .call_tool_direct_rich(server, tool_name, args, read_only)
+    }
+}
+
+fn score_mcp_tool_match(
+    query_lower: &str,
+    tokens: &[&str],
+    server_lower: &str,
+    name_lower: &str,
+    desc_lower: &str,
+) -> u32 {
+    if name_lower == query_lower {
+        return 100;
+    }
+    let mut score = 0u32;
+    if name_lower.starts_with(query_lower) {
+        score += 60;
+    } else if name_lower.contains(query_lower) {
+        score += 45;
+    }
+    if server_lower == query_lower {
+        score += 40;
+    } else if server_lower.contains(query_lower) {
+        score += 25;
+    }
+    if desc_lower.contains(query_lower) {
+        score += 20;
+    }
+    let mut matched_tokens = 0u32;
+    for token in tokens {
+        if name_lower.contains(token) {
+            score += 18;
+            matched_tokens += 1;
+        } else if server_lower.contains(token) {
+            score += 12;
+            matched_tokens += 1;
+        } else if desc_lower.contains(token) {
+            score += 6;
+            matched_tokens += 1;
+        }
+    }
+    if matched_tokens == 0 && score == 0 {
+        0
+    } else {
+        if matched_tokens as usize == tokens.len() {
+            score += 15;
+        }
+        score
+    }
+}
+
+fn probe_servers_filtered(
+    servers: &[McpServer],
+    read_only_only: bool,
+) -> Vec<(McpServer, Vec<McpToolInfo>)> {
+    if servers.is_empty() {
+        return Vec::new();
+    }
+    let results: Vec<Result<Vec<McpToolInfo>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = servers
+            .iter()
+            .cloned()
+            .map(|server| scope.spawn(move || list_tools_cached(&server)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(RuntimeError::Mcp("MCP tool discovery panicked".into())))
+            })
+            .collect()
+    });
+    let mut out = Vec::new();
+    for (server, result) in servers.iter().cloned().zip(results) {
+        let Ok(tools) = result else {
+            continue;
+        };
+        let filtered: Vec<McpToolInfo> = tools
+            .into_iter()
+            .filter(|tool| !read_only_only || tool.read_only)
+            .take(MAX_MCP_TOOLS)
+            .collect();
+        if !filtered.is_empty() {
+            out.push((server, filtered));
+        }
+    }
+    out.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+    out
+}
+
+fn render_lazy_mcp_inventory(
+    discovered: &[(McpServer, Vec<McpToolInfo>)],
+    total_tools: usize,
+    read_only_only: bool,
+) -> String {
+    render_lazy_mcp_inventory_with_uncached(discovered, &[], total_tools, read_only_only)
+}
+
+fn render_lazy_mcp_inventory_with_uncached(
+    discovered: &[(McpServer, Vec<McpToolInfo>)],
+    uncached: &[McpServer],
+    cached_tools: usize,
+    read_only_only: bool,
+) -> String {
+    let mut out = String::new();
+    let mode = if read_only_only { " (read-only)" } else { "" };
+    let server_count = discovered.len() + uncached.len();
+    out.push_str(&format!(
+        "<mcp_servers count=\"{server_count}\" total_tools=\"{cached_tools}\"{mode}>\n"
+    ));
+    out.push_str(
+        "MCP tool schemas are deferred to save context. Call mcp_search_tools(query, server?) to inspect matching schemas, then mcp_call(server, tool, arguments) to run them.\n",
+    );
+    for (server, tools) in discovered {
+        let mut sample_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        sample_names.sort_unstable();
+        let sample: Vec<&str> = sample_names.iter().copied().take(5).collect();
+        let extra = tools.len().saturating_sub(sample.len());
+        let suffix = if extra > 0 {
+            format!(", +{extra} more")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "- {} ({} tools): {}{}\n",
+            server.name,
+            tools.len(),
+            sample.join(", "),
+            suffix
+        ));
+    }
+    for server in uncached {
+        out.push_str(&format!("- {} (lazy)\n", server.name));
+    }
+    out.push_str("</mcp_servers>");
+    out
 }
 
 fn exposed_tool_name(server: &str, tool: &str) -> String {
@@ -4128,5 +4869,264 @@ for line in sys.stdin:
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn seed_tool_cache(server: &McpServer, tools: Vec<McpToolInfo>) {
+        let mut cache = tool_cache().lock().unwrap();
+        cache.insert(server.fingerprint(), (Instant::now(), tools));
+    }
+
+    fn make_tool(name: &str, description: &str, read_only: bool) -> McpToolInfo {
+        McpToolInfo {
+            name: name.to_string(),
+            description: description.to_string(),
+            input_schema: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            read_only,
+        }
+    }
+
+    #[test]
+    fn lazy_mode_threshold_and_read_only_count_without_connecting() {
+        let _guard = mcp_test_lock();
+        clear_mcp_caches();
+
+        let srv_a = stdio_server("alpha", "/nonexistent-binary-a", &[]);
+        let srv_b = stdio_server("beta", "/nonexistent-binary-b", &[]);
+        let mut tools_a = Vec::new();
+        for idx in 0..8 {
+            tools_a.push(make_tool(&format!("read_{idx}"), "read resource", true));
+        }
+        let mut tools_b = Vec::new();
+        for idx in 0..5 {
+            tools_b.push(make_tool(
+                &format!("write_{idx}"),
+                "mutate resource",
+                false,
+            ));
+        }
+        seed_tool_cache(&srv_a, tools_a);
+        seed_tool_cache(&srv_b, tools_b);
+
+        let registry = McpRegistry::from_servers(vec![srv_a.clone(), srv_b.clone()]);
+        // Total = 13 > 12 -> lazy mode enabled.
+        assert!(registry.should_use_lazy_mode(false));
+        // Read-only count = 8 <= 12 -> eager mode stays enabled.
+        assert!(!registry.should_use_lazy_mode(true));
+
+        // Exactly 12 tools -> eager mode.
+        let mut exact_12 = Vec::new();
+        for idx in 0..LAZY_MCP_TOOL_THRESHOLD {
+            exact_12.push(make_tool(&format!("tool_{idx}"), "desc", true));
+        }
+        let srv_c = stdio_server("gamma", "/nonexistent-binary-c", &[]);
+        seed_tool_cache(&srv_c, exact_12);
+        let reg_exact = McpRegistry::from_servers(vec![srv_c]);
+        assert!(!reg_exact.should_use_lazy_mode(false));
+
+        // More than LAZY_MCP_TOOL_THRESHOLD uncached servers -> lazy immediately without spawning.
+        let many: Vec<McpServer> = (0..=LAZY_MCP_TOOL_THRESHOLD)
+            .map(|i| stdio_server(&format!("srv-{i}"), "/nonexistent-binary-never-spawned", &[]))
+            .collect();
+        let reg_many = McpRegistry::from_servers(many);
+        assert!(reg_many.should_use_lazy_mode(false));
+
+        // Empty registry -> not lazy.
+        assert!(!McpRegistry::default().should_use_lazy_mode(false));
+
+        clear_mcp_caches();
+    }
+
+    #[test]
+    fn lazy_server_inventory_lists_cached_counts_and_lazy_uncached_servers() {
+        let _guard = mcp_test_lock();
+        clear_mcp_caches();
+
+        let empty = McpRegistry::default();
+        assert!(empty.lazy_server_inventory(false).is_none());
+
+        let srv_cached = stdio_server("github", "/nonexistent-gh", &[]);
+        let srv_uncached = stdio_server("postgres", "/nonexistent-pg", &[]);
+        let mut srv_disabled = stdio_server("disabled-srv", "/nonexistent-dis", &[]);
+        srv_disabled.enabled = false;
+
+        seed_tool_cache(
+            &srv_cached,
+            vec![
+                make_tool("list_issues", "List repository issues", true),
+                make_tool("create_issue", "Create an issue", false),
+            ],
+        );
+
+        let registry = McpRegistry::from_servers(vec![srv_cached, srv_uncached, srv_disabled]);
+        let inv_rw = registry.lazy_server_inventory(false).unwrap();
+        assert!(inv_rw.starts_with("<mcp_servers>"));
+        assert!(inv_rw.ends_with("</mcp_servers>"));
+        assert!(inv_rw.contains("- github (2 tools)"));
+        assert!(inv_rw.contains("- postgres (lazy)"));
+        assert!(!inv_rw.contains("disabled-srv"));
+
+        let inv_ro = registry.lazy_server_inventory(true).unwrap();
+        assert!(inv_ro.contains("- github (1 tool)"));
+        assert!(inv_ro.contains("- postgres (lazy)"));
+
+        clear_mcp_caches();
+    }
+
+    #[test]
+    fn search_tools_ranks_matches_and_enforces_read_only_filter() {
+        let _guard = mcp_test_lock();
+        clear_mcp_caches();
+
+        let srv_gh = stdio_server("github", "/nonexistent-gh", &[]);
+        let srv_pg = stdio_server("postgres", "/nonexistent-pg", &[]);
+        seed_tool_cache(
+            &srv_gh,
+            vec![
+                make_tool("search_issues", "Search GitHub issues by query", true),
+                make_tool("create_issue", "Create a new GitHub issue", false),
+                make_tool("list_repos", "List repositories", true),
+            ],
+        );
+        seed_tool_cache(
+            &srv_pg,
+            vec![
+                make_tool("query", "Run read-only SQL SELECT query", true),
+                make_tool("execute_sql", "Run mutating SQL statement", false),
+            ],
+        );
+
+        let registry = McpRegistry::from_servers(vec![srv_gh, srv_pg]);
+
+        // Exact name match outranks description/substring matches.
+        let hits = registry.search_tools("query", false, 10);
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].server, "postgres");
+        assert_eq!(hits[0].name, "query");
+        assert_eq!(hits[0].qualified_name, "mcp__postgres__query");
+
+        // Multi-token search ranks exact server+tool intent first.
+        let issue_hits = registry.search_tools("github issue", false, 10);
+        let names: Vec<&str> = issue_hits.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"search_issues"));
+        assert!(names.contains(&"create_issue"));
+
+        // Read-only mode strips mutating tools (`create_issue`, `execute_sql`).
+        let ro_hits = registry.search_tools("issue", true, 10);
+        assert_eq!(ro_hits.len(), 1);
+        assert_eq!(ro_hits[0].name, "search_issues");
+        assert!(ro_hits[0].read_only);
+
+        // Limit is respected.
+        let limited = registry.search_tools("", false, 2);
+        assert_eq!(limited.len(), 2);
+        assert!(registry.search_tools("query", false, 0).is_empty());
+
+        clear_mcp_caches();
+    }
+
+    #[test]
+    fn call_tool_direct_enforces_read_only_hint_and_executes_live_http_tool() {
+        let _guard = mcp_test_lock();
+        clear_mcp_caches();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let Some((_headers, value)) = read_http_request(&mut stream) else {
+                    break;
+                };
+                let method = value
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let Some(id) = value.get("id").cloned() else {
+                    http_response(&mut stream, "202 Accepted", "");
+                    continue;
+                };
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "direct-http", "version": "1.0"}
+                    }),
+                    "tools/list" => json!({
+                        "tools": [
+                            {
+                                "name": "lookup",
+                                "description": "Read-only lookup",
+                                "inputSchema": {"type": "object"},
+                                "annotations": {"readOnlyHint": true}
+                            },
+                            {
+                                "name": "delete_row",
+                                "description": "Mutating delete",
+                                "inputSchema": {"type": "object"},
+                                "annotations": {"readOnlyHint": false}
+                            }
+                        ]
+                    }),
+                    "tools/call" => {
+                        let name = value
+                            .pointer("/params/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        json!({
+                            "content": [{"type": "text", "text": format!("called:{name}")}],
+                            "isError": false
+                        })
+                    }
+                    _ => json!({}),
+                };
+                http_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+                );
+            }
+        });
+
+        let config = McpServer {
+            name: "direct-http".into(),
+            transport: Some(McpTransport::Http),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: Some(format!("http://{address}/mcp")),
+            headers: BTreeMap::new(),
+            enabled: true,
+            startup_timeout_ms: Some(5_000),
+            call_timeout_ms: Some(5_000),
+            source: "test".into(),
+            sources: vec!["test".into()],
+            source_path: PathBuf::new(),
+        };
+        let manager = McpManager::new(McpRegistry::from_servers(vec![config]));
+
+        // Read-only mode blocks `delete_row` before sending tools/call.
+        let blocked = manager
+            .call_tool_direct("direct-http", "delete_row", json!({}), true)
+            .unwrap_err();
+        assert!(blocked.contains("read-only"), "{blocked}");
+
+        // Read-only mode allows `lookup`.
+        let ok = manager
+            .call_tool_direct("direct-http", "lookup", json!({"q": "abc"}), true)
+            .unwrap();
+        assert_eq!(ok, "called:lookup");
+
+        // Unknown server returns clean error.
+        let missing = manager
+            .call_tool_direct("no-such-server", "lookup", json!({}), false)
+            .unwrap_err();
+        assert!(missing.contains("unknown MCP server"), "{missing}");
+
+        drop(manager);
+        let _ = server_thread.join();
+        clear_mcp_caches();
     }
 }

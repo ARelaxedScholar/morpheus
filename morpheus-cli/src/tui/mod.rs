@@ -14,6 +14,7 @@ mod layout;
 mod markdown;
 mod mermaid;
 mod selection;
+mod skills_ui;
 #[cfg(test)]
 mod tests;
 mod voice_ui;
@@ -30,6 +31,10 @@ use self::herdr::{HerdrAgentState, HerdrReporter};
 use self::layout::*;
 use self::markdown::Markdown;
 use self::selection::*;
+use self::skills_ui::{
+    render_skills_modal, SkillModalItem, SkillsModalAction, SkillsModalState,
+    DEFAULT_PREVIEW_BODY_BYTES,
+};
 use self::voice_ui::{
     draw_stash_modal, draw_voice_overlay, StashModal, VoiceCommit, VoiceOverlay, VoicePhase,
 };
@@ -85,7 +90,12 @@ use morpheus_runtime::profiles::{
     detect_default_builtin_provider, detect_default_harness_and_provider, workspace_mask,
     RoleProfile,
 };
-use morpheus_runtime::providers::{provider_for, Message, ProviderConfig};
+use morpheus_runtime::compaction::{
+    compact_deterministic, compact_with_provider, CompactionInput, CompactionOutput,
+};
+use morpheus_runtime::providers::{
+    provider_for, ContentBlock, Message, MessageRole, Provider, ProviderConfig,
+};
 use morpheus_runtime::sessions::{
     append_morpheus_transcript_message, copy_morpheus_transcript_for_fork,
     discover_resumable_sessions_streaming_with_cache, extract_conversation_replay,
@@ -145,7 +155,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/force", "[msg]  interrupt the active turn and send now (Ctrl+S / Alt+Enter)"),
     ("/fork", "[name]  branch current conversation into a new tab"),
     ("/tree", "browse full history & branches; type to fuzzy-find a jump point, Enter to rewind or switch"),
-    ("/compact", "[focus]  compact context & reset warm session to free tokens"),
+    ("/compact", "[focus | --continue <next>]  LLM-compact context & reset warm session"),
     ("/copy", "copy last assistant reply to clipboard"),
     ("/image", "[path|clear]  attach an image file (or press Ctrl+V to paste from clipboard)"),
     ("/export", "[path]  export conversation transcript to Markdown"),
@@ -164,7 +174,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/yolo", "[on|off]  toggle YOLO mode (auto-approve tools and orchestrator plans)"),
     ("/profile", "[name]  switch or create an isolated memory profile (remembered per dir)"),
     ("/team", "[slot] [harness/model|clear]  configure orchestrator team in modal (Ctrl+G / Alt+T)"),
-    ("/skills", "[query] · show <name> · use <name> · clear  list/borrow harness skills"),
+    ("/skills", "[query] · pin|unpin|use|show|run|reload|clear  interactive skill picker & pins"),
     ("/rules", "show absorbed project instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, ...)"),
     ("/mcp", "[list|tools|show|add|remove|import|enable|disable|reload]  MCP servers from every harness"),
     ("/diff", "[staged|stat|turn [n]|checkpoint [id]|<ref>]  colorized git diff in-pane"),
@@ -4390,6 +4400,16 @@ struct TuiState {
     /// config and, when trusted, the workspace. Refreshed on startup and
     /// `/reload`; never scanned per keystroke.
     custom_commands: Vec<morpheus_runtime::CustomCommand>,
+    /// Cached skill registry loaded from `engine.skills()` at startup and
+    /// refreshed on `/reload` or `/skills reload`; never scanned per keystroke.
+    cached_skills: morpheus_runtime::SkillRegistry,
+    /// Cached MCP server names for fast `/mcp <server>` tab-completion.
+    cached_mcp_servers: Vec<String>,
+    /// Cached available theme names (built-in + custom TOML) for `/theme <name>`.
+    cached_themes: Vec<String>,
+    /// Multi-skill session pins (`/skills pin <name>`). Pinned skills stay
+    /// active across every turn until unpinned or cleared.
+    pinned_skills: Vec<String>,
     thinking_level: Option<String>,
     dry_run: bool,
     show_inspector: bool,
@@ -4400,6 +4420,7 @@ struct TuiState {
     resume_picker: Option<ResumePicker>,
     tree_modal: Option<TreeModal>,
     settings_modal: Option<SettingsModal>,
+    skills_modal: Option<SkillsModalState>,
     voice_overlay: Option<VoiceOverlay>,
     stash_modal: Option<StashModal>,
     gitview_modal: Option<GitViewModal>,
@@ -4816,6 +4837,16 @@ impl TuiState {
             .unwrap_or_default();
         let harness_commands = discover_harness_commands(&app.dir, spec.name);
         let custom_commands = discover_custom_commands(&app.dir);
+        let cached_skills = engine.skills();
+        let cached_mcp_servers: Vec<String> = {
+            let trusted = morpheus_runtime::is_workspace_trusted(&app.dir);
+            McpRegistry::discover(Some(&app.dir), discovery_home.as_deref(), trusted)
+                .servers()
+                .iter()
+                .map(|s| s.name.clone())
+                .collect()
+        };
+        let cached_themes = available_themes(&app.dir);
         let thinking_level = prefs.thinking.clone();
         let host = crate::sanitize_segment(&crate::host_name(), "local");
         let dir_profiles = prefs.dir_profiles.clone();
@@ -4911,6 +4942,10 @@ impl TuiState {
             failover_used_for_turn: false,
             harness_commands,
             custom_commands,
+            cached_skills,
+            cached_mcp_servers,
+            cached_themes,
+            pinned_skills: Vec::new(),
             thinking_level,
             dry_run: false,
             show_inspector: false,
@@ -4921,6 +4956,7 @@ impl TuiState {
             resume_picker: None,
             tree_modal: None,
             settings_modal: None,
+            skills_modal: None,
             voice_overlay: None,
             stash_modal: None,
             gitview_modal: None,
@@ -5332,10 +5368,21 @@ impl TuiState {
                 snap.models = model_catalog.models_for_harness(&harness);
                 snap.workspace_trusted = morpheus_runtime::is_workspace_trusted(&dir);
                 snap.git_branch = morpheus_runtime::git_branch_label(&dir);
-                snap.instructions = morpheus_runtime::discover_project_instructions(&dir)
-                    .into_iter()
-                    .map(|f| format!("{} ({} B)", f.relative_path, f.bytes))
-                    .collect();
+                let rules_home = std::env::var_os("HOME").map(PathBuf::from);
+                snap.instructions = morpheus_runtime::discover_all_instructions(
+                    Some(&dir),
+                    rules_home.as_deref(),
+                    true,
+                )
+                .into_iter()
+                .map(|f| {
+                    if f.is_global {
+                        format!("{} [global] ({} B)", f.relative_path, f.bytes)
+                    } else {
+                        format!("{} ({} B)", f.relative_path, f.bytes)
+                    }
+                })
+                .collect();
                 Some(snap)
             } else {
                 None
@@ -5658,6 +5705,7 @@ impl TuiState {
         self.usage_ledger = SessionUsageLedger::new();
         self.pending_skill = None;
         self.skill_for_turn = None;
+        self.pinned_skills.clear();
         self.last_prompt = None;
         self.last_prompt_images.clear();
         self.queued_prompts.clear();
@@ -6387,6 +6435,7 @@ impl TuiState {
             || self.resume_picker.is_some()
             || self.tree_modal.is_some()
             || self.settings_modal.is_some()
+            || self.skills_modal.is_some()
             || self.plan_pane.is_some()
             || self.report_pane.is_some()
             || self.ask_overlay.is_some()
@@ -6503,6 +6552,7 @@ impl TuiState {
             || self.resume_picker.is_some()
             || self.tree_modal.is_some()
             || self.settings_modal.is_some()
+            || self.skills_modal.is_some()
             || self.plan_pane.is_some()
             || self.report_pane.is_some()
             || self.ask_overlay.is_some();
@@ -7202,11 +7252,20 @@ impl TuiState {
     }
 
     fn slash_matches(&self) -> Vec<SlashMatch> {
-        matching_slash_commands(
+        let models = self.model_catalog.models_for_harness(&self.harness);
+        let ctx = SlashCompleteCtx {
+            skills: self.cached_skills.skills(),
+            pinned_skills: &self.pinned_skills,
+            models: &models,
+            mcp_servers: &self.cached_mcp_servers,
+            themes: &self.cached_themes,
+        };
+        matching_slash_commands_with_ctx(
             &self.input,
             &self.harness,
             &self.harness_commands,
             &self.custom_commands,
+            &ctx,
         )
     }
 
@@ -8362,8 +8421,21 @@ impl TuiState {
                                 });
                             }
                             BuiltinEvent::AssistantText { .. }
-                            | BuiltinEvent::Refused { .. }
-                            | BuiltinEvent::Compacted(_) => {}
+                            | BuiltinEvent::Refused { .. } => {}
+                            BuiltinEvent::Compacted(decision) => {
+                                if decision.kind
+                                    == morpheus_runtime::CompactionKind::ContextWindowAutoCompaction
+                                {
+                                    self.live_status = Some(format!(
+                                        "auto-compacted context (~{} tok saved)",
+                                        decision.saved_tokens
+                                    ));
+                                    self.role_toast = Some(format!(
+                                        "context auto-compacted (~{} tok saved)",
+                                        decision.saved_tokens
+                                    ));
+                                }
+                            }
                         }
                     }
                     Ok(WorkerMsg::Status(status)) => {
@@ -10112,6 +10184,50 @@ impl TuiState {
         let cmd = parts.next().unwrap_or("");
         let rest: Vec<&str> = parts.collect();
 
+        // Explicit `/<harness>:<cmd> [args]` passthrough bypasses Morpheus's
+        // built-in command shadowing (e.g., `/agy:plan`, `/claude:mcp`,
+        // `/codex:diff`, `/opencode:undo`) and forwards `/<cmd> [args]`
+        // verbatim to the active wrapped harness.
+        if let Some((target_harness, native_cmd)) = parse_harness_passthrough_command(cmd) {
+            let active_canonical = adapter_for(&self.harness)
+                .map(|spec| spec.name)
+                .unwrap_or(self.harness.as_str());
+            if target_harness != active_canonical {
+                self.push_system(
+                    "harness passthrough",
+                    format!(
+                        "/{target_harness}:{native_cmd} targets {target_harness}, but active harness is {} · run /swap {target_harness} first",
+                        self.harness
+                    ),
+                    SystemTone::Warning,
+                );
+                return;
+            }
+            let arg_tail = raw
+                .trim_start()
+                .strip_prefix(cmd)
+                .unwrap_or("")
+                .trim_start();
+            let forwarded = if arg_tail.is_empty() {
+                format!("/{native_cmd}")
+            } else {
+                format!("/{native_cmd} {arg_tail}")
+            };
+            if self.is_busy() {
+                self.queued_prompts.push_back(QueuedPrompt {
+                    display: forwarded.clone(),
+                    text: forwarded,
+                    images: Vec::new(),
+                });
+                self.role_toast = None;
+                self.toast_seen = None;
+            } else {
+                self.failover_used_for_turn = false;
+                self.dispatch_prompt(forwarded);
+            }
+            return;
+        }
+
         match cmd {
             "quit" | "exit" | "q" => {
                 // The shutdown path (after the event loop) checkpoints any
@@ -10695,88 +10811,208 @@ impl TuiState {
                 );
             }
             "skills" => {
-                if rest.first().copied() == Some("clear") {
-                    let had = self.pending_skill.take().is_some();
-                    self.role_toast = Some(if had {
-                        "cleared queued skill".into()
-                    } else {
-                        "no skill was queued".into()
-                    });
-                    return;
-                }
-                if rest.first().copied() == Some("use") {
-                    let name = rest[1..].join(" ");
-                    if name.trim().is_empty() {
-                        self.push_system(
-                            "usage: /skills use <name>",
-                            "list names with /skills",
-                            SystemTone::Warning,
-                        );
+                match rest.first().copied() {
+                    Some("clear") => {
+                        let had_pending = self.pending_skill.take().is_some();
+                        let had_pinned = !self.pinned_skills.is_empty();
+                        self.pinned_skills.clear();
+                        self.role_toast = Some(if had_pending || had_pinned {
+                            "cleared queued and pinned skills".into()
+                        } else {
+                            "no skills were queued or pinned".into()
+                        });
                         return;
                     }
-                    let registry = morpheus_runtime::SkillRegistry::discover_for(Some(&self.dir));
-                    match registry.get(name.trim()) {
-                        Some(skill) => {
-                            let label = format!("{} · {}", skill.name, skill.source);
-                            self.pending_skill = Some((skill.name.clone(), skill.prompt_block()));
-                            self.role_toast =
-                                Some(format!("skill queued for next prompt: {label}"));
+                    Some("reload") => {
+                        if let Ok(engine) = self.open_engine() {
+                            self.cached_skills = engine.reload_skills();
+                        } else {
+                            self.cached_skills =
+                                morpheus_runtime::SkillRegistry::discover_for(Some(&self.dir));
                         }
-                        None => self.push_system(
-                            "unknown skill",
-                            format!(
-                                "no skill named {:?}; /skills lists {} discovered skills",
-                                name.trim(),
-                                registry.len()
-                            ),
-                            SystemTone::Error,
-                        ),
+                        self.role_toast = Some(format!(
+                            "reloaded {} skill(s)",
+                            self.cached_skills.len()
+                        ));
+                        return;
                     }
-                    return;
-                }
-                if rest.first().copied() == Some("show") {
-                    let name = rest[1..].join(" ");
-                    let registry = morpheus_runtime::SkillRegistry::discover_for(Some(&self.dir));
-                    match registry.get(name.trim()) {
-                        Some(skill) => {
-                            let body = truncate_chars(skill.body.trim(), 4_000);
-                            self.push_system(
-                                format!("skill · {}", skill.name),
+                    Some("pin") => {
+                        let name = rest[1..].join(" ");
+                        let name = name.trim();
+                        if name.is_empty() {
+                            if self.pinned_skills.is_empty() {
+                                self.push_system(
+                                    "usage: /skills pin <name>",
+                                    "pins one or more skills for the entire session · /skills unpin <name> removes a pin",
+                                    SystemTone::Warning,
+                                );
+                            } else {
+                                self.push_system(
+                                    format!("pinned skills ({})", self.pinned_skills.len()),
+                                    self.pinned_skills.join(", "),
+                                    SystemTone::Accent,
+                                );
+                            }
+                            return;
+                        }
+                        match self.cached_skills.get(name) {
+                            Some(skill) => {
+                                let canonical = skill.name.clone();
+                                if !self
+                                    .pinned_skills
+                                    .iter()
+                                    .any(|p| p.eq_ignore_ascii_case(&canonical))
+                                {
+                                    self.pinned_skills.push(canonical.clone());
+                                }
+                                self.role_toast = Some(format!(
+                                    "pinned skill for session: {canonical} ({} pinned)",
+                                    self.pinned_skills.len()
+                                ));
+                            }
+                            None => self.push_system(
+                                "unknown skill",
                                 format!(
-                                    "source   {}\npath     {}\nsha256   {}\nallowed  {}\n\n{}",
-                                    skill.source,
-                                    skill.path.display(),
-                                    skill.sha256,
-                                    skill.allowed_tools.as_deref().unwrap_or("(none)"),
-                                    body
+                                    "no skill named {:?}; /skills lists {} discovered skills",
+                                    name,
+                                    self.cached_skills.len()
                                 ),
-                                SystemTone::Accent,
-                            );
+                                SystemTone::Error,
+                            ),
                         }
-                        None => self.push_system(
-                            "unknown skill",
-                            format!("no skill named {:?}", name.trim()),
-                            SystemTone::Error,
-                        ),
+                        return;
                     }
+                    Some("unpin") => {
+                        let name = rest[1..].join(" ");
+                        let name = name.trim();
+                        if name.is_empty() {
+                            self.push_system(
+                                "usage: /skills unpin <name>",
+                                "or /skills clear to remove all pinned skills",
+                                SystemTone::Warning,
+                            );
+                            return;
+                        }
+                        let before = self.pinned_skills.len();
+                        self.pinned_skills
+                            .retain(|p| !p.eq_ignore_ascii_case(name));
+                        if self.pinned_skills.len() < before {
+                            self.role_toast = Some(format!(
+                                "unpinned skill: {name} ({} remaining)",
+                                self.pinned_skills.len()
+                            ));
+                        } else {
+                            self.role_toast = Some(format!("skill '{name}' was not pinned"));
+                        }
+                        return;
+                    }
+                    Some("run") => {
+                        let Some(skill_name) = rest.get(1).copied() else {
+                            self.push_system(
+                                "usage: /skills run <name> [KEY=VALUE ...]",
+                                "executes a compiled skill DAG (`skill.dag.json`) in-process",
+                                SystemTone::Warning,
+                            );
+                            return;
+                        };
+                        let mut inputs = BTreeMap::new();
+                        for pair in &rest[2..] {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                inputs.insert(k.trim().to_string(), v.trim().to_string());
+                            }
+                        }
+                        self.run_compiled_skill_dag(skill_name, inputs);
+                        return;
+                    }
+                    Some("use") => {
+                        let name = rest[1..].join(" ");
+                        if name.trim().is_empty() {
+                            self.push_system(
+                                "usage: /skills use <name>",
+                                "list names with /skills",
+                                SystemTone::Warning,
+                            );
+                            return;
+                        }
+                        match self.cached_skills.get(name.trim()) {
+                            Some(skill) => {
+                                let label = format!("{} · {}", skill.name, skill.source);
+                                self.pending_skill =
+                                    Some((skill.name.clone(), skill.prompt_block()));
+                                self.role_toast =
+                                    Some(format!("skill queued for next prompt: {label}"));
+                            }
+                            None => self.push_system(
+                                "unknown skill",
+                                format!(
+                                    "no skill named {:?}; /skills lists {} discovered skills",
+                                    name.trim(),
+                                    self.cached_skills.len()
+                                ),
+                                SystemTone::Error,
+                            ),
+                        }
+                        return;
+                    }
+                    Some("show") => {
+                        let name = rest[1..].join(" ");
+                        match self.cached_skills.get(name.trim()) {
+                            Some(skill) => {
+                                let body = truncate_chars(skill.body.trim(), 4_000);
+                                let pinned_flag = if self
+                                    .pinned_skills
+                                    .iter()
+                                    .any(|p| p.eq_ignore_ascii_case(&skill.name))
+                                {
+                                    "yes"
+                                } else {
+                                    "no"
+                                };
+                                self.push_system(
+                                    format!("skill · {}", skill.name),
+                                    format!(
+                                        "source   {}\npath     {}\nsha256   {}\nallowed  {}\npinned   {}\n\n{}",
+                                        skill.source,
+                                        skill.path.display(),
+                                        skill.sha256,
+                                        skill.allowed_tools.as_deref().unwrap_or("(none)"),
+                                        pinned_flag,
+                                        body
+                                    ),
+                                    SystemTone::Accent,
+                                );
+                            }
+                            None => self.push_system(
+                                "unknown skill",
+                                format!("no skill named {:?}", name.trim()),
+                                SystemTone::Error,
+                            ),
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                if rest.is_empty() {
+                    self.open_skills_modal(None);
                     return;
                 }
                 let query = rest.join(" ").to_lowercase();
-                let skills = discover_installed_skills(&self.dir);
-                let filtered: Vec<&(String, String, String)> = skills
+                let filtered: Vec<&morpheus_runtime::Skill> = self
+                    .cached_skills
+                    .skills()
                     .iter()
-                    .filter(|(name, desc, src)| {
+                    .filter(|skill| {
                         query.is_empty()
-                            || name.to_lowercase().contains(&query)
-                            || desc.to_lowercase().contains(&query)
-                            || src.to_lowercase().contains(&query)
+                            || skill.name.to_lowercase().contains(&query)
+                            || skill.description.to_lowercase().contains(&query)
+                            || skill.source.to_lowercase().contains(&query)
                     })
                     .collect();
                 if filtered.is_empty() {
                     self.push_system(
                         "skills",
                         if query.is_empty() {
-                            "no SKILL.md skills found in ~/.agents/skills, ~/.claude/skills, ~/.pi/agent/skills, or ~/.gemini/".into()
+                            "no SKILL.md skills found in workspace or harness skill roots".into()
                         } else {
                             format!("no skills matched '{query}'")
                         },
@@ -10786,7 +11022,22 @@ impl TuiState {
                     let mut lines: Vec<String> = filtered
                         .iter()
                         .take(30)
-                        .map(|(name, desc, src)| format!("{name:<28} [{src}]  {desc}"))
+                        .map(|skill| {
+                            let pin = if self
+                                .pinned_skills
+                                .iter()
+                                .any(|p| p.eq_ignore_ascii_case(&skill.name))
+                            {
+                                "★ "
+                            } else {
+                                "  "
+                            };
+                            let dag = if skill.is_compiled() { " [dag]" } else { "" };
+                            format!(
+                                "{pin}{:<26} [{}{dag}]  {}",
+                                skill.name, skill.source, skill.description
+                            )
+                        })
                         .collect();
                     if filtered.len() > 30 {
                         lines.push(format!(
@@ -10805,48 +11056,15 @@ impl TuiState {
                 self.handle_mcp(&rest);
             }
             "rules" => {
-                let files = morpheus_runtime::discover_project_instructions(&self.dir);
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let files = morpheus_runtime::discover_all_instructions(
+                    Some(&self.dir),
+                    home.as_deref(),
+                    true,
+                );
                 let trusted = morpheus_runtime::is_workspace_trusted(&self.dir);
-                if files.is_empty() {
-                    self.push_system(
-                        "project rules (0)",
-                        "No AGENTS.md, CLAUDE.md, GEMINI.md, .cursorrules, or .github/copilot-instructions.md found in this workspace.",
-                        SystemTone::Accent,
-                    );
-                } else {
-                    let mut lines: Vec<String> = files
-                        .iter()
-                        .map(|f| {
-                            let short = &f.sha256[..10.min(f.sha256.len())];
-                            let trunc = if f.truncated { " (truncated)" } else { "" };
-                            format!(
-                                "{:<32} [{:<12}]  {:>6} B  sha256:{short}{trunc}",
-                                f.relative_path, f.source, f.bytes
-                            )
-                        })
-                        .collect();
-                    lines.push(String::new());
-                    if trusted {
-                        lines.push(
-                            "active: injected into the built-in `morpheus` system prompt (skipped under /freehand)."
-                                .into(),
-                        );
-                    } else {
-                        lines.push(
-                            "workspace is untrusted: rules are listed only and NOT injected until you run `morpheus trust`."
-                                .into(),
-                        );
-                    }
-                    self.push_system(
-                        format!("project rules ({})", files.len()),
-                        lines.join("\n"),
-                        if trusted {
-                            SystemTone::Success
-                        } else {
-                            SystemTone::Warning
-                        },
-                    );
-                }
+                let (title, body, tone) = format_rules_report(&files, trusted);
+                self.push_system(title, body, tone);
             }
             "diff" => {
                 self.handle_diff(&rest);
@@ -11132,10 +11350,24 @@ impl TuiState {
                 self.role_toast = Some(format!("tab renamed: {prev} -> {}", self.tab));
             }
             "compact" => {
-                let focus = rest.join(" ");
-                let Some((compacted, turns, before_chars)) =
-                    build_compacted_context(&self.entries, &self.harness, &focus)
-                else {
+                let raw_arg = rest.join(" ");
+                let (focus, continue_prompt) = parse_compact_command(&raw_arg);
+                let engine = self.open_engine().ok();
+                let (verified_marks, active_handles) =
+                    collect_compaction_artifacts(engine.as_ref(), &self.entries);
+                let provider_pair = engine
+                    .as_ref()
+                    .and_then(|e| self.resolve_compaction_provider(e));
+                let Some(res) = build_compacted_context_with_provider(
+                    &self.entries,
+                    &self.harness,
+                    &focus,
+                    &verified_marks,
+                    &active_handles,
+                    provider_pair
+                        .as_ref()
+                        .map(|(p, model)| (p.as_ref(), model.as_str())),
+                ) else {
                     self.push_system(
                         "compact",
                         "no conversation turns to compact yet",
@@ -11143,21 +11375,76 @@ impl TuiState {
                     );
                     return;
                 };
-                let after_chars = compacted.len();
-                self.resumed_context = Some(compacted);
+                let after_chars = res.compacted.len();
+                let mode_label = if res.output.used_llm {
+                    "LLM structured checkpoint"
+                } else {
+                    "deterministic structured checkpoint"
+                };
+                let mut artifact_parts = Vec::new();
+                if res.verified_marks_count > 0 {
+                    artifact_parts.push(format!("{} mark(s)", res.verified_marks_count));
+                }
+                if !res.output.preserved_handles.is_empty() {
+                    artifact_parts.push(format!(
+                        "{} receipt handle(s)",
+                        res.output.preserved_handles.len()
+                    ));
+                }
+                let preserved_note = if artifact_parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · preserved {}", artifact_parts.join(" & "))
+                };
+                self.resumed_context = Some(res.compacted);
                 self.reset_cli_session();
                 self.reset_warm_acp();
                 self.prewarm_acp();
+                let next_hint = if continue_prompt.is_some() {
+                    "Continuing immediately with your next instruction on the compacted checkpoint."
+                } else {
+                    "Your next message will carry the compacted checkpoint forward."
+                };
                 self.push_system(
                     "context compacted",
                     format!(
-                        "{turns} turns compacted ({before_chars} -> {after_chars} chars) · warm session reset.\nYour next message will carry the compacted summary forward."
+                        "{} turns compacted ({mode_label} · ~{} -> ~{} tok · {} -> {} chars{preserved_note}) · warm session reset.\n{next_hint}",
+                        res.turns,
+                        res.output.estimated_tokens_before,
+                        res.output.estimated_tokens_after,
+                        res.before_chars,
+                        after_chars,
                     ),
                     SystemTone::Success,
                 );
+                if let Some(next_instruction) = continue_prompt {
+                    if self.is_busy() {
+                        self.queued_prompts.push_back(QueuedPrompt {
+                            display: next_instruction.clone(),
+                            text: next_instruction,
+                            images: Vec::new(),
+                        });
+                    } else {
+                        self.failover_used_for_turn = false;
+                        self.dispatch_prompt(next_instruction);
+                    }
+                }
             }
             "reload" => {
                 let custom_count = reload_custom_harnesses(Some(&self.dir));
+                if let Ok(engine) = self.open_engine() {
+                    self.cached_skills = engine.reload_skills();
+                } else {
+                    self.cached_skills =
+                        morpheus_runtime::SkillRegistry::discover_for(Some(&self.dir));
+                }
+                self.cached_mcp_servers = self
+                    .mcp_registry()
+                    .servers()
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                self.cached_themes = available_themes(&self.dir);
                 if let Ok(palette) = TuiPalette::resolve(&self.dir, Some(&self.palette.name)) {
                     self.palette = palette;
                     self.agents_pane.invalidate_render_caches();
@@ -11170,9 +11457,15 @@ impl TuiState {
                 self.refresh_harness_commands();
                 self.refresh_meta();
                 self.role_toast = Some(if custom_count > 0 {
-                    format!("reloaded profiles, theme, model catalog & {custom_count} custom harness(es)")
+                    format!(
+                        "reloaded profiles, {} skill(s), theme, model catalog & {custom_count} custom harness(es)",
+                        self.cached_skills.len()
+                    )
                 } else {
-                    "reloaded profiles, theme, and model catalog".into()
+                    format!(
+                        "reloaded profiles, {} skill(s), theme, and model catalog",
+                        self.cached_skills.len()
+                    )
                 });
             }
             "auth" => match rest.first().copied() {
@@ -12235,6 +12528,48 @@ impl TuiState {
                             self.push_system("command", error.to_string(), SystemTone::Error)
                         }
                     }
+                } else if let Some(skill) = self
+                    .cached_skills
+                    .get(other)
+                    .filter(|s| !s.disable_slash_command)
+                    .cloned()
+                {
+                    let args = raw
+                        .trim_start()
+                        .strip_prefix(other)
+                        .unwrap_or("")
+                        .trim_start();
+                    // A pure compiled DAG skill with no markdown body executes
+                    // its DAG directly in-process.
+                    if skill.is_compiled() && skill.body.trim().is_empty() {
+                        let mut inputs = BTreeMap::new();
+                        for token in args.split_whitespace() {
+                            if let Some((k, v)) = token.split_once('=') {
+                                inputs.insert(k.trim().to_string(), v.trim().to_string());
+                            }
+                        }
+                        self.run_compiled_skill_dag(&skill.name, inputs);
+                    } else {
+                        let display = if args.is_empty() {
+                            format!("/{}", skill.name)
+                        } else {
+                            format!("/{} {args}", skill.name)
+                        };
+                        let (block, prompt_body) = build_skill_slash_invocation(&skill, args);
+                        self.pending_skill = Some((skill.name.clone(), block));
+                        if self.is_busy() {
+                            self.queued_prompts.push_back(QueuedPrompt {
+                                display,
+                                text: prompt_body,
+                                images: Vec::new(),
+                            });
+                            self.role_toast = None;
+                            self.toast_seen = None;
+                        } else {
+                            self.failover_used_for_turn = false;
+                            self.dispatch_prompt_with_images(display, prompt_body, Vec::new());
+                        }
+                    }
                 } else if self.harness_commands.iter().any(|(name, _)| name == other) {
                     let passthrough = format!("/{raw}");
                     if self.is_busy() {
@@ -12258,6 +12593,184 @@ impl TuiState {
                 }
             }
         }
+    }
+
+    fn skill_modal_items(&self) -> Vec<SkillModalItem> {
+        self.cached_skills
+            .skills()
+            .iter()
+            .map(|skill| SkillModalItem {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                source: skill.source.clone(),
+                path: skill.path.clone(),
+                sha256: skill.sha256.clone(),
+                allowed_tools: skill.allowed_tools.clone(),
+                argument_hint: skill.argument_hint.clone(),
+                disable_slash_command: skill.disable_slash_command,
+                is_compiled: skill.is_compiled(),
+                dag_node_count: skill.compiled.as_ref().map(|d| d.nodes.len()).unwrap_or(0),
+                bundled_files: skill.bundled_files.clone(),
+                body_excerpt: skills_ui::truncate_preview_body(
+                    &skill.body,
+                    DEFAULT_PREVIEW_BODY_BYTES,
+                ),
+            })
+            .collect()
+    }
+
+    fn resolve_compaction_provider(
+        &self,
+        engine: &MorpheusEngine,
+    ) -> Option<(Box<dyn Provider>, String)> {
+        if self.dry_run || cfg!(test) {
+            return None;
+        }
+        let profile = engine.profile(&self.role).ok()?;
+        let (provider_name, model_name, base_url_override, api_key_env_override): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = if is_builtin_harness(&self.harness) {
+            let prov = self
+                .provider
+                .clone()
+                .unwrap_or_else(|| profile.provider.clone());
+            let model = if self.model.trim().is_empty() {
+                profile.model.clone()
+            } else {
+                self.model.clone()
+            };
+            (
+                prov,
+                model,
+                self.base_url.clone(),
+                self.api_key_env.clone(),
+            )
+        } else if let Some(prov) = self.provider.as_deref() {
+            (
+                prov.to_string(),
+                if self.model.trim().is_empty() {
+                    profile.model.clone()
+                } else {
+                    self.model.clone()
+                },
+                self.base_url.clone(),
+                self.api_key_env.clone(),
+            )
+        } else {
+            let detected = detect_default_builtin_provider();
+            if !detected.has_detected_backend {
+                return None;
+            }
+            (
+                detected.provider,
+                detected.model,
+                None,
+                detected.api_key_env,
+            )
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let trusted_workspace =
+            morpheus_runtime::is_workspace_trusted(engine.workspace()).then_some(engine.workspace());
+        let cfg = resolve_worker_provider_config(
+            profile,
+            &provider_name,
+            &model_name,
+            base_url_override.as_deref(),
+            api_key_env_override.as_deref(),
+            trusted_workspace,
+            home.as_deref(),
+        )
+        .ok()?;
+        if !cfg.key_optional
+            && !std::env::var(&cfg.api_key_env).is_ok_and(|v| !v.trim().is_empty())
+        {
+            return None;
+        }
+        let provider = provider_for(&cfg).ok()?;
+        Some((provider, model_name))
+    }
+
+    fn open_skills_modal(&mut self, initial_query: Option<&str>) {
+        let items = self.skill_modal_items();
+        let pinned: std::collections::BTreeSet<String> =
+            self.pinned_skills.iter().cloned().collect();
+        let mut modal = SkillsModalState::new(items, pinned);
+        if let Some(q) = initial_query.map(str::trim).filter(|q| !q.is_empty()) {
+            modal.set_query(q);
+        }
+        self.skills_modal = Some(modal);
+    }
+
+    fn run_compiled_skill_dag(&mut self, skill_name: &str, inputs: BTreeMap<String, String>) {
+        let Some(skill) = self.cached_skills.get(skill_name).cloned() else {
+            self.push_system(
+                "unknown skill",
+                format!(
+                    "no skill named {skill_name:?}; /skills lists {} discovered skills",
+                    self.cached_skills.len()
+                ),
+                SystemTone::Error,
+            );
+            return;
+        };
+        let (Some(dag), Some(dag_hash)) = (skill.compiled, skill.dag_sha256) else {
+            self.push_system(
+                "skills run",
+                format!(
+                    "skill {:?} has no compiled skill.dag.json · invoke it directly with /{}",
+                    skill.name, skill.name
+                ),
+                SystemTone::Warning,
+            );
+            return;
+        };
+        let dir = self.dir.clone();
+        let title = format!("skills run · {}", skill.name);
+        self.spawn_task("skills", title, move || {
+            let mut runner = morpheus_runtime::LocalSkillRunner::deterministic_only(&dir);
+            let outcome = morpheus_runtime::execute_compiled_skill(
+                &dag,
+                &dag_hash,
+                &inputs,
+                &mut runner,
+                0,
+            );
+            let mut lines = vec![format!(
+                "skill {} · {} · exec:{} verify:{} llm:{} omitted_llm:{} · {}ms",
+                outcome.skill_name,
+                if outcome.succeeded() { "ok" } else { "stopped" },
+                outcome.exec_calls,
+                outcome.verify_calls,
+                outcome.llm_calls,
+                outcome.omitted_llm_calls,
+                outcome.total_duration_ms,
+            )];
+            for node in &outcome.nodes {
+                let detail = if node.skipped {
+                    format!(
+                        "skipped ({})",
+                        node.omission_reason.as_deref().unwrap_or("guard_false")
+                    )
+                } else if let Some(code) = node.exit_code {
+                    format!("{} (exit {})", node.status, code)
+                } else {
+                    node.status.clone()
+                };
+                lines.push(format!("  - {} [{}]: {}", node.id, node.kind, detail));
+            }
+            if let Some(reason) = &outcome.stopped {
+                lines.push(format!("stopped: {reason}"));
+            }
+            let tone = if outcome.succeeded() {
+                SystemTone::Success
+            } else {
+                SystemTone::Error
+            };
+            (lines.join("\n"), tone)
+        });
     }
 
     fn run_shell_passthrough(&mut self, cmd: &str) {
@@ -14500,6 +15013,7 @@ impl TuiState {
                 expanded,
             });
         }
+        let mut active_skills: Vec<String> = Vec::new();
         let mut effective_prompt = String::new();
         if internal {
             // Internal turns carry their own instructions and must not consume
@@ -14512,7 +15026,29 @@ impl TuiState {
             if let Some(ctx) = handoff.as_ref() {
                 self.pending_handoff = Some(ctx.clone());
             }
-            if let Some((_, block)) = skill.as_ref() {
+            for pinned_name in &self.pinned_skills {
+                if !active_skills
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(pinned_name))
+                {
+                    active_skills.push(pinned_name.clone());
+                }
+                let already_queued = skill
+                    .as_ref()
+                    .is_some_and(|(n, _)| n.eq_ignore_ascii_case(pinned_name));
+                if !already_queued {
+                    if let Some(pinned_skill) = self.cached_skills.get(pinned_name) {
+                        effective_prompt.push_str(&pinned_skill.prompt_block());
+                    }
+                }
+            }
+            if let Some((skill_name, block)) = skill.as_ref() {
+                if !active_skills
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(skill_name))
+                {
+                    active_skills.push(skill_name.clone());
+                }
                 effective_prompt.push_str(block);
             }
             if let Some(ctx) = handoff.as_ref() {
@@ -14662,6 +15198,7 @@ impl TuiState {
                 dispatch_config,
                 &effective_prompt,
                 builtin_history,
+                active_skills,
                 &images,
                 warm_acp,
                 warm_codex,
@@ -14807,6 +15344,7 @@ fn execute_worker(
     dispatch: DispatchConfig,
     prompt: &str,
     builtin_history: Vec<Message>,
+    active_skills: Vec<String>,
     images: &[AttachedImage],
     warm_acp: Arc<Mutex<Option<WarmAcp>>>,
     warm_codex: Arc<Mutex<Option<WarmCodex>>>,
@@ -14905,6 +15443,7 @@ fn execute_worker(
             preview_ctx.remaining_fuel = grant.max_fuel;
             let preview_req = BuiltinLoopRequest::new(&profile, preview_ctx.clone(), grant, prompt)
                 .with_history(builtin_history.clone())
+                .with_active_skills(active_skills.clone())
                 .with_images(image_parts.clone())
                 .with_dispatch(Some(dispatch.clone()));
             match preview_builtin_turn(&engine, preview_req) {
@@ -14959,6 +15498,8 @@ fn execute_worker(
         }
         let req = BuiltinLoopRequest::new(&profile, ctx.clone(), grant, prompt)
             .with_history(builtin_history)
+            .with_active_skills(active_skills)
+            .with_context_window(morpheus_runtime::compaction::infer_context_window(&ctx.model))
             .with_images(image_parts)
             .with_dispatch(Some(dispatch))
             .with_cancel(cancel_flag)
@@ -16197,6 +16738,13 @@ fn handle_paste_event(state: &mut TuiState, text: String) {
         picker.insert_str(text.trim());
     } else if let Some(picker) = state.resume_picker.as_mut() {
         picker.insert_str(text.trim());
+    } else if let Some(modal) = state.skills_modal.as_mut() {
+        let cleaned = text.trim();
+        if !cleaned.is_empty() {
+            let mut next = modal.query.clone();
+            next.push_str(cleaned);
+            modal.set_query(next);
+        }
     } else if state.team_modal.is_some()
         || state.tree_modal.is_some()
         || state.settings_modal.is_some()
@@ -16487,6 +17035,10 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                 return false;
             }
 
+            if state.skills_modal.is_some() {
+                return false;
+            }
+
             if state.settings_modal.is_some() {
                 if let Some(modal_rect) = state.hit_map.modal_rect {
                     if !rect_contains(modal_rect, col, row) {
@@ -16720,6 +17272,16 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
         } else if rows_len > 0 && modal.selected + 1 < rows_len {
             modal.selected += 1;
         }
+        return true;
+    }
+
+    if let Some(modal) = state.skills_modal.as_mut() {
+        let code = if delta_up {
+            KeyCode::Up
+        } else {
+            KeyCode::Down
+        };
+        let _ = modal.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
         return true;
     }
 
@@ -17587,6 +18149,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         }
         return;
     }
+    if state.skills_modal.is_some() {
+        handle_skills_modal_key(state, key);
+        return;
+    }
     if state.settings_modal.is_some() {
         handle_settings_key(state, key);
         return;
@@ -17816,13 +18382,16 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 state.insert_char('\n');
             } else if let Some(cmd) = state.selected_slash_command() {
                 // Enter accepts the highlighted palette row. If the typed
-                // input is the command itself (or already carries arguments),
-                // fall through to the normal submit path so `/model opus`,
-                // `/resume query`, and `/profile name` work.
+                // input is the command itself, already carries arguments
+                // (without explicit arrow navigation into argument completions),
+                // or starts with the selected command plus whitespace, fall
+                // through to the normal submit path so `/model opus`,
+                // `/resume query`, `/skills query`, and `/profile name` work.
                 let typed = state.input.trim_end();
                 let carries_arguments = typed
                     .strip_prefix(cmd.as_str())
-                    .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+                    || (state.input.contains(' ') && state.slash_selection == 0);
                 if typed == cmd || carries_arguments {
                     state.submit();
                 } else {
@@ -17877,12 +18446,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     frame.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
 
     let show_orchestrator_strip = state.role == "orchestrator";
-    let slash_matches = matching_slash_commands(
-        &state.input,
-        &state.harness,
-        &state.harness_commands,
-        &state.custom_commands,
-    );
+    let slash_matches = state.slash_matches();
     let slash_height = if !slash_matches.is_empty() {
         (slash_matches.len().min(10) as u16) + 1
     } else if !state.queued_prompts.is_empty()
@@ -18010,6 +18574,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         || state.resume_picker.is_some()
         || state.tree_modal.is_some()
         || state.settings_modal.is_some()
+        || state.skills_modal.is_some()
         || state.voice_overlay.is_some()
         || state.stash_modal.is_some()
         || state.gitview_modal.is_some()
@@ -18102,6 +18667,8 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         draw_stash_modal(frame, area, stash, &p);
     } else if let Some(gitview) = &state.gitview_modal {
         draw_gitview_modal(frame, area, gitview, &p);
+    } else if let Some(skills_modal) = &state.skills_modal {
+        render_skills_modal(frame, area, skills_modal, &p);
     } else if let Some(settings) = &state.settings_modal {
         let mut hit = UiHitMap::default();
         draw_settings_modal(frame, area, settings, state, &p, &mut hit);
@@ -21300,6 +21867,14 @@ fn draw_slash_hints(
     p: &TuiPalette,
 ) {
     frame.render_widget(Clear, area);
+    let cmd_col = matches
+        .iter()
+        .skip(start)
+        .take(10)
+        .map(|m| str_display_width(&m.cmd))
+        .max()
+        .unwrap_or(14)
+        .clamp(14, 34);
     let mut lines = Vec::new();
     for (offset, m) in matches.iter().skip(start).take(10).enumerate() {
         let is_selected = start + offset == selected;
@@ -21308,6 +21883,7 @@ fn draw_slash_hints(
         } else {
             p.surface_alt
         };
+        let padded_cmd = format!("{:<width$}", m.cmd, width = cmd_col);
         let mut spans = vec![
             Span::styled(
                 if is_selected { " ▸ " } else { "   " },
@@ -21317,7 +21893,7 @@ fn draw_slash_hints(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{:<14}", m.cmd),
+                padded_cmd.clone(),
                 Style::default()
                     .fg(if m.harness.is_some() {
                         p.accent_alt
@@ -21346,7 +21922,7 @@ fn draw_slash_hints(
         // Fill the rest of the row so the selected background spans the full
         // palette width instead of stopping at the description.
         let used = 3
-            + str_display_width(&format!("{:<14}", m.cmd)) as u16
+            + str_display_width(&padded_cmd) as u16
             + m.harness
                 .as_ref()
                 .map(|h| str_display_width(&format!("[{h}] ")) as u16)
@@ -21574,6 +22150,10 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         Cow::Borrowed(
             " Type to fuzzy-find · ←/→ cursor · Tab filter · ↑/↓ select · Enter apply · Ctrl+C/Esc close",
         )
+    } else if state.skills_modal.is_some() {
+        Cow::Borrowed(
+            " Type to filter · ↑/↓ select · Space/p pin · Enter use once · r run DAG · Ctrl+R reload · Esc close",
+        )
     } else if state.settings_modal.is_some() {
         Cow::Borrowed(" ↑/↓ select · Enter/Space/←/→ change · Ctrl+C/Esc close")
     } else if state.tree_modal.is_some() {
@@ -21598,8 +22178,22 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
             " Ctrl+G edit team · Enter orchestrate · Tab role · Ctrl+P models · /auth · Ctrl+C quit",
         )
     } else if let Some((name, _)) = state.pending_skill.as_ref() {
+        if state.pinned_skills.is_empty() {
+            Cow::Owned(format!(
+                " skill {name} queued for the next prompt · /skills clear · Enter send · Ctrl+P models"
+            ))
+        } else {
+            Cow::Owned(format!(
+                " skill {name} queued · {} pinned ({}) · /skills clear · Enter send",
+                state.pinned_skills.len(),
+                state.pinned_skills.join(", ")
+            ))
+        }
+    } else if !state.pinned_skills.is_empty() {
         Cow::Owned(format!(
-            " skill {name} queued for the next prompt · /skills clear · Enter send · Ctrl+P models"
+            " pinned skills ({}): {} · /skills unpin <name> · Enter send · Ctrl+P models",
+            state.pinned_skills.len(),
+            state.pinned_skills.join(", ")
         ))
     } else if state.resumed_meta.is_some() {
         Cow::Borrowed(
@@ -21751,15 +22345,167 @@ fn slash_window_start(len: usize, selected: usize, visible: usize) -> usize {
         .min(len - visible)
 }
 
+#[derive(Default)]
+struct SlashCompleteCtx<'a> {
+    skills: &'a [morpheus_runtime::Skill],
+    pinned_skills: &'a [String],
+    models: &'a [String],
+    mcp_servers: &'a [String],
+    themes: &'a [String],
+}
+
+fn parse_harness_passthrough_command(cmd: &str) -> Option<(&'static str, &str)> {
+    let (prefix, native) = cmd.split_once(':')?;
+    if native.is_empty() || native.contains(':') {
+        return None;
+    }
+    let spec = adapter_for(prefix).ok()?;
+    if is_builtin_harness(spec.name) {
+        return None;
+    }
+    Some((spec.name, native))
+}
+
+fn native_harness_commands(harness: &str) -> &'static [(&'static str, &'static str)] {
+    match harness {
+        "agy" => &[
+            ("goal", "Run until the specified goal is completely finished"),
+            ("plan", "Step-by-step planning before execution"),
+            ("grill-me", "Align on a plan through interactive Q&A"),
+            ("teamwork", "Coordinate a team of autonomous agents"),
+            ("learn", "Persist a lesson or behavior for future tasks"),
+            ("boost", "Deep thinking and rigorous verification mode"),
+            ("schedule", "Run an instruction on a timer or recurring schedule"),
+            ("browser", "Web browsing and web app interaction"),
+            ("compact", "Compact AGY native conversation context"),
+        ],
+        "claude" => &[
+            ("mcp", "Manage Claude Code MCP servers"),
+            ("agents", "Manage custom Claude Code subagents"),
+            ("review", "Request a code review"),
+            ("cost", "Show Claude Code token usage and cost"),
+            ("doctor", "Check Claude Code installation health"),
+            ("permissions", "Inspect or update tool permissions"),
+            ("memory", "Edit CLAUDE.md memory files"),
+            ("init", "Initialize CLAUDE.md in workspace"),
+            ("compact", "Compact Claude Code conversation context"),
+        ],
+        "codex" => &[
+            ("review", "Run Codex code review against repository"),
+            ("diff", "Show git diff in Codex"),
+            ("approvals", "Inspect Codex approval policy"),
+            ("mcp", "Inspect Codex MCP servers"),
+            ("compact", "Compact Codex conversation context"),
+        ],
+        "opencode" => &[
+            ("agents", "Switch or list OpenCode agents"),
+            ("mcp", "Manage OpenCode MCP servers"),
+            ("connect", "Connect an OpenCode provider"),
+            ("undo", "Undo last OpenCode edit"),
+            ("redo", "Redo last OpenCode edit"),
+            ("share", "Share current OpenCode session"),
+            ("compact", "Compact OpenCode session context"),
+        ],
+        "pi" => &[
+            ("mcp", "Manage Pi MCP servers"),
+            ("extensions", "List Pi extensions"),
+            ("share", "Share Pi session"),
+        ],
+        _ => &[],
+    }
+}
+
+fn build_skill_slash_invocation(skill: &morpheus_runtime::Skill, args: &str) -> (String, String) {
+    let trimmed_args = args.trim();
+    if skill.body.contains("$ARGUMENTS") {
+        let mut expanded = skill.clone();
+        expanded.body = skill.body.replace("$ARGUMENTS", trimmed_args);
+        let prompt = if trimmed_args.is_empty() {
+            format!("Follow skill `{}`.", skill.name)
+        } else {
+            trimmed_args.to_string()
+        };
+        (expanded.prompt_block(), prompt)
+    } else {
+        let prompt = if trimmed_args.is_empty() {
+            format!("Follow skill `{}`.", skill.name)
+        } else {
+            trimmed_args.to_string()
+        };
+        (skill.prompt_block(), prompt)
+    }
+}
+
+#[cfg(test)]
 fn matching_slash_commands(
     input: &str,
     harness: &str,
     harness_commands: &[(String, String)],
     custom_commands: &[morpheus_runtime::CustomCommand],
 ) -> Vec<SlashMatch> {
-    if !input.starts_with('/') || input.contains(' ') || input[1..].contains('/') {
+    matching_slash_commands_with_ctx(
+        input,
+        harness,
+        harness_commands,
+        custom_commands,
+        &SlashCompleteCtx::default(),
+    )
+}
+
+fn matching_slash_commands_with_ctx(
+    input: &str,
+    harness: &str,
+    harness_commands: &[(String, String)],
+    custom_commands: &[morpheus_runtime::CustomCommand],
+    ctx: &SlashCompleteCtx<'_>,
+) -> Vec<SlashMatch> {
+    if !input.starts_with('/') {
         return Vec::new();
     }
+    if let Some((head, rest_raw)) = input.split_once(' ') {
+        if head[1..].contains('/') {
+            return Vec::new();
+        }
+        return matching_slash_arguments(head, rest_raw, ctx);
+    }
+    if input[1..].contains('/') {
+        return Vec::new();
+    }
+
+    // Explicit `/<harness>:<cmd>` passthrough completion (including commands
+    // normally shadowed by Morpheus such as `/agy:plan`, `/claude:mcp`,
+    // `/codex:diff`, `/opencode:undo`).
+    if let Some((prefix_raw, cmd_prefix)) = input[1..].split_once(':') {
+        if let Ok(spec) = adapter_for(prefix_raw) {
+            if !is_builtin_harness(spec.name) {
+                let mut out = Vec::new();
+                for (name, desc) in native_harness_commands(spec.name) {
+                    if name.starts_with(cmd_prefix) {
+                        out.push(SlashMatch {
+                            cmd: format!("/{}:{name}", spec.name),
+                            desc: format!("{desc} (native {} passthrough)", spec.name),
+                            harness: Some(spec.name.to_string()),
+                        });
+                    }
+                }
+                if spec.name == harness {
+                    for (name, desc) in harness_commands {
+                        let cmd = format!("/{}:{name}", spec.name);
+                        if name.starts_with(cmd_prefix) && !out.iter().any(|m| m.cmd == cmd) {
+                            out.push(SlashMatch {
+                                cmd,
+                                desc: desc.clone(),
+                                harness: Some(spec.name.to_string()),
+                            });
+                        }
+                    }
+                }
+                return out;
+            }
+        }
+        return Vec::new();
+    }
+
     let mut out: Vec<SlashMatch> = SLASH_COMMANDS
         .iter()
         .filter(|(cmd, _)| cmd.starts_with(input))
@@ -21780,6 +22526,47 @@ fn matching_slash_commands(
             harness: Some("morpheus".to_string()),
         });
     }
+    for skill in ctx.skills {
+        if skill.disable_slash_command {
+            continue;
+        }
+        let cmd = format!("/{}", skill.name);
+        if is_morpheus_command(&cmd)
+            || !cmd.starts_with(input)
+            || out.iter().any(|existing| existing.cmd == cmd)
+        {
+            continue;
+        }
+        let badge = if skill.is_compiled() { "dag" } else { "skill" };
+        let pinned_prefix = if ctx
+            .pinned_skills
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&skill.name))
+        {
+            "★ "
+        } else {
+            ""
+        };
+        let base_desc = if skill.description.trim().is_empty() {
+            format!("invoke skill ({})", skill.source)
+        } else {
+            skill.description.trim().to_string()
+        };
+        let desc = match skill
+            .argument_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            Some(hint) => format!("{pinned_prefix}{hint}  {base_desc}"),
+            None => format!("{pinned_prefix}{base_desc}"),
+        };
+        out.push(SlashMatch {
+            cmd,
+            desc,
+            harness: Some(badge.to_string()),
+        });
+    }
     for (name, desc) in harness_commands {
         let cmd = format!("/{name}");
         if is_morpheus_command(&cmd)
@@ -21794,7 +22581,248 @@ fn matching_slash_commands(
             harness: Some(harness.to_string()),
         });
     }
+    // When on a wrapped external harness, surface escaped `/<harness>:<cmd>`
+    // entries for shadowed commands when the input prefix matches `/<harness>`.
+    if !is_builtin_harness(harness) && input.len() > 1 {
+        let escaped_prefix = format!("/{harness}:");
+        if escaped_prefix.starts_with(input) {
+            for (name, desc) in native_harness_commands(harness) {
+                if is_morpheus_command(&format!("/{name}")) {
+                    let cmd = format!("/{harness}:{name}");
+                    if !out.iter().any(|existing| existing.cmd == cmd) {
+                        out.push(SlashMatch {
+                            cmd,
+                            desc: format!("{desc} (native {harness} passthrough)"),
+                            harness: Some(harness.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
     out
+}
+
+fn matching_slash_arguments(
+    head: &str,
+    rest_raw: &str,
+    ctx: &SlashCompleteCtx<'_>,
+) -> Vec<SlashMatch> {
+    const BUILTIN_THEMES: &[&str] = &[
+        "morpheus",
+        "tokyo-night",
+        "catppuccin-mocha",
+        "gruvbox",
+        "nord",
+        "transparent",
+    ];
+    let rest_trimmed = rest_raw.trim_start();
+    match head {
+        "/skills" => {
+            if let Some((sub, tail)) = rest_trimmed.split_once(' ') {
+                let needle = tail.trim().to_ascii_lowercase();
+                if matches!(sub, "use" | "show" | "pin" | "unpin" | "run") {
+                    return ctx
+                        .skills
+                        .iter()
+                        .filter(|s| {
+                            if sub == "run" && !s.is_compiled() {
+                                return false;
+                            }
+                            if sub == "unpin"
+                                && !ctx
+                                    .pinned_skills
+                                    .iter()
+                                    .any(|p| p.eq_ignore_ascii_case(&s.name))
+                            {
+                                return false;
+                            }
+                            needle.is_empty() || s.name.to_ascii_lowercase().contains(&needle)
+                        })
+                        .take(20)
+                        .map(|s| SlashMatch {
+                            cmd: format!("/skills {sub} {}", s.name),
+                            desc: if s.description.is_empty() {
+                                format!("[{}]", s.source)
+                            } else {
+                                s.description.clone()
+                            },
+                            harness: Some(if s.is_compiled() {
+                                "dag".into()
+                            } else {
+                                "skill".into()
+                            }),
+                        })
+                        .collect();
+                }
+                return Vec::new();
+            }
+            let needle = rest_trimmed.to_ascii_lowercase();
+            [
+                ("use", "queue a skill for the next prompt"),
+                ("show", "inspect a skill's metadata and instructions"),
+                ("pin", "pin a skill for the entire session"),
+                ("unpin", "remove a pinned skill"),
+                ("run", "execute a compiled DAG skill in-process"),
+                ("reload", "reload discovered skills from disk"),
+                ("clear", "clear queued and pinned skills"),
+            ]
+            .into_iter()
+            .filter(|(sub, _)| needle.is_empty() || sub.starts_with(&needle))
+            .map(|(sub, desc)| SlashMatch {
+                cmd: format!("/skills {sub}"),
+                desc: desc.to_string(),
+                harness: None,
+            })
+            .collect()
+        }
+        "/model" => {
+            if rest_trimmed.contains(' ') {
+                return Vec::new();
+            }
+            let needle = rest_trimmed.to_ascii_lowercase();
+            ctx.models
+                .iter()
+                .filter(|m| needle.is_empty() || m.to_ascii_lowercase().contains(&needle))
+                .take(20)
+                .map(|m| SlashMatch {
+                    cmd: format!("/model {m}"),
+                    desc: "switch active model".to_string(),
+                    harness: None,
+                })
+                .collect()
+        }
+        "/swap" | "/harness" => {
+            if rest_trimmed.contains(' ') {
+                return Vec::new();
+            }
+            let needle = rest_trimmed.to_ascii_lowercase();
+            all_harness_specs()
+                .into_iter()
+                .filter(|spec| {
+                    spec.name != "hashmal-py"
+                        && (needle.is_empty() || spec.name.starts_with(&needle))
+                })
+                .map(|spec| SlashMatch {
+                    cmd: format!("{head} {}", spec.name),
+                    desc: theme::harness_display(spec.name).to_string(),
+                    harness: None,
+                })
+                .collect()
+        }
+        "/mcp" => {
+            if let Some((sub, tail)) = rest_trimmed.split_once(' ') {
+                let needle = tail.trim().to_ascii_lowercase();
+                if matches!(
+                    sub,
+                    "show" | "tools" | "probe" | "call" | "remove" | "import" | "enable" | "disable"
+                ) && !tail.trim().contains(' ')
+                {
+                    return ctx
+                        .mcp_servers
+                        .iter()
+                        .filter(|s| needle.is_empty() || s.to_ascii_lowercase().contains(&needle))
+                        .take(20)
+                        .map(|s| SlashMatch {
+                            cmd: format!("/mcp {sub} {s}"),
+                            desc: "MCP server".to_string(),
+                            harness: None,
+                        })
+                        .collect();
+                }
+                return Vec::new();
+            }
+            let needle = rest_trimmed.to_ascii_lowercase();
+            let mut out: Vec<SlashMatch> = [
+                ("list", "list discovered MCP servers"),
+                ("show", "inspect an MCP server"),
+                ("tools", "probe live MCP tools"),
+                ("call", "invoke an MCP tool"),
+                ("add", "add a new MCP server"),
+                ("import", "import a foreign MCP server"),
+                ("enable", "enable an MCP server"),
+                ("disable", "disable an MCP server"),
+                ("remove", "remove an MCP server"),
+                ("reload", "reload MCP sessions and tool cache"),
+            ]
+            .into_iter()
+            .filter(|(sub, _)| needle.is_empty() || sub.starts_with(&needle))
+            .map(|(sub, desc)| SlashMatch {
+                cmd: format!("/mcp {sub}"),
+                desc: desc.to_string(),
+                harness: None,
+            })
+            .collect();
+            for server in ctx.mcp_servers {
+                if needle.is_empty() || server.to_ascii_lowercase().contains(&needle) {
+                    out.push(SlashMatch {
+                        cmd: format!("/mcp show {server}"),
+                        desc: format!("inspect MCP server `{server}`"),
+                        harness: Some("mcp".to_string()),
+                    });
+                }
+            }
+            out
+        }
+        "/theme" => {
+            if rest_trimmed.contains(' ') {
+                return Vec::new();
+            }
+            let needle = rest_trimmed.to_ascii_lowercase();
+            let candidates: Vec<&str> = if ctx.themes.is_empty() {
+                BUILTIN_THEMES.to_vec()
+            } else {
+                ctx.themes.iter().map(String::as_str).collect()
+            };
+            candidates
+                .into_iter()
+                .filter(|t| needle.is_empty() || t.to_ascii_lowercase().starts_with(&needle))
+                .map(|t| SlashMatch {
+                    cmd: format!("/theme {t}"),
+                    desc: "switch color palette".to_string(),
+                    harness: None,
+                })
+                .collect()
+        }
+        _ => {
+            // Show argument-hint when typing `/<skill-name> ` (with no args yet).
+            if rest_trimmed.is_empty() && !is_morpheus_command(head) {
+                if let Some(skill_name) = head.strip_prefix('/') {
+                    if let Some(skill) = ctx.skills.iter().find(|s| {
+                        !s.disable_slash_command && s.name.eq_ignore_ascii_case(skill_name)
+                    }) {
+                        let hint = skill
+                            .argument_hint
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|h| !h.is_empty())
+                            .unwrap_or_else(|| {
+                                if skill.is_compiled() && skill.body.trim().is_empty() {
+                                    "[KEY=VALUE ...]"
+                                } else {
+                                    "[args]"
+                                }
+                            });
+                        let desc = if skill.description.trim().is_empty() {
+                            hint.to_string()
+                        } else {
+                            format!("{hint}  {}", skill.description.trim())
+                        };
+                        return vec![SlashMatch {
+                            cmd: format!("/{}", skill.name),
+                            desc,
+                            harness: Some(if skill.is_compiled() {
+                                "dag".into()
+                            } else {
+                                "skill".into()
+                            }),
+                        }];
+                    }
+                }
+            }
+            Vec::new()
+        }
+    }
 }
 
 fn discover_custom_commands(dir: &std::path::Path) -> Vec<morpheus_runtime::CustomCommand> {
@@ -21948,18 +22976,72 @@ fn read_file_head_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn discover_installed_skills(dir: &std::path::Path) -> Vec<(String, String, String)> {
-    morpheus_runtime::SkillRegistry::discover_for(Some(dir))
-        .skills()
-        .iter()
-        .map(|skill| {
-            (
-                skill.name.clone(),
-                skill.description.clone(),
-                skill.source.clone(),
-            )
-        })
-        .collect()
+fn handle_skills_modal_key(state: &mut TuiState, key: KeyEvent) {
+    let action = match state.skills_modal.as_mut() {
+        Some(modal) => modal.handle_key(key),
+        None => return,
+    };
+    match action {
+        SkillsModalAction::None => {}
+        SkillsModalAction::Close => {
+            state.skills_modal = None;
+        }
+        SkillsModalAction::InvokeOnce(name) => {
+            state.skills_modal = None;
+            if let Some(skill) = state.cached_skills.get(&name).cloned() {
+                let label = format!("{} · {}", skill.name, skill.source);
+                state.pending_skill = Some((skill.name.clone(), skill.prompt_block()));
+                state.role_toast = Some(format!("skill queued for next prompt: {label}"));
+            } else {
+                state.push_system(
+                    "unknown skill",
+                    format!("no skill named {name:?}"),
+                    SystemTone::Error,
+                );
+            }
+        }
+        SkillsModalAction::TogglePin(name) => {
+            let now_pinned = state
+                .skills_modal
+                .as_ref()
+                .is_some_and(|m| m.is_pinned(&name));
+            if now_pinned {
+                let canonical = state
+                    .cached_skills
+                    .get(&name)
+                    .map(|s| s.name.clone())
+                    .unwrap_or(name);
+                if !state
+                    .pinned_skills
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&canonical))
+                {
+                    state.pinned_skills.push(canonical);
+                }
+            } else {
+                state
+                    .pinned_skills
+                    .retain(|p| !p.eq_ignore_ascii_case(&name));
+            }
+        }
+        SkillsModalAction::RunDag(name) => {
+            state.skills_modal = None;
+            state.run_compiled_skill_dag(&name, BTreeMap::new());
+        }
+        SkillsModalAction::Reload => {
+            if let Ok(engine) = state.open_engine() {
+                state.cached_skills = engine.reload_skills();
+            } else {
+                state.cached_skills =
+                    morpheus_runtime::SkillRegistry::discover_for(Some(&state.dir));
+            }
+            let items = state.skill_modal_items();
+            let count = items.len();
+            if let Some(modal) = state.skills_modal.as_mut() {
+                modal.replace_items(items, Some(format!("reloaded {count} skill(s)")));
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23393,69 +24475,319 @@ fn export_transcript_markdown(
     out
 }
 
-fn build_compacted_context(
-    entries: &[EntryKind],
-    harness: &str,
-    focus: &str,
-) -> Option<(String, usize, usize)> {
+fn format_rules_report(
+    files: &[morpheus_runtime::ProjectInstruction],
+    trusted: bool,
+) -> (String, String, SystemTone) {
+    if files.is_empty() {
+        return (
+            "rules (0)".into(),
+            "No workspace rules (AGENTS.md, CLAUDE.md, GEMINI.md, .cursorrules, .agents/rules/*.md) or global user rules (~/.config/morpheus/AGENTS.md, ~/.claude/CLAUDE.md, ~/.gemini/GEMINI.md) found.".into(),
+            SystemTone::Accent,
+        );
+    }
+    let global_count = files.iter().filter(|f| f.is_global).count();
+    let workspace_count = files.len().saturating_sub(global_count);
+    let mut lines: Vec<String> = files
+        .iter()
+        .map(|f| {
+            let short = &f.sha256[..10.min(f.sha256.len())];
+            let trunc = if f.truncated { " (truncated)" } else { "" };
+            let scope = if f.is_global {
+                "global"
+            } else if trusted {
+                "workspace"
+            } else {
+                "untrusted"
+            };
+            format!(
+                "{:<32} [{:<19}]  {:>6} B  {scope:<9}  sha256:{short}{trunc}",
+                f.relative_path, f.source, f.bytes
+            )
+        })
+        .collect();
+    lines.push(String::new());
+    if trusted {
+        lines.push(
+            "active: injected into the built-in `morpheus` system prompt (skipped under /freehand)."
+                .into(),
+        );
+    } else if workspace_count > 0 && global_count > 0 {
+        lines.push(format!(
+            "workspace is untrusted: {workspace_count} workspace rule(s) listed only (run `morpheus trust` to activate); {global_count} global user rule(s) remain active."
+        ));
+    } else if workspace_count > 0 {
+        lines.push(
+            "workspace is untrusted: workspace rules are listed only and NOT injected until you run `morpheus trust`."
+                .into(),
+        );
+    } else {
+        lines.push(format!(
+            "active: {global_count} global user rule(s) stay active even while this workspace is untrusted (run `morpheus trust` to enable workspace rules)."
+        ));
+    }
+    let tone = if trusted || workspace_count == 0 {
+        SystemTone::Success
+    } else {
+        SystemTone::Warning
+    };
+    (format!("rules ({})", files.len()), lines.join("\n"), tone)
+}
+
+struct CompactedContextResult {
+    compacted: String,
+    turns: usize,
+    before_chars: usize,
+    output: CompactionOutput,
+    verified_marks_count: usize,
+}
+
+/// Parse `/compact` arguments into `(focus, optional_continue_prompt)`.
+///
+/// - `/compact` -> `("", None)`
+/// - `/compact <focus>` -> `("<focus>", None)`
+/// - `/compact --continue <next>` / `/compact --next <next>` / `/compact => <next>` -> `("<next>", Some("<next>"))`
+/// - `/compact <focus> -- <next>` -> `("<focus>", Some("<next>"))`
+fn parse_compact_command(raw_arg: &str) -> (String, Option<String>) {
+    let trimmed = raw_arg.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    for prefix in ["--continue ", "--next ", "=> "] {
+        if let Some(next) = trimmed.strip_prefix(prefix) {
+            let next = next.trim();
+            if !next.is_empty() {
+                return (next.to_string(), Some(next.to_string()));
+            }
+            return (String::new(), None);
+        }
+    }
+    if let Some((focus_part, next_part)) = trimmed.split_once(" -- ") {
+        let next = next_part.trim();
+        if !next.is_empty() {
+            let focus = focus_part.trim();
+            let effective_focus = if focus.is_empty() { next } else { focus };
+            return (effective_focus.to_string(), Some(next.to_string()));
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+fn normalize_sha256_handle(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed.strip_prefix("sha256:") {
+        if hex.len() >= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(format!("sha256:{hex}"));
+        }
+        return None;
+    }
+    if trimmed.len() >= 8 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("sha256:{trimmed}"));
+    }
+    None
+}
+
+fn entries_to_compaction_messages(entries: &[EntryKind]) -> (Vec<Message>, usize, usize) {
+    let mut messages = Vec::new();
     let mut turns = 0usize;
     let mut before_chars = 0usize;
-    let mut bullets = Vec::new();
     for entry in entries {
         match entry {
             EntryKind::User { text, expanded } => {
                 let body = expanded.as_deref().unwrap_or(text);
                 turns += 1;
                 before_chars += body.len();
-                let one_line: String = body
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(240)
-                    .collect();
-                bullets.push(format!("- USER: {one_line}"));
+                messages.push(Message::user_text(body));
             }
             EntryKind::ReplayedUser { text, .. } => {
                 turns += 1;
                 before_chars += text.len();
-                let one_line: String = text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(240)
-                    .collect();
-                bullets.push(format!("- USER: {one_line}"));
+                messages.push(Message::user_text(text));
             }
-            EntryKind::Assistant { text, .. } | EntryKind::ReplayedAssistant { text, .. } => {
+            EntryKind::Assistant { text, tools, .. }
+            | EntryKind::ReplayedAssistant { text, tools, .. } => {
                 turns += 1;
                 before_chars += text.len();
-                let one_line: String = text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(240)
-                    .collect();
-                bullets.push(format!("- ASSISTANT: {one_line}"));
+                let mut blocks = Vec::new();
+                if !text.trim().is_empty() {
+                    blocks.push(ContentBlock::Text { text: text.clone() });
+                }
+                let mut tool_results = Vec::new();
+                for (idx, pill) in tools.iter().enumerate() {
+                    before_chars += pill.summary.len();
+                    let call_id = format!("tui-tool-{turns}-{idx}");
+                    let lower = pill.tool.to_ascii_lowercase();
+                    let input = if matches!(
+                        lower.as_str(),
+                        "bash" | "shell" | "exec" | "run_command" | "terminal"
+                    ) {
+                        serde_json::json!({ "command": pill.summary })
+                    } else if !pill.summary.trim().is_empty() {
+                        serde_json::json!({ "path": pill.summary })
+                    } else {
+                        serde_json::json!({})
+                    };
+                    blocks.push(ContentBlock::ToolUse {
+                        id: call_id.clone(),
+                        name: pill.tool.clone(),
+                        input,
+                    });
+                    if pill.is_error || pill.elided.is_some() {
+                        let mut content = pill.summary.clone();
+                        if let Some(handle) =
+                            pill.elided.as_deref().and_then(normalize_sha256_handle)
+                        {
+                            if !content.is_empty() {
+                                content.push(' ');
+                            }
+                            content.push_str(&handle);
+                        }
+                        tool_results.push(ContentBlock::ToolResult {
+                            tool_use_id: call_id,
+                            content,
+                            is_error: pill.is_error,
+                        });
+                    }
+                }
+                if !blocks.is_empty() {
+                    messages.push(Message {
+                        role: MessageRole::Assistant,
+                        content: blocks,
+                        images: Vec::new(),
+                    });
+                }
+                if !tool_results.is_empty() {
+                    messages.push(Message {
+                        role: MessageRole::Tool,
+                        content: tool_results,
+                        images: Vec::new(),
+                    });
+                }
+            }
+            EntryKind::Refusal { reason, detail, .. } => {
+                before_chars += detail.len();
+                messages.push(Message {
+                    role: MessageRole::Tool,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: format!("refusal-{turns}"),
+                        content: format!("error: Refusal ({reason}): {detail}"),
+                        is_error: true,
+                    }],
+                    images: Vec::new(),
+                });
             }
             _ => {}
         }
     }
+    (messages, turns, before_chars)
+}
+
+fn collect_compaction_artifacts(
+    engine: Option<&MorpheusEngine>,
+    entries: &[EntryKind],
+) -> (Vec<String>, Vec<String>) {
+    let mut marks_seen = BTreeSet::new();
+    let mut verified_marks = Vec::new();
+    let mut handles_seen = BTreeSet::new();
+    let mut active_handles = Vec::new();
+
+    let mut push_handle = |raw: &str| {
+        let Some(handle) = normalize_sha256_handle(raw) else {
+            return;
+        };
+        if handles_seen.insert(handle.clone()) {
+            active_handles.push(handle);
+        }
+    };
+
+    if let Some(rows) = engine.and_then(|e| e.ledger().rows().ok()) {
+        for row in rows {
+            if let Some(mark) = (row.kind == RowKind::MarkRecorded)
+                .then_some(row.mark)
+                .flatten()
+            {
+                let hash = normalize_sha256_handle(&mark.artifact_sha256)
+                    .unwrap_or(mark.artifact_sha256);
+                let line = format!(
+                    "{} [{}] verifier={} artifact={} {}",
+                    mark.task_id, mark.mark_state, mark.verifier, mark.artifact_ref, hash
+                );
+                if marks_seen.insert(line.clone()) {
+                    verified_marks.push(line);
+                }
+            }
+            for elided in row.elided {
+                push_handle(&elided.handle);
+            }
+        }
+    }
+
+    for entry in entries {
+        if let EntryKind::Assistant { tools, .. } | EntryKind::ReplayedAssistant { tools, .. } =
+            entry
+        {
+            for pill in tools {
+                if let Some(raw) = pill.elided.as_deref() {
+                    push_handle(raw);
+                }
+            }
+        }
+    }
+
+    (verified_marks, active_handles)
+}
+
+fn build_compacted_context_with_provider(
+    entries: &[EntryKind],
+    harness: &str,
+    focus: &str,
+    verified_marks: &[String],
+    active_handles: &[String],
+    provider: Option<(&dyn Provider, &str)>,
+) -> Option<CompactedContextResult> {
+    let (messages, turns, before_chars) = entries_to_compaction_messages(entries);
     if turns == 0 {
         return None;
     }
-    let focus_line = if focus.trim().is_empty() {
-        String::new()
+    let focus_trimmed = focus.trim();
+    let focus_opt = (!focus_trimmed.is_empty()).then_some(focus_trimmed);
+    let input = CompactionInput::new(&messages)
+        .with_focus(focus_opt)
+        .with_verified_marks(verified_marks)
+        .with_active_handles(active_handles);
+    let output = match provider {
+        Some((prov, model)) => compact_with_provider(prov, model, &input),
+        None => compact_deterministic(&input),
+    };
+    let mode = if output.used_llm {
+        "llm"
     } else {
-        format!("Focus: {}\n", focus.trim())
+        "deterministic"
     };
     let compacted = format!(
-        "[MORPHEUS COMPACTED CONTEXT · {harness} · {turns} turns]\n{focus_line}{}\n---\n",
-        bullets.join("\n")
+        "[MORPHEUS COMPACTED CONTEXT · {harness} · {turns} turns · {mode}]\n{}\n---\n",
+        output.summary
     );
-    Some((compacted, turns, before_chars))
+    Some(CompactedContextResult {
+        compacted,
+        turns,
+        before_chars,
+        output,
+        verified_marks_count: verified_marks.len(),
+    })
+}
+
+#[cfg(test)]
+fn build_compacted_context(
+    entries: &[EntryKind],
+    harness: &str,
+    focus: &str,
+) -> Option<(String, usize, usize)> {
+    build_compacted_context_with_provider(entries, harness, focus, &[], &[], None)
+        .map(|res| (res.compacted, res.turns, res.before_chars))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

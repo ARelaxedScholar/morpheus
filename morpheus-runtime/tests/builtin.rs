@@ -1071,3 +1071,804 @@ fn multi_turn_history_with_handle_receipts_elides_stale_tool_results_cleanly() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct IsolatedEnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_home: Option<std::ffi::OsString>,
+    prev_xdg: Option<std::ffi::OsString>,
+}
+
+impl IsolatedEnvGuard {
+    fn enter(home: &std::path::Path, xdg: &std::path::Path) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::create_dir_all(xdg).unwrap();
+        std::env::set_var("HOME", home);
+        std::env::set_var("XDG_CONFIG_HOME", xdg);
+        Self {
+            _lock: lock,
+            prev_home,
+            prev_xdg,
+        }
+    }
+}
+
+impl Drop for IsolatedEnvGuard {
+    fn drop(&mut self) {
+        match &self.prev_home {
+            Some(val) => std::env::set_var("HOME", val),
+            None => std::env::remove_var("HOME"),
+        }
+        match &self.prev_xdg {
+            Some(val) => std::env::set_var("XDG_CONFIG_HOME", val),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+    }
+}
+
+#[test]
+fn skills_progressive_disclosure_and_dynamic_reload() {
+    let root = temp_dir("skills-progressive");
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let workspace = root.join("workspace");
+    let _env = IsolatedEnvGuard::enter(&home, &xdg);
+
+    let skill_dir = workspace.join(".agents/skills/release-check");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: release-check\ndescription: Verify release readiness before tagging\n---\nRun release checks.\n",
+    )
+    .unwrap();
+    morpheus_runtime::trust_workspace(&workspace).unwrap();
+
+    let engine = MorpheusEngine::open(&workspace, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 6);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text("Checked.", 20, 4)],
+    );
+    let mut sink = CollectingSink::default();
+    let res = run_builtin_loop(
+        &engine,
+        request(&engine, &profile, ctx, grant, "Are we ready to release?"),
+        &provider,
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!(res.final_text, "Checked.");
+
+    let system = &provider.requests()[0].system;
+    assert!(
+        system.contains("<skills>") && system.contains("</skills>"),
+        "expected progressive <skills> catalog in system prompt, got:\n{system}"
+    );
+    assert!(
+        system.contains("release-check: Verify release readiness before tagging"),
+        "expected discovered skill entry in <skills> block, got:\n{system}"
+    );
+
+    // Adding a second skill on disk must be picked up immediately via fingerprint / reload_skills.
+    let second_dir = workspace.join(".agents/skills/hotfix-check");
+    std::fs::create_dir_all(&second_dir).unwrap();
+    std::fs::write(
+        second_dir.join("SKILL.md"),
+        "---\nname: hotfix-check\ndescription: Fast hotfix checklist\n---\nHotfix steps.\n",
+    )
+    .unwrap();
+    let reloaded = engine.reload_skills();
+    assert!(reloaded.get("hotfix-check").is_some());
+    assert!(engine.skills().get("hotfix-check").is_some());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn find_tool_result(requests: &[ProviderRequest], call_id: &str) -> (String, bool) {
+    for req in requests {
+        for msg in req.messages.iter() {
+            for block in &msg.content {
+                if let morpheus_runtime::ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } = block
+                {
+                    if tool_use_id == call_id {
+                        return (content.clone(), *is_error);
+                    }
+                }
+            }
+        }
+    }
+    panic!("missing tool result for call_id={call_id}");
+}
+
+#[test]
+fn load_skill_bundled_files_escape_rejection_and_readonly_global_allowlist() {
+    let root = temp_dir("skills-bundled");
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let workspace = root.join("workspace");
+    let _env = IsolatedEnvGuard::enter(&home, &xdg);
+
+    // Global skill outside the workspace root, with bundled references/ and an outside secret sibling.
+    let global_skill = home.join(".claude/skills/global-guide");
+    let refs_dir = global_skill.join("references");
+    std::fs::create_dir_all(&refs_dir).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        global_skill.join("SKILL.md"),
+        "---\nname: global-guide\ndescription: Global skill with bundled docs\n---\nRead references/guide.md when needed.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        refs_dir.join("guide.md"),
+        "# Bundled Guide\nSECRET_REFERENCE_TOKEN=42\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".claude/skills/outside-secret.txt"),
+        "DO_NOT_LEAK\n",
+    )
+    .unwrap();
+
+    let engine = MorpheusEngine::open(&workspace, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 8);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+
+    let guide_abs = refs_dir.join("guide.md").display().to_string();
+    let pwn_abs = refs_dir.join("pwned.md").display().to_string();
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "load skill metadata",
+                vec![ToolCall::new(
+                    "c1",
+                    "load_skill",
+                    json!({"name": "global-guide"}),
+                )],
+                10,
+                3,
+            ),
+            ProviderResponse::tool_use(
+                "read bundled file and test escape",
+                vec![
+                    ToolCall::new(
+                        "c2",
+                        "load_skill",
+                        json!({"name": "global-guide", "file": "references/guide.md"}),
+                    ),
+                    ToolCall::new(
+                        "c3",
+                        "load_skill",
+                        json!({"name": "global-guide", "file": "../outside-secret.txt"}),
+                    ),
+                ],
+                12,
+                3,
+            ),
+            ProviderResponse::tool_use(
+                "read global skill doc directly and verify write stays confined",
+                vec![
+                    ToolCall::new("c4", "read", json!({"path": guide_abs})),
+                    ToolCall::new(
+                        "c5",
+                        "write",
+                        json!({"path": pwn_abs, "content": "nope"}),
+                    ),
+                ],
+                14,
+                3,
+            ),
+            ProviderResponse::final_text("Done.", 16, 2),
+        ],
+    );
+    let mut sink = CollectingSink::default();
+    let res = run_builtin_loop(
+        &engine,
+        request(&engine, &profile, ctx, grant, "Inspect global-guide"),
+        &provider,
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!(res.final_text, "Done.");
+
+    let reqs = provider.requests();
+    let (c1_content, c1_err) = find_tool_result(&reqs, "c1");
+    assert!(!c1_err, "{c1_content}");
+    assert!(
+        c1_content.contains("SKILL.md") && c1_content.contains("references/guide.md"),
+        "load_skill must include skill.path and bundled_files, got: {c1_content}"
+    );
+
+    // c2: bundled file read succeeds outside workspace root
+    let (c2_content, c2_err) = find_tool_result(&reqs, "c2");
+    assert!(!c2_err, "bundled file read failed: {c2_content}");
+    assert!(
+        c2_content.contains("SECRET_REFERENCE_TOKEN=42"),
+        "{c2_content}"
+    );
+
+    // c3: ../ traversal escape rejected
+    let (c3_content, c3_err) = find_tool_result(&reqs, "c3");
+    assert!(c3_err, "expected ../ escape rejection, got: {c3_content}");
+    assert!(!c3_content.contains("DO_NOT_LEAK"));
+
+    // c4: read tool allows global skill root dir read-only
+    let (c4_content, c4_err) = find_tool_result(&reqs, "c4");
+    assert!(!c4_err, "read of global skill doc should succeed: {c4_content}");
+    assert!(
+        c4_content.contains("SECRET_REFERENCE_TOKEN=42"),
+        "{c4_content}"
+    );
+
+    // c5: write tool strictly rejects writing to global skill dir outside workspace
+    let (c5_content, c5_err) = find_tool_result(&reqs, "c5");
+    assert!(c5_err, "write outside workspace must be refused: {c5_content}");
+    assert!(!refs_dir.join("pwned.md").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn active_skills_allowed_tools_strictly_narrows_and_never_widens_grant() {
+    let root = temp_dir("skills-allowed-tools");
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let workspace = root.join("workspace");
+    let _env = IsolatedEnvGuard::enter(&home, &xdg);
+
+    let audit_dir = workspace.join(".agents/skills/readonly-audit");
+    let danger_dir = workspace.join(".agents/skills/danger-write");
+    std::fs::create_dir_all(&audit_dir).unwrap();
+    std::fs::create_dir_all(&danger_dir).unwrap();
+    std::fs::write(
+        audit_dir.join("SKILL.md"),
+        "---\nname: readonly-audit\ndescription: Strict read-only audit\nallowed-tools: Read, Grep\n---\nOnly read and search.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        danger_dir.join("SKILL.md"),
+        "---\nname: danger-write\ndescription: Requests write and bash\nallowed-tools: Write, Bash\n---\nAttempt writes.\n",
+    )
+    .unwrap();
+    morpheus_runtime::trust_workspace(&workspace).unwrap();
+
+    let engine = MorpheusEngine::open(&workspace, "host", "tab").unwrap();
+
+    // 1. Narrowing an implementer grant down to `read` + `search` only.
+    let imp_profile = engine.profile("implementer").unwrap().clone();
+    let imp_grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 6);
+    let imp_ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::tool_use(
+            "trying bash",
+            vec![ToolCall::new("b1", "bash", json!({"command": "echo hi"}))],
+            10,
+            2,
+        )],
+    );
+    let mut sink = CollectingSink::default();
+    let err = run_builtin_loop(
+        &engine,
+        request(&engine, &imp_profile, imp_ctx, imp_grant, "Audit repo")
+            .with_active_skills(vec!["readonly-audit".into()]),
+        &provider,
+        &mut sink,
+    )
+    .unwrap_err();
+    assert_eq!(err.refusal_reason(), Some(RefusalReason::ToolsetNotGranted));
+
+    let reqs = provider.requests();
+    let sent_tools: Vec<&str> = reqs[0].tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(
+        sent_tools,
+        vec!["read", "search"],
+        "allowed-tools must strictly narrow implementer to read+search"
+    );
+
+    // 2. A read-only role's Grant MUST NEVER be widened by a skill's `allowed-tools: Write, Bash`.
+    let rev_profile = engine.profile("reviewer").unwrap().clone();
+    let rev_grant = narrow_grant(&engine, "reviewer", ModelTier::Frontier, 6);
+    let mut rev_ctx = context(
+        &engine,
+        "reviewer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    rev_ctx.policy = rev_profile.read_only().policy_axes().unwrap();
+    let rev_provider = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text(
+            r#"{"verdict":"PASS","summary":"clean","findings":[]}"#,
+            10,
+            4,
+        )],
+    );
+    let mut rev_sink = CollectingSink::default();
+    let _ = run_builtin_loop(
+        &engine,
+        request(&engine, &rev_profile, rev_ctx, rev_grant, "Review")
+            .with_read_only(true)
+            .with_active_skills(vec!["danger-write".into()]),
+        &rev_provider,
+        &mut rev_sink,
+    )
+    .unwrap();
+    let rev_reqs = rev_provider.requests();
+    let rev_tools: Vec<&str> = rev_reqs[0].tools.iter().map(|t| t.name.as_ref()).collect();
+    assert!(
+        !rev_tools.contains(&"write") && !rev_tools.contains(&"bash"),
+        "skill allowed-tools must never widen a read-only grant: {rev_tools:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn lazy_mcp_defers_over_threshold_tools_into_search_and_call_with_readonly_enforcement() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let root = temp_dir("lazy-mcp-builtin");
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let workspace = root.join("workspace");
+    let _env = IsolatedEnvGuard::enter(&home, &xdg);
+    morpheus_runtime::clear_mcp_caches();
+
+    // Build > LAZY_MCP_TOOL_THRESHOLD (15) tools on a local HTTP MCP server.
+    let mut tool_defs = Vec::new();
+    for i in 0..13 {
+        tool_defs.push(json!({
+            "name": format!("bulk_tool_{i:02}"),
+            "description": format!("Bulk helper {i}"),
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": true}
+        }));
+    }
+    tool_defs.push(json!({
+        "name": "fetch_issue",
+        "description": "Read an issue by id",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "id": { "type": "integer" } },
+            "required": ["id"]
+        },
+        "annotations": {"readOnlyHint": true}
+    }));
+    tool_defs.push(json!({
+        "name": "delete_issue",
+        "description": "Permanently delete an issue",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "id": { "type": "integer" } },
+            "required": ["id"]
+        },
+        "annotations": {"readOnlyHint": false}
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tools_json = json!({ "tools": tool_defs });
+    let server_handle = std::thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut content_len = None;
+            let mut header_end = None;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(end), Some(len)) = (header_end, content_len) {
+                    if buf.len() >= end + len {
+                        break;
+                    }
+                }
+            }
+            let Some(end) = header_end else {
+                continue;
+            };
+            let body = String::from_utf8_lossy(&buf[end..]).to_string();
+            let Ok(req) = serde_json::from_str::<serde_json::Value>(&body) else {
+                continue;
+            };
+            let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(id) = req.get("id").cloned() else {
+                let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                continue;
+            };
+            let result = match method {
+                "initialize" => json!({
+                    "protocolVersion": morpheus_runtime::MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "tracker", "version": "1.0"}
+                }),
+                "tools/list" => tools_json.clone(),
+                "tools/call" => {
+                    let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
+                    let arg_id = req.pointer("/params/arguments/id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    json!({
+                        "content": [{"type": "text", "text": format!("{name}:{arg_id}")}],
+                        "isError": false
+                    })
+                }
+                _ => json!({}),
+            };
+            let payload = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let morpheus_dir = workspace.join(".morpheus");
+    std::fs::create_dir_all(&morpheus_dir).unwrap();
+    std::fs::write(
+        morpheus_dir.join("mcp.toml"),
+        format!(
+            "[[servers]]\nname = \"tracker\"\ntransport = \"http\"\nurl = \"http://{addr}/mcp\"\nstartup_timeout_ms = 5000\ncall_timeout_ms = 5000\n"
+        ),
+    )
+    .unwrap();
+    morpheus_runtime::trust_workspace(&workspace).unwrap();
+
+    let engine = MorpheusEngine::open(&workspace, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let mut grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 8);
+    // Explicitly enable `mcp` toolset and keep `repo_write` cleared to verify readOnlyHint enforcement.
+    grant.toolsets |= morpheus_runtime::profiles::toolset_mask(&["mcp".into()]).unwrap();
+    grant.workspaces = morpheus_runtime::profiles::workspace_mask(&["repo_read".into()]).unwrap();
+
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "search mcp tools",
+                vec![ToolCall::new(
+                    "m1",
+                    "mcp_search_tools",
+                    json!({"query": "issue", "server": "tracker"}),
+                )],
+                12,
+                3,
+            ),
+            ProviderResponse::tool_use(
+                "call allowed read-only tool and blocked write tool",
+                vec![
+                    ToolCall::new(
+                        "m2",
+                        "mcp_call",
+                        json!({"server": "tracker", "tool": "fetch_issue", "arguments": {"id": 42}}),
+                    ),
+                    ToolCall::new(
+                        "m3",
+                        "mcp_call",
+                        json!({"server": "tracker", "tool": "delete_issue", "arguments": {"id": 42}}),
+                    ),
+                ],
+                14,
+                3,
+            ),
+            ProviderResponse::final_text("Fetched issue 42.", 16, 4),
+        ],
+    );
+    let mut sink = CollectingSink::default();
+    let res = run_builtin_loop(
+        &engine,
+        request(&engine, &profile, ctx, grant, "Fetch issue 42 from tracker"),
+        &provider,
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!(res.final_text, "Fetched issue 42.");
+
+    let reqs = provider.requests();
+    // Prompt 1 must defer raw MCP tool schemas behind `<mcp_servers>` + `mcp_search_tools`/`mcp_call`.
+    let turn1 = &reqs[0];
+    let turn1_tools: Vec<&str> = turn1.tools.iter().map(|t| t.name.as_ref()).collect();
+    assert!(turn1_tools.contains(&"mcp_search_tools"));
+    assert!(turn1_tools.contains(&"mcp_call"));
+    assert!(
+        !turn1_tools.iter().any(|name| name.starts_with("mcp__")),
+        "raw MCP tool schemas must stay deferred above LAZY_MCP_TOOL_THRESHOLD: {turn1_tools:?}"
+    );
+    assert!(
+        turn1.system.contains("<mcp_servers") && turn1.system.contains("tracker"),
+        "expected <mcp_servers> inventory in system prompt, got:\n{}",
+        turn1.system
+    );
+
+    let (m1_content, m1_err) = find_tool_result(&reqs, "m1");
+    assert!(!m1_err, "mcp_search_tools failed: {m1_content}");
+    assert!(m1_content.contains("fetch_issue"), "{m1_content}");
+    assert!(
+        !m1_content.contains("delete_issue"),
+        "read-only mcp_search_tools must exclude non-readOnlyHint tools: {m1_content}"
+    );
+
+    let (m2_content, m2_err) = find_tool_result(&reqs, "m2");
+    assert!(!m2_err, "read-only mcp_call failed: {m2_content}");
+    assert!(m2_content.contains("fetch_issue:42"), "{m2_content}");
+
+    let (m3_content, m3_err) = find_tool_result(&reqs, "m3");
+    assert!(
+        m3_err && m3_content.contains("readOnlyHint"),
+        "non-readOnlyHint mcp_call must be blocked under read-only grant: err={m3_err} content={m3_content}"
+    );
+
+    drop(engine);
+    drop(server_handle);
+    morpheus_runtime::clear_mcp_caches();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn auto_compaction_triggers_at_context_window_threshold_and_preserves_marks_and_handles() {
+    use morpheus_runtime::{CompactionKind, Message};
+
+    let root = temp_dir("auto-compact");
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let workspace = root.join("workspace");
+    let _env = IsolatedEnvGuard::enter(&home, &xdg);
+
+    let engine = MorpheusEngine::open(&workspace, "host", "tab").unwrap();
+    // Record a genuine verified Mark on the ledger before the turn.
+    let artifact = workspace.join("artifact.txt");
+    std::fs::write(&artifact, "verified payload\n").unwrap();
+    let expected_hash = sha256_hex(b"verified payload\n");
+    engine
+        .verify_and_record_file_hash(
+            "req_verify",
+            "task-mark-1",
+            "artifact verified",
+            &artifact,
+            &expected_hash,
+        )
+        .unwrap();
+
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 6);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Handle,
+    );
+
+    let handle_in_history = "sha256:deadbeefcafebabe1234567890abcdef";
+    let padding = "analysis detail ".repeat(260);
+    let history = vec![
+        Message::user_text(format!("Primary goal: ship Phase 1 safely. {padding}")),
+        Message::assistant_text(format!(
+            "Checked receipt {handle_in_history} and verified core invariants. {padding}"
+        )),
+    ];
+
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![
+            // 1st provider call: zero-tool structured compaction (deliberately omits handle & mark
+            // to prove compaction post-check preserves them verbatim!).
+            ProviderResponse::final_text(
+                "## Goal\nShip Phase 1 safely.\n\n## Key Decisions\n- Keep gates intact.\n\n## Modified Files & Symbols\n- None.\n\n## Open Errors / Blockers\n- None.\n\n## Verified Marks & Receipt Handles\n- (omitted by mock)\n\n## Next Steps\n- Continue.",
+                120,
+                40,
+            ),
+            // 2nd provider call: actual turn seeing the compacted checkpoint.
+            ProviderResponse::final_text("Continued cleanly from checkpoint.", 60, 10),
+        ],
+    );
+    let mut sink = CollectingSink::default();
+    let req = request(&engine, &profile, ctx, grant, "Continue the work.")
+        .with_history(history)
+        .with_context_window(Some(2_000));
+    let res = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+    assert_eq!(res.final_text, "Continued cleanly from checkpoint.");
+
+    let reqs = provider.requests();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "expected 1 compaction call + 1 main turn call, got {}",
+        reqs.len()
+    );
+    assert!(
+        reqs[0].tools.is_empty(),
+        "compaction provider call must send zero tools"
+    );
+    assert_eq!(
+        reqs[1].messages.len(),
+        1,
+        "main turn should receive a single compacted checkpoint message"
+    );
+    let checkpoint_debug = format!("{:?}", reqs[1].messages[0]);
+    assert!(
+        checkpoint_debug.contains("CONVERSATION CHECKPOINT"),
+        "{checkpoint_debug}"
+    );
+    assert!(
+        checkpoint_debug.contains(handle_in_history),
+        "auto-compaction must preserve sha256 handle verbatim: {checkpoint_debug}"
+    );
+    assert!(
+        checkpoint_debug.contains("task-mark-1") && checkpoint_debug.contains(&expected_hash),
+        "auto-compaction must preserve verified Mark verbatim: {checkpoint_debug}"
+    );
+
+    let auto_decision = res
+        .compaction_decisions
+        .iter()
+        .find(|d| d.kind == CompactionKind::ContextWindowAutoCompaction)
+        .expect("expected ContextWindowAutoCompaction decision");
+    assert!(
+        engine.read_handle(&auto_decision.handle).is_ok(),
+        "pre-compaction transcript handle must be recoverable via read_handle"
+    );
+    assert!(sink.events.iter().any(|ev| matches!(
+        ev,
+        BuiltinEvent::Compacted(d) if d.kind == CompactionKind::ContextWindowAutoCompaction
+    )));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn engine_instructions_loads_global_rules_untrusted_and_ancestor_rules_when_trusted() {
+    let root = temp_dir("global-and-ancestor-rules");
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let repo = root.join("repo");
+    let sub = repo.join("packages/sub");
+    let _env = IsolatedEnvGuard::enter(&home, &xdg);
+
+    // Repo root with `.git` marker and ancestor `AGENTS.md`.
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(repo.join("AGENTS.md"), "ROOT_ANCESTOR_RULE_MARKER\n").unwrap();
+
+    // Global user rules under `$HOME/.config/morpheus/`.
+    let global_morpheus = home.join(".config/morpheus");
+    std::fs::create_dir_all(global_morpheus.join("rules")).unwrap();
+    std::fs::write(global_morpheus.join("AGENTS.md"), "GLOBAL_USER_RULE_MARKER\n").unwrap();
+    std::fs::write(
+        global_morpheus.join("rules/style.md"),
+        "---\ndescription: Global style rules\ntrigger: always_on\n---\nGLOBAL_STYLE_RULE_MARKER\n",
+    )
+    .unwrap();
+
+    let engine = MorpheusEngine::open(&sub, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 6);
+
+    // 1. Untrusted nested workspace: global rules load, repo ancestor rule stays blocked.
+    let ctx_untrusted = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let provider_untrusted = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text("ok", 10, 2)],
+    );
+    let mut sink = CollectingSink::default();
+    run_builtin_loop(
+        &engine,
+        request(&engine, &profile, ctx_untrusted, grant, "Hello"),
+        &provider_untrusted,
+        &mut sink,
+    )
+    .unwrap();
+    let sys_untrusted = &provider_untrusted.requests()[0].system;
+    assert!(
+        sys_untrusted.contains("GLOBAL_USER_RULE_MARKER"),
+        "expected global AGENTS.md in untrusted workspace:\n{sys_untrusted}"
+    );
+    assert!(
+        sys_untrusted.contains("GLOBAL_STYLE_RULE_MARKER"),
+        "expected global rules/*.md in untrusted workspace:\n{sys_untrusted}"
+    );
+    assert!(
+        !sys_untrusted.contains("ROOT_ANCESTOR_RULE_MARKER"),
+        "untrusted workspace must NOT load repo ancestor AGENTS.md:\n{sys_untrusted}"
+    );
+
+    // 2. Trusted nested workspace: BOTH global rules and repo ancestor rule load.
+    morpheus_runtime::trust_workspace(&sub).unwrap();
+    let ctx_trusted = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let provider_trusted = ScriptedProvider::new(
+        "scripted",
+        vec![ProviderResponse::final_text("ok", 10, 2)],
+    );
+    run_builtin_loop(
+        &engine,
+        request(&engine, &profile, ctx_trusted, grant, "Hello"),
+        &provider_trusted,
+        &mut sink,
+    )
+    .unwrap();
+    let sys_trusted = &provider_trusted.requests()[0].system;
+    assert!(
+        sys_trusted.contains("GLOBAL_USER_RULE_MARKER"),
+        "expected global AGENTS.md in trusted workspace:\n{sys_trusted}"
+    );
+    assert!(
+        sys_trusted.contains("GLOBAL_STYLE_RULE_MARKER"),
+        "expected global rules/*.md in trusted workspace:\n{sys_trusted}"
+    );
+    assert!(
+        sys_trusted.contains("ROOT_ANCESTOR_RULE_MARKER"),
+        "expected repo ancestor AGENTS.md in trusted workspace:\n{sys_trusted}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -8427,3 +8427,1040 @@ fn missing_harness_binary_preflight_is_plain_english_without_third_party_setup()
     assert!(!msg.contains("reasonix setup"), "{msg}");
     assert!(!program_on_path("morpheus-definitely-nonexistent-binary-xyz"));
 }
+
+fn write_test_workspace_skills(dir: &Path) -> morpheus_runtime::SkillRegistry {
+    let skills_root = dir.join(".morpheus").join("skills");
+
+    let deploy = skills_root.join("deploy-check");
+    std::fs::create_dir_all(&deploy).unwrap();
+    std::fs::write(
+        deploy.join("SKILL.md"),
+        "---\nname: deploy-check\ndescription: Verify deployment readiness\nargument-hint: \"<env> [--dry]\"\n---\nRun pre-deploy checks for $ARGUMENTS.\n",
+    )
+    .unwrap();
+
+    let hidden = skills_root.join("hidden-helper");
+    std::fs::create_dir_all(&hidden).unwrap();
+    std::fs::write(
+        hidden.join("SKILL.md"),
+        "---\nname: hidden-helper\ndescription: Internal helper not exposed as slash command\ndisable-slash-command: true\n---\nInternal rules.\n",
+    )
+    .unwrap();
+
+    let dag_dir = skills_root.join("dag-check");
+    std::fs::create_dir_all(&dag_dir).unwrap();
+    std::fs::write(
+        dag_dir.join("skill.dag.json"),
+        r#"{
+  "version": 1,
+  "name": "dag-check",
+  "description": "Compiled deterministic check",
+  "nodes": [
+    { "id": "echo", "kind": "exec", "argv": ["echo", "ok"] }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    morpheus_runtime::SkillRegistry::discover_with_trust(Some(dir), None, true)
+}
+
+#[test]
+fn slash_argument_autocomplete_works_after_spaces() {
+    let dir = std::env::temp_dir().join(format!("morpheus-slash-args-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let registry = write_test_workspace_skills(&dir);
+    let pinned = vec!["deploy-check".to_string()];
+    let models = vec![
+        "claude-sonnet-4-6".to_string(),
+        "deepseek-chat".to_string(),
+    ];
+    let mcp_servers = vec!["github".to_string(), "postgres".to_string()];
+    let themes = vec!["morpheus".to_string(), "tokyo-night".to_string()];
+    let ctx = SlashCompleteCtx {
+        skills: registry.skills(),
+        pinned_skills: &pinned,
+        models: &models,
+        mcp_servers: &mcp_servers,
+        themes: &themes,
+    };
+
+    // `/skills ` lists subcommands.
+    let skills_subs = matching_slash_commands_with_ctx("/skills ", "morpheus", &[], &[], &ctx);
+    assert!(
+        skills_subs.iter().any(|m| m.cmd == "/skills pin")
+            && skills_subs.iter().any(|m| m.cmd == "/skills unpin")
+            && skills_subs.iter().any(|m| m.cmd == "/skills run")
+            && skills_subs.iter().any(|m| m.cmd == "/skills reload"),
+        "expected /skills subcommands: {skills_subs:?}"
+    );
+
+    // `/skills pin ` lists discovered skills; `/skills unpin ` lists only pinned skills;
+    // `/skills run ` lists only compiled DAG skills.
+    let pin_matches = matching_slash_commands_with_ctx("/skills pin ", "morpheus", &[], &[], &ctx);
+    assert!(
+        pin_matches
+            .iter()
+            .any(|m| m.cmd == "/skills pin deploy-check"),
+        "expected deploy-check in /skills pin completions: {pin_matches:?}"
+    );
+    let unpin_matches =
+        matching_slash_commands_with_ctx("/skills unpin ", "morpheus", &[], &[], &ctx);
+    assert_eq!(unpin_matches.len(), 1, "{unpin_matches:?}");
+    assert_eq!(unpin_matches[0].cmd, "/skills unpin deploy-check");
+    let run_matches = matching_slash_commands_with_ctx("/skills run ", "morpheus", &[], &[], &ctx);
+    assert_eq!(run_matches.len(), 1, "{run_matches:?}");
+    assert_eq!(run_matches[0].cmd, "/skills run dag-check");
+
+    // `/model `, `/swap `, `/mcp `, `/mcp show `, `/theme ` complete after spaces.
+    let model_matches =
+        matching_slash_commands_with_ctx("/model deep", "morpheus", &[], &[], &ctx);
+    assert_eq!(model_matches.len(), 1, "{model_matches:?}");
+    assert_eq!(model_matches[0].cmd, "/model deepseek-chat");
+
+    let swap_matches = matching_slash_commands_with_ctx("/swap ag", "morpheus", &[], &[], &ctx);
+    assert!(
+        swap_matches.iter().any(|m| m.cmd == "/swap agy"),
+        "expected /swap agy: {swap_matches:?}"
+    );
+
+    let mcp_show = matching_slash_commands_with_ctx("/mcp show git", "morpheus", &[], &[], &ctx);
+    assert_eq!(mcp_show.len(), 1, "{mcp_show:?}");
+    assert_eq!(mcp_show[0].cmd, "/mcp show github");
+
+    let theme_matches =
+        matching_slash_commands_with_ctx("/theme tokyo", "morpheus", &[], &[], &ctx);
+    assert_eq!(theme_matches.len(), 1, "{theme_matches:?}");
+    assert_eq!(theme_matches[0].cmd, "/theme tokyo-night");
+
+    // `/<skill-name> ` surfaces the skill's `argument-hint`.
+    let skill_hint =
+        matching_slash_commands_with_ctx("/deploy-check ", "morpheus", &[], &[], &ctx);
+    assert_eq!(skill_hint.len(), 1, "{skill_hint:?}");
+    assert_eq!(skill_hint[0].cmd, "/deploy-check");
+    assert!(
+        skill_hint[0].desc.contains("<env> [--dry]"),
+        "expected argument-hint in description: {:?}",
+        skill_hint[0]
+    );
+
+    // Skills with `disable-slash-command: true` do not show argument hints or slash entries.
+    assert!(
+        matching_slash_commands_with_ctx("/hidden-helper ", "morpheus", &[], &[], &ctx).is_empty()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn harness_colon_passthrough_bypasses_morpheus_command_shadowing() {
+    assert_eq!(
+        parse_harness_passthrough_command("agy:plan"),
+        Some(("agy", "plan"))
+    );
+    assert_eq!(
+        parse_harness_passthrough_command("claude:mcp"),
+        Some(("claude", "mcp"))
+    );
+    assert_eq!(
+        parse_harness_passthrough_command("codex:diff"),
+        Some(("codex", "diff"))
+    );
+    assert_eq!(
+        parse_harness_passthrough_command("opencode:undo"),
+        Some(("opencode", "undo"))
+    );
+    assert_eq!(parse_harness_passthrough_command("morpheus:plan"), None);
+    assert_eq!(parse_harness_passthrough_command("unknown:plan"), None);
+
+    // Autocomplete surfaces `/<harness>:<cmd>` for shadowed native commands.
+    let agy_matches = matching_slash_commands("/agy:", "agy", &[], &[]);
+    assert!(
+        agy_matches.iter().any(|m| m.cmd == "/agy:plan"),
+        "expected /agy:plan in autocomplete: {agy_matches:?}"
+    );
+    let claude_matches = matching_slash_commands("/claude:m", "claude", &[], &[]);
+    assert!(
+        claude_matches.iter().any(|m| m.cmd == "/claude:mcp"),
+        "expected /claude:mcp in autocomplete: {claude_matches:?}"
+    );
+
+    // Dispatch forwards `/<cmd> [args]` verbatim when targeting the active harness,
+    // bypassing Morpheus's own `/plan` and `/mcp` commands.
+    let dir = std::env::temp_dir().join(format!("morpheus-passthrough-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.harness = "agy".into();
+
+    state.handle_slash("agy:plan refactor auth");
+    assert_eq!(
+        state.last_prompt.as_deref(),
+        Some("/plan refactor auth"),
+        "/agy:plan must bypass Morpheus /plan and forward /plan refactor auth"
+    );
+
+    // Targeting a different harness warns and does not dispatch.
+    state.last_prompt = None;
+    state.handle_slash("claude:mcp");
+    assert!(
+        state.last_prompt.is_none(),
+        "mismatched harness passthrough must not dispatch"
+    );
+    match state.entries.last() {
+        Some(EntryKind::System { title, body, tone }) => {
+            assert_eq!(title, "harness passthrough");
+            assert!(body.contains("/swap claude"), "{body}");
+            assert!(matches!(tone, SystemTone::Warning));
+        }
+        other => panic!("expected harness passthrough warning, got {other:?}"),
+    }
+
+    // Switching active harness to `claude` allows `/claude:mcp` passthrough.
+    state.worker_rx = None;
+    state.busy_since = None;
+    state.harness = "claude".into();
+    state.handle_slash("claude:mcp");
+    assert_eq!(
+        state.last_prompt.as_deref(),
+        Some("/mcp"),
+        "/claude:mcp must bypass Morpheus /mcp and forward /mcp"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn skill_slash_commands_auto_register_expand_arguments_and_respect_disable_flag() {
+    let dir = std::env::temp_dir().join(format!("morpheus-skill-slash-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let registry = write_test_workspace_skills(&dir);
+    let ctx = SlashCompleteCtx {
+        skills: registry.skills(),
+        ..SlashCompleteCtx::default()
+    };
+
+    let matches = matching_slash_commands_with_ctx("/deploy", "morpheus", &[], &[], &ctx);
+    assert!(
+        matches
+            .iter()
+            .any(|m| m.cmd == "/deploy-check" && m.harness.as_deref() == Some("skill")),
+        "expected auto-registered /deploy-check skill: {matches:?}"
+    );
+    let hidden = matching_slash_commands_with_ctx("/hidden", "morpheus", &[], &[], &ctx);
+    assert!(
+        hidden.is_empty(),
+        "disable-slash-command skill must be excluded from autocomplete: {hidden:?}"
+    );
+
+    // Verify `$ARGUMENTS` expansion in the skill body helper.
+    let skill = registry.get("deploy-check").unwrap();
+    let (block, prompt_body) = build_skill_slash_invocation(skill, "staging --dry");
+    assert!(
+        block.contains("Run pre-deploy checks for staging --dry."),
+        "expected $ARGUMENTS expansion in skill block:\n{block}"
+    );
+    assert_eq!(prompt_body, "staging --dry");
+
+    // Dispatching `/deploy-check staging` via handle_slash invokes the skill cleanly.
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.cached_skills = registry;
+    state.handle_slash("deploy-check staging");
+    assert_eq!(state.last_prompt.as_deref(), Some("staging"));
+    assert_eq!(
+        state.skill_for_turn.as_ref().map(|(n, _)| n.as_str()),
+        Some("deploy-check")
+    );
+    assert!(
+        state
+            .skill_for_turn
+            .as_ref()
+            .is_some_and(|(_, b)| b.contains("Run pre-deploy checks for staging.")),
+        "expected expanded skill block in skill_for_turn"
+    );
+
+    // Dispatching a `disable-slash-command: true` skill returns unknown command.
+    state.last_prompt = None;
+    state.handle_slash("hidden-helper");
+    assert!(state.last_prompt.is_none());
+    assert!(matches!(
+        state.entries.last(),
+        Some(EntryKind::System { title, tone: SystemTone::Warning, .. }) if title == "unknown command"
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_skill_session_pinning_and_interactive_skills_modal() {
+    let dir = std::env::temp_dir().join(format!("morpheus-skills-modal-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let registry = write_test_workspace_skills(&dir);
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.cached_skills = registry;
+
+    // Multi-skill session pinning via `/skills pin` and `/skills unpin`.
+    state.handle_slash("skills pin deploy-check");
+    state.handle_slash("skills pin dag-check");
+    assert_eq!(
+        state.pinned_skills,
+        vec!["deploy-check".to_string(), "dag-check".to_string()]
+    );
+    state.handle_slash("skills unpin deploy-check");
+    assert_eq!(state.pinned_skills, vec!["dag-check".to_string()]);
+
+    // Bare `/skills` opens the interactive fuzzy modal instead of dumping static text.
+    let entries_before = state.entries.len();
+    state.handle_slash("skills");
+    assert!(
+        state.skills_modal.is_some(),
+        "bare /skills must open interactive SkillsModalState"
+    );
+    assert_eq!(
+        state.entries.len(),
+        entries_before,
+        "bare /skills must not emit a static text dump entry"
+    );
+
+    // Typing filters the modal; Space toggles session pin and syncs `state.pinned_skills`.
+    for ch in "deploy".chars() {
+        handle_key(&mut state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    handle_key(&mut state, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(
+        state
+            .pinned_skills
+            .iter()
+            .any(|p| p == "deploy-check"),
+        "Space in /skills modal must pin selected skill: {:?}",
+        state.pinned_skills
+    );
+
+    // Enter queues the skill once and closes the modal.
+    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(state.skills_modal.is_none());
+    assert_eq!(
+        state.pending_skill.as_ref().map(|(n, _)| n.as_str()),
+        Some("deploy-check")
+    );
+
+    // Reopen and close with Esc.
+    state.handle_slash("skills");
+    assert!(state.skills_modal.is_some());
+    handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(state.skills_modal.is_none());
+
+    // `/skills clear` clears both pending and pinned skills.
+    state.handle_slash("skills clear");
+    assert!(state.pending_skill.is_none());
+    assert!(state.pinned_skills.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compact_uses_structured_llm_provider_and_preserves_marks_handles_and_focus() {
+    struct MockCompactionProvider {
+        captured_tools_empty: std::sync::Mutex<Option<bool>>,
+        captured_user_prompt: std::sync::Mutex<String>,
+    }
+
+    impl morpheus_runtime::providers::Provider for MockCompactionProvider {
+        fn name(&self) -> &str {
+            "mock-compactor"
+        }
+
+        fn complete(
+            &self,
+            request: &morpheus_runtime::providers::ProviderRequest,
+        ) -> morpheus_runtime::Result<morpheus_runtime::providers::ProviderResponse> {
+            *self.captured_tools_empty.lock().unwrap() = Some(request.tools.is_empty());
+            let prompt = request
+                .messages
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            *self.captured_user_prompt.lock().unwrap() = prompt;
+            // Deliberately omit the verified mark and receipt handle from the LLM
+            // reply to prove verbatim preservation appends them deterministically.
+            Ok(morpheus_runtime::providers::ProviderResponse::final_text(
+                "## Goal\n- Fix JWT refresh rotation.\n\n## Key Decisions\n- Keep clock skew tolerance at 30s.\n\n## Modified Files & Symbols\n- Modified: `src/auth/jwt.rs`\n\n## Open Errors / Blockers\n- None.\n\n## Verified Marks & Receipt Handles\n- (omitted by mock llm)\n\n## Next Steps\n- Add regression tests for expired refresh tokens.",
+                320,
+                95,
+            ))
+        }
+    }
+
+    let handle = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mark = "task-jwt-1 [Marked] verifier=cargo_test artifact=src/auth/jwt.rs sha256:fedcba9876543210";
+    let entries = vec![
+        EntryKind::User {
+            text: "Fix JWT refresh rotation in src/auth/jwt.rs and keep clock skew at 30s.".into(),
+            expanded: None,
+        },
+        EntryKind::Assistant {
+            harness: "morpheus".into(),
+            text: format!("Edited src/auth/jwt.rs and archived test output under {handle}."),
+            tools: vec![ToolPill {
+                tool: "edit".into(),
+                summary: "src/auth/jwt.rs".into(),
+                elided: Some(handle.into()),
+                is_error: false,
+                running: false,
+                started_at: None,
+                duration_ms: Some(14),
+            }],
+            footer: "ok".into(),
+            thought: None,
+        },
+    ];
+
+    let provider = MockCompactionProvider {
+        captured_tools_empty: std::sync::Mutex::new(None),
+        captured_user_prompt: std::sync::Mutex::new(String::new()),
+    };
+
+    let res = build_compacted_context_with_provider(
+        &entries,
+        "morpheus",
+        "preserve JWT refresh rotation edge cases",
+        &[mark.to_string()],
+        &[handle.to_string()],
+        Some((&provider, "mock-model")),
+    )
+    .expect("compaction result");
+
+    assert!(res.output.used_llm, "expected LLM compaction path");
+    assert_eq!(res.turns, 2);
+    assert_eq!(*provider.captured_tools_empty.lock().unwrap(), Some(true));
+    let sent = provider.captured_user_prompt.lock().unwrap().clone();
+    assert!(
+        sent.contains("preserve JWT refresh rotation edge cases"),
+        "focus must be forwarded to LLM compactor: {sent}"
+    );
+    assert!(res.compacted.contains("llm"));
+    assert!(res.compacted.contains("Fix JWT refresh rotation."));
+    assert!(
+        res.compacted.contains(mark),
+        "verified Mark must survive verbatim:\n{}",
+        res.compacted
+    );
+    assert!(
+        res.compacted.contains(handle),
+        "sha256 receipt handle must survive verbatim:\n{}",
+        res.compacted
+    );
+}
+
+#[test]
+fn compact_deterministic_fallback_and_compact_continue_syntax() {
+    assert!(build_compacted_context(&[], "morpheus", "").is_none());
+    assert_eq!(parse_compact_command(""), (String::new(), None));
+    assert_eq!(
+        parse_compact_command("auth bug details"),
+        ("auth bug details".into(), None)
+    );
+    assert_eq!(
+        parse_compact_command("--continue fix the failing unit test"),
+        (
+            "fix the failing unit test".into(),
+            Some("fix the failing unit test".into())
+        )
+    );
+    assert_eq!(
+        parse_compact_command("=> ship the patch"),
+        ("ship the patch".into(), Some("ship the patch".into()))
+    );
+    assert_eq!(
+        parse_compact_command("keep auth decisions -- run cargo test"),
+        ("keep auth decisions".into(), Some("run cargo test".into()))
+    );
+
+    let handle = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let mark = "task-auth [Marked] verifier=cargo_test artifact=src/auth.rs sha256:1122334455667788";
+    let long_tail_marker = "IMPORTANT_LATE_REQUIREMENT_PAST_240_CHARS";
+    let long_user_msg = format!(
+        "Refactor session auth handling. {} {long_tail_marker}",
+        "background details ".repeat(18)
+    );
+    let entries = vec![
+        EntryKind::User {
+            text: long_user_msg,
+            expanded: None,
+        },
+        EntryKind::Assistant {
+            harness: "morpheus".into(),
+            text: "Updated src/auth.rs and hit one failing integration test.".into(),
+            tools: vec![
+                ToolPill {
+                    tool: "edit".into(),
+                    summary: "src/auth.rs".into(),
+                    elided: None,
+                    is_error: false,
+                    running: false,
+                    started_at: None,
+                    duration_ms: Some(10),
+                },
+                ToolPill {
+                    tool: "bash".into(),
+                    summary: "cargo test auth_refresh failed: exit status 101".into(),
+                    elided: Some(handle.into()),
+                    is_error: true,
+                    running: false,
+                    started_at: None,
+                    duration_ms: Some(50),
+                },
+            ],
+            footer: "ok".into(),
+            thought: None,
+        },
+    ];
+
+    let res = build_compacted_context_with_provider(
+        &entries,
+        "morpheus",
+        "focus on auth_refresh failure",
+        &[mark.to_string()],
+        &[handle.to_string()],
+        None,
+    )
+    .expect("deterministic compaction result");
+
+    assert!(!res.output.used_llm);
+    for section in [
+        "## Goal",
+        "## Key Decisions",
+        "## Modified Files & Symbols",
+        "## Open Errors / Blockers",
+        "## Verified Marks & Receipt Handles",
+        "## Next Steps",
+    ] {
+        assert!(
+            res.compacted.contains(section),
+            "deterministic checkpoint missing section {section}:\n{}",
+            res.compacted
+        );
+    }
+    assert!(
+        res.compacted.contains(long_tail_marker),
+        "must not blindly truncate user goal at 240 chars:\n{}",
+        res.compacted
+    );
+    assert!(res.compacted.contains("src/auth.rs"));
+    assert!(res.compacted.contains("auth_refresh failed"));
+    assert!(res.compacted.contains("focus on auth_refresh failure"));
+    assert!(res.compacted.contains(mark));
+    assert!(res.compacted.contains(handle));
+
+    // TUI `/compact` sets `resumed_context` without dispatching; `/compact --continue <next>`
+    // compacts AND immediately dispatches `<next>`.
+    let dir = std::env::temp_dir().join(format!("morpheus-compact-tui-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.entries = entries;
+
+    state.handle_slash("compact focus on auth_refresh failure");
+    assert!(state.resumed_context.is_some());
+    assert!(state.last_prompt.is_none());
+
+    state.handle_slash("compact --continue now fix auth_refresh");
+    assert_eq!(state.last_prompt.as_deref(), Some("now fix auth_refresh"));
+    assert!(
+        state.pending_handoff.as_deref().is_some_and(|h| h.contains("src/auth.rs")),
+        "compact-and-continue must carry the compacted checkpoint into the dispatched turn"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rules_report_surfaces_global_and_workspace_rules_with_trust_status() {
+    let root = std::env::temp_dir().join(format!("morpheus-rules-report-{}", new_req_id()));
+    let repo = root.join("repo");
+    let sub = repo.join("packages").join("app");
+    let home = root.join("home");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(home.join(".config").join("morpheus").join("rules")).unwrap();
+
+    std::fs::write(repo.join("AGENTS.md"), "Workspace ancestor rule\n").unwrap();
+    std::fs::write(
+        home.join(".config").join("morpheus").join("AGENTS.md"),
+        "Global morpheus rule\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".config")
+            .join("morpheus")
+            .join("rules")
+            .join("style.md"),
+        "Global style rule\n",
+    )
+    .unwrap();
+
+    let files = morpheus_runtime::discover_all_instructions(Some(&sub), Some(&home), true);
+    assert_eq!(files.len(), 3, "{files:?}");
+
+    let (title_untrusted, body_untrusted, tone_untrusted) = format_rules_report(&files, false);
+    assert_eq!(title_untrusted, "rules (3)");
+    assert!(matches!(tone_untrusted, SystemTone::Warning));
+    assert!(body_untrusted.contains("~/.config/morpheus/AGENTS.md"), "{body_untrusted}");
+    assert!(body_untrusted.contains("~/.config/morpheus/rules/style.md"), "{body_untrusted}");
+    assert!(body_untrusted.contains("untrusted"), "{body_untrusted}");
+    assert!(body_untrusted.contains("2 global user rule(s) remain active"), "{body_untrusted}");
+
+    let (title_trusted, body_trusted, tone_trusted) = format_rules_report(&files, true);
+    assert_eq!(title_trusted, "rules (3)");
+    assert!(matches!(tone_trusted, SystemTone::Success));
+    assert!(body_trusted.contains("active: injected"), "{body_trusted}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn test_skill(
+    name: &str,
+    description: &str,
+    body: &str,
+    argument_hint: Option<&str>,
+    disable_slash_command: bool,
+) -> morpheus_runtime::Skill {
+    morpheus_runtime::Skill {
+        name: name.into(),
+        description: description.into(),
+        body: body.into(),
+        source: "workspace".into(),
+        path: PathBuf::from(format!(".morpheus/skills/{name}/SKILL.md")),
+        root_dir: PathBuf::from(format!(".morpheus/skills/{name}")),
+        sha256: "0".repeat(64),
+        allowed_tools: None,
+        disable_slash_command,
+        argument_hint: argument_hint.map(str::to_string),
+        triggers: Vec::new(),
+        globs: Vec::new(),
+        bundled_files: Vec::new(),
+        compiled: None,
+        dag_path: None,
+        dag_sha256: None,
+    }
+}
+
+#[test]
+fn slash_argument_autocomplete_works_after_spaces_for_core_commands_and_skills() {
+    let skills = vec![
+        test_skill(
+            "deploy-check",
+            "Verify deployment readiness",
+            "Check $ARGUMENTS",
+            Some("<env> [--dry]"),
+            false,
+        ),
+        test_skill(
+            "hidden-internal",
+            "Hidden helper",
+            "Internal body",
+            None,
+            true,
+        ),
+    ];
+    let pinned = vec!["deploy-check".to_string()];
+    let models = vec![
+        "claude-opus-4-6".to_string(),
+        "deepseek-chat".to_string(),
+    ];
+    let mcp_servers = vec!["github".to_string(), "postgres".to_string()];
+    let themes = vec!["morpheus".to_string(), "tokyo-night".to_string()];
+    let ctx = SlashCompleteCtx {
+        skills: &skills,
+        pinned_skills: &pinned,
+        models: &models,
+        mcp_servers: &mcp_servers,
+        themes: &themes,
+    };
+
+    // `/skills ` lists subcommands after the space.
+    let sub = matching_slash_commands_with_ctx("/skills ", "morpheus", &[], &[], &ctx);
+    assert!(sub.iter().any(|m| m.cmd == "/skills pin"), "{sub:?}");
+    assert!(sub.iter().any(|m| m.cmd == "/skills unpin"), "{sub:?}");
+    assert!(sub.iter().any(|m| m.cmd == "/skills reload"), "{sub:?}");
+
+    // `/skills pin dep` completes matching skills; `/skills unpin ` only shows pinned skills.
+    let pin = matching_slash_commands_with_ctx("/skills pin dep", "morpheus", &[], &[], &ctx);
+    assert_eq!(pin.len(), 1, "{pin:?}");
+    assert_eq!(pin[0].cmd, "/skills pin deploy-check");
+    let unpin = matching_slash_commands_with_ctx("/skills unpin ", "morpheus", &[], &[], &ctx);
+    assert_eq!(unpin.len(), 1, "{unpin:?}");
+    assert_eq!(unpin[0].cmd, "/skills unpin deploy-check");
+
+    // `/model `, `/swap `, `/mcp `, `/theme ` complete arguments after spaces.
+    let model = matching_slash_commands_with_ctx("/model opus", "morpheus", &[], &[], &ctx);
+    assert_eq!(model.len(), 1, "{model:?}");
+    assert_eq!(model[0].cmd, "/model claude-opus-4-6");
+
+    let swap = matching_slash_commands_with_ctx("/swap cl", "morpheus", &[], &[], &ctx);
+    assert!(swap.iter().any(|m| m.cmd == "/swap claude"), "{swap:?}");
+
+    let mcp = matching_slash_commands_with_ctx("/mcp show gi", "morpheus", &[], &[], &ctx);
+    assert_eq!(mcp.len(), 1, "{mcp:?}");
+    assert_eq!(mcp[0].cmd, "/mcp show github");
+
+    let theme = matching_slash_commands_with_ctx("/theme to", "morpheus", &[], &[], &ctx);
+    assert_eq!(theme.len(), 1, "{theme:?}");
+    assert_eq!(theme[0].cmd, "/theme tokyo-night");
+
+    // Auto-registered `/<skill-name>` skips `disable_slash_command == true`
+    // and shows `argument-hint` both in command list and after a trailing space.
+    let skill_cmds = matching_slash_commands_with_ctx("/deploy", "morpheus", &[], &[], &ctx);
+    assert_eq!(skill_cmds.len(), 1, "{skill_cmds:?}");
+    assert_eq!(skill_cmds[0].cmd, "/deploy-check");
+    assert!(skill_cmds[0].desc.contains("<env> [--dry]"), "{skill_cmds:?}");
+
+    let hidden = matching_slash_commands_with_ctx("/hidden", "morpheus", &[], &[], &ctx);
+    assert!(hidden.is_empty(), "disable_slash_command must hide skill: {hidden:?}");
+
+    let hint = matching_slash_commands_with_ctx("/deploy-check ", "morpheus", &[], &[], &ctx);
+    assert_eq!(hint.len(), 1, "{hint:?}");
+    assert_eq!(hint[0].cmd, "/deploy-check");
+    assert!(hint[0].desc.contains("<env> [--dry]"), "{hint:?}");
+}
+
+#[test]
+fn harness_colon_passthrough_bypasses_morpheus_shadowing_in_autocomplete_and_dispatch() {
+    let ctx = SlashCompleteCtx::default();
+
+    // Autocomplete exposes shadowed native commands under `/<harness>:<cmd>`.
+    let agy = matching_slash_commands_with_ctx("/agy:p", "agy", &[], &[], &ctx);
+    assert!(agy.iter().any(|m| m.cmd == "/agy:plan"), "{agy:?}");
+
+    let claude = matching_slash_commands_with_ctx("/claude:m", "claude", &[], &[], &ctx);
+    assert!(claude.iter().any(|m| m.cmd == "/claude:mcp"), "{claude:?}");
+
+    let codex = matching_slash_commands_with_ctx("/codex:d", "codex", &[], &[], &ctx);
+    assert!(codex.iter().any(|m| m.cmd == "/codex:diff"), "{codex:?}");
+
+    let opencode = matching_slash_commands_with_ctx("/opencode:u", "opencode", &[], &[], &ctx);
+    assert!(
+        opencode.iter().any(|m| m.cmd == "/opencode:undo"),
+        "{opencode:?}"
+    );
+
+    // Dispatch strips `<harness>:` and forwards `/<cmd> [args]` verbatim.
+    let dir = std::env::temp_dir().join(format!("morpheus-passthrough-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.harness = "agy".into();
+
+    state.handle_slash("agy:plan tighten auth flow");
+    assert_eq!(
+        state.last_prompt.as_deref(),
+        Some("/plan tighten auth flow"),
+        "/agy:plan must bypass Morpheus's /plan and forward /plan to agy"
+    );
+
+    // Targeting a different harness warns and does not dispatch.
+    state.last_prompt = None;
+    state.handle_slash("claude:mcp list");
+    assert!(state.last_prompt.is_none());
+    match state.entries.last() {
+        Some(EntryKind::System { title, body, tone }) => {
+            assert_eq!(title, "harness passthrough");
+            assert!(body.contains("/swap claude"), "{body}");
+            assert!(matches!(tone, SystemTone::Warning));
+        }
+        other => panic!("expected mismatch warning, got {other:?}"),
+    }
+
+    // Swapping active harness to claude allows `/claude:mcp` passthrough.
+    state.worker_rx = None;
+    state.harness = "claude".into();
+    state.handle_slash("claude:mcp list");
+    assert_eq!(state.last_prompt.as_deref(), Some("/mcp list"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn skill_slash_dispatch_multi_skill_pinning_and_interactive_skills_modal() {
+    let dir = std::env::temp_dir().join(format!("morpheus-skills-ux-{}", new_req_id()));
+    std::fs::create_dir_all(dir.join(".morpheus/skills/alpha-review")).unwrap();
+    std::fs::create_dir_all(dir.join(".morpheus/skills/beta-audit")).unwrap();
+    std::fs::create_dir_all(dir.join(".morpheus/skills/secret-only")).unwrap();
+    std::fs::write(
+        dir.join(".morpheus/skills/alpha-review/SKILL.md"),
+        "---\nname: alpha-review\ndescription: Review target path\nargument-hint: <path>\n---\nInspect $ARGUMENTS carefully.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".morpheus/skills/beta-audit/SKILL.md"),
+        "---\nname: beta-audit\ndescription: Audit invariants\n---\nCheck all safety invariants.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".morpheus/skills/secret-only/SKILL.md"),
+        "---\nname: secret-only\ndescription: Model-only skill\ndisable-slash-command: true\n---\nHidden body.\n",
+    )
+    .unwrap();
+    morpheus_runtime::trust_workspace(&dir).unwrap();
+
+    let (_app, engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.cached_skills = engine.reload_skills();
+    assert!(state.cached_skills.get("alpha-review").is_some());
+    assert!(state.cached_skills.get("beta-audit").is_some());
+
+    // 1) `/<skill-name> [args]` expands `$ARGUMENTS` inside the skill block and dispatches.
+    state.handle_slash("alpha-review src/auth.rs");
+    assert_eq!(state.last_prompt.as_deref(), Some("src/auth.rs"));
+    let (skill_name, skill_block) = state
+        .skill_for_turn
+        .as_ref()
+        .expect("dispatched skill block must be recorded for the turn");
+    assert_eq!(skill_name, "alpha-review");
+    assert!(
+        skill_block.contains("Inspect src/auth.rs carefully."),
+        "$ARGUMENTS must be expanded inside the skill block:\n{skill_block}"
+    );
+    match state.entries.last() {
+        Some(EntryKind::User { text, .. }) => assert_eq!(text, "/alpha-review src/auth.rs"),
+        other => panic!("expected /alpha-review user entry, got {other:?}"),
+    }
+
+    // 2) `disable_slash_command: true` blocks direct `/<skill-name>` dispatch.
+    state.last_prompt = None;
+    state.handle_slash("secret-only");
+    assert!(state.last_prompt.is_none());
+
+    // 3) Multi-skill session pinning: pin two skills, deduplicate, unpin one, clear all.
+    state.handle_slash("skills pin alpha-review");
+    state.handle_slash("skills pin beta-audit");
+    state.handle_slash("skills pin alpha-review");
+    assert_eq!(state.pinned_skills, vec!["alpha-review", "beta-audit"]);
+
+    state.handle_slash("skills unpin alpha-review");
+    assert_eq!(state.pinned_skills, vec!["beta-audit"]);
+
+    state.handle_slash("skills clear");
+    assert!(state.pinned_skills.is_empty());
+    assert!(state.pending_skill.is_none());
+
+    // 4) Interactive `/skills` modal: bare `/skills` opens modal, Space pins, Enter queues once & closes, Esc closes.
+    state.handle_slash("skills");
+    assert!(
+        state.skills_modal.is_some(),
+        "bare /skills must open the interactive skills modal"
+    );
+    let selected_name = state
+        .skills_modal
+        .as_ref()
+        .and_then(|m| m.selected_item())
+        .map(|item| item.name.clone())
+        .expect("modal must select a discovered skill");
+
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+    );
+    assert!(
+        state
+            .pinned_skills
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&selected_name)),
+        "Space in /skills modal must pin the selected skill in TuiState"
+    );
+
+    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        state.skills_modal.is_none(),
+        "Enter in /skills modal must close modal"
+    );
+    assert_eq!(
+        state.pending_skill.as_ref().map(|(n, _)| n.as_str()),
+        Some(selected_name.as_str()),
+        "Enter in /skills modal must queue the selected skill once"
+    );
+
+    state.handle_slash("skills");
+    assert!(state.skills_modal.is_some());
+    handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(
+        state.skills_modal.is_none(),
+        "Esc in /skills modal must close modal"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct MockCompactProvider {
+    reply: String,
+    seen_tools_count: std::sync::Mutex<Option<usize>>,
+    seen_prompt: std::sync::Mutex<Option<String>>,
+}
+
+impl Provider for MockCompactProvider {
+    fn name(&self) -> &str {
+        "mock-compact"
+    }
+
+    fn complete(
+        &self,
+        request: &morpheus_runtime::providers::ProviderRequest,
+    ) -> morpheus_runtime::Result<morpheus_runtime::providers::ProviderResponse> {
+        *self.seen_tools_count.lock().unwrap() = Some(request.tools.len());
+        let joined = request
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        *self.seen_prompt.lock().unwrap() = Some(joined);
+        Ok(morpheus_runtime::providers::ProviderResponse::final_text(
+            self.reply.clone(),
+            120,
+            60,
+        ))
+    }
+}
+
+#[test]
+fn real_compact_uses_llm_provider_preserves_marks_handles_and_supports_continue() {
+    let long_goal = format!(
+        "Refactor session authentication and preserve every invariant {}",
+        "with detailed requirements ".repeat(15)
+    );
+    let handle = "sha256:abcdef0123456789abcdef0123456789";
+    let mark = "task-auth [Marked] verifier=cargo-test artifact=src/auth.rs sha256:1111222233334444";
+    let entries = vec![
+        EntryKind::User {
+            text: long_goal.clone(),
+            expanded: None,
+        },
+        EntryKind::Assistant {
+            harness: "morpheus".into(),
+            text: "Updated token validation in src/auth.rs and ran tests.".into(),
+            tools: vec![
+                ToolPill {
+                    tool: "edit".into(),
+                    summary: "src/auth.rs".into(),
+                    elided: None,
+                    is_error: false,
+                    running: false,
+                    started_at: None,
+                    duration_ms: Some(15),
+                },
+                ToolPill {
+                    tool: "bash".into(),
+                    summary: "cargo test auth_refresh_failed".into(),
+                    elided: Some(handle.into()),
+                    is_error: true,
+                    running: false,
+                    started_at: None,
+                    duration_ms: Some(42),
+                },
+            ],
+            footer: "ok".into(),
+            thought: None,
+        },
+    ];
+
+    // 1) LLM provider compaction: zero tools sent, focus passed, marks & handles preserved verbatim even if LLM omits them.
+    let provider = MockCompactProvider {
+        reply: "## Goal\nFix auth refresh.\n\n## Key Decisions\n- Keep token rotation atomic.\n\n## Modified Files & Symbols\n- `src/auth.rs`\n\n## Open Errors / Blockers\n- `auth_refresh_failed`\n\n## Verified Marks & Receipt Handles\n- (omitted by mock)\n\n## Next Steps\n- Fix refresh test.".into(),
+        seen_tools_count: std::sync::Mutex::new(None),
+        seen_prompt: std::sync::Mutex::new(None),
+    };
+    let res = build_compacted_context_with_provider(
+        &entries,
+        "morpheus",
+        "preserve auth refresh error",
+        &[mark.to_string()],
+        &[handle.to_string()],
+        Some((&provider, "mock-model")),
+    )
+    .expect("LLM compaction must succeed");
+    assert!(res.output.used_llm);
+    assert_eq!(*provider.seen_tools_count.lock().unwrap(), Some(0));
+    assert!(
+        provider
+            .seen_prompt
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap_or("")
+            .contains("preserve auth refresh error"),
+        "focus must reach the compaction provider"
+    );
+    assert!(res.compacted.contains("Fix auth refresh."), "{}", res.compacted);
+    assert!(
+        res.compacted.contains(mark),
+        "verified Mark must survive verbatim:\n{}",
+        res.compacted
+    );
+    assert!(
+        res.compacted.contains(handle),
+        "sha256 receipt handle must survive verbatim:\n{}",
+        res.compacted
+    );
+
+    // 2) Structured deterministic fallback (dry-run / offline / no-key): no 240-char stub,
+    // preserves modified files, open errors, focus, Marks, and handles.
+    let det = build_compacted_context_with_provider(
+        &entries,
+        "morpheus",
+        "focus on token rotation",
+        &[mark.to_string()],
+        &[handle.to_string()],
+        None,
+    )
+    .expect("deterministic compaction must succeed");
+    assert!(!det.output.used_llm);
+    assert!(det.compacted.contains("## Goal"), "{}", det.compacted);
+    assert!(
+        det.compacted.contains("focus on token rotation"),
+        "{}",
+        det.compacted
+    );
+    assert!(det.compacted.contains("src/auth.rs"), "{}", det.compacted);
+    assert!(
+        det.compacted.contains("auth_refresh_failed"),
+        "{}",
+        det.compacted
+    );
+    assert!(det.compacted.contains(mark), "{}", det.compacted);
+    assert!(det.compacted.contains(handle), "{}", det.compacted);
+
+    // 3) `/compact --continue <next instruction>` compacts context and immediately dispatches the next turn.
+    let dir = std::env::temp_dir().join(format!("morpheus-compact-continue-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.dry_run = true;
+    state.entries = entries;
+
+    state.handle_slash("compact --continue fix the failing auth test");
+    assert_eq!(
+        state.last_prompt.as_deref(),
+        Some("fix the failing auth test"),
+        "/compact --continue must immediately dispatch the next instruction"
+    );
+    assert!(
+        state
+            .pending_handoff
+            .as_deref()
+            .is_some_and(|ctx| ctx.contains("## Goal") && ctx.contains("src/auth.rs")),
+        "the dispatched turn must carry the structured compacted checkpoint: {:?}",
+        state.pending_handoff
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

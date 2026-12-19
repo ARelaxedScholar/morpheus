@@ -9,11 +9,11 @@ use std::path::PathBuf;
 #[command(
     name = "morpheus",
     version,
-    about = "One coherent control pane over every agent harness",
-    long_about = "Morpheus narrows a grant, gates what a model may see, records every \
-                  sighting on a hash-chained ledger, and issues Marks only from \
-                  deterministic verifiers. The chrome stays the same no matter which \
-                  harness runs underneath.",
+    about = "Fast single-binary terminal control plane for AI coding agents",
+    long_about = "Run and hotswap Claude Code, Codex, Antigravity (AGY), OpenCode, Pi, \
+                  and local or API models from one fast Rust terminal interface, with \
+                  non-invasive git /undo checkpoints, shared skills and MCP tools, and \
+                  deterministic verification.",
     arg_required_else_help = false
 )]
 pub struct Cli {
@@ -74,10 +74,10 @@ impl From<PermissionArg> for morpheus_runtime::PermissionPosture {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Write default role profiles and open the isolated profile store.
+    /// Initialize workspace profiles (.morpheus/profiles/) and local session store.
     Init,
 
-    /// Unified dashboard: workspace, harnesses, profiles, ledger and marks.
+    /// Show workspace status, installed harnesses, profiles, and verification state.
     Status,
 
     /// Inspect role profiles.
@@ -117,7 +117,7 @@ pub enum Command {
         list: bool,
     },
 
-    /// Narrow a grant, gate the sighting, then preview or dispatch.
+    /// Run a one-shot prompt (or dry-run preview) through any harness or model.
     Run(RunArgs),
 
     /// Inspect and resume durable orchestrator plan runs.
@@ -150,34 +150,36 @@ pub enum Command {
         action: Option<ArtifactsCmd>,
     },
 
-    /// Build and seal a mid-thread HandoffPacket.
+    /// Build and seal a mid-thread context handoff for switching harnesses.
     Swap(SwapArgs),
 
-    /// Record a deterministic Mark.
+    /// Run a deterministic check and record a signed verification receipt.
     Verify {
         #[command(subcommand)]
         action: VerifyCmd,
     },
 
-    /// Remember something (`learn <text>`) or card a verified Mark (`--mark`).
+    /// Save a reusable lesson (`learn <text>`) or promote a verified check (`--mark`).
     Learn(LearnArgs),
 
-    /// Forget a card by slug or summary text (the ledger Mark stays).
+    /// Forget a saved lesson by slug or summary text.
     Unlearn(UnlearnArgs),
 
-    /// Inspect the hash-chained sight ledger.
+    /// Inspect the tamper-evident session audit log.
     Ledger {
         #[command(subcommand)]
         action: Option<LedgerCmd>,
     },
 
     /// Manage Mark-promoted cards and the disposable FTS5 index.
+    #[command(hide = true)]
     Cards {
         #[command(subcommand)]
         action: Option<CardsCmd>,
     },
 
     /// Inspect elided receipt blobs by SHA-256 handle.
+    #[command(hide = true)]
     Handles {
         #[command(subcommand)]
         action: Option<HandlesCmd>,
@@ -210,6 +212,7 @@ pub enum Command {
     },
 
     /// Opt-in local/Tailscale HTTP+SSE phone bridge with the 4D Pentachoron PWA.
+    #[command(hide = true)]
     Remote(RemoteArgs),
 
     /// Inspect typed adapter and harness capabilities (`--json` for agents).

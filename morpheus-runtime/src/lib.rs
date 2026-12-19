@@ -16,6 +16,7 @@ pub mod ask;
 pub mod barricade;
 pub mod builtin_loop;
 pub mod codex;
+pub mod compaction;
 pub mod custom_commands;
 pub mod diagnostics;
 pub mod engine;
@@ -93,6 +94,11 @@ pub use ask::{
 pub use barricade::{reviewer_verdict_schema, BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
 pub use builtin_loop::{CompactionDecision, CompactionKind, DEDUP_TOOL_OUTPUT_MIN_BYTES};
 pub use codex::{CodexCancelHandle, CodexSession};
+pub use compaction::{
+    compact_deterministic, compact_with_provider, should_auto_compact, CompactionInput,
+    CompactionOutput, AUTO_COMPACT_THRESHOLD_PCT, COMPACTION_MAX_OUTPUT_TOKENS,
+    MAX_COMPACTION_TRANSCRIPT_BYTES,
+};
 pub use custom_commands::{
     discover as discover_custom_commands, expand as expand_custom_command,
     find as find_custom_command, CustomCommand, MAX_COMMAND_FILE_BYTES, MAX_EXPANDED_PROMPT_BYTES,
@@ -117,7 +123,9 @@ pub use handoff::{HandoffAudit, HandoffMessage, HandoffPacket};
 pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
 pub use http::{http_get, HttpGetResponse, DEFAULT_MAX_HTTP_BYTES};
 pub use instructions::{
-    discover_project_instructions, render_project_instructions_block, ProjectInstruction,
+    discover_all_instructions, discover_all_instructions_for, discover_global_instructions,
+    discover_project_instructions, glob_matches, render_all_instructions_block,
+    render_instructions_for, render_project_instructions_block, ProjectInstruction, RuleTrigger,
     MAX_INSTRUCTION_FILE_BYTES, MAX_TOTAL_INSTRUCTIONS_BYTES,
 };
 pub use issues::{
@@ -134,8 +142,9 @@ pub use ledger::{
 pub use mark::{verify_command, verify_edelweiss, verify_file_hash, Mark, VerificationReport};
 pub use mcp::{
     clear_mcp_caches, clear_mcp_disk_cache, McpCallResult, McpConfigFile, McpManager, McpRegistry,
-    McpServer, McpToolInfo, McpTransport, DEFAULT_MCP_CALL_TIMEOUT_MS,
-    DEFAULT_MCP_STARTUP_TIMEOUT_MS, MAX_MCP_TIMEOUT_MS, MCP_PROTOCOL_VERSION,
+    McpServer, McpSurface, McpToolInfo, McpToolMatch, McpTransport, DEFAULT_MCP_CALL_TIMEOUT_MS,
+    DEFAULT_MCP_STARTUP_TIMEOUT_MS, LAZY_MCP_TOOL_THRESHOLD, MAX_MCP_TIMEOUT_MS,
+    MCP_PROTOCOL_VERSION,
 };
 pub use memory::{now_unix_s, Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
 pub use models::{
@@ -204,7 +213,7 @@ pub use skill_mine::{
     extract_safe_commands, mine_skills_from_sequences, mine_skills_from_state_dir, parse_safe_argv,
     MinedSkillCandidate, MAX_MINED_STEPS, MIN_MINED_STEPS,
 };
-pub use skills::{Skill, SkillRegistry, COMPILED_SKILL_FILE};
+pub use skills::{Skill, SkillRegistry, COMPILED_SKILL_FILE, DEFAULT_PROMPT_INDEX_MAX_BYTES};
 pub use stash::{
     default_stash_db_path, StashAction, StashDraft, StashFilter, StashItem, StashSource,
     StashState, StashStore, StashTargetMode, STASH_DB_ENV,

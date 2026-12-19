@@ -426,12 +426,19 @@ pub fn pick_default_model(models: &[DiscoveredModel]) -> Option<DiscoveredModel>
 }
 
 /// Deterministic default resolution for a supplied catalog. Prefer an
-/// explicitly flagged model that is usable, then any usable model, then the
-/// flagged entry, then the first entry.
+/// explicitly flagged model that is usable, then any standard usable model
+/// (avoiding auto-picking `google/antigravity-*` ahead of standard models),
+/// then any usable model, then the flagged entry, then the first entry.
 fn pick_default(models: Vec<DiscoveredModel>) -> Option<DiscoveredModel> {
     if let Some(model) = models
         .iter()
         .find(|model| model.is_default && model.available)
+    {
+        return Some(model.clone());
+    }
+    if let Some(model) = models
+        .iter()
+        .find(|model| model.available && !is_opencode_antigravity_model(&model.id))
     {
         return Some(model.clone());
     }
@@ -813,7 +820,7 @@ fn discover_opencode(home: Option<&Path>, live: bool) -> Vec<DiscoveredModel> {
         {
             let mut models = parse_opencode_models_output(&out, "opencode models");
             if !models.is_empty() {
-                mark_default(&mut models, default.as_deref());
+                mark_opencode_default(&mut models, default.as_deref());
                 return models;
             }
         }
@@ -873,6 +880,52 @@ fn mark_default(models: &mut [DiscoveredModel], default: Option<&str>) {
     }
 }
 
+fn is_opencode_antigravity_model(id: &str) -> bool {
+    id.to_ascii_lowercase().starts_with("google/antigravity-")
+}
+
+fn opencode_auto_default_rank(id: &str) -> u8 {
+    let lower = id.to_ascii_lowercase();
+    if lower.starts_with("google/antigravity-") {
+        return 2;
+    }
+    if lower.starts_with("google/gemini-")
+        || lower.starts_with("deepseek/")
+        || lower.starts_with("anthropic/")
+        || lower.starts_with("openai/")
+        || lower.starts_with("github-copilot/")
+    {
+        return 0;
+    }
+    1
+}
+
+/// Mark `default` as the default entry for OpenCode. When no explicit default
+/// is configured, prefer standard authenticated models (`google/gemini-*`,
+/// `deepseek/*`, `anthropic/*`, `openai/*`, `github-copilot/*`) over
+/// `google/antigravity-*` models (which require Google Antigravity OAuth).
+fn mark_opencode_default(models: &mut [DiscoveredModel], default: Option<&str>) {
+    if let Some(default) = default {
+        let suffix = format!("/{default}");
+        if let Some(model) = models
+            .iter_mut()
+            .find(|model| model.id == default || model.id.ends_with(&suffix))
+        {
+            model.is_default = true;
+            return;
+        }
+    }
+    if !models.iter().any(|model| model.is_default) {
+        if let Some((best_idx, _)) = models
+            .iter()
+            .enumerate()
+            .min_by_key(|(idx, model)| (opencode_auto_default_rank(&model.id), *idx))
+        {
+            models[best_idx].is_default = true;
+        }
+    }
+}
+
 /// Optional top-level `model` is the default; each `provider.<p>.models` key
 /// becomes `p/model_id`.
 fn parse_opencode_config(text: &str, source: &str) -> Vec<DiscoveredModel> {
@@ -894,6 +947,7 @@ fn parse_opencode_config(text: &str, source: &str) -> Vec<DiscoveredModel> {
             models.push(make(id, Some(provider_name.clone()), is_default, source));
         }
     }
+    mark_opencode_default(&mut models, default_model);
     models
 }
 
@@ -2626,6 +2680,60 @@ models = ["vendor/model"]
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, vec!["openai/gpt-5.6-luna", "google/gemini-4-neon"]);
         assert_eq!(models[0].provider.as_deref(), Some("openai"));
+    }
+
+    #[test]
+    fn opencode_does_not_auto_pick_antigravity_ahead_of_standard_models() {
+        // Live `opencode models` output sorted alphabetically places
+        // `google/antigravity-*` before `google/gemini-*`, `openai/*`, etc.
+        let live_text = "\
+google/antigravity-claude-opus-4-6\n\
+google/antigravity-gemini-3-pro\n\
+google/gemini-2.5-pro\n\
+deepseek/deepseek-chat\n\
+openai/gpt-5\n";
+        let mut live_models = parse_opencode_models_output(live_text, "opencode models");
+        mark_opencode_default(&mut live_models, None);
+        let picked = pick_default_model(&live_models).expect("picked model");
+        assert_eq!(picked.id, "google/gemini-2.5-pro");
+
+        // Even when `pick_default_model` is called directly without `is_default` flags,
+        // it avoids auto-picking `google/antigravity-*` ahead of standard models.
+        let unflagged = parse_opencode_models_output(live_text, "opencode models");
+        let unflagged_picked = pick_default_model(&unflagged).expect("unflagged picked");
+        assert_eq!(unflagged_picked.id, "google/gemini-2.5-pro");
+
+        // Config file without explicit top-level `model` also avoids `google/antigravity-*`.
+        let cfg = r#"{
+            "provider": {
+                "google": {"models": {"antigravity-claude-opus": {}, "gemini-2.5-flash": {}}},
+                "github-copilot": {"models": {"gpt-4.1": {}}}
+            }
+        }"#;
+        let cfg_models = parse_opencode_config(cfg, "test");
+        let cfg_picked = pick_default_model(&cfg_models).expect("cfg picked");
+        assert_ne!(cfg_picked.id, "google/antigravity-claude-opus");
+        assert!(
+            cfg_picked.id == "google/gemini-2.5-flash"
+                || cfg_picked.id == "github-copilot/gpt-4.1"
+        );
+
+        // Explicit user config `"model": "google/antigravity-..."` is still respected.
+        let mut explicit_models = parse_opencode_models_output(live_text, "opencode models");
+        mark_opencode_default(&mut explicit_models, Some("google/antigravity-gemini-3-pro"));
+        let explicit_picked = pick_default_model(&explicit_models).expect("explicit picked");
+        assert_eq!(explicit_picked.id, "google/antigravity-gemini-3-pro");
+
+        // If only `google/antigravity-*` models exist, still fall back to one.
+        let mut only_ag = parse_opencode_models_output(
+            "google/antigravity-gemini-3-pro\n",
+            "opencode models",
+        );
+        mark_opencode_default(&mut only_ag, None);
+        assert_eq!(
+            pick_default_model(&only_ag).unwrap().id,
+            "google/antigravity-gemini-3-pro"
+        );
     }
 
     #[test]

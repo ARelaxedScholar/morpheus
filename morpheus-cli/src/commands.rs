@@ -4907,6 +4907,9 @@ impl EventSink for BuiltinCliSink<'_> {
                     morpheus_runtime::CompactionKind::StaleReceiptElision => "compacted (stale)",
                     morpheus_runtime::CompactionKind::DuplicateToolOutput => "deduped",
                     morpheus_runtime::CompactionKind::StaleImageEviction => "image evicted",
+                    morpheus_runtime::CompactionKind::ContextWindowAutoCompaction => {
+                        "auto-compacted"
+                    }
                 };
                 let target = decision.tool.as_deref().unwrap_or(decision.ref_id.as_str());
                 println!(

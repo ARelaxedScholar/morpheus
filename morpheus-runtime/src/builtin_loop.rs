@@ -83,6 +83,34 @@ pub fn estimate_tokens(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(4)
 }
 
+/// Infer a conservative context window (in tokens) from well-known production
+/// model identifiers when the caller does not specify `context_window`.
+/// Returns `None` for unknown or scripted test models so offline tests never
+/// trigger unexpected compaction.
+fn infer_context_window(model: &str) -> Option<u64> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with("scripted") || lower.starts_with("test") {
+        return None;
+    }
+    if lower.contains("gemini") {
+        return Some(1_000_000);
+    }
+    if lower.contains("claude") || lower.contains("gpt-5") || lower.contains("gpt-4.1") {
+        return Some(200_000);
+    }
+    if lower.contains("gpt-4o")
+        || lower.contains("gpt-4-turbo")
+        || lower.contains("o1")
+        || lower.contains("o3")
+        || lower.contains("o4")
+        || lower.contains("codex")
+        || lower.contains("deepseek")
+    {
+        return Some(128_000);
+    }
+    None
+}
+
 /// Why a turn's context payload was compacted or elided to a handle reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +119,7 @@ pub enum CompactionKind {
     StaleReceiptElision,
     DuplicateToolOutput,
     StaleImageEviction,
+    ContextWindowAutoCompaction,
 }
 
 /// One observable compaction, elision, or deduplication decision made by the
@@ -289,6 +318,13 @@ pub struct BuiltinLoopRequest<'a> {
     pub cancel: Option<Arc<AtomicBool>>,
     /// Optional steering mailbox drained at every tool boundary.
     pub steer: Option<SteerMailbox>,
+    /// Active skill names whose `allowed-tools` declarations strictly narrow
+    /// the active tool surface for this run (never widening the Grant).
+    pub active_skills: Vec<String>,
+    /// Optional model context window in tokens for automatic structured
+    /// compaction at >= 80% utilization. When `None`, inferred from the model
+    /// id when known.
+    pub context_window: Option<u64>,
 }
 
 impl<'a> BuiltinLoopRequest<'a> {
@@ -315,6 +351,8 @@ impl<'a> BuiltinLoopRequest<'a> {
             read_only: false,
             cancel: None,
             steer: None,
+            active_skills: Vec::new(),
+            context_window: None,
         }
     }
 
@@ -365,6 +403,20 @@ impl<'a> BuiltinLoopRequest<'a> {
     /// caller to re-send.
     pub fn with_steer(mut self, steer: SteerMailbox) -> Self {
         self.steer = Some(steer);
+        self
+    }
+
+    /// Declare active skill names whose `allowed-tools` strictly narrow the
+    /// active tool list for this run.
+    pub fn with_active_skills(mut self, active_skills: Vec<String>) -> Self {
+        self.active_skills = active_skills;
+        self
+    }
+
+    /// Override the model context window (in tokens) used to decide when
+    /// automatic structured compaction triggers (>= 80% utilization).
+    pub fn with_context_window(mut self, context_window: Option<u64>) -> Self {
+        self.context_window = context_window;
         self
     }
 }
@@ -767,11 +819,14 @@ fn role_guidance(role: &str, has_dispatch: bool) -> Option<&'static str> {
 }
 
 /// Build the full (uncollapsed) system prompt from the granted sections.
+#[allow(clippy::too_many_arguments)]
 fn full_system_prompt(
     role: &RoleProfile,
     grant: Grant,
     workspace: &str,
     project_instructions: Option<&str>,
+    mcp_inventory: Option<&str>,
+    skills_index: Option<&str>,
     tools: &[ToolDefinition],
     fuel: u64,
 ) -> String {
@@ -792,6 +847,14 @@ fn full_system_prompt(
             out.push_str(&format!("- {}: {}\n", tool.name, tool.description));
         }
         out.push_str("Paths are workspace-relative unless absolute inside the workspace.\n");
+        if let Some(inventory) = mcp_inventory {
+            out.push_str(inventory);
+            out.push('\n');
+        }
+        if let Some(skills) = skills_index {
+            out.push_str(skills);
+            out.push('\n');
+        }
     }
     if section_granted(grant.prompt_sections, "safety") {
         out.push_str(
@@ -878,6 +941,8 @@ struct LoopState<'a> {
     seen_tool_outputs: HashMap<String, (String, String)>,
     compaction_decisions: Vec<CompactionDecision>,
     deduped_tool_outputs: usize,
+    context_window: Option<u64>,
+    last_compacted_message_count: usize,
     cancel: Option<Arc<AtomicBool>>,
     steer: Option<SteerMailbox>,
     agent_store: Option<crate::AgentStore>,
@@ -911,16 +976,34 @@ impl<'a> LoopState<'a> {
         };
         // MCP tools are user-configured authority, so they only enter the
         // surface when the role explicitly grants the `mcp` toolset. Read-only
-        // roles see only tools that declare MCP's `readOnlyHint`.
+        // roles see only tools that declare MCP's `readOnlyHint`. When total
+        // tools exceed `LAZY_MCP_TOOL_THRESHOLD`, raw schemas are deferred
+        // behind a compact `<mcp_servers>` inventory + `mcp_search_tools`/`mcp_call`.
+        let mcp_read_only = !workspace_granted(grant.workspaces, "repo_write");
+        let mut mcp_inventory: Option<String> = None;
+        let mut has_mcp_surface = false;
         let mut extension_tools =
             if policy.freehand == FreehandMode::Off && toolset_granted(grant.toolsets, "mcp") {
-                engine
-                    .mcp()
-                    .tool_definitions(!workspace_granted(grant.workspaces, "repo_write"))
+                match engine.mcp().tool_surface_default(mcp_read_only) {
+                    crate::mcp::McpSurface::Empty => Vec::new(),
+                    crate::mcp::McpSurface::Direct(defs) => {
+                        has_mcp_surface = !defs.is_empty();
+                        defs
+                    }
+                    crate::mcp::McpSurface::Lazy {
+                        inventory_block, ..
+                    } => {
+                        has_mcp_surface = true;
+                        mcp_inventory = Some(inventory_block);
+                        vec![
+                            crate::tools::mcp_search_tools_tool(),
+                            crate::tools::mcp_call_tool(),
+                        ]
+                    }
+                }
             } else {
                 Vec::new()
             };
-        let has_mcp_tools = !extension_tools.is_empty();
         let inside_dispatch = crate::tools::is_inside_dispatch();
         // Delegated built-in workers (including read-only reviewers) get direct
         // peer messaging when freehand is off. Top-level turns, Freehand A2,
@@ -928,12 +1011,47 @@ impl<'a> LoopState<'a> {
         if inside_dispatch && policy.freehand == FreehandMode::Off {
             extension_tools.push(crate::tools::agent_message_tool());
         }
-        let active = Arc::new(active_tools_with_extensions(
-            grant,
-            policy,
-            &plugins,
-            &extension_tools,
-        ));
+        let skills_granted = toolset_granted(grant.toolsets, "skills");
+        // Load cached cross-harness skills once when the `skills` toolset is
+        // granted so progressive `<skills>` disclosure and active skill
+        // `allowed-tools` narrowing share the same fingerprinted snapshot.
+        let skills_registry = skills_granted.then(|| engine.skills());
+        let skills_index = skills_registry.as_ref().and_then(|registry| {
+            registry.prompt_index_block(crate::skills::DEFAULT_PROMPT_INDEX_MAX_BYTES)
+        });
+        let mut active_skill_allowed_specs: Vec<String> = Vec::new();
+        let mut active_skill_blocks: Vec<String> = Vec::new();
+        if let Some(registry) = skills_registry.as_ref() {
+            for skill_name in &request.active_skills {
+                let Some(skill) = registry.get(skill_name) else {
+                    continue;
+                };
+                if let Some(spec) = skill
+                    .allowed_tools
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    active_skill_allowed_specs.push(spec.to_string());
+                }
+                let marker = format!("[MORPHEUS SKILL · {} ·", skill.name);
+                if !request.user_prompt.contains(&marker) {
+                    active_skill_blocks.push(skill.prompt_block());
+                }
+            }
+        }
+        let mut active_vec =
+            active_tools_with_extensions(grant, policy, &plugins, &extension_tools);
+        // Enforce active skills' `allowed-tools` frontmatter by strictly
+        // narrowing (never widening!) the already-granted tool surface.
+        if !active_skill_allowed_specs.is_empty() {
+            active_vec.retain(|tool| {
+                active_skill_allowed_specs
+                    .iter()
+                    .all(|spec| crate::tools::skill_allows_tool(spec, tool.name.as_ref()))
+            });
+        }
+        let active = Arc::new(active_vec);
         let mut expanded_policy = policy;
         expanded_policy.freehand = FreehandMode::Off;
         // Freehand is off by default, so the "expanded" tool set is usually the
@@ -942,8 +1060,16 @@ impl<'a> LoopState<'a> {
         let expanded_tools: &[ToolDefinition] = if expanded_policy.freehand == policy.freehand {
             &active
         } else {
-            expanded_storage =
+            let mut expanded_vec =
                 active_tools_with_extensions(grant, expanded_policy, &plugins, &extension_tools);
+            if !active_skill_allowed_specs.is_empty() {
+                expanded_vec.retain(|tool| {
+                    active_skill_allowed_specs
+                        .iter()
+                        .all(|spec| crate::tools::skill_allows_tool(spec, tool.name.as_ref()))
+                });
+            }
+            expanded_storage = expanded_vec;
             &expanded_storage
         };
         let workspace = engine.workspace().display().to_string();
@@ -953,10 +1079,20 @@ impl<'a> LoopState<'a> {
             grant,
             &workspace,
             project_instructions.as_deref(),
+            mcp_inventory.as_deref(),
+            skills_index.as_deref(),
             expanded_tools,
             grant.max_fuel,
         );
         let mut minimal = collapsed.then(|| minimal_system_prompt(request.role, grant, &workspace));
+        for block in &active_skill_blocks {
+            full_system.push_str("\n\n");
+            full_system.push_str(block.trim_end());
+            if let Some(prompt) = &mut minimal {
+                prompt.push_str("\n\n");
+                prompt.push_str(block.trim_end());
+            }
+        }
         // Verified cards fire on every granted turn, freehand or not. This is
         // not a mode: recall is automatic, ranked by recency and use, so memory
         // decays when it stops being useful and rises when it keeps landing.
@@ -1012,8 +1148,10 @@ impl<'a> LoopState<'a> {
         if toolset_granted(grant.toolsets, "skills") {
             executor = executor.with_skills_lazy(|| engine.skills());
         }
-        if has_mcp_tools {
-            executor = executor.with_mcp(engine.mcp().clone());
+        if has_mcp_surface {
+            executor = executor
+                .with_mcp(engine.mcp().clone())
+                .with_mcp_read_only(mcp_read_only);
         }
         if inside_dispatch {
             executor = executor.with_agent_id(engine.tab());
@@ -1084,10 +1222,134 @@ impl<'a> LoopState<'a> {
             seen_tool_outputs: HashMap::new(),
             compaction_decisions: Vec::new(),
             deduped_tool_outputs: 0,
+            context_window: request
+                .context_window
+                .or_else(|| infer_context_window(&request.ctx.model)),
+            last_compacted_message_count: 0,
             cancel: request.cancel,
             steer: request.steer,
             agent_store: inside_dispatch.then(|| crate::AgentStore::new(engine.state_dir())),
         })
+    }
+
+    fn collect_verified_marks_for_compaction(&self) -> Vec<String> {
+        let Ok(rows) = self.engine.ledger().rows() else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter(|row| row.kind == crate::ledger::RowKind::MarkRecorded)
+            .filter_map(|row| {
+                row.mark.map(|mark| {
+                    format!(
+                        "mark:{} ({}) ref={} sha256:{} row=sha256:{}",
+                        mark.task_id,
+                        mark.verifier,
+                        mark.artifact_ref,
+                        mark.artifact_sha256,
+                        row.row_sha256
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn collect_active_handles_for_compaction(&self) -> Vec<String> {
+        let mut handles = Vec::new();
+        for decision in &self.compaction_decisions {
+            if !decision.handle.trim().is_empty() && !handles.contains(&decision.handle) {
+                handles.push(decision.handle.clone());
+            }
+        }
+        for reference in &self.pending.refs {
+            if !reference.handle.trim().is_empty() && !handles.contains(&reference.handle) {
+                handles.push(reference.handle.clone());
+            }
+        }
+        handles
+    }
+
+    fn maybe_auto_compact_context(
+        &mut self,
+        turn: u64,
+        used_tokens: u64,
+        provider: &dyn Provider,
+        sink: &mut dyn EventSink,
+    ) -> Result<bool> {
+        let Some(window) = self.context_window else {
+            return Ok(false);
+        };
+        if !crate::compaction::should_auto_compact(used_tokens, window) {
+            return Ok(false);
+        }
+        if self.messages.len() < 2 || self.messages.len() <= self.last_compacted_message_count {
+            return Ok(false);
+        }
+
+        let verified_marks = self.collect_verified_marks_for_compaction();
+        let active_handles = self.collect_active_handles_for_compaction();
+        let snapshot_bytes = serde_json::to_vec(self.messages.as_ref())?;
+        let original_bytes = snapshot_bytes.len() as u64;
+        let transcript_receipt = self.engine.memory().put_receipt(&snapshot_bytes)?;
+        let mut all_handles = active_handles;
+        if !all_handles.contains(&transcript_receipt.handle) {
+            all_handles.push(transcript_receipt.handle.clone());
+        }
+
+        let input = crate::compaction::CompactionInput {
+            messages: self.messages.as_slice(),
+            focus: None,
+            verified_marks: &verified_marks,
+            active_handles: &all_handles,
+        };
+        let output = crate::compaction::compact_with_provider(provider, &self.model, &input);
+        let checkpoint_text = format!(
+            "[CONVERSATION CHECKPOINT · auto-compacted {} messages · full transcript {}]\n\n{}\n\nContinue from this checkpoint.",
+            output.original_messages, transcript_receipt.handle, output.summary
+        );
+        let retained_bytes = checkpoint_text.len() as u64;
+        let saved_tokens = sat_sub(
+            estimate_tokens(original_bytes as usize),
+            estimate_tokens(retained_bytes as usize),
+        );
+        self.messages = Arc::new(vec![Message::user_text(checkpoint_text)]);
+        self.last_compacted_message_count = self.messages.len();
+        self.elided_bytes = self.elided_bytes.saturating_add(transcript_receipt.bytes);
+        let ref_id = format!("{turn}:auto_compact");
+        if self.policy.receipts == ReceiptsMode::Handle {
+            self.pending.refs.push(ElidedRef::new(
+                ref_id.clone(),
+                transcript_receipt.handle.clone(),
+                transcript_receipt.bytes,
+            ));
+            self.pending.tokens = self.pending.tokens.saturating_add(saved_tokens);
+        }
+
+        let decision = CompactionDecision {
+            turn,
+            kind: CompactionKind::ContextWindowAutoCompaction,
+            ref_id,
+            tool: None,
+            handle: transcript_receipt.handle,
+            original_bytes,
+            retained_bytes,
+            saved_tokens,
+            reason: format!(
+                "context utilization reached {used_tokens}/{window} tokens (>= {}%; used_llm={})",
+                crate::compaction::AUTO_COMPACT_THRESHOLD_PCT,
+                output.used_llm
+            ),
+        };
+        crate::diagnostics::record(
+            crate::diagnostics::DiagnosticEventKind::Phase,
+            Some("builtin"),
+            format!(
+                "turn {turn} auto-compacted {} messages ({used_tokens}/{window} tok, used_llm={})",
+                output.original_messages, output.used_llm
+            ),
+        );
+        sink.emit(&BuiltinEvent::Compacted(decision.clone()));
+        self.compaction_decisions.push(decision);
+        Ok(true)
     }
 
     /// Drain unread agent messages queued while this worker was `pending` so
@@ -1422,7 +1684,17 @@ pub fn run_builtin_loop(
                 }
             }
         }
-        let plan = state.plan_turn()?;
+        let mut plan = state.plan_turn()?;
+        let pre_compact_tokens = plan.shape.prefix_tokens;
+        if state
+            .context_window
+            .is_some_and(|w| crate::compaction::should_auto_compact(pre_compact_tokens, w))
+        {
+            // Drop `plan` before mutating `state.messages` so the Arc is unique.
+            drop(plan);
+            let _ = state.maybe_auto_compact_context(turn, pre_compact_tokens, provider, sink)?;
+            plan = state.plan_turn()?;
+        }
         let ctx = state.turn_context(turn, &plan);
         let metrics = match state.engine.gate_sight(
             &ctx,

@@ -22,9 +22,9 @@ use morpheus_core::{
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-type InstructionsCache = Arc<Mutex<Option<(bool, Option<String>)>>>;
+type InstructionsCache = Arc<Mutex<Option<(bool, Option<PathBuf>, Option<String>)>>>;
 
 /// Marker file created by [`MorpheusEngine::write_default_profiles`] inside
 /// `<workspace>/.morpheus/profiles/` so `open_inner` distinguishes an
@@ -58,7 +58,7 @@ pub struct MorpheusEngine {
     /// Built on first use: discovering every harness's MCP configs is not
     /// free, and most commands never ask for a server.
     mcp: OnceLock<McpManager>,
-    skills_cache: Arc<OnceLock<SkillRegistry>>,
+    skills_cache: Arc<RwLock<Option<(u64, SkillRegistry)>>>,
     instructions_cache: InstructionsCache,
 }
 
@@ -196,7 +196,7 @@ impl MorpheusEngine {
             profiles,
             plugins: Arc::new(OnceLock::new()),
             mcp: OnceLock::new(),
-            skills_cache: Arc::new(OnceLock::new()),
+            skills_cache: Arc::new(RwLock::new(None)),
             instructions_cache: Arc::new(Mutex::new(None)),
         })
     }
@@ -229,31 +229,58 @@ impl MorpheusEngine {
         })
     }
 
-    /// Cached cross-harness skill registry for this workspace (lazy-populated
-    /// once per engine and shared across turns and forked child tabs).
+    /// Cached cross-harness skill registry for this workspace, validated
+    /// against a fast directory mtime/entry fingerprint so on-disk edits and
+    /// `/reload` immediately take effect without re-parsing unchanged skills.
     pub fn skills(&self) -> SkillRegistry {
-        self.skills_cache
-            .get_or_init(|| SkillRegistry::discover_for(Some(&self.workspace)))
-            .clone()
+        let fp = SkillRegistry::fingerprint(Some(&self.workspace));
+        if let Ok(guard) = self.skills_cache.read() {
+            if let Some((cached_fp, ref registry)) = *guard {
+                if cached_fp == fp {
+                    return registry.clone();
+                }
+            }
+        }
+        self.reload_skills()
     }
 
-    /// Cached workspace project instructions block, keyed by trust posture so
-    /// trusting/untrusting a workspace immediately takes effect while avoiding
-    /// per-turn disk reads and SHA-256 hashing.
+    /// Force-refresh the cached cross-harness skill registry from disk and
+    /// return the updated registry. Used by `/reload` and `/skills reload`.
+    pub fn reload_skills(&self) -> SkillRegistry {
+        let fp = SkillRegistry::fingerprint(Some(&self.workspace));
+        let registry = SkillRegistry::discover_for(Some(&self.workspace));
+        let mut guard = self
+            .skills_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((fp, registry.clone()));
+        registry
+    }
+
+    /// Cached workspace + global user instructions block, keyed by trust
+    /// posture and `HOME` so trusting/untrusting a workspace immediately takes
+    /// effect while avoiding per-turn disk reads and SHA-256 hashing.
+    /// Global user rules stay active in both untrusted and trusted workspaces;
+    /// repository rules are only loaded when the workspace is trusted.
     pub fn project_instructions_block(&self) -> Option<String> {
         let trusted = crate::trust::is_workspace_trusted(&self.workspace);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
         let mut guard = self
             .instructions_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_trusted, ref block)) = *guard {
-            if cached_trusted == trusted {
+        if let Some((cached_trusted, ref cached_home, ref block)) = *guard {
+            if cached_trusted == trusted && *cached_home == home {
                 return block.clone();
             }
         }
-        let block =
-            crate::instructions::render_project_instructions_block(&self.workspace, trusted);
-        *guard = Some((trusted, block.clone()));
+        let block = crate::instructions::render_all_instructions_block(
+            Some(&self.workspace),
+            home.as_deref(),
+            trusted,
+            &[],
+        );
+        *guard = Some((trusted, home, block.clone()));
         block
     }
 
@@ -290,7 +317,10 @@ impl MorpheusEngine {
 
     #[cfg(test)]
     pub(crate) fn skills_initialized(&self) -> bool {
-        self.skills_cache.get().is_some()
+        self.skills_cache
+            .read()
+            .ok()
+            .is_some_and(|guard| guard.is_some())
     }
 
     #[cfg(test)]

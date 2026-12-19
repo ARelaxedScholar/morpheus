@@ -428,16 +428,72 @@ fn list_skills_tool() -> ToolDefinition {
     )
 }
 
+pub fn mcp_search_tools_tool() -> ToolDefinition {
+    ToolDefinition::builtin(
+        "mcp_search_tools",
+        "Search deferred MCP server tools by keyword or server name. Returns matching tool names, descriptions, and compact input schemas so you can invoke them with mcp_call.",
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search keywords (e.g. 'github issue', 'calendar', 'search'). Empty string lists top tools."
+                },
+                "server": {
+                    "type": "string",
+                    "description": "Optional MCP server name to restrict search to."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum matches to return (1-25, default 10)."
+                }
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+pub fn mcp_call_tool() -> ToolDefinition {
+    ToolDefinition::builtin(
+        "mcp_call",
+        "Invoke a deferred MCP tool discovered via mcp_search_tools by server name, tool name, and arguments object.",
+        json!({
+            "type": "object",
+            "properties": {
+                "server": {
+                    "type": "string",
+                    "description": "MCP server name exactly as shown in <mcp_servers> or mcp_search_tools."
+                },
+                "tool": {
+                    "type": "string",
+                    "description": "Native MCP tool name on that server."
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "JSON arguments matching the tool's input_schema (defaults to {})."
+                }
+            },
+            "required": ["server", "tool"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 fn load_skill_tool() -> ToolDefinition {
     ToolDefinition::builtin(
         "load_skill",
-        "Load a skill discovered by list_skills, or execute a compiled DAG skill in-process with run=true and optional args.",
+        "Load a skill discovered by list_skills, read a bundled file inside the skill directory with file='<rel_path>', or execute a compiled DAG skill in-process with run=true and optional args.",
         json!({
             "type": "object",
             "properties": {
                 "name": {
                     "type": "string",
                     "description": "Skill name exactly as reported by list_skills."
+                },
+                "file": {
+                    "type": "string",
+                    "description": "Optional relative path to a bundled resource file inside the skill root (e.g. 'references/guide.md', 'scripts/check.sh'). Strictly confined to the skill directory."
                 },
                 "run": {
                     "type": "boolean",
@@ -453,6 +509,139 @@ fn load_skill_tool() -> ToolDefinition {
             "additionalProperties": false
         }),
     )
+}
+
+/// Evaluate a skill's `allowed-tools` frontmatter declaration against a
+/// Morpheus runtime tool name.
+///
+/// Supports comma- and space-separated lists, parameterized declarations like
+/// `Bash(git *)`, `*` wildcards, and cross-harness tool aliases (e.g.
+/// `Read` -> `read`, `Grep`/`Glob` -> `search`, `Edit`/`MultiEdit` -> `edit`,
+/// `Write` -> `write`, `Bash`/`Shell` -> `bash`, `WebFetch` -> `webfetch`).
+/// Callers MUST only use this to strictly narrow an already-granted toolset.
+pub fn skill_allows_tool(allowed_tools: &str, tool_name: &str) -> bool {
+    let entries = split_allowed_tools_spec(allowed_tools);
+    if entries.is_empty() {
+        return true;
+    }
+    let tool_lc = tool_name.trim().to_ascii_lowercase();
+    if tool_lc.is_empty() {
+        return false;
+    }
+    entries.into_iter().any(|entry| {
+        let base = entry
+            .split_once('(')
+            .map(|(head, _)| head)
+            .unwrap_or(&entry)
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_ascii_lowercase();
+        if base.is_empty() {
+            return false;
+        }
+        if base == "*" || base == tool_lc {
+            return true;
+        }
+        if base.contains('*') && wildcard_matches(&base, &tool_lc) {
+            return true;
+        }
+        if base == "mcp"
+            && (tool_lc == "mcp_search_tools"
+                || tool_lc == "mcp_call"
+                || tool_lc.starts_with("mcp__"))
+        {
+            return true;
+        }
+        if let Some(mapped) = map_skill_tool_alias(&base) {
+            if mapped == tool_lc {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn split_allowed_tools_spec(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut paren_depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => {
+                paren_depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' | '\n' | '\r' | '\t' | ' ' if paren_depth == 0 => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+fn map_skill_tool_alias(token: &str) -> Option<&'static str> {
+    match token {
+        "read" | "read_file" | "view" | "view_file" => Some("read"),
+        "search" | "grep" | "glob" | "find" | "rg" | "grep_search" | "find_by_name" => {
+            Some("search")
+        }
+        "write" | "write_file" | "create_file" | "write_to_file" => Some("write"),
+        "edit" | "edit_file" | "multiedit" | "multi_edit" | "patch" | "apply_patch"
+        | "replace_file_content" => Some("edit"),
+        "bash" | "shell" | "exec" | "terminal" | "run_command" => Some("bash"),
+        "webfetch" | "web_fetch" | "fetch" | "read_url_content" => Some("webfetch"),
+        "dispatch" | "agent" | "task" | "subagent" => Some("dispatch"),
+        "list_skills" => Some("list_skills"),
+        "load_skill" | "skill" => Some("load_skill"),
+        "read_handle" => Some("read_handle"),
+        "edelweiss_verify" => Some("edelweiss_verify"),
+        "mcp_search_tools" => Some("mcp_search_tools"),
+        "mcp_call" => Some("mcp_call"),
+        _ => None,
+    }
+}
+
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let mut rest = text;
+    if !parts[0].is_empty() {
+        let Some(after) = rest.strip_prefix(parts[0]) else {
+            return false;
+        };
+        rest = after;
+    }
+    let last = *parts.last().unwrap_or(&"");
+    let middle = &parts[1..parts.len() - 1];
+    for part in middle {
+        if part.is_empty() {
+            continue;
+        }
+        let Some(pos) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[pos + part.len()..];
+    }
+    if !last.is_empty() {
+        return rest.ends_with(last);
+    }
+    true
 }
 
 fn edelweiss_verify_tool() -> ToolDefinition {
@@ -1282,6 +1471,7 @@ pub struct ToolExecutor<'a> {
     /// nothing for scanning every harness root.
     skills: Option<Box<dyn Fn() -> SkillRegistry + Send + Sync + 'a>>,
     mcp: Option<McpManager>,
+    mcp_read_only: bool,
     filter: Option<Box<dyn OutputFilter + 'a>>,
     /// Cooperative cancellation inherited from the turn that owns this
     /// executor. A running `bash` tool polls it and kills its child; a
@@ -1323,6 +1513,7 @@ impl<'a> ToolExecutor<'a> {
             in_process_dispatch: None,
             skills: None,
             mcp: None,
+            mcp_read_only: false,
             filter: None,
             cancel: None,
             agent_id: None,
@@ -1414,6 +1605,13 @@ impl<'a> ToolExecutor<'a> {
         self
     }
 
+    /// Enforce read-only (`readOnlyHint`) gating on lazy `mcp_search_tools`
+    /// and `mcp_call` invocations.
+    pub fn with_mcp_read_only(mut self, read_only: bool) -> Self {
+        self.mcp_read_only = read_only;
+        self
+    }
+
     /// Install a different tool-result filter. The loop itself does not change.
     pub fn with_filter(mut self, filter: impl OutputFilter + 'a) -> Self {
         self.filter = Some(Box::new(filter));
@@ -1444,7 +1642,7 @@ impl<'a> ToolExecutor<'a> {
     pub fn is_parallel_safe(&self, call: &ToolCall) -> bool {
         matches!(
             call.name.as_str(),
-            "read" | "search" | "list_skills" | "read_handle" | "webfetch"
+            "read" | "search" | "list_skills" | "read_handle" | "webfetch" | "mcp_search_tools"
         ) || (call.name == "load_skill"
             && !call
                 .input
@@ -1493,6 +1691,8 @@ impl<'a> ToolExecutor<'a> {
             "dispatch" => self.dispatch(&call.input),
             "list_skills" => self.list_skills(&call.input),
             "load_skill" => self.load_skill(&call.input),
+            "mcp_search_tools" => self.mcp_search_tools(&call.input),
+            "mcp_call" => self.mcp_call(&call.input),
             "edelweiss_verify" => self
                 .edelweiss_verify(&call.input)
                 .map(|(c, e)| (c, e, Vec::new())),
@@ -1638,8 +1838,49 @@ impl<'a> ToolExecutor<'a> {
         Ok(normalize_lexically(&joined))
     }
 
+    /// Resolve a path for read-only inspection (`read` tool).
+    ///
+    /// Workspace paths follow [`Self::resolve`]. If a path lies outside the
+    /// workspace root and skills are attached, files strictly inside a
+    /// discovered skill's canonical directory are also readable so the model
+    /// can open bundled global skill docs without widening write containment.
+    fn resolve_read(&self, raw: &str) -> Result<PathBuf> {
+        match self.resolve(raw) {
+            Ok(path) => Ok(path),
+            Err(workspace_err) => {
+                let Some(load) = self.skills.as_ref() else {
+                    return Err(workspace_err);
+                };
+                let requested = Path::new(raw);
+                if !requested.is_absolute() {
+                    return Err(workspace_err);
+                }
+                let Ok(canonical) = std::fs::canonicalize(requested) else {
+                    return Err(workspace_err);
+                };
+                let registry = load();
+                let allowed = registry
+                    .skill_root_dirs()
+                    .iter()
+                    .any(|skill_root| canonical.starts_with(skill_root))
+                    || registry.skills().iter().any(|skill| {
+                        skill
+                            .path
+                            .parent()
+                            .and_then(|parent| std::fs::canonicalize(parent).ok())
+                            .is_some_and(|skill_root| canonical.starts_with(&skill_root))
+                    });
+                if allowed {
+                    Ok(canonical)
+                } else {
+                    Err(workspace_err)
+                }
+            }
+        }
+    }
+
     fn read(&self, input: &Value) -> Result<(String, bool)> {
-        let path = self.resolve(required_str(input, "path")?)?;
+        let path = self.resolve_read(required_str(input, "path")?)?;
         let metadata = std::fs::metadata(&path)?;
         if metadata.is_dir() {
             return Err(RuntimeError::Tool(format!(
@@ -2139,6 +2380,83 @@ impl<'a> ToolExecutor<'a> {
         ))
     }
 
+    fn mcp_search_tools(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
+        let Some(mcp) = self.mcp.as_ref() else {
+            return Err(RuntimeError::Tool(
+                "MCP is not available for this role".into(),
+            ));
+        };
+        let query = input
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let server = input
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let limit = optional_u64(input, "limit")?.unwrap_or(10).clamp(1, 25) as usize;
+        let matches = mcp.search_tools(query, server, self.mcp_read_only, limit);
+        if matches.is_empty() {
+            let scope = server
+                .map(|s| format!(" on server {s:?}"))
+                .unwrap_or_default();
+            return Ok((
+                format!(
+                    "no MCP tools matched query {query:?}{scope}. Try a broader keyword or empty query."
+                ),
+                false,
+                Vec::new(),
+            ));
+        }
+        let mut lines = Vec::with_capacity(matches.len() + 1);
+        lines.push(format!(
+            "Found {} matching MCP tool(s). Call mcp_call(server, tool, arguments) to invoke one:",
+            matches.len()
+        ));
+        for item in matches {
+            let ro = if item.read_only { " [read_only]" } else { "" };
+            let desc = if item.description.is_empty() {
+                "(no description)".to_string()
+            } else {
+                item.description
+            };
+            let schema_str =
+                serde_json::to_string(&item.input_schema).unwrap_or_else(|_| "{}".into());
+            let schema_preview = if schema_str.len() > 1024 {
+                format!("{}…", &schema_str[..schema_str.floor_char_boundary(1024)])
+            } else {
+                schema_str
+            };
+            lines.push(format!(
+                "- server={:?} tool={:?}{ro}\n  description: {desc}\n  input_schema: {schema_preview}",
+                item.server, item.name
+            ));
+        }
+        Ok((truncate_output(lines.join("\n")), false, Vec::new()))
+    }
+
+    fn mcp_call(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
+        let Some(mcp) = self.mcp.as_ref() else {
+            return Err(RuntimeError::Tool(
+                "MCP is not available for this role".into(),
+            ));
+        };
+        let server = required_str(input, "server")?;
+        let tool = required_str(input, "tool")?;
+        let arguments = match input.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(val) if val.is_object() => val.clone(),
+            Some(_) => {
+                return Err(RuntimeError::Tool(
+                    "`arguments` must be a JSON object".into(),
+                ));
+            }
+        };
+        let result = mcp.call_tool_checked(server, tool, arguments, self.mcp_read_only)?;
+        Ok((result.content, result.is_error, result.images))
+    }
+
     fn load_skill(&self, input: &Value) -> Result<(String, bool, Vec<ImagePart>)> {
         let load = self
             .skills
@@ -2245,10 +2563,45 @@ impl<'a> ToolExecutor<'a> {
             return Ok((lines.join("\n"), is_err, Vec::new()));
         }
 
+        if let Some(rel_file) = input
+            .get("file")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let content = skill
+                .read_bundled_file(rel_file, MAX_READ_BYTES as usize)
+                .map_err(|err| RuntimeError::Tool(err.to_string()))?;
+            let target_display = skill.root_dir.join(rel_file);
+            let header = format!(
+                "[SKILL FILE {} · {} · {}]",
+                skill.name,
+                rel_file,
+                target_display.display()
+            );
+            return Ok((
+                truncate_output(format!("{header}\n{content}")),
+                false,
+                Vec::new(),
+            ));
+        }
+
         let mut header = format!(
-            "[SKILL {} · {} · sha256:{}]",
-            skill.name, skill.source, skill.sha256
+            "[SKILL {} · {} · sha256:{}]\npath: {}",
+            skill.name,
+            skill.source,
+            skill.sha256,
+            skill.path.display()
         );
+        if skill.bundled_files.is_empty() {
+            header.push_str("\nbundled_files: (none)");
+        } else {
+            header.push_str(&format!(
+                "\nbundled_files: {} (read any via load_skill(name={:?}, file=\"<rel_path>\"))",
+                skill.bundled_files.join(", "),
+                skill.name
+            ));
+        }
         if let (Some(dag), Some(dag_hash)) = (&skill.compiled, &skill.dag_sha256) {
             header.push_str(&format!(
                 "\n[COMPILED DAG · {} nodes · dag_sha256:{dag_hash} · run in-process with load_skill(name={:?}, run=true)]",
@@ -4491,6 +4844,7 @@ mod tests {
         .unwrap();
 
         let memory = MemoryStore::open(&workspace).unwrap();
+        crate::trust::trust_workspace_for_test(&workspace);
         let tools = active_tools(
             grant(
                 crate::profiles::toolset_mask(&["skills".into()]).unwrap(),
@@ -4556,6 +4910,7 @@ mod tests {
         .unwrap();
 
         let memory = MemoryStore::open(&workspace).unwrap();
+        crate::trust::trust_workspace_for_test(&workspace);
         let registry = SkillRegistry::discover(Some(&workspace), Some(&home));
 
         // Read-only grant (`skills` only, no `terminal`) must refuse running Exec nodes.
@@ -4625,6 +4980,7 @@ mod tests {
         .unwrap();
 
         let memory = MemoryStore::open(&workspace).unwrap();
+        crate::trust::trust_workspace_for_test(&workspace);
         let registry = SkillRegistry::discover(Some(&workspace), Some(&home));
         let tools = active_tools(
             grant(
@@ -4745,6 +5101,7 @@ mod tests {
         )
         .unwrap();
         let memory = MemoryStore::open(&workspace).unwrap();
+        crate::trust::trust_workspace_for_test(&workspace);
         let tools = active_tools(
             grant(
                 crate::profiles::toolset_mask(&["skills".into()]).unwrap(),
