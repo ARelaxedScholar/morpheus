@@ -8,10 +8,15 @@
 
 use crate::error::{Result, RuntimeError};
 use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Environment override for ephemeral/CI runs.
 pub const TRUST_ENV: &str = "MORPHEUS_TRUST_WORKSPACE";
+
+static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct TrustedWorkspaces {
@@ -57,13 +62,43 @@ fn read_trusted() -> Vec<PathBuf> {
     list.workspaces.into_iter().map(PathBuf::from).collect()
 }
 
+fn is_forbidden_trust_root(workspace_path: &Path) -> Option<&'static str> {
+    if workspace_path.parent().is_none() {
+        return Some("filesystem root");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        let home_path = PathBuf::from(home);
+        if workspace_path == home_path || workspace_path == canonical(&home_path) {
+            return Some("user home directory ($HOME)");
+        }
+    }
+    #[cfg(windows)]
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+        let home_path = PathBuf::from(home);
+        if workspace_path == home_path || workspace_path == canonical(&home_path) {
+            return Some("user home directory (%USERPROFILE%)");
+        }
+    }
+    let temp_dir = std::env::temp_dir();
+    if workspace_path == temp_dir || workspace_path == canonical(&temp_dir) {
+        return Some("system temporary directory");
+    }
+    for sys_tmp in [Path::new("/tmp"), Path::new("/var/tmp")] {
+        if workspace_path == sys_tmp || workspace_path == canonical(sys_tmp) {
+            return Some("system temporary directory");
+        }
+    }
+    None
+}
+
 fn write_trusted(paths: &[PathBuf]) -> Result<PathBuf> {
     let path = trust_file_path().ok_or_else(|| {
         RuntimeError::Adapter("could not resolve a trusted-workspaces config path".into())
     })?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = path.parent().ok_or_else(|| {
+        RuntimeError::Adapter("trusted-workspaces config path has no parent directory".into())
+    })?;
+    std::fs::create_dir_all(parent)?;
     let file = TrustedWorkspaces {
         workspaces: paths
             .iter()
@@ -72,7 +107,37 @@ fn write_trusted(paths: &[PathBuf]) -> Result<PathBuf> {
     };
     let body = toml::to_string_pretty(&file)
         .map_err(|error| RuntimeError::Adapter(format!("serialize trusted workspaces: {error}")))?;
-    std::fs::write(&path, body)?;
+
+    let seq = TEMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".trusted-workspaces.toml.tmp.{}.{seq}",
+        std::process::id()
+    ));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts.open(&tmp_path)?;
+        tmp_file.write_all(body.as_bytes())?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        std::fs::rename(&tmp_path, &path)?;
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(path)
 }
 
@@ -91,6 +156,9 @@ pub fn is_workspace_trusted(workspace: &Path) -> bool {
     }
     read_trusted().iter().any(|entry| {
         let entry = canonical(entry);
+        if is_forbidden_trust_root(&entry).is_some() {
+            return false;
+        }
         workspace_path == entry || workspace_path.starts_with(&entry)
     })
 }
@@ -98,6 +166,12 @@ pub fn is_workspace_trusted(workspace: &Path) -> bool {
 /// Trust a workspace, persisting its canonical path in the user config.
 pub fn trust_workspace(workspace: &Path) -> Result<PathBuf> {
     let workspace_path = canonical(workspace);
+    if let Some(reason) = is_forbidden_trust_root(&workspace_path) {
+        return Err(RuntimeError::Adapter(format!(
+            "refusing to trust {reason} ({}); trust a specific project workspace instead",
+            workspace_path.display()
+        )));
+    }
     if !workspace_path.is_dir() {
         return Err(RuntimeError::Adapter(format!(
             "workspace {} is not a directory",
@@ -150,23 +224,138 @@ pub fn trust_workspace_for_test(workspace: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
 
     #[test]
     fn trust_file_round_trips_and_untrusts() {
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let root = crate::test_support::temp_dir("trust-roundtrip");
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let previous = std::env::var_os("XDG_CONFIG_HOME");
         std::env::set_var("XDG_CONFIG_HOME", root.join("xdg"));
         assert!(!is_workspace_trusted(&workspace));
-        trust_workspace(&workspace).unwrap();
+        let trust_path = trust_workspace(&workspace).unwrap();
         assert!(is_workspace_trusted(&workspace));
         assert!(trusted_workspaces()
             .iter()
             .any(|path| path == &canonical(&workspace)));
+        // Atomic write must leave no leftover temp files next to trusted-workspaces.toml.
+        let parent = trust_path.parent().unwrap();
+        let entries: Vec<String> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["trusted-workspaces.toml".to_string()]);
+
         assert!(untrust_workspace(&workspace).unwrap());
         assert!(!is_workspace_trusted(&workspace));
         match previous {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trust_workspace_rejects_broad_parent_roots_fail_closed() {
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let root = crate::test_support::temp_dir("trust-reject-roots");
+        let xdg = root.join("xdg");
+        let untrusted_sub = root.join("fresh-untrusted-repo");
+        std::fs::create_dir_all(&untrusted_sub).unwrap();
+
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_trust_env = std::env::var_os(TRUST_ENV);
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        std::env::remove_var(TRUST_ENV);
+
+        // Filesystem root `/` must be rejected.
+        let root_err = trust_workspace(Path::new("/")).unwrap_err();
+        assert!(
+            root_err.to_string().contains("filesystem root"),
+            "unexpected error for /: {root_err}"
+        );
+
+        // `$HOME` must be rejected.
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let home_err = trust_workspace(&PathBuf::from(home)).unwrap_err();
+            assert!(
+                home_err.to_string().contains("home"),
+                "unexpected error for $HOME: {home_err}"
+            );
+        }
+
+        // System temp roots (`/tmp`, `/var/tmp`, `std::env::temp_dir()`) must be rejected.
+        for tmp_root in [
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+            std::env::temp_dir(),
+        ] {
+            let err = trust_workspace(&tmp_root).unwrap_err();
+            assert!(
+                err.to_string().contains("temporary"),
+                "unexpected error for {}: {err}",
+                tmp_root.display()
+            );
+        }
+
+        // Nothing was persisted, and the fresh subdirectory underneath `/tmp` remains untrusted.
+        assert!(!trust_file_path().unwrap().exists());
+        assert!(!is_workspace_trusted(&untrusted_sub));
+
+        // Defense in depth: even if a legacy or tampered config file contains `/`,
+        // `$HOME`, or `/tmp`, `is_workspace_trusted` refuses to honor them.
+        let cfg_path = trust_file_path().unwrap();
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        let mut forged = vec!["/".to_string(), "/tmp".to_string(), "/var/tmp".to_string()];
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            forged.push(PathBuf::from(home).to_string_lossy().into_owned());
+        }
+        let body = toml::to_string_pretty(&TrustedWorkspaces { workspaces: forged }).unwrap();
+        std::fs::write(&cfg_path, body).unwrap();
+        assert!(
+            !is_workspace_trusted(&untrusted_sub),
+            "broad parent entries in trusted-workspaces.toml must not auto-trust subdirs"
+        );
+
+        // A specific project subdirectory inside `/tmp` CAN still be trusted explicitly.
+        trust_workspace(&untrusted_sub).unwrap();
+        assert!(is_workspace_trusted(&untrusted_sub));
+
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match prev_trust_env {
+            Some(value) => std::env::set_var(TRUST_ENV, value),
+            None => std::env::remove_var(TRUST_ENV),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_workspace_rejects_symlink_pointing_to_forbidden_root() {
+        use std::os::unix::fs::symlink;
+
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let root = crate::test_support::temp_dir("trust-symlink-root");
+        let link_to_tmp = root.join("sneaky-tmp-link");
+        symlink(Path::new("/tmp"), &link_to_tmp).unwrap();
+
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", root.join("xdg"));
+
+        assert!(trust_workspace(&link_to_tmp).is_err());
+        assert!(!trust_file_path().unwrap().exists());
+
+        match prev_xdg {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
             None => std::env::remove_var("XDG_CONFIG_HOME"),
         }

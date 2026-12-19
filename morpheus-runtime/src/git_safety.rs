@@ -200,7 +200,16 @@ const MAX_CHECKPOINT_UNTRACKED_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum number of untracked files staged into an automatic checkpoint.
 const MAX_CHECKPOINT_UNTRACKED_FILES: usize = 1_000;
 
+struct WorkingTreeSnapshot {
+    tree_oid: String,
+    excluded_untracked: HashSet<String>,
+}
+
 fn snapshot_working_tree(root: &Path) -> Result<String> {
+    Ok(snapshot_working_tree_detailed(root)?.tree_oid)
+}
+
+fn snapshot_working_tree_detailed(root: &Path) -> Result<WorkingTreeSnapshot> {
     let tmp_idx = TempIndexGuard::new();
     if has_head_commit(root) {
         let mut read_tree = git_cmd(root);
@@ -219,7 +228,9 @@ fn snapshot_working_tree(root: &Path) -> Result<String> {
 
     // 2. Stage bounded, small untracked source files only so huge untracked
     //    directories (ML weights, videos, datasets) never stall dispatch or
-    //    bloat `.git/objects`.
+    //    bloat `.git/objects`. Track every excluded untracked path so restore
+    //    and worktree integration never delete or silently overwrite them.
+    let mut excluded_untracked: HashSet<String> = HashSet::new();
     let mut ls = git_cmd(root);
     ls.env("GIT_INDEX_FILE", tmp_idx.path()).args([
         "ls-files",
@@ -237,10 +248,8 @@ fn snapshot_working_tree(root: &Path) -> Result<String> {
             if rel_bytes.is_empty() {
                 continue;
             }
-            if staged_paths.len() >= MAX_CHECKPOINT_UNTRACKED_FILES {
-                break;
-            }
             let Ok(rel_str) = std::str::from_utf8(rel_bytes) else {
+                excluded_untracked.insert(String::from_utf8_lossy(rel_bytes).into_owned());
                 continue;
             };
             let full_path = root.join(rel_str);
@@ -250,11 +259,17 @@ fn snapshot_working_tree(root: &Path) -> Result<String> {
             if meta.is_dir() {
                 continue;
             }
+            if staged_paths.len() >= MAX_CHECKPOINT_UNTRACKED_FILES {
+                excluded_untracked.insert(rel_str.to_string());
+                continue;
+            }
             let size = meta.len();
             if size > MAX_CHECKPOINT_UNTRACKED_FILE_BYTES {
+                excluded_untracked.insert(rel_str.to_string());
                 continue;
             }
             if total_bytes.saturating_add(size) > MAX_CHECKPOINT_UNTRACKED_TOTAL_BYTES {
+                excluded_untracked.insert(rel_str.to_string());
                 continue;
             }
             total_bytes = total_bytes.saturating_add(size);
@@ -303,7 +318,10 @@ fn snapshot_working_tree(root: &Path) -> Result<String> {
             "git write-tree returned empty oid".into(),
         ));
     }
-    Ok(tree_oid)
+    Ok(WorkingTreeSnapshot {
+        tree_oid,
+        excluded_untracked,
+    })
 }
 
 /// Normalise a checkpoint label exactly as [`create_checkpoint`] stores it:
@@ -571,6 +589,87 @@ fn list_working_non_ignored_paths(root: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+fn working_file_matches_tree_entry(root: &Path, tree_oid: &str, rel: &str) -> Result<bool> {
+    let full = root.join(rel);
+    let Ok(meta) = std::fs::symlink_metadata(&full) else {
+        return Ok(false);
+    };
+    if meta.is_dir() {
+        return Ok(false);
+    }
+    let ls = git_cmd(root)
+        .args(["ls-tree", "-l", tree_oid, "--", rel])
+        .output()
+        .map_err(|err| RuntimeError::Adapter(format!("git ls-tree: {err}")))?;
+    if !ls.status.success() {
+        return Ok(false);
+    }
+    let line = String::from_utf8_lossy(&ls.stdout);
+    let Some(first_line) = line.lines().next() else {
+        return Ok(false);
+    };
+    let Some((header, _)) = first_line.split_once('\t') else {
+        return Ok(false);
+    };
+    let mut cols = header.split_ascii_whitespace();
+    let (Some(mode), Some(kind), Some(tree_blob_oid), Some(size_str)) =
+        (cols.next(), cols.next(), cols.next(), cols.next())
+    else {
+        return Ok(false);
+    };
+    if kind != "blob" {
+        return Ok(false);
+    }
+    let is_symlink = meta.file_type().is_symlink();
+    if is_symlink != (mode == "120000") {
+        return Ok(false);
+    }
+    if !is_symlink {
+        let Ok(expected_size) = size_str.parse::<u64>() else {
+            return Ok(false);
+        };
+        if meta.len() != expected_size {
+            return Ok(false);
+        }
+    }
+    let hash_out = if is_symlink {
+        let target = std::fs::read_link(&full)?;
+        let mut child = git_cmd(root)
+            .args(["hash-object", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|err| RuntimeError::Adapter(format!("git hash-object spawn: {err}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let _ = stdin.write_all(target.as_os_str().as_bytes());
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = stdin.write_all(target.to_string_lossy().as_bytes());
+            }
+        }
+        child
+            .wait_with_output()
+            .map_err(|err| RuntimeError::Adapter(format!("git hash-object wait: {err}")))?
+    } else {
+        git_cmd(root)
+            .arg("hash-object")
+            .arg("--")
+            .arg(&full)
+            .output()
+            .map_err(|err| RuntimeError::Adapter(format!("git hash-object: {err}")))?
+    };
+    if !hash_out.status.success() {
+        return Ok(false);
+    }
+    let disk_oid = String::from_utf8_lossy(&hash_out.stdout).trim().to_string();
+    Ok(disk_oid == tree_blob_oid)
+}
+
 /// Restore the working tree to a prior checkpoint without mutating `HEAD` or
 /// `.git/index`. Saves a `pre-undo` safety checkpoint first when the working
 /// tree differs from the target so `/undo` itself is reversible.
@@ -585,8 +684,63 @@ pub fn restore_checkpoint(dir: &Path, tab: &str, target: Option<&str>) -> Result
         })
     })?;
 
-    let current_tree = snapshot_working_tree(&root)?;
-    let safety_checkpoint = if current_tree != chosen.tree_oid {
+    let current_snapshot = snapshot_working_tree_detailed(&root)?;
+    let target_paths = list_tree_paths(&root, &chosen.tree_oid)?;
+    let current_paths = list_working_non_ignored_paths(&root)?;
+
+    // Never remove untracked files that were excluded from checkpoint snapshots
+    // (exceeding per-file size, total byte, or file-count caps).
+    let mut to_remove = Vec::new();
+    for rel in current_paths {
+        if !target_paths.contains(&rel) && !current_snapshot.excluded_untracked.contains(&rel) {
+            to_remove.push(rel);
+        }
+    }
+
+    // Refuse before mutating anything if restoring `target_paths` or removing
+    // `to_remove` would overwrite or collide with an excluded untracked file.
+    let mut unchanged_excluded_targets: HashSet<String> = HashSet::new();
+    if !current_snapshot.excluded_untracked.is_empty() {
+        for rel in &to_remove {
+            for excluded in &current_snapshot.excluded_untracked {
+                if is_strict_ancestor(rel, excluded) || is_strict_ancestor(excluded, rel) {
+                    return Err(RuntimeError::Integrity(format!(
+                        "refusing to remove path {rel:?} colliding with unsnapshotted untracked file {excluded:?}"
+                    )));
+                }
+            }
+        }
+        for rel in &target_paths {
+            for excluded in &current_snapshot.excluded_untracked {
+                if rel == excluded {
+                    if working_file_matches_tree_entry(&root, &chosen.tree_oid, rel)? {
+                        unchanged_excluded_targets.insert(rel.clone());
+                    } else {
+                        return Err(RuntimeError::Integrity(format!(
+                            "refusing to overwrite unsnapshotted untracked file {rel:?} during checkpoint restore"
+                        )));
+                    }
+                } else if is_strict_ancestor(rel, excluded) || is_strict_ancestor(excluded, rel) {
+                    return Err(RuntimeError::Integrity(format!(
+                        "refusing to overwrite path {rel:?} colliding with unsnapshotted untracked file {excluded:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    // Validate all ancestor symlinks before mutating the working tree or
+    // creating a safety checkpoint.
+    let to_remove_set: HashSet<String> = to_remove.iter().cloned().collect();
+    for rel in &to_remove {
+        let _ = check_repo_ancestors_no_symlinks(&root, rel, "removing")?;
+    }
+    for rel in &target_paths {
+        let _ =
+            check_repo_ancestors_no_symlinks_allowing(&root, rel, "checking out", &to_remove_set)?;
+    }
+
+    let safety_checkpoint = if current_snapshot.tree_oid != chosen.tree_oid {
         Some(create_checkpoint(
             &root,
             tab,
@@ -599,43 +753,57 @@ pub fn restore_checkpoint(dir: &Path, tab: &str, target: Option<&str>) -> Result
         None
     };
 
-    let target_paths = list_tree_paths(&root, &chosen.tree_oid)?;
-    let current_paths = list_working_non_ignored_paths(&root)?;
-
     let mut files_removed = 0usize;
-    for rel in current_paths {
-        if !target_paths.contains(&rel) {
-            let full = root.join(&rel);
-            if (full.is_file() || full.is_symlink()) && std::fs::remove_file(&full).is_ok() {
-                files_removed += 1;
-                // Prune newly empty parent directories without leaving `root`.
-                let mut parent = full.parent();
-                while let Some(dir_path) = parent {
-                    if dir_path == root {
-                        break;
-                    }
-                    if std::fs::remove_dir(dir_path).is_err() {
-                        break;
-                    }
-                    parent = dir_path.parent();
+    for rel in &to_remove {
+        if check_repo_ancestors_no_symlinks(&root, rel, "removing")? != AncestorWalk::AllDirs {
+            continue;
+        }
+        let full = root.join(rel);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if (meta.is_file() || meta.file_type().is_symlink()) && std::fs::remove_file(&full).is_ok()
+        {
+            files_removed += 1;
+            // Prune newly empty parent directories without leaving `root`.
+            let mut parent = full.parent();
+            while let Some(dir_path) = parent {
+                if dir_path == root {
+                    break;
                 }
+                if std::fs::remove_dir(dir_path).is_err() {
+                    break;
+                }
+                parent = dir_path.parent();
             }
         }
     }
 
     if !target_paths.is_empty() {
-        let tmp_idx = TempIndexGuard::new();
-        let mut read_tree = git_cmd(&root);
-        read_tree
-            .env("GIT_INDEX_FILE", tmp_idx.path())
-            .args(["read-tree", &chosen.tree_oid]);
-        let _ = run_git_text(read_tree, "git read-tree (restore)")?;
+        if unchanged_excluded_targets.is_empty() {
+            for rel in &target_paths {
+                let _ = check_repo_ancestors_no_symlinks(&root, rel, "checking out")?;
+            }
+            let tmp_idx = TempIndexGuard::new();
+            let mut read_tree = git_cmd(&root);
+            read_tree
+                .env("GIT_INDEX_FILE", tmp_idx.path())
+                .args(["read-tree", &chosen.tree_oid]);
+            let _ = run_git_text(read_tree, "git read-tree (restore)")?;
 
-        let mut checkout = git_cmd(&root);
-        checkout
-            .env("GIT_INDEX_FILE", tmp_idx.path())
-            .args(["checkout-index", "-a", "-f"]);
-        let _ = run_git_text(checkout, "git checkout-index")?;
+            let mut checkout = git_cmd(&root);
+            checkout
+                .env("GIT_INDEX_FILE", tmp_idx.path())
+                .args(["checkout-index", "-a", "-f"]);
+            let _ = run_git_text(checkout, "git checkout-index")?;
+        } else {
+            let paths_to_checkout: Vec<String> = target_paths
+                .iter()
+                .filter(|rel| !unchanged_excluded_targets.contains(*rel))
+                .cloned()
+                .collect();
+            checkout_paths_from_tree(&root, &chosen.tree_oid, &paths_to_checkout)?;
+        }
     }
 
     Ok(RestoreOutcome {
@@ -1147,13 +1315,31 @@ enum AncestorWalk {
 }
 
 fn check_repo_ancestors_no_symlinks(root: &Path, rel: &str, action: &str) -> Result<AncestorWalk> {
+    check_repo_ancestors_no_symlinks_allowing(root, rel, action, &HashSet::new())
+}
+
+fn check_repo_ancestors_no_symlinks_allowing(
+    root: &Path,
+    rel: &str,
+    action: &str,
+    allowed_symlinks_to_remove: &HashSet<String>,
+) -> Result<AncestorWalk> {
     validate_relative_repo_path(rel)?;
     let components: Vec<_> = Path::new(rel).components().collect();
     let mut cur = root.to_path_buf();
+    let mut cur_rel = String::new();
     for comp in &components[..components.len().saturating_sub(1)] {
+        let seg = comp.as_os_str().to_string_lossy();
+        if !cur_rel.is_empty() {
+            cur_rel.push('/');
+        }
+        cur_rel.push_str(&seg);
         cur.push(comp);
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_symlink() => {
+                if allowed_symlinks_to_remove.contains(&cur_rel) {
+                    return Ok(AncestorWalk::MissingOrNonDir);
+                }
                 return Err(RuntimeError::Integrity(format!(
                     "refusing to traverse symlink ancestor while {action} {rel:?}: {}",
                     cur.display()
@@ -1480,9 +1666,28 @@ impl WorktreeWave {
             .map(|entry| entry.root.clone())
             .ok_or_else(|| format!("unknown worktree {worktree_id:?} for step {step_id}"))?;
 
-        let wt_tree = snapshot_working_tree(&wt_root).map_err(|e| e.to_string())?;
-        let current_base_tree =
-            snapshot_working_tree(&self.repo_root).map_err(|e| e.to_string())?;
+        let wt_snapshot = snapshot_working_tree_detailed(&wt_root).map_err(|e| e.to_string())?;
+        if !wt_snapshot.excluded_untracked.is_empty() {
+            if let Some(entry) = self.worktrees.get_mut(worktree_id) {
+                entry.preserved = true;
+            }
+            let mut excluded: Vec<&str> = wt_snapshot
+                .excluded_untracked
+                .iter()
+                .map(String::as_str)
+                .collect();
+            excluded.sort_unstable();
+            return Err(format!(
+                "step worktree produced unsnapshotted untracked file(s) exceeding checkpoint limits: {}; preserved worktree: {}; rollback checkpoint: {}",
+                excluded.join(", "),
+                wt_root.display(),
+                self.checkpoint.id
+            ));
+        }
+        let wt_tree = wt_snapshot.tree_oid;
+        let current_base_snapshot =
+            snapshot_working_tree_detailed(&self.repo_root).map_err(|e| e.to_string())?;
+        let current_base_tree = current_base_snapshot.tree_oid;
 
         let step_delta = diff_tree_entries(&self.repo_root, &self.base_tree_oid, &wt_tree)
             .map_err(|e| e.to_string())?;
@@ -1500,6 +1705,17 @@ impl WorktreeWave {
                         .map(|owner| format!("step {owner}"))
                         .unwrap_or_else(|| "external workspace change".to_string());
                     conflicts.push(format!("{path} (already changed by {owner})"));
+                }
+            }
+            for excluded in &current_base_snapshot.excluded_untracked {
+                if path == excluded {
+                    conflicts.push(format!(
+                        "{path} (collides with unsnapshotted untracked file in base workspace)"
+                    ));
+                } else if is_strict_ancestor(path, excluded) || is_strict_ancestor(excluded, path) {
+                    conflicts.push(format!(
+                        "{path} (collides with unsnapshotted untracked file {excluded} in base workspace)"
+                    ));
                 }
             }
         }
@@ -1547,6 +1763,21 @@ impl WorktreeWave {
             }
         }
 
+        let deleted_set: HashSet<String> = paths_deleted.iter().cloned().collect();
+        for rel in &paths_deleted {
+            check_repo_ancestors_no_symlinks(&self.repo_root, rel, "removing")
+                .map_err(|e| e.to_string())?;
+        }
+        for rel in &paths_applied {
+            check_repo_ancestors_no_symlinks_allowing(
+                &self.repo_root,
+                rel,
+                "checking out",
+                &deleted_set,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
         for rel in &paths_deleted {
             remove_repo_file_and_prune(&self.repo_root, rel).map_err(|e| e.to_string())?;
         }
@@ -1572,9 +1803,13 @@ impl WorktreeWave {
     /// Atomically restore `repo_root` to the wave's pre-wave `base_tree_oid`
     /// without mutating `HEAD` or `.git/index`, preserving conflicted worktrees.
     pub fn rollback(&mut self) -> Result<()> {
-        let current_tree = snapshot_working_tree(&self.repo_root)?;
-        if current_tree != self.base_tree_oid {
-            let delta = diff_tree_entries(&self.repo_root, &current_tree, &self.base_tree_oid)?;
+        let current_snapshot = snapshot_working_tree_detailed(&self.repo_root)?;
+        if current_snapshot.tree_oid != self.base_tree_oid {
+            let delta = diff_tree_entries(
+                &self.repo_root,
+                &current_snapshot.tree_oid,
+                &self.base_tree_oid,
+            )?;
             let mut to_delete = Vec::new();
             let mut to_restore = Vec::new();
             for (path, entry) in &delta {
@@ -1584,10 +1819,64 @@ impl WorktreeWave {
                     TreeDeltaEntry::Present { .. } => to_restore.push(path.clone()),
                 }
             }
+            let mut unchanged_excluded: HashSet<String> = HashSet::new();
+            if !current_snapshot.excluded_untracked.is_empty() {
+                for rel in &to_delete {
+                    for excluded in &current_snapshot.excluded_untracked {
+                        if rel == excluded
+                            || is_strict_ancestor(rel, excluded)
+                            || is_strict_ancestor(excluded, rel)
+                        {
+                            return Err(RuntimeError::Integrity(format!(
+                                "refusing to delete path {rel:?} colliding with unsnapshotted untracked file {excluded:?} during wave rollback"
+                            )));
+                        }
+                    }
+                }
+                for rel in &to_restore {
+                    for excluded in &current_snapshot.excluded_untracked {
+                        if rel == excluded {
+                            if working_file_matches_tree_entry(
+                                &self.repo_root,
+                                &self.base_tree_oid,
+                                rel,
+                            )? {
+                                unchanged_excluded.insert(rel.clone());
+                            } else {
+                                return Err(RuntimeError::Integrity(format!(
+                                    "refusing to overwrite unsnapshotted untracked file {rel:?} during wave rollback"
+                                )));
+                            }
+                        } else if is_strict_ancestor(rel, excluded)
+                            || is_strict_ancestor(excluded, rel)
+                        {
+                            return Err(RuntimeError::Integrity(format!(
+                                "refusing to restore path {rel:?} colliding with unsnapshotted untracked file {excluded:?} during wave rollback"
+                            )));
+                        }
+                    }
+                }
+            }
+            let to_delete_set: HashSet<String> = to_delete.iter().cloned().collect();
+            for rel in &to_delete {
+                let _ = check_repo_ancestors_no_symlinks(&self.repo_root, rel, "removing")?;
+            }
+            for rel in &to_restore {
+                let _ = check_repo_ancestors_no_symlinks_allowing(
+                    &self.repo_root,
+                    rel,
+                    "checking out",
+                    &to_delete_set,
+                )?;
+            }
             for rel in &to_delete {
                 remove_repo_file_and_prune(&self.repo_root, rel)?;
             }
-            checkout_paths_from_tree(&self.repo_root, &self.base_tree_oid, &to_restore)?;
+            let filtered_restore: Vec<String> = to_restore
+                .into_iter()
+                .filter(|rel| !unchanged_excluded.contains(rel))
+                .collect();
+            checkout_paths_from_tree(&self.repo_root, &self.base_tree_oid, &filtered_restore)?;
         }
         self.step_owners.clear();
         Ok(())
@@ -2333,5 +2622,288 @@ mod tests {
         assert_eq!(gamma_cps[0].commit_oid, cp_gamma.commit_oid);
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn restore_checkpoint_preserves_large_untracked_file_over_4mib() {
+        let repo = init_temp_repo("large-untracked-restore");
+        let large_path = repo.join("large_user_dataset.bin");
+        let large_len = (4 * 1024 * 1024) + 128 * 1024; // 4.125 MiB > 4 MiB
+        let mut payload = vec![0x5Au8; large_len];
+        payload[..8].copy_from_slice(b"HEADMARK");
+        payload[large_len - 8..].copy_from_slice(b"TAILMARK");
+        std::fs::write(&large_path, &payload).unwrap();
+
+        let cp1 = create_checkpoint(&repo, "main", "before edit").unwrap();
+
+        // Restoring immediately when tree is unchanged must still preserve the large file.
+        let noop_restore = restore_checkpoint(&repo, "main", Some(&cp1.id)).unwrap();
+        assert_eq!(noop_restore.files_removed, 0);
+        assert_eq!(
+            std::fs::metadata(&large_path).unwrap().len(),
+            large_len as u64
+        );
+
+        // Simulate agent editing tracked file and creating a small untracked file.
+        std::fs::write(repo.join("hello.txt"), "v2-broken\n").unwrap();
+        std::fs::write(repo.join("agent_small.txt"), "remove-me\n").unwrap();
+
+        let outcome = restore_checkpoint(&repo, "main", Some(&cp1.id)).unwrap();
+        assert_eq!(outcome.files_removed, 1);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "v1\n"
+        );
+        assert!(!repo.join("agent_small.txt").exists());
+        assert!(
+            large_path.exists(),
+            "large untracked file excluded from checkpoint must never be deleted"
+        );
+        let preserved = std::fs::read(&large_path).unwrap();
+        assert_eq!(preserved.len(), large_len);
+        assert_eq!(&preserved[..8], b"HEADMARK");
+        assert_eq!(&preserved[large_len - 8..], b"TAILMARK");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn restore_checkpoint_preserves_over_total_byte_and_file_count_cap_untracked_files() {
+        // 1) Over the 32 MiB total untracked byte cap (9 x 3.9 MiB = 35.1 MiB).
+        let repo_bytes = init_temp_repo("over-total-bytes");
+        let chunk_len = 3_900 * 1024; // 3.9 MiB < 4 MiB per-file cap
+        let chunk = vec![0xA5u8; chunk_len];
+        for i in 0..9 {
+            std::fs::write(repo_bytes.join(format!("blob_{i:02}.bin")), &chunk).unwrap();
+        }
+        let cp_bytes = create_checkpoint(&repo_bytes, "main", "before edit").unwrap();
+        std::fs::write(repo_bytes.join("hello.txt"), "edited\n").unwrap();
+        let outcome_bytes = restore_checkpoint(&repo_bytes, "main", Some(&cp_bytes.id)).unwrap();
+        assert_eq!(outcome_bytes.files_removed, 0);
+        for i in 0..9 {
+            let p = repo_bytes.join(format!("blob_{i:02}.bin"));
+            assert!(
+                p.exists(),
+                "over-total-cap file {} must not be deleted by restore_checkpoint",
+                p.display()
+            );
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), chunk_len as u64);
+        }
+        let _ = std::fs::remove_dir_all(&repo_bytes);
+
+        // 2) Over the 1,000 untracked file count cap (1,005 untracked files).
+        let repo_count = init_temp_repo("over-file-count");
+        std::fs::create_dir_all(repo_count.join("many")).unwrap();
+        for i in 0..1_005 {
+            std::fs::write(
+                repo_count.join(format!("many/f_{i:04}.txt")),
+                format!("item-{i}\n"),
+            )
+            .unwrap();
+        }
+        let cp_count = create_checkpoint(&repo_count, "main", "before edit").unwrap();
+        std::fs::write(repo_count.join("hello.txt"), "edited\n").unwrap();
+        let outcome_count = restore_checkpoint(&repo_count, "main", Some(&cp_count.id)).unwrap();
+        assert_eq!(outcome_count.files_removed, 0);
+        for i in 1_000..1_005 {
+            let p = repo_count.join(format!("many/f_{i:04}.txt"));
+            assert!(
+                p.exists(),
+                "over-1000-cap file {} must not be deleted by restore_checkpoint",
+                p.display()
+            );
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("item-{i}\n"));
+        }
+        let _ = std::fs::remove_dir_all(&repo_count);
+    }
+
+    #[test]
+    fn restore_checkpoint_refuses_to_overwrite_excluded_large_untracked_file_at_target_path() {
+        let repo = init_temp_repo("large-overwrite-guard");
+        let data_path = repo.join("data.bin");
+        std::fs::write(&data_path, b"small-v1").unwrap();
+        let cp1 = create_checkpoint(&repo, "main", "small untracked data").unwrap();
+
+        // Replace data.bin with an over-4 MiB untracked file not captured in pre-undo.
+        let large_len = (4 * 1024 * 1024) + 64 * 1024;
+        std::fs::write(&data_path, vec![0x33u8; large_len]).unwrap();
+
+        let err = restore_checkpoint(&repo, "main", Some(&cp1.id)).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Integrity(_)),
+            "expected Integrity error, got: {err:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&data_path).unwrap().len(),
+            large_len as u64,
+            "large untracked file must not be overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_checkpoint_rejects_symlink_ancestor_on_remove_and_checkout() {
+        use std::os::unix::fs::symlink;
+
+        // Part A: symlink ancestor on removal (tracked file deleted in checkpoint,
+        // parent replaced by symlink pointing outside repo).
+        let repo = init_temp_repo("restore-symlink-rm");
+        let outside = crate::test_support::temp_dir("restore-symlink-rm-outside");
+        let outside_victim = outside.join("victim.txt");
+        std::fs::write(&outside_victim, "outside-precious\n").unwrap();
+
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("sub/victim.txt"), "repo-tracked\n").unwrap();
+        let add = Command::new("git")
+            .args(["add", "sub/victim.txt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(add.success());
+        let commit = Command::new("git")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@local")
+            .args(["commit", "-q", "-m", "track sub/victim.txt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(commit.success());
+
+        // Checkpoint where sub/victim.txt is deleted in working tree (still in .git/index).
+        std::fs::remove_dir_all(repo.join("sub")).unwrap();
+        let cp_deleted = create_checkpoint(&repo, "main", "after delete").unwrap();
+
+        // Replace sub with a symlink pointing outside the repo.
+        symlink(&outside, repo.join("sub")).unwrap();
+
+        let err = restore_checkpoint(&repo, "main", Some(&cp_deleted.id)).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Integrity(_)),
+            "expected Integrity error on symlink ancestor removal, got: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_victim).unwrap(),
+            "outside-precious\n",
+            "outside file must never be deleted through symlink ancestor"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&outside);
+
+        // Part B: symlink ancestor on checkout (ignored symlink dir left in place while
+        // target checkpoint wants to write a child underneath it).
+        let repo2 = init_temp_repo("restore-symlink-co");
+        let outside2 = crate::test_support::temp_dir("restore-symlink-co-outside");
+        let outside_target = outside2.join("file.txt");
+        std::fs::write(&outside_target, "outside-original\n").unwrap();
+
+        std::fs::create_dir_all(repo2.join("dir")).unwrap();
+        std::fs::write(repo2.join("dir/file.txt"), "repo-v1\n").unwrap();
+        let cp_with_dir = create_checkpoint(&repo2, "main", "has dir/file.txt").unwrap();
+
+        std::fs::write(repo2.join(".gitignore"), "ignored.tmp\ndir\n").unwrap();
+        std::fs::remove_dir_all(repo2.join("dir")).unwrap();
+        symlink(&outside2, repo2.join("dir")).unwrap();
+
+        let err2 = restore_checkpoint(&repo2, "main", Some(&cp_with_dir.id)).unwrap_err();
+        assert!(
+            matches!(err2, RuntimeError::Integrity(_)),
+            "expected Integrity error on symlink ancestor checkout, got: {err2:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_target).unwrap(),
+            "outside-original\n",
+            "outside file must never be overwritten through symlink ancestor"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo2);
+        let _ = std::fs::remove_dir_all(&outside2);
+    }
+
+    #[test]
+    fn worktree_wave_protects_large_untracked_files_on_integrate_and_rollback() {
+        let repo = init_temp_repo("wave-large-untracked");
+        let state_dir = crate::test_support::temp_dir("wave-large-untracked-state");
+        let large_len = (4 * 1024 * 1024) + 128 * 1024;
+        let large_payload = vec![0x7Eu8; large_len];
+        let large_root = repo.join("large_user_dataset.bin");
+        std::fs::write(&large_root, &large_payload).unwrap();
+        std::fs::create_dir_all(repo.join("assets")).unwrap();
+        let large_nested = repo.join("assets/huge.bin");
+        std::fs::write(&large_nested, &large_payload).unwrap();
+
+        let mut wave = WorktreeWave::begin(&repo, &state_dir, "main", "wave-large").unwrap();
+        let (wt1_id, wt1_path) = wave.prepare_step("s1").unwrap();
+        let (wt2_id, wt2_path) = wave.prepare_step("s2").unwrap();
+        let (wt3_id, wt3_path) = wave.prepare_step("s3").unwrap();
+        let (wt4_id, wt4_path) = wave.prepare_step("s4").unwrap();
+
+        // s1 edits a disjoint tracked file -> integrates cleanly.
+        std::fs::write(wt1_path.join("hello.txt"), "v2-from-s1\n").unwrap();
+        wave.integrate("s1", &wt1_id).unwrap();
+        assert_eq!(
+            std::fs::metadata(&large_root).unwrap().len(),
+            large_len as u64
+        );
+
+        // s2 tries to write at the exact path of the excluded 4.1 MiB file -> must conflict!
+        std::fs::write(wt2_path.join("large_user_dataset.bin"), "clobber\n").unwrap();
+        let err2 = wave.integrate("s2", &wt2_id).unwrap_err();
+        assert!(err2.contains("large_user_dataset.bin"), "{err2}");
+        assert_eq!(
+            std::fs::metadata(&large_root).unwrap().len(),
+            large_len as u64,
+            "large untracked file must not be overwritten by WorktreeWave::integrate"
+        );
+        assert!(
+            wt2_path.is_dir(),
+            "conflicted worktree s2 must be preserved"
+        );
+
+        // s3 tries to write a file at an ancestor of nested excluded assets/huge.bin -> must conflict!
+        std::fs::write(wt3_path.join("assets"), "file-clobbering-dir\n").unwrap();
+        let err3 = wave.integrate("s3", &wt3_id).unwrap_err();
+        assert!(err3.contains("assets"), "{err3}");
+        assert_eq!(
+            std::fs::metadata(&large_nested).unwrap().len(),
+            large_len as u64,
+            "nested large untracked file must not be overwritten by ancestor collision"
+        );
+        assert!(
+            wt3_path.is_dir(),
+            "conflicted worktree s3 must be preserved"
+        );
+
+        // s4 produces a >4 MiB untracked file inside its step worktree -> must not silently drop it!
+        std::fs::write(wt4_path.join("step_large.bin"), &large_payload).unwrap();
+        let err4 = wave.integrate("s4", &wt4_id).unwrap_err();
+        assert!(err4.contains("step_large.bin"), "{err4}");
+        assert!(
+            wt4_path.join("step_large.bin").exists(),
+            "worktree with excluded large output must be preserved"
+        );
+
+        // Rollback restores hello.txt while preserving both 4.1 MiB untracked files.
+        wave.rollback().unwrap();
+        wave.finish();
+
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "v1\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&large_root).unwrap().len(),
+            large_len as u64
+        );
+        assert_eq!(
+            std::fs::metadata(&large_nested).unwrap().len(),
+            large_len as u64
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

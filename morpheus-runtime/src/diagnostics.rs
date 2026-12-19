@@ -729,10 +729,46 @@ fn flush_word(output: &mut String, word: &mut String, after_bearer: &mut bool) {
     word.clear();
 }
 
-fn sanitize_word(word: &str, after_bearer: bool) -> String {
+const MAX_SANITIZE_DEPTH: usize = 8;
+
+fn is_redaction_placeholder(token: &str) -> bool {
+    matches!(token, "[REDACTED]" | "<path>" | "<email>")
+}
+
+fn contains_redaction_placeholder(token: &str) -> bool {
+    token.contains("[REDACTED]") || token.contains("<path>") || token.contains("<email>")
+}
+
+fn split_leading_punctuation(word: &str) -> (&str, &str) {
+    let mut start = 0;
+    while start < word.len() {
+        let rest = &word[start..];
+        if rest.starts_with("[REDACTED]")
+            || rest.starts_with("<path>")
+            || rest.starts_with("<email>")
+        {
+            break;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if matches!(ch, '(' | '[' | '{' | '\'' | '"' | '<') {
+            start += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    word.split_at(start)
+}
+
+fn split_trailing_punctuation(word: &str) -> (&str, &str) {
     let mut split = word.len();
     while split > 0 {
-        let ch = word[..split].chars().next_back().unwrap_or(' ');
+        let head = &word[..split];
+        if head.ends_with("[REDACTED]") || head.ends_with("<path>") || head.ends_with("<email>") {
+            break;
+        }
+        let ch = head.chars().next_back().unwrap_or(' ');
         if matches!(
             ch,
             '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '\'' | '"' | '>'
@@ -742,40 +778,72 @@ fn sanitize_word(word: &str, after_bearer: bool) -> String {
             break;
         }
     }
-    let (core, suffix) = word.split_at(split);
+    word.split_at(split)
+}
+
+fn sanitize_word(word: &str, after_bearer: bool) -> String {
+    sanitize_word_depth(word, after_bearer, 0)
+}
+
+fn sanitize_word_depth(word: &str, after_bearer: bool, depth: usize) -> String {
+    let (prefix, rest) = split_leading_punctuation(word);
+    let (core, suffix) = split_trailing_punctuation(rest);
     if core.is_empty() {
         return word.to_string();
     }
 
-    if after_bearer && core.len() >= 8 {
-        return format!("[REDACTED]{suffix}");
-    }
-    if is_secret_token(core) {
-        return format!("[REDACTED]{suffix}");
+    if is_redaction_placeholder(core) {
+        return format!("{prefix}{core}{suffix}");
     }
 
-    // `key=value` assignments for sensitive keys.
+    if after_bearer && core.len() >= 8 && !contains_redaction_placeholder(core) {
+        return format!("{prefix}[REDACTED]{suffix}");
+    }
+    if is_secret_token(core) {
+        return format!("{prefix}[REDACTED]{suffix}");
+    }
+
+    // URLs: handle before `key=value` when the scheme `://` precedes any `=`,
+    // so `https://user:pass@host/p?token=abc` redacts BOTH userinfo and query
+    // parameters rather than returning early on `split_once('=')`.
+    let is_url = match (core.find("://"), core.find('=')) {
+        (Some(scheme_pos), Some(eq_pos)) => scheme_pos < eq_pos,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if is_url {
+        let mut sanitized = redact_url_userinfo(core);
+        sanitized = redact_sensitive_query(&sanitized, depth);
+        return format!("{prefix}{sanitized}{suffix}");
+    }
+
+    // Absolute filesystem paths before `key=value` so paths containing `=`
+    // (for example `/home/alice/dir=1/secrets.rs`) are still redacted.
+    if is_absolute_path(core) {
+        return format!("{prefix}<path>{suffix}");
+    }
+
+    // `key=value` assignments: redact outright for sensitive keys, and
+    // recursively sanitize non-sensitive RHS values for secrets, URLs, paths,
+    // and emails.
     if let Some((key, value)) = core.split_once('=') {
-        if !value.is_empty() && is_sensitive_key(key) {
-            return format!("{}[REDACTED]{suffix}", &core[..key.len() + 1]);
+        if !value.is_empty() {
+            if is_sensitive_key(key) {
+                let (v_prefix, v_rest) = split_leading_punctuation(value);
+                if !v_rest.is_empty() {
+                    return format!("{prefix}{key}={v_prefix}[REDACTED]{suffix}");
+                }
+            } else if depth < MAX_SANITIZE_DEPTH {
+                let sanitized_value = sanitize_word_depth(value, false, depth + 1);
+                return format!("{prefix}{key}={sanitized_value}{suffix}");
+            }
         }
     }
 
-    // URLs: redact userinfo and sensitive query parameters, but leave the host
-    // and path visible (they are not personal filesystem paths).
-    if core.contains("://") {
-        let mut sanitized = redact_url_userinfo(core);
-        sanitized = redact_sensitive_query(&sanitized);
-        return format!("{sanitized}{suffix}");
-    }
-
-    if is_absolute_path(core) {
-        return format!("<path>{suffix}");
-    }
     if looks_like_email(core) {
-        return format!("<email>{suffix}");
+        return format!("{prefix}<email>{suffix}");
     }
-    format!("{core}{suffix}")
+    format!("{prefix}{core}{suffix}")
 }
 
 fn is_secret_token(token: &str) -> bool {
@@ -867,21 +935,38 @@ fn redact_url_userinfo(value: &str) -> String {
     }
 }
 
-fn redact_sensitive_query(value: &str) -> String {
-    let Some(query_start) = value.find('?') else {
-        return value.to_string();
+fn redact_sensitive_query(value: &str, depth: usize) -> String {
+    let (before_frag, frag) = match value.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (value, None),
     };
-    let (base, query) = value.split_at(query_start + 1);
-    let mut parts = Vec::new();
-    for part in query.split('&') {
-        match part.split_once('=') {
-            Some((key, _)) if is_sensitive_key(key) => {
-                parts.push(format!("{key}=[REDACTED]"));
-            }
-            _ => parts.push(part.to_string()),
+    let sanitized_before = match before_frag.find('?') {
+        Some(query_start) => {
+            let (base, query) = before_frag.split_at(query_start + 1);
+            format!("{base}{}", sanitize_query_params(query, depth))
         }
+        None => before_frag.to_string(),
+    };
+    match frag {
+        Some(f) => format!("{sanitized_before}#{}", sanitize_query_params(f, depth)),
+        None => sanitized_before,
     }
-    format!("{base}{}", parts.join("&"))
+}
+
+fn sanitize_query_params(params: &str, depth: usize) -> String {
+    params
+        .split('&')
+        .map(|part| match part.split_once('=') {
+            Some((key, val)) if !val.is_empty() && is_sensitive_key(key) => {
+                format!("{key}=[REDACTED]")
+            }
+            Some((key, val)) if !val.is_empty() && depth < MAX_SANITIZE_DEPTH => {
+                format!("{key}={}", sanitize_word_depth(val, false, depth + 1))
+            }
+            _ => part.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn is_absolute_path(token: &str) -> bool {
@@ -1062,5 +1147,89 @@ mod tests {
         assert!(!clean.contains("sk-unsloth-abc1234567890xyz"));
         assert!(!clean.contains("secretvalue123"));
         assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn sanitize_text_redacts_url_userinfo_and_query_secrets_together() {
+        let url = "https://user:pass123@example.com/p?token=abc123456";
+        let clean = sanitize_text(url);
+        assert_eq!(clean, "https://[REDACTED]@example.com/p?token=[REDACTED]");
+        assert!(!clean.contains("user:pass123"));
+        assert!(!clean.contains("abc123456"));
+
+        let multi = "endpoint=https://admin:s3cr3t@api.example.com/v1?gh=ghp_1234567890abcdefghijklmnopQRSTUV&email=alice@example.com#access_token=xyz999";
+        let clean_multi = sanitize_text(multi);
+        assert!(!clean_multi.contains("admin:s3cr3t"));
+        assert!(!clean_multi.contains("ghp_1234567890"));
+        assert!(!clean_multi.contains("alice@example.com"));
+        assert!(!clean_multi.contains("xyz999"));
+        assert_eq!(
+            clean_multi,
+            "endpoint=https://[REDACTED]@api.example.com/v1?gh=[REDACTED]&email=<email>#access_token=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn sanitize_text_recursively_sanitizes_key_value_rhs_secrets_paths_and_emails() {
+        let input = "gh=ghp_1234567890abcdefghijklmnopQRSTUV \
+                     oai=sk-proj-OpenAiSecretKey1234567890ABCDEF \
+                     aws=AKIAIOSFODNN7EXAMPLE \
+                     path1=/home/alice/private-repo/secrets.rs \
+                     contact=alice@example.com \
+                     quoted=\"/Users/bob/project/key.pem\"";
+        let clean = sanitize_text(input);
+        assert!(!clean.contains("ghp_1234567890"));
+        assert!(!clean.contains("sk-proj-OpenAiSecretKey"));
+        assert!(!clean.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!clean.contains("/home/alice"));
+        assert!(!clean.contains("alice@example.com"));
+        assert!(!clean.contains("/Users/bob"));
+        assert_eq!(
+            clean,
+            "gh=[REDACTED] oai=[REDACTED] aws=[REDACTED] path1=<path> contact=<email> quoted=\"<path>\""
+        );
+
+        // Paths containing '=' must still be redacted as paths.
+        assert_eq!(sanitize_text("/home/alice/dir=1/secrets.rs"), "<path>");
+    }
+
+    #[test]
+    fn sanitize_text_is_strictly_idempotent() {
+        let cases = [
+            "Authorization: Bearer tok_supersecret999999",
+            "Authorization: Bearer tok_supersecret999999.",
+            "Authorization: Bearer \"tok_supersecret999999\"",
+            "Authorization: Bearer auth=1",
+            "Authorization: Bearer a=ghp_1",
+            "Authorization: Bearer a=/a/b",
+            "Authorization: Bearer a=b@c.d",
+            "Authorization: Bearer a://b@c",
+            "token=secretvalue123",
+            "token=\"secretvalue123\"",
+            "token=[REDACTED]",
+            "https://user:pass123@example.com/p?token=abc123456",
+            "https://user:pass123@example.com/p?token=abc123456.",
+            "gh=ghp_1234567890abcdefghijklmnopQRSTUV oai=sk-proj-OpenAiSecretKey1234567890ABCDEF aws=AKIAIOSFODNN7EXAMPLE path1=/home/alice/private-repo/secrets.rs",
+            "contact=alice@example.com (alice@example.com) </home/alice/x>",
+            "([REDACTED]) [REDACTED] <path> <email>",
+        ];
+
+        for input in cases {
+            let once = sanitize_text(input);
+            let twice = sanitize_text(&once);
+            let thrice = sanitize_text(&twice);
+            assert_eq!(
+                once, twice,
+                "sanitize_text is not idempotent on {input:?}: once={once:?}, twice={twice:?}"
+            );
+            assert_eq!(twice, thrice);
+        }
+
+        assert_eq!(
+            sanitize_text(&sanitize_text(
+                "Authorization: Bearer tok_supersecret999999"
+            )),
+            "Authorization: Bearer [REDACTED]"
+        );
     }
 }
