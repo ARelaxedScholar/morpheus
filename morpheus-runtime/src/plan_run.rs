@@ -89,6 +89,8 @@ pub struct PlanRunRoster {
     pub permission: String,
     pub timeout_ms: u64,
     pub read_only: bool,
+    #[serde(default)]
+    pub sandbox_mode: crate::SandboxMode,
 }
 
 impl PlanRunRoster {
@@ -104,6 +106,7 @@ impl PlanRunRoster {
                 .to_string(),
             timeout_ms: config.timeout_ms,
             read_only: config.read_only,
+            sandbox_mode: crate::SandboxMode::Off,
         }
     }
 
@@ -364,6 +367,13 @@ impl PlanRun {
     /// Resolve once, before saving, so resumed plans keep their original root.
     pub fn with_session_root(mut self, state_dir: &Path, host: &str) -> Self {
         self.root_conversation_id = inherited_session_root(state_dir, host, &self.tab);
+        self
+    }
+
+    /// Persist the active sandbox posture on the durable roster so resumed
+    /// plans never silently downgrade sandboxing.
+    pub fn with_sandbox_mode(mut self, mode: crate::SandboxMode) -> Self {
+        self.roster.sandbox_mode = mode;
         self
     }
 
@@ -1423,6 +1433,39 @@ mod tests {
             })
             .expect("rolled-back step must accept post-conflict dependency mutation");
         assert_eq!(mutable.plan.steps[1].depends_on, vec!["s1".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plan_run_roster_sandbox_mode_round_trips_and_defaults_legacy_json() {
+        let dir = temp_dir("sandbox-roster");
+        let run = PlanRun::new(&dir, "main", &plan(), "sandbox test", &DispatchConfig::default())
+            .with_sandbox_mode(crate::SandboxMode::Strict);
+        let journal = PlanJournal::create(&dir, run).unwrap();
+        let reloaded = PlanJournal::read(&dir, &journal.run_id()).unwrap();
+        assert_eq!(reloaded.roster.sandbox_mode, crate::SandboxMode::Strict);
+
+        // Legacy roster JSON without `sandbox_mode` deserializes cleanly as Off.
+        let legacy: PlanRunRoster = serde_json::from_str(
+            r#"{
+                "implementer": null,
+                "reviewer": null,
+                "tab": "main",
+                "permission": "ask",
+                "timeout_ms": 0,
+                "read_only": false
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.sandbox_mode, crate::SandboxMode::Off);
+        assert_eq!(
+            crate::SandboxMode::Off.strictest(crate::SandboxMode::Strict),
+            crate::SandboxMode::Strict
+        );
+        assert_eq!(
+            crate::SandboxMode::Auto.strictest(crate::SandboxMode::Off),
+            crate::SandboxMode::Auto
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

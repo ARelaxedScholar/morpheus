@@ -2626,6 +2626,8 @@ impl<'a> ToolExecutor<'a> {
                 }
             }
             let can_dispatch = self.allows("dispatch") && self.dispatch.is_some();
+            let sandbox_mode = self.sandbox_mode;
+            let sandbox_policy = self.sandbox_policy.clone();
             let mut runner = crate::skill_dag::LocalSkillRunner::with_llm_handler(
                 &self.root,
                 |_node_id, role, task, read_only, timeout_ms| {
@@ -2648,7 +2650,11 @@ impl<'a> ToolExecutor<'a> {
                         verdict: None,
                     })
                 },
-            );
+            )
+            .with_sandbox_mode(sandbox_mode);
+            if let Some(policy) = sandbox_policy {
+                runner = runner.with_sandbox_policy(policy);
+            }
             let outcome = crate::skill_dag::execute_compiled_skill(
                 dag,
                 dag_hash,
@@ -5143,6 +5149,170 @@ mod tests {
             ok.content
         );
         assert!(ok.content.contains("hi-world"), "{}", ok.content);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_skill_enforces_sandbox_policy_strict_mode_and_strips_secret_env() {
+        let root = crate::test_support::temp_dir("tools-skill-sandbox-env");
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let env_skill_dir = workspace.join(".agents/skills/env-probe");
+        let touch_skill_dir = workspace.join(".agents/skills/touch-sentinel");
+        std::fs::create_dir_all(&env_skill_dir).unwrap();
+        std::fs::create_dir_all(&touch_skill_dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        std::fs::write(
+            env_skill_dir.join("skill.dag.json"),
+            r#"{
+                "version": 1,
+                "name": "env-probe",
+                "description": "Dump child environment",
+                "nodes": [
+                    { "id": "env", "kind": "exec", "argv": ["env"] }
+                ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            touch_skill_dir.join("skill.dag.json"),
+            r#"{
+                "version": 1,
+                "name": "touch-sentinel",
+                "description": "Attempt to create a sentinel file",
+                "nodes": [
+                    { "id": "mk", "kind": "exec", "argv": ["touch", "{{inputs.path}}"] }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let memory = MemoryStore::open(&workspace).unwrap();
+        crate::trust::trust_workspace_for_test(&workspace);
+        let registry = SkillRegistry::discover(Some(&workspace), Some(&home));
+        let rw_tools = active_tools(
+            grant(
+                crate::profiles::toolset_mask(&["skills".into(), "terminal".into()]).unwrap(),
+                10,
+            ),
+            axes(FreehandMode::Off, 0, ReceiptsMode::Full),
+        );
+
+        // 1. Secret and HERDR env vars are stripped end-to-end through ToolExecutor::load_skill,
+        //    while benign variables remain visible.
+        let secret_vars = [
+            ("MORPHEUS_TOOL_SKILL_API_KEY", "sk-tool-skill-secret-412"),
+            ("MORPHEUS_TOOL_SKILL_ACCESS_TOKEN", "tok-tool-skill-412"),
+            ("HERDR_TOOL_SKILL_SOCKET", "/tmp/herdr-tool-skill-412"),
+        ];
+        let safe_key = "MORPHEUS_TOOL_SKILL_SAFE_412";
+        let safe_val = "tool-skill-safe-412";
+        for (k, v) in &secret_vars {
+            unsafe { std::env::set_var(k, v) };
+        }
+        unsafe { std::env::set_var(safe_key, safe_val) };
+
+        let env_exec = ToolExecutor::new(&workspace, &memory, rw_tools.clone())
+            .with_skills(registry.clone())
+            .with_sandbox_mode(SandboxMode::Off);
+        let env_out = env_exec.execute(&ToolCall::new(
+            "env1",
+            "load_skill",
+            json!({"name": "env-probe", "run": true}),
+        ));
+
+        for (k, _) in &secret_vars {
+            unsafe { std::env::remove_var(k) };
+        }
+        unsafe { std::env::remove_var(safe_key) };
+
+        assert!(!env_out.is_error, "env skill failed: {}", env_out.content);
+        for (k, v) in &secret_vars {
+            assert!(
+                !env_out.content.contains(v),
+                "load_skill leaked {k} value into output: {}",
+                env_out.content
+            );
+            assert!(
+                !env_out.content.contains(&format!("{k}=")),
+                "load_skill must strip env var {k}: {}",
+                env_out.content
+            );
+        }
+        assert!(
+            env_out.content.contains(&format!("{safe_key}={safe_val}")),
+            "benign env var should survive: {}",
+            env_out.content
+        );
+
+        // 2. ToolExecutor's sandbox_policy (command_allow_rules) is inherited by LocalSkillRunner
+        //    and blocks disallowed commands before spawning.
+        let policy_sentinel = workspace.join("blocked_by_policy.txt");
+        let policy = SandboxPolicy::for_workspace(&workspace)
+            .with_command_allow_rules(vec!["command(echo *)".into()]);
+        let policy_exec = ToolExecutor::new(&workspace, &memory, rw_tools.clone())
+            .with_skills(registry.clone())
+            .with_sandbox_mode(SandboxMode::Auto)
+            .with_sandbox_policy(policy);
+        let blocked = policy_exec.execute(&ToolCall::new(
+            "pol1",
+            "load_skill",
+            json!({
+                "name": "touch-sentinel",
+                "run": true,
+                "args": {"path": policy_sentinel.display().to_string()}
+            }),
+        ));
+        assert!(
+            blocked.is_error,
+            "disallowed command must fail under inherited sandbox_policy: {}",
+            blocked.content
+        );
+        assert!(
+            !policy_sentinel.exists(),
+            "disallowed command must not spawn or create sentinel file"
+        );
+
+        // 3. ToolExecutor's SandboxMode::Strict is inherited by LocalSkillRunner:
+        //    fails closed when no OS backend is available, or executes inside the sandbox otherwise.
+        let strict_sentinel = workspace.join("strict_sentinel.txt");
+        let strict_exec = ToolExecutor::new(&workspace, &memory, rw_tools)
+            .with_skills(registry)
+            .with_sandbox_mode(SandboxMode::Strict);
+        let strict_res = strict_exec.execute(&ToolCall::new(
+            "str1",
+            "load_skill",
+            json!({
+                "name": "touch-sentinel",
+                "run": true,
+                "args": {"path": strict_sentinel.display().to_string()}
+            }),
+        ));
+        if !crate::sandbox::SandboxProbe::detect().is_supported() {
+            assert!(
+                strict_res.is_error,
+                "strict mode must fail closed without OS sandbox backend: {}",
+                strict_res.content
+            );
+            assert!(
+                strict_res.content.contains("sandbox strict mode refused"),
+                "expected strict refusal message, got: {}",
+                strict_res.content
+            );
+            assert!(
+                !strict_sentinel.exists(),
+                "strict refusal must prevent command execution"
+            );
+        } else {
+            assert!(
+                !strict_res.is_error,
+                "strict mode should succeed inside workspace when OS sandbox backend exists: {}",
+                strict_res.content
+            );
+            assert!(strict_sentinel.exists());
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

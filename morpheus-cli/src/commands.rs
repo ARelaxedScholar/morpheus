@@ -650,6 +650,7 @@ fn cmd_skills(app: &App, action: Option<crate::cli::SkillsCmd>) -> Result<i32, C
                     state_dir,
                     journal: None,
                     worktree_wave: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                    sandbox_mode,
                 };
                 let mut runner =
                     PlanRunnerSkillAdapter::new(&app.dir, plan_runner).with_sandbox_mode(sandbox_mode);
@@ -3767,6 +3768,7 @@ fn cmd_plan_resume(
         )));
     }
     let config = run.roster.to_dispatch();
+    let sandbox_mode = crate::cli::effective_sandbox_mode().strictest(run.roster.sandbox_mode);
     validate_plan(&run.plan, |role| config.target(role).is_some()).map_err(CliError::Message)?;
     let mut runner = SubprocessPlanRunner {
         workspace: engine.workspace().to_path_buf(),
@@ -3778,6 +3780,7 @@ fn cmd_plan_resume(
         state_dir: Some(engine.state_dir().to_path_buf()),
         journal: None,
         worktree_wave: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        sandbox_mode,
     };
     runner.attach_journal(journal)?;
     let outcome =
@@ -5713,6 +5716,7 @@ fn run_plan_live(
         state_dir: Some(engine.state_dir().to_path_buf()),
         journal: None,
         worktree_wave: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        sandbox_mode: crate::cli::effective_sandbox_mode(),
     };
     let started = Instant::now();
     let mut turn = |prompt: &str, schema: Option<&Value>| -> Result<NativeTurn, CliError> {

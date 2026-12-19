@@ -53,6 +53,7 @@ use morpheus_runtime::profiles::{
     ProfileModelTier, ReceiptsCfg, RoleProfile,
 };
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
+use morpheus_runtime::SandboxMode;
 use morpheus_runtime::tools::read_only_grant;
 use morpheus_runtime::{
     adapter_for, cli_permission_args_for, is_acp_harness, read_only_native_tools,
@@ -181,6 +182,21 @@ pub(super) struct AskFixLaunchConfig {
     pub harness: String,
     pub model: String,
     pub provider: Option<String>,
+    pub sandbox_mode: SandboxMode,
+}
+
+fn build_fix_worker_config(launch: &AskFixLaunchConfig) -> AskFixWorkerConfig {
+    AskFixWorkerConfig {
+        harness: (!launch.harness.trim().is_empty()).then_some(launch.harness.clone()),
+        model: (!launch.model.trim().is_empty()).then_some(launch.model.clone()),
+        provider: launch
+            .provider
+            .as_ref()
+            .filter(|p| !p.trim().is_empty())
+            .cloned(),
+        sandbox_mode: launch.sandbox_mode,
+        ..AskFixWorkerConfig::default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -417,12 +433,7 @@ fn run_fix_job_thread(
         &launch.proposal,
         &launch.diagnostic_summary,
     );
-    let worker_cfg = AskFixWorkerConfig {
-        harness: (!launch.harness.trim().is_empty()).then_some(launch.harness),
-        model: (!launch.model.trim().is_empty()).then_some(launch.model),
-        provider: launch.provider.filter(|p| !p.trim().is_empty()),
-        ..AskFixWorkerConfig::default()
-    };
+    let worker_cfg = build_fix_worker_config(&launch);
 
     match run_ask_fix_worker(&prep, &launch.proposal, &prompt, &worker_cfg, &cancel) {
         Ok(res) => {
@@ -3528,6 +3539,44 @@ mod tests {
                 ensure_native_cli_ask_read_only_enforceable(spec, &allowed).is_ok(),
                 "expected built-in harness '{name}' to pass read-only gate"
             );
+        }
+    }
+
+    #[test]
+    fn ask_fix_launch_config_propagates_sandbox_mode_to_worker_args() {
+        for mode in [SandboxMode::Off, SandboxMode::Auto, SandboxMode::Strict] {
+            let launch = AskFixLaunchConfig {
+                workspace_dir: PathBuf::from("/tmp/ws"),
+                state_dir: PathBuf::from("/tmp/state"),
+                proposal: BugFixProposal {
+                    title: "Fix bug".into(),
+                    area: "runtime".into(),
+                    repro: "repro".into(),
+                    summary: "summary".into(),
+                    files: vec![],
+                },
+                diagnostic_summary: String::new(),
+                harness: "morpheus".into(),
+                model: "test-model".into(),
+                provider: Some("anthropic".into()),
+                sandbox_mode: mode,
+            };
+            let worker_cfg = build_fix_worker_config(&launch);
+            assert_eq!(worker_cfg.sandbox_mode, mode);
+            let args = morpheus_runtime::ask::build_fix_worker_args(
+                std::path::Path::new("/tmp/wt"),
+                "fix it",
+                &worker_cfg,
+            );
+            if mode.is_enabled() {
+                let pos = args
+                    .iter()
+                    .position(|a| a == "--sandbox")
+                    .expect("expected --sandbox flag in fix worker args");
+                assert_eq!(args.get(pos + 1).map(String::as_str), Some(mode.as_str()));
+            } else {
+                assert!(!args.iter().any(|a| a == "--sandbox"));
+            }
         }
     }
 }

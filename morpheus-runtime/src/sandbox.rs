@@ -49,6 +49,15 @@ impl SandboxMode {
     pub fn is_enabled(&self) -> bool {
         *self != SandboxMode::Off
     }
+
+    /// Return the stricter of two sandbox postures (`Strict > Auto > Off`).
+    pub fn strictest(self, other: Self) -> Self {
+        match (self, other) {
+            (SandboxMode::Strict, _) | (_, SandboxMode::Strict) => SandboxMode::Strict,
+            (SandboxMode::Auto, _) | (_, SandboxMode::Auto) => SandboxMode::Auto,
+            (SandboxMode::Off, SandboxMode::Off) => SandboxMode::Off,
+        }
+    }
 }
 
 impl std::fmt::Display for SandboxMode {

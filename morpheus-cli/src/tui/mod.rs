@@ -13602,9 +13602,11 @@ impl TuiState {
             return;
         };
         let dir = self.dir.clone();
+        let sandbox_mode = self.sandbox_mode;
         let title = format!("skills run · {}", skill.name);
         self.spawn_task("skills", title, move || {
-            let mut runner = morpheus_runtime::LocalSkillRunner::deterministic_only(&dir);
+            let mut runner = morpheus_runtime::LocalSkillRunner::deterministic_only(&dir)
+                .with_sandbox_mode(sandbox_mode);
             let outcome = morpheus_runtime::execute_compiled_skill(
                 &dag,
                 &dag_hash,
@@ -15547,6 +15549,7 @@ impl TuiState {
         match PlanJournal::create(
             &self.state_dir,
             PlanRun::new(&self.dir, &self.tab, plan, &prompt, config)
+                .with_sandbox_mode(self.sandbox_mode)
                 .with_session_root(&self.state_dir, &self.host),
         ) {
             Ok(journal) => Some(journal),
@@ -15624,6 +15627,9 @@ impl TuiState {
         }
         let active_cancel = Arc::clone(&self.active_cancel);
         let workspace = self.dir.clone();
+        let sandbox_mode = resumed.as_ref().map_or(self.sandbox_mode, |run| {
+            self.sandbox_mode.strictest(run.roster.sandbox_mode)
+        });
         // No forced break: plan steps run until they finish unless the plan
         // carries an explicit per-step safety cap.
         let timeout_ms = DEFAULT_PLAN_STEP_TIMEOUT_MS;
@@ -15650,6 +15656,7 @@ impl TuiState {
                     state_dir: None,
                     journal,
                     worktree_wave: Arc::new(Mutex::new(None)),
+                    sandbox_mode,
                 };
                 let outcome = execute_plan(&plan, &mut runner, timeout_ms);
                 let cancelled = cancel.load(Ordering::SeqCst)
@@ -19046,6 +19053,7 @@ fn handle_ask_overlay_key(state: &mut TuiState, key: KeyEvent) {
                 harness: state.harness.clone(),
                 model: state.model.clone(),
                 provider: state.provider.clone(),
+                sandbox_mode: state.sandbox_mode,
             };
             state.ask_fix_job = Some(AskFixJob::spawn(launch));
             state.role_toast = Some(format!("ask fix launched in isolated worktree: {title}"));

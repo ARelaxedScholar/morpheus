@@ -7,7 +7,7 @@
 //! front ends cannot drift.
 //!
 //! Execution deliberately uses one child `morpheus run` per step via
-//! [`morpheus_runtime::tools::run_session_dispatch`], so a
+//! [`morpheus_runtime::tools::run_session_dispatch_with_sandbox`], so a
 //! cancel flag can kill the running child and stop the plan before the next
 //! dispatch. The built-in `dispatch` tool keeps its in-process fast path; plan
 //! execution does not borrow it.
@@ -21,10 +21,10 @@ use morpheus_runtime::plan::{
     DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_STEP_TIMEOUT_MS,
 };
 use morpheus_runtime::team as team_config;
-use morpheus_runtime::tools::{delegation_task, run_session_dispatch, DispatchEvent};
+use morpheus_runtime::tools::{delegation_task, run_session_dispatch_with_sandbox, DispatchEvent};
 use morpheus_runtime::{
     supports_native_read_only, DispatchConfig, DispatchTarget, InProcessDispatchResult,
-    NativeCliResult, PlanJournal, PlanRun, RuntimeError, SessionLineageRecord,
+    NativeCliResult, PlanJournal, PlanRun, RuntimeError, SandboxMode, SessionLineageRecord,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -543,6 +543,8 @@ pub struct SubprocessPlanRunner {
     pub journal: Option<PlanJournal>,
     /// Active isolated worktree wave for opt-in Stage 2 parallel writers.
     pub worktree_wave: Arc<Mutex<Option<morpheus_runtime::WorktreeWave>>>,
+    /// Active OS sandbox posture propagated to every dispatched child process.
+    pub sandbox_mode: SandboxMode,
 }
 
 impl PlanRunner for SubprocessPlanRunner {
@@ -882,6 +884,7 @@ impl SubprocessPlanRunner {
             original_prompt,
             &self.config,
         )
+        .with_sandbox_mode(self.sandbox_mode)
         .with_session_root(
             state_dir,
             &crate::sanitize_segment(&crate::host_name(), "local"),
@@ -1035,7 +1038,7 @@ impl SubprocessPlanRunner {
             }
             let started = Instant::now();
             let started_at_unix_ms = morpheus_runtime::now_unix_ms();
-            let result = run_session_dispatch(
+            let result = run_session_dispatch_with_sandbox(
                 &self.workspace,
                 config,
                 &lineage,
@@ -1043,6 +1046,7 @@ impl SubprocessPlanRunner {
                 &delegation_task(role, &task_for_attempt),
                 attempt_timeout_ms,
                 Some(self.cancel.as_ref()),
+                self.sandbox_mode,
             );
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if let Some(journal) = self.journal.as_ref() {
@@ -1805,6 +1809,7 @@ mod tests {
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
 
         let outcome = execute_plan(&plan, &mut runner, 5_000);
@@ -1860,6 +1865,7 @@ mod tests {
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         // The default reviewer is Claude: it can enforce one sequential
         // read-only step, but a parallel wave still requires the built-in
@@ -1948,6 +1954,7 @@ mod tests {
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         let step = morpheus_runtime::plan::PlanStep {
             id: "s1".into(),
@@ -2018,6 +2025,7 @@ mod tests {
             state_dir: Some(dir.clone()),
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         let run_id = runner.begin_run(&plan, "journal it").unwrap().unwrap();
         let outcome = execute_plan(&plan, &mut runner, 0);
@@ -2067,6 +2075,7 @@ mod tests {
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         let step = morpheus_runtime::plan::PlanStep {
             id: "s1".into(),
@@ -2134,6 +2143,7 @@ mod tests {
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         let mut first = runner.clone();
         let mut second = runner.clone();
@@ -2222,6 +2232,7 @@ esac
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         let outcome = execute_plan(&plan, &mut runner, 5_000);
         assert!(outcome.stopped.is_none(), "{outcome:?}");
@@ -2258,6 +2269,7 @@ esac
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         let result = runner.dispatch("implementer", "do it", 5_000).unwrap();
         assert_eq!(result.status, "cancelled");
@@ -2310,6 +2322,7 @@ esac
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
 
         let result = run_plan_round(
@@ -2358,6 +2371,7 @@ esac
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
 
         // Absent: a direct answer, one native call, no dispatch.
@@ -2437,6 +2451,7 @@ esac
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         let mut prompts: Vec<String> = Vec::new();
         let mut run_native = |prompt: &str| -> Result<NativeTurn, CliError> {
@@ -2514,6 +2529,7 @@ esac
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
 
         let result = run_plan_round(
@@ -2625,6 +2641,7 @@ esac
             state_dir: None,
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
 
         let mut observed_schemas: Vec<Option<serde_json::Value>> = Vec::new();
@@ -2814,6 +2831,7 @@ esac
             state_dir: Some(state_dir.clone()),
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         let run_id = runner.begin_run(&plan, "disjoint").unwrap().unwrap();
         let outcome = execute_plan(&plan, &mut runner, 5_000);
@@ -2925,6 +2943,7 @@ esac
             state_dir: Some(state_dir.clone()),
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         let run_id = runner.begin_run(&plan, "conflict").unwrap().unwrap();
         let outcome = execute_plan(&plan, &mut runner, 5_000);
@@ -3036,6 +3055,7 @@ esac
             state_dir: Some(state_dir.clone()),
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         let run_id = runner.begin_run(&plan, "fail").unwrap().unwrap();
         let outcome = execute_plan(&plan, &mut runner, 5_000);
@@ -3124,6 +3144,7 @@ esac
             state_dir: Some(state_dir.clone()),
             journal: None,
             worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Off,
         };
         assert!(!runner.supports_worktree_isolation());
         let reason = runner
@@ -3169,5 +3190,74 @@ esac
         let _ = std::fs::remove_dir_all(&state_dir);
         let _ = std::fs::remove_dir_all(&unborn);
         let _ = std::fs::remove_dir_all(&merging);
+    }
+
+    #[test]
+    fn subprocess_plan_runner_propagates_sandbox_mode_to_child_and_journal() {
+        use morpheus_runtime::plan::{PlanStep, TeamPlan};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("runner-sandbox");
+        let state_dir = temp_dir("runner-sandbox-state");
+        let log = dir.join("child.log");
+        let script = dir.join("fake-sandbox-child.sh");
+        let shell = format!(
+            "#!/bin/sh\n\
+             printf 'ARGS=%s\\nENV=%s\\n' \"$*\" \"${{MORPHEUS_SANDBOX:-}}\" > '{}'\n\
+             printf '%s' '{{\"status\":\"ok\",\"output\":\"done\"}}'\n",
+            log.display()
+        );
+        std::fs::write(&script, shell).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let plan = TeamPlan {
+            goal: "verify sandbox propagation".into(),
+            steps: vec![PlanStep {
+                id: "s1".into(),
+                role: "implementer".into(),
+                task: "do work".into(),
+                timeout_ms: None,
+                depends_on: Vec::new(),
+                read_only: false,
+                repair: false,
+                repairs: None,
+            }],
+            max_rounds: 1,
+            max_parallel: 1,
+            isolated_worktrees: false,
+        };
+        let mut runner = SubprocessPlanRunner {
+            workspace: dir.clone(),
+            config: plan_test_config(Some(script)),
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: 1,
+            state_dir: Some(state_dir.clone()),
+            journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
+            sandbox_mode: SandboxMode::Strict,
+        };
+
+        let run_id = runner.begin_run(&plan, "sandboxed").unwrap().unwrap();
+        let outcome = execute_plan(&plan, &mut runner, 5_000);
+        runner.finish_run(&outcome, false).unwrap();
+
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            recorded.contains("--sandbox strict"),
+            "SubprocessPlanRunner must pass --sandbox strict to child argv: {recorded}"
+        );
+        assert!(
+            recorded.contains("ENV=strict"),
+            "SubprocessPlanRunner must propagate MORPHEUS_SANDBOX=strict to child env: {recorded}"
+        );
+        let persisted = PlanJournal::read(&state_dir, &run_id).unwrap();
+        assert_eq!(persisted.roster.sandbox_mode, SandboxMode::Strict);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }
