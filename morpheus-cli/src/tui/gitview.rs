@@ -400,6 +400,9 @@ pub(super) fn draw_gitview_modal(
     modal: &GitViewModal,
     p: &TuiPalette,
 ) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let w = area.width.saturating_sub(4).clamp(44, 160).min(area.width);
     let h = area.height.saturating_sub(2).clamp(14, 48).min(area.height);
     let rect = Rect {
@@ -434,6 +437,9 @@ pub(super) fn draw_gitview_modal(
         .style(Style::default().bg(p.surface));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
     let footer_h = if modal.commit_draft.is_some()
         || modal.confirm_discard.is_some()

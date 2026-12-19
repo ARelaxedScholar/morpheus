@@ -2296,6 +2296,9 @@ pub(super) fn draw_ask_overlay(
     tick: usize,
     p: &TuiPalette,
 ) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return Rect::default();
+    }
     let w = area.width.saturating_sub(6).clamp(56, 148).min(area.width);
     let h = area.height.saturating_sub(4).clamp(16, 46).min(area.height);
     let rect = Rect {
@@ -2929,6 +2932,9 @@ fn draw_confirm_footer(frame: &mut Frame, area: Rect, p: &TuiPalette) {
 }
 
 fn draw_ask_composer(frame: &mut Frame, area: Rect, overlay: &mut AskOverlay, p: &TuiPalette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     overlay.clamp_cursor();
     let border_fg = if overlay.composer_focused || !overlay.input.is_empty() {
         p.accent
@@ -2942,6 +2948,9 @@ fn draw_ask_composer(frame: &mut Frame, area: Rect, overlay: &mut AskOverlay, p:
         .style(Style::default().bg(p.surface_alt));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
     let prompt_prefix = "› ";
     let available = inner.width.saturating_sub(3) as usize;

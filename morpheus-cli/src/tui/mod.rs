@@ -90,7 +90,7 @@ use morpheus_runtime::keybindings::{
     self as keys, Context as KeyContext, KeyEvent as BindingKey, Keymap,
 };
 use morpheus_runtime::models::{
-    default_model_for_harness, default_model_with, discover_models_with,
+    default_model_for_harness, default_model_with, discover_models_with, DiscoveredModel,
 };
 use morpheus_runtime::plan::{
     execute_plan, render_results_block, strip_plan_blocks, validate_plan, PlanOutcome, PlanParse,
@@ -1687,6 +1687,133 @@ impl EventSink for ChannelSink {
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ENHANCED_KEYS: AtomicBool = AtomicBool::new(false);
 static TERMINAL_PANIC_HOOK: Once = Once::new();
+#[cfg(unix)]
+static TERMINATION_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(unix)]
+struct SyncTermios(std::cell::UnsafeCell<std::mem::MaybeUninit<libc::termios>>);
+#[cfg(unix)]
+// SAFETY: Writes happen exclusively on the main thread while `ORIG_TERMIOS_VALID`
+// is `false` (before signal handlers are installed), and signal-handler reads
+// happen only after observing `ORIG_TERMIOS_VALID == true` with `Acquire`.
+unsafe impl Sync for SyncTermios {}
+#[cfg(unix)]
+static ORIG_TERMIOS: SyncTermios = SyncTermios(std::cell::UnsafeCell::new(
+    std::mem::MaybeUninit::uninit(),
+));
+#[cfg(unix)]
+static ORIG_TERMIOS_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+#[cfg(unix)]
+static ORIG_TERMIOS_VALID: AtomicBool = AtomicBool::new(false);
+
+fn termination_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        TERMINATION_SIGNAL.load(Ordering::SeqCst)
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+fn take_termination_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        TERMINATION_SIGNAL.swap(0, Ordering::SeqCst)
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn handle_tui_termination_signal(sig: libc::c_int) {
+    // First signal: record it and let the event loop break immediately so
+    // `TerminalGuard::drop` flushes state and restores the terminal cleanly.
+    if TERMINATION_SIGNAL
+        .compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        return;
+    }
+    // Second signal while already shutting down: perform async-signal-safe
+    // emergency terminal teardown (`write` + `tcsetattr`) and re-raise with
+    // default disposition.
+    if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        let seq: &[u8] = if TERMINAL_ENHANCED_KEYS.load(Ordering::Acquire) {
+            b"\x1b[<u\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l"
+        } else {
+            b"\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l"
+        };
+        // SAFETY: `libc::write` is async-signal-safe per POSIX signal-safety(7).
+        unsafe {
+            let _ = libc::write(libc::STDOUT_FILENO, seq.as_ptr().cast(), seq.len());
+        }
+        if ORIG_TERMIOS_VALID.load(Ordering::Acquire) {
+            let fd = ORIG_TERMIOS_FD.load(Ordering::Acquire);
+            if fd >= 0 {
+                // SAFETY: `ORIG_TERMIOS` was initialized before `ORIG_TERMIOS_VALID`
+                // became `true`, and `libc::tcsetattr` is async-signal-safe.
+                unsafe {
+                    let ptr = (*ORIG_TERMIOS.0.get()).as_ptr();
+                    let _ = libc::tcsetattr(fd, libc::TCSANOW, ptr);
+                }
+            }
+        }
+    }
+    // SAFETY: `libc::signal` and `libc::raise` are async-signal-safe.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+#[cfg(unix)]
+fn capture_original_termios() {
+    ORIG_TERMIOS_VALID.store(false, Ordering::SeqCst);
+    let fd = unsafe {
+        if libc::isatty(libc::STDIN_FILENO) != 0 {
+            libc::STDIN_FILENO
+        } else if libc::isatty(libc::STDOUT_FILENO) != 0 {
+            libc::STDOUT_FILENO
+        } else {
+            -1
+        }
+    };
+    if fd < 0 {
+        ORIG_TERMIOS_FD.store(-1, Ordering::Release);
+        return;
+    }
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: `fd` is a valid tty file descriptor; `tcgetattr` initializes `termios` on return 0.
+    if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } == 0 {
+        // SAFETY: Called on the main thread before signal handlers are installed,
+        // while `ORIG_TERMIOS_VALID` is `false`.
+        unsafe {
+            (*ORIG_TERMIOS.0.get()).write(termios.assume_init());
+        }
+        ORIG_TERMIOS_FD.store(fd, Ordering::Release);
+        ORIG_TERMIOS_VALID.store(true, Ordering::Release);
+    } else {
+        ORIG_TERMIOS_FD.store(-1, Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
+fn restore_saved_termios_fallback() {
+    if ORIG_TERMIOS_VALID.load(Ordering::Acquire) {
+        let fd = ORIG_TERMIOS_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            // SAFETY: `ORIG_TERMIOS` was initialized before `ORIG_TERMIOS_VALID` became `true`.
+            unsafe {
+                let ptr = (*ORIG_TERMIOS.0.get()).as_ptr();
+                let _ = libc::tcsetattr(fd, libc::TCSANOW, ptr);
+            }
+        }
+    }
+}
+
 /// In-flight visual-transcript appends. Normal exit and `/resume` wait for
 /// these, so a conversation cannot be lost between drawing a reply and writing
 /// it to disk.
@@ -1706,6 +1833,8 @@ fn restore_terminal_state(enhanced_keys: bool) {
         let _ = execute!(stdout, PopKeyboardEnhancementFlags);
     }
     let _ = disable_raw_mode();
+    #[cfg(unix)]
+    restore_saved_termios_fallback();
     let _ = execute!(
         stdout,
         cursor::Show,
@@ -1728,14 +1857,79 @@ fn install_terminal_panic_hook() {
     });
 }
 
+#[cfg(unix)]
+struct PrevTerminationHandlers {
+    sigterm: Option<libc::sigaction>,
+    sighup: Option<libc::sigaction>,
+}
+
+#[cfg(unix)]
+impl PrevTerminationHandlers {
+    fn install() -> Self {
+        TERMINATION_SIGNAL.store(0, Ordering::SeqCst);
+        let install_one = |sig: libc::c_int| -> Option<libc::sigaction> {
+            // SAFETY: `sigaction` is a valid POD struct; zeroing and setting
+            // `sa_sigaction` with `sa_flags = 0` (no `SA_RESTART`) ensures
+            // blocking `poll`/`read` wake immediately with `EINTR`.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = handle_tui_termination_signal as *const () as usize;
+                libc::sigemptyset(&mut action.sa_mask);
+                action.sa_flags = 0;
+                let mut prev: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, &action, &mut prev) == 0 {
+                    Some(prev)
+                } else {
+                    None
+                }
+            }
+        };
+        Self {
+            sigterm: install_one(libc::SIGTERM),
+            sighup: install_one(libc::SIGHUP),
+        }
+    }
+
+    fn restore(&mut self) {
+        if let Some(prev) = self.sigterm.take() {
+            // SAFETY: restoring the exact previous `sigaction` returned by `libc::sigaction`.
+            unsafe {
+                let _ = libc::sigaction(libc::SIGTERM, &prev, std::ptr::null_mut());
+            }
+        }
+        if let Some(prev) = self.sighup.take() {
+            // SAFETY: restoring the exact previous `sigaction` returned by `libc::sigaction`.
+            unsafe {
+                let _ = libc::sigaction(libc::SIGHUP, &prev, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 struct TerminalGuard {
     enhanced_keys: bool,
+    #[cfg(unix)]
+    prev_signals: PrevTerminationHandlers,
 }
 
 impl TerminalGuard {
     fn enter(mouse_capture: bool) -> io::Result<Self> {
         install_terminal_panic_hook();
+        #[cfg(unix)]
+        capture_original_termios();
+        #[cfg(unix)]
+        let prev_signals = PrevTerminationHandlers::install();
         enable_raw_mode()?;
+        // Arm the guard immediately after `enable_raw_mode()` so any partial
+        // initialization failure (or early panic/signal) still tears down raw
+        // mode, alt screen, mouse capture, and bracketed paste cleanly in Drop.
+        TERMINAL_ENHANCED_KEYS.store(false, Ordering::SeqCst);
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        let mut guard = Self {
+            enhanced_keys: false,
+            #[cfg(unix)]
+            prev_signals,
+        };
         let enhanced_keys = supports_keyboard_enhancement().unwrap_or(false);
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
@@ -1745,6 +1939,8 @@ impl TerminalGuard {
             let _ = execute!(stdout, DisableMouseCapture);
         }
         if enhanced_keys {
+            guard.enhanced_keys = true;
+            TERMINAL_ENHANCED_KEYS.store(true, Ordering::SeqCst);
             let _ = execute!(
                 stdout,
                 PushKeyboardEnhancementFlags(
@@ -1753,9 +1949,7 @@ impl TerminalGuard {
                 )
             );
         }
-        TERMINAL_ENHANCED_KEYS.store(enhanced_keys, Ordering::SeqCst);
-        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
-        Ok(Self { enhanced_keys })
+        Ok(guard)
     }
 }
 
@@ -1763,6 +1957,11 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
             restore_terminal_state(self.enhanced_keys);
+        }
+        #[cfg(unix)]
+        {
+            self.prev_signals.restore();
+            ORIG_TERMIOS_VALID.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -2060,6 +2259,8 @@ struct SavedBranch {
     tab: String,
     entries: Vec<EntryKind>,
     archived_turns: usize,
+    builtin_history_start: usize,
+    builtin_delivered_context: Option<String>,
     usage_ledger: SessionUsageLedger,
     context_usage: Option<ContextUsage>,
     last_handoff: Option<HandoffSnapshot>,
@@ -4643,6 +4844,20 @@ struct TuiState {
     /// Handoff block taken for the in-flight turn; restored when nothing was
     /// actually dispatched (dry-run, refusal, error).
     pending_handoff: Option<String>,
+    /// Index into `self.entries` where active wire history starts for the
+    /// stateless built-in `morpheus` harness. Entries before this index were
+    /// superseded by `/compact` or a replacement handoff and must not be
+    /// re-sent alongside the compacted/resumed checkpoint.
+    builtin_history_start: usize,
+    /// Compacted/resumed context block already delivered on Turn 1 of the
+    /// active built-in `morpheus` context epoch, preserved at the front of
+    /// `builtin_history` across Turn 2+ (keeping message 0 byte-identical for
+    /// KV prompt caching).
+    builtin_delivered_context: Option<String>,
+    /// Pre-turn `(builtin_history_start, builtin_delivered_context)` snapshot
+    /// saved when a built-in turn consumes `resumed_context`, restored if the
+    /// turn fails, errors, dry-runs, or is cancelled.
+    pending_builtin_context: Option<(usize, Option<String>)>,
     /// Skill queued for the next prompt (`(name, prompt block)`), and the copy
     /// taken for the in-flight turn.
     pending_skill: Option<(String, String)>,
@@ -5214,6 +5429,9 @@ impl TuiState {
             resumed_context: None,
             acp_resume: None,
             pending_handoff: None,
+            builtin_history_start: 0,
+            builtin_delivered_context: None,
+            pending_builtin_context: None,
             pending_skill: None,
             skill_for_turn: None,
             role_toast: None,
@@ -5842,6 +6060,11 @@ impl TuiState {
         self.entries.drain(start..cut);
         self.rendered_entries.drain(start..cut);
         self.rendered_entry_heights.drain(start..cut);
+        if self.builtin_history_start >= cut {
+            self.builtin_history_start -= dropped;
+        } else if self.builtin_history_start > start {
+            self.builtin_history_start = start;
+        }
         self.transcript_bytes = self.entries.iter().map(entry_size).sum();
         self.archived_turns = self.archived_turns.saturating_add(dropped);
 
@@ -5862,6 +6085,7 @@ impl TuiState {
             self.entries.insert(0, marker);
             self.rendered_entries.insert(0, None);
             self.rendered_entry_heights.insert(0, (0, 0));
+            self.builtin_history_start = self.builtin_history_start.saturating_add(1);
         }
     }
 
@@ -5993,6 +6217,7 @@ impl TuiState {
         self.entries.clear();
         self.transcript_bytes = 0;
         self.archived_turns = 0;
+        self.builtin_history_start = 0;
         self.rendered_entries.clear();
         self.rendered_entry_heights.clear();
         self.resumed_meta = None;
@@ -6007,6 +6232,8 @@ impl TuiState {
     fn reset_pending_session_context(&mut self) {
         self.resumed_context = None;
         self.pending_handoff = None;
+        self.builtin_delivered_context = None;
+        self.pending_builtin_context = None;
         self.last_handoff = None;
         self.context_usage = None;
         self.usage_ledger = SessionUsageLedger::new();
@@ -6034,6 +6261,10 @@ impl TuiState {
             if self.resumed_context.is_none() {
                 self.resumed_context = Some(context);
             }
+        }
+        if let Some((prev_start, prev_delivered)) = self.pending_builtin_context.take() {
+            self.builtin_history_start = prev_start.min(self.entries.len());
+            self.builtin_delivered_context = prev_delivered;
         }
         if let Some(handoff) = &mut self.last_handoff {
             if !handoff.recorded_in_usage {
@@ -7218,6 +7449,25 @@ impl TuiState {
         let Ok(spec) = adapter_for(&target.harness) else {
             return false;
         };
+        let default_model = default_model_for_harness(spec.name);
+        self.prepare_failover_candidate_hotswap_with_default(
+            failed_harness,
+            target,
+            reason,
+            default_model,
+        )
+    }
+
+    fn prepare_failover_candidate_hotswap_with_default(
+        &mut self,
+        failed_harness: &str,
+        target: &FailoverCandidate,
+        reason: FailoverReason,
+        default_model: Option<DiscoveredModel>,
+    ) -> bool {
+        let Ok(spec) = adapter_for(&target.harness) else {
+            return false;
+        };
         if !self
             .failover_tried
             .iter()
@@ -7226,14 +7476,68 @@ impl TuiState {
             self.failover_tried.push(failed_harness.to_string());
         }
         self.failover_banner = None;
-        let default_model = default_model_for_harness(spec.name);
-        let next_model_id = if !target.model.trim().is_empty() {
-            target.model.clone()
-        } else if let Some(m) = default_model.as_ref() {
-            m.id.clone()
+        let target_provider = (!target.provider.trim().is_empty())
+            .then(|| target.provider.trim().to_string());
+        let target_model = target.model.trim();
+        let (catalog_all, _) = self.model_catalog.snapshot();
+        let matched_catalog = if !target_model.is_empty() {
+            catalog_all
+                .iter()
+                .find(|c| {
+                    c.harness == spec.name
+                        && c.model_id == target_model
+                        && target_provider.as_deref().is_none_or(|tp| {
+                            c.provider
+                                .as_deref()
+                                .is_some_and(|cp| failover_providers_match(cp, tp))
+                        })
+                })
+                .cloned()
+        } else if let Some(tp) = target_provider.as_deref() {
+            catalog_all
+                .iter()
+                .find(|c| {
+                    c.harness == spec.name
+                        && c.is_default
+                        && c.provider
+                            .as_deref()
+                            .is_some_and(|cp| failover_providers_match(cp, tp))
+                })
+                .or_else(|| {
+                    catalog_all.iter().find(|c| {
+                        c.harness == spec.name
+                            && c.provider
+                                .as_deref()
+                                .is_some_and(|cp| failover_providers_match(cp, tp))
+                    })
+                })
+                .cloned()
+        } else {
+            None
+        };
+        let default_matches_provider = default_model.as_ref().is_some_and(|m| {
+            target_provider.as_deref().is_none_or(|tp| {
+                m.provider
+                    .as_deref()
+                    .is_some_and(|mp| failover_providers_match(mp, tp))
+            })
+        });
+        let next_model_id = if !target_model.is_empty() {
+            target_model.to_string()
+        } else if let Some(c) = matched_catalog.as_ref() {
+            c.model_id.clone()
+        } else if default_matches_provider {
+            default_model
+                .as_ref()
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| self.model.clone())
         } else {
             self.model.clone()
         };
+        let default_matches_target = default_matches_provider
+            && default_model
+                .as_ref()
+                .is_some_and(|m| m.id == next_model_id);
         if self.naked_mode {
             let cleared_undelivered = self.clear_undelivered_handoff();
             if let Some((dump, _)) = self.build_full_context_dump(failed_harness, spec.name) {
@@ -7251,27 +7555,47 @@ impl TuiState {
         self.harness = spec.name.to_string();
         self.adapter_tier = spec.tier;
         self.model = next_model_id;
-        self.model_tier = default_model
+        self.model_tier = matched_catalog
             .as_ref()
-            .map(|m| m.tier)
+            .map(|c| c.tier)
+            .or_else(|| {
+                default_matches_target
+                    .then(|| default_model.as_ref().map(|m| m.tier))
+                    .flatten()
+            })
             .unwrap_or(ModelTier::Frontier);
         self.model_auto = true;
-        if is_builtin_harness(spec.name) {
-            self.provider = (!target.provider.trim().is_empty()).then(|| target.provider.clone());
-            self.base_url = default_model.as_ref().and_then(|m| m.base_url.clone());
-            self.api_key_env = target
-                .api_key_env
-                .clone()
-                .or_else(|| default_model.as_ref().and_then(|m| m.api_key_env.clone()));
-        } else if let Some(m) = default_model {
-            self.provider = m.provider;
-            self.base_url = m.base_url;
-            self.api_key_env = m.api_key_env;
-        } else {
-            self.provider = None;
-            self.base_url = None;
-            self.api_key_env = None;
-        }
+        let explicit_api_key_env = target
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        // Never inherit `base_url` or fallback `api_key_env` from an unrelated
+        // `default_model` across providers: only copy endpoint/key metadata from
+        // a catalog entry or default model that matches the target `(provider, model)`.
+        self.provider = target_provider
+            .or_else(|| matched_catalog.as_ref().and_then(|c| c.provider.clone()))
+            .or_else(|| {
+                default_matches_target
+                    .then(|| default_model.as_ref().and_then(|m| m.provider.clone()))
+                    .flatten()
+            });
+        self.base_url = matched_catalog
+            .as_ref()
+            .and_then(|c| c.base_url.clone())
+            .or_else(|| {
+                default_matches_target
+                    .then(|| default_model.as_ref().and_then(|m| m.base_url.clone()))
+                    .flatten()
+            });
+        self.api_key_env = explicit_api_key_env
+            .or_else(|| matched_catalog.as_ref().and_then(|c| c.api_key_env.clone()))
+            .or_else(|| {
+                default_matches_target
+                    .then(|| default_model.as_ref().and_then(|m| m.api_key_env.clone()))
+                    .flatten()
+            });
         self.reset_cli_session();
         self.reset_warm_acp();
         self.refresh_harness_commands();
@@ -9138,6 +9462,7 @@ impl TuiState {
                 self.restore_pending_handoff();
             } else {
                 self.pending_handoff = None;
+                self.pending_builtin_context = None;
                 self.skill_for_turn = None;
             }
             if cancelled {
@@ -9354,7 +9679,13 @@ impl TuiState {
                     } else if !check_harness.starts_with("$ ")
                         && self.plan_inflight.as_ref().is_none_or(|p| !p.internal)
                     {
-                        self.pending_handoff = None;
+                        let delivered_handoff = self.pending_handoff.take();
+                        if let Some(ctx) = delivered_handoff {
+                            if is_builtin_harness(&check_harness) {
+                                self.builtin_delivered_context = Some(ctx);
+                            }
+                        }
+                        self.pending_builtin_context = None;
                         self.skill_for_turn = None;
                         self.failover_tried.clear();
                         self.failover_banner = None;
@@ -10886,6 +11217,8 @@ impl TuiState {
                     tab: self.tab.clone(),
                     entries: self.entries.clone(),
                     archived_turns: self.archived_turns,
+                    builtin_history_start: self.builtin_history_start,
+                    builtin_delivered_context: self.builtin_delivered_context.clone(),
                     usage_ledger: std::mem::take(&mut self.usage_ledger),
                     context_usage: self.context_usage.take(),
                     last_handoff: self.last_handoff.take(),
@@ -11910,8 +12243,14 @@ impl TuiState {
                 } else {
                     None
                 };
-                let Some(res) = build_compacted_context_with_provider(
-                    &self.entries,
+                let active_start = self.builtin_history_start.min(self.entries.len());
+                let prior_context = self
+                    .resumed_context
+                    .as_deref()
+                    .or(self.builtin_delivered_context.as_deref());
+                let Some(res) = build_compacted_context_with_prior_and_provider(
+                    &self.entries[active_start..],
+                    prior_context,
                     &self.harness,
                     &args.focus,
                     &verified_marks,
@@ -11929,6 +12268,8 @@ impl TuiState {
                 };
                 let stats_line = format_compaction_stats_line(&res);
                 self.resumed_context = Some(res.compacted);
+                self.builtin_delivered_context = None;
+                self.pending_builtin_context = None;
                 self.reset_cli_session();
                 self.reset_warm_acp();
                 self.prewarm_acp();
@@ -11942,6 +12283,11 @@ impl TuiState {
                     format!("{stats_line}\n{next_hint}"),
                     SystemTone::Success,
                 );
+                // Advance the built-in wire history boundary past every turn
+                // already folded into the compacted checkpoint so Turn 1 sends
+                // only the compacted checkpoint + new prompt (never doubling
+                // pre-compact entries) and Turn 2+ retains the compacted context.
+                self.builtin_history_start = self.entries.len();
                 if let Some(next_instruction) = args.continue_prompt {
                     if self.is_busy() {
                         self.queued_prompts.push_back(QueuedPrompt {
@@ -15472,26 +15818,22 @@ impl TuiState {
         self.dispatch_prompt_with_images_inner(String::new(), prompt, Vec::new(), true);
     }
 
-    fn dispatch_prompt_with_images_inner(
+    fn prepare_turn_wire_inputs(
         &mut self,
         display: String,
-        prompt: String,
-        images: Vec<AttachedImage>,
+        prompt: &str,
+        images: &[AttachedImage],
         internal: bool,
-    ) {
+    ) -> (Vec<Message>, String, Vec<String>) {
         self.failover_banner = None;
         // Quota failover must retry exactly this turn; internal turns keep
         // their instructions instead of falling back to the user's prompt.
         self.plan_inflight = Some(PlanInflight {
-            prompt: prompt.clone(),
+            prompt: prompt.to_string(),
             internal,
         });
-        let builtin_history = if !internal && is_builtin_harness(&self.harness) {
-            builtin_conversation_history(&self.entries)
-        } else {
-            Vec::new()
-        };
-        if !internal {
+        let mut carry_delivered_in_prompt: Option<String> = None;
+        let builtin_history = if !internal {
             // If the warm ACP or Codex child died unexpectedly (or the shared
             // auth epoch changed in another pane) before this turn (so the
             // worker will spawn a fresh session), queue a fresh sealed handoff
@@ -15501,6 +15843,29 @@ impl TuiState {
                 let harness = self.harness.clone();
                 self.ensure_handoff_before_respawn(&harness, &harness);
             }
+            let history = if is_builtin_harness(&self.harness) {
+                if self.resumed_context.is_some() {
+                    self.pending_builtin_context = Some((
+                        self.builtin_history_start,
+                        self.builtin_delivered_context.clone(),
+                    ));
+                    self.builtin_history_start = self.entries.len();
+                    self.builtin_delivered_context = None;
+                    Vec::new()
+                } else {
+                    let start = self.builtin_history_start.min(self.entries.len());
+                    let h = builtin_conversation_history_with_context(
+                        &self.entries[start..],
+                        self.builtin_delivered_context.as_deref(),
+                    );
+                    if h.is_empty() {
+                        carry_delivered_in_prompt = self.builtin_delivered_context.clone();
+                    }
+                    h
+                }
+            } else {
+                Vec::new()
+            };
             // Unconditionally clear any stale CLI session whose recorded auth
             // epoch differs from the current shared epoch (even if
             // `resumed_context` was already armed, e.g. by
@@ -15514,8 +15879,8 @@ impl TuiState {
                     *guard = None;
                 }
             }
-            self.last_prompt = Some(prompt.clone());
-            self.last_prompt_images = images.clone();
+            self.last_prompt = Some(prompt.to_string());
+            self.last_prompt_images = images.to_vec();
             // Sending consumes the draft for this tab; persist that immediately
             // so a crash cannot resurrect a prompt the user already submitted.
             if self.input.trim().is_empty() && self.attached_images.is_empty() {
@@ -15525,9 +15890,9 @@ impl TuiState {
             let transcript_text = if prompt.trim().is_empty() {
                 display.clone()
             } else {
-                prompt.clone()
+                prompt.to_string()
             };
-            let expanded = (!prompt.trim().is_empty() && prompt != display).then(|| prompt.clone());
+            let expanded = (!prompt.trim().is_empty() && prompt != display).then(|| prompt.to_string());
             self.record_visual_transcript(
                 PreviewRole::User,
                 None,
@@ -15541,13 +15906,16 @@ impl TuiState {
                 text: display,
                 expanded,
             });
-        }
+            history
+        } else {
+            Vec::new()
+        };
         let mut active_skills: Vec<String> = Vec::new();
         let mut effective_prompt = String::new();
         if internal {
             // Internal turns carry their own instructions and must not consume
             // a queued skill or handoff meant for the next operator prompt.
-            effective_prompt.push_str(&prompt);
+            effective_prompt.push_str(prompt);
         } else {
             let skill = self.pending_skill.take();
             self.skill_for_turn = skill.clone();
@@ -15582,6 +15950,8 @@ impl TuiState {
             }
             if let Some(ctx) = handoff.as_ref() {
                 effective_prompt.push_str(ctx);
+            } else if let Some(ctx) = carry_delivered_in_prompt.as_ref() {
+                effective_prompt.push_str(ctx);
             }
             if effective_prompt.is_empty() {
                 if self
@@ -15591,11 +15961,23 @@ impl TuiState {
                 {
                     self.mark_resumed_handoff_delivered();
                 }
-                effective_prompt.push_str(&prompt);
+                effective_prompt.push_str(prompt);
             } else {
-                effective_prompt.push_str(&prompt);
+                effective_prompt.push_str(prompt);
             }
         }
+        (builtin_history, effective_prompt, active_skills)
+    }
+
+    fn dispatch_prompt_with_images_inner(
+        &mut self,
+        display: String,
+        prompt: String,
+        images: Vec<AttachedImage>,
+        internal: bool,
+    ) {
+        let (builtin_history, mut effective_prompt, active_skills) =
+            self.prepare_turn_wire_inputs(display, &prompt, &images, internal);
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let mut dispatch_config = if self.role == "orchestrator" {
             dispatch_config_for_team(
@@ -16760,7 +17142,7 @@ pub fn run(
         );
     }
 
-    while !state.should_quit {
+    while !state.should_quit && termination_signal() == 0 {
         if state.mouse_capture != active_mouse_capture {
             active_mouse_capture = state.mouse_capture;
             if active_mouse_capture {
@@ -17183,24 +17565,39 @@ pub fn run(
             dirty = true;
         }
 
+        if termination_signal() != 0 {
+            break;
+        }
         if dirty {
             // `AtomicCrosstermBackend` brackets the entire frame in one DEC
             // 2026 synchronized update with `Hide -> diff -> MoveTo -> Show`
             // so the cursor never flashes on a diffed cell (status bar, timer,
             // or transcript) on any terminal.
-            terminal.draw(|frame| draw(frame, &mut state))?;
+            match terminal.draw(|frame| draw(frame, &mut state)) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    if termination_signal() != 0 {
+                        break;
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            }
             last_draw = Instant::now();
             dirty = false;
             stream_dirty = false;
         }
 
+        if termination_signal() != 0 {
+            break;
+        }
         // Compute the exact sleep budget until the next frame or chunk poll.
         let poll = {
             let now = Instant::now();
             let mut budget = if state.is_busy() || auth_login_active || ask_busy {
                 Duration::from_millis(8)
             } else {
-                Duration::from_millis(250)
+                Duration::from_millis(100)
             };
             if stream_dirty {
                 let rem =
@@ -17217,11 +17614,34 @@ pub fn run(
                 budget.max(Duration::from_millis(1))
             }
         };
-        if event::poll(poll)? {
+        let has_event = match event::poll(poll) {
+            Ok(ready) => ready,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                if termination_signal() != 0 {
+                    break;
+                }
+                false
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if termination_signal() != 0 {
+            break;
+        }
+        if has_event {
             // Drain all pending input/paste events in one batch so fast typing
             // and large pastes never lag behind the render timer.
             loop {
-                match event::read()? {
+                let next_event = match event::read() {
+                    Ok(ev) => ev,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                        if termination_signal() != 0 {
+                            state.should_quit = true;
+                        }
+                        break;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                match next_event {
                     Event::Key(key)
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                     {
@@ -17256,8 +17676,14 @@ pub fn run(
                     }
                     _ => {}
                 }
-                if state.should_quit || state.should_suspend || !event::poll(Duration::ZERO)? {
+                if state.should_quit || state.should_suspend || termination_signal() != 0 {
                     break;
+                }
+                match event::poll(Duration::ZERO) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => break,
+                    Err(err) => return Err(err.into()),
                 }
             }
         }
@@ -17271,6 +17697,11 @@ pub fn run(
     flush_persist_queue();
     if let Some(reporter) = herdr_reporter.as_mut() {
         reporter.release();
+    }
+    drop(guard);
+    let sig = take_termination_signal();
+    if sig != 0 {
+        return Ok(128 + sig);
     }
     Ok(0)
 }
@@ -19022,10 +19453,24 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
     }
 }
 
+fn set_cursor_in_bounds(frame: &mut Frame, rect: Rect, cx: u16, cy: u16) {
+    let visible = rect.intersection(frame.area());
+    if visible.width == 0 || visible.height == 0 {
+        return;
+    }
+    let max_x = visible.right().saturating_sub(1);
+    let max_y = visible.bottom().saturating_sub(1);
+    frame.set_cursor_position((cx.clamp(visible.x, max_x), cy.clamp(visible.y, max_y)));
+}
+
 fn draw(frame: &mut Frame, state: &mut TuiState) {
     let p = state.palette.clone();
     let area = frame.area();
     state.hit_map = UiHitMap::default();
+    state.transcript_rect = None;
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
 
     // Base canvas background
     frame.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
@@ -19086,73 +19531,75 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         sel.highlight(frame.buffer_mut(), rect, state.scroll, p.selection_bg());
     }
 
-    if !slash_matches.is_empty() {
-        let selected = state.slash_selection.min(slash_matches.len() - 1);
-        state.slash_selection = selected;
-        state.hit_map.slash_hints_area = Some(chunks[1]);
-        let visible = slash_matches.len().min(10);
-        let start = slash_window_start(slash_matches.len(), selected, visible);
-        state.hit_map.slash_cmds = slash_matches
-            .iter()
-            .skip(start)
-            .take(visible)
-            .map(|m| m.cmd.clone())
-            .collect();
-        draw_slash_hints(frame, chunks[1], &slash_matches, start, selected, &p);
-    } else if let Some(banner) = &state.failover_banner {
-        draw_failover_banner(frame, chunks[1], banner, &p);
-    } else if let Some(front) = state.queued_prompts.front() {
-        let count = state.queued_prompts.len();
-        let preview_budget = (chunks[1].width as usize).saturating_sub(56).max(12);
-        let preview = truncate_single_line(&front.display, preview_budget);
-        let line = Line::from(vec![
-            Span::styled(
-                format!(" ▸ queued ({count}) "),
-                Style::default()
-                    .fg(p.bg)
-                    .bg(p.accent_alt)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" \"{preview}\"  "),
-                Style::default().fg(p.text).bg(p.surface_alt),
-            ),
-            Span::styled(
-                "Ctrl+S / Alt+Enter",
-                Style::default()
-                    .fg(p.accent)
-                    .bg(p.surface_alt)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                " force-send now · ",
-                Style::default().fg(p.muted).bg(p.surface_alt),
-            ),
-            Span::styled(
-                "Ctrl+X",
-                Style::default()
-                    .fg(p.warning)
-                    .bg(p.surface_alt)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" drop ", Style::default().fg(p.muted).bg(p.surface_alt)),
-        ]);
-        frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(p.surface_alt)),
-            chunks[1],
-        );
-    } else if let Some(toast) = &state.role_toast {
-        let toast = truncate_single_line(toast, chunks[1].width.saturating_sub(3) as usize);
-        let line = Line::from(vec![
-            Span::styled(" ▸ ", Style::default().fg(p.accent).bg(p.surface_alt)),
-            Span::styled(toast, Style::default().fg(p.text_dim).bg(p.surface_alt)),
-        ]);
-        frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(p.surface_alt)),
-            chunks[1],
-        );
-    } else if show_orchestrator_strip {
-        draw_orchestrator_team_strip(frame, chunks[1], state, &p);
+    if chunks[1].width > 0 && chunks[1].height > 0 {
+        if !slash_matches.is_empty() {
+            let selected = state.slash_selection.min(slash_matches.len() - 1);
+            state.slash_selection = selected;
+            state.hit_map.slash_hints_area = Some(chunks[1]);
+            let visible = slash_matches.len().min(10);
+            let start = slash_window_start(slash_matches.len(), selected, visible);
+            state.hit_map.slash_cmds = slash_matches
+                .iter()
+                .skip(start)
+                .take(visible)
+                .map(|m| m.cmd.clone())
+                .collect();
+            draw_slash_hints(frame, chunks[1], &slash_matches, start, selected, &p);
+        } else if let Some(banner) = &state.failover_banner {
+            draw_failover_banner(frame, chunks[1], banner, &p);
+        } else if let Some(front) = state.queued_prompts.front() {
+            let count = state.queued_prompts.len();
+            let preview_budget = (chunks[1].width as usize).saturating_sub(56).max(12);
+            let preview = truncate_single_line(&front.display, preview_budget);
+            let line = Line::from(vec![
+                Span::styled(
+                    format!(" ▸ queued ({count}) "),
+                    Style::default()
+                        .fg(p.bg)
+                        .bg(p.accent_alt)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" \"{preview}\"  "),
+                    Style::default().fg(p.text).bg(p.surface_alt),
+                ),
+                Span::styled(
+                    "Ctrl+S / Alt+Enter",
+                    Style::default()
+                        .fg(p.accent)
+                        .bg(p.surface_alt)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    " force-send now · ",
+                    Style::default().fg(p.muted).bg(p.surface_alt),
+                ),
+                Span::styled(
+                    "Ctrl+X",
+                    Style::default()
+                        .fg(p.warning)
+                        .bg(p.surface_alt)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" drop ", Style::default().fg(p.muted).bg(p.surface_alt)),
+            ]);
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().bg(p.surface_alt)),
+                chunks[1],
+            );
+        } else if let Some(toast) = &state.role_toast {
+            let toast = truncate_single_line(toast, chunks[1].width.saturating_sub(3) as usize);
+            let line = Line::from(vec![
+                Span::styled(" ▸ ", Style::default().fg(p.accent).bg(p.surface_alt)),
+                Span::styled(toast, Style::default().fg(p.text_dim).bg(p.surface_alt)),
+            ]);
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().bg(p.surface_alt)),
+                chunks[1],
+            );
+        } else if show_orchestrator_strip {
+            draw_orchestrator_team_strip(frame, chunks[1], state, &p);
+        }
     }
 
     let any_modal_open = state.auth_modal.is_some()
@@ -19566,6 +20013,9 @@ fn handle_stash_modal_key(state: &mut TuiState, key: KeyEvent) {
 }
 
 fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let mark_color = match state.mark {
         MarkState::Marked => p.success,
         MarkState::Pending => p.warning,
@@ -20350,10 +20800,13 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
     // Lazily maintain per-entry wrapped heights for the active viewport width
     // so summing history height and culling off-screen entries is O(entries)
     // with zero per-frame allocations.
-    if state.rendered_entry_heights.len() != state.rendered_entries.len() {
+    if state.rendered_entries.len() != state.entries.len() {
+        state.rendered_entries.resize(state.entries.len(), None);
+    }
+    if state.rendered_entry_heights.len() != state.entries.len() {
         state
             .rendered_entry_heights
-            .resize(state.rendered_entries.len(), (0, 0));
+            .resize(state.entries.len(), (0, 0));
     }
     let mut history_rows = 0usize;
     for index in 0..state.entries.len() {
@@ -22048,6 +22501,9 @@ fn render_thought_block(
 }
 
 fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let panel = Block::default().style(Style::default().bg(p.surface));
     frame.render_widget(panel, area);
 
@@ -22461,6 +22917,11 @@ fn draw_composer(
     show_cursor: bool,
     precomputed_visual: Vec<VisualLine>,
 ) {
+    let area = area.intersection(frame.area());
+    if area.width == 0 || area.height == 0 {
+        state.hit_map.composer_inner = None;
+        return;
+    }
     let bar_color = if state.is_busy() {
         p.muted
     } else if state.dry_run {
@@ -22471,12 +22932,27 @@ fn draw_composer(
 
     frame.render_widget(Block::default().style(Style::default().bg(p.surface)), area);
 
+    let has_h_pad = area.width >= 3;
+    let has_v_pad = area.height >= 3;
     let inner = Rect {
-        x: area.x.saturating_add(1),
-        y: area.y.saturating_add(1),
-        width: area.width.saturating_sub(2),
-        height: area.height.saturating_sub(2).max(1),
-    };
+        x: area.x.saturating_add(u16::from(has_h_pad)),
+        y: area.y.saturating_add(u16::from(has_v_pad)),
+        width: if has_h_pad {
+            area.width.saturating_sub(2)
+        } else {
+            area.width
+        },
+        height: if has_v_pad {
+            area.height.saturating_sub(2)
+        } else {
+            area.height
+        },
+    }
+    .intersection(area);
+    if inner.width == 0 || inner.height == 0 {
+        state.hit_map.composer_inner = None;
+        return;
+    }
     state.hit_map.composer_inner = Some(inner);
 
     let wrap_w = (inner.width.saturating_sub(3).max(1)) as usize;
@@ -22550,7 +23026,7 @@ fn draw_composer(
     let scroll_y = state.composer_scroll;
 
     // Show subtle top/bottom scroll indicators in the padding rows when input overflows.
-    if area.height >= 3 && scroll_y > 0 {
+    if area.height >= 3 && area.width >= 3 && scroll_y > 0 {
         let top_row = Rect {
             x: area.x.saturating_add(1),
             y: area.y,
@@ -22570,7 +23046,7 @@ fn draw_composer(
         );
     }
     let below = total_rows.saturating_sub(scroll_y + visible_h);
-    if area.height >= 3 && below > 0 {
+    if area.height >= 3 && area.width >= 3 && below > 0 {
         let bot_row = Rect {
             x: area.x.saturating_add(1),
             y: area.y.saturating_add(area.height.saturating_sub(1)),
@@ -22601,11 +23077,14 @@ fn draw_composer(
         let cy = inner
             .y
             .saturating_add(vis_row.min(inner.height.saturating_sub(1)));
-        frame.set_cursor_position((cx.min(inner.x + inner.width.saturating_sub(1)), cy));
+        set_cursor_in_bounds(frame, inner, cx, cy);
     }
 }
 
 fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let active_needs_account_hint = !state.is_busy()
         && state.auth_modal.is_none()
         && state.resume_picker.is_none()
@@ -23676,10 +24155,12 @@ fn run_foreground_command<B: ratatui::backend::Backend>(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: `signal(SIGINT, SIG_DFL)` is async-signal-safe.
+        // SAFETY: `signal(..., SIG_DFL)` is async-signal-safe.
         unsafe {
             cmd.pre_exec(|| {
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
                 Ok(())
             });
         }
@@ -24738,6 +25219,7 @@ fn collect_compaction_artifacts(
     (verified_marks, active_handles)
 }
 
+#[cfg(test)]
 fn build_compacted_context_with_provider(
     entries: &[EntryKind],
     harness: &str,
@@ -24746,7 +25228,32 @@ fn build_compacted_context_with_provider(
     active_handles: &[String],
     provider: Option<(&dyn Provider, &str)>,
 ) -> Option<CompactedContextResult> {
-    let (messages, turns, before_chars) = entries_to_compaction_messages(entries);
+    build_compacted_context_with_prior_and_provider(
+        entries,
+        None,
+        harness,
+        focus,
+        verified_marks,
+        active_handles,
+        provider,
+    )
+}
+
+fn build_compacted_context_with_prior_and_provider(
+    entries: &[EntryKind],
+    prior_context: Option<&str>,
+    harness: &str,
+    focus: &str,
+    verified_marks: &[String],
+    active_handles: &[String],
+    provider: Option<(&dyn Provider, &str)>,
+) -> Option<CompactedContextResult> {
+    let (mut messages, mut turns, mut before_chars) = entries_to_compaction_messages(entries);
+    if let Some(prior) = prior_context.map(str::trim).filter(|s| !s.is_empty()) {
+        messages.insert(0, Message::user_text(prior));
+        turns += 1;
+        before_chars += prior.len();
+    }
     if turns == 0 {
         return None;
     }
@@ -25198,6 +25705,8 @@ fn branch_tree_at(state: &mut TuiState, entry_idx: usize) {
         tab: state.tab.clone(),
         entries: state.entries.clone(),
         archived_turns: state.archived_turns,
+        builtin_history_start: state.builtin_history_start,
+        builtin_delivered_context: state.builtin_delivered_context.clone(),
         usage_ledger: std::mem::take(&mut state.usage_ledger),
         context_usage: state.context_usage.take(),
         last_handoff: state.last_handoff.take(),
@@ -25208,7 +25717,9 @@ fn branch_tree_at(state: &mut TuiState, entry_idx: usize) {
         .unwrap_or(0);
     state.tab = format!("{}-b{:x}", state.tab, secs & 0xfff);
     state.entries.truncate(entry_idx + 1);
+    state.builtin_history_start = state.builtin_history_start.min(state.entries.len());
     state.pending_handoff = None;
+    state.pending_builtin_context = None;
     state.rebuild_rendered_entries();
     if let Some((dump, _)) = state.build_full_context_dump(&state.harness, &state.harness) {
         state.resumed_context = Some(dump);
@@ -25234,6 +25745,8 @@ fn switch_tree_branch(state: &mut TuiState, branch_idx: usize) {
         tab: state.tab.clone(),
         entries: state.entries.clone(),
         archived_turns: state.archived_turns,
+        builtin_history_start: state.builtin_history_start,
+        builtin_delivered_context: state.builtin_delivered_context.clone(),
         usage_ledger: std::mem::take(&mut state.usage_ledger),
         context_usage: state.context_usage.take(),
         last_handoff: state.last_handoff.take(),
@@ -25241,10 +25754,13 @@ fn switch_tree_branch(state: &mut TuiState, branch_idx: usize) {
     state.tab = target.tab;
     state.entries = target.entries;
     state.archived_turns = target.archived_turns;
+    state.builtin_history_start = target.builtin_history_start.min(state.entries.len());
+    state.builtin_delivered_context = target.builtin_delivered_context;
     state.usage_ledger = target.usage_ledger;
     state.context_usage = target.context_usage;
     state.last_handoff = target.last_handoff;
     state.pending_handoff = None;
+    state.pending_builtin_context = None;
     state.rebuild_rendered_entries();
     if let Some((dump, _)) = state.build_full_context_dump(&state.harness, &state.harness) {
         state.resumed_context = Some(dump);
@@ -25288,6 +25804,9 @@ fn draw_tree_modal(
         width: rect.width.saturating_sub(4),
         height: rect.height.saturating_sub(2),
     };
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
     let mut lines: Vec<Line<'static>> = vec![
         Line::from(vec![
             Span::styled(
@@ -25724,6 +26243,9 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, modal: &ApprovalModal,
         width: rect.width.saturating_sub(4),
         height: rect.height.saturating_sub(2),
     };
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
     let is_question = modal.request.is_question();
     let heading = if is_question { "QUESTION" } else { "APPROVAL" };
@@ -25818,6 +26340,9 @@ fn draw_settings_modal(
         width: rect.width.saturating_sub(4),
         height: rect.height.saturating_sub(2),
     };
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
     hit.modal_list_area = Some(Rect {
         x: inner.x,
         y: inner.y.saturating_add(2),
@@ -26501,13 +27026,9 @@ fn draw_auth_login_subview(frame: &mut Frame, area: Rect, state: &mut TuiState, 
         let cx = pty_area
             .x
             .saturating_add(2)
-            .saturating_add(snap.cursor.1)
-            .min(pty_area.x.saturating_add(pty_area.width.saturating_sub(1)));
-        let cy = pty_area
-            .y
-            .saturating_add(snap.cursor.0)
-            .min(pty_area.y.saturating_add(pty_area.height.saturating_sub(1)));
-        frame.set_cursor_position((cx, cy));
+            .saturating_add(snap.cursor.1);
+        let cy = pty_area.y.saturating_add(snap.cursor.0);
+        set_cursor_in_bounds(frame, pty_area, cx, cy);
     }
 
     let footer = if let Some((msg, ok)) = status_line {
@@ -26557,6 +27078,9 @@ fn draw_api_key_subview(frame: &mut Frame, area: Rect, state: &mut TuiState, p: 
         width: rect.width.saturating_sub(4),
         height: rect.height.saturating_sub(2),
     };
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
     let (env_key, label) = MORPHEUS_API_KEY_ENVS[prompt.env_idx];
     let already_set = std::env::var(env_key).is_ok_and(|v| !v.trim().is_empty());
     let masked = if prompt.value.is_empty() {
@@ -27382,10 +27906,7 @@ fn draw_resume_picker(
     let safe_cursor = picker.cursor.min(picker.query.len());
     let cursor_cols = str_display_width(&picker.query[..safe_cursor]) as u16;
     let cx = chunks[1].x.saturating_add(2).saturating_add(cursor_cols);
-    frame.set_cursor_position((
-        cx.min(chunks[1].x + chunks[1].width.saturating_sub(1)),
-        chunks[1].y,
-    ));
+    set_cursor_in_bounds(frame, chunks[1], cx, chunks[1].y);
 }
 
 fn execute_team_modal_action(state: &mut TuiState, action: TeamAction) {
@@ -28110,6 +28631,9 @@ fn render_inline_editor(
     if area.height == 0 || area.width < 4 {
         return;
     }
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let header = Line::from(vec![
         Span::styled("▏ ", Style::default().fg(p.accent).bg(p.surface)),
         Span::styled(
@@ -28155,13 +28679,11 @@ fn render_inline_editor(
     let cx = text_area
         .x
         .saturating_add(2)
-        .saturating_add(cursor_col as u16)
-        .min(text_area.x + text_area.width.saturating_sub(1));
+        .saturating_add(cursor_col as u16);
     let cy = text_area
         .y
-        .saturating_add(cursor_row.saturating_sub(scroll) as u16)
-        .min(text_area.y + text_area.height.saturating_sub(1));
-    frame.set_cursor_position((cx, cy));
+        .saturating_add(cursor_row.saturating_sub(scroll) as u16);
+    set_cursor_in_bounds(frame, text_area, cx, cy);
 }
 
 fn draw_report_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPalette) {
@@ -29771,10 +30293,7 @@ fn draw_model_picker(
     let safe_cursor = picker.cursor.min(picker.query.len());
     let cursor_cols = str_display_width(&picker.query[..safe_cursor]) as u16;
     let cx = chunks[1].x.saturating_add(2).saturating_add(cursor_cols);
-    frame.set_cursor_position((
-        cx.min(chunks[1].x + chunks[1].width.saturating_sub(1)),
-        chunks[1].y,
-    ));
+    set_cursor_in_bounds(frame, chunks[1], cx, chunks[1].y);
 }
 
 fn program_on_path(program: &str) -> bool {
@@ -29794,12 +30313,44 @@ fn missing_harness_binary_message(harness: &str, program: &str) -> String {
     )
 }
 
+fn canonical_failover_provider(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(cfg) = ProviderConfig::resolve(trimmed, None) {
+        return cfg.name;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "google" | "gemini" => "gemini-openai".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn failover_providers_match(a: &str, b: &str) -> bool {
+    let ca = canonical_failover_provider(a);
+    let cb = canonical_failover_provider(b);
+    !ca.is_empty() && ca == cb
+}
+
 /// Extract completed live user/assistant turns from the active tab for the
 /// built-in `morpheus` loop so Turn 2+ sees Turn 1 without restarting or
 /// running `/resume`. Emits strictly alternating `(user, assistant)` pairs to
 /// satisfy provider role-alternation rules and keep earlier turns immutable for
 /// KV prompt caching.
+#[cfg(test)]
 fn builtin_conversation_history(entries: &[EntryKind]) -> Vec<Message> {
+    builtin_conversation_history_with_context(entries, None)
+}
+
+/// Like [`builtin_conversation_history`], additionally re-attaching a
+/// previously delivered compacted/resumed context block onto the first
+/// completed user turn so Turn 2+ keeps message 0 byte-identical for KV prompt
+/// caching and never drops compacted/resumed context.
+fn builtin_conversation_history_with_context(
+    entries: &[EntryKind],
+    delivered_context: Option<&str>,
+) -> Vec<Message> {
     let mut history = Vec::new();
     let mut pending_user: Option<String> = None;
     for entry in entries {
@@ -29820,6 +30371,15 @@ fn builtin_conversation_history(entries: &[EntryKind]) -> Vec<Message> {
                 }
             }
             _ => {}
+        }
+    }
+    if let Some(ctx) = delivered_context.filter(|c| !c.is_empty()) {
+        if let Some(first) = history.first_mut() {
+            if first.role == MessageRole::User {
+                if let Some(ContentBlock::Text { text }) = first.content.first_mut() {
+                    *text = format!("{ctx}{text}");
+                }
+            }
         }
     }
     history

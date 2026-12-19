@@ -329,6 +329,10 @@ impl TextSelection {
         if self.anchor == self.head {
             return;
         }
+        let rect = rect.intersection(buf.area);
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
         let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
         let width = usize::from(rect.width);
         for y in rect.y..rect.bottom() {

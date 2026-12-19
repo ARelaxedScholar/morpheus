@@ -336,6 +336,9 @@ pub(super) fn draw_voice_overlay(
     elapsed_secs: f64,
     p: &TuiPalette,
 ) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     dim_backdrop(frame, area, p);
 
     let panel_w = area.width.saturating_sub(6).clamp(36, 86).min(area.width);
@@ -346,6 +349,9 @@ pub(super) fn draw_voice_overlay(
         width: panel_w,
         height: panel_h,
     };
+    if panel.width < 4 || panel.height < 4 {
+        return;
+    }
 
     frame.render_widget(Clear, panel);
     frame.render_widget(Block::default().style(Style::default().bg(p.bg)), panel);
@@ -761,6 +767,9 @@ impl StashModal {
 }
 
 pub(super) fn draw_stash_modal(frame: &mut Frame, area: Rect, modal: &StashModal, p: &TuiPalette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let w = area.width.saturating_sub(8).clamp(40, 88).min(area.width);
     let h = area.height.saturating_sub(6).clamp(8, 20).min(area.height);
     let rect = Rect {
@@ -783,6 +792,9 @@ pub(super) fn draw_stash_modal(frame: &mut Frame, area: Rect, modal: &StashModal
         .style(Style::default().bg(p.surface));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)

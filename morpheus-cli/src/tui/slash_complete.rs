@@ -109,6 +109,9 @@ pub(super) fn draw_slash_hints(
     selected: usize,
     p: &TuiPalette,
 ) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     frame.render_widget(Clear, area);
     let cmd_col = matches
         .iter()

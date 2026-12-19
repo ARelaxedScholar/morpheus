@@ -201,6 +201,8 @@ fn tree_rows_include_replayed_history_tools_and_branch_previews() {
             expanded: None,
         }],
         archived_turns: 0,
+        builtin_history_start: 0,
+        builtin_delivered_context: None,
         usage_ledger: SessionUsageLedger::new(),
         context_usage: None,
         last_handoff: None,
@@ -322,6 +324,8 @@ fn tree_modal_opens_at_the_bottom_and_fuzzy_finds_jump_points() {
             expanded: None,
         }],
         archived_turns: 0,
+        builtin_history_start: 0,
+        builtin_delivered_context: None,
         usage_ledger: SessionUsageLedger::new(),
         context_usage: None,
         last_handoff: None,
@@ -7196,6 +7200,8 @@ fn tab_rename_refuses_collisions_and_handles_noop_and_busy_guard() {
         tab: "saved-branch".into(),
         entries: Vec::new(),
         archived_turns: 0,
+        builtin_history_start: 0,
+        builtin_delivered_context: None,
         usage_ledger: SessionUsageLedger::default(),
         context_usage: None,
         last_handoff: None,
@@ -7892,6 +7898,8 @@ fn fork_collision_while_worker_active_is_side_effect_free() {
         tab: "saved-branch".into(),
         entries: Vec::new(),
         archived_turns: 0,
+        builtin_history_start: 0,
+        builtin_delivered_context: None,
         usage_ledger: SessionUsageLedger::default(),
         context_usage: None,
         last_handoff: None,
@@ -10323,5 +10331,487 @@ fn slash_complete_extraction_regressions() {
             .any(|(name, _)| name == "goal" || name == "hooks"),
         "Morpheus builtins must not be shadowed by harness discovery: {discovered:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bug_4c_failover_hotswap_isolates_base_url_and_api_key_env_across_providers() {
+    use morpheus_runtime::failover::{FailoverCandidate, FailoverReason};
+    use morpheus_runtime::models::DiscoveredModel;
+
+    let dir = std::env::temp_dir().join(format!("morpheus-bug4c-failover-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, engine, mut state) = plan_test_state(&dir);
+
+    // Seed active state on Provider A (Anthropic with custom proxy URL & key).
+    state.harness = "morpheus".into();
+    state.provider = Some("anthropic".into());
+    state.model = "claude-sonnet-4-6".into();
+    state.base_url = Some("https://anthropic-proxy.example/v1".into());
+    state.api_key_env = Some("ANTHROPIC_CUSTOM_KEY".into());
+
+    // Unrelated default_model for "morpheus" belongs to Provider A.
+    let provider_a_default = DiscoveredModel {
+        id: "claude-sonnet-4-6".into(),
+        display_name: None,
+        provider: Some("anthropic".into()),
+        tier: ModelTier::Frontier,
+        source: "models.toml".into(),
+        available: true,
+        note: None,
+        base_url: Some("https://anthropic-proxy.example/v1".into()),
+        api_key_env: Some("ANTHROPIC_CUSTOM_KEY".into()),
+        is_default: true,
+    };
+
+    // Case 1: Cross-provider failover to OpenAI with explicit api_key_env.
+    let openai_target = FailoverCandidate {
+        harness: "morpheus".into(),
+        provider: "openai".into(),
+        model: "gpt-4o".into(),
+        api_key_env: Some("OPENAI_API_KEY".into()),
+        readiness: "OPENAI_API_KEY".into(),
+        auth_ready: true,
+    };
+    assert!(state.prepare_failover_candidate_hotswap_with_default(
+        "morpheus",
+        &openai_target,
+        FailoverReason::RateLimit429,
+        Some(provider_a_default.clone()),
+    ));
+    assert_eq!(state.provider.as_deref(), Some("openai"));
+    assert_eq!(state.model, "gpt-4o");
+    assert_eq!(
+        state.base_url, None,
+        "Provider A base_url must NEVER leak onto Provider B during failover"
+    );
+    assert_eq!(state.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+
+    let profile = engine.profile(&state.role).unwrap().clone();
+    let resolved_openai = resolve_worker_provider_config(
+        &profile,
+        state.provider.as_deref().unwrap(),
+        &state.model,
+        state.base_url.as_deref(),
+        state.api_key_env.as_deref(),
+        None,
+        None,
+    )
+    .expect("resolve openai failover config");
+    assert!(
+        resolved_openai.base_url.contains("api.openai.com"),
+        "expected canonical OpenAI base_url, got {}",
+        resolved_openai.base_url
+    );
+    assert_eq!(resolved_openai.api_key_env, "OPENAI_API_KEY");
+
+    // Case 2: Cross-provider failover to Ollama where target.api_key_env is None.
+    // Must NEVER copy Provider A's base_url OR fallback api_key_env!
+    let ollama_target = FailoverCandidate {
+        harness: "morpheus".into(),
+        provider: "ollama".into(),
+        model: "qwen3.5:cloud".into(),
+        api_key_env: None,
+        readiness: "local ollama".into(),
+        auth_ready: true,
+    };
+    assert!(state.prepare_failover_candidate_hotswap_with_default(
+        "morpheus",
+        &ollama_target,
+        FailoverReason::QuotaExceeded,
+        Some(provider_a_default.clone()),
+    ));
+    assert_eq!(state.provider.as_deref(), Some("ollama"));
+    assert_eq!(state.model, "qwen3.5:cloud");
+    assert_eq!(
+        state.base_url, None,
+        "Anthropic base_url must not leak to Ollama"
+    );
+    assert_eq!(
+        state.api_key_env, None,
+        "Anthropic api_key_env must not leak as fallback to Ollama"
+    );
+
+    // Case 3: Same-provider matching (provider, model) DOES preserve its own endpoint/key.
+    let same_provider_target = FailoverCandidate {
+        harness: "morpheus".into(),
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        api_key_env: None,
+        readiness: "ANTHROPIC_CUSTOM_KEY".into(),
+        auth_ready: true,
+    };
+    assert!(state.prepare_failover_candidate_hotswap_with_default(
+        "claude",
+        &same_provider_target,
+        FailoverReason::Overloaded529,
+        Some(provider_a_default),
+    ));
+    assert_eq!(state.provider.as_deref(), Some("anthropic"));
+    assert_eq!(
+        state.base_url.as_deref(),
+        Some("https://anthropic-proxy.example/v1")
+    );
+    assert_eq!(state.api_key_env.as_deref(), Some("ANTHROPIC_CUSTOM_KEY"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bug_5e_tui_compact_reduces_wire_context_and_preserves_across_turn_2_plus() {
+    let dir = std::env::temp_dir().join(format!("morpheus-bug5e-compact-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.harness = "morpheus".into();
+
+    let noise_b = format!(
+        "{} UNIQUE_TAIL_BLOAT_99999",
+        "verbose diagnostic filler line with ordinary prose text. ".repeat(160)
+    );
+    state.push_entry(EntryKind::User {
+        text: "Investigate src/auth_token.rs bug.".into(),
+        expanded: None,
+    });
+    state.push_entry(EntryKind::Assistant {
+        harness: "morpheus".into(),
+        text: format!("Found issue in src/auth_token.rs.\n\nVerbose trace dump:\n{noise_b}"),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+    state.push_entry(EntryKind::User {
+        text: "Check retry backoff in src/retry_loop.rs.".into(),
+        expanded: None,
+    });
+    state.push_entry(EntryKind::Assistant {
+        harness: "morpheus".into(),
+        text: format!("Checked src/retry_loop.rs.\n\nVerbose trace dump:\n{noise_b}"),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: None,
+    });
+
+    let msg_text = |m: &Message| -> String {
+        m.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let pre_compact_history = builtin_conversation_history(&state.entries);
+    let pre_compact_wire_bytes: usize = pre_compact_history
+        .iter()
+        .map(|m| msg_text(m).len())
+        .sum::<usize>()
+        + "follow up 1".len();
+    assert!(
+        pre_compact_wire_bytes > 10_000,
+        "pre-compact wire context should be substantial: {pre_compact_wire_bytes}"
+    );
+
+    // Run `/compact`.
+    state.handle_slash("compact focus on auth_token");
+    let compacted_snapshot = state
+        .resumed_context
+        .clone()
+        .expect("/compact must arm resumed_context");
+    assert!(compacted_snapshot.contains("MORPHEUS COMPACTED CONTEXT"));
+    assert!(compacted_snapshot.contains("src/auth_token.rs"));
+
+    // Turn 1 after `/compact`: must NOT double context by including pre-compact entries!
+    let (t1_history, t1_prompt, _) =
+        state.prepare_turn_wire_inputs("follow up 1".into(), "follow up 1", &[], false);
+    assert!(
+        t1_history.is_empty(),
+        "Turn 1 after /compact must not replay pre-compact history alongside compacted context (got {} msgs)",
+        t1_history.len()
+    );
+    assert!(t1_prompt.contains("MORPHEUS COMPACTED CONTEXT"));
+    assert!(t1_prompt.contains("src/auth_token.rs"));
+    assert!(t1_prompt.contains("follow up 1"));
+    assert!(!t1_prompt.contains("UNIQUE_TAIL_BLOAT_99999"));
+    assert!(
+        t1_prompt.len() * 2 < pre_compact_wire_bytes,
+        "Turn 1 wire size ({}) must be strictly reduced (< half of pre-compact wire size {pre_compact_wire_bytes})",
+        t1_prompt.len()
+    );
+
+    // If Turn 1 is cancelled / errors before completing, restore_pending_handoff must recover cleanly.
+    state.restore_pending_handoff();
+    assert_eq!(
+        state.resumed_context.as_deref(),
+        Some(compacted_snapshot.as_str()),
+        "cancelled Turn 1 must restore compacted resumed_context"
+    );
+    let (t1_retry_history, t1_retry_prompt, _) =
+        state.prepare_turn_wire_inputs("follow up 1 retry".into(), "follow up 1 retry", &[], false);
+    assert!(
+        t1_retry_history.is_empty(),
+        "retry of Turn 1 must still not replay pre-compact history"
+    );
+    assert!(t1_retry_prompt.contains("MORPHEUS COMPACTED CONTEXT"));
+
+    // Simulate Turn 1 succeeding via poll_worker.
+    let (tx1, rx1) = mpsc::channel();
+    state.worker_rx = Some(rx1);
+    tx1.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "morpheus".into(),
+        text: "Turn 1 finished auth_token fix".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: None,
+        usage: None,
+    })))
+    .unwrap();
+    state.poll_worker();
+    assert!(state.resumed_context.is_none());
+    assert!(state.pending_handoff.is_none());
+
+    // Turn 2 after `/compact`: must preserve compacted context AND Turn 1 without resurrecting pre-compact bloat!
+    let (t2_history, t2_prompt, _) =
+        state.prepare_turn_wire_inputs("follow up 2".into(), "follow up 2", &[], false);
+    assert_eq!(
+        t2_history.len(),
+        2,
+        "Turn 2 must carry only post-compact Turn 1 pair (got {} msgs)",
+        t2_history.len()
+    );
+    assert_eq!(
+        msg_text(&t2_history[0]),
+        t1_retry_prompt,
+        "Turn 2 message[0] must preserve compacted context byte-identically to Turn 1 for KV cache stability"
+    );
+    assert_eq!(
+        msg_text(&t2_history[1]),
+        "Turn 1 finished auth_token fix"
+    );
+    assert_eq!(t2_prompt, "follow up 2");
+    assert!(
+        t2_history
+            .iter()
+            .all(|m| !msg_text(m).contains("UNIQUE_TAIL_BLOAT_99999")),
+        "Turn 2 must never resurrect pre-compact bloat"
+    );
+
+    // Complete Turn 2 and check Turn 3 preserves compacted context as well.
+    let (tx2, rx2) = mpsc::channel();
+    state.worker_rx = Some(rx2);
+    tx2.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "morpheus".into(),
+        text: "Turn 2 verified tests".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        next_fuel: None,
+        usage: None,
+    })))
+    .unwrap();
+    state.poll_worker();
+
+    let (t3_history, t3_prompt, _) =
+        state.prepare_turn_wire_inputs("follow up 3".into(), "follow up 3", &[], false);
+    assert_eq!(t3_history.len(), 4);
+    assert!(msg_text(&t3_history[0]).contains("MORPHEUS COMPACTED CONTEXT"));
+    assert!(msg_text(&t3_history[0]).contains("src/auth_token.rs"));
+    assert_eq!(t3_prompt, "follow up 3");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bug_7a_draw_handles_tiny_terminal_sizes_without_panicking() {
+    use morpheus_runtime::acp::{AcpPermissionOption, AcpPermissionRequest};
+    use morpheus_runtime::failover::{
+        FailoverCandidate, FailoverPlan, FailoverReason, FailoverSuggestion,
+    };
+    use ratatui::backend::TestBackend;
+
+    let dir = std::env::temp_dir().join(format!("morpheus-bug7-tiny-draw-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    let tiny_sizes: &[(u16, u16)] = &[
+        (0, 0),
+        (1, 1),
+        (2, 2),
+        (5, 2),
+        (10, 3),
+        (10, 4),
+        (10, 5),
+        (10, 6),
+        (10, 7),
+        (20, 4),
+    ];
+
+    // 1) Empty welcome screen across all tiny sizes.
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+
+    // 2) Populated transcript + multiline input + slash hints + orchestrator + failover banner + inspector.
+    state.role = "orchestrator".into();
+    state.show_inspector = true;
+    state.push_entry(EntryKind::User {
+        text: "first line\nsecond line".into(),
+        expanded: None,
+    });
+    state.push_entry(EntryKind::Assistant {
+        harness: "morpheus".into(),
+        text: "some response text with **markdown**".into(),
+        tools: Vec::new(),
+        footer: "ok".into(),
+        thought: Some("thinking".into()),
+    });
+    state.input = "/co".into();
+    state.cursor = state.input.len();
+    state.role_toast = Some("toast message".into());
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+
+    // Switch input to multiline non-slash text and add failover banner.
+    state.input = "line one\nline two\nline three\nline four".into();
+    state.cursor = state.input.len();
+    let cand = FailoverCandidate {
+        harness: "codex".into(),
+        provider: "openai".into(),
+        model: "gpt-6-luna".into(),
+        api_key_env: None,
+        readiness: "OPENAI_API_KEY".into(),
+        auth_ready: true,
+    };
+    state.failover_banner = Some(FailoverBanner::from_plan(
+        FailoverPlan {
+            failed_harness: "claude".into(),
+            failed_provider: Some("anthropic".into()),
+            reason: FailoverReason::RateLimit429,
+            suggestion: FailoverSuggestion {
+                primary: cand.clone(),
+                candidates: vec![cand],
+            },
+            selected_index: 0,
+        },
+        "retry me".into(),
+        false,
+        Vec::new(),
+    ));
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.failover_banner = None;
+
+    // 3) Every modal/overlay open across all tiny sizes.
+    // Approval modal
+    let (tx, _rx) = mpsc::channel();
+    state.approval_modal = Some(ApprovalModal {
+        request: AcpPermissionRequest {
+            title: "Run cargo test?".into(),
+            tool_name: Some("bash".into()),
+            tool_kind: Some("execute".into()),
+            options: vec![AcpPermissionOption {
+                option_id: "allow".into(),
+                name: "Allow once".into(),
+                kind: Some("allow_once".into()),
+            }],
+        },
+        selected: 0,
+        reply: Some(tx),
+    });
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.approval_modal = None;
+
+    // Auth modal & API key subview
+    state.auth_modal = Some(AuthModal::open_for("morpheus"));
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    if let Some(m) = state.auth_modal.as_mut() {
+        m.api_key_prompt = Some(ApiKeyPrompt {
+            env_idx: 0,
+            value: "sk-test".into(),
+        });
+    }
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.auth_modal = None;
+
+    // Model picker
+    state.model_picker = Some(ModelPicker::open_from(&state.model_catalog, String::new()));
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.model_picker = None;
+
+    // Resume picker
+    state.resume_picker = Some(ResumePicker::open(String::new()));
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.resume_picker = None;
+
+    // Team modal
+    state.team_modal = Some(TeamModal::open());
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.team_modal = None;
+
+    // Tree modal
+    let rows = build_tree_rows_from(&state.entries, &state.branches);
+    state.tree_modal = Some(TreeModal::open(&rows, ""));
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.tree_modal = None;
+
+    // Settings modal
+    state.settings_modal = Some(SettingsModal { selected: 0 });
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.settings_modal = None;
+
+    // Agents pane
+    state.agents_pane.open = true;
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.agents_pane.open = false;
+
+    // Stash modal
+    state.stash_modal = Some(StashModal::open(&dir));
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.stash_modal = None;
+
+    // GitView modal
+    state.gitview_modal = Some(GitViewModal::open(&dir));
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.gitview_modal = None;
+
     let _ = std::fs::remove_dir_all(&dir);
 }
