@@ -21,9 +21,11 @@ pub mod custom_commands;
 pub mod diagnostics;
 pub mod engine;
 pub mod error;
+pub mod failover;
 pub mod git_safety;
 pub mod handoff;
 pub mod hash;
+pub mod hooks;
 pub mod http;
 pub mod instructions;
 pub mod issues;
@@ -39,6 +41,7 @@ pub mod plan_run;
 pub mod plugins;
 pub mod profiles;
 pub mod providers;
+pub mod sandbox;
 pub mod secrets;
 pub mod self_exec;
 pub mod sessions;
@@ -116,6 +119,11 @@ pub use diagnostics::{
 };
 pub use engine::MorpheusEngine;
 pub use error::{Result, RuntimeError};
+pub use failover::{
+    canonical_harness, detect_failover_trigger, extract_http_status, suggest_failover,
+    suggest_failover_with, FailoverCandidate, FailoverPlan, FailoverReason, FailoverSuggestion,
+    FAILOVER_PRIORITY,
+};
 pub use git_safety::{
     checkpoint_label, create_checkpoint, create_worktree, git_branch_label, git_diff,
     git_repo_root, has_git_head, list_checkpoints, list_worktrees, remove_worktree,
@@ -124,6 +132,13 @@ pub use git_safety::{
 };
 pub use handoff::{HandoffAudit, HandoffMessage, HandoffPacket};
 pub use hash::{parse_handle, sha256_file, sha256_handle, sha256_hex};
+pub use hooks::{
+    is_hook_stripped_env, shallow_merge_object, HookDefinition, HookEvent, HookInfo, HookRegistry,
+    HookSource, PostInvocationInput, PostInvocationOutcome, PostToolUseInput, PostToolUseOutcome,
+    PreInvocationInput, PreInvocationOutcome, PreToolDecision, PreToolUseInput, PreToolUseOutcome,
+    Regex, SessionStartInput, SessionStartOutcome, StopInput, StopOutcome,
+    DEFAULT_HOOK_TIMEOUT_MS, MAX_HOOKS_CONFIG_BYTES, MAX_HOOK_TIMEOUT_MS,
+};
 pub use http::{http_get, HttpGetResponse, DEFAULT_MAX_HTTP_BYTES};
 pub use instructions::{
     discover_all_instructions, discover_all_instructions_for, discover_global_instructions,
@@ -183,6 +198,12 @@ pub use providers::{
     origin_from_url, prewarm_provider_origin, probe_provider_auth, shared_http_agent,
     AuthProbeOutcome, ContentBlock, ImagePart, Message, MessageRole, ProviderKind,
     MAX_IMAGE_ATTACHMENT_BYTES,
+};
+pub use sandbox::{
+    build_bwrap_args, command_allowed_by_rules, command_matches_allow_rule,
+    default_denied_paths, default_read_only_paths, generate_sbpl_profile, wrap_bash_command,
+    wrap_bash_command_with_probe, SandboxBackend, SandboxMode, SandboxPolicy, SandboxProbe,
+    SandboxedCommand,
 };
 pub use secrets::{has_key, SecretStore};
 pub use self_exec::{

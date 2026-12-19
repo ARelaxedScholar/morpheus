@@ -20,11 +20,15 @@
 use crate::adapters::PermissionPosture;
 use crate::error::{Result, RuntimeError};
 use crate::hash::sha256_hex;
+use crate::hooks::{
+    HookEvent, HookRegistry, PostToolUseInput, PreToolDecision, PreToolUseInput,
+};
 use crate::mcp::McpManager;
 use crate::memory::MemoryStore;
 use crate::plugins::{active_plugin_tools, invoke_plugin_json, PluginManifest};
 use crate::profiles::{TOOLSETS, WORKSPACES};
 use crate::providers::{detect_image_media_type, ImagePart, MAX_IMAGE_ATTACHMENT_BYTES};
+use crate::sandbox::{wrap_bash_command, SandboxMode, SandboxPolicy};
 use crate::sessions::{inherited_session_root, SessionLineageRecord};
 use crate::skills::SkillRegistry;
 use morpheus_core::{FreehandMode, Grant, MarkState, PolicyAxes, ReceiptsMode};
@@ -1484,6 +1488,13 @@ pub struct ToolExecutor<'a> {
     /// honor `config.read_only`. Public `with_in_process_dispatch` closures do
     /// not receive `DispatchConfig` and therefore cannot enforce `read_only`.
     in_process_supports_read_only: bool,
+    /// OS-level sandbox posture applied to built-in `bash` tool calls.
+    sandbox_mode: SandboxMode,
+    /// Optional explicit sandbox policy; defaults to `SandboxPolicy::for_workspace(&self.root)`
+    /// when `sandbox_mode != SandboxMode::Off`.
+    sandbox_policy: Option<SandboxPolicy>,
+    /// Optional compiled lifecycle hook registry for `PreToolUse` / `PostToolUse`.
+    hooks: Option<Arc<HookRegistry>>,
 }
 
 impl<'a> ToolExecutor<'a> {
@@ -1518,6 +1529,9 @@ impl<'a> ToolExecutor<'a> {
             cancel: None,
             agent_id: None,
             in_process_supports_read_only: false,
+            sandbox_mode: SandboxMode::Off,
+            sandbox_policy: None,
+            hooks: None,
         }
     }
 
@@ -1625,6 +1639,24 @@ impl<'a> ToolExecutor<'a> {
         self
     }
 
+    /// Configure the OS-level sandbox posture for built-in `bash` execution.
+    pub fn with_sandbox_mode(mut self, mode: SandboxMode) -> Self {
+        self.sandbox_mode = mode;
+        self
+    }
+
+    /// Override the OS sandbox policy (mount paths, network toggle, command allow-rules).
+    pub fn with_sandbox_policy(mut self, policy: SandboxPolicy) -> Self {
+        self.sandbox_policy = Some(policy);
+        self
+    }
+
+    /// Attach a lifecycle hook registry for `PreToolUse` and `PostToolUse` interception.
+    pub fn with_hooks(mut self, hooks: Arc<HookRegistry>) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
     pub fn tools(&self) -> &[ToolDefinition] {
         &self.tools
     }
@@ -1656,7 +1688,13 @@ impl<'a> ToolExecutor<'a> {
     /// A scheduling hint only. Execution still enforces the grant and
     /// resolves the path again. Custom filters can do arbitrary work.
     pub(crate) fn is_small_read(&self, call: &ToolCall) -> bool {
-        if call.name != "read" || self.filter.is_some() || !self.allows("read") {
+        if call.name != "read"
+            || self.filter.is_some()
+            || self.hooks.as_ref().is_some_and(|h| {
+                h.has_hooks_for(HookEvent::PreToolUse) || h.has_hooks_for(HookEvent::PostToolUse)
+            })
+            || !self.allows("read")
+        {
             return false;
         }
         let Some(path) = call.input.get("path").and_then(Value::as_str) else {
@@ -1682,45 +1720,120 @@ impl<'a> ToolExecutor<'a> {
                 ),
             );
         }
+        // PreToolUse lifecycle hook: zero subprocesses when no hook matches.
+        let effective_input: Cow<'_, Value> = if let Some(hooks) = self
+            .hooks
+            .as_ref()
+            .filter(|h| h.has_hooks_for(HookEvent::PreToolUse))
+        {
+            let pre = hooks.run_pre_tool_use(
+                &self.root,
+                &PreToolUseInput {
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    tool_input: call.input.clone(),
+                },
+            );
+            match pre.decision {
+                PreToolDecision::Deny => {
+                    let detail = pre
+                        .reason
+                        .unwrap_or_else(|| "blocked by PreToolUse hook".into());
+                    return ToolOutcome::error(
+                        &call.id,
+                        &call.name,
+                        format!("error: tool {:?} denied by PreToolUse hook: {detail}", call.name),
+                    );
+                }
+                PreToolDecision::Ask | PreToolDecision::ForceAsk => {
+                    let detail = pre
+                        .reason
+                        .unwrap_or_else(|| "interactive approval required".into());
+                    return ToolOutcome::error(
+                        &call.id,
+                        &call.name,
+                        format!(
+                            "error: tool {:?} requires confirmation ({}): {detail}",
+                            call.name, pre.decision
+                        ),
+                    );
+                }
+                PreToolDecision::Allow => {
+                    if pre.overwritten {
+                        Cow::Owned(pre.effective_input)
+                    } else {
+                        Cow::Borrowed(&call.input)
+                    }
+                }
+            }
+        } else {
+            Cow::Borrowed(&call.input)
+        };
+        let input_ref = effective_input.as_ref();
+
         let result: Result<(String, bool, Vec<ImagePart>)> = match call.name.as_str() {
-            "read" => self.read(&call.input).map(|(c, e)| (c, e, Vec::new())),
-            "search" => self.search(&call.input).map(|(c, e)| (c, e, Vec::new())),
-            "write" => self.write(&call.input).map(|(c, e)| (c, e, Vec::new())),
-            "edit" => self.edit(&call.input).map(|(c, e)| (c, e, Vec::new())),
-            "bash" => self.bash(&call.input).map(|(c, e)| (c, e, Vec::new())),
-            "dispatch" => self.dispatch(&call.input),
-            "list_skills" => self.list_skills(&call.input),
-            "load_skill" => self.load_skill(&call.input),
-            "mcp_search_tools" => self.mcp_search_tools(&call.input),
-            "mcp_call" => self.mcp_call(&call.input),
+            "read" => self.read(input_ref).map(|(c, e)| (c, e, Vec::new())),
+            "search" => self.search(input_ref).map(|(c, e)| (c, e, Vec::new())),
+            "write" => self.write(input_ref).map(|(c, e)| (c, e, Vec::new())),
+            "edit" => self.edit(input_ref).map(|(c, e)| (c, e, Vec::new())),
+            "bash" => self.bash(input_ref).map(|(c, e)| (c, e, Vec::new())),
+            "dispatch" => self.dispatch(input_ref),
+            "list_skills" => self.list_skills(input_ref),
+            "load_skill" => self.load_skill(input_ref),
+            "mcp_search_tools" => self.mcp_search_tools(input_ref),
+            "mcp_call" => self.mcp_call(input_ref),
             "edelweiss_verify" => self
-                .edelweiss_verify(&call.input)
+                .edelweiss_verify(input_ref)
                 .map(|(c, e)| (c, e, Vec::new())),
-            "read_handle" => self.read_handle(&call.input),
+            "read_handle" => self.read_handle(input_ref),
             "agent_message" => self
-                .agent_message(&call.input)
+                .agent_message(input_ref)
                 .map(|(c, e)| (c, e, Vec::new())),
-            "webfetch" => self.webfetch(&call.input).map(|(c, e)| (c, e, Vec::new())),
+            "webfetch" => self.webfetch(input_ref).map(|(c, e)| (c, e, Vec::new())),
             other => {
                 if let Some(manifest) = self.plugin_tools.iter().find(|m| m.name == other) {
-                    self.execute_plugin_tool(manifest, &call.input)
+                    self.execute_plugin_tool(manifest, input_ref)
                 } else if let Some(mcp) = self.mcp.as_ref().filter(|mcp| mcp.handles(other)) {
-                    mcp.call_tool(other, call.input.clone())
+                    mcp.call_tool(other, input_ref.clone())
                         .map(|result| (result.content, result.is_error, result.images))
                 } else {
                     Err(RuntimeError::Tool(format!("unknown tool {other:?}")))
                 }
             }
         };
-        let (content, is_error, images) =
+        let (content, mut is_error, images) =
             result.unwrap_or_else(|error| (format!("error: {error}"), true, Vec::new()));
+        let mut content = match &self.filter {
+            Some(filter) => filter.filter(&call.name, &content),
+            None => content,
+        };
+        // PostToolUse lifecycle hook: zero subprocesses when no hook matches.
+        if let Some(hooks) = self
+            .hooks
+            .as_ref()
+            .filter(|h| h.has_hooks_for(HookEvent::PostToolUse))
+        {
+            let post = hooks.run_post_tool_use(
+                &self.root,
+                &PostToolUseInput {
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    tool_input: input_ref.clone(),
+                    tool_result: content.clone(),
+                    is_error,
+                },
+            );
+            if let Some(rewritten) = post.overwrite_result {
+                content = rewritten;
+            }
+            if let Some(flag) = post.is_error {
+                is_error = flag;
+            }
+        }
         ToolOutcome {
             call_id: call.id.clone(),
             tool: call.name.clone(),
-            content: match &self.filter {
-                Some(filter) => filter.filter(&call.name, &content),
-                None => content,
-            },
+            content,
             is_error,
             images,
         }
@@ -2260,10 +2373,18 @@ impl<'a> ToolExecutor<'a> {
             .unwrap_or(DEFAULT_BASH_TIMEOUT_MS)
             .clamp(1, MAX_BASH_TIMEOUT_MS);
 
-        let mut command_builder = Command::new("sh");
+        let policy_storage;
+        let sandbox_policy = match self.sandbox_policy.as_ref() {
+            Some(policy) => policy,
+            None => {
+                policy_storage = SandboxPolicy::for_workspace(&self.root);
+                &policy_storage
+            }
+        };
+        let wrapped = wrap_bash_command(self.sandbox_mode, sandbox_policy, &cwd, command)?;
+        let mut command_builder = Command::new(&wrapped.program);
         command_builder
-            .arg("-c")
-            .arg(command)
+            .args(&wrapped.args)
             .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

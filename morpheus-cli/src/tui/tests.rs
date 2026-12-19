@@ -10019,3 +10019,309 @@ fn compact_uses_deterministic_zero_llm_blackhole_by_default_with_stats_and_llm_o
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+    let area = buf.area;
+    let mut out = String::new();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn failover_ui_429_trigger_tab_cycle_esc_dismiss_and_enter_hotswap() {
+    use morpheus_runtime::failover::{
+        detect_failover_trigger, extract_http_status, FailoverCandidate, FailoverPlan,
+        FailoverReason, FailoverSuggestion,
+    };
+
+    let err_text = "HTTP 429 rate_limit_error: too many requests on claude";
+    let status = extract_http_status(err_text);
+    assert_eq!(status, Some(429));
+    let reason = detect_failover_trigger(err_text, status).expect("429 triggers failover");
+    assert_eq!(reason, FailoverReason::RateLimit429);
+    assert_eq!(
+        detect_failover_trigger("5-hour usage limit reached on claude", None),
+        Some(FailoverReason::QuotaExceeded)
+    );
+
+    let c1 = FailoverCandidate {
+        harness: "codex".into(),
+        provider: "openai".into(),
+        model: "gpt-5.4".into(),
+        api_key_env: None,
+        readiness: "codex CLI on PATH".into(),
+        auth_ready: true,
+    };
+    let c2 = FailoverCandidate {
+        harness: "agy".into(),
+        provider: "google".into(),
+        model: "gemini-3.1-pro".into(),
+        api_key_env: None,
+        readiness: "agy CLI on PATH".into(),
+        auth_ready: true,
+    };
+    let c3 = FailoverCandidate {
+        harness: "morpheus".into(),
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        api_key_env: Some("ANTHROPIC_API_KEY".into()),
+        readiness: "ANTHROPIC_API_KEY set".into(),
+        auth_ready: true,
+    };
+    let plan = FailoverPlan {
+        failed_harness: "claude".into(),
+        failed_provider: None,
+        reason,
+        suggestion: FailoverSuggestion {
+            primary: c1.clone(),
+            candidates: vec![c1.clone(), c2.clone(), c3.clone()],
+        },
+        selected_index: 0,
+    };
+    let mut banner = FailoverBanner::from_plan(
+        plan,
+        "fix the auth retry loop".into(),
+        false,
+        Vec::new(),
+    );
+
+    let summary = banner.summary_text();
+    assert!(
+        summary.contains("⚡ Rate limit / quota hit on claude"),
+        "{summary}"
+    );
+    assert!(summary.contains("[Enter] hotswap to codex"), "{summary}");
+    assert!(summary.contains("(sealed handoff + retry)"), "{summary}");
+    assert!(summary.contains("[Tab] next option (1/3)"), "{summary}");
+    assert!(summary.contains("[Esc] dismiss"), "{summary}");
+
+    // Render into a TestBackend buffer and verify visible banner text.
+    let backend = ratatui::backend::TestBackend::new(130, 1);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    let palette = TuiPalette::builtin("morpheus").unwrap();
+    terminal
+        .draw(|f| {
+            let area = f.area();
+            draw_failover_banner(f, area, &banner, &palette);
+        })
+        .unwrap();
+    let rendered = buffer_text(terminal.backend().buffer());
+    assert!(rendered.contains("Rate limit / quota hit"), "{rendered}");
+    assert!(rendered.contains("hotswap to codex"), "{rendered}");
+    assert!(rendered.contains("[Enter]"), "{rendered}");
+    assert!(rendered.contains("[Tab]"), "{rendered}");
+    assert!(rendered.contains("[Esc]"), "{rendered}");
+
+    // Non-blocking when user is typing in composer: Enter and Tab pass through; Esc still dismisses.
+    assert!(matches!(
+        banner.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false),
+        FailoverBannerAction::None
+    ));
+    assert!(matches!(
+        banner.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), false),
+        FailoverBannerAction::None
+    ));
+    assert!(matches!(
+        banner.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), false),
+        FailoverBannerAction::Dismissed
+    ));
+
+    // Tab cycles candidate harnesses when composer is empty.
+    assert_eq!(banner.selected().harness, "codex");
+    assert!(matches!(
+        banner.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), true),
+        FailoverBannerAction::Cycled
+    ));
+    assert_eq!(banner.selected().harness, "agy");
+    assert!(matches!(
+        banner.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), true),
+        FailoverBannerAction::Cycled
+    ));
+    assert_eq!(banner.selected().harness, "morpheus");
+    assert!(matches!(
+        banner.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), true),
+        FailoverBannerAction::Cycled
+    ));
+    assert_eq!(banner.selected().harness, "codex");
+
+    // Enter triggers 1-keystroke HotswapAndRetry with the exact interrupted prompt.
+    let action = banner.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), true);
+    match action {
+        FailoverBannerAction::HotswapAndRetry(req) => {
+            assert_eq!(req.failed_harness, "claude");
+            assert_eq!(req.target.harness, "codex");
+            assert_eq!(req.reason, FailoverReason::RateLimit429);
+            assert_eq!(req.prompt, "fix the auth retry loop");
+            assert!(!req.internal);
+        }
+        other => panic!("expected HotswapAndRetry, got {other:?}"),
+    }
+
+    // Wire into TuiState: Esc dismisses cleanly; hotswap seals HandoffPacket and switches harness.
+    let dir = std::env::temp_dir().join(format!("morpheus-failover-ui-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.harness = "claude".into();
+    state.entries.push(EntryKind::User {
+        text: "fix the auth retry loop".into(),
+        expanded: None,
+    });
+    state.failover_banner = Some(banner.clone());
+
+    handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(
+        state.failover_banner.is_none(),
+        "Esc must dismiss failover banner"
+    );
+
+    state.failover_banner = Some(banner);
+    assert!(state.prepare_failover_candidate_hotswap("claude", &c1, reason));
+    assert!(state.failover_banner.is_none());
+    assert_eq!(state.harness, "codex");
+    assert!(state.failover_tried.iter().any(|h| h == "claude"));
+    let handoff = state
+        .resumed_context
+        .as_deref()
+        .expect("failover hotswap must seal a HandoffPacket");
+    assert!(
+        handoff.contains("fix the auth retry loop"),
+        "sealed handoff must carry prior intent:\n{handoff}"
+    );
+    assert!(state.entries.iter().any(|e| matches!(
+        e,
+        EntryKind::System { title, body, .. }
+            if title.contains("failover hotswap") && body.contains("claude ->")
+    )));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_hooks_goal_and_sandbox_pills_render_cleanly() {
+    use morpheus_runtime::{SandboxBackend, SandboxMode, SandboxProbe};
+
+    let dir = std::env::temp_dir().join(format!("morpheus-hooks-goal-tui-{}", new_req_id()));
+    std::fs::create_dir_all(dir.join(".agents")).unwrap();
+    std::fs::write(
+        dir.join(".agents").join("hooks.json"),
+        r#"{"PreToolUse":[{"matcher":"bash","command":"echo","args":["ok"]}]}"#,
+    )
+    .unwrap();
+
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    // Hermetic untrusted check: workspace hooks are skipped and surfaced clearly.
+    let untrusted_report =
+        crate::commands::format_hooks_report(&HookRegistry::discover_for(&dir, false));
+    assert!(
+        untrusted_report.contains("workspace trust: untrusted"),
+        "{untrusted_report}"
+    );
+    assert!(untrusted_report.contains("hooks.json"), "{untrusted_report}");
+
+    // `/hooks` slash command renders the live discovered hooks report.
+    state.handle_slash("hooks");
+    let hooks_body = state
+        .entries
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EntryKind::System { title, body, .. } if title == "hooks" => Some(body.as_str()),
+            _ => None,
+        })
+        .expect("/hooks must emit a system entry");
+    assert!(hooks_body.contains("workspace trust:"), "{hooks_body}");
+    assert!(hooks_body.contains("hooks.json"), "{hooks_body}");
+
+    // `/goal <objective>` activates goal mode and surfaces indicator in top bar + composer + bottom bar.
+    state.handle_slash("goal ship phase 3 with zero warnings");
+    assert_eq!(
+        state.goal_mode.as_deref(),
+        Some("ship phase 3 with zero warnings")
+    );
+
+    // Active `--sandbox` pill renders `sandbox:bwrap` (and `sandbox:sbpl` on macOS).
+    state.sandbox_mode = SandboxMode::Auto;
+    state.sandbox_probe = SandboxProbe {
+        backend: SandboxBackend::Bwrap,
+        executable: Some(PathBuf::from("/usr/bin/bwrap")),
+        landlock_available: true,
+        userns_available: true,
+        detail: "bubblewrap ready".into(),
+    };
+
+    let backend = ratatui::backend::TestBackend::new(140, 20);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &mut state)).unwrap();
+    let screen = buffer_text(terminal.backend().buffer());
+    assert!(
+        screen.contains("sandbox:bwrap"),
+        "top bar must show sandbox:bwrap:\n{screen}"
+    );
+    assert!(
+        screen.contains("◎ goal"),
+        "top bar must show ◎ goal pill:\n{screen}"
+    );
+    assert!(
+        screen.contains("goal: ship phase 3"),
+        "composer must indicate active goal:\n{screen}"
+    );
+
+    // Verify SBPL pill label rendering too.
+    state.sandbox_probe.backend = SandboxBackend::SandboxExec;
+    terminal.draw(|f| draw(f, &mut state)).unwrap();
+    let screen_sbpl = buffer_text(terminal.backend().buffer());
+    assert!(
+        screen_sbpl.contains("sandbox:sbpl"),
+        "top bar must show sandbox:sbpl:\n{screen_sbpl}"
+    );
+
+    // `/goal off` clears goal mode cleanly.
+    state.handle_slash("goal off");
+    assert!(state.goal_mode.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_complete_extraction_regressions() {
+    assert!(is_morpheus_command("/hooks"));
+    assert!(is_morpheus_command("/goal"));
+    assert!(SLASH_COMMANDS.iter().any(|(c, _)| *c == "/hooks"));
+    assert!(SLASH_COMMANDS.iter().any(|(c, _)| *c == "/goal"));
+
+    let ctx = SlashCompleteCtx::default();
+    let goal_args = matching_slash_commands_with_ctx("/goal ", "morpheus", &[], &[], &ctx);
+    assert!(
+        goal_args.iter().any(|m| m.cmd == "/goal off"),
+        "expected /goal off completion: {goal_args:?}"
+    );
+
+    // Native passthrough `/agy:goal` remains accessible even though `/goal` is now a Morpheus builtin.
+    assert_eq!(
+        parse_harness_passthrough_command("agy:goal"),
+        Some(("agy", "goal"))
+    );
+    let agy_goal = matching_slash_commands_with_ctx("/agy:g", "agy", &[], &[], &ctx);
+    assert!(
+        agy_goal.iter().any(|m| m.cmd == "/agy:goal"),
+        "expected /agy:goal passthrough completion: {agy_goal:?}"
+    );
+
+    // Discovered harness commands never shadow `/hooks` or `/goal`.
+    let dir = std::env::temp_dir().join(format!("morpheus-slash-extract-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let discovered = discover_harness_commands(&dir, "agy");
+    assert!(
+        !discovered
+            .iter()
+            .any(|(name, _)| name == "goal" || name == "hooks"),
+        "Morpheus builtins must not be shadowed by harness discovery: {discovered:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

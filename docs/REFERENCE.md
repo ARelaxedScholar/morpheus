@@ -10,7 +10,9 @@ For the quick overview and install guide, see [README.md](../README.md).
 
 - [Why Morpheus vs. Electron ADEs or Single-Vendor CLIs](#why-morpheus-vs-electron-ades-or-single-vendor-clis)
 - [Supported Harnesses](#supported-harnesses)
+  - [1-Keystroke 429 Auto-Failover & Native CLI Image Attachments](#1-keystroke-429-auto-failover--native-cli-image-attachments)
 - [Terminal Git Safety](#terminal-git-safety)
+- [Lifecycle Hooks (`hooks.json`), `/goal` & OS Sandbox (`--sandbox`)](#lifecycle-hooks-hooksjson-goal--os-sandbox---sandbox)
 - [Cross-Harness Skills & Project Rules](#cross-harness-skills--project-rules)
   - [Built-in `webfetch`](#built-in-webfetch)
 - [Project Commands](#project-commands)
@@ -67,6 +69,11 @@ Morpheus auto-discovers models from your local configs (`reasonix`, `pi`, `openc
 | `opencode` | `cli` | Yes (`--format json`) | Yes (`--session`) | Yes (`provider/model#effort`) |
 | `pi` | `cli` | Yes (`--mode json`) | Yes (`--session-id`) | Yes (`--thinking`) |
 
+### 1-Keystroke 429 Auto-Failover & Native CLI Image Attachments
+
+- **1-Keystroke 429 / Quota-Wall Auto-Failover:** Morpheus deterministically detects vendor rate-limit, quota, overload, auth-block, and stall-timeout errors across Claude (`429`, `rate_limit_error`, 5-hour/weekly limits, `529`/`overloaded_error`, `oauth_not_allowed`), Codex/OpenAI (`429`, `insufficient_quota`, `usage limit`), Gemini/`agy` (`RESOURCE_EXHAUSTED`, `quota`, `429`), OpenCode, Pi, and generic HTTP `429`/`529`/`403`/`408`/`504`. Using zero-subprocess detection (`<5 ms`), Morpheus ranks ready fallback harnesses (`claude` -> `codex` -> `agy` -> `opencode` -> `pi` -> built-in `morpheus` with detected key or local Ollama) and surfaces a non-blocking inline banner above the composer: press **`Enter`** to seal a `HandoffPacket`, hotswap to the next ready harness, and auto-retry the interrupted prompt; press **`Tab`** to cycle candidates; press **`Esc`** to dismiss.
+- **Native CLI Image Attachments:** Pasted or attached images are materialized once into content-addressed files under `<state_dir>/attachments/<sha256>.<ext>` (strict `png|jpg|webp|gif` MIME validation, 20 MiB cap, `0600`/`0700` atomic writes, deterministic deduplication) and forwarded natively per harness: `codex --image <path>` (fresh `exec` and `exec resume`), `opencode --file <path>`, `pi @<path>`, `claude --input-format stream-json` multimodal base64 blocks on stdin plus `--add-dir`, ACP `image` blocks, and `reasonix --add-dir` with path reference (`Partial`). See [docs/CAPABILITIES.md](CAPABILITIES.md) for the live capability matrix.
+
 ---
 
 ## Terminal Git Safety
@@ -77,6 +84,36 @@ Morpheus keeps your working tree safe without requiring a desktop GUI:
 - **`/diff [staged|stat|checkpoint [n]|<ref>]`:** colorized unified diff right in the scrollable transcript.
 - **`/undo [list|<n|sha>]`:** restores your working tree cleanly to any checkpoint and automatically saves a `pre-undo` safety checkpoint first so `/undo` itself is reversible.
 - **`/worktree [list|new <name> [base]|switch <name|main>|remove <name> [--force]]`:** spin up an isolated Git worktree branch (`morpheus/<name>`) under your Morpheus state directory and switch the active tab into it in one command.
+
+---
+
+## Lifecycle Hooks (`hooks.json`), `/goal` & OS Sandbox (`--sandbox`)
+
+### 6-Event Lifecycle Hooks (`hooks.json`)
+
+Morpheus discovers user hooks from `~/.config/morpheus/hooks.json`, `~/.gemini/config/hooks.json`, and read-only absorbs `~/.claude/settings.json` (`hooks` section). Workspace hooks (`.agents/hooks.json`, `.morpheus/hooks.json`, `.claude/settings.json`) are strictly gated on `morpheus trust`. Discovery is cached via an mtime fingerprint and spawns **zero subprocesses** when no hook matches an event.
+
+- **Events & JSON stdin/stdout contract:**
+  - `SessionStart`: runs once at session start.
+  - `PreToolUse`: supports `allow`, `deny`, `ask`, `force_ask`, and shallow JSON `overwrite` of tool arguments.
+  - `PostToolUse`: supports `overwriteResult` to filter or rewrite tool output.
+  - `PreInvocation`: supports `injectSteps` or `terminate`.
+  - `PostInvocation`: supports `force_continue` or `terminate`.
+  - `Stop`: supports `continue` and `reason` to gate loop termination.
+- **Safety defaults:** Compiled linear-time regex tool matchers (including Claude PascalCase tool aliases), provider API keys stripped from child environments, 5-second default timeout, fail-open for user hooks, and fail-closed for policy hooks.
+- **Inspection:** Run `morpheus hooks [--json]` in the CLI or `/hooks` in the TUI to list every discovered hook (source, event, matcher, command, timeout, fail policy, trust status, and skipped untrusted workspace files).
+
+### `/goal` Verification Loop
+
+Run `/goal <objective>` in the TUI (or `/goal off` to clear) to activate a built-in `Stop` verification gate (`◎ goal` status-bar pill and composer hint). While active, Morpheus blocks premature `NO_TOOL_CALL` completion until concrete tool/Mark verification evidence has been recorded or an explicit `<goal_complete>` evidence checklist is present, while remaining strictly bounded by the role's `max_fuel` ceiling.
+
+### OS-Level `bash` Sandbox (`--sandbox`)
+
+Pass the global `--sandbox <off|auto|strict>` flag (`morpheus --sandbox auto`, `morpheus run --sandbox strict ...`, `morpheus pane --sandbox auto`, or `MORPHEUS_SANDBOX=auto`) to enable zero-VM, zero-daemon, sub-millisecond OS sandboxing for built-in `bash` tool calls:
+
+- **Linux (`bwrap`):** Runs commands inside `bubblewrap` with the workspace mounted read-write, system toolchains (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/nix`, `/etc`) read-only, a fresh `--tmpfs /tmp`, sensitive credential paths (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/morpheus/secrets.toml`) masked, and `--unshare-net` when network access is disabled.
+- **macOS (`sandbox-exec`):** Generates a Seatbelt SBPL profile with workspace read-write, system toolchains read-only, deny-after-allow masking for `~/.ssh`, `~/.aws`, and `secrets.toml`, and optional `(deny network*)`.
+- **Honest backend reporting & allow-rules:** `off` (default) disables sandboxing; `auto` enables it when a backend is available and shows a compact pill in the TUI status bar (`sandbox:bwrap` / `sandbox:sbpl`); `strict` fails closed with an explicit error if no OS sandbox backend is available (`sandbox:bwrap!`). Also supports granular `command(...)` glob allow-rules (with shell-chaining rejection) alongside `Grant` and reports active sandbox settings in `morpheus run --dry-run`.
 
 ---
 
@@ -197,6 +234,7 @@ Transports: stdio subprocesses, streamable HTTP, and legacy HTTP+SSE. The built-
 A cloned repository is untrusted input. Repo-scoped configuration that can choose a program or grant authority is ignored until you trust the workspace:
 
 - `.morpheus/plugins/*.toml` (hooks, filters, and tools)
+- workspace lifecycle hooks (`.agents/hooks.json`, `.morpheus/hooks.json`, `.claude/settings.json` `hooks`)
 - `.morpheus/harnesses/*.toml`
 - `.morpheus/commands/**/*.md`
 - workspace MCP declarations (`.morpheus/mcp.toml`, `.mcp.json`, and harness-specific workspace configs)
@@ -291,7 +329,9 @@ morpheus update --local          # fast incremental `[profile.local]` build + in
 | Copy last reply (OSC 52 / `pbcopy` / `wl-copy` / `xclip`) / export / rename | `/copy`, `/export [path]`, `/name <name>` |
 | Colorized git diff / reversible checkpoint undo / isolated worktrees | `/diff`, `/undo [list]`, `/worktree [new|switch|remove]` |
 | Interactive settings editor / harness auth login | `/settings`, `/login [harness]`, `/auth` |
-| Browse/pin/borrow skills, inspect rules, manage MCP servers | `/skills`, `/<skill-name> [args]`, `/rules`, `/mcp` |
+| Browse/pin/borrow skills, inspect rules, hooks, and MCP servers | `/skills`, `/<skill-name> [args]`, `/rules`, `/hooks`, `/mcp` |
+| Enable/disable fuel-bounded `/goal` verification loop | `/goal <objective>`, `/goal off` |
+| 1-keystroke 429 / quota-wall auto-failover (when banner is visible) | `Enter` (sealed handoff + retry), `Tab` (next candidate), `Esc` (dismiss) |
 | Forward a slash command directly to a native harness | `/<harness>:<cmd> [args]` (e.g. `/claude:compact`) |
 | Hot-reload profiles, tiers, themes, skills, and model catalog | `/reload` |
 | Resume a session from Morpheus, `agy`, `pi`, `claude`, `codex`, `reasonix` | `/resume` (`Tab` filters by source, `Ctrl+T` toggles child sessions) |
@@ -341,7 +381,9 @@ morpheus agents watch <id> --jsonl                   # Replay and follow events 
 morpheus agents steer <id> "Check the caller" --json # Queue an instruction for a running built-in worker
 morpheus sessions search "auth" --json               # Search resumable conversations (--include-children for sub-agents)
 morpheus sessions inspect <id> --json                # Session metadata and recent messages
-morpheus run --role implementer --harness morpheus --dry-run "check"   # Preview a gated request without calling an API
+morpheus run --sandbox strict --role implementer --harness morpheus --dry-run "check"   # Preview a gated/sandboxed request
+morpheus hooks [--json]                              # List discovered lifecycle hooks and workspace trust status
+morpheus plan --parallel-writers resume [id]         # Resume a plan with Stage 2 isolated Git worktree writers
 morpheus swap --from agy --to claude --intent "..."  # Seal a SHA-256 handoff packet between harnesses
 morpheus verify cmd --task t1 --claim "tests" --artifact target/release/morpheus -- cargo test
 morpheus ledger verify                               # Verify the SHA-256 hash chain
@@ -443,7 +485,7 @@ Exit semantics:
 
 ### Dependency Waves, Parallel Reviewers & Legacy Plans
 
-Plan steps may depend on any step id; Morpheus derives dependency waves from the graph. A reviewer can set `"read_only": true` to declare that it only reads, which forces `repair` off, and a repair-capable reviewer must either have exactly one transitive implementer dependency or name one with `"repairs": "<step-id>"`. A wave made entirely of read-only reviewers runs concurrently only when the runner can enforce read-only (the built-in `morpheus` target with `--read-only`); external reviewer targets serialize. Concurrency is capped by `max_parallel` (default `4`, clamped to `1..=8`), with results restored to plan order. A wave with any writer or repair-capable reviewer stays sequential: parallel writers require worktree isolation (Stage 2) and measurement before becoming a default. A read-only reviewer that returns `NEEDS_FIX` is recorded but never triggers a repair; the plan stops with `stopped="read-only reviewer requested repair"`. Within a wave, repair-capable reviewers run before other same-wave steps, so a same-wave dependent sees the repaired implementer. Read-only means no repository writes: `edelweiss_verify` (in-process, read-only) and memory/mark recall remain available, and profile-store effects such as ledger rows and memory receipts are not repo mutations.
+Plan steps may depend on any step id; Morpheus derives dependency waves from the graph. A reviewer can set `"read_only": true` to declare that it only reads, which forces `repair` off, and a repair-capable reviewer must either have exactly one transitive implementer dependency or name one with `"repairs": "<step-id>"`. A wave made entirely of read-only reviewers runs concurrently only when the runner can enforce read-only (the built-in `morpheus` target with `--read-only`); external reviewer targets serialize. Concurrency is capped by `max_parallel` (default `4`, clamped to `1..=8`), with results restored to plan order. A wave with any writer or repair-capable reviewer stays sequential by default. Stage 2 isolated Git worktree writers are available opt-in via `--parallel-writers` (`morpheus plan --parallel-writers resume` / `morpheus runs --parallel-writers resume`) or `"isolated_worktrees": true` in plan JSON. When enabled in a clean Git repository with a `HEAD` commit and no in-progress merge, rebase, cherry-pick, revert, or bisect, concurrent writers in the same wave run in isolated worktrees (otherwise Morpheus gracefully falls back to sequential execution with an explicit reason recorded in `PlanJournal`). Disjoint file edits integrate into the primary workspace in deterministic step order (measured `1.13x` speedup on 2x200 ms writers and `1.50x` on 2x500 ms writers, with ~140-160 ms fixed Git worktree overhead); overlapping conflicts or mid-wave failures trigger atomic rollback leaving `HEAD`, `.git/index`, and `git worktree list` completely clean (`0` leaked worktrees or orphan branches), with exact `wave_wall_ms`, `setup_wall_ms`, and `integrate_wall_ms` persisted to `PlanJournal.worktree_waves`. A read-only reviewer that returns `NEEDS_FIX` is recorded but never triggers a repair; the plan stops with `stopped="read-only reviewer requested repair"`. Within a wave, repair-capable reviewers run before other same-wave steps, so a same-wave dependent sees the repaired implementer. Read-only means no repository writes: `edelweiss_verify` (in-process, read-only) and memory/mark recall remain available, and profile-store effects such as ledger rows and memory receipts are not repo mutations.
 
 For legacy plans, a reviewer with no `depends_on` is treated as depending on the nearest preceding implementer. Execution is dependency-ordered, so this is not a promise of literal vector order.
 

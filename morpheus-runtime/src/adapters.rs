@@ -192,6 +192,188 @@ pub fn supports_interrupt_resume_steering(harness: &str) -> bool {
         .is_some_and(|spec| matches!(spec.name, "claude" | "codex" | "pi" | "opencode"))
 }
 
+/// True when `harness` supports native image delivery through Morpheus
+/// (`morpheus` built-in multimodal wire, `claude --input-format stream-json`,
+/// `codex --image`, `opencode --file`, `pi @<path>`).
+pub fn supports_native_images(harness: &str) -> bool {
+    harness_spec(harness).is_some_and(|spec| {
+        matches!(
+            spec.name,
+            "morpheus" | "claude" | "codex" | "opencode" | "pi"
+        )
+    })
+}
+
+static ATTACHMENT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A content-addressed image attachment materialized safely to disk under
+/// `<state_dir>/attachments/<sha256>.<ext>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedImage {
+    pub path: PathBuf,
+    pub media_type: String,
+    pub sha256: String,
+    pub bytes: usize,
+}
+
+fn safe_image_extension_for_mime(media_type: &str) -> Option<(&'static str, &'static str)> {
+    match media_type.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some(("image/png", "png")),
+        "image/jpeg" | "image/jpg" => Some(("image/jpeg", "jpg")),
+        "image/webp" => Some(("image/webp", "webp")),
+        "image/gif" => Some(("image/gif", "gif")),
+        _ => None,
+    }
+}
+
+/// Materialize [`crate::providers::ImagePart`]s to content-addressed files under
+/// `<state_dir>/attachments/<sha256>.<ext>` with strict MIME-to-extension
+/// validation (`png|jpg|webp|gif`), bounded size, atomic writes, and
+/// deterministic deduplication.
+pub fn materialize_image_attachments(
+    state_dir: &Path,
+    images: &[crate::providers::ImagePart],
+) -> Result<Vec<MaterializedImage>> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let attachments_dir = state_dir.join("attachments");
+    std::fs::create_dir_all(&attachments_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&attachments_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let mut out = Vec::with_capacity(images.len());
+    for (idx, image) in images.iter().enumerate() {
+        let bytes = crate::providers::decode_base64(&image.base64_data).ok_or_else(|| {
+            RuntimeError::Adapter(format!("image attachment #{idx} has invalid base64 data"))
+        })?;
+        if bytes.is_empty() {
+            return Err(RuntimeError::Adapter(format!(
+                "image attachment #{idx} is empty"
+            )));
+        }
+        if bytes.len() > crate::providers::MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(RuntimeError::Adapter(format!(
+                "image attachment #{idx} is {} bytes (max {} bytes)",
+                bytes.len(),
+                crate::providers::MAX_IMAGE_ATTACHMENT_BYTES
+            )));
+        }
+
+        let declared = image.media_type.trim();
+        let (canonical_mime, ext) = if declared.is_empty() {
+            let detected = crate::providers::detect_image_media_type(&bytes).ok_or_else(|| {
+                RuntimeError::Adapter(format!(
+                    "image attachment #{idx} has empty MIME type and unrecognized magic bytes"
+                ))
+            })?;
+            safe_image_extension_for_mime(detected).ok_or_else(|| {
+                RuntimeError::Adapter(format!(
+                    "image attachment #{idx} has unsupported image MIME type {detected:?}"
+                ))
+            })?
+        } else {
+            safe_image_extension_for_mime(declared).ok_or_else(|| {
+                RuntimeError::Adapter(format!(
+                    "image attachment #{idx} has unsupported image MIME type {declared:?} (allowed: png, jpg, webp, gif)"
+                ))
+            })?
+        };
+
+        let sha256 = sha256_hex(&bytes);
+        let dest = attachments_dir.join(format!("{sha256}.{ext}"));
+
+        // Deterministic dedup: reuse an existing non-symlink file with matching byte length.
+        let already_present = match std::fs::symlink_metadata(&dest) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                meta.len() == bytes.len() as u64
+            }
+            _ => false,
+        };
+        if !already_present {
+            let pid = std::process::id();
+            let seq = ATTACHMENT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = attachments_dir.join(format!(".{sha256}.{pid}.{seq}.tmp"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            if let Err(err) = file.write_all(&bytes).and_then(|()| file.flush()) {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(RuntimeError::Io(err));
+            }
+            drop(file);
+            if let Err(err) = std::fs::rename(&tmp_path, &dest) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(RuntimeError::Io(err));
+            }
+        }
+
+        out.push(MaterializedImage {
+            path: dest,
+            media_type: canonical_mime.to_string(),
+            sha256,
+            bytes: bytes.len(),
+        });
+    }
+    Ok(out)
+}
+
+/// Build the Anthropic / Claude Code `--input-format stream-json` NDJSON user
+/// message carrying base64 image blocks plus prompt text.
+pub fn build_claude_stream_json_user_message(
+    prompt: &str,
+    images: &[crate::providers::ImagePart],
+) -> Value {
+    let mut content: Vec<Value> = Vec::with_capacity(images.len() + 1);
+    for image in images {
+        let mime = safe_image_extension_for_mime(&image.media_type)
+            .map(|(canonical, _)| canonical)
+            .unwrap_or("image/png");
+        content.push(serde_json::json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": mime,
+                "data": image.base64_data,
+            }
+        }));
+    }
+    if !prompt.is_empty() || images.is_empty() {
+        content.push(serde_json::json!({
+            "type": "text",
+            "text": prompt,
+        }));
+    }
+    serde_json::json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content,
+        }
+    })
+}
+
+/// A fully constructed native CLI command alongside any optional piped stdin
+/// payload (used by `CliPrompt::Stdin` and `claude --input-format stream-json`
+/// multimodal image delivery), RAII schema file guard, and materialized images.
+#[derive(Debug)]
+pub struct BuiltNativeCliCommand {
+    pub command: Command,
+    pub stdin_payload: Option<Vec<u8>>,
+    pub schema_guard: Option<SchemaFileGuard>,
+    pub materialized_images: Vec<MaterializedImage>,
+}
+
 /// Validate that a harness-emitted native session/thread ID is non-empty,
 /// bounded, safe to pass as a CLI argument, and free of whitespace, control
 /// characters, path-traversal, or flag-injection characters.
@@ -385,7 +567,7 @@ impl HarnessCapabilities {
 /// return `HarnessCapabilities::unknown()` without fabricating native
 /// guarantees.
 pub fn harness_capabilities(harness: &str) -> HarnessCapabilities {
-    use Support::{Emulated, Native, Partial, Unknown, Unsupported};
+    use Support::{Emulated, Native, Partial, Unsupported};
     let canonical = harness_spec(harness).map(|s| s.name).unwrap_or(harness);
     match canonical {
         "morpheus" => HarnessCapabilities {
@@ -407,7 +589,7 @@ pub fn harness_capabilities(harness: &str) -> HarnessCapabilities {
             native_resume: Native,
             steering: Emulated,
             cancellation: Partial,
-            images: Unknown,
+            images: Native,
             permissions: Native,
             structured_output: Native,
             context_usage: Partial,
@@ -420,7 +602,7 @@ pub fn harness_capabilities(harness: &str) -> HarnessCapabilities {
             native_resume: Native,
             steering: Emulated,
             cancellation: Native,
-            images: Unknown,
+            images: Native,
             permissions: Native,
             structured_output: Native,
             context_usage: Native,
@@ -433,7 +615,7 @@ pub fn harness_capabilities(harness: &str) -> HarnessCapabilities {
             native_resume: Partial,
             steering: Emulated,
             cancellation: Native,
-            images: Unknown,
+            images: Partial,
             permissions: Native,
             structured_output: Partial,
             context_usage: Partial,
@@ -446,7 +628,7 @@ pub fn harness_capabilities(harness: &str) -> HarnessCapabilities {
             native_resume: Native,
             steering: Emulated,
             cancellation: Partial,
-            images: Unknown,
+            images: Native,
             permissions: Partial,
             structured_output: Partial,
             context_usage: Partial,
@@ -459,7 +641,7 @@ pub fn harness_capabilities(harness: &str) -> HarnessCapabilities {
             native_resume: Native,
             steering: Emulated,
             cancellation: Partial,
-            images: Unknown,
+            images: Native,
             permissions: Partial,
             structured_output: Partial,
             context_usage: Partial,
@@ -2037,6 +2219,52 @@ pub struct NativeCliResult {
     pub metrics: ShapedMetrics,
 }
 
+impl NativeCliResult {
+    /// Inspect stderr and explicit error events in stdout (never clean exit-0
+    /// prose) for a rate-limit, quota, overload, auth-block, or stall-timeout
+    /// failover trigger.
+    pub fn detect_failover(&self) -> Option<crate::failover::FailoverReason> {
+        let failed_exit = self.status_code != Some(0);
+        if !self.stderr.trim().is_empty() {
+            if let Some(reason) = crate::failover::detect_failover_trigger(&self.stderr, None) {
+                return Some(reason);
+            }
+        }
+        // Check structured JSONL error events even if a CLI exited 0 after an error payload.
+        for line in self.stdout.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let is_error_event = value
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || matches!(
+                    value.get("type").and_then(Value::as_str),
+                    Some("error" | "turn.failed" | "api_error")
+                )
+                || value
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("error"))
+                || value.get("error").is_some_and(|e| !e.is_null());
+            if is_error_event {
+                if let Some(reason) = crate::failover::detect_failover_trigger(trimmed, None) {
+                    return Some(reason);
+                }
+            }
+        }
+        if failed_exit && !self.stdout.trim().is_empty() {
+            return crate::failover::detect_failover_trigger(&self.stdout, None);
+        }
+        None
+    }
+}
+
 /// A gated native CLI command that was built but not spawned.
 #[derive(Debug, Clone)]
 pub struct NativeCliPreview {
@@ -2170,12 +2398,91 @@ impl<'a> NativeCli<'a> {
         read_only_role: bool,
         output_schema: Option<&StructuredOutputSpec>,
     ) -> Result<(Command, Option<SchemaFileGuard>)> {
+        let built = Self::build_command_with_images(
+            spec,
+            prompt,
+            allowed_tools,
+            cwd,
+            model,
+            thinking_effort,
+            session_id,
+            permission,
+            read_only_role,
+            output_schema,
+            &[],
+            None,
+        )?;
+        Ok((built.command, built.schema_guard))
+    }
+
+    /// Full native CLI command builder supporting optional structured output
+    /// schemas and native CLI image attachments.
+    ///
+    /// When `images` is non-empty, each [`crate::providers::ImagePart`] is
+    /// materialized to `<state_dir>/attachments/<sha256>.<ext>` (falling back
+    /// to `<cwd>/.morpheus/state` if `attachments_state_dir` is `None`) and
+    /// delivered using each CLI's verified documented flag:
+    ///
+    /// - `codex`: `--image <path>` (supported on both `codex exec` and `codex exec resume`)
+    /// - `opencode`: `--file <path>` (repeatable on `opencode run`)
+    /// - `pi`: `@<path>` positional file attachment before the prompt
+    /// - `claude`: `--input-format stream-json` with multimodal base64 image
+    ///   content blocks on stdin plus `--add-dir <attachments_dir>`
+    /// - `reasonix`: `--add-dir <attachments_dir>` + materialized path reference
+    ///   (no dedicated CLI image flag; honestly declared `Support::Partial`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_command_with_images(
+        spec: &HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        model: Option<&str>,
+        thinking_effort: Option<&str>,
+        session_id: Option<&str>,
+        permission: PermissionPosture,
+        read_only_role: bool,
+        output_schema: Option<&StructuredOutputSpec>,
+        images: &[crate::providers::ImagePart],
+        attachments_state_dir: Option<&Path>,
+    ) -> Result<BuiltNativeCliCommand> {
         // A harness may expose an official CLI even when its primary adapter
         // tier is `wire_overlay` (e.g. `reasonix -p --output-format json`). Using
         // that documented interface is not transport interception.
         let cli = spec
             .cli
             .ok_or_else(|| RuntimeError::Adapter(format!("{} has no official CLI", spec.name)))?;
+
+        let materialized_images = if images.is_empty() || cli.prompt_mode == CliPrompt::Acp {
+            Vec::new()
+        } else {
+            let fallback_state;
+            let state_dir = match attachments_state_dir {
+                Some(dir) => dir,
+                None => {
+                    fallback_state = cwd.join(".morpheus").join("state");
+                    &fallback_state
+                }
+            };
+            materialize_image_attachments(state_dir, images)?
+        };
+        let has_images = !materialized_images.is_empty();
+        let claude_multimodal_stdin = spec.name == "claude" && has_images;
+
+        let effective_prompt = if has_images
+            && !matches!(spec.name, "claude" | "codex" | "opencode" | "pi")
+            && cli.prompt_mode != CliPrompt::Acp
+        {
+            let mut enriched = prompt.to_string();
+            for img in &materialized_images {
+                if !enriched.is_empty() {
+                    enriched.push_str("\n\n");
+                }
+                enriched.push_str(&format!("[attached image: {}]", img.path.display()));
+            }
+            enriched
+        } else {
+            prompt.to_string()
+        };
 
         let model = model.map(str::trim).filter(|model| !model.is_empty());
         let effort = thinking_effort
@@ -2281,10 +2588,32 @@ impl<'a> NativeCli<'a> {
             }
         }
 
+        // Collect unique parent directories for `--add-dir` on harnesses that
+        // support directory allowlisting (`claude`, `reasonix`).
+        let mut unique_attachment_dirs: Vec<String> = Vec::new();
+        if has_images && matches!(spec.name, "claude" | "reasonix") {
+            for img in &materialized_images {
+                if let Some(parent) = img.path.parent() {
+                    let s = parent.to_string_lossy().into_owned();
+                    if !unique_attachment_dirs.contains(&s) {
+                        unique_attachment_dirs.push(s);
+                    }
+                }
+            }
+        }
+
         // `codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]` wants the session
         // id and prompt as trailing positionals, after options.
         let codex_resume = spec.name == "codex" && session_id.is_some();
         if codex_resume {
+            if has_images {
+                for img in &materialized_images {
+                    args.extend([
+                        "--image".to_string(),
+                        img.path.to_string_lossy().into_owned(),
+                    ]);
+                }
+            }
             if let (Some(flag), Some(model)) = (cli.model_flag, model_arg.as_deref()) {
                 args.extend([flag.to_string(), model.to_string()]);
             }
@@ -2308,14 +2637,56 @@ impl<'a> NativeCli<'a> {
                 args.push(sid.to_string());
             }
             if cli.prompt_mode == CliPrompt::Positional {
-                args.push(prompt.to_string());
+                args.push(effective_prompt.clone());
             }
             args.extend(cli.suffix_args.iter().map(|arg| (*arg).to_string()));
         } else {
             args.extend(session_args);
-            args.extend(permission_args);
-            if cli.prompt_mode == CliPrompt::Positional {
-                args.push(prompt.to_string());
+            if has_images && spec.name == "codex" {
+                for img in &materialized_images {
+                    args.extend([
+                        "--image".to_string(),
+                        img.path.to_string_lossy().into_owned(),
+                    ]);
+                }
+            }
+            args.extend(permission_args.iter().cloned());
+            if has_images {
+                match spec.name {
+                    "opencode" => {
+                        for img in &materialized_images {
+                            args.extend([
+                                "--file".to_string(),
+                                img.path.to_string_lossy().into_owned(),
+                            ]);
+                        }
+                    }
+                    "pi" => {
+                        for img in &materialized_images {
+                            args.push(format!("@{}", img.path.to_string_lossy()));
+                        }
+                    }
+                    "claude" => {
+                        args.extend(["--input-format".to_string(), "stream-json".to_string()]);
+                        for dir in &unique_attachment_dirs {
+                            args.extend(["--add-dir".to_string(), dir.clone()]);
+                        }
+                    }
+                    "reasonix" => {
+                        for dir in &unique_attachment_dirs {
+                            args.extend(["--add-dir".to_string(), dir.clone()]);
+                        }
+                    }
+                    "codex" if permission_args.is_empty() => {
+                        // Guard clap's variadic `--image <FILE>...` when no
+                        // permission flag follows it before `[PROMPT]`.
+                        args.push("--".to_string());
+                    }
+                    _ => {}
+                }
+            }
+            if cli.prompt_mode == CliPrompt::Positional && !claude_multimodal_stdin {
+                args.push(effective_prompt.clone());
             }
             args.extend(cli.suffix_args.iter().map(|arg| (*arg).to_string()));
 
@@ -2365,11 +2736,27 @@ impl<'a> NativeCli<'a> {
             }
         }
 
+        let stdin_payload = if claude_multimodal_stdin {
+            let envelope = build_claude_stream_json_user_message(&effective_prompt, images);
+            let mut bytes = serde_json::to_vec(&envelope)?;
+            bytes.push(b'\n');
+            Some(bytes)
+        } else if cli.prompt_mode == CliPrompt::Stdin {
+            Some(effective_prompt.into_bytes())
+        } else {
+            None
+        };
+
         let mut command = Command::new(cli.program);
         command.args(args);
         command.current_dir(cwd);
         strip_herdr_env(&mut command);
-        Ok((command, schema_guard))
+        Ok(BuiltNativeCliCommand {
+            command,
+            stdin_payload,
+            schema_guard,
+            materialized_images,
+        })
     }
 
     /// Gate a native CLI request and build the exact command without spawning
@@ -2594,6 +2981,46 @@ impl<'a> NativeCli<'a> {
         cwd: &Path,
         current_epoch: u64,
         session_id: Option<&str>,
+        on_stdout_line: F,
+        on_started: Option<&dyn Fn()>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<NativeCliResult>
+    where
+        F: FnMut(&str),
+    {
+        self.run_streaming_with_images(
+            ctx,
+            grant,
+            spec,
+            prompt,
+            allowed_tools,
+            cwd,
+            current_epoch,
+            session_id,
+            &[],
+            None,
+            on_stdout_line,
+            on_started,
+            cancel,
+        )
+    }
+
+    /// Like [`Self::run_streaming_with_hook_and_cancel`], plus native image
+    /// attachment delivery via [`Self::build_command_with_images`] (or ACP
+    /// `image` content blocks when `spec` uses `CliPrompt::Acp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streaming_with_images<F>(
+        &self,
+        ctx: &CallContext,
+        grant: Grant,
+        spec: &'static HarnessSpec,
+        prompt: &str,
+        allowed_tools: &[String],
+        cwd: &Path,
+        current_epoch: u64,
+        session_id: Option<&str>,
+        images: &[crate::providers::ImagePart],
+        attachments_state_dir: Option<&Path>,
         mut on_stdout_line: F,
         on_started: Option<&dyn Fn()>,
         cancel: Option<&AtomicBool>,
@@ -2616,7 +3043,7 @@ impl<'a> NativeCli<'a> {
             }
         };
 
-        let (mut command, _schema_guard) = Self::build_command_with_schema(
+        let built = Self::build_command_with_images(
             spec,
             prompt,
             allowed_tools,
@@ -2627,11 +3054,13 @@ impl<'a> NativeCli<'a> {
             ctx.permission,
             ctx.read_only_planner,
             ctx.output_schema.as_ref(),
+            images,
+            attachments_state_dir,
         )?;
-        let stdin_piped = spec
-            .cli
-            .map(|cli| cli.prompt_mode == CliPrompt::Stdin)
-            .unwrap_or(false);
+        let mut command = built.command;
+        let _schema_guard = built.schema_guard;
+        let stdin_payload = built.stdin_payload;
+        let stdin_piped = stdin_payload.is_some();
         command
             .stdin(if stdin_piped {
                 Stdio::piped()
@@ -2724,7 +3153,7 @@ impl<'a> NativeCli<'a> {
                         }
                         session.prompt_events_with_images_answering(
                             prompt,
-                            &[],
+                            images,
                             |ev| match ev {
                                 crate::acp::AcpEvent::Text(text) => {
                                     saw_text = true;
@@ -2802,11 +3231,12 @@ impl<'a> NativeCli<'a> {
                 });
             }
 
-            let acp = crate::acp::run_acp_prompt_streaming(
+            let acp = crate::acp::run_acp_prompt_streaming_with_images(
                 &program,
                 &args,
                 cwd,
                 prompt,
+                images,
                 &ctx.request_id,
                 metrics,
                 ctx.permission,
@@ -2835,11 +3265,10 @@ impl<'a> NativeCli<'a> {
             hook();
         }
 
-        // Write piped stdin concurrently so prompts larger than the OS pipe
-        // buffer can never deadlock if the child produces output before EOF.
-        let stdin_handle = if stdin_piped {
+        // Write piped stdin concurrently so prompts/images larger than the OS
+        // pipe buffer can never deadlock if the child produces output before EOF.
+        let stdin_handle = if let Some(bytes) = stdin_payload {
             child.stdin.take().map(|mut stdin| {
-                let bytes = prompt.as_bytes().to_vec();
                 std::thread::spawn(move || {
                     let _ = stdin.write_all(&bytes);
                 })
@@ -5797,5 +6226,388 @@ allow = ["--auto"]
             "Claude result with is_error: true must never report exit code 0"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materialize_image_attachments_dedups_validates_mime_and_bounds_size() {
+        use crate::providers::{encode_base64, ImagePart};
+
+        let dir = crate::test_support::temp_dir("image-materialize");
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+        let jpeg_bytes = b"\xFF\xD8\xFFfake-jpg-payload";
+        let png = ImagePart::from_bytes("image/png", png_bytes);
+        let jpg = ImagePart::from_bytes("image/jpeg", jpeg_bytes);
+
+        let first = materialize_image_attachments(&dir, &[png.clone(), jpg.clone()]).unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(first[0].path.starts_with(dir.join("attachments")));
+        assert_eq!(first[0].path.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(first[1].path.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert_eq!(std::fs::read(&first[0].path).unwrap(), png_bytes);
+        assert_eq!(std::fs::read(&first[1].path).unwrap(), jpeg_bytes);
+
+        // Deterministic dedup: identical image bytes map to the exact same file path.
+        let second = materialize_image_attachments(&dir, &[png]).unwrap();
+        assert_eq!(second[0].path, first[0].path);
+        assert_eq!(second[0].sha256, first[0].sha256);
+
+        // Reject unsupported MIME type (e.g. SVG / HTML).
+        let bad_mime = ImagePart::new("image/svg+xml", encode_base64(b"<svg/>"));
+        assert!(materialize_image_attachments(&dir, &[bad_mime]).is_err());
+
+        // Reject invalid base64.
+        let bad_b64 = ImagePart::new("image/png", "not-valid-base64!!!");
+        assert!(materialize_image_attachments(&dir, &[bad_b64]).is_err());
+
+        // Reject empty payload.
+        let empty = ImagePart::new("image/png", "");
+        assert!(materialize_image_attachments(&dir, &[empty]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_command_with_images_emits_verified_flags_for_each_cli() {
+        use crate::providers::ImagePart;
+
+        let dir = crate::test_support::temp_dir("cli-images-argv");
+        let state_dir = dir.join("state");
+        let png = ImagePart::from_bytes("image/png", b"\x89PNG\r\n\x1a\nimg-one");
+        let webp = ImagePart::from_bytes("image/webp", b"RIFF\x00\x00\x00\x00WEBPimg-two");
+        let images = [png, webp];
+
+        // 1) codex fresh `exec`: `--image <path>` repeated before `-c approval_policy=...` and prompt
+        let codex = NativeCli::build_command_with_images(
+            harness_spec("codex").unwrap(),
+            "inspect screenshots",
+            &[],
+            &dir,
+            Some("gpt-6-luna"),
+            None,
+            None,
+            PermissionPosture::Ask,
+            false,
+            None,
+            &images,
+            Some(&state_dir),
+        )
+        .unwrap();
+        assert!(codex.stdin_payload.is_none());
+        let codex_args = args_of(&codex.command);
+        let p0 = codex.materialized_images[0].path.to_string_lossy().into_owned();
+        let p1 = codex.materialized_images[1].path.to_string_lossy().into_owned();
+        assert!(
+            codex_args.windows(2).any(|w| w == ["--image", p0.as_str()]),
+            "codex must pass --image for first image: {codex_args:?}"
+        );
+        assert!(
+            codex_args.windows(2).any(|w| w == ["--image", p1.as_str()]),
+            "codex must pass --image for second image: {codex_args:?}"
+        );
+        let img_idx = codex_args.iter().position(|a| a == "--image").unwrap();
+        let prompt_idx = codex_args
+            .iter()
+            .position(|a| a == "inspect screenshots")
+            .unwrap();
+        assert!(img_idx < prompt_idx, "codex --image must precede prompt: {codex_args:?}");
+
+        // 1b) codex resume: `--image <path>` supported on `codex exec resume` too
+        let codex_resumed = NativeCli::build_command_with_images(
+            harness_spec("codex").unwrap(),
+            "follow up",
+            &[],
+            &dir,
+            Some("gpt-6-luna"),
+            None,
+            Some("thread-42"),
+            PermissionPosture::Ask,
+            false,
+            None,
+            &images[..1],
+            Some(&state_dir),
+        )
+        .unwrap();
+        let cr_args = args_of(&codex_resumed.command);
+        assert!(cr_args.starts_with(&["exec".to_string(), "resume".to_string(), "--json".to_string()]));
+        assert!(cr_args.windows(2).any(|w| w == ["--image", p0.as_str()]));
+        assert_eq!(cr_args.last().map(String::as_str), Some("follow up"));
+
+        // 2) opencode: `--file <path>` repeated before prompt
+        let opencode = NativeCli::build_command_with_images(
+            harness_spec("opencode").unwrap(),
+            "check ui",
+            &[],
+            &dir,
+            None,
+            None,
+            None,
+            PermissionPosture::Ask,
+            false,
+            None,
+            &images,
+            Some(&state_dir),
+        )
+        .unwrap();
+        let oc_args = args_of(&opencode.command);
+        assert!(oc_args.windows(2).any(|w| w == ["--file", p0.as_str()]));
+        assert!(oc_args.windows(2).any(|w| w == ["--file", p1.as_str()]));
+        assert!(oc_args.iter().any(|a| a == "check ui"));
+
+        // 3) pi: `@<path>` positional attachment immediately before prompt
+        let pi = NativeCli::build_command_with_images(
+            harness_spec("pi").unwrap(),
+            "what color is this?",
+            &[],
+            &dir,
+            None,
+            None,
+            None,
+            PermissionPosture::Ask,
+            false,
+            None,
+            &images,
+            Some(&state_dir),
+        )
+        .unwrap();
+        let pi_args = args_of(&pi.command);
+        let at0 = format!("@{p0}");
+        let at1 = format!("@{p1}");
+        let pos0 = pi_args.iter().position(|a| a == &at0).expect("pi @img0 missing");
+        let pos1 = pi_args.iter().position(|a| a == &at1).expect("pi @img1 missing");
+        let prompt_pos = pi_args
+            .iter()
+            .position(|a| a == "what color is this?")
+            .expect("pi prompt missing");
+        assert!(pos0 < pos1 && pos1 < prompt_pos, "pi @files must precede prompt: {pi_args:?}");
+
+        // 4) claude: `--input-format stream-json` + `--add-dir <attachments>` + multimodal NDJSON stdin
+        let claude = NativeCli::build_command_with_images(
+            harness_spec("claude").unwrap(),
+            "describe diagram",
+            &[],
+            &dir,
+            Some("claude-opus"),
+            None,
+            None,
+            PermissionPosture::Ask,
+            false,
+            None,
+            &images[..1],
+            Some(&state_dir),
+        )
+        .unwrap();
+        let cl_args = args_of(&claude.command);
+        assert!(cl_args.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+        let attach_dir = state_dir.join("attachments").to_string_lossy().into_owned();
+        assert!(cl_args.windows(2).any(|w| w == ["--add-dir", attach_dir.as_str()]));
+        assert!(
+            !cl_args.iter().any(|a| a == "describe diagram"),
+            "claude stream-json mode must deliver prompt via stdin, not positional argv: {cl_args:?}"
+        );
+        let stdin_bytes = claude.stdin_payload.expect("claude multimodal stdin payload");
+        let payload: Value = serde_json::from_slice(&stdin_bytes).unwrap();
+        assert_eq!(payload["type"], "user");
+        assert_eq!(payload["message"]["role"], "user");
+        let blocks = payload["message"]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["source"]["type"], "base64");
+        assert_eq!(blocks[0]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "describe diagram");
+
+        // 5) reasonix: `--add-dir <attachments>` + prompt reference (honestly Partial)
+        let reasonix = NativeCli::build_command_with_images(
+            harness_spec("reasonix").unwrap(),
+            "check diagram",
+            &[],
+            &dir,
+            None,
+            None,
+            None,
+            PermissionPosture::Ask,
+            false,
+            None,
+            &images[..1],
+            Some(&state_dir),
+        )
+        .unwrap();
+        let rx_args = args_of(&reasonix.command);
+        assert!(rx_args.windows(2).any(|w| w == ["--add-dir", attach_dir.as_str()]));
+        assert!(rx_args.iter().any(|a| a.contains(&p0)));
+
+        // Capability declarations stay truthful.
+        for name in ["claude", "codex", "opencode", "pi", "morpheus"] {
+            assert!(supports_native_images(name), "{name}");
+            assert_eq!(harness_capabilities(name).images, Support::Native, "{name}");
+        }
+        assert!(!supports_native_images("reasonix"));
+        assert_eq!(harness_capabilities("reasonix").images, Support::Partial);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_streaming_with_images_delivers_argv_and_stdin_to_fake_clis() {
+        use crate::providers::ImagePart;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temp_dir("fake-cli-images");
+        let state_dir = dir.join("state");
+        let png = ImagePart::from_bytes("image/png", b"\x89PNG\r\n\x1a\nfake-bytes");
+
+        // Helper fake CLI that dumps argv and stdin as JSON lines.
+        let script = dir.join("fake_cli.py");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env python3\n\
+             import json, sys\n\
+             stdin_text = sys.stdin.read()\n\
+             print(json.dumps({'argv': sys.argv[1:], 'stdin': stdin_text}))\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program: &'static str =
+            Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+
+        let ledger = SightLedger::open(dir.join("logs"), "codex", "t").unwrap();
+        let cli = NativeCli::new(&ledger);
+
+        for &(name, prefix, suffix) in &[
+            ("codex", &["exec", "--json"][..], &[][..]),
+            ("opencode", &["run", "--format", "json"][..], &[][..]),
+            ("pi", &["-p", "--mode", "json", "--no-session"][..], &[][..]),
+            (
+                "claude",
+                &["-p"][..],
+                &["--output-format", "stream-json", "--verbose"][..],
+            ),
+        ] {
+            let spec: &'static HarnessSpec = Box::leak(Box::new(HarnessSpec {
+                name,
+                aliases: &[],
+                tier: AdapterTier::NativeCli,
+                capabilities: CODEX_CAPS,
+                cli: Some(NativeCliSpec {
+                    program,
+                    prefix_args: prefix,
+                    prompt_mode: CliPrompt::Positional,
+                    suffix_args: suffix,
+                    allowed_tools_flag: None,
+                    model_flag: None,
+                    thinking_flag: None,
+                }),
+            }));
+            let mut ctx = context(axes(FreehandMode::Off, 0, 0), 10);
+            ctx.harness = name.into();
+
+            let res = cli
+                .run_streaming_with_images(
+                    &ctx,
+                    full_grant(7),
+                    spec,
+                    "analyze image",
+                    &[],
+                    &dir,
+                    7,
+                    None,
+                    std::slice::from_ref(&png),
+                    Some(&state_dir),
+                    |_| {},
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(res.status_code, Some(0), "{name}: {}", res.stderr);
+            let observed: Value = serde_json::from_str(res.stdout.trim()).unwrap();
+            let argv: Vec<&str> = observed["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let stdin_text = observed["stdin"].as_str().unwrap();
+
+            match name {
+                "codex" => {
+                    assert!(argv.contains(&"--image"), "codex argv: {argv:?}");
+                    assert!(argv.iter().any(|a| a.ends_with(".png")), "codex argv: {argv:?}");
+                    assert!(argv.contains(&"analyze image"), "codex argv: {argv:?}");
+                }
+                "opencode" => {
+                    assert!(argv.contains(&"--file"), "opencode argv: {argv:?}");
+                    assert!(argv.iter().any(|a| a.ends_with(".png")), "opencode argv: {argv:?}");
+                    assert!(argv.contains(&"analyze image"), "opencode argv: {argv:?}");
+                }
+                "pi" => {
+                    assert!(
+                        argv.iter().any(|a| a.starts_with('@') && a.ends_with(".png")),
+                        "pi argv: {argv:?}"
+                    );
+                    assert!(argv.contains(&"analyze image"), "pi argv: {argv:?}");
+                }
+                "claude" => {
+                    assert!(
+                        argv.windows(2).any(|w| w == ["--input-format", "stream-json"]),
+                        "claude argv: {argv:?}"
+                    );
+                    assert!(argv.contains(&"--add-dir"), "claude argv: {argv:?}");
+                    let msg: Value = serde_json::from_str(stdin_text.trim()).unwrap();
+                    assert_eq!(msg["message"]["content"][0]["type"], "image");
+                    assert_eq!(msg["message"]["content"][1]["text"], "analyze image");
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_cli_result_detect_failover_ignores_clean_prose_and_catches_errors() {
+        use crate::failover::FailoverReason;
+
+        let metrics = ShapedMetrics {
+            output_prefix_tokens: 10,
+            next_fuel: 9,
+            elided_tokens: 0,
+        };
+
+        // Clean exit 0 discussing HTTP 429 in prose must NOT trigger failover.
+        let prose_ok = NativeCliResult {
+            request_id: "r1".into(),
+            status_code: Some(0),
+            stdout: "HTTP 429 means rate_limit_error / Too Many Requests.".into(),
+            stderr: String::new(),
+            metrics,
+        };
+        assert_eq!(prose_ok.detect_failover(), None);
+
+        // Claude JSONL error result triggers even if exit code was not captured.
+        let claude_err = NativeCliResult {
+            request_id: "r2".into(),
+            status_code: Some(1),
+            stdout: r#"{"type":"result","subtype":"error","is_error":true,"result":"API Error: 429 rate_limit_error"}"#.into(),
+            stderr: String::new(),
+            metrics,
+        };
+        assert_eq!(
+            claude_err.detect_failover(),
+            Some(FailoverReason::RateLimit429)
+        );
+
+        // Stderr 5-hour quota wall triggers QuotaExceeded.
+        let quota_err = NativeCliResult {
+            request_id: "r3".into(),
+            status_code: Some(1),
+            stdout: String::new(),
+            stderr: "You've hit your 5-hour limit · resets 5pm".into(),
+            metrics,
+        };
+        assert_eq!(
+            quota_err.detect_failover(),
+            Some(FailoverReason::QuotaExceeded)
+        );
     }
 }

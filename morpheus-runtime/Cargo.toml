@@ -11,7 +11,7 @@ keywords = ["ai-agents", "coding-agent", "formal-verification", "harness", "llm"
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
-morpheus-core = { path = "../morpheus-core" }
+morpheus-core = { version = "0.1.0", path = "../morpheus-core" }
 edelweiss = "0.3.0"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

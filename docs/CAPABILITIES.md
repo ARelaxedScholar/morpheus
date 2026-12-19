@@ -27,7 +27,7 @@ CLI = official headless CLI.
 | Native commands | E (project commands) | P (ACP `available_commands_update`) | P (discovered, passthrough) | U | P | P | N (`available_commands_update`) | P |
 | Permissions | N (verified core gate) | N (permission-mode / ACP) | N (plan mode / allowlist / flags) | N (sandbox + approvals; app-server cards) | P (harness default; no Morpheus flag) | P (`--auto` only) | N (`session/request_permission`) | P (manifest overrides) |
 | Context accounting | N (fuel + token counts) | P (final usage, where reported) | P (result usage) | N (`turn` usage; app-server `tokenUsage`) | P | P | P (`usage_update` mostly dropped) | P |
-| Images | N (built-in loop) | ? | ? | ? | ? | ? | N when `promptCapabilities.image` is advertised | ? |
+| Images | N (built-in loop) | P (`--add-dir` + path ref; ACP `image` when advertised) | N (`--input-format stream-json` multimodal + `--add-dir`) | N (`--image <path>` on `exec` & `exec resume`) | N (`@<path>` file attachment) | N (`--file <path>`) | N when `promptCapabilities.image` is advertised | P (materialized path ref) |
 | Skills | N (discovery + tools) | E (discovery + prompt block) | E | E | E | E | E | E |
 | MCP | N (built-in MCP tools) | P (own config; ACP `mcpServers` where used) | P (config discovery; harness owns the session) | P | P | P | P (`session/new` `mcpServers`) | P |
 | Sub-agents | N (`dispatch`, in-process) | U | P (Task/Agent + nested `parent_tool_use_id` forwarded to `AgentStore`) | P (`collab_tool_call`/subagent items forwarded to `AgentStore`) | U | P (`task`/`subtask`/`agent` tool_use forwarded to `AgentStore`) | U | U |
@@ -55,11 +55,11 @@ surface the adapter can enforce.
 | Harness | Streaming | Tool events | Native resume | Steering | Cancellation | Images | Permissions | Structured output | Context usage | Native commands | Subagents |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | morpheus (built-in) | native | native | emulated | native | native | native | native | partial | native | emulated | native |
-| reasonix | partial | native | partial | emulated | native | unknown | native | partial | partial | partial | unsupported |
-| claude | native | native | native | emulated | partial | unknown | native | native | partial | partial | partial |
-| codex | native | native | native | emulated | native | unknown | native | native | native | unsupported | partial |
-| pi | native | native | native | emulated | partial | unknown | partial | partial | partial | partial | unsupported |
-| opencode | native | native | native | emulated | partial | unknown | partial | partial | partial | partial | partial |
+| reasonix | partial | native | partial | emulated | native | partial | native | partial | partial | partial | unsupported |
+| claude | native | native | native | emulated | partial | native | native | native | partial | partial | partial |
+| codex | native | native | native | emulated | native | native | native | native | native | unsupported | partial |
+| pi | native | native | native | emulated | partial | native | partial | partial | partial | partial | unsupported |
+| opencode | native | native | native | emulated | partial | native | partial | partial | partial | partial | partial |
 | agy (ACP) | native | native | partial | emulated | native | partial | native | unsupported | partial | native | unsupported |
 | hashmal-py | partial | partial | emulated | unsupported | partial | unsupported | partial | partial | partial | unsupported | unsupported |
 
@@ -108,9 +108,8 @@ official CLI; the built-in is always found), not a live run.
    documented CLI schema flag (`pi`, `opencode`, `reasonix`, `agy`, custom
    manifests) and `codex exec resume` do not emit schema flags; live vendor
    verification remains open under `KI-11`.
-3. **Images on native CLIs.** `AcpSession` reads the advertised image
-   capability. The native CLI builders do not pass image parts, so the matrix
-   says `?` rather than claiming support.
+3. ~~**Images on native CLIs.**~~ **Fixed for `claude`, `codex`, `opencode`, and `pi` (fixture-verified).**
+   `materialize_image_attachments` writes validated `ImagePart`s (`png|jpg|webp|gif`, bounded size, atomic writes, deterministic dedup) under `<state_dir>/attachments/<sha256>.<ext>`. `NativeCli::build_command_with_images` and `NativeCli::run_streaming_with_images` deliver them through each CLI's documented interface: `codex --image <path>` (fresh `exec` and `exec resume`), `opencode --file <path>`, `pi @<path>`, and `claude --input-format stream-json` multimodal base64 image blocks on stdin plus `--add-dir <attachments_dir>`. `reasonix` documents no dedicated CLI image flag, so it receives `--add-dir <attachments_dir>` plus a materialized path reference (honestly declared `Support::Partial`, alongside ACP `image` blocks when advertised). Live vendor verification remains open under `KI-11`.
 4. **ACP native session reload.** Fixed in fixtures (KI-5). The picker and
    interactive restart load a known session on a matching ACP harness.
    A missing id, unsupported capability or load failure triggers a sealed
@@ -128,7 +127,7 @@ official CLI; the built-in is always found), not a live run.
 ## Evidence used
 
 - Adapter declarations: `morpheus-runtime/src/adapters.rs::HARNESS_REGISTRY`.
-- Native CLI build and flags: `NativeCli::build_command_with_options`.
+- Native CLI build, flags, and image attachments: `NativeCli::build_command_with_options`, `NativeCli::build_command_with_images`, `materialize_image_attachments`.
 - ACP lifecycle, permissions, commands, images: `morpheus-runtime/src/acp.rs`.
 - Codex app-server lifecycle, approvals, usage: `morpheus-runtime/src/codex.rs`.
 - Session discovery and resume use `morpheus-runtime/src/sessions.rs`.

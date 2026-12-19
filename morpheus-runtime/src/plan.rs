@@ -301,6 +301,69 @@ pub struct PlanOutcome {
     pub stopped: Option<String>,
 }
 
+/// Execution-time overrides for [`execute_plan_with_options`].
+///
+/// Defaults keep Stage 2 `isolated_worktrees` opt-in (`false`), honoring
+/// `plan.isolated_worktrees` unless the operator explicitly enables
+/// `--parallel-writers`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRunOptions {
+    /// Enable Stage 2 isolated git worktrees for multi-writer waves even when
+    /// the plan JSON omitted `"isolated_worktrees": true`.
+    #[serde(default)]
+    pub isolated_worktrees: bool,
+}
+
+/// Outcome status of a Stage 2 parallel worktree writer wave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeWaveStatus {
+    /// All writer steps ran in isolated worktrees and integrated cleanly.
+    Integrated,
+    /// An integration conflict was detected and the wave rolled back atomically.
+    ConflictRolledBack,
+    /// A writer step failed or panicked mid-wave and the wave rolled back cleanly.
+    FailedRolledBack,
+    /// Execution was cancelled mid-wave and all worktrees were rolled back/discarded.
+    Cancelled,
+    /// Worktree wave initialization or per-step worktree creation failed.
+    SetupFailed,
+    /// `isolated_worktrees` was enabled, but the workspace/runner could not
+    /// isolate worktrees, so the wave fell back to sequential execution.
+    SequentialFallback,
+}
+
+/// Durable telemetry record for one Stage 2 worktree writer wave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeWaveRecord {
+    /// 1-based sequence number of this worktree-eligible wave in the execution.
+    pub wave_index: usize,
+    /// Step IDs scheduled in this wave, in deterministic plan order.
+    pub steps: Vec<String>,
+    /// Whether the wave ran in parallel isolated worktrees (`true`) or fell
+    /// back to sequential execution (`false`).
+    pub parallel: bool,
+    /// Final execution / integration status of the wave.
+    pub status: WorktreeWaveStatus,
+    /// Step IDs whose isolated worktrees remained integrated at wave end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integrated_steps: Vec<String>,
+    /// Step ID that triggered an integration conflict, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_step: Option<String>,
+    /// Total elapsed wall-clock time for the wave in milliseconds.
+    pub wave_wall_ms: u64,
+    /// Elapsed wall-clock time spent initializing worktrees in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_wall_ms: Option<u64>,
+    /// Elapsed wall-clock time spent integrating or rolling back in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrate_wall_ms: Option<u64>,
+    /// Explicit fallback, conflict, failure, or setup error detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Dependency-injected dispatcher used by [`execute_plan`].
 ///
 /// Implementations may run a role in-process, spawn a child binary, or return
@@ -383,6 +446,15 @@ pub trait PlanRunner: Clone + Send {
         false
     }
 
+    /// Explicit human-readable reason why isolated git worktrees cannot be used
+    /// for this workspace/runner, or `None` when worktree isolation is ready.
+    /// Used when an `isolated_worktrees` wave gracefully falls back to
+    /// sequential execution.
+    fn worktree_isolation_unavailable_reason(&self) -> Option<String> {
+        (!self.supports_worktree_isolation())
+            .then(|| "runner does not support isolated git worktrees".to_string())
+    }
+
     /// Initialize an isolated worktree wave before preparing per-step
     /// worktrees (e.g. pinning an atomic pre-wave rollback checkpoint).
     fn begin_worktree_wave(&mut self) -> std::result::Result<(), String> {
@@ -417,6 +489,10 @@ pub trait PlanRunner: Clone + Send {
 
     /// Finalize the active worktree wave, cleaning up non-preserved worktrees.
     fn finish_worktree_wave(&mut self) {}
+
+    /// Persist telemetry, integration status, and wall-time for a Stage 2
+    /// worktree wave (including graceful sequential fallbacks).
+    fn record_worktree_wave(&mut self, _record: &WorktreeWaveRecord) {}
 
     /// Mark a runner clone for a read-only wave. A no-op by default; a runner
     /// that reports `supports_read_only` must make the flag effective.
@@ -1424,6 +1500,17 @@ pub fn execute_plan<R: PlanRunner>(
     runner: &mut R,
     timeout_ms: u64,
 ) -> PlanOutcome {
+    execute_plan_with_options(plan, runner, timeout_ms, &PlanRunOptions::default())
+}
+
+/// Like [`execute_plan`], with explicit execution-time [`PlanRunOptions`]
+/// (such as opting into Stage 2 `--parallel-writers` isolated git worktrees).
+pub fn execute_plan_with_options<R: PlanRunner>(
+    plan: &TeamPlan,
+    runner: &mut R,
+    timeout_ms: u64,
+    options: &PlanRunOptions,
+) -> PlanOutcome {
     let mut outcome = PlanOutcome {
         goal: plan.goal.clone(),
         steps: Vec::new(),
@@ -1434,6 +1521,7 @@ pub fn execute_plan<R: PlanRunner>(
     };
     let max_rounds = plan.max_rounds.min(HARD_MAX_PLAN_ROUNDS);
     let max_parallel = parallel_limit(plan);
+    let mut worktree_wave_index: usize = 0;
 
     let mut graph: Option<GraphSnapshot> = None;
     loop {
@@ -1501,30 +1589,62 @@ pub fn execute_plan<R: PlanRunner>(
             continue;
         }
         // Stage 2 opt-in parallel writers: only when explicitly requested on
-        // the plan, every step in the wave is a non-reviewer writer, and the
-        // runner guarantees isolated git worktrees + explicit conflict-checked
-        // integration.
+        // the plan or CLI options, every step in the wave is a non-reviewer
+        // writer, and the runner guarantees isolated git worktrees + explicit
+        // conflict-checked integration. When unavailable (e.g. non-git dir or
+        // unborn repo), gracefully fall back to sequential with an explicit
+        // reason recorded in diagnostics and the plan journal.
         let all_writers = wave.iter().all(|&index| {
             plan.steps[index].role != "reviewer" && !is_read_only(&plan.steps[index])
         });
-        if plan.isolated_worktrees
-            && all_writers
-            && max_parallel > 1
-            && wave.len() > 1
-            && runner.supports_worktree_isolation()
-        {
-            if !execute_parallel_worktree_wave(
-                plan,
-                &wave,
-                runner,
-                timeout_ms,
-                max_parallel,
-                &mut outcome,
-                revision,
-            ) {
-                break;
+        let want_isolated_worktrees = plan.isolated_worktrees || options.isolated_worktrees;
+        let mut fallback_wave: Option<(usize, Vec<String>, String, std::time::Instant)> = None;
+        if want_isolated_worktrees && all_writers && max_parallel > 1 && wave.len() > 1 {
+            let unavailable = if !runner.supports_worktree_isolation() {
+                Some(
+                    runner
+                        .worktree_isolation_unavailable_reason()
+                        .unwrap_or_else(|| {
+                            "runner does not support isolated git worktrees".to_string()
+                        }),
+                )
+            } else {
+                runner.worktree_isolation_unavailable_reason()
+            };
+            if let Some(reason) = unavailable {
+                worktree_wave_index += 1;
+                let step_ids: Vec<String> =
+                    wave.iter().map(|&idx| plan.steps[idx].id.clone()).collect();
+                crate::diagnostics::record(
+                    crate::diagnostics::DiagnosticEventKind::WorkerStart,
+                    Some("plan"),
+                    format!(
+                        "worktree wave {worktree_wave_index} falling back to sequential for {:?}: {reason}",
+                        step_ids
+                    ),
+                );
+                fallback_wave = Some((
+                    worktree_wave_index,
+                    step_ids,
+                    reason,
+                    std::time::Instant::now(),
+                ));
+            } else {
+                worktree_wave_index += 1;
+                if !execute_parallel_worktree_wave(
+                    plan,
+                    &wave,
+                    runner,
+                    timeout_ms,
+                    max_parallel,
+                    &mut outcome,
+                    revision,
+                    worktree_wave_index,
+                ) {
+                    break;
+                }
+                continue;
             }
-            continue;
         }
         // Repair-capable reviewers run first inside a wave so a same-wave
         // dependent sees the repaired implementer, never the stale one.
@@ -1544,6 +1664,20 @@ pub fn execute_plan<R: PlanRunner>(
             if runner.graph_changed(revision) {
                 break;
             }
+        }
+        if let Some((wave_index, steps, reason, started)) = fallback_wave {
+            runner.record_worktree_wave(&WorktreeWaveRecord {
+                wave_index,
+                steps,
+                parallel: false,
+                status: WorktreeWaveStatus::SequentialFallback,
+                integrated_steps: Vec::new(),
+                conflict_step: None,
+                wave_wall_ms: started.elapsed().as_millis() as u64,
+                setup_wall_ms: None,
+                integrate_wall_ms: None,
+                detail: Some(reason),
+            });
         }
         if !continue_plan {
             break;
@@ -1952,6 +2086,7 @@ fn execute_reviewer_repairs<R: PlanRunner>(
 /// Run a wave of non-reviewer writer steps concurrently in isolated worktrees,
 /// then integrate their changes sequentially with conflict detection and
 /// controlled atomic rollback.
+#[allow(clippy::too_many_arguments)]
 fn execute_parallel_worktree_wave<R: PlanRunner>(
     plan: &TeamPlan,
     wave: &[usize],
@@ -1960,7 +2095,9 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
     max_parallel: usize,
     outcome: &mut PlanOutcome,
     revision: usize,
+    wave_index: usize,
 ) -> bool {
+    let wave_started = std::time::Instant::now();
     let mut to_run: Vec<usize> = Vec::new();
     for &index in wave {
         let step = &plan.steps[index];
@@ -1976,8 +2113,45 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
         return true;
     }
 
+    let wave_step_ids: Vec<String> = to_run
+        .iter()
+        .map(|&idx| plan.steps[idx].id.clone())
+        .collect();
+
+    if runner.is_cancelled() {
+        runner.record_worktree_wave(&WorktreeWaveRecord {
+            wave_index,
+            steps: wave_step_ids,
+            parallel: true,
+            status: WorktreeWaveStatus::Cancelled,
+            integrated_steps: Vec::new(),
+            conflict_step: None,
+            wave_wall_ms: wave_started.elapsed().as_millis() as u64,
+            setup_wall_ms: Some(0),
+            integrate_wall_ms: None,
+            detail: Some("cancelled before worktree wave setup".to_string()),
+        });
+        outcome.stopped = Some("cancelled".to_string());
+        return false;
+    }
+
+    let setup_started = std::time::Instant::now();
     if let Err(error) = runner.begin_worktree_wave() {
-        outcome.stopped = Some(format!("worktree setup failed: {error}"));
+        let setup_wall_ms = setup_started.elapsed().as_millis() as u64;
+        let reason = format!("worktree setup failed: {error}");
+        runner.record_worktree_wave(&WorktreeWaveRecord {
+            wave_index,
+            steps: wave_step_ids,
+            parallel: true,
+            status: WorktreeWaveStatus::SetupFailed,
+            integrated_steps: Vec::new(),
+            conflict_step: None,
+            wave_wall_ms: wave_started.elapsed().as_millis() as u64,
+            setup_wall_ms: Some(setup_wall_ms),
+            integrate_wall_ms: None,
+            detail: Some(reason.clone()),
+        });
+        outcome.stopped = Some(reason);
         return false;
     }
 
@@ -1985,6 +2159,29 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
         Vec::with_capacity(to_run.len());
     for index in to_run {
         let step = &plan.steps[index];
+        if runner.is_cancelled() {
+            let setup_wall_ms = setup_started.elapsed().as_millis() as u64;
+            for (prev_idx, _, _, _, prev_wt) in pending {
+                if let Some(wt) = prev_wt {
+                    runner.discard_worktree(&plan.steps[prev_idx].id, &wt);
+                }
+            }
+            runner.finish_worktree_wave();
+            runner.record_worktree_wave(&WorktreeWaveRecord {
+                wave_index,
+                steps: wave_step_ids,
+                parallel: true,
+                status: WorktreeWaveStatus::Cancelled,
+                integrated_steps: Vec::new(),
+                conflict_step: None,
+                wave_wall_ms: wave_started.elapsed().as_millis() as u64,
+                setup_wall_ms: Some(setup_wall_ms),
+                integrate_wall_ms: None,
+                detail: Some("cancelled during worktree setup".to_string()),
+            });
+            outcome.stopped = Some("cancelled".to_string());
+            return false;
+        }
         match runner.with_worktree(&step.id) {
             Ok((isolated, wt_id)) => {
                 let task = truncate_plan_task(&step.task);
@@ -1992,20 +2189,32 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
                 pending.push((index, task, timeout, isolated, wt_id));
             }
             Err(error) => {
+                let setup_wall_ms = setup_started.elapsed().as_millis() as u64;
                 for (prev_idx, _, _, _, prev_wt) in pending {
                     if let Some(wt) = prev_wt {
                         runner.discard_worktree(&plan.steps[prev_idx].id, &wt);
                     }
                 }
                 runner.finish_worktree_wave();
-                outcome.stopped = Some(format!(
-                    "worktree setup failed for step {}: {error}",
-                    step.id
-                ));
+                let reason = format!("worktree setup failed for step {}: {error}", step.id);
+                runner.record_worktree_wave(&WorktreeWaveRecord {
+                    wave_index,
+                    steps: wave_step_ids,
+                    parallel: true,
+                    status: WorktreeWaveStatus::SetupFailed,
+                    integrated_steps: Vec::new(),
+                    conflict_step: None,
+                    wave_wall_ms: wave_started.elapsed().as_millis() as u64,
+                    setup_wall_ms: Some(setup_wall_ms),
+                    integrate_wall_ms: None,
+                    detail: Some(reason.clone()),
+                });
+                outcome.stopped = Some(reason);
                 return false;
             }
         }
     }
+    let setup_wall_ms = setup_started.elapsed().as_millis() as u64;
 
     let effective_parallel = max_parallel
         .min(
@@ -2092,20 +2301,53 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
     }
 
     if cancelled || had_error {
+        let rollback_started = std::time::Instant::now();
+        let rollback_err = runner.rollback_worktree_wave().err();
         for (idx, _, _, _, wt_id) in &pending {
             if let Some(wt) = wt_id {
                 runner.discard_worktree(&plan.steps[*idx].id, wt);
             }
         }
         runner.finish_worktree_wave();
+        let integrate_wall_ms = rollback_started.elapsed().as_millis() as u64;
+        let failed_ids: Vec<String> = results
+            .iter()
+            .filter(|(_, out, _)| out.is_error)
+            .map(|(_, out, _)| out.id.clone())
+            .collect();
         for (_, step_out, _) in results {
             outcome.steps.push(step_out);
         }
-        outcome.stopped = Some(if cancelled {
+        let mut reason = if cancelled {
             "cancelled".to_string()
         } else {
             "parallel worktree step failed".to_string()
+        };
+        if let Some(err) = rollback_err {
+            reason.push_str(&format!("; rollback failed: {err}"));
+        }
+        let detail = if failed_ids.is_empty() {
+            Some(reason.clone())
+        } else {
+            Some(format!("{reason} (steps: {})", failed_ids.join(", ")))
+        };
+        runner.record_worktree_wave(&WorktreeWaveRecord {
+            wave_index,
+            steps: wave_step_ids,
+            parallel: true,
+            status: if cancelled {
+                WorktreeWaveStatus::Cancelled
+            } else {
+                WorktreeWaveStatus::FailedRolledBack
+            },
+            integrated_steps: Vec::new(),
+            conflict_step: None,
+            wave_wall_ms: wave_started.elapsed().as_millis() as u64,
+            setup_wall_ms: Some(setup_wall_ms),
+            integrate_wall_ms: Some(integrate_wall_ms),
+            detail,
         });
+        outcome.stopped = Some(reason);
         return false;
     }
 
@@ -2121,7 +2363,9 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
     // Explicit deterministic integration stage in plan order. Buffer outcomes
     // until every step integrates cleanly so rolled-back steps are never
     // marked completed.
+    let integrate_started = std::time::Instant::now();
     let mut integrated: Vec<(usize, StepOutcome)> = Vec::with_capacity(results.len());
+    let mut integrated_step_ids: Vec<String> = Vec::with_capacity(results.len());
     let mut iter = results.into_iter();
     while let Some((idx, step_out, wt_id)) = iter.next() {
         let step = &plan.steps[idx];
@@ -2137,6 +2381,7 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
                     }
                 }
                 runner.finish_worktree_wave();
+                let integrate_wall_ms = integrate_started.elapsed().as_millis() as u64;
                 for (_, prev_out) in integrated {
                     outcome.steps.push(prev_out);
                 }
@@ -2148,10 +2393,23 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
                 if let Some(err) = rollback_err {
                     reason.push_str(&format!("; rollback failed: {err}"));
                 }
+                runner.record_worktree_wave(&WorktreeWaveRecord {
+                    wave_index,
+                    steps: wave_step_ids,
+                    parallel: true,
+                    status: WorktreeWaveStatus::ConflictRolledBack,
+                    integrated_steps: Vec::new(),
+                    conflict_step: Some(step.id.clone()),
+                    wave_wall_ms: wave_started.elapsed().as_millis() as u64,
+                    setup_wall_ms: Some(setup_wall_ms),
+                    integrate_wall_ms: Some(integrate_wall_ms),
+                    detail: Some(reason.clone()),
+                });
                 outcome.stopped = Some(reason);
                 return false;
             }
         }
+        integrated_step_ids.push(step.id.clone());
         integrated.push((idx, step_out));
     }
 
@@ -2161,6 +2419,28 @@ fn execute_parallel_worktree_wave<R: PlanRunner>(
         outcome.steps.push(step_out);
     }
     runner.finish_worktree_wave();
+    let integrate_wall_ms = integrate_started.elapsed().as_millis() as u64;
+    let wave_wall_ms = wave_started.elapsed().as_millis() as u64;
+    runner.record_worktree_wave(&WorktreeWaveRecord {
+        wave_index,
+        steps: wave_step_ids.clone(),
+        parallel: true,
+        status: WorktreeWaveStatus::Integrated,
+        integrated_steps: integrated_step_ids,
+        conflict_step: None,
+        wave_wall_ms,
+        setup_wall_ms: Some(setup_wall_ms),
+        integrate_wall_ms: Some(integrate_wall_ms),
+        detail: None,
+    });
+    crate::diagnostics::record(
+        crate::diagnostics::DiagnosticEventKind::WorkerFinish,
+        Some("plan"),
+        format!(
+            "worktree wave {wave_index} integrated {:?} in {wave_wall_ms}ms (setup={setup_wall_ms}ms, integrate={integrate_wall_ms}ms)",
+            wave_step_ids
+        ),
+    );
     let _ = runner.graph_changed(revision);
     true
 }
@@ -2328,7 +2608,8 @@ fn step_outcome(step: &PlanStep, result: &InProcessDispatchResult) -> StepOutcom
 
 fn is_failure_stop(reason: &str) -> bool {
     reason == "cancelled"
-        || reason == "parallel worktree step failed"
+        || reason.starts_with("cancelled;")
+        || reason.starts_with("parallel worktree step failed")
         || reason.starts_with("worktree setup failed")
         || reason.starts_with("dispatch ")
         || reason.contains(" failed with status ")

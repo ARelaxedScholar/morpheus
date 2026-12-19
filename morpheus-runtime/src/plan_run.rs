@@ -17,6 +17,7 @@ use crate::plan::{
     apply_mutation, direct_dependency_indices, plan_status, GraphMutation, GraphSnapshot,
     GraphState, PlanOutcome, PlanStep, StepOutcome, TeamPlan,
 };
+pub use crate::plan::{WorktreeWaveRecord, WorktreeWaveStatus};
 use crate::sessions::{inherited_session_root, SessionLineageRecord};
 use crate::tools::{DispatchConfig, DispatchTarget};
 use serde::{Deserialize, Serialize};
@@ -316,6 +317,9 @@ pub struct PlanRun {
     /// Latest complete plan outcome, when one was reached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<PlanOutcome>,
+    /// Stage 2 parallel worktree wave execution telemetry and integration status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktree_waves: Vec<WorktreeWaveRecord>,
 }
 
 impl PlanRun {
@@ -355,6 +359,7 @@ impl PlanRun {
             steps: plan.steps.iter().map(PlanRunStep::new).collect(),
             completed_steps: Vec::new(),
             outcome: None,
+            worktree_waves: Vec::new(),
         }
     }
 
@@ -519,6 +524,31 @@ impl PlanRun {
         if let Some(run_step) = self.steps.iter_mut().find(|run| run.id == step.id) {
             run_step.status = "completed".to_string();
         }
+        self.touch();
+    }
+
+    /// Record telemetry, integration status, and wall-time for one Stage 2
+    /// worktree wave. When a wave is rolled back due to conflict, mid-wave
+    /// failure, or cancellation, any uncompleted step in that wave returns to
+    /// `"pending"` (while preserving its attempt history) so post-conflict
+    /// graph mutation and resume see accurate state.
+    pub fn record_worktree_wave(&mut self, record: WorktreeWaveRecord) {
+        if matches!(
+            record.status,
+            WorktreeWaveStatus::ConflictRolledBack
+                | WorktreeWaveStatus::FailedRolledBack
+                | WorktreeWaveStatus::Cancelled
+        ) {
+            for step_id in &record.steps {
+                let is_completed = self.completed_steps.iter().any(|done| &done.id == step_id);
+                if !is_completed && !self.graph.blockers.contains_key(step_id) {
+                    if let Some(run_step) = self.steps.iter_mut().find(|run| &run.id == step_id) {
+                        run_step.status = "pending".to_string();
+                    }
+                }
+            }
+        }
+        self.worktree_waves.push(record);
         self.touch();
     }
 
@@ -861,6 +891,11 @@ impl PlanJournal {
     /// journal atomically, and return the ordered list of reset step ids.
     pub fn reset_step_for_retry(&self, step_id: &str) -> Result<Vec<String>> {
         self.transact(|run| run.reset_step_for_retry(step_id))
+    }
+
+    /// Persist a Stage 2 worktree wave execution record atomically into the journal.
+    pub fn record_worktree_wave(&self, record: WorktreeWaveRecord) -> Result<()> {
+        self.update(|run| run.record_worktree_wave(record))
     }
 
     pub fn save(&self) -> Result<()> {
@@ -1313,5 +1348,83 @@ mod tests {
         run.transition_phase(OrchestrationPhase::Reviewing).unwrap();
         assert_eq!(run.phase, OrchestrationPhase::Reviewing);
         assert!(run.transition_phase(OrchestrationPhase::Planning).is_err());
+    }
+
+    #[test]
+    fn journal_records_worktree_waves_and_resets_rolled_back_steps_to_pending() {
+        let dir = temp_dir("worktree-waves");
+        let mut p = plan();
+        p.isolated_worktrees = true;
+        p.steps.push(PlanStep {
+            id: "s2".into(),
+            role: "implementer".into(),
+            task: "write b".into(),
+            timeout_ms: None,
+            depends_on: Vec::new(),
+            read_only: false,
+            repair: true,
+            repairs: None,
+        });
+        let run = PlanRun::new(&dir, "main", &p, "parallel write", &DispatchConfig::default());
+        let journal = PlanJournal::create(&dir, run).unwrap();
+
+        // Legacy omission: worktree_waves is skipped when empty.
+        let initial_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(journal.path()).unwrap()).unwrap();
+        assert!(initial_json.get("worktree_waves").is_none());
+
+        // Simulate both writers finishing attempts before s2 conflicts on integration.
+        journal
+            .update(|run| {
+                run.record_finished("s1", "implementer", 10, "ok", "edited a", false, 50);
+                run.record_finished("s2", "implementer", 10, "ok", "edited a", false, 55);
+            })
+            .unwrap();
+        journal
+            .record_worktree_wave(WorktreeWaveRecord {
+                wave_index: 1,
+                steps: vec!["s1".into(), "s2".into()],
+                parallel: true,
+                status: WorktreeWaveStatus::ConflictRolledBack,
+                integrated_steps: Vec::new(),
+                conflict_step: Some("s2".into()),
+                wave_wall_ms: 82,
+                setup_wall_ms: Some(18),
+                integrate_wall_ms: Some(9),
+                detail: Some("conflicting path(s): a.rs".into()),
+            })
+            .unwrap();
+
+        let reloaded = PlanJournal::read(&dir, &journal.run_id()).unwrap();
+        assert_eq!(reloaded.worktree_waves.len(), 1);
+        let rec = &reloaded.worktree_waves[0];
+        assert_eq!(rec.status, WorktreeWaveStatus::ConflictRolledBack);
+        assert_eq!(rec.wave_wall_ms, 82);
+        assert_eq!(rec.setup_wall_ms, Some(18));
+        assert_eq!(rec.integrate_wall_ms, Some(9));
+        assert_eq!(rec.conflict_step.as_deref(), Some("s2"));
+        // Attempt history is preserved, while status resets to pending so post-conflict
+        // graph mutation (e.g. serializing s2 after s1) works cleanly.
+        assert_eq!(reloaded.step("s1").unwrap().attempts.len(), 1);
+        assert_eq!(reloaded.step("s2").unwrap().attempts.len(), 1);
+        assert_eq!(reloaded.step("s1").unwrap().status, "pending");
+        assert_eq!(reloaded.step("s2").unwrap().status, "pending");
+
+        let mut mutable = reloaded;
+        mutable.roster.implementer = Some(PlanRunTarget {
+            harness: "morpheus".into(),
+            model: "fixture".into(),
+            provider: None,
+            base_url: None,
+            api_key_env: None,
+        });
+        mutable
+            .apply_mutation(GraphMutation::AddDependency {
+                step_id: "s2".into(),
+                depends_on: "s1".into(),
+            })
+            .expect("rolled-back step must accept post-conflict dependency mutation");
+        assert_eq!(mutable.plan.steps[1].depends_on, vec!["s1".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

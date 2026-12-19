@@ -16,8 +16,9 @@ pub mod decision;
 use crate::commands::CliError;
 use morpheus_core::ShapedMetrics;
 use morpheus_runtime::plan::{
-    execute_plan, extract_plan, plan_status, render_results_block, validate_plan, PlanOutcome,
-    PlanParse, PlanRunner, TeamPlan, DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_STEP_TIMEOUT_MS,
+    execute_plan_with_options, extract_plan, plan_status, render_results_block, validate_plan,
+    PlanOutcome, PlanParse, PlanRunOptions, PlanRunner, TeamPlan, WorktreeWaveRecord,
+    DEFAULT_PLAN_STEP_TIMEOUT_MS, MAX_PLAN_STEP_TIMEOUT_MS,
 };
 use morpheus_runtime::team as team_config;
 use morpheus_runtime::tools::{delegation_task, run_session_dispatch, DispatchEvent};
@@ -626,7 +627,11 @@ impl PlanRunner for SubprocessPlanRunner {
     }
 
     fn supports_worktree_isolation(&self) -> bool {
-        morpheus_runtime::has_git_head(&self.workspace)
+        self.worktree_isolation_unavailable_reason().is_none()
+    }
+
+    fn worktree_isolation_unavailable_reason(&self) -> Option<String> {
+        check_worktree_isolation_unavailable(&self.workspace)
     }
 
     fn begin_worktree_wave(&mut self) -> std::result::Result<(), String> {
@@ -655,7 +660,9 @@ impl PlanRunner for SubprocessPlanRunner {
             .lock()
             .map_err(|_| "worktree wave lock poisoned".to_string())?;
         if let Some(mut previous) = guard.replace(wave) {
+            let preserved = previous.preserved_worktrees();
             previous.finish();
+            detach_preserved_worktree_links(&self.workspace, &preserved);
         }
         Ok(())
     }
@@ -713,14 +720,136 @@ impl PlanRunner for SubprocessPlanRunner {
     fn finish_worktree_wave(&mut self) {
         if let Ok(mut guard) = self.worktree_wave.lock() {
             if let Some(mut wave) = guard.take() {
+                let preserved = wave.preserved_worktrees();
                 wave.finish();
+                detach_preserved_worktree_links(&self.workspace, &preserved);
             }
+        }
+    }
+
+    fn record_worktree_wave(&mut self, record: &WorktreeWaveRecord) {
+        if let Some(journal) = self.journal.as_ref() {
+            let _ = journal.record_worktree_wave(record.clone());
         }
     }
 
     fn set_read_only(&mut self, read_only: bool) {
         self.config.read_only = read_only;
     }
+}
+
+/// Inspect `workspace` and return an explicit human-readable reason when Stage 2
+/// isolated git worktrees cannot be safely created, or `None` when ready.
+fn check_worktree_isolation_unavailable(workspace: &std::path::Path) -> Option<String> {
+    match std::fs::symlink_metadata(workspace) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Some(
+                "workspace directory is a symlink; falling back to sequential execution"
+                    .to_string(),
+            );
+        }
+        Err(err) => {
+            return Some(format!(
+                "workspace directory unavailable ({err}); falling back to sequential execution"
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let toplevel = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(workspace)
+        .output();
+    let repo_root = match toplevel {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if text.is_empty() {
+                return Some(
+                    "workspace is not a git repository; falling back to sequential execution"
+                        .to_string(),
+                );
+            }
+            PathBuf::from(text)
+        }
+        _ => {
+            return Some(
+                "workspace is not a git repository; falling back to sequential execution"
+                    .to_string(),
+            );
+        }
+    };
+
+    if !morpheus_runtime::has_git_head(&repo_root) {
+        return Some(
+            "git repository has no HEAD commit; falling back to sequential execution".to_string(),
+        );
+    }
+
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .current_dir(&repo_root)
+        .output()
+    {
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let git_dir = if std::path::Path::new(&raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                repo_root.join(raw)
+            };
+            const IN_PROGRESS_MARKERS: [&str; 7] = [
+                "MERGE_HEAD",
+                "REBASE_HEAD",
+                "rebase-merge",
+                "rebase-apply",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "BISECT_LOG",
+            ];
+            for marker in IN_PROGRESS_MARKERS {
+                if git_dir.join(marker).exists() {
+                    return Some(format!(
+                        "git repository has in-progress operation ({marker}); falling back to sequential execution"
+                    ));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Detach `.git` worktree link files inside preserved conflicted snapshot
+/// directories and prune `.git/worktrees/` so `git worktree list` reports zero
+/// leaked worktrees while keeping the conflicted snapshot files intact on disk
+/// for operator inspection.
+fn detach_preserved_worktree_links(workspace: &std::path::Path, preserved: &[PathBuf]) {
+    if preserved.is_empty() {
+        return;
+    }
+    let canon_ws = std::fs::canonicalize(workspace).ok();
+    for wt_dir in preserved {
+        if wt_dir == workspace {
+            continue;
+        }
+        if let (Some(ws), Ok(wt_canon)) = (canon_ws.as_ref(), std::fs::canonicalize(wt_dir)) {
+            if &wt_canon == ws {
+                continue;
+            }
+        }
+        let dot_git = wt_dir.join(".git");
+        let is_worktree_link_file = std::fs::symlink_metadata(&dot_git)
+            .is_ok_and(|meta| meta.file_type().is_file())
+            && std::fs::read(&dot_git)
+                .is_ok_and(|bytes| bytes.starts_with(b"gitdir:"));
+        if is_worktree_link_file {
+            let _ = std::fs::remove_file(&dot_git);
+        }
+    }
+    let _ = std::process::Command::new("git")
+        .args(["worktree", "prune"])
+        .current_dir(workspace)
+        .output();
 }
 
 impl SubprocessPlanRunner {
@@ -1035,8 +1164,33 @@ pub fn run_plan_round_with_schema<F>(
     prompt: &str,
     original_prompt: &str,
     config: &DispatchConfig,
+    run_native: F,
+    runner: &mut SubprocessPlanRunner,
+) -> Result<OrchestrationResult, CliError>
+where
+    F: FnMut(&str, Option<&serde_json::Value>) -> Result<NativeTurn, CliError>,
+{
+    run_plan_round_with_options(
+        prompt,
+        original_prompt,
+        config,
+        run_native,
+        runner,
+        PlanRunOptions::default(),
+    )
+}
+
+/// Like [`run_plan_round_with_schema`], with explicit execution-time
+/// [`PlanRunOptions`] (for example `--parallel-writers` ->
+/// `PlanRunOptions { isolated_worktrees: true }`).
+#[allow(dead_code)]
+pub fn run_plan_round_with_options<F>(
+    prompt: &str,
+    original_prompt: &str,
+    config: &DispatchConfig,
     mut run_native: F,
     runner: &mut SubprocessPlanRunner,
+    options: PlanRunOptions,
 ) -> Result<OrchestrationResult, CliError>
 where
     F: FnMut(&str, Option<&serde_json::Value>) -> Result<NativeTurn, CliError>,
@@ -1083,10 +1237,14 @@ where
     let mut history = Vec::new();
     'dispatch: loop {
         decisions.started(&mut plan);
+        if options.isolated_worktrees {
+            plan.isolated_worktrees = true;
+        }
         if runner.journal.is_none() {
             runner.begin_run(&plan, original_prompt)?;
         }
-        let mut outcome = execute_plan(&plan, runner, DEFAULT_PLAN_STEP_TIMEOUT_MS);
+        let mut outcome =
+            execute_plan_with_options(&plan, runner, DEFAULT_PLAN_STEP_TIMEOUT_MS, &options);
         let cancelled = runner.is_cancelled() || outcome.stopped.as_deref() == Some("cancelled");
         runner.finish_run(&outcome, cancelled)?;
         let mut synthesis = if cancelled {
@@ -1151,7 +1309,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use morpheus_runtime::plan::StepOutcome;
+    use morpheus_runtime::plan::{execute_plan, StepOutcome};
     use morpheus_runtime::{DispatchTarget, PermissionPosture, ReviewerVerdict};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2517,5 +2675,500 @@ esac
             "synthesis turn must stay unconstrained"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn git_in(repo: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed:\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn init_real_git_workspace(label: &str) -> PathBuf {
+        let repo = temp_dir(label);
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["config", "user.email", "test@morpheus.local"]);
+        git_in(&repo, &["config", "user.name", "Morpheus Test"]);
+        std::fs::write(repo.join("a.rs"), "pub fn a() -> i32 { 0 }\n").unwrap();
+        std::fs::write(repo.join("b.rs"), "pub fn b() -> i32 { 0 }\n").unwrap();
+        std::fs::write(repo.join("shared.rs"), "pub fn shared() -> i32 { 0 }\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+        repo
+    }
+
+    fn git_worktree_count(repo: &std::path::Path) -> usize {
+        git_in(repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count()
+    }
+
+    fn git_branch_list(repo: &std::path::Path) -> Vec<String> {
+        git_in(repo, &["branch", "--format=%(refname:short)"])
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_runner_parallel_worktrees_disjoint_integrate_and_journal_wave_wall_ms() {
+        use morpheus_runtime::plan::{PlanStep, WorktreeWaveStatus};
+
+        let repo = init_real_git_workspace("wt-disjoint");
+        let state_dir = temp_dir("wt-disjoint-state");
+        let sync_dir = temp_dir("wt-disjoint-sync");
+        let head_before = git_in(&repo, &["rev-parse", "HEAD"]);
+        let index_before = std::fs::read(repo.join(".git/index")).unwrap();
+        let branches_before = git_branch_list(&repo);
+
+        let script = sync_dir.join("fake-disjoint.sh");
+        let w1_flag = sync_dir.join("w1.started");
+        let w2_flag = sync_dir.join("w2.started");
+        let w1_cwd = sync_dir.join("w1.cwd");
+        let w2_cwd = sync_dir.join("w2.cwd");
+        write_exec_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   *\"EDIT_A\"*)\n\
+                     pwd > '{w1_cwd}'\n\
+                     : > '{w1_flag}'\n\
+                     i=0; while [ ! -f '{w2_flag}' ] && [ $i -lt 80 ]; do sleep 0.02; i=$((i+1)); done\n\
+                     printf 'pub fn a() -> i32 {{ 11 }}\\n' > a.rs\n\
+                     printf '%s' '{{\"status\":\"ok\",\"output\":\"edited a.rs\"}}'\n\
+                     ;;\n\
+                   *\"EDIT_B\"*)\n\
+                     pwd > '{w2_cwd}'\n\
+                     : > '{w2_flag}'\n\
+                     i=0; while [ ! -f '{w1_flag}' ] && [ $i -lt 80 ]; do sleep 0.02; i=$((i+1)); done\n\
+                     printf 'pub fn b() -> i32 {{ 22 }}\\n' > b.rs\n\
+                     printf '%s' '{{\"status\":\"ok\",\"output\":\"edited b.rs\"}}'\n\
+                     ;;\n\
+                   *) printf '%s' '{{\"status\":\"failed\",\"output\":\"unexpected\"}}' ;;\n\
+                 esac\n",
+                w1_cwd = w1_cwd.display(),
+                w2_cwd = w2_cwd.display(),
+                w1_flag = w1_flag.display(),
+                w2_flag = w2_flag.display(),
+            ),
+        );
+
+        let plan = TeamPlan {
+            goal: "parallel disjoint edits".into(),
+            steps: vec![
+                PlanStep {
+                    id: "w1".into(),
+                    role: "implementer".into(),
+                    task: "EDIT_A".into(),
+                    timeout_ms: None,
+                    depends_on: Vec::new(),
+                    read_only: false,
+                    repair: true,
+                    repairs: None,
+                },
+                PlanStep {
+                    id: "w2".into(),
+                    role: "implementer".into(),
+                    task: "EDIT_B".into(),
+                    timeout_ms: None,
+                    depends_on: Vec::new(),
+                    read_only: false,
+                    repair: true,
+                    repairs: None,
+                },
+            ],
+            max_rounds: 1,
+            max_parallel: 2,
+            isolated_worktrees: true,
+        };
+
+        let mut runner = SubprocessPlanRunner {
+            workspace: repo.clone(),
+            config: plan_test_config(Some(script)),
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: plan.steps.len(),
+            state_dir: Some(state_dir.clone()),
+            journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
+        };
+        let run_id = runner.begin_run(&plan, "disjoint").unwrap().unwrap();
+        let outcome = execute_plan(&plan, &mut runner, 5_000);
+        runner.finish_run(&outcome, false).unwrap();
+
+        assert_eq!(plan_status(&outcome), "unverified", "{outcome:?}");
+        assert!(outcome.stopped.is_none(), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.rs")).unwrap(),
+            "pub fn a() -> i32 { 11 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("b.rs")).unwrap(),
+            "pub fn b() -> i32 { 22 }\n"
+        );
+        let c1 = std::fs::read_to_string(&w1_cwd).unwrap().trim().to_string();
+        let c2 = std::fs::read_to_string(&w2_cwd).unwrap().trim().to_string();
+        assert_ne!(c1, c2);
+        assert!(!std::path::Path::new(&c1).exists());
+        assert!(!std::path::Path::new(&c2).exists());
+        assert_eq!(git_worktree_count(&repo), 1, "0 leaked git worktrees");
+        assert_eq!(git_branch_list(&repo), branches_before, "0 orphan branches");
+        assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index_before);
+
+        let persisted = PlanJournal::read(&state_dir, &run_id).unwrap();
+        assert_eq!(persisted.worktree_waves.len(), 1);
+        let rec = &persisted.worktree_waves[0];
+        assert!(rec.parallel);
+        assert_eq!(rec.status, WorktreeWaveStatus::Integrated);
+        assert_eq!(
+            rec.integrated_steps,
+            vec!["w1".to_string(), "w2".to_string()]
+        );
+        assert!(rec.setup_wall_ms.is_some());
+        assert!(rec.integrate_wall_ms.is_some());
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let _ = std::fs::remove_dir_all(&sync_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_runner_parallel_worktrees_conflict_rolls_back_with_zero_leaked_git_worktrees() {
+        use morpheus_runtime::plan::{PlanStep, WorktreeWaveStatus};
+
+        let repo = init_real_git_workspace("wt-conflict");
+        let state_dir = temp_dir("wt-conflict-state");
+        let sync_dir = temp_dir("wt-conflict-sync");
+        let head_before = git_in(&repo, &["rev-parse", "HEAD"]);
+        let index_before = std::fs::read(repo.join(".git/index")).unwrap();
+        let branches_before = git_branch_list(&repo);
+
+        let script = sync_dir.join("fake-conflict.sh");
+        write_exec_script(
+            &script,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"CONFLICT_1\"*)\n\
+                 printf 'pub fn shared() -> i32 { 1 }\\n' > shared.rs\n\
+                 printf '// extra\\n' > w1_extra.rs\n\
+                 printf '%s' '{\"status\":\"ok\",\"output\":\"w1 edited shared.rs\"}'\n\
+                 ;;\n\
+               *\"CONFLICT_2\"*)\n\
+                 printf 'pub fn shared() -> i32 { 2 }\\n' > shared.rs\n\
+                 printf '%s' '{\"status\":\"ok\",\"output\":\"w2 edited shared.rs\"}'\n\
+                 ;;\n\
+               *) printf '%s' '{\"status\":\"failed\",\"output\":\"unexpected\"}' ;;\n\
+             esac\n",
+        );
+
+        let plan = TeamPlan {
+            goal: "conflicting parallel edits".into(),
+            steps: vec![
+                PlanStep {
+                    id: "w1".into(),
+                    role: "implementer".into(),
+                    task: "CONFLICT_1".into(),
+                    timeout_ms: None,
+                    depends_on: Vec::new(),
+                    read_only: false,
+                    repair: true,
+                    repairs: None,
+                },
+                PlanStep {
+                    id: "w2".into(),
+                    role: "implementer".into(),
+                    task: "CONFLICT_2".into(),
+                    timeout_ms: None,
+                    depends_on: Vec::new(),
+                    read_only: false,
+                    repair: true,
+                    repairs: None,
+                },
+            ],
+            max_rounds: 1,
+            max_parallel: 2,
+            isolated_worktrees: true,
+        };
+
+        let mut runner = SubprocessPlanRunner {
+            workspace: repo.clone(),
+            config: plan_test_config(Some(script)),
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: plan.steps.len(),
+            state_dir: Some(state_dir.clone()),
+            journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
+        };
+        let run_id = runner.begin_run(&plan, "conflict").unwrap().unwrap();
+        let outcome = execute_plan(&plan, &mut runner, 5_000);
+        runner.finish_run(&outcome, false).unwrap();
+
+        assert_eq!(plan_status(&outcome), "blocked", "{outcome:?}");
+        assert!(
+            outcome
+                .stopped
+                .as_deref()
+                .unwrap_or("")
+                .contains("worktree integration conflict in step w2"),
+            "{outcome:?}"
+        );
+        // Atomic rollback: zero half-applied edits, HEAD & index untouched, zero leaked git worktrees.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("shared.rs")).unwrap(),
+            "pub fn shared() -> i32 { 0 }\n"
+        );
+        assert!(!repo.join("w1_extra.rs").exists());
+        assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index_before);
+        assert_eq!(git_worktree_count(&repo), 1, "0 leaked git worktrees");
+        assert_eq!(git_branch_list(&repo), branches_before, "0 orphan branches");
+
+        let persisted = PlanJournal::read(&state_dir, &run_id).unwrap();
+        assert!(persisted.completed_steps.is_empty());
+        assert_eq!(persisted.worktree_waves.len(), 1);
+        assert_eq!(
+            persisted.worktree_waves[0].status,
+            WorktreeWaveStatus::ConflictRolledBack
+        );
+        assert_eq!(
+            persisted.worktree_waves[0].conflict_step.as_deref(),
+            Some("w2")
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let _ = std::fs::remove_dir_all(&sync_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_runner_parallel_worktrees_mid_wave_failure_rolls_back_cleanly() {
+        use morpheus_runtime::plan::{PlanStep, WorktreeWaveStatus};
+
+        let repo = init_real_git_workspace("wt-fail");
+        let state_dir = temp_dir("wt-fail-state");
+        let sync_dir = temp_dir("wt-fail-sync");
+        let head_before = git_in(&repo, &["rev-parse", "HEAD"]);
+        let index_before = std::fs::read(repo.join(".git/index")).unwrap();
+        let branches_before = git_branch_list(&repo);
+
+        let script = sync_dir.join("fake-fail.sh");
+        write_exec_script(
+            &script,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"OK_STEP\"*)\n\
+                 printf 'pub fn a() -> i32 { 99 }\\n' > a.rs\n\
+                 printf '%s' '{\"status\":\"ok\",\"output\":\"w1 ok\"}'\n\
+                 ;;\n\
+               *\"FAIL_STEP\"*)\n\
+                 printf 'partial\\n' > b.rs\n\
+                 printf '%s' '{\"status\":\"failed\",\"output\":\"w2 exploded\",\"is_error\":true}'\n\
+                 exit 1\n\
+                 ;;\n\
+               *) printf '%s' '{\"status\":\"failed\",\"output\":\"unexpected\"}' ;;\n\
+             esac\n",
+        );
+
+        let plan = TeamPlan {
+            goal: "mid-wave failure".into(),
+            steps: vec![
+                PlanStep {
+                    id: "w1".into(),
+                    role: "implementer".into(),
+                    task: "OK_STEP".into(),
+                    timeout_ms: None,
+                    depends_on: Vec::new(),
+                    read_only: false,
+                    repair: true,
+                    repairs: None,
+                },
+                PlanStep {
+                    id: "w2".into(),
+                    role: "implementer".into(),
+                    task: "FAIL_STEP".into(),
+                    timeout_ms: None,
+                    depends_on: Vec::new(),
+                    read_only: false,
+                    repair: true,
+                    repairs: None,
+                },
+            ],
+            max_rounds: 1,
+            max_parallel: 2,
+            isolated_worktrees: true,
+        };
+
+        let mut runner = SubprocessPlanRunner {
+            workspace: repo.clone(),
+            config: plan_test_config(Some(script)),
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: plan.steps.len(),
+            state_dir: Some(state_dir.clone()),
+            journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
+        };
+        let run_id = runner.begin_run(&plan, "fail").unwrap().unwrap();
+        let outcome = execute_plan(&plan, &mut runner, 5_000);
+        runner.finish_run(&outcome, false).unwrap();
+
+        assert_eq!(plan_status(&outcome), "failed", "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.rs")).unwrap(),
+            "pub fn a() -> i32 { 0 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("b.rs")).unwrap(),
+            "pub fn b() -> i32 { 0 }\n"
+        );
+        assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index_before);
+        assert_eq!(git_worktree_count(&repo), 1, "0 leaked git worktrees");
+        assert_eq!(git_branch_list(&repo), branches_before, "0 orphan branches");
+
+        let persisted = PlanJournal::read(&state_dir, &run_id).unwrap();
+        assert!(persisted.completed_steps.is_empty());
+        assert_eq!(persisted.worktree_waves.len(), 1);
+        assert_eq!(
+            persisted.worktree_waves[0].status,
+            WorktreeWaveStatus::FailedRolledBack
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let _ = std::fs::remove_dir_all(&sync_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_runner_worktree_fallback_for_non_git_unborn_and_in_progress_merge() {
+        use morpheus_runtime::plan::{PlanStep, WorktreeWaveStatus};
+
+        // 1. Non-git workspace falls back cleanly to sequential and records reason in journal.
+        let non_git = temp_dir("wt-non-git");
+        let state_dir = temp_dir("wt-non-git-state");
+        let script = state_dir.join("fake-seq.sh");
+        write_exec_script(
+            &script,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"STEP_1\"*) printf 'one\\n' > one.txt; printf '%s' '{\"status\":\"ok\",\"output\":\"ok1\"}' ;;\n\
+               *\"STEP_2\"*) printf 'two\\n' > two.txt; printf '%s' '{\"status\":\"ok\",\"output\":\"ok2\"}' ;;\n\
+               *) printf '%s' '{\"status\":\"failed\",\"output\":\"unexpected\"}' ;;\n\
+             esac\n",
+        );
+        let plan = TeamPlan {
+            goal: "non-git graceful fallback".into(),
+            steps: vec![
+                PlanStep {
+                    id: "w1".into(),
+                    role: "implementer".into(),
+                    task: "STEP_1".into(),
+                    timeout_ms: None,
+                    depends_on: Vec::new(),
+                    read_only: false,
+                    repair: true,
+                    repairs: None,
+                },
+                PlanStep {
+                    id: "w2".into(),
+                    role: "implementer".into(),
+                    task: "STEP_2".into(),
+                    timeout_ms: None,
+                    depends_on: Vec::new(),
+                    read_only: false,
+                    repair: true,
+                    repairs: None,
+                },
+            ],
+            max_rounds: 1,
+            max_parallel: 2,
+            isolated_worktrees: true,
+        };
+        let mut runner = SubprocessPlanRunner {
+            workspace: non_git.clone(),
+            config: plan_test_config(Some(script)),
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dispatched: Arc::new(AtomicUsize::new(0)),
+            total_steps: plan.steps.len(),
+            state_dir: Some(state_dir.clone()),
+            journal: None,
+            worktree_wave: Arc::new(Mutex::new(None)),
+        };
+        assert!(!runner.supports_worktree_isolation());
+        let reason = runner
+            .worktree_isolation_unavailable_reason()
+            .expect("non-git must report reason");
+        assert!(reason.contains("not a git repository"), "{reason}");
+
+        let run_id = runner.begin_run(&plan, "fallback").unwrap().unwrap();
+        let outcome = execute_plan(&plan, &mut runner, 5_000);
+        runner.finish_run(&outcome, false).unwrap();
+        assert_eq!(plan_status(&outcome), "unverified", "{outcome:?}");
+        assert!(non_git.join("one.txt").exists());
+        assert!(non_git.join("two.txt").exists());
+        let persisted = PlanJournal::read(&state_dir, &run_id).unwrap();
+        assert_eq!(persisted.worktree_waves.len(), 1);
+        assert!(!persisted.worktree_waves[0].parallel);
+        assert_eq!(
+            persisted.worktree_waves[0].status,
+            WorktreeWaveStatus::SequentialFallback
+        );
+        assert!(persisted.worktree_waves[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("not a git repository"));
+
+        // 2. Unborn git repository (no HEAD commit) reports explicit fallback reason.
+        let unborn = temp_dir("wt-unborn");
+        git_in(&unborn, &["init", "-q"]);
+        let unborn_reason = check_worktree_isolation_unavailable(&unborn)
+            .expect("unborn git repo must report reason");
+        assert!(unborn_reason.contains("no HEAD commit"), "{unborn_reason}");
+
+        // 3. Git repository with in-progress MERGE_HEAD reports explicit fallback reason.
+        let merging = init_real_git_workspace("wt-merging");
+        assert!(check_worktree_isolation_unavailable(&merging).is_none());
+        std::fs::write(merging.join(".git/MERGE_HEAD"), "deadbeef\n").unwrap();
+        let merge_reason = check_worktree_isolation_unavailable(&merging)
+            .expect("in-progress merge must report reason");
+        assert!(merge_reason.contains("MERGE_HEAD"), "{merge_reason}");
+
+        let _ = std::fs::remove_dir_all(&non_git);
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let _ = std::fs::remove_dir_all(&unborn);
+        let _ = std::fs::remove_dir_all(&merging);
     }
 }

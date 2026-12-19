@@ -1971,6 +1971,12 @@ fn parse_openai_stream_events_until<R: BufRead>(
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return Ok(true);
         };
+        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+            return Err(RuntimeError::Provider(format!(
+                "streaming error: {}",
+                truncate(&error.to_string(), 600)
+            )));
+        }
         if let Some(usage) = value.get("usage") {
             input_tokens = usage
                 .get("prompt_tokens")
@@ -2261,6 +2267,12 @@ fn parse_anthropic_stream_events_until<R: BufRead>(
 }
 
 fn parse_openai_response(value: &Value) -> Result<ProviderResponse> {
+    if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+        return Err(RuntimeError::Provider(format!(
+            "provider error: {}",
+            truncate(&error.to_string(), 600)
+        )));
+    }
     let choice = value
         .get("choices")
         .and_then(Value::as_array)
@@ -2529,6 +2541,12 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
 }
 
 fn parse_anthropic_response(value: &Value) -> Result<ProviderResponse> {
+    if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+        return Err(RuntimeError::Provider(format!(
+            "provider error: {}",
+            truncate(&error.to_string(), 600)
+        )));
+    }
     let content = value
         .get("content")
         .and_then(Value::as_array)
@@ -4199,5 +4217,76 @@ mod tests {
             Some(v) => std::env::set_var("UNSLOTH_HOST", v),
             None => std::env::remove_var("UNSLOTH_HOST"),
         }
+    }
+
+    #[test]
+    fn provider_errors_preserve_http_status_and_sse_error_for_failover_detection() {
+        use crate::failover::{detect_failover_trigger, extract_http_status, FailoverReason};
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        fn spawn_one_shot_server(resp: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(&resp);
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}/v1"), handle)
+        }
+
+        // 1) HTTP 429 with rate limit body
+        let body_429 = r#"{"error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}"#;
+        let resp_429 = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_429.len(),
+            body_429
+        )
+        .into_bytes();
+        let (base_url, handle) = spawn_one_shot_server(resp_429);
+        let provider = local_http_provider(base_url).with_retry_policy(0, Duration::ZERO);
+        let err = provider.complete(&request()).unwrap_err();
+        let _ = handle.join();
+        let err_text = err.to_string();
+        assert_eq!(extract_http_status(&err_text), Some(429));
+        assert_eq!(
+            detect_failover_trigger(&err_text, None),
+            Some(FailoverReason::RateLimit429)
+        );
+
+        // 2) HTTP 529 overloaded body
+        let body_529 = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+        let resp_529 = format!(
+            "HTTP/1.1 529 Overloaded\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_529.len(),
+            body_529
+        )
+        .into_bytes();
+        let (base_url, handle) = spawn_one_shot_server(resp_529);
+        let provider = local_http_provider(base_url).with_retry_policy(0, Duration::ZERO);
+        let err = provider.complete(&request()).unwrap_err();
+        let _ = handle.join();
+        let err_text = err.to_string();
+        assert_eq!(extract_http_status(&err_text), Some(529));
+        assert_eq!(
+            detect_failover_trigger(&err_text, None),
+            Some(FailoverReason::Overloaded529)
+        );
+
+        // 3) Inline OpenAI SSE error event on HTTP 200 stream
+        let sse = concat!(
+            "data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"You exceeded your current quota\"}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let err = parse_openai_stream(std::io::Cursor::new(sse.as_bytes()), &mut |_| {})
+            .unwrap_err();
+        assert_eq!(
+            detect_failover_trigger(&err.to_string(), None),
+            Some(FailoverReason::QuotaExceeded)
+        );
     }
 }

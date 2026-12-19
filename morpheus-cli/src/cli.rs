@@ -48,8 +48,46 @@ pub struct Cli {
     #[arg(long, global = true, conflicts_with = "permission")]
     pub yolo: bool,
 
+    /// OS-level bash sandbox posture for the built-in loop (`off`, `auto`, or `strict`).
+    #[arg(long, global = true, value_name = "off|auto|strict")]
+    pub sandbox: Option<SandboxArg>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SandboxArg {
+    /// Disable OS-level bash sandboxing.
+    Off,
+    /// Sandbox `bash` when an OS backend (`bwrap` / `sandbox-exec`) is available.
+    Auto,
+    /// Require an OS sandbox backend; fail closed if unavailable.
+    Strict,
+}
+
+impl From<SandboxArg> for morpheus_runtime::SandboxMode {
+    fn from(value: SandboxArg) -> Self {
+        match value {
+            SandboxArg::Off => Self::Off,
+            SandboxArg::Auto => Self::Auto,
+            SandboxArg::Strict => Self::Strict,
+        }
+    }
+}
+
+/// Resolve the active process-level `--sandbox` flag (falling back to
+/// `MORPHEUS_SANDBOX` when the flag was omitted).
+pub fn effective_sandbox_mode() -> morpheus_runtime::SandboxMode {
+    if let Ok(cli) = Cli::try_parse() {
+        if let Some(arg) = cli.sandbox {
+            return arg.into();
+        }
+    }
+    std::env::var("MORPHEUS_SANDBOX")
+        .ok()
+        .and_then(|raw| raw.parse::<morpheus_runtime::SandboxMode>().ok())
+        .unwrap_or(morpheus_runtime::SandboxMode::Off)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -122,12 +160,18 @@ pub enum Command {
 
     /// Inspect and resume durable orchestrator plan runs.
     Plan {
+        /// Execute concurrent writer waves in isolated git worktrees (Stage 2).
+        #[arg(long = "parallel-writers", global = true)]
+        parallel_writers: bool,
         #[command(subcommand)]
         action: Option<PlanCmd>,
     },
 
     /// List, inspect, and resume durable runs (`--json` for agents).
     Runs {
+        /// Execute concurrent writer waves in isolated git worktrees (Stage 2).
+        #[arg(long = "parallel-writers", global = true)]
+        parallel_writers: bool,
         #[command(subcommand)]
         action: Option<RunsCmd>,
     },
@@ -204,6 +248,9 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<PluginsCmd>,
     },
+
+    /// List discovered lifecycle hooks across workspace and user configs (`--json` for agents).
+    Hooks,
 
     /// Durable cross-project intent stash queue (`--json` for scripts and agents).
     Stash {

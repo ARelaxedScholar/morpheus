@@ -9492,3 +9492,185 @@ fn bench_json_markdown_and_terminal_measure_real_metrics_deterministically() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hooks_cli_lists_workspace_hooks_and_respects_trust_gate() {
+    let dir = temp_dir("hooks-cli");
+    let fake_home = dir.join("fake-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(dir.join(".agents")).unwrap();
+    std::fs::write(
+        dir.join(".agents").join("hooks.json"),
+        r#"{
+            "PreToolUse": [
+                {"name": "guard-bash", "matcher": "^bash$", "command": "echo", "args": ["ok"]}
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    // Before trusting the workspace, repo hooks are skipped and surfaced transparently.
+    let untrusted = base(&dir)
+        .env("HOME", &fake_home)
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .args(["hooks", "--json"])
+        .output()
+        .expect("spawn morpheus hooks --json (untrusted)");
+    assert!(
+        untrusted.status.success(),
+        "hooks --json failed:\n{}",
+        String::from_utf8_lossy(&untrusted.stderr)
+    );
+    let val_untrusted = json_of(&untrusted);
+    assert_eq!(val_untrusted["version"], "morpheus-hooks/v1");
+    assert_eq!(val_untrusted["status"], "ok");
+    assert_eq!(val_untrusted["workspace_trusted"], false);
+    assert_eq!(val_untrusted["count"], 0);
+    let skipped = val_untrusted["skipped_workspace_sources"]
+        .as_array()
+        .expect("skipped_workspace_sources array");
+    assert!(
+        skipped
+            .iter()
+            .any(|p| p.as_str().is_some_and(|s| s.ends_with(".agents/hooks.json"))),
+        "expected .agents/hooks.json in skipped_workspace_sources: {val_untrusted:#}"
+    );
+
+    // Trust workspace, then verify `morpheus hooks --json` and human output report the hook.
+    let trust = base(&dir)
+        .env("HOME", &fake_home)
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .arg("trust")
+        .output()
+        .expect("spawn morpheus trust");
+    assert!(trust.status.success());
+
+    let trusted = base(&dir)
+        .env("HOME", &fake_home)
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .args(["hooks", "--json"])
+        .output()
+        .expect("spawn morpheus hooks --json (trusted)");
+    assert!(trusted.status.success());
+    let val_trusted = json_of(&trusted);
+    assert_eq!(val_trusted["workspace_trusted"], true);
+    assert_eq!(val_trusted["count"], 1, "{val_trusted:#}");
+    let hooks = val_trusted["hooks"].as_array().expect("hooks array");
+    assert_eq!(hooks[0]["event"], "PreToolUse");
+    assert_eq!(hooks[0]["matcher"], "^bash$");
+    assert_eq!(hooks[0]["command"], "echo");
+    assert_eq!(hooks[0]["workspace_trusted"], true);
+
+    let human = base(&dir)
+        .env("HOME", &fake_home)
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .arg("hooks")
+        .output()
+        .expect("spawn morpheus hooks");
+    assert!(human.status.success());
+    let text = stdout(&human);
+    assert!(text.contains("workspace trust: trusted"), "{text}");
+    assert!(text.contains("PreToolUse"), "{text}");
+    assert!(text.contains("guard-bash"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sandbox_and_parallel_writers_cli_flags_parse_and_wire() {
+    let dir = temp_dir("sandbox-and-parallel-flags");
+    let init = base(&dir).arg("init").output().expect("init");
+    assert!(init.status.success());
+
+    // `--sandbox auto` after `run` subcommand.
+    let auto_out = base(&dir)
+        .args([
+            "run",
+            "--sandbox",
+            "auto",
+            "--dry-run",
+            "--json",
+            "--harness",
+            "morpheus",
+            "hello sandbox",
+        ])
+        .output()
+        .expect("spawn morpheus run --sandbox auto --dry-run");
+    assert!(
+        auto_out.status.success(),
+        "run --sandbox auto failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&auto_out),
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let auto_val = json_of(&auto_out);
+    assert_eq!(auto_val["status"], "preview", "{auto_val:#}");
+    assert_eq!(auto_val["sandbox"]["mode"], "auto", "{auto_val:#}");
+    assert!(
+        matches!(
+            auto_val["sandbox"]["backend"].as_str(),
+            Some("bwrap" | "sandbox-exec" | "unsupported")
+        ),
+        "unexpected sandbox backend: {auto_val:#}"
+    );
+
+    // Top-level `--sandbox strict` before `run` subcommand.
+    let strict_out = base(&dir)
+        .args([
+            "--sandbox",
+            "strict",
+            "run",
+            "--dry-run",
+            "--json",
+            "--harness",
+            "morpheus",
+            "hello strict sandbox",
+        ])
+        .output()
+        .expect("spawn morpheus --sandbox strict run --dry-run");
+    assert!(strict_out.status.success());
+    let strict_val = json_of(&strict_out);
+    assert_eq!(strict_val["sandbox"]["mode"], "strict", "{strict_val:#}");
+    assert_eq!(strict_val["sandbox"]["applies_to_harness"], true, "{strict_val:#}");
+
+    // Default harness (non-builtin or builtin) also reports `sandbox` cleanly in dry-run JSON.
+    let default_out = base(&dir)
+        .args(["run", "--sandbox", "auto", "--dry-run", "--json", "hello"])
+        .output()
+        .expect("spawn morpheus run --sandbox auto --dry-run (default harness)");
+    assert!(
+        default_out.status.success(),
+        "default harness run --sandbox auto failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&default_out),
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+    let default_val = json_of(&default_out);
+    assert_eq!(default_val["status"], "preview", "{default_val:#}");
+    assert_eq!(default_val["sandbox"]["mode"], "auto", "{default_val:#}");
+    assert!(
+        default_val["sandbox"]["applies_to_harness"].is_boolean(),
+        "sandbox.applies_to_harness must be boolean: {default_val:#}"
+    );
+
+    // `--parallel-writers` accepted both before and after `plan` / `runs` subcommands.
+    for args in [
+        &["plan", "--parallel-writers", "list", "--json"][..],
+        &["plan", "list", "--parallel-writers", "--json"][..],
+        &["runs", "--parallel-writers", "list", "--json"][..],
+        &["runs", "list", "--parallel-writers", "--json"][..],
+    ] {
+        let out = base(&dir)
+            .args(args)
+            .output()
+            .expect("spawn parallel-writers flag check");
+        assert!(
+            out.status.success(),
+            "args {args:?} failed:\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val = json_of(&out);
+        assert_eq!(val["status"], "ok", "args {args:?} -> {val:#}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

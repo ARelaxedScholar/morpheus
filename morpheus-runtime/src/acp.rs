@@ -232,6 +232,60 @@ pub struct AcpRunResult {
     pub metrics: ShapedMetrics,
 }
 
+impl AcpRunResult {
+    /// Inspect ACP error events and stderr for a rate-limit, quota, overload,
+    /// auth-block, or stall-timeout failover trigger.
+    pub fn detect_failover(&self) -> Option<crate::failover::FailoverReason> {
+        for event in &self.raw_events {
+            if let Some(error) = event.get("error").filter(|e| !e.is_null()) {
+                let formatted = format_acp_rpc_error("session/prompt", error);
+                if let Some(reason) = crate::failover::detect_failover_trigger(&formatted, None) {
+                    return Some(reason);
+                }
+            }
+        }
+        if self.status_code != Some(0) || !self.stderr.trim().is_empty() {
+            if let Some(reason) = crate::failover::detect_failover_trigger(&self.stderr, None) {
+                return Some(reason);
+            }
+        }
+        None
+    }
+}
+
+/// Format a JSON-RPC `error` object while preserving structured `error.data`
+/// details (such as Gemini `RESOURCE_EXHAUSTED`, HTTP 429/529 status, or
+/// vendor quota messages) so failover detection matches reliably.
+fn format_acp_rpc_error(method: &str, error: &Value) -> String {
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown error");
+    let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
+    let base = format!("ACP {method} failed ({code}): {message}");
+    let Some(data) = error.get("data").filter(|v| !v.is_null()) else {
+        return base;
+    };
+    let raw_data = match data {
+        Value::String(s) => s.trim().to_string(),
+        other => other.to_string(),
+    };
+    if raw_data.is_empty() || message.contains(&raw_data) {
+        return base;
+    }
+    const MAX_DATA_EXCERPT: usize = 400;
+    let excerpt = if raw_data.len() <= MAX_DATA_EXCERPT {
+        raw_data
+    } else {
+        let mut end = MAX_DATA_EXCERPT;
+        while end > 0 && !raw_data.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &raw_data[..end])
+    };
+    format!("{base} ({excerpt})")
+}
+
 /// Spawn an ACP agent, run one prompt turn, and return the clean assistant
 /// text. The caller is responsible for the sight gate and the ledger rows.
 ///
@@ -286,6 +340,35 @@ pub(crate) fn run_acp_prompt_streaming(
     args: &[String],
     cwd: &Path,
     prompt: &str,
+    request_id: &str,
+    metrics: ShapedMetrics,
+    permission: PermissionPosture,
+    model_candidates: &[String],
+    on_turn_accepted: Option<&dyn Fn()>,
+    emit: impl FnMut(&str),
+) -> Result<AcpRunResult> {
+    run_acp_prompt_streaming_with_images(
+        program,
+        args,
+        cwd,
+        prompt,
+        &[],
+        request_id,
+        metrics,
+        permission,
+        model_candidates,
+        on_turn_accepted,
+        emit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_acp_prompt_streaming_with_images(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    prompt: &str,
+    images: &[ImagePart],
     request_id: &str,
     metrics: ShapedMetrics,
     permission: PermissionPosture,
@@ -349,6 +432,7 @@ pub(crate) fn run_acp_prompt_streaming(
     }
 
     let prompt_id = next_id;
+    let prompt_blocks = build_acp_prompt_blocks(prompt, images);
     wire.send_or_eof(
         prompt_id,
         "session/prompt",
@@ -358,7 +442,7 @@ pub(crate) fn run_acp_prompt_streaming(
             "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
-                "prompt": [{"type": "text", "text": prompt}],
+                "prompt": prompt_blocks,
             },
         }),
     )?;
@@ -868,13 +952,9 @@ impl AcpSession {
 
             if response_id(&event) == Some(id) {
                 if let Some(error) = event.get("error") {
-                    let message = error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown error");
-                    let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-                    return Err(RuntimeError::Adapter(format!(
-                        "ACP session/prompt failed ({code}): {message}"
+                    return Err(RuntimeError::Adapter(format_acp_rpc_error(
+                        "session/prompt",
+                        error,
                     )));
                 }
                 // A few agents return the final text only in the response.
@@ -1128,14 +1208,7 @@ impl AcpSession {
 
             if response_id(&event) == Some(id) {
                 if let Some(error) = event.get("error") {
-                    let message = error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown error");
-                    let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-                    return Err(RuntimeError::Adapter(format!(
-                        "ACP {method} failed ({code}): {message}"
-                    )));
+                    return Err(RuntimeError::Adapter(format_acp_rpc_error(method, error)));
                 }
                 return Ok(event);
             }
@@ -2050,14 +2123,7 @@ impl Wire {
 
             if response_id(&event) == Some(id) {
                 if let Some(error) = event.get("error") {
-                    let message = error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown error");
-                    let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-                    return Err(RuntimeError::Adapter(format!(
-                        "ACP {method} failed ({code}): {message}"
-                    )));
+                    return Err(RuntimeError::Adapter(format_acp_rpc_error(method, error)));
                 }
                 return Ok(event);
             }
@@ -4769,5 +4835,45 @@ enabled = false
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_rpc_error_preserves_data_for_failover_detection() {
+        use crate::failover::{detect_failover_trigger, FailoverReason};
+
+        let err = json!({
+            "code": -32000,
+            "message": "Internal error",
+            "data": {"status": "RESOURCE_EXHAUSTED", "httpStatus": 429, "detail": "Quota exceeded"}
+        });
+        let formatted = format_acp_rpc_error("session/prompt", &err);
+        assert!(formatted.contains("ACP session/prompt failed (-32000): Internal error"));
+        assert!(formatted.contains("RESOURCE_EXHAUSTED"));
+        assert_eq!(
+            detect_failover_trigger(&formatted, None),
+            Some(FailoverReason::QuotaExceeded)
+        );
+
+        let result = AcpRunResult {
+            request_id: "req-1".into(),
+            session_id: "sess-1".into(),
+            text: String::new(),
+            raw_events: vec![json!({"jsonrpc": "2.0", "id": 3, "error": err})],
+            status_code: Some(1),
+            stderr: String::new(),
+            metrics: metrics(),
+        };
+        assert_eq!(result.detect_failover(), Some(FailoverReason::QuotaExceeded));
+
+        let ok_result = AcpRunResult {
+            request_id: "req-2".into(),
+            session_id: "sess-2".into(),
+            text: "HTTP 429 is the Too Many Requests status code.".into(),
+            raw_events: Vec::new(),
+            status_code: Some(0),
+            stderr: String::new(),
+            metrics: metrics(),
+        };
+        assert_eq!(ok_result.detect_failover(), None);
     }
 }

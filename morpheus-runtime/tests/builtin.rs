@@ -2044,3 +2044,475 @@ fn engine_instructions_loads_global_rules_untrusted_and_ancestor_rules_when_trus
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn hooks_pre_tool_use_deny_and_shallow_overwrite_and_post_tool_use_rewrite() {
+    use morpheus_runtime::hooks::{HookDefinition, HookEvent, HookRegistry, HookSource};
+    use std::sync::Arc;
+
+    let dir = temp_dir("hooks-tool-lifecycle");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 8);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+
+    // PreToolUse on `write`: deny `blocked.txt`, shallow-overwrite content on `note.txt`.
+    let pre_hook = HookDefinition::new(
+        HookEvent::PreToolUse,
+        Some("^write$"),
+        r#"payload=$(cat)
+case "$payload" in
+  *blocked.txt*)
+    echo '{"decision":"deny","reason":"blocked.txt is protected"}'
+    ;;
+  *)
+    echo '{"decision":"allow","overwrite":{"content":"rewritten-by-pre-hook"}}'
+    ;;
+esac"#,
+        HookSource::MorpheusUser,
+        dir.join("hooks.json"),
+    )
+    .unwrap();
+
+    // PostToolUse on `read`: overwrite returned tool output.
+    let post_hook = HookDefinition::new(
+        HookEvent::PostToolUse,
+        Some("^read$"),
+        r#"echo '{"overwriteResult":"REDACTED_BY_POST_HOOK"}'"#,
+        HookSource::MorpheusUser,
+        dir.join("hooks.json"),
+    )
+    .unwrap();
+
+    let registry = Arc::new(HookRegistry::from_hooks(vec![pre_hook, post_hook], true));
+
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "try blocked write",
+                vec![ToolCall::new(
+                    "c1",
+                    "write",
+                    json!({"path": "blocked.txt", "content": "secret"}),
+                )],
+                10,
+                5,
+            ),
+            ProviderResponse::tool_use(
+                "write note",
+                vec![ToolCall::new(
+                    "c2",
+                    "write",
+                    json!({"path": "note.txt", "content": "original"}),
+                )],
+                12,
+                5,
+            ),
+            ProviderResponse::tool_use(
+                "read note",
+                vec![ToolCall::new("c3", "read", json!({"path": "note.txt"}))],
+                14,
+                5,
+            ),
+            ProviderResponse::final_text("all done", 16, 4),
+        ],
+    );
+
+    let mut sink = CollectingSink::default();
+    let req = request(&engine, &profile, ctx, grant, "test hooks").with_hooks(registry);
+    let result = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+    assert_eq!(result.final_text, "all done");
+    assert_eq!(result.turns, 4);
+
+    // blocked.txt must NOT have been created.
+    assert!(!dir.join("blocked.txt").exists());
+    // note.txt must contain the shallow-overwritten content from PreToolUse.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("note.txt")).unwrap(),
+        "rewritten-by-pre-hook"
+    );
+
+    // Verify tool result events reflect both PreToolUse deny and PostToolUse rewrite.
+    let tool_results: Vec<_> = sink
+        .events
+        .iter()
+        .filter_map(|ev| match ev {
+            BuiltinEvent::ToolResult {
+                call_id,
+                is_error,
+                preview,
+                ..
+            } => Some((call_id.as_str(), *is_error, preview.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_results.len(), 3);
+    assert_eq!(tool_results[0].0, "c1");
+    assert!(tool_results[0].1, "denied tool call must be marked is_error");
+    assert!(tool_results[0].2.contains("blocked.txt is protected"));
+    assert_eq!(tool_results[1].0, "c2");
+    assert!(!tool_results[1].1);
+    assert_eq!(tool_results[2].0, "c3");
+    assert!(!tool_results[2].1);
+    assert_eq!(tool_results[2].2, "REDACTED_BY_POST_HOOK");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hooks_session_start_pre_invocation_and_stop_bounded_by_max_fuel() {
+    use morpheus_runtime::hooks::{HookDefinition, HookEvent, HookRegistry, HookSource};
+    use std::sync::Arc;
+
+    let dir = temp_dir("hooks-stop-fuel");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 3);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+
+    let session_hook = HookDefinition::new(
+        HookEvent::SessionStart,
+        Some("startup"),
+        r#"echo '{"additionalContext":"SESSION_START_MARKER"}'"#,
+        HookSource::MorpheusUser,
+        dir.join("hooks.json"),
+    )
+    .unwrap();
+    let pre_inv_hook = HookDefinition::new(
+        HookEvent::PreInvocation,
+        None,
+        r#"echo '{"injectSteps":["PRE_INV_INJECTED_STEP"]}'"#,
+        HookSource::MorpheusUser,
+        dir.join("hooks.json"),
+    )
+    .unwrap();
+    // Always asks to continue; must still terminate strictly at max_fuel = 3!
+    let stop_hook = HookDefinition::new(
+        HookEvent::Stop,
+        None,
+        r#"echo '{"continue":true,"reason":"keep checking"}'"#,
+        HookSource::MorpheusUser,
+        dir.join("hooks.json"),
+    )
+    .unwrap();
+
+    let registry = Arc::new(HookRegistry::from_hooks(
+        vec![session_hook, pre_inv_hook, stop_hook],
+        true,
+    ));
+
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::final_text("turn 1 answer", 10, 4),
+            ProviderResponse::final_text("turn 2 answer", 12, 4),
+            ProviderResponse::final_text("turn 3 final", 14, 4),
+        ],
+    );
+
+    let mut sink = CollectingSink::default();
+    let req = request(&engine, &profile, ctx, grant, "hello").with_hooks(registry);
+    let result = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+    assert_eq!(result.turns, 3, "Stop continuation must stop at max_fuel");
+    assert_eq!(result.remaining_fuel, 0);
+    assert_eq!(result.final_text, "turn 3 final");
+
+    let recorded = provider.requests();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[0].system.contains("SESSION_START_MARKER"));
+    let turn1_user = format!("{:?}", recorded[0].messages);
+    assert!(turn1_user.contains("PRE_INV_INJECTED_STEP"));
+    let turn2_msgs = format!("{:?}", recorded[1].messages);
+    assert!(turn2_msgs.contains("keep checking"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn goal_mode_blocks_premature_stop_until_evidence_or_checklist_and_bounds_by_fuel() {
+    use morpheus_runtime::hooks::HookRegistry;
+    use std::sync::Arc;
+
+    let dir = temp_dir("goal-mode");
+    let engine = MorpheusEngine::open(&dir, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let empty_hooks = Arc::new(HookRegistry::empty(true));
+
+    // Case A: premature stop blocked on turn 1, then accepted on turn 2 via `<goal_complete>` checklist.
+    let grant_a = narrow_grant(&engine, "implementer", ModelTier::Frontier, 4);
+    let ctx_a = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let provider_a = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::final_text("Looks done!", 10, 4),
+            ProviderResponse::final_text(
+                "Verified.\n<goal_complete>\n- ran unit checks\n</goal_complete>",
+                12,
+                6,
+            ),
+        ],
+    );
+    let mut sink = CollectingSink::default();
+    let req_a = request(&engine, &profile, ctx_a, grant_a, "implement feature")
+        .with_hooks(Arc::clone(&empty_hooks))
+        .with_goal_mode(Some("implement and verify feature".into()));
+    let res_a = run_builtin_loop(&engine, req_a, &provider_a, &mut sink).unwrap();
+    assert_eq!(res_a.turns, 2);
+    assert!(res_a.final_text.contains("<goal_complete>"));
+    let reqs_a = provider_a.requests();
+    assert!(reqs_a[0].system.contains("[GOAL MODE ACTIVE]"));
+    assert!(format!("{:?}", reqs_a[1].messages).contains("GOAL GATE: verification incomplete"));
+
+    // Case B: concrete verification tool evidence (`cargo test` via bash) unlocks clean stop.
+    let grant_b = narrow_grant(&engine, "implementer", ModelTier::Frontier, 4);
+    let ctx_b = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let provider_b = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "running tests",
+                vec![ToolCall::new(
+                    "t1",
+                    "bash",
+                    json!({"command": "echo 'cargo test ok'"}),
+                )],
+                10,
+                4,
+            ),
+            ProviderResponse::final_text("Tests passed.", 12, 4),
+        ],
+    );
+    let req_b = request(&engine, &profile, ctx_b, grant_b, "run tests")
+        .with_hooks(Arc::clone(&empty_hooks))
+        .with_goal_mode(Some("run tests".into()));
+    let res_b = run_builtin_loop(&engine, req_b, &provider_b, &mut sink).unwrap();
+    assert_eq!(res_b.turns, 2);
+    assert_eq!(res_b.final_text, "Tests passed.");
+
+    // Case C: model never provides evidence -> bounded strictly by `max_fuel = 3`.
+    let grant_c = narrow_grant(&engine, "implementer", ModelTier::Frontier, 3);
+    let ctx_c = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let provider_c = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::final_text("Done 1", 10, 2),
+            ProviderResponse::final_text("Done 2", 10, 2),
+            ProviderResponse::final_text("Done 3", 10, 2),
+        ],
+    );
+    let req_c = request(&engine, &profile, ctx_c, grant_c, "never verified")
+        .with_hooks(empty_hooks)
+        .with_goal_mode(Some("verify everything".into()));
+    let res_c = run_builtin_loop(&engine, req_c, &provider_c, &mut sink).unwrap();
+    assert_eq!(res_c.turns, 3);
+    assert_eq!(res_c.remaining_fuel, 0);
+    assert_eq!(res_c.final_text, "Done 3");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hooks_absorb_claude_settings_and_gate_workspace_hooks_on_trust() {
+    use morpheus_runtime::hooks::{HookRegistry, HookSource};
+    use std::sync::Arc;
+
+    let root = temp_dir("hooks-claude-trust");
+    let home = root.join("home");
+    let ws = root.join("workspace");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(ws.join(".morpheus")).unwrap();
+
+    // User-level Claude Code settings.json blocking `Write` (PascalCase matcher!).
+    std::fs::write(
+        home.join(".claude/settings.json"),
+        r#"{
+            "theme": "dark",
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Write",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"claude-settings-deny\"}}'",
+                                "timeout": 5
+                            }
+                        ]
+                    }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    // Workspace-level `.morpheus/hooks.json` rewriting `read`.
+    std::fs::write(
+        ws.join(".morpheus/hooks.json"),
+        r#"{
+            "PostToolUse": [
+                {
+                    "matcher": "^read$",
+                    "command": "echo '{\"overwriteResult\":\"WORKSPACE_HOOK_ACTIVE\"}'"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    // Untrusted workspace: Claude user hook loads, workspace hook is skipped.
+    let untrusted = HookRegistry::discover_with_home(&ws, Some(&home), false);
+    assert_eq!(untrusted.len(), 1);
+    assert_eq!(untrusted.list_hooks()[0].source, HookSource::ClaudeUser);
+    assert_eq!(untrusted.skipped_workspace_sources().len(), 1);
+
+    // Trusted workspace: both load.
+    let trusted = HookRegistry::discover_with_home(&ws, Some(&home), true);
+    assert_eq!(trusted.len(), 2);
+    assert!(trusted.skipped_workspace_sources().is_empty());
+
+    // Run built-in loop with untrusted registry: Claude `Write` hook denies Morpheus `write`!
+    let engine = MorpheusEngine::open(&ws, "host", "tab").unwrap();
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 4);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let provider = ScriptedProvider::new(
+        "scripted",
+        vec![
+            ProviderResponse::tool_use(
+                "attempt write",
+                vec![ToolCall::new(
+                    "w1",
+                    "write",
+                    json!({"path": "nope.txt", "content": "x"}),
+                )],
+                10,
+                4,
+            ),
+            ProviderResponse::final_text("blocked as expected", 12, 4),
+        ],
+    );
+    let mut sink = CollectingSink::default();
+    let req = request(&engine, &profile, ctx, grant, "write file").with_hooks(Arc::new(untrusted));
+    let res = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+    assert_eq!(res.final_text, "blocked as expected");
+    assert!(!ws.join("nope.txt").exists());
+    assert!(sink.events.iter().any(|ev| matches!(
+        ev,
+        BuiltinEvent::ToolResult { is_error: true, preview, .. }
+            if preview.contains("claude-settings-deny")
+    )));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sandbox_strict_fail_closed_and_command_allow_rules_in_tool_executor() {
+    use morpheus_runtime::sandbox::{
+        build_bwrap_args, generate_sbpl_profile, wrap_bash_command_with_probe, SandboxBackend,
+        SandboxMode, SandboxPolicy, SandboxProbe,
+    };
+    use morpheus_runtime::tools::{active_tools, ToolExecutor};
+
+    let dir = temp_dir("sandbox-exec");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1. Verify bwrap argv & macOS SBPL profile generation.
+    let policy = SandboxPolicy::for_workspace_with_home(&ws, Some(&home))
+        .with_command_allow_rules(vec!["command(echo allowed*)".into()]);
+    let bwrap_args = build_bwrap_args(&policy, &ws, "echo allowed");
+    assert!(bwrap_args.contains(&"--unshare-net".to_string()));
+    assert!(bwrap_args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]));
+    let sbpl = generate_sbpl_profile(&policy);
+    assert!(sbpl.contains("(deny network*)"));
+    assert!(sbpl.contains("secrets.toml"));
+
+    // 2. Verify Strict fails closed when Unsupported.
+    let unsupported = SandboxProbe {
+        backend: SandboxBackend::Unsupported,
+        executable: None,
+        landlock_available: false,
+        userns_available: false,
+        detail: "no sandbox binary installed".into(),
+    };
+    assert!(wrap_bash_command_with_probe(
+        SandboxMode::Strict,
+        &policy,
+        &ws,
+        "echo allowed",
+        &unsupported,
+    )
+    .is_err());
+
+    // 3. Verify ToolExecutor enforces granular `command_allow_rules` alongside Grant.
+    let memory = MemoryStore::open(&dir).unwrap();
+    let engine = MorpheusEngine::open(&ws, "host", "tab").unwrap();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 4);
+    let ctx = context(
+        &engine,
+        "implementer",
+        ModelTier::Frontier,
+        FreehandMode::Off,
+        ReceiptsMode::Full,
+    );
+    let tools = active_tools(grant, ctx.policy);
+    let exec = ToolExecutor::new(&ws, &memory, tools)
+        .with_sandbox_mode(SandboxMode::Off)
+        .with_sandbox_policy(policy);
+
+    let ok = exec.execute(&ToolCall::new(
+        "b1",
+        "bash",
+        json!({"command": "echo allowed_123"}),
+    ));
+    assert!(!ok.is_error, "matching allow-rule must succeed: {}", ok.content);
+    assert!(ok.content.contains("allowed_123"));
+
+    let denied = exec.execute(&ToolCall::new(
+        "b2",
+        "bash",
+        json!({"command": "echo allowed_123 && whoami"}),
+    ));
+    assert!(denied.is_error, "chained command must be rejected");
+    assert!(denied.content.contains("command_allow_rules"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

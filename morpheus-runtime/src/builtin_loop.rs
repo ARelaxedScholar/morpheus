@@ -15,6 +15,9 @@
 use crate::adapters::{CallContext, RECEIPT_ELISION_THRESHOLD_BYTES};
 use crate::engine::MorpheusEngine;
 use crate::error::{Result, RuntimeError};
+use crate::hooks::{
+    HookEvent, HookRegistry, PostInvocationInput, PreInvocationInput, SessionStartInput, StopInput,
+};
 use crate::ledger::{ElidedRef, LedgerRow, ShapeAccounting};
 use crate::memory::MemoryStore;
 use crate::plugins::{PluginFilterChain, PluginKind};
@@ -23,6 +26,7 @@ use crate::providers::{
     decode_base64, ContentBlock, HttpProvider, ImagePart, Message, MessageRole, Provider,
     ProviderConfig, ProviderRequest, ProviderStreamEvent,
 };
+use crate::sandbox::{SandboxMode, SandboxPolicy};
 use crate::sessions::SessionLineageRecord;
 use crate::tools::{
     active_tools_with_extensions, enter_in_process_dispatch, in_process_dispatch_depth, tool_names,
@@ -325,6 +329,17 @@ pub struct BuiltinLoopRequest<'a> {
     /// compaction at >= 80% utilization. When `None`, inferred from the model
     /// id when known.
     pub context_window: Option<u64>,
+    /// OS-level `bash` sandbox mode (`Off` by default for full backwards compatibility).
+    pub sandbox_mode: SandboxMode,
+    /// Optional `/goal` objective; when set, a built-in `Stop` verification gate
+    /// blocks premature `NO_TOOL_CALL` termination until concrete tool/Mark
+    /// verification evidence or an explicit `<goal_complete>` evidence checklist
+    /// is present (still strictly bounded by `grant.max_fuel`).
+    pub goal_mode: Option<String>,
+    /// Optional pre-loaded lifecycle hook registry. When `None`, `run_builtin_loop`
+    /// discovers hooks for `engine.workspace()` automatically (cached via fast
+    /// mtime fingerprint).
+    pub hooks: Option<Arc<HookRegistry>>,
 }
 
 impl<'a> BuiltinLoopRequest<'a> {
@@ -353,6 +368,9 @@ impl<'a> BuiltinLoopRequest<'a> {
             steer: None,
             active_skills: Vec::new(),
             context_window: None,
+            sandbox_mode: SandboxMode::Off,
+            goal_mode: None,
+            hooks: None,
         }
     }
 
@@ -417,6 +435,27 @@ impl<'a> BuiltinLoopRequest<'a> {
     /// automatic structured compaction triggers (>= 80% utilization).
     pub fn with_context_window(mut self, context_window: Option<u64>) -> Self {
         self.context_window = context_window;
+        self
+    }
+
+    /// Configure OS-level `bash` sandboxing (`Off`, `Auto`, or `Strict`).
+    pub fn with_sandbox_mode(mut self, sandbox_mode: SandboxMode) -> Self {
+        self.sandbox_mode = sandbox_mode;
+        self
+    }
+
+    /// Enable or disable `/goal` verification-loop gating for this run.
+    pub fn with_goal_mode(mut self, goal_mode: Option<String>) -> Self {
+        self.goal_mode = goal_mode
+            .map(|goal| goal.trim().to_string())
+            .filter(|goal| !goal.is_empty());
+        self
+    }
+
+    /// Supply an explicit lifecycle hook registry (useful for tests or
+    /// callers that already discovered hooks).
+    pub fn with_hooks(mut self, hooks: Arc<HookRegistry>) -> Self {
+        self.hooks = Some(hooks);
         self
     }
 }
@@ -946,6 +985,9 @@ struct LoopState<'a> {
     cancel: Option<Arc<AtomicBool>>,
     steer: Option<SteerMailbox>,
     agent_store: Option<crate::AgentStore>,
+    hooks: Arc<HookRegistry>,
+    goal_mode: Option<String>,
+    goal_verification_evidence: Vec<String>,
 }
 
 impl<'a> LoopState<'a> {
@@ -1118,9 +1160,27 @@ impl<'a> LoopState<'a> {
                 }
             }
         }
+        let hooks = request
+            .hooks
+            .unwrap_or_else(|| Arc::new(HookRegistry::discover(engine.workspace())));
+        let goal_mode = request
+            .goal_mode
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
+        if let Some(goal) = goal_mode.as_deref() {
+            let directive = goal_mode_system_directive(goal);
+            full_system.push_str("\n\n");
+            full_system.push_str(&directive);
+            if let Some(prompt) = &mut minimal {
+                prompt.push_str("\n\n");
+                prompt.push_str(&directive);
+            }
+        }
         let has_filters = plugins.iter().any(|m| m.kind == PluginKind::Filter);
         let dispatch_cancel = request.cancel.clone();
         let tool_cancel = request.cancel.clone();
+        let sandbox_policy = SandboxPolicy::for_workspace(engine.workspace())
+            .with_allow_network(workspace_granted(grant.workspaces, "remote"));
         let mut executor = ToolExecutor::with_shared_tools(
             engine.workspace(),
             engine.memory(),
@@ -1128,6 +1188,9 @@ impl<'a> LoopState<'a> {
         )
         .with_plugin_tools(plugins.clone())
         .with_cancel(tool_cancel)
+        .with_sandbox_mode(request.sandbox_mode)
+        .with_sandbox_policy(sandbox_policy)
+        .with_hooks(Arc::clone(&hooks))
         .with_dispatch(request.dispatch.clone())
         .with_dispatch_host(engine.host())
         .with_monitored_dispatch(
@@ -1229,7 +1292,44 @@ impl<'a> LoopState<'a> {
             cancel: request.cancel,
             steer: request.steer,
             agent_store: inside_dispatch.then(|| crate::AgentStore::new(engine.state_dir())),
+            hooks,
+            goal_mode,
+            goal_verification_evidence: Vec::new(),
         })
+    }
+
+    fn append_session_context(&mut self, extra: &str) -> Result<()> {
+        let trimmed = extra.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let delta_len = trimmed.len() + 2;
+        self.shaped_system.push_str("\n\n");
+        self.shaped_system.push_str(trimmed);
+        let new_shaped_json = serde_json::to_vec(&self.shaped_system)?.len() as u64;
+        let json_delta = new_shaped_json.saturating_sub(self.shaped_system_json_bytes);
+        self.shaped_system_json_bytes = new_shaped_json;
+        self.full_system_len = self.full_system_len.saturating_add(delta_len);
+        self.full_system_json_bytes = self.full_system_json_bytes.saturating_add(json_delta);
+        Ok(())
+    }
+
+    fn has_goal_verification_evidence(&self, start_seq: u64, final_text: &str) -> bool {
+        if !self.goal_verification_evidence.is_empty() {
+            return true;
+        }
+        if has_goal_complete_checklist(final_text) {
+            return true;
+        }
+        if let Ok(rows) = self.engine.ledger().rows() {
+            if rows
+                .iter()
+                .any(|row| row.seq > start_seq && row.kind == crate::ledger::RowKind::MarkRecorded)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn collect_verified_marks_for_compaction(&self) -> Vec<String> {
@@ -1654,6 +1754,28 @@ pub fn run_builtin_loop(
     let request_id = request.ctx.request_id.clone();
     let mut state = LoopState::new(engine, request)?;
     state.apply_startup_messages()?;
+    // SessionStart lifecycle hook (zero subprocesses when no hook matches).
+    if state.hooks.has_hooks_for(HookEvent::SessionStart) {
+        let session_out = state.hooks.run_session_start(
+            state.engine.workspace(),
+            &SessionStartInput {
+                role: state.role.role.clone(),
+                request_id: state.request_id.clone(),
+                provider: state.provider_name.clone(),
+                model: state.model.clone(),
+                trigger: Some("startup".into()),
+            },
+        );
+        if session_out.terminate {
+            let reason = session_out
+                .reason
+                .unwrap_or_else(|| "SessionStart hook terminated session".into());
+            return Err(RuntimeError::Tool(reason));
+        }
+        for extra in session_out.additional_context {
+            state.append_session_context(&extra)?;
+        }
+    }
     let mut consecutive_truncations: u32 = 0;
 
     loop {
@@ -1670,6 +1792,28 @@ pub fn run_builtin_loop(
             Some("builtin"),
             format!("turn {turn} started · fuel {}", state.remaining_fuel),
         );
+        // PreInvocation lifecycle hook (zero subprocesses when no hook matches).
+        if state.hooks.has_hooks_for(HookEvent::PreInvocation) {
+            let pre_inv = state.hooks.run_pre_invocation(
+                state.engine.workspace(),
+                &PreInvocationInput {
+                    role: state.role.role.clone(),
+                    request_id: state.request_id.clone(),
+                    turn,
+                    remaining_fuel: state.remaining_fuel,
+                    message_count: state.messages.len(),
+                },
+            );
+            if pre_inv.terminate {
+                let reason = pre_inv
+                    .reason
+                    .unwrap_or_else(|| "PreInvocation hook terminated loop".into());
+                return Err(RuntimeError::Tool(reason));
+            }
+            for step in pre_inv.inject_steps {
+                push_or_append_user_message(Arc::make_mut(&mut state.messages), &step);
+            }
+        }
         // Older screenshots and oversized tool receipts collapse to SHA-256
         // handles only when handle receipts are enabled (so `read_handle` is
         // available to recover them); the newest logical turns stay inline.
@@ -1867,6 +2011,42 @@ pub fn run_builtin_loop(
         );
 
         let truncated = is_truncated_stop_reason(response.stop_reason.as_deref());
+        // PostInvocation lifecycle hook (zero subprocesses when no hook matches).
+        let mut post_invocation_force_continue: Option<String> = None;
+        if state.hooks.has_hooks_for(HookEvent::PostInvocation) {
+            let post_inv = state.hooks.run_post_invocation(
+                state.engine.workspace(),
+                &PostInvocationInput {
+                    role: state.role.role.clone(),
+                    request_id: state.request_id.clone(),
+                    turn,
+                    remaining_fuel: state.remaining_fuel,
+                    assistant_text: response.text.clone(),
+                    tool_call_count: response.tool_calls.len(),
+                },
+            );
+            if post_inv.policy_failed {
+                let reason = post_inv
+                    .reason
+                    .unwrap_or_else(|| "PostInvocation policy hook failed".into());
+                return Err(RuntimeError::Tool(reason));
+            }
+            if post_inv.terminate {
+                let candidate_text = if response.text.trim().is_empty() {
+                    post_inv.reason.unwrap_or_default()
+                } else {
+                    response.text
+                };
+                let final_text =
+                    finalize(&mut state, turn, &turn_request_id, candidate_text, sink)?;
+                return finish(&state, request_id, start_seq, final_text);
+            }
+            if post_inv.force_continue {
+                post_invocation_force_continue = Some(post_inv.reason.unwrap_or_else(|| {
+                    "PostInvocation hook requested continuation before finishing.".into()
+                }));
+            }
+        }
         if response.tool_calls.is_empty() {
             if truncated {
                 let stop_reason = response
@@ -1937,6 +2117,68 @@ pub fn run_builtin_loop(
                 });
                 consecutive_truncations = 0;
                 continue;
+            }
+            // PostInvocation force_continue (strictly bounded by remaining_fuel).
+            if let Some(reason) = post_invocation_force_continue {
+                if state.remaining_fuel > 0 {
+                    Arc::make_mut(&mut state.messages).push(Message::assistant_text(assistant_stub));
+                    Arc::make_mut(&mut state.messages).push(Message::user_text(reason));
+                    consecutive_truncations = 0;
+                    continue;
+                }
+            }
+            // Stop lifecycle hook (zero subprocesses when no hook matches;
+            // strictly bounded by remaining_fuel so it can never loop infinitely).
+            if state.hooks.has_hooks_for(HookEvent::Stop) {
+                let stop_out = state.hooks.run_stop(
+                    state.engine.workspace(),
+                    &StopInput {
+                        role: state.role.role.clone(),
+                        request_id: state.request_id.clone(),
+                        turn,
+                        remaining_fuel: state.remaining_fuel,
+                        final_text: response.text.clone(),
+                        goal: state.goal_mode.clone(),
+                    },
+                );
+                if stop_out.policy_failed {
+                    let reason = stop_out
+                        .reason
+                        .unwrap_or_else(|| "Stop policy hook failed".into());
+                    return Err(RuntimeError::Tool(reason));
+                }
+                if stop_out.should_continue && state.remaining_fuel > 0 {
+                    let nudge = stop_out.reason.unwrap_or_else(|| {
+                        "A Stop hook requested continuation; address the remaining requirement before finishing.".into()
+                    });
+                    Arc::make_mut(&mut state.messages).push(Message::assistant_text(assistant_stub));
+                    Arc::make_mut(&mut state.messages).push(Message::user_text(nudge));
+                    consecutive_truncations = 0;
+                    continue;
+                }
+            }
+            // Built-in `/goal` Stop verification gate (strictly bounded by
+            // `grant.max_fuel` via `state.remaining_fuel > 0`).
+            if let Some(goal) = state.goal_mode.clone() {
+                if !state.has_goal_verification_evidence(start_seq, &response.text)
+                    && state.remaining_fuel > 0
+                {
+                    crate::diagnostics::record(
+                        crate::diagnostics::DiagnosticEventKind::Phase,
+                        Some("goal"),
+                        format!(
+                            "turn {turn} goal gate blocked premature stop (remaining_fuel={})",
+                            state.remaining_fuel
+                        ),
+                    );
+                    Arc::make_mut(&mut state.messages).push(Message::assistant_text(assistant_stub));
+                    Arc::make_mut(&mut state.messages).push(Message::user_text(format!(
+                        "[GOAL GATE: verification incomplete for objective {:?}] You attempted to finish without recorded tool/Mark verification evidence or an explicit `<goal_complete>` evidence checklist. Run concrete verification checks (or include a `<goal_complete>...</goal_complete>` evidence checklist summarizing verified checks) before stopping. ({} turns of fuel remaining.)",
+                        goal, state.remaining_fuel
+                    )));
+                    consecutive_truncations = 0;
+                    continue;
+                }
             }
             let final_text = finalize(&mut state, turn, &turn_request_id, response.text, sink)?;
             return finish(&state, request_id, start_seq, final_text);
@@ -2045,6 +2287,11 @@ pub fn run_builtin_loop(
             let outcomes =
                 execute_tool_batch(&state.executor, batch, truncated, state.max_output_tokens);
             for (call, outcome) in batch.iter().zip(outcomes) {
+                if state.goal_mode.is_some() {
+                    if let Some(evidence) = is_verification_tool_evidence(call, &outcome) {
+                        state.goal_verification_evidence.push(evidence);
+                    }
+                }
                 let compaction = state.compact_tool_outcome(turn, call, &outcome)?;
                 let (handle, stub, decision) = match compaction {
                     Some((handle, stub, decision)) => (Some(handle), Some(stub), Some(decision)),
@@ -2518,6 +2765,91 @@ fn finish(
         total_cache_read_tokens: state.total_cache_read_tokens,
         total_cache_creation_tokens: state.total_cache_creation_tokens,
     })
+}
+
+fn goal_mode_system_directive(goal: &str) -> String {
+    format!(
+        "[GOAL MODE ACTIVE]\n\
+         Objective: {goal}\n\
+         A built-in Stop verification gate is active. Do not stop until you have recorded concrete tool/Mark verification evidence (for example a passing test/check/verify command or `edelweiss_verify`), or included an explicit `<goal_complete>...</goal_complete>` evidence checklist summarizing the verified checks."
+    )
+}
+
+/// True when `text` contains an explicit `<goal_complete>` evidence checklist
+/// with non-empty verification content.
+pub fn has_goal_complete_checklist(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let Some(start_idx) = lower.find("<goal_complete>") else {
+        return false;
+    };
+    let after_open = &text[start_idx + "<goal_complete>".len()..];
+    let after_lower = &lower[start_idx + "<goal_complete>".len()..];
+    let body = if let Some(end_idx) = after_lower.find("</goal_complete>") {
+        &after_open[..end_idx]
+    } else {
+        after_open
+    };
+    !body.trim().is_empty()
+}
+
+fn is_verification_tool_evidence(call: &ToolCall, outcome: &ToolOutcome) -> Option<String> {
+    if outcome.is_error {
+        return None;
+    }
+    if call.name == "edelweiss_verify" && !outcome.content.contains("VerificationFailed") {
+        return Some("edelweiss_verify passed".into());
+    }
+    if call.name == "dispatch"
+        && call.input.get("role").and_then(Value::as_str) == Some("reviewer")
+        && outcome.content.contains("\"PASS\"")
+    {
+        return Some("reviewer PASS verdict".into());
+    }
+    if call.name == "bash" {
+        if let Some(cmd) = call.input.get("command").and_then(Value::as_str) {
+            let lower = cmd.to_ascii_lowercase();
+            const VERIFY_MARKERS: &[&str] = &[
+                "cargo test",
+                "cargo check",
+                "cargo clippy",
+                "pytest",
+                "npm test",
+                "pnpm test",
+                "yarn test",
+                "bun test",
+                "vitest",
+                "jest",
+                "go test",
+                "make test",
+                "make check",
+                "morpheus verify",
+                "verus",
+                "rspec",
+                "ctest",
+                "zig build test",
+                "swift test",
+                "dotnet test",
+            ];
+            if VERIFY_MARKERS.iter().any(|marker| lower.contains(marker)) {
+                return Some(format!("bash verification passed: {}", cmd.trim()));
+            }
+        }
+    }
+    None
+}
+
+fn push_or_append_user_message(messages: &mut Vec<Message>, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(last) = messages.last_mut() {
+        if last.role == MessageRole::User {
+            last.append_text(format!("\n\n{trimmed}"));
+            return;
+        }
+    }
+    messages.push(Message::user_text(trimmed));
 }
 
 fn preview_text(content: &str) -> String {

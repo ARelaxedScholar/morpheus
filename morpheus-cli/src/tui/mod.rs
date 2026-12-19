@@ -8,6 +8,7 @@
 mod ask_ui;
 mod clipboard;
 mod emblem;
+mod failover_ui;
 mod gitview;
 mod herdr;
 mod layout;
@@ -15,6 +16,7 @@ mod markdown;
 mod mermaid;
 mod selection;
 mod skills_ui;
+mod slash_complete;
 #[cfg(test)]
 mod tests;
 mod voice_ui;
@@ -27,6 +29,7 @@ use self::ask_ui::{
 };
 use self::clipboard::*;
 use self::emblem::*;
+use self::failover_ui::{draw_failover_banner, FailoverBanner, FailoverBannerAction};
 use self::gitview::{draw_gitview_modal, resolve_editor_command, GitViewAction, GitViewModal};
 use self::herdr::{HerdrAgentState, HerdrReporter};
 use self::layout::*;
@@ -36,6 +39,7 @@ use self::skills_ui::{
     render_skills_modal, SkillModalItem, SkillsModalAction, SkillsModalState,
     DEFAULT_PREVIEW_BODY_BYTES,
 };
+use self::slash_complete::*;
 use self::voice_ui::{
     draw_stash_modal, draw_voice_overlay, StashModal, VoiceCommit, VoiceOverlay, VoicePhase,
 };
@@ -78,6 +82,10 @@ use morpheus_runtime::diagnostics::{
 use morpheus_runtime::issues::{
     self as issues, AuthStatus, CreatedComment, CreatedIssue, IssueError, IssueTarget, RemoteIssue,
 };
+use morpheus_runtime::failover::{
+    detect_failover_trigger, extract_http_status, suggest_failover, FailoverCandidate,
+    FailoverPlan, FailoverReason,
+};
 use morpheus_runtime::keybindings::{
     self as keys, Context as KeyContext, KeyEvent as BindingKey, Keymap,
 };
@@ -113,10 +121,11 @@ use morpheus_runtime::{
     run_acp_logout, save_user_harness_manifest, AcpCancelHandle, AcpEvent, AcpPermissionAnswer,
     AcpPermissionRequest, AcpSession, AgentSteerMap, CodexCancelHandle, CodexSession, ContextUsage,
     DispatchConfig, DispatchEvent, DispatchTarget, HandoffAudit, HandoffMessage, HandoffPacket,
-    HarnessManifest, HarnessPermissionsManifest, ImagePart, McpConfigFile, McpManager, McpRegistry,
-    McpServer, McpTransport, MorpheusEngine, PermissionPosture, PlanJournal, PlanRun,
-    PlanRunStatus, RowKind, RuntimeError, SessionUsageLedger, ShapeAccounting, TokenTotals,
-    TurnUsage, TurnUsageAccumulator, MAX_IMAGE_ATTACHMENT_BYTES,
+    HarnessManifest, HarnessPermissionsManifest, HookRegistry, ImagePart, McpConfigFile,
+    McpManager, McpRegistry, McpServer, McpTransport, MorpheusEngine, PermissionPosture,
+    PlanJournal, PlanRun, PlanRunStatus, RowKind, RuntimeError, SandboxMode, SandboxProbe,
+    SessionUsageLedger, ShapeAccounting, TokenTotals, TurnUsage, TurnUsageAccumulator,
+    MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -147,76 +156,6 @@ const MAX_TRANSCRIPT_ENTRIES: usize = 2_000;
 const COMPACT_TRANSCRIPT_ENTRIES: usize = 1_200;
 const MAX_TRANSCRIPT_BYTES: usize = 6 * 1024 * 1024;
 const COMPACT_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
-
-const SLASH_COMMANDS: &[(&str, &str)] = &[
-    ("/model", "[name|#]  fuzzy-find models across all harnesses"),
-    ("/new", "[name]  start a fresh session / tab (clears context & warm ACP)"),
-    ("/resume", "[query]  resume a Morpheus tab or foreign session (agy/pi/claude/codex/reasonix)"),
-    ("/view", "[full|agent]  toggle Full Conversation vs Agent Context view (Ctrl+T)"),
-    ("/steer", "[msg]  redirect the running turn (built-in: next step; external: interrupts the current step)"),
-    ("/force", "[msg]  interrupt the active turn and send now (Ctrl+S / Alt+Enter)"),
-    ("/fork", "[name]  branch current conversation into a new tab"),
-    ("/tree", "browse full history & branches; type to fuzzy-find a jump point, Enter to rewind or switch"),
-    ("/compact", "[focus | --continue <next> | --llm]  deterministic zero-LLM blackhole compact & reset warm session"),
-    ("/copy", "copy last assistant reply to clipboard"),
-    ("/image", "[path|clear]  attach an image file (or press Ctrl+V to paste from clipboard)"),
-    ("/export", "[path]  export conversation transcript to Markdown"),
-    (
-        "/ask",
-        "[question]  ephemeral read-only side-thread (project + Morpheus self-help & bug-to-PR)",
-    ),
-    ("/bug", "<description>  review & submit a privacy-preserving diagnostic issue"),
-    ("/git_issue", "<description>  same review pane; title uses the [issue] prefix"),
-    ("/name", "<name>  rename the current session tab"),
-    ("/settings", "interactive TUI settings editor"),
-    ("/voice", "open the 4D Pentachoron voice overlay (Ctrl+Space)"),
-    ("/stash", "[<prompt>]  open durable stash drawer or stash a prompt for later"),
-    ("/mouse", "[on|off]  toggle terminal mouse capture (on by default; off = native text select/copy)"),
-    ("/permission", "[reject|ask|allow]  tool & plan authority posture (allow = YOLO auto-approve)"),
-    ("/yolo", "[on|off]  toggle YOLO mode (auto-approve tools and orchestrator plans)"),
-    ("/profile", "[name]  switch or create an isolated memory profile (remembered per dir)"),
-    ("/team", "[slot] [harness/model|clear]  configure orchestrator team in modal (Ctrl+G / Alt+T)"),
-    ("/skills", "[query] · pin|unpin|use|show|run|reload|clear  interactive skill picker & pins"),
-    ("/rules", "show absorbed project instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, ...)"),
-    ("/mcp", "[list|tools|show|add|remove|import|enable|disable|reload]  MCP servers from every harness"),
-    ("/diff", "[staged|stat|turn [n]|checkpoint [id]|<ref>]  colorized git diff in-pane"),
-    ("/gitview", "open interactive Git review drawer: stage, commit, log, $EDITOR (Alt+G)"),
-    ("/undo", "[list|<id|n>]  restore working tree to a per-turn git checkpoint (pairs the transcript when it can)"),
-    ("/rewind", "[list|<id|n>]  atomic: restore files AND drop that turn onward (refuses if unpaired)"),
-    ("/worktree", "[list|new <name> [base]|switch <name|main>|remove <name> [--force]]  isolated git worktree tabs"),
-    ("/auth", "manage harness accounts, live quota, login & logout in one UI"),
-    ("/login", "[harness]  sign in or switch to another account for a harness (or open /auth)"),
-    ("/logout", "[harness]  sign out of a harness without leaving Morpheus"),
-    ("/switch-account", "[harness]  sign out & sign into another account in one step"),
-    ("/reload", "hot-reload profiles, tiers, themes, and model catalog"),
-    ("/thinking", "[off|low|medium|high|xhigh]  cycle or set reasoning effort"),
-    ("/role", "<role>  switch role profile (or press Tab when empty)"),
-    ("/freehand", "[on|off]  toggle Freehand A2 bash-only collapse"),
-    ("/naked", "[on|off|archive]  full-context hotswap dump + direct native session reuse"),
-    ("/tier", "frontier|lower  override active model tier"),
-    ("/theme", "[name]  list or hot-swap color theme"),
-    ("/keybindings", "[reload]  show or reload global keybindings"),
-    ("/swap", "<harness>  switch harness (seals HandoffPacket mid-thread)"),
-    ("/handoff", "[raw]  inspect last handoff receipt (carried vs. folded vs. dropped)"),
-    ("/usage", "cumulative token accounting by harness, model & handoff overhead"),
-    ("/inspect", "toggle right-side Grant/Ledger/Models inspector"),
-    ("/agents", "open the live sub-agent monitor (Alt+A)"),
-    ("/plan", "[runs|list|resume [id]] review a pending plan, list durable runs, or resume one"),
-    ("/dry-run", "toggle pre-flight gate & preview mode"),
-    ("/provider", "<name>  BYOK provider for built-in loop"),
-    ("/base-url", "<url>  provider base URL override"),
-    ("/verify", "<crate> <lock>  run in-process Edelweiss check"),
-    ("/status", "workspace, harnesses, ledger & marks summary"),
-    ("/profiles", "show roles and what each role can do"),
-    ("/ledger", "[n]  recent hash-chained Sight ledger rows"),
-    ("/cards", "[query]  list or search Mark-promoted cards"),
-    ("/learn", "<text>  remember a note · mark=REF [model=auto|ID]  card a Mark"),
-    ("/unlearn", "[slug|last]  forget a card; the ledger Mark stays"),
-    ("/marks", "recent Mark and verification rows"),
-    ("/clear", "clear viewport transcript"),
-    ("/help", "show keybindings and commands"),
-    ("/quit", "exit Morpheus"),
-];
 
 #[derive(Debug, Clone)]
 enum EntryKind {
@@ -4628,6 +4567,16 @@ struct TuiState {
     mouse_capture_explicit: bool,
     permission: PermissionPosture,
     failover_used_for_turn: bool,
+    /// Inline 1-keystroke 429 / quota-wall failover banner (`None` when dismissed).
+    failover_banner: Option<FailoverBanner>,
+    /// Harnesses already failed on the current turn (prevents failover loops).
+    failover_tried: Vec<String>,
+    /// Active `/goal <objective>` verification gate for built-in turns.
+    goal_mode: Option<String>,
+    /// Active `--sandbox` posture (`off`, `auto`, `strict`) for built-in `bash`.
+    sandbox_mode: SandboxMode,
+    /// Cached host OS sandbox probe (`bwrap` / `sandbox-exec` / `unsupported`).
+    sandbox_probe: SandboxProbe,
     harness_commands: Vec<(String, String)>,
     /// OpenCode-style project commands (`/name`) discovered from the user
     /// config and, when trusted, the workspace. Refreshed on startup and
@@ -5216,6 +5165,11 @@ impl TuiState {
             mouse_capture_explicit,
             permission,
             failover_used_for_turn: false,
+            failover_banner: None,
+            failover_tried: Vec::new(),
+            goal_mode: None,
+            sandbox_mode: crate::cli::effective_sandbox_mode(),
+            sandbox_probe: SandboxProbe::detect(),
             harness_commands,
             custom_commands,
             cached_skills,
@@ -7255,7 +7209,178 @@ impl TuiState {
         true
     }
 
+    fn prepare_failover_candidate_hotswap(
+        &mut self,
+        failed_harness: &str,
+        target: &FailoverCandidate,
+        reason: FailoverReason,
+    ) -> bool {
+        let Ok(spec) = adapter_for(&target.harness) else {
+            return false;
+        };
+        if !self
+            .failover_tried
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(failed_harness))
+        {
+            self.failover_tried.push(failed_harness.to_string());
+        }
+        self.failover_banner = None;
+        let default_model = default_model_for_harness(spec.name);
+        let next_model_id = if !target.model.trim().is_empty() {
+            target.model.clone()
+        } else if let Some(m) = default_model.as_ref() {
+            m.id.clone()
+        } else {
+            self.model.clone()
+        };
+        if self.naked_mode {
+            let cleared_undelivered = self.clear_undelivered_handoff();
+            if let Some((dump, _)) = self.build_full_context_dump(failed_harness, spec.name) {
+                self.resumed_context = Some(dump);
+            } else if cleared_undelivered {
+                self.resumed_context = None;
+            }
+        } else {
+            self.ensure_handoff_before_respawn_with_model(
+                failed_harness,
+                spec.name,
+                Some(next_model_id.as_str()),
+            );
+        }
+        self.harness = spec.name.to_string();
+        self.adapter_tier = spec.tier;
+        self.model = next_model_id;
+        self.model_tier = default_model
+            .as_ref()
+            .map(|m| m.tier)
+            .unwrap_or(ModelTier::Frontier);
+        self.model_auto = true;
+        if is_builtin_harness(spec.name) {
+            self.provider = (!target.provider.trim().is_empty()).then(|| target.provider.clone());
+            self.base_url = default_model.as_ref().and_then(|m| m.base_url.clone());
+            self.api_key_env = target
+                .api_key_env
+                .clone()
+                .or_else(|| default_model.as_ref().and_then(|m| m.api_key_env.clone()));
+        } else if let Some(m) = default_model {
+            self.provider = m.provider;
+            self.base_url = m.base_url;
+            self.api_key_env = m.api_key_env;
+        } else {
+            self.provider = None;
+            self.base_url = None;
+            self.api_key_env = None;
+        }
+        self.reset_cli_session();
+        self.reset_warm_acp();
+        self.refresh_harness_commands();
+        self.record_current_role_binding();
+        self.save_prefs();
+        self.prewarm_acp();
+        let target_label = if is_builtin_harness(&self.harness) {
+            match self.provider.as_deref() {
+                Some(p) => format!("morpheus/{p}"),
+                None => theme::harness_display(&self.harness).to_string(),
+            }
+        } else {
+            theme::harness_display(&self.harness).to_string()
+        };
+        self.push_system(
+            "⚡ failover hotswap",
+            format!(
+                "{failed_harness} -> {target_label} ({}) · {} · sealed handoff + retry",
+                self.model,
+                reason.label()
+            ),
+            SystemTone::Warning,
+        );
+        true
+    }
+
+    fn execute_failover_hotswap(
+        &mut self,
+        failed_harness: &str,
+        target: &FailoverCandidate,
+        reason: FailoverReason,
+        prompt: String,
+        internal: bool,
+        images: Vec<AttachedImage>,
+    ) -> bool {
+        if !self.prepare_failover_candidate_hotswap(failed_harness, target, reason) {
+            return false;
+        }
+        if internal {
+            self.dispatch_internal_prompt(prompt);
+        } else {
+            self.dispatch_prompt_with_images(prompt.clone(), prompt, images);
+        }
+        true
+    }
+
     fn maybe_emit_failure_hint(&mut self, harness: &str, text: &str, footer_failed: bool) -> bool {
+        let http_status = extract_http_status(text);
+        if let Some(reason) = detect_failover_trigger(text, http_status) {
+            if matches!(
+                reason,
+                FailoverReason::RateLimit429
+                    | FailoverReason::QuotaExceeded
+                    | FailoverReason::AuthBlocked403
+            ) {
+                self.auth_hub
+                    .probe_one(harness, self.provider.clone(), self.dir.clone());
+            }
+            if !self
+                .failover_tried
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(harness))
+            {
+                self.failover_tried.push(harness.to_string());
+            }
+            if self.auto_failover
+                && !self.failover_used_for_turn
+                && matches!(
+                    reason,
+                    FailoverReason::RateLimit429
+                        | FailoverReason::QuotaExceeded
+                        | FailoverReason::Overloaded529
+                )
+            {
+                if let Some(suggestion) =
+                    suggest_failover(harness, self.provider.as_deref(), &self.failover_tried)
+                {
+                    if let Some((prompt, internal, images)) = self.failover_dispatch() {
+                        self.failover_used_for_turn = true;
+                        if self.execute_failover_hotswap(
+                            harness,
+                            &suggestion.primary,
+                            reason,
+                            prompt,
+                            internal,
+                            images,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if let Some((prompt, internal, images)) = self.failover_dispatch() {
+                if let Some(suggestion) =
+                    suggest_failover(harness, self.provider.as_deref(), &self.failover_tried)
+                {
+                    let plan = FailoverPlan {
+                        failed_harness: harness.to_string(),
+                        failed_provider: self.provider.clone(),
+                        reason,
+                        suggestion,
+                        selected_index: 0,
+                    };
+                    self.failover_banner =
+                        Some(FailoverBanner::from_plan(plan, prompt, internal, images));
+                    return false;
+                }
+            }
+        }
         let Some(kind) = classify_harness_failure(text, footer_failed) else {
             return false;
         };
@@ -9231,6 +9356,8 @@ impl TuiState {
                     {
                         self.pending_handoff = None;
                         self.skill_for_turn = None;
+                        self.failover_tried.clear();
+                        self.failover_banner = None;
                         self.mark_resumed_handoff_delivered();
                     }
                     if !check_harness.starts_with("$ ") {
@@ -9424,11 +9551,16 @@ impl TuiState {
             self.requeue_steers();
             // The resume picker refreshes on open; don't rescan every harness
             // home after every single turn.
-            if !failovered && self.worker_rx.is_none() && self.pending_plan.is_none() {
+            if !failovered
+                && self.worker_rx.is_none()
+                && self.pending_plan.is_none()
+                && self.failover_banner.is_none()
+            {
                 if let Some(next_prompt) = self.queued_prompts.pop_front() {
                     self.role_toast = None;
                     self.toast_seen = None;
                     self.failover_used_for_turn = false;
+                    self.failover_tried.clear();
                     self.dispatch_prompt_with_images(
                         next_prompt.display,
                         next_prompt.text,
@@ -11425,6 +11557,60 @@ impl TuiState {
                 let trusted = morpheus_runtime::is_workspace_trusted(&self.dir);
                 let (title, body, tone) = format_rules_report(&files, trusted);
                 self.push_system(title, body, tone);
+            }
+            "hooks" => {
+                let registry = HookRegistry::discover(&self.dir);
+                let body = crate::commands::format_hooks_report(&registry);
+                let tone = if !registry.skipped_workspace_sources().is_empty() {
+                    SystemTone::Warning
+                } else {
+                    SystemTone::Accent
+                };
+                self.push_system("hooks", body, tone);
+            }
+            "goal" => {
+                let objective = rest.join(" ");
+                let trimmed = objective.trim();
+                if trimmed.is_empty() {
+                    if let Some(active) = self.goal_mode.as_deref() {
+                        self.push_system(
+                            "goal mode active",
+                            format!("objective: {active}\n\nRun `/goal off` to clear goal verification mode."),
+                            SystemTone::Accent,
+                        );
+                    } else {
+                        self.push_system(
+                            "goal mode",
+                            "inactive · run `/goal <objective>` to enable the built-in verification stop gate, or `/goal off` to clear.",
+                            SystemTone::Accent,
+                        );
+                    }
+                } else if matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "off" | "clear" | "none" | "stop"
+                ) {
+                    self.goal_mode = None;
+                    self.role_toast = Some("goal mode cleared".into());
+                    self.push_system(
+                        "goal mode",
+                        "goal verification stop gate disabled",
+                        SystemTone::Accent,
+                    );
+                } else {
+                    let obj = trimmed.to_string();
+                    self.goal_mode = Some(obj.clone());
+                    self.role_toast = Some(format!(
+                        "goal active: {}",
+                        truncate_single_line(&obj, 48)
+                    ));
+                    self.push_system(
+                        "goal mode active",
+                        format!(
+                            "objective: {obj}\nBuilt-in turns will enforce the goal verification stop gate (bounded by fuel) until verified or `/goal off`."
+                        ),
+                        SystemTone::Accent,
+                    );
+                }
             }
             "diff" => {
                 self.handle_diff(&rest);
@@ -15293,6 +15479,7 @@ impl TuiState {
         images: Vec<AttachedImage>,
         internal: bool,
     ) {
+        self.failover_banner = None;
         // Quota failover must retry exactly this turn; internal turns keep
         // their instructions instead of falling back to the user's prompt.
         self.plan_inflight = Some(PlanInflight {
@@ -15500,6 +15687,8 @@ impl TuiState {
         let freehand_override = self.freehand_override;
         let thinking_level = self.thinking_level.clone();
         let permission = self.permission;
+        let sandbox_mode = self.sandbox_mode;
+        let goal_mode = self.goal_mode.clone();
         let dry_run = self.dry_run;
         let fuel = self.fuel;
         let warm_acp = Arc::clone(&self.warm_acp);
@@ -15535,6 +15724,8 @@ impl TuiState {
                 freehand_override,
                 thinking_level,
                 permission,
+                sandbox_mode,
+                goal_mode,
                 dry_run,
                 fuel,
                 dispatch_config,
@@ -15681,6 +15872,8 @@ fn execute_worker(
     freehand_override: Option<FreehandMode>,
     thinking_level: Option<String>,
     permission: PermissionPosture,
+    sandbox_mode: SandboxMode,
+    goal_mode: Option<String>,
     dry_run: bool,
     current_fuel: u64,
     dispatch: DispatchConfig,
@@ -15787,6 +15980,8 @@ fn execute_worker(
                 .with_history(builtin_history.clone())
                 .with_active_skills(active_skills.clone())
                 .with_images(image_parts.clone())
+                .with_sandbox_mode(sandbox_mode)
+                .with_goal_mode(goal_mode.clone())
                 .with_dispatch(Some(dispatch.clone()));
             match preview_builtin_turn(&engine, preview_req) {
                 Ok(preview) => {
@@ -15843,6 +16038,8 @@ fn execute_worker(
             .with_active_skills(active_skills)
             .with_context_window(morpheus_runtime::compaction::infer_context_window(&ctx.model))
             .with_images(image_parts)
+            .with_sandbox_mode(sandbox_mode)
+            .with_goal_mode(goal_mode)
             .with_dispatch(Some(dispatch))
             .with_cancel(cancel_flag)
             .with_steer(steer_mailbox);
@@ -18518,6 +18715,38 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         handle_plan_review_key(state, key);
         return;
     }
+    // Non-blocking 1-keystroke 429 / quota-wall auto-failover banner:
+    // Enter hotswaps + retries when the composer is empty; Tab cycles options;
+    // Esc dismisses cleanly. Typing or slash commands fall through normally.
+    if state.failover_banner.is_some() && !state.is_busy() && state.slash_matches().is_empty() {
+        let composer_empty = state.input.is_empty();
+        let action = state
+            .failover_banner
+            .as_mut()
+            .map(|b| b.handle_key(key, composer_empty))
+            .unwrap_or(FailoverBannerAction::None);
+        match action {
+            FailoverBannerAction::None => {}
+            FailoverBannerAction::Dismissed => {
+                state.failover_banner = None;
+                return;
+            }
+            FailoverBannerAction::Cycled => {
+                return;
+            }
+            FailoverBannerAction::HotswapAndRetry(req) => {
+                state.execute_failover_hotswap(
+                    &req.failed_harness,
+                    &req.target,
+                    req.reason,
+                    req.prompt,
+                    req.internal,
+                    req.images,
+                );
+                return;
+            }
+        }
+    }
 
     // User keybindings (global commands only) run before the built-in map.
     if let Some(event) = binding_event(&key) {
@@ -18805,7 +19034,8 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
     let slash_matches = state.slash_matches();
     let slash_height = if !slash_matches.is_empty() {
         (slash_matches.len().min(10) as u16) + 1
-    } else if !state.queued_prompts.is_empty()
+    } else if state.failover_banner.is_some()
+        || !state.queued_prompts.is_empty()
         || state.role_toast.is_some()
         || show_orchestrator_strip
     {
@@ -18869,6 +19099,8 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
             .map(|m| m.cmd.clone())
             .collect();
         draw_slash_hints(frame, chunks[1], &slash_matches, start, selected, &p);
+    } else if let Some(banner) = &state.failover_banner {
+        draw_failover_banner(frame, chunks[1], banner, &p);
     } else if let Some(front) = state.queued_prompts.front() {
         let count = state.queued_prompts.len();
         let preview_budget = (chunks[1].width as usize).saturating_sub(56).max(12);
@@ -19608,6 +19840,33 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
             Style::default()
                 .fg(p.bg)
                 .bg(if freehand_warn { p.warning } else { p.accent })
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+    }
+    if let Some(sandbox_pill) = state.sandbox_probe.pill(state.sandbox_mode) {
+        let pill_bg = if state.sandbox_probe.is_supported() {
+            p.success
+        } else if state.sandbox_mode == SandboxMode::Strict {
+            p.error
+        } else {
+            p.warning
+        };
+        left.push(Span::styled(
+            format!(" {sandbox_pill} "),
+            Style::default()
+                .fg(p.bg)
+                .bg(pill_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(" ", Style::default().bg(p.surface)));
+    }
+    if state.goal_mode.is_some() {
+        left.push(Span::styled(
+            " ◎ goal ",
+            Style::default()
+                .fg(p.bg)
+                .bg(p.accent_alt)
                 .add_modifier(Modifier::BOLD),
         ));
         left.push(Span::styled(" ", Style::default().bg(p.surface)));
@@ -22194,108 +22453,6 @@ fn kv_line(k: &str, v: &str, p: &TuiPalette) -> Line<'static> {
     ])
 }
 
-#[derive(Debug)]
-struct SlashMatch {
-    cmd: String,
-    desc: String,
-    harness: Option<String>,
-}
-
-fn draw_slash_hints(
-    frame: &mut Frame,
-    area: Rect,
-    matches: &[SlashMatch],
-    start: usize,
-    selected: usize,
-    p: &TuiPalette,
-) {
-    frame.render_widget(Clear, area);
-    let cmd_col = matches
-        .iter()
-        .skip(start)
-        .take(10)
-        .map(|m| str_display_width(&m.cmd))
-        .max()
-        .unwrap_or(14)
-        .clamp(14, 34);
-    let mut lines = Vec::new();
-    for (offset, m) in matches.iter().skip(start).take(10).enumerate() {
-        let is_selected = start + offset == selected;
-        let row_bg = if is_selected {
-            p.surface
-        } else {
-            p.surface_alt
-        };
-        let padded_cmd = format!("{:<width$}", m.cmd, width = cmd_col);
-        let mut spans = vec![
-            Span::styled(
-                if is_selected { " ▸ " } else { "   " },
-                Style::default()
-                    .fg(p.accent)
-                    .bg(row_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                padded_cmd.clone(),
-                Style::default()
-                    .fg(if m.harness.is_some() {
-                        p.accent_alt
-                    } else {
-                        p.accent
-                    })
-                    .bg(row_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ];
-        if let Some(h) = &m.harness {
-            spans.push(Span::styled(
-                format!("[{h}] "),
-                Style::default()
-                    .fg(p.accent_alt)
-                    .bg(row_bg)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        spans.push(Span::styled(
-            format!(" {}", m.desc),
-            Style::default()
-                .fg(if is_selected { p.text } else { p.text_dim })
-                .bg(row_bg),
-        ));
-        // Fill the rest of the row so the selected background spans the full
-        // palette width instead of stopping at the description.
-        let used = 3
-            + str_display_width(&padded_cmd) as u16
-            + m.harness
-                .as_ref()
-                .map(|h| str_display_width(&format!("[{h}] ")) as u16)
-                .unwrap_or(0)
-            + str_display_width(&format!(" {}", m.desc)) as u16;
-        let pad = area.width.saturating_sub(used) as usize;
-        if pad > 0 {
-            spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
-        }
-        lines.push(Line::from(spans));
-    }
-    let counter = if matches.len() > 10 {
-        format!("  {}/{}", selected + 1, matches.len())
-    } else {
-        String::new()
-    };
-    lines.push(Line::from(vec![
-        Span::styled("   ", Style::default().bg(p.surface_alt)),
-        Span::styled(
-            "↑/↓ move · Enter choose · Tab complete",
-            Style::default().fg(p.muted).bg(p.surface_alt),
-        ),
-        Span::styled(counter, Style::default().fg(p.muted).bg(p.surface_alt)),
-    ]));
-    frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(p.surface_alt)),
-        area,
-    );
-}
-
 fn draw_composer(
     frame: &mut Frame,
     area: Rect,
@@ -22339,15 +22496,24 @@ fn draw_composer(
                 Span::styled("▎ ", Style::default().fg(bar_color).bg(p.surface)),
                 Span::styled(
                     if state.dry_run {
-                        "ask (dry-run preview) or type / for commands..."
+                        Cow::Borrowed("ask (dry-run preview) or type / for commands...")
+                    } else if let Some(goal) = state.goal_mode.as_deref() {
+                        Cow::Owned(format!(
+                            "goal: {} (/goal off to clear)...",
+                            truncate_single_line(goal, wrap_w.saturating_sub(28).max(16))
+                        ))
                     } else if state.role == "orchestrator" {
                         if state.orchestrator_team.delegation_active() {
-                            "orchestrate a task (Ctrl+G to edit team), or type / for commands..."
+                            Cow::Borrowed(
+                                "orchestrate a task (Ctrl+G to edit team), or type / for commands...",
+                            )
                         } else {
-                            "orchestrate solo, or press Ctrl+G to configure implementer/reviewer team..."
+                            Cow::Borrowed(
+                                "orchestrate solo, or press Ctrl+G to configure implementer/reviewer team...",
+                            )
                         }
                     } else {
-                        "ask anything, or type / for commands..."
+                        Cow::Borrowed("ask anything, or type / for commands...")
                     },
                     Style::default().fg(p.muted).bg(p.surface),
                 ),
@@ -22507,6 +22673,11 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         Cow::Borrowed(
             " Enter: queue · Alt+S: steer · Ctrl+S: force-send · Esc: cancel · Alt+G: git · Alt+A: agents · Ctrl+O: tools",
         )
+    } else if let Some(banner) = &state.failover_banner {
+        Cow::Owned(format!(
+            " ⚡ Failover ready: Enter hotswap to {} · Tab next option · Esc dismiss · or keep typing",
+            banner.selected().harness
+        ))
     } else if active_needs_account_hint {
         Cow::Owned(format!(
             " /login {} to switch account · /auth accounts · Ctrl+P models · Enter send · Ctrl+C quit",
@@ -22537,6 +22708,11 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
             " pinned skills ({}): {} · /skills unpin <name> · Enter send · Ctrl+P models",
             state.pinned_skills.len(),
             state.pinned_skills.join(", ")
+        ))
+    } else if let Some(goal) = state.goal_mode.as_deref() {
+        Cow::Owned(format!(
+            " ◎ goal active: {} · /goal off to clear · Enter send · Ctrl+P models",
+            truncate_single_line(goal, 44)
         ))
     } else if state.resumed_meta.is_some() {
         Cow::Borrowed(
@@ -22654,669 +22830,6 @@ fn list_memory_profiles() -> Vec<String> {
         names.insert(0, "default".to_string());
     }
     names
-}
-
-fn is_morpheus_command(slash_cmd: &str) -> bool {
-    crate::commands::is_builtin_slash_name(slash_cmd)
-}
-
-/// Next highlighted palette row, wrapping at both ends. `None` when there is
-/// nothing to select.
-fn next_slash_selection(current: usize, len: usize, forward: bool) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    let current = current.min(len - 1);
-    Some(if forward {
-        (current + 1) % len
-    } else if current == 0 {
-        len - 1
-    } else {
-        current - 1
-    })
-}
-
-/// First visible row of a palette window that keeps `selected` in view.
-fn slash_window_start(len: usize, selected: usize, visible: usize) -> usize {
-    if len == 0 || visible == 0 {
-        return 0;
-    }
-    let visible = visible.min(len);
-    selected
-        .min(len - 1)
-        .saturating_sub(visible - 1)
-        .min(len - visible)
-}
-
-#[derive(Default)]
-struct SlashCompleteCtx<'a> {
-    skills: &'a [morpheus_runtime::Skill],
-    pinned_skills: &'a [String],
-    models: &'a [String],
-    mcp_servers: &'a [String],
-    themes: &'a [String],
-}
-
-fn parse_harness_passthrough_command(cmd: &str) -> Option<(&'static str, &str)> {
-    let (prefix, native) = cmd.split_once(':')?;
-    if native.is_empty() || native.contains(':') {
-        return None;
-    }
-    let spec = adapter_for(prefix).ok()?;
-    if is_builtin_harness(spec.name) {
-        return None;
-    }
-    Some((spec.name, native))
-}
-
-fn native_harness_commands(harness: &str) -> &'static [(&'static str, &'static str)] {
-    match harness {
-        "agy" => &[
-            ("goal", "Run until the specified goal is completely finished"),
-            ("plan", "Step-by-step planning before execution"),
-            ("grill-me", "Align on a plan through interactive Q&A"),
-            ("teamwork", "Coordinate a team of autonomous agents"),
-            ("learn", "Persist a lesson or behavior for future tasks"),
-            ("boost", "Deep thinking and rigorous verification mode"),
-            ("schedule", "Run an instruction on a timer or recurring schedule"),
-            ("browser", "Web browsing and web app interaction"),
-            ("compact", "Compact AGY native conversation context"),
-        ],
-        "claude" => &[
-            ("mcp", "Manage Claude Code MCP servers"),
-            ("agents", "Manage custom Claude Code subagents"),
-            ("review", "Request a code review"),
-            ("cost", "Show Claude Code token usage and cost"),
-            ("doctor", "Check Claude Code installation health"),
-            ("permissions", "Inspect or update tool permissions"),
-            ("memory", "Edit CLAUDE.md memory files"),
-            ("init", "Initialize CLAUDE.md in workspace"),
-            ("compact", "Compact Claude Code conversation context"),
-        ],
-        "codex" => &[
-            ("review", "Run Codex code review against repository"),
-            ("diff", "Show git diff in Codex"),
-            ("approvals", "Inspect Codex approval policy"),
-            ("mcp", "Inspect Codex MCP servers"),
-            ("compact", "Compact Codex conversation context"),
-        ],
-        "opencode" => &[
-            ("agents", "Switch or list OpenCode agents"),
-            ("mcp", "Manage OpenCode MCP servers"),
-            ("connect", "Connect an OpenCode provider"),
-            ("undo", "Undo last OpenCode edit"),
-            ("redo", "Redo last OpenCode edit"),
-            ("share", "Share current OpenCode session"),
-            ("compact", "Compact OpenCode session context"),
-        ],
-        "pi" => &[
-            ("mcp", "Manage Pi MCP servers"),
-            ("extensions", "List Pi extensions"),
-            ("share", "Share Pi session"),
-        ],
-        _ => &[],
-    }
-}
-
-fn build_skill_slash_invocation(skill: &morpheus_runtime::Skill, args: &str) -> (String, String) {
-    let trimmed_args = args.trim();
-    if skill.body.contains("$ARGUMENTS") {
-        let mut expanded = skill.clone();
-        expanded.body = skill.body.replace("$ARGUMENTS", trimmed_args);
-        let prompt = if trimmed_args.is_empty() {
-            format!("Follow skill `{}`.", skill.name)
-        } else {
-            trimmed_args.to_string()
-        };
-        (expanded.prompt_block(), prompt)
-    } else {
-        let prompt = if trimmed_args.is_empty() {
-            format!("Follow skill `{}`.", skill.name)
-        } else {
-            trimmed_args.to_string()
-        };
-        (skill.prompt_block(), prompt)
-    }
-}
-
-#[cfg(test)]
-fn matching_slash_commands(
-    input: &str,
-    harness: &str,
-    harness_commands: &[(String, String)],
-    custom_commands: &[morpheus_runtime::CustomCommand],
-) -> Vec<SlashMatch> {
-    matching_slash_commands_with_ctx(
-        input,
-        harness,
-        harness_commands,
-        custom_commands,
-        &SlashCompleteCtx::default(),
-    )
-}
-
-fn matching_slash_commands_with_ctx(
-    input: &str,
-    harness: &str,
-    harness_commands: &[(String, String)],
-    custom_commands: &[morpheus_runtime::CustomCommand],
-    ctx: &SlashCompleteCtx<'_>,
-) -> Vec<SlashMatch> {
-    if !input.starts_with('/') {
-        return Vec::new();
-    }
-    if let Some((head, rest_raw)) = input.split_once(' ') {
-        if head[1..].contains('/') {
-            return Vec::new();
-        }
-        return matching_slash_arguments(head, rest_raw, ctx);
-    }
-    if input[1..].contains('/') {
-        return Vec::new();
-    }
-
-    // Explicit `/<harness>:<cmd>` passthrough completion (including commands
-    // normally shadowed by Morpheus such as `/agy:plan`, `/claude:mcp`,
-    // `/codex:diff`, `/opencode:undo`).
-    if let Some((prefix_raw, cmd_prefix)) = input[1..].split_once(':') {
-        if let Ok(spec) = adapter_for(prefix_raw) {
-            if !is_builtin_harness(spec.name) {
-                let mut out = Vec::new();
-                for (name, desc) in native_harness_commands(spec.name) {
-                    if name.starts_with(cmd_prefix) {
-                        out.push(SlashMatch {
-                            cmd: format!("/{}:{name}", spec.name),
-                            desc: format!("{desc} (native {} passthrough)", spec.name),
-                            harness: Some(spec.name.to_string()),
-                        });
-                    }
-                }
-                if spec.name == harness {
-                    for (name, desc) in harness_commands {
-                        let cmd = format!("/{}:{name}", spec.name);
-                        if name.starts_with(cmd_prefix) && !out.iter().any(|m| m.cmd == cmd) {
-                            out.push(SlashMatch {
-                                cmd,
-                                desc: desc.clone(),
-                                harness: Some(spec.name.to_string()),
-                            });
-                        }
-                    }
-                }
-                return out;
-            }
-        }
-        return Vec::new();
-    }
-
-    let mut out: Vec<SlashMatch> = SLASH_COMMANDS
-        .iter()
-        .filter(|(cmd, _)| cmd.starts_with(input))
-        .map(|(cmd, desc)| SlashMatch {
-            cmd: (*cmd).to_string(),
-            desc: (*desc).to_string(),
-            harness: None,
-        })
-        .collect();
-    for command in custom_commands {
-        let cmd = format!("/{}", command.name);
-        if is_morpheus_command(&cmd) || !cmd.starts_with(input) {
-            continue;
-        }
-        out.push(SlashMatch {
-            cmd,
-            desc: command.description.clone(),
-            harness: Some("morpheus".to_string()),
-        });
-    }
-    for skill in ctx.skills {
-        if skill.disable_slash_command {
-            continue;
-        }
-        let cmd = format!("/{}", skill.name);
-        if is_morpheus_command(&cmd)
-            || !cmd.starts_with(input)
-            || out.iter().any(|existing| existing.cmd == cmd)
-        {
-            continue;
-        }
-        let badge = if skill.is_compiled() { "dag" } else { "skill" };
-        let pinned_prefix = if ctx
-            .pinned_skills
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&skill.name))
-        {
-            "★ "
-        } else {
-            ""
-        };
-        let base_desc = if skill.description.trim().is_empty() {
-            format!("invoke skill ({})", skill.source)
-        } else {
-            skill.description.trim().to_string()
-        };
-        let desc = match skill
-            .argument_hint
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-        {
-            Some(hint) => format!("{pinned_prefix}{hint}  {base_desc}"),
-            None => format!("{pinned_prefix}{base_desc}"),
-        };
-        out.push(SlashMatch {
-            cmd,
-            desc,
-            harness: Some(badge.to_string()),
-        });
-    }
-    for (name, desc) in harness_commands {
-        let cmd = format!("/{name}");
-        if is_morpheus_command(&cmd)
-            || !cmd.starts_with(input)
-            || out.iter().any(|existing| existing.cmd == cmd)
-        {
-            continue;
-        }
-        out.push(SlashMatch {
-            cmd,
-            desc: desc.clone(),
-            harness: Some(harness.to_string()),
-        });
-    }
-    // When on a wrapped external harness, surface escaped `/<harness>:<cmd>`
-    // entries for shadowed commands when the input prefix matches `/<harness>`.
-    if !is_builtin_harness(harness) && input.len() > 1 {
-        let escaped_prefix = format!("/{harness}:");
-        if escaped_prefix.starts_with(input) {
-            for (name, desc) in native_harness_commands(harness) {
-                if is_morpheus_command(&format!("/{name}")) {
-                    let cmd = format!("/{harness}:{name}");
-                    if !out.iter().any(|existing| existing.cmd == cmd) {
-                        out.push(SlashMatch {
-                            cmd,
-                            desc: format!("{desc} (native {harness} passthrough)"),
-                            harness: Some(harness.to_string()),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn matching_slash_arguments(
-    head: &str,
-    rest_raw: &str,
-    ctx: &SlashCompleteCtx<'_>,
-) -> Vec<SlashMatch> {
-    const BUILTIN_THEMES: &[&str] = &[
-        "morpheus",
-        "tokyo-night",
-        "catppuccin-mocha",
-        "gruvbox",
-        "nord",
-        "transparent",
-    ];
-    let rest_trimmed = rest_raw.trim_start();
-    match head {
-        "/skills" => {
-            if let Some((sub, tail)) = rest_trimmed.split_once(' ') {
-                let needle = tail.trim().to_ascii_lowercase();
-                if matches!(sub, "use" | "show" | "pin" | "unpin" | "run") {
-                    return ctx
-                        .skills
-                        .iter()
-                        .filter(|s| {
-                            if sub == "run" && !s.is_compiled() {
-                                return false;
-                            }
-                            if sub == "unpin"
-                                && !ctx
-                                    .pinned_skills
-                                    .iter()
-                                    .any(|p| p.eq_ignore_ascii_case(&s.name))
-                            {
-                                return false;
-                            }
-                            needle.is_empty() || s.name.to_ascii_lowercase().contains(&needle)
-                        })
-                        .take(20)
-                        .map(|s| SlashMatch {
-                            cmd: format!("/skills {sub} {}", s.name),
-                            desc: if s.description.is_empty() {
-                                format!("[{}]", s.source)
-                            } else {
-                                s.description.clone()
-                            },
-                            harness: Some(if s.is_compiled() {
-                                "dag".into()
-                            } else {
-                                "skill".into()
-                            }),
-                        })
-                        .collect();
-                }
-                return Vec::new();
-            }
-            let needle = rest_trimmed.to_ascii_lowercase();
-            [
-                ("use", "queue a skill for the next prompt"),
-                ("show", "inspect a skill's metadata and instructions"),
-                ("pin", "pin a skill for the entire session"),
-                ("unpin", "remove a pinned skill"),
-                ("run", "execute a compiled DAG skill in-process"),
-                ("reload", "reload discovered skills from disk"),
-                ("clear", "clear queued and pinned skills"),
-            ]
-            .into_iter()
-            .filter(|(sub, _)| needle.is_empty() || sub.starts_with(&needle))
-            .map(|(sub, desc)| SlashMatch {
-                cmd: format!("/skills {sub}"),
-                desc: desc.to_string(),
-                harness: None,
-            })
-            .collect()
-        }
-        "/model" => {
-            if rest_trimmed.contains(' ') {
-                return Vec::new();
-            }
-            let needle = rest_trimmed.to_ascii_lowercase();
-            ctx.models
-                .iter()
-                .filter(|m| needle.is_empty() || m.to_ascii_lowercase().contains(&needle))
-                .take(20)
-                .map(|m| SlashMatch {
-                    cmd: format!("/model {m}"),
-                    desc: "switch active model".to_string(),
-                    harness: None,
-                })
-                .collect()
-        }
-        "/swap" | "/harness" => {
-            if rest_trimmed.contains(' ') {
-                return Vec::new();
-            }
-            let needle = rest_trimmed.to_ascii_lowercase();
-            all_harness_specs()
-                .into_iter()
-                .filter(|spec| {
-                    spec.name != "hashmal-py"
-                        && (needle.is_empty() || spec.name.starts_with(&needle))
-                })
-                .map(|spec| SlashMatch {
-                    cmd: format!("{head} {}", spec.name),
-                    desc: theme::harness_display(spec.name).to_string(),
-                    harness: None,
-                })
-                .collect()
-        }
-        "/mcp" => {
-            if let Some((sub, tail)) = rest_trimmed.split_once(' ') {
-                let needle = tail.trim().to_ascii_lowercase();
-                if matches!(
-                    sub,
-                    "show" | "tools" | "probe" | "call" | "remove" | "import" | "enable" | "disable"
-                ) && !tail.trim().contains(' ')
-                {
-                    return ctx
-                        .mcp_servers
-                        .iter()
-                        .filter(|s| needle.is_empty() || s.to_ascii_lowercase().contains(&needle))
-                        .take(20)
-                        .map(|s| SlashMatch {
-                            cmd: format!("/mcp {sub} {s}"),
-                            desc: "MCP server".to_string(),
-                            harness: None,
-                        })
-                        .collect();
-                }
-                return Vec::new();
-            }
-            let needle = rest_trimmed.to_ascii_lowercase();
-            let mut out: Vec<SlashMatch> = [
-                ("list", "list discovered MCP servers"),
-                ("show", "inspect an MCP server"),
-                ("tools", "probe live MCP tools"),
-                ("call", "invoke an MCP tool"),
-                ("add", "add a new MCP server"),
-                ("import", "import a foreign MCP server"),
-                ("enable", "enable an MCP server"),
-                ("disable", "disable an MCP server"),
-                ("remove", "remove an MCP server"),
-                ("reload", "reload MCP sessions and tool cache"),
-            ]
-            .into_iter()
-            .filter(|(sub, _)| needle.is_empty() || sub.starts_with(&needle))
-            .map(|(sub, desc)| SlashMatch {
-                cmd: format!("/mcp {sub}"),
-                desc: desc.to_string(),
-                harness: None,
-            })
-            .collect();
-            for server in ctx.mcp_servers {
-                if needle.is_empty() || server.to_ascii_lowercase().contains(&needle) {
-                    out.push(SlashMatch {
-                        cmd: format!("/mcp show {server}"),
-                        desc: format!("inspect MCP server `{server}`"),
-                        harness: Some("mcp".to_string()),
-                    });
-                }
-            }
-            out
-        }
-        "/theme" => {
-            if rest_trimmed.contains(' ') {
-                return Vec::new();
-            }
-            let needle = rest_trimmed.to_ascii_lowercase();
-            let candidates: Vec<&str> = if ctx.themes.is_empty() {
-                BUILTIN_THEMES.to_vec()
-            } else {
-                ctx.themes.iter().map(String::as_str).collect()
-            };
-            candidates
-                .into_iter()
-                .filter(|t| needle.is_empty() || t.to_ascii_lowercase().starts_with(&needle))
-                .map(|t| SlashMatch {
-                    cmd: format!("/theme {t}"),
-                    desc: "switch color palette".to_string(),
-                    harness: None,
-                })
-                .collect()
-        }
-        _ => {
-            // Show argument-hint when typing `/<skill-name> ` (with no args yet).
-            if rest_trimmed.is_empty() && !is_morpheus_command(head) {
-                if let Some(skill_name) = head.strip_prefix('/') {
-                    if let Some(skill) = ctx.skills.iter().find(|s| {
-                        !s.disable_slash_command && s.name.eq_ignore_ascii_case(skill_name)
-                    }) {
-                        let hint = skill
-                            .argument_hint
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|h| !h.is_empty())
-                            .unwrap_or_else(|| {
-                                if skill.is_compiled() && skill.body.trim().is_empty() {
-                                    "[KEY=VALUE ...]"
-                                } else {
-                                    "[args]"
-                                }
-                            });
-                        let desc = if skill.description.trim().is_empty() {
-                            hint.to_string()
-                        } else {
-                            format!("{hint}  {}", skill.description.trim())
-                        };
-                        return vec![SlashMatch {
-                            cmd: format!("/{}", skill.name),
-                            desc,
-                            harness: Some(if skill.is_compiled() {
-                                "dag".into()
-                            } else {
-                                "skill".into()
-                            }),
-                        }];
-                    }
-                }
-            }
-            Vec::new()
-        }
-    }
-}
-
-fn discover_custom_commands(dir: &std::path::Path) -> Vec<morpheus_runtime::CustomCommand> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    morpheus_runtime::custom_commands::discover(
-        dir,
-        home.as_deref(),
-        morpheus_runtime::is_workspace_trusted(dir),
-    )
-}
-
-fn discover_harness_commands(dir: &std::path::Path, harness: &str) -> Vec<(String, String)> {
-    let mut cmds: Vec<(String, String)> = Vec::new();
-    let mut push_unique = |name: String, desc: String| {
-        let clean = name.trim().trim_start_matches('/').to_string();
-        if clean.is_empty() || is_morpheus_command(&format!("/{clean}")) {
-            return;
-        }
-        if !cmds.iter().any(|(n, _)| n == &clean) {
-            cmds.push((clean, desc));
-        }
-    };
-
-    match harness {
-        "agy" => {
-            for (name, desc) in [
-                (
-                    "goal",
-                    "Run until the specified goal is completely finished",
-                ),
-                ("plan", "Step-by-step planning before execution"),
-                ("grill-me", "Align on a plan through interactive Q&A"),
-                ("teamwork", "Coordinate a team of autonomous agents"),
-                ("learn", "Persist a lesson or behavior for future tasks"),
-                ("boost", "Deep thinking and rigorous verification mode"),
-                (
-                    "schedule",
-                    "Run an instruction on a timer or recurring schedule",
-                ),
-                ("browser", "Web browsing and web app interaction"),
-            ] {
-                push_unique(name.into(), desc.into());
-            }
-        }
-        "claude" => {
-            for (name, desc) in [
-                ("mcp", "Manage Claude Code MCP servers"),
-                ("agents", "Manage custom Claude Code subagents"),
-                ("review", "Request a code review"),
-                ("cost", "Show Claude Code token usage and cost"),
-                ("doctor", "Check Claude Code installation health"),
-                ("permissions", "Inspect or update tool permissions"),
-                ("memory", "Edit CLAUDE.md memory files"),
-                ("init", "Initialize CLAUDE.md in workspace"),
-            ] {
-                push_unique(name.into(), desc.into());
-            }
-        }
-        "codex" => {
-            for (name, desc) in [
-                ("review", "Run Codex code review against repository"),
-                ("diff", "Show git diff in Codex"),
-                ("approvals", "Inspect Codex approval policy"),
-                ("mcp", "Inspect Codex MCP servers"),
-            ] {
-                push_unique(name.into(), desc.into());
-            }
-        }
-        "opencode" => {
-            for (name, desc) in [
-                ("agents", "Switch or list OpenCode agents"),
-                ("mcp", "Manage OpenCode MCP servers"),
-                ("connect", "Connect an OpenCode provider"),
-                ("undo", "Undo last OpenCode edit"),
-                ("redo", "Redo last OpenCode edit"),
-                ("share", "Share current OpenCode session"),
-            ] {
-                push_unique(name.into(), desc.into());
-            }
-        }
-        "pi" => {
-            for (name, desc) in [
-                ("mcp", "Manage Pi MCP servers"),
-                ("extensions", "List Pi extensions"),
-                ("share", "Share Pi session"),
-            ] {
-                push_unique(name.into(), desc.into());
-            }
-        }
-        _ => {}
-    }
-
-    let home = std::env::var("HOME").ok().map(PathBuf::from);
-    let mut scan_dirs: Vec<PathBuf> = Vec::new();
-    match harness {
-        "claude" => {
-            scan_dirs.push(dir.join(".claude").join("commands"));
-            if let Some(h) = &home {
-                scan_dirs.push(h.join(".claude").join("commands"));
-            }
-        }
-        "opencode" => {
-            scan_dirs.push(dir.join(".opencode").join("command"));
-            if let Some(h) = &home {
-                scan_dirs.push(h.join(".config").join("opencode").join("command"));
-            }
-        }
-        "pi" => {
-            if let Some(h) = &home {
-                scan_dirs.push(h.join(".pi").join("agent").join("prompts"));
-            }
-        }
-        _ => {}
-    }
-    for sd in scan_dirs {
-        let Ok(entries) = std::fs::read_dir(&sd) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
-            }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                let first_line = read_file_head_utf8(&path, 4096)
-                    .and_then(|s| {
-                        s.lines()
-                            .find(|l| !l.trim().is_empty() && !l.trim().starts_with("---"))
-                            .map(|l| {
-                                l.trim()
-                                    .trim_start_matches('#')
-                                    .trim()
-                                    .chars()
-                                    .take(60)
-                                    .collect::<String>()
-                            })
-                    })
-                    .unwrap_or_else(|| format!("{harness} custom command"));
-                push_unique(stem.to_string(), first_line);
-            }
-        }
-    }
-    cmds
-}
-
-fn read_file_head_utf8(path: &Path, max_bytes: usize) -> Option<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::with_capacity(max_bytes.min(4096));
-    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn handle_skills_modal_key(state: &mut TuiState, key: KeyEvent) {

@@ -22,7 +22,9 @@ use morpheus_core::{
 use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
 };
-use morpheus_runtime::plan::{execute_plan, plan_status, render_results_block, validate_plan};
+use morpheus_runtime::plan::{
+    execute_plan_with_options, plan_status, render_results_block, validate_plan, PlanRunOptions,
+};
 use morpheus_runtime::profiles::{
     default_profiles, prompt_section_names, toolset_names, workspace_mask, workspace_names,
 };
@@ -148,6 +150,8 @@ pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
         "voice",
         "gitview",
         "git",
+        "hooks",
+        "goal",
         "help",
         "?",
     ];
@@ -200,8 +204,14 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Secrets { action }) => cmd_secrets(app, action),
         Some(Command::Trust { path, revoke, list }) => cmd_trust(app, path, revoke, list),
         Some(Command::Run(args)) => cmd_run(app, args),
-        Some(Command::Plan { action }) => cmd_plan(app, action),
-        Some(Command::Runs { action }) => cmd_runs(app, action),
+        Some(Command::Plan {
+            parallel_writers,
+            action,
+        }) => cmd_plan(app, action, parallel_writers),
+        Some(Command::Runs {
+            parallel_writers,
+            action,
+        }) => cmd_runs(app, action, parallel_writers),
         Some(Command::Agents { action }) => cmd_agents(app, action),
         Some(Command::Tasks { action }) => cmd_tasks(app, action),
         Some(Command::Artifacts { action }) => cmd_artifacts(app, action),
@@ -215,6 +225,7 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Sessions { action }) => cmd_sessions(app, action),
         Some(Command::Skills { action }) => cmd_skills(app, action),
         Some(Command::Plugins { action }) => cmd_plugins(app, action),
+        Some(Command::Hooks) => cmd_hooks(app),
         Some(Command::Stash { action }) => cmd_stash(app, action),
         Some(Command::Remote(args)) => crate::remote::run_remote_bridge(app, args),
         Some(Command::Capabilities { harness }) => cmd_capabilities(app, harness),
@@ -229,6 +240,99 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
             base_url,
         }) => pane::run(app, role, harness, provider, base_url),
     }
+}
+
+pub(crate) fn format_hooks_report(registry: &morpheus_runtime::HookRegistry) -> String {
+    let hooks = registry.list_hooks();
+    let trusted = registry.workspace_trusted();
+    let skipped = registry.skipped_workspace_sources();
+    let mut out = String::new();
+    let trust_label = if trusted { "trusted" } else { "untrusted" };
+    let _ = writeln!(
+        out,
+        "workspace trust: {trust_label} · {} hook(s) active",
+        hooks.len()
+    );
+    if hooks.is_empty() {
+        out.push_str(
+            "\nNo lifecycle hooks discovered.\nChecked: .agents/hooks.json, .morpheus/hooks.json, .claude/settings.json, ~/.config/morpheus/hooks.json, ~/.gemini/config/hooks.json, ~/.claude/settings.json",
+        );
+    } else {
+        for hook in &hooks {
+            let matcher = hook.matcher.as_deref().unwrap_or("*");
+            let cmd = if hook.args.is_empty() {
+                hook.command.clone()
+            } else {
+                format!("{} {}", hook.command, hook.args.join(" "))
+            };
+            let policy = if hook.fail_closed {
+                "fail-closed"
+            } else {
+                "fail-open"
+            };
+            let name_prefix = hook
+                .name
+                .as_deref()
+                .map(|n| format!("{n} · "))
+                .unwrap_or_default();
+            let _ = write!(
+                out,
+                "\n- [{}] {} ({}) · {}matcher={} · cmd=`{}` · {}ms · {}",
+                hook.source.label(),
+                hook.event.as_str(),
+                if hook.workspace_trusted {
+                    "trusted"
+                } else {
+                    "user/untrusted"
+                },
+                name_prefix,
+                matcher,
+                cmd,
+                hook.timeout_ms,
+                policy,
+            );
+        }
+    }
+    if !skipped.is_empty() {
+        out.push_str("\n\nSkipped untrusted workspace hook file(s) (run `morpheus trust` to enable):");
+        for path in skipped {
+            let _ = write!(out, "\n- {}", path.display());
+        }
+    }
+    out
+}
+
+fn sandbox_preview_json(applies_to_harness: bool) -> Value {
+    let mode = crate::cli::effective_sandbox_mode();
+    let probe = morpheus_runtime::SandboxProbe::detect();
+    json!({
+        "mode": mode.as_str(),
+        "backend": probe.backend.as_str(),
+        "supported": probe.is_supported(),
+        "applies_to_harness": applies_to_harness,
+    })
+}
+
+fn cmd_hooks(app: &App) -> Result<i32, CliError> {
+    let registry = morpheus_runtime::HookRegistry::discover(&app.dir);
+    let hooks = registry.list_hooks();
+    let skipped: Vec<String> = registry
+        .skipped_workspace_sources()
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let human = format_hooks_report(&registry);
+    let value = json!({
+        "version": "morpheus-hooks/v1",
+        "status": "ok",
+        "workspace": app.dir.display().to_string(),
+        "workspace_trusted": registry.workspace_trusted(),
+        "count": hooks.len(),
+        "hooks": hooks,
+        "skipped_workspace_sources": skipped,
+    });
+    app.emit(&human, value);
+    Ok(0)
 }
 
 fn cmd_stash(app: &App, action: Option<crate::cli::StashCmd>) -> Result<i32, CliError> {
@@ -2829,7 +2933,7 @@ fn cmd_run(app: &App, args: RunArgs) -> Result<i32, CliError> {
     execute_run(app, &engine, &RunSpec::from_args(args))
 }
 
-fn cmd_plan(app: &App, action: Option<PlanCmd>) -> Result<i32, CliError> {
+fn cmd_plan(app: &App, action: Option<PlanCmd>, parallel_writers: bool) -> Result<i32, CliError> {
     let engine = app.engine()?;
     match action.unwrap_or(PlanCmd::List) {
         PlanCmd::List => {
@@ -2899,7 +3003,14 @@ fn cmd_plan(app: &App, action: Option<PlanCmd>) -> Result<i32, CliError> {
             }
             Ok(0)
         }
-        PlanCmd::Resume { id } => cmd_plan_resume(app, &engine, id.as_deref()),
+        PlanCmd::Resume { id } => cmd_plan_resume(
+            app,
+            &engine,
+            id.as_deref(),
+            PlanRunOptions {
+                isolated_worktrees: parallel_writers,
+            },
+        ),
     }
 }
 
@@ -3143,7 +3254,7 @@ fn cmd_agents(app: &App, action: Option<AgentsCmd>) -> Result<i32, CliError> {
     Ok(0)
 }
 
-fn cmd_runs(app: &App, action: Option<RunsCmd>) -> Result<i32, CliError> {
+fn cmd_runs(app: &App, action: Option<RunsCmd>, parallel_writers: bool) -> Result<i32, CliError> {
     let engine = app.engine()?;
     match action.unwrap_or(RunsCmd::List) {
         RunsCmd::List => {
@@ -3202,7 +3313,14 @@ fn cmd_runs(app: &App, action: Option<RunsCmd>) -> Result<i32, CliError> {
             }
             Ok(0)
         }
-        RunsCmd::Resume { id } => cmd_plan_resume(app, &engine, id.as_deref()),
+        RunsCmd::Resume { id } => cmd_plan_resume(
+            app,
+            &engine,
+            id.as_deref(),
+            PlanRunOptions {
+                isolated_worktrees: parallel_writers,
+            },
+        ),
     }
 }
 
@@ -3416,7 +3534,7 @@ fn cmd_tasks(app: &App, action: Option<TasksCmd>) -> Result<i32, CliError> {
             let (journal, step_id) = resolve_task_journal(engine.state_dir(), &id, run.as_deref())?;
             let run_id = journal.run_id();
             let _reset = journal.reset_step_for_retry(&step_id)?;
-            cmd_plan_resume(app, &engine, Some(&run_id))
+            cmd_plan_resume(app, &engine, Some(&run_id), PlanRunOptions::default())
         }
     }
 }
@@ -3610,7 +3728,12 @@ fn cmd_artifacts(app: &App, action: Option<ArtifactsCmd>) -> Result<i32, CliErro
     }
 }
 
-fn cmd_plan_resume(app: &App, engine: &MorpheusEngine, id: Option<&str>) -> Result<i32, CliError> {
+fn cmd_plan_resume(
+    app: &App,
+    engine: &MorpheusEngine,
+    id: Option<&str>,
+    options: PlanRunOptions,
+) -> Result<i32, CliError> {
     let id = match id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => id.to_string(),
         None => {
@@ -3654,7 +3777,8 @@ fn cmd_plan_resume(app: &App, engine: &MorpheusEngine, id: Option<&str>) -> Resu
         worktree_wave: std::sync::Arc::new(std::sync::Mutex::new(None)),
     };
     runner.attach_journal(journal)?;
-    let outcome = execute_plan(&run.plan, &mut runner, DEFAULT_PLAN_STEP_TIMEOUT_MS);
+    let outcome =
+        execute_plan_with_options(&run.plan, &mut runner, DEFAULT_PLAN_STEP_TIMEOUT_MS, &options);
     let cancelled = runner.is_cancelled();
     runner.finish_run(&outcome, cancelled)?;
     let status = plan_status(&outcome);
@@ -4210,6 +4334,7 @@ fn run_dry_wire(
         "model": ctx.model,
         "tier": theme::model_tier_label(ctx.tier),
         "policy": policy_json(&shaped.policy),
+        "sandbox": sandbox_preview_json(false),
         "relaxed_axes": ctx.relaxed_axes,
         "grant": grant_json(&shaped.grant),
         "fuel": {"before": ctx.remaining_fuel, "after": shaped.metrics.next_fuel},
@@ -4292,6 +4417,7 @@ fn run_dry_native(
         "model": ctx.model,
         "tier": theme::model_tier_label(ctx.tier),
         "policy": policy_json(&ctx.policy),
+        "sandbox": sandbox_preview_json(false),
         "relaxed_axes": ctx.relaxed_axes,
         "grant": grant_json(&grant),
         "fuel": {"before": ctx.remaining_fuel, "after": preview.metrics.next_fuel},
@@ -4588,8 +4714,10 @@ fn run_builtin(
     let mut builtin_ctx = ctx.clone();
     builtin_ctx.provider = config.name.clone();
     builtin_ctx.harness = "morpheus".into();
+    let sandbox_mode = crate::cli::effective_sandbox_mode();
     let mut request = BuiltinLoopRequest::new(profile, builtin_ctx, grant, spec.prompt.clone())
-        .with_read_only(spec.read_only);
+        .with_read_only(spec.read_only)
+        .with_sandbox_mode(sandbox_mode);
     if !spec.read_only {
         let mut dispatch_cfg = dispatch_config_for(engine, engine.tab(), ctx.permission);
         if !app.json && std::env::var_os("MORPHEUS_LIVE_CHILD").is_none() {
@@ -4944,6 +5072,13 @@ fn render_builtin_preview(
     let point = last_row_point(engine)?;
     let request_sha = format!("sha256:{}", theme::short_hash(&preview.request_sha256));
     let tools_text = join_names(&preview.tools);
+    let sandbox_mode = crate::cli::effective_sandbox_mode();
+    let sandbox_probe = morpheus_runtime::SandboxProbe::detect();
+    let sandbox_text = if sandbox_mode.is_enabled() {
+        format!("{} ({})", sandbox_mode.as_str(), sandbox_probe.backend.as_str())
+    } else {
+        sandbox_mode.as_str().to_string()
+    };
     let card = theme::render_card(
         &app.theme,
         "SHAPED REQUEST · built-in loop",
@@ -4957,6 +5092,7 @@ fn render_builtin_preview(
                 format!("{} ({})", ctx.model, theme::model_tier_label(ctx.tier)),
             ),
             theme::CardRow::new("policy", policy_text(&ctx.policy)),
+            theme::CardRow::new("sandbox", sandbox_text),
             theme::CardRow::new(
                 "fuel",
                 format!("{} → {}", preview.fuel_before, preview.fuel_after),
@@ -4999,6 +5135,7 @@ fn render_builtin_preview(
         "model": ctx.model,
         "tier": theme::model_tier_label(ctx.tier),
         "policy": policy_json(&ctx.policy),
+        "sandbox": sandbox_preview_json(true),
         "grant": grant_json(&grant),
         "tools": preview.tools,
         "tools_count": preview.tools_count,

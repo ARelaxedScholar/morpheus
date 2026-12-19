@@ -33,15 +33,16 @@ Launch `morpheus` (or run `morpheus absorb`) in any repo and get an instant, rea
 - Unified workspace & global rules (`/rules`: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, global `~/.config/morpheus/rules/`).
 - Cross-harness Agent Skills (`/skills`), MCP servers across 12+ tools (`/mcp`), and searchable past sessions (`/resume`).
 
-### 2. 13 ms `Ctrl+P` Mid-Thread Hotswap & Quota-Wall Survival
-Hit a rate limit, context wall, or model blind spot? Press **`Ctrl+P`** (or `/swap`) to switch mid-conversation between Claude Code, Codex, AGY, OpenCode, Pi, Reasonix, or Morpheus's built-in 4-tool loop via a **13 ms sealed SHA-256 handoff packet**, or run `/naked on` for verbatim native handoffs. One thread, every model, zero lock-in.
+### 2. 13 ms `Ctrl+P` Hotswap, 1-Keystroke 429 Auto-Failover & Multimodal CLIs
+Hit a rate limit, quota wall, or model blind spot? Press **`Ctrl+P`** (or `/swap`) to switch mid-conversation between Claude Code, Codex, AGY, OpenCode, Pi, Reasonix, or Morpheus's built-in 4-tool loop via a **13 ms sealed SHA-256 handoff packet** (or `/naked on` for verbatim native handoffs). When any harness hits a `429`, quota limit, `529` overload, or `403` auth wall, an inline banner lets you press **`Enter`** to seal the handoff, hotswap to the next ready harness, and auto-retry (`Tab` cycles candidates, `Esc` dismisses). Pasted images forward natively across `claude`, `codex`, `opencode`, `pi`, and ACP harnesses.
 
-### 3. Terminal-Native Safety & Zero-Bloat Context Control
-- **Non-invasive Git `/undo`:** Automatic per-turn snapshots using a temporary `GIT_INDEX_FILE` under `refs/morpheus/checkpoints/*` (never touches `HEAD`, `.git/index`, or `git stash`), reversible `/undo`, colorized `/diff`, and isolated `/worktree` tabs.
+### 3. Terminal-Native Safety, Hooks, Sandbox & Zero-Bloat Context
+- **Non-invasive Git `/undo` & Stage 2 `--parallel-writers`:** Automatic per-turn snapshots using a temporary `GIT_INDEX_FILE` under `refs/morpheus/checkpoints/*` (never touches `HEAD`, `.git/index`, or `git stash`), reversible `/undo`, colorized `/diff`, `/worktree` tabs, and opt-in `morpheus plan --parallel-writers` isolated Git worktree waves with atomic conflict rollback.
+- **OS-Level `--sandbox` (`off|auto|strict`):** Zero-VM, sub-millisecond `bash` sandboxing via Linux `bwrap` (workspace RW, system toolchains RO, `--tmpfs /tmp`, masking `~/.ssh`/`~/.aws`/`~/.gnupg`/`secrets.toml`) and macOS `sandbox-exec` SBPL profiles, with fail-closed `strict` mode and a live status-bar pill (`sandbox:bwrap` / `sandbox:sbpl`).
+- **6-Event Lifecycle Hooks (`hooks.json`) & `/goal`:** Discover `~/.config/morpheus/hooks.json`, `~/.gemini/config/hooks.json`, and Claude `settings.json` hooks (plus trusted workspace `.agents/hooks.json` / `.morpheus/hooks.json`) with zero-subprocess fast paths (`morpheus hooks` / `/hooks`), plus `/goal <objective>` fuel-bounded verification loops.
 - **Deterministic `morpheus verify` Marks:** Knowledge cards promote to `[verified]` only after a real deterministic check passes (command exit code, content hash, or Verus proof), anchored in a SHA-256 hash-chained ledger.
 - **Zero-LLM Deterministic Blackhole Compaction:** `/compact` and auto-compaction collapse superseded file reads and verbose tool dumps into lossless `sha256:` recallable handles with **0 LLM calls**, 0 token burn, and exact preservation of file paths, diffs, errors, and Marks.
-- **Lazy MCP Tool Search:** When `>12` MCP tools exist, Morpheus swaps bloated tool schemas for `mcp_search_tools` + `mcp_call` on demand, surfacing live harness-tax telemetry right in the status bar.
-- **AGY / Claude / Agent-Skills Compatible `/skills`:** Interactive `/skills` modal, auto-registered `/<skill>` slash commands, multi-skill pinning, symlink discovery, and bundled resource loading.
+- **Lazy MCP Tool Search & `/skills`:** When `>12` MCP tools exist, Morpheus swaps bloated tool schemas for `mcp_search_tools` + `mcp_call` on demand, alongside an interactive `/skills` fuzzy modal and auto-registered `/<skill>` slash commands.
 
 ---
 
@@ -117,7 +118,7 @@ Full threat model and responsible disclosure: [SECURITY.md](SECURITY.md).
 
 ## Documentation & Community
 
-- **[docs/REFERENCE.md](docs/REFERENCE.md):** Full reference manual (supported harnesses, `/skills`, `/rules`, `/mcp`, project commands, shortcuts, `/bug`, headless CLI, orchestration plans, JSON schemas, memory/verification).
+- **[docs/REFERENCE.md](docs/REFERENCE.md):** Full reference manual (supported harnesses, 429 auto-failover, native CLI images, `hooks.json`, `/goal`, `--sandbox`, `--parallel-writers`, `/skills`, `/rules`, `/mcp`, shortcuts, `/bug`, headless CLI, memory/verification).
 - **[docs/PERFORMANCE.md](docs/PERFORMANCE.md):** Full benchmark methodology and regression budgets.
 - **[SECURITY.md](SECURITY.md)** | **[CONTRIBUTING.md](CONTRIBUTING.md)** | **[CHANGELOG.md](CHANGELOG.md)** | **[LICENSE](LICENSE)** (MIT)
 - Hit a bug? Run `/bug <description>` inside Morpheus to generate a locally redacted diagnostic report.
