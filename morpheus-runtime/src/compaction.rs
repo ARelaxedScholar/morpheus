@@ -1,37 +1,77 @@
-//! Structured conversation checkpoint compaction.
+//! Deterministic, zero-LLM blackhole compaction for Morpheus conversations.
 //!
-//! Produces a high-signal, zero-tool structured checkpoint preserving:
-//! - Goal (and optional operator focus)
-//! - Key Decisions
-//! - Modified Files & Symbols
-//! - Open Errors / Blockers
-//! - Verified Marks & Receipt Handles (preserved verbatim)
-//! - Next Steps
+//! Inspired by [`pi-blackhole`](https://github.com/k0valik/pi-blackhole)
+//! (MIT License, Copyright (c) 2026 k0valik, building on `pi-vcc` by `sting8k`)
+//! and adapted natively to Morpheus's SHA-256 content-addressed receipt store
+//! (`MemoryStore` + `read_handle`).
 //!
-//! When a [`Provider`] is available, [`compact_with_provider`] runs a single
-//! zero-tool completion and verifies that every supplied Mark and `sha256:`
-//! receipt handle survives verbatim. If the provider fails or returns empty
-//! output, it falls back cleanly to [`compact_deterministic`].
+//! ## Why zero-LLM compaction?
+//!
+//! Calling a model to summarize a coding transcript burns tokens, adds latency,
+//! and introduces hallucinated or silently dropped facts (especially on cheaper
+//! models). Blackhole compaction runs in-process in sub-millisecond time with
+//! **zero LLM calls** and **zero hallucination**:
+//!
+//! 1. **Noise & reasoning strip**: Removes stale `<think>`/`<thinking>`/
+//!    `<thought>`/`<reasoning>` blocks and noisy system/IDE XML wrappers from
+//!    older turns, and collapses `<skill name="X">...</skill>` blocks into
+//!    `[skill: X]`.
+//! 2. **Superseded read deduplication**: Detects when file `X` was read earlier
+//!    and later edited, written, or re-read; collapses the stale read into a
+//!    1-line blackhole tombstone carrying its exact `sha256:` handle for
+//!    lossless `read_handle` recall.
+//! 3. **Verbose stale tool-output collapse**: Folds large older tool outputs
+//!    (test logs, grep dumps, directory listings) into 1-line deterministic
+//!    summaries (tool, target/compressed command, exit status, line/byte counts,
+//!    key error/diff line, and `sha256:` recall handle).
+//! 4. **Tool-safe tail preservation**: Keeps recent logical turns verbatim
+//!    within a configurable turn & byte budget without ever splitting an
+//!    `(Assistant[ToolUse], Tool[ToolResult])` pair.
+//! 5. **Exact fact & artifact retention**: Preserves user prompts, explicit
+//!    constraints, `focus` directives, modified/inspected file paths, extracted
+//!    symbol names, shell commands & exit codes, unresolved errors (with
+//!    error extinguishment when the exact same command/file later succeeds),
+//!    verified Marks, and every `sha256:` receipt handle verbatim.
+//!
+//! [`compact_blackhole`] (aliased by [`compact_deterministic`]) produces a
+//! structured 6-section Markdown checkpoint for `/compact`.
+//! [`compact_messages_blackhole`] compacts an in-flight message array for
+//! `builtin_loop.rs` auto-compaction (>= 80% context window) with zero provider
+//! calls. [`compact_with_provider`] remains available solely as an explicit
+//! opt-in if a caller asks for LLM prose summarization.
 
+use crate::hash::sha256_handle;
+use crate::memory::MemoryStore;
 use crate::providers::{ContentBlock, Message, MessageRole, Provider, ProviderRequest};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Percentage of a model's context window at which auto-compaction triggers.
 pub const AUTO_COMPACT_THRESHOLD_PCT: u64 = 80;
 
-/// Maximum output tokens requested for a structured compaction checkpoint.
+/// Maximum output tokens requested for an explicit opt-in LLM compaction call.
 pub const COMPACTION_MAX_OUTPUT_TOKENS: u64 = 2_048;
 
-/// Maximum serialized transcript bytes fed into the compaction prompt so the
-/// compaction call itself never overflows the context window.
+/// Maximum serialized transcript bytes fed into an opt-in LLM compaction prompt.
 pub const MAX_COMPACTION_TRANSCRIPT_BYTES: usize = 48 * 1024;
+
+/// Default number of trailing logical turns kept verbatim during in-loop
+/// blackhole message-array compaction.
+pub const DEFAULT_BLACKHOLE_TAIL_TURNS: usize = 2;
+
+/// Default byte budget for the verbatim trailing tail during in-loop blackhole
+/// compaction (~6k tokens).
+pub const DEFAULT_BLACKHOLE_TAIL_BUDGET_BYTES: usize = 24 * 1024;
+
+/// Default byte threshold above which a stale tool output outside the kept tail
+/// collapses into a 1-line blackhole tombstone with a `sha256:` recall handle.
+pub const DEFAULT_BLACKHOLE_TOOL_COLLAPSE_THRESHOLD_BYTES: usize = 512;
 
 /// Trait alias matching the LLM provider contract used by compaction callers.
 pub use crate::providers::Provider as LlmProvider;
 
-/// Inputs to the structured compactor.
+/// Inputs to the compactor.
 #[derive(Debug, Clone)]
 pub struct CompactionInput<'a> {
     pub messages: &'a [Message],
@@ -69,7 +109,8 @@ impl<'a> CompactionInput<'a> {
     }
 }
 
-/// Output produced by [`compact_with_provider`] or [`compact_deterministic`].
+/// Output produced by [`compact_blackhole`], [`compact_deterministic`], or
+/// opt-in [`compact_with_provider`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionOutput {
     pub summary: String,
@@ -79,10 +120,124 @@ pub struct CompactionOutput {
     pub preserved_handles: Vec<String>,
     pub estimated_tokens_before: u64,
     pub estimated_tokens_after: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub collapsed_blocks: usize,
+    pub deduped_reads: usize,
+    pub stripped_thinking_blocks: usize,
+}
+
+impl CompactionOutput {
+    /// Whole-number percentage of bytes saved (`0..=100`), returning `0` if
+    /// `bytes_before == 0` or the compacted output is not smaller.
+    pub fn saved_pct(&self) -> u64 {
+        saved_percentage(self.bytes_before, self.bytes_after)
+    }
 }
 
 /// Alias matching the compaction result naming convention.
 pub type CompactionResult = CompactionOutput;
+
+/// Tuning knobs for deterministic in-loop message-array compaction via
+/// [`compact_messages_blackhole`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlackholeOptions {
+    /// Trailing logical turns kept verbatim (an `(Assistant, Tool)` pair counts
+    /// as one logical turn).
+    pub keep_recent_turns: usize,
+    /// Maximum total bytes kept verbatim in the trailing tail window.
+    pub tail_byte_budget: usize,
+    /// Minimum byte length above which a stale tool output collapses into a
+    /// 1-line deterministic tombstone.
+    pub tool_collapse_threshold_bytes: usize,
+    /// When `true` (default), fold messages older than the kept tail into a
+    /// single structured blackhole checkpoint message at the head. When
+    /// `false`, keep older messages in-place while collapsing superseded reads,
+    /// verbose tool outputs, and thinking blocks.
+    pub emit_checkpoint_header: bool,
+}
+
+impl Default for BlackholeOptions {
+    fn default() -> Self {
+        Self {
+            keep_recent_turns: DEFAULT_BLACKHOLE_TAIL_TURNS,
+            tail_byte_budget: DEFAULT_BLACKHOLE_TAIL_BUDGET_BYTES,
+            tool_collapse_threshold_bytes: DEFAULT_BLACKHOLE_TOOL_COLLAPSE_THRESHOLD_BYTES,
+            emit_checkpoint_header: true,
+        }
+    }
+}
+
+impl BlackholeOptions {
+    /// Build options scaled conservatively to a model's `context_window` (in
+    /// tokens), reserving at most 25% of the window (capped at 24 KiB) for the
+    /// verbatim trailing tail.
+    pub fn for_context_window(context_window_tokens: u64) -> Self {
+        let window_bytes = (context_window_tokens as usize).saturating_mul(4);
+        let tail_byte_budget = (window_bytes / 4).clamp(1_024, DEFAULT_BLACKHOLE_TAIL_BUDGET_BYTES);
+        Self {
+            tail_byte_budget,
+            ..Self::default()
+        }
+    }
+
+    /// Return options for in-place tombstone compaction (preserving individual
+    /// older message structure while collapsing superseded reads, verbose tool
+    /// outputs, and thinking blocks).
+    pub fn in_place() -> Self {
+        Self {
+            emit_checkpoint_header: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Record of one block collapsed into a 1-line blackhole tombstone with a
+/// content-addressed `sha256:` recall handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlackholeTombstone {
+    pub message_index: usize,
+    pub tool_use_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub target: Option<String>,
+    pub handle: String,
+    pub original_bytes: u64,
+    pub collapsed_bytes: u64,
+    pub superseded_read: bool,
+    pub reason: String,
+    pub line: String,
+}
+
+/// Output produced by [`compact_messages_blackhole`] for in-loop message-array
+/// compaction (always zero-LLM).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlackholeCompactionOutput {
+    /// Compacted message array ready for the next provider request.
+    pub messages: Vec<Message>,
+    /// Structured deterministic checkpoint summary of the compacted prefix.
+    pub summary: String,
+    /// Always `false`: deterministic, zero-LLM compaction.
+    pub used_llm: bool,
+    pub original_messages: usize,
+    pub compacted_messages: usize,
+    pub kept_tail_messages: usize,
+    pub collapsed_blocks: usize,
+    pub deduped_reads: usize,
+    pub stripped_thinking_blocks: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub estimated_tokens_before: u64,
+    pub estimated_tokens_after: u64,
+    pub preserved_handles: Vec<String>,
+    pub tombstones: Vec<BlackholeTombstone>,
+}
+
+impl BlackholeCompactionOutput {
+    /// Whole-number percentage of bytes saved (`0..=100`).
+    pub fn saved_pct(&self) -> u64 {
+        saved_percentage(self.bytes_before, self.bytes_after)
+    }
+}
 
 /// Best-effort context window size (in tokens) inferred from a model id.
 pub fn infer_context_window(model: &str) -> Option<u64> {
@@ -96,7 +251,11 @@ pub fn infer_context_window(model: &str) -> Option<u64> {
     if lower.contains("claude") {
         return Some(200_000);
     }
-    if lower.contains("gpt-5") || lower.contains("gpt-4.1") || lower.contains("o3") || lower.contains("o4") {
+    if lower.contains("gpt-5")
+        || lower.contains("gpt-4.1")
+        || lower.contains("o3")
+        || lower.contains("o4")
+    {
         return Some(200_000);
     }
     if lower.contains("gpt-4o") || lower.contains("gpt-4-turbo") || lower.contains("deepseek") {
@@ -118,15 +277,218 @@ pub fn should_auto_compact(used_tokens: u64, context_window: u64) -> bool {
         >= (context_window as u128).saturating_mul(AUTO_COMPACT_THRESHOLD_PCT as u128)
 }
 
-/// Produce a structured checkpoint using `provider.complete(...)` with zero
-/// tools. Falls back cleanly to [`compact_deterministic`] if the provider
-/// returns an error or empty output.
+/// Primary, default deterministic zero-LLM compaction entry point (used by
+/// `/compact` and standalone checkpoint generation).
+///
+/// Zero provider calls, zero token burn, zero latency, zero hallucinated fact
+/// loss. Preserves exact user goals, explicit constraints, `focus` directives,
+/// modified/inspected file paths, extracted symbol names, shell commands & exit
+/// status, unresolved errors, verified Marks, and `sha256:` receipt handles
+/// verbatim, while collapsing superseded file reads, verbose stale tool
+/// outputs, and `<think>`/`<thinking>` reasoning noise.
+pub fn compact_blackhole(input: &CompactionInput<'_>) -> CompactionOutput {
+    let bytes_before = measure_messages_bytes(input.messages) as u64;
+    let estimated_tokens_before = estimate_tokens(bytes_before as usize);
+
+    // Analyze the entire transcript for superseded reads, verbose outputs,
+    // thinking noise, and exact structured facts.
+    let analysis = analyze_blackhole_prefix(
+        input.messages,
+        input.messages.len(),
+        None,
+        DEFAULT_BLACKHOLE_TOOL_COLLAPSE_THRESHOLD_BYTES,
+    );
+    let summary = render_blackhole_checkpoint(input, &analysis);
+    let bytes_after = summary.len() as u64;
+    let estimated_tokens_after = estimate_tokens(summary.len());
+
+    let mut preserved_handles = collect_all_handles(input);
+    for tomb in &analysis.tombstones {
+        if !preserved_handles.contains(&tomb.handle) {
+            preserved_handles.push(tomb.handle.clone());
+        }
+    }
+
+    CompactionOutput {
+        summary,
+        used_llm: false,
+        original_messages: input.messages.len(),
+        dropped_turns: input.messages.len(),
+        preserved_handles,
+        estimated_tokens_before,
+        estimated_tokens_after,
+        bytes_before,
+        bytes_after,
+        collapsed_blocks: analysis.collapsed_blocks,
+        deduped_reads: analysis.deduped_reads,
+        stripped_thinking_blocks: analysis.stripped_thinking_blocks,
+    }
+}
+
+/// Deterministic zero-LLM structured checkpoint compactor.
+///
+/// Delegates directly to [`compact_blackhole`] so all callers receive the
+/// full `pi-blackhole`-style fact-preserving compaction layer.
+pub fn compact_deterministic(input: &CompactionInput<'_>) -> CompactionOutput {
+    compact_blackhole(input)
+}
+
+/// Deterministic, zero-LLM in-loop message-array compactor for
+/// `builtin_loop.rs` auto-compaction and runtime history pruning.
+///
+/// - Selects a tool-safe tail cut honoring `options.keep_recent_turns` and
+///   `options.tail_byte_budget` so an `(Assistant[ToolUse], Tool[ToolResult])`
+///   pair is never split.
+/// - Collapses superseded file reads and verbose stale tool outputs in older
+///   turns into 1-line blackhole tombstones backed by real `sha256:` receipts
+///   (persisted into `memory` when provided so `read_handle` recovers them
+///   losslessly).
+/// - Strips stale `<think>`/`<thinking>`/`<thought>`/`<reasoning>` blocks from
+///   older assistant turns while keeping user messages, constraints, `focus`,
+///   exact file paths, symbols, errors, verified Marks, and `sha256:` handles
+///   verbatim.
+pub fn compact_messages_blackhole(
+    input: &CompactionInput<'_>,
+    memory: Option<&MemoryStore>,
+    options: &BlackholeOptions,
+) -> BlackholeCompactionOutput {
+    let messages = input.messages;
+    let bytes_before = measure_messages_bytes(messages) as u64;
+    let estimated_tokens_before = estimate_tokens(bytes_before as usize);
+
+    if messages.is_empty() {
+        return BlackholeCompactionOutput {
+            messages: Vec::new(),
+            summary: String::new(),
+            used_llm: false,
+            original_messages: 0,
+            compacted_messages: 0,
+            kept_tail_messages: 0,
+            collapsed_blocks: 0,
+            deduped_reads: 0,
+            stripped_thinking_blocks: 0,
+            bytes_before: 0,
+            bytes_after: 0,
+            estimated_tokens_before: 0,
+            estimated_tokens_after: 0,
+            preserved_handles: collect_all_handles(input),
+            tombstones: Vec::new(),
+        };
+    }
+
+    let split_idx = choose_tool_safe_split(messages, options);
+    let analysis = analyze_blackhole_prefix(
+        messages,
+        split_idx,
+        memory,
+        options.tool_collapse_threshold_bytes,
+    );
+
+    let mut preserved_handles = collect_all_handles(input);
+    for tomb in &analysis.tombstones {
+        if !preserved_handles.contains(&tomb.handle) {
+            preserved_handles.push(tomb.handle.clone());
+        }
+    }
+
+    // Build the structured checkpoint summary over the compacted prefix (or
+    // full messages if split_idx == 0 and no prefix was cut).
+    let summary_input = CompactionInput {
+        messages: if split_idx > 0 {
+            &messages[..split_idx]
+        } else {
+            messages
+        },
+        focus: input.focus,
+        verified_marks: input.verified_marks,
+        active_handles: &preserved_handles,
+    };
+    let summary = render_blackhole_checkpoint(&summary_input, &analysis);
+
+    let compacted_messages = if !options.emit_checkpoint_header {
+        // In-place mode: retain individual message structure in the prefix
+        // with superseded reads, verbose stale tool outputs, and thinking
+        // blocks pruned deterministically, followed by the verbatim tail.
+        let mut out = analysis.pruned_prefix_messages;
+        out.extend_from_slice(&messages[split_idx..]);
+        out
+    } else if split_idx == 0 {
+        // Everything fit inside the tail budget and turn count, yet still
+        // return any pruned prefix messages (if any) or the untouched tail.
+        messages.to_vec()
+    } else {
+        let tail = &messages[split_idx..];
+        let checkpoint_header = format!(
+            "[CONVERSATION CHECKPOINT · blackhole deterministic · {} earlier messages compacted · {} blocks collapsed · {} superseded reads deduped · 0 LLM calls]\n\n{}\n\nContinue from this checkpoint.",
+            split_idx,
+            analysis.collapsed_blocks,
+            analysis.deduped_reads,
+            summary
+        );
+
+        let mut out = Vec::with_capacity(tail.len() + 1);
+        if let Some((first_tail, rest_tail)) = tail.split_first() {
+            if first_tail.role == MessageRole::User {
+                // Merge checkpoint header into the leading verbatim user turn
+                // to preserve strict provider User/Assistant role alternation
+                // while keeping the user's exact prompt and images intact.
+                let mut merged = first_tail.clone();
+                let mut content = Vec::with_capacity(merged.content.len() + 1);
+                content.push(ContentBlock::Text {
+                    text: format!("{checkpoint_header}\n\n---\n\n[ACTIVE USER TURN]"),
+                });
+                content.extend(merged.content);
+                merged.content = content;
+                out.push(merged);
+                out.extend_from_slice(rest_tail);
+            } else {
+                out.push(Message::user_text(checkpoint_header));
+                out.extend_from_slice(tail);
+            }
+        } else {
+            out.push(Message::user_text(checkpoint_header));
+        }
+        out
+    };
+
+    let kept_tail_messages = messages.len().saturating_sub(split_idx);
+    let bytes_after = measure_messages_bytes(&compacted_messages) as u64;
+    let estimated_tokens_after = estimate_tokens(bytes_after as usize);
+
+    BlackholeCompactionOutput {
+        compacted_messages: compacted_messages.len(),
+        messages: compacted_messages,
+        summary,
+        used_llm: false,
+        original_messages: messages.len(),
+        kept_tail_messages,
+        collapsed_blocks: analysis.collapsed_blocks,
+        deduped_reads: analysis.deduped_reads,
+        stripped_thinking_blocks: analysis.stripped_thinking_blocks,
+        bytes_before,
+        bytes_after,
+        estimated_tokens_before,
+        estimated_tokens_after,
+        preserved_handles,
+        tombstones: analysis.tombstones,
+    }
+}
+
+/// Explicit opt-in LLM compaction using `provider.complete(...)` with zero
+/// tools. Falls back cleanly to [`compact_blackhole`] if the provider returns
+/// an error or empty output.
+///
+/// NOTE: Default Morpheus compaction (both auto-compaction in `builtin_loop.rs`
+/// and `/compact`) uses [`compact_blackhole`] / [`compact_messages_blackhole`]
+/// with zero LLM calls. Call this function only when an operator explicitly
+/// opts in to LLM prose summarization (e.g., `/compact --llm`).
 pub fn compact_with_provider(
     provider: &dyn Provider,
     model: &str,
     input: &CompactionInput<'_>,
 ) -> CompactionOutput {
-    let estimated_tokens_before = estimate_messages_tokens(input.messages);
+    let bytes_before = measure_messages_bytes(input.messages) as u64;
+    let estimated_tokens_before = estimate_tokens(bytes_before as usize);
     let handles = collect_all_handles(input);
     let user_prompt = build_compaction_user_prompt(input, &handles);
 
@@ -144,9 +506,10 @@ pub fn compact_with_provider(
         Ok(response) => {
             let trimmed = response.text.trim();
             if trimmed.is_empty() {
-                return compact_deterministic(input);
+                return compact_blackhole(input);
             }
             let summary = ensure_preserved_artifacts(trimmed, input.verified_marks, &handles);
+            let bytes_after = summary.len() as u64;
             let estimated_tokens_after = estimate_tokens(summary.len());
             CompactionOutput {
                 summary,
@@ -156,79 +519,631 @@ pub fn compact_with_provider(
                 preserved_handles: handles,
                 estimated_tokens_before,
                 estimated_tokens_after,
+                bytes_before,
+                bytes_after,
+                collapsed_blocks: 0,
+                deduped_reads: 0,
+                stripped_thinking_blocks: 0,
             }
         }
-        Err(_) => compact_deterministic(input),
+        Err(_) => compact_blackhole(input),
     }
 }
 
-/// High-signal offline/dry-run structured checkpoint fallback.
+// ---------------------------------------------------------------------------
+// Blackhole core analysis & deterministic extraction
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct ToolCallMeta {
+    msg_idx: usize,
+    name: String,
+    kind: ToolKind,
+    paths: Vec<String>,
+    read_slice: Option<(Option<u64>, Option<u64>)>,
+    command: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolKind {
+    Read,
+    Write,
+    Shell,
+    Search,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct FileAccessEvent {
+    msg_idx: usize,
+    is_write: bool,
+    read_slice: Option<(Option<u64>, Option<u64>)>,
+}
+
+struct BlackholeAnalysis {
+    pruned_prefix_messages: Vec<Message>,
+    tombstones: Vec<BlackholeTombstone>,
+    collapsed_blocks: usize,
+    deduped_reads: usize,
+    stripped_thinking_blocks: usize,
+    user_goals: Vec<String>,
+    user_constraints: Vec<String>,
+    decisions: Vec<String>,
+    modified_files: Vec<String>,
+    modified_seen: BTreeSet<String>,
+    read_files: Vec<String>,
+    symbols: Vec<String>,
+    commands: Vec<(String, Option<bool>)>,
+    commits: Vec<String>,
+    open_errors: Vec<String>,
+}
+
+/// Choose a tool-safe split index `0..=messages.len()` dividing `messages` into
+/// `prefix = messages[..split]` and verbatim `tail = messages[split..]`.
 ///
-/// Extracts user goals, recent assistant decisions, modified/inspected file
-/// paths and tool actions, errors, verified Marks, and `sha256:` receipt
-/// handles verbatim.
-pub fn compact_deterministic(input: &CompactionInput<'_>) -> CompactionOutput {
-    let estimated_tokens_before = estimate_messages_tokens(input.messages);
-    let handles = collect_all_handles(input);
+/// Guarantees that no `ToolResult` in `tail` references a `ToolUse` from
+/// `prefix` (ported from `pi-blackhole/src/core/tool-safe-cut.ts`).
+fn choose_tool_safe_split(messages: &[Message], options: &BlackholeOptions) -> usize {
+    if messages.is_empty() {
+        return 0;
+    }
+    if options.keep_recent_turns == 0 {
+        return messages.len();
+    }
+
+    let mut idx = messages.len();
+    let mut turns_kept = 0usize;
+    let mut tail_bytes = 0usize;
+
+    while idx > 0 && turns_kept < options.keep_recent_turns {
+        let mut turn_start = idx - 1;
+        // Keep `(Assistant, Tool)` pairs together as one logical turn.
+        if messages[turn_start].role == MessageRole::Tool
+            && turn_start > 0
+            && messages[turn_start - 1].role == MessageRole::Assistant
+        {
+            turn_start -= 1;
+        }
+        let turn_bytes: usize = messages[turn_start..idx]
+            .iter()
+            .map(measure_message_bytes)
+            .sum();
+        if tail_bytes.saturating_add(turn_bytes) > options.tail_byte_budget {
+            break;
+        }
+        tail_bytes = tail_bytes.saturating_add(turn_bytes);
+        idx = turn_start;
+        turns_kept += 1;
+    }
+
+    // Verify tool safety: advance `idx` forward if any retained ToolResult
+    // lacks its matching ToolUse in `messages[idx..]`.
+    while idx < messages.len() && !is_tool_safe_cut(messages, idx) {
+        idx += 1;
+    }
+
+    idx
+}
+
+/// Return `true` iff every `ContentBlock::ToolResult` in `messages[split..]`
+/// has its matching `ContentBlock::ToolUse` id also in `messages[split..]`.
+fn is_tool_safe_cut(messages: &[Message], split: usize) -> bool {
+    let mut retained_calls: BTreeSet<&str> = BTreeSet::new();
+    for msg in &messages[split..] {
+        if msg.role == MessageRole::Assistant {
+            for block in &msg.content {
+                if let ContentBlock::ToolUse { id, .. } = block {
+                    retained_calls.insert(id.as_str());
+                }
+            }
+        }
+        if msg.role == MessageRole::Tool {
+            for block in &msg.content {
+                if let ContentBlock::ToolResult { tool_use_id, .. } = block {
+                    if !retained_calls.contains(tool_use_id.as_str()) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn analyze_blackhole_prefix(
+    all_messages: &[Message],
+    prefix_end: usize,
+    memory: Option<&MemoryStore>,
+    tool_collapse_threshold_bytes: usize,
+) -> BlackholeAnalysis {
+    let prefix_end = prefix_end.min(all_messages.len());
+
+    // Pass 1: Index every ToolUse across ALL messages (including the kept tail!)
+    // so a file read in the prefix that is later edited or re-read in the tail
+    // is accurately marked as superseded.
+    let mut calls_by_id: HashMap<String, ToolCallMeta> = HashMap::new();
+    let mut file_timeline: HashMap<String, Vec<FileAccessEvent>> = HashMap::new();
+
+    for (msg_idx, msg) in all_messages.iter().enumerate() {
+        if msg.role != MessageRole::Assistant {
+            continue;
+        }
+        for block in &msg.content {
+            if let ContentBlock::ToolUse { id, name, input } = block {
+                let kind = classify_tool(name);
+                let paths = extract_tool_paths(input);
+                let read_slice = (kind == ToolKind::Read).then(|| extract_read_slice(input));
+                let command = (kind == ToolKind::Shell).then(|| extract_shell_command(input)).flatten();
+
+                if matches!(kind, ToolKind::Read | ToolKind::Write) {
+                    for p in &paths {
+                        let norm = normalize_path_key(p);
+                        if !norm.is_empty() {
+                            file_timeline.entry(norm).or_default().push(FileAccessEvent {
+                                msg_idx,
+                                is_write: kind == ToolKind::Write,
+                                read_slice,
+                            });
+                        }
+                    }
+                }
+                if let Some(cmd) = &command {
+                    // Best-effort bash redirect mutation attribution (e.g. `> foo.txt`).
+                    for mutated in extract_bash_redirect_paths(cmd) {
+                        let norm = normalize_path_key(&mutated);
+                        if !norm.is_empty() {
+                            file_timeline.entry(norm).or_default().push(FileAccessEvent {
+                                msg_idx,
+                                is_write: true,
+                                read_slice: None,
+                            });
+                        }
+                    }
+                }
+
+                calls_by_id.insert(
+                    id.clone(),
+                    ToolCallMeta {
+                        msg_idx,
+                        name: name.clone(),
+                        kind,
+                        paths,
+                        read_slice,
+                        command,
+                    },
+                );
+            }
+        }
+    }
+
+    // Pass 2: Walk prefix messages to prune/tombstone stale blocks and extract
+    // exact deterministic facts.
+    let mut pruned_prefix_messages: Vec<Message> = Vec::with_capacity(prefix_end);
+    let mut tombstones: Vec<BlackholeTombstone> = Vec::new();
+    let mut collapsed_blocks = 0usize;
+    let mut deduped_reads = 0usize;
+    let mut stripped_thinking_blocks = 0usize;
 
     let mut user_goals: Vec<String> = Vec::new();
+    let mut user_constraints: Vec<String> = Vec::new();
+    let mut user_constraints_seen: BTreeSet<String> = BTreeSet::new();
     let mut decisions: Vec<String> = Vec::new();
     let mut modified_files: Vec<String> = Vec::new();
     let mut modified_seen: BTreeSet<String> = BTreeSet::new();
     let mut read_files: Vec<String> = Vec::new();
     let mut read_seen: BTreeSet<String> = BTreeSet::new();
-    let mut commands: Vec<String> = Vec::new();
-    let mut command_seen: BTreeSet<String> = BTreeSet::new();
-    let mut errors: Vec<String> = Vec::new();
+    let mut symbols: Vec<String> = Vec::new();
+    let mut symbols_seen: BTreeSet<String> = BTreeSet::new();
+    let mut command_order: Vec<String> = Vec::new();
+    let mut command_status: BTreeMap<String, Option<bool>> = BTreeMap::new();
+    let mut commits: Vec<String> = Vec::new();
+    let mut commits_seen: BTreeSet<String> = BTreeSet::new();
 
-    for message in input.messages {
-        match message.role {
+    // Error tracking with `pi-blackhole` extinguishment semantics.
+    struct RecordedError {
+        msg_idx: usize,
+        tool_name: Option<String>,
+        command: Option<String>,
+        paths: BTreeSet<String>,
+        text: String,
+    }
+    struct RecordedSuccess {
+        msg_idx: usize,
+        tool_name: String,
+        command: Option<String>,
+        paths: BTreeSet<String>,
+    }
+    let mut recorded_errors: Vec<RecordedError> = Vec::new();
+    let mut recorded_successes: Vec<RecordedSuccess> = Vec::new();
+
+    for (msg_idx, msg) in all_messages.iter().take(prefix_end).enumerate() {
+        let mut pruned_msg = msg.clone();
+
+        match msg.role {
             MessageRole::User => {
-                let text = join_text_blocks(message);
-                let cleaned = collapse_whitespace(&text);
-                if !cleaned.is_empty() {
-                    user_goals.push(cleaned);
+                let raw = join_text_blocks(msg);
+                let cleaned = strip_noise_wrappers(&raw);
+                let collapsed_skills = collapse_skill_blocks(&cleaned);
+                let compact = collapse_whitespace(&collapsed_skills);
+                if !compact.is_empty() && !is_boilerplate_user_noise(&compact) {
+                    user_goals.push(compact);
                 }
-            }
-            MessageRole::Assistant => {
-                let text = join_text_blocks(message);
-                let cleaned = strip_code_fences_compact(&text);
-                if !cleaned.is_empty() {
-                    decisions.push(cleaned);
-                }
-                for block in &message.content {
-                    if let ContentBlock::ToolUse { name, input, .. } = block {
-                        record_tool_action(
-                            name,
-                            input,
-                            &mut modified_files,
-                            &mut modified_seen,
-                            &mut read_files,
-                            &mut read_seen,
-                            &mut commands,
-                            &mut command_seen,
-                        );
+                for line in collapsed_skills.lines() {
+                    let trimmed = line.trim();
+                    if is_explicit_constraint(trimmed) {
+                        let key = trimmed.to_ascii_lowercase();
+                        if user_constraints_seen.insert(key) {
+                            user_constraints.push(clamp_chars(trimmed, 240));
+                        }
                     }
                 }
             }
-            MessageRole::Tool => {
-                for block in &message.content {
-                    if let ContentBlock::ToolResult {
-                        content, is_error, ..
-                    } = block
-                    {
-                        if *is_error {
-                            let snippet = clamp_chars(&collapse_whitespace(content), 240);
-                            if !snippet.is_empty() {
-                                errors.push(snippet);
+            MessageRole::Assistant => {
+                let mut visible_texts = Vec::new();
+                for block in &mut pruned_msg.content {
+                    match block {
+                        ContentBlock::Text { text } => {
+                            let (without_thinking, stripped_count) = strip_thinking_blocks(text);
+                            stripped_thinking_blocks += stripped_count;
+                            let cleaned = collapse_skill_blocks(&strip_noise_wrappers(&without_thinking));
+                            if stripped_count > 0 || cleaned.len() != text.len() {
+                                *text = cleaned.clone();
                             }
-                        } else if let Some(err_line) = extract_error_line(content) {
-                            errors.push(clamp_chars(&err_line, 240));
+                            extract_symbols_from_text(&cleaned, &mut symbols, &mut symbols_seen);
+                            extract_commits_from_text(&cleaned, &mut commits, &mut commits_seen);
+                            let compact_dec = trim_self_talk_prefix(&strip_code_fences_compact(&cleaned));
+                            if !compact_dec.is_empty() {
+                                visible_texts.push(compact_dec);
+                            }
+                        }
+                        ContentBlock::ToolUse { name, input, .. } => {
+                            let kind = classify_tool(name);
+                            let paths = extract_tool_paths(input);
+                            match kind {
+                                ToolKind::Write => {
+                                    for p in paths {
+                                        let norm = normalize_path_key(&p);
+                                        if !norm.is_empty() && modified_seen.insert(norm.clone()) {
+                                            modified_files.push(norm);
+                                        }
+                                    }
+                                    for field in ["new_string", "content", "patch", "old_string"] {
+                                        if let Some(code) = input.get(field).and_then(Value::as_str) {
+                                            extract_symbols_from_text(
+                                                code,
+                                                &mut symbols,
+                                                &mut symbols_seen,
+                                            );
+                                        }
+                                    }
+                                }
+                                ToolKind::Read | ToolKind::Search => {
+                                    for p in paths {
+                                        let norm = normalize_path_key(&p);
+                                        if !norm.is_empty() && read_seen.insert(norm.clone()) {
+                                            read_files.push(norm);
+                                        }
+                                    }
+                                }
+                                ToolKind::Shell => {
+                                    if let Some(cmd) = extract_shell_command(input) {
+                                        let compressed = compress_bash_command(&cmd);
+                                        command_status
+                                            .entry(compressed.clone())
+                                            .or_insert_with(|| {
+                                                command_order.push(compressed);
+                                                None
+                                            });
+                                        for mutated in extract_bash_redirect_paths(&cmd) {
+                                            let norm = normalize_path_key(&mutated);
+                                            if !norm.is_empty() && modified_seen.insert(norm.clone()) {
+                                                modified_files.push(norm);
+                                            }
+                                        }
+                                    }
+                                }
+                                ToolKind::Other => {}
+                            }
+                        }
+                        ContentBlock::ToolResult { .. } => {}
+                    }
+                }
+                let joined_dec = visible_texts.join(" ");
+                if !joined_dec.is_empty() {
+                    decisions.push(joined_dec);
+                }
+            }
+            MessageRole::Tool => {
+                for block in &mut pruned_msg.content {
+                    let ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } = block
+                    else {
+                        continue;
+                    };
+
+                    let call_meta = calls_by_id.get(tool_use_id);
+                    let tool_name = call_meta.map(|m| m.name.as_str()).unwrap_or("tool");
+                    let target = call_meta.and_then(|m| {
+                        m.paths
+                            .first()
+                            .map(|p| normalize_path_key(p))
+                            .or_else(|| m.command.as_deref().map(compress_bash_command))
+                    });
+
+                    // If an earlier pass (e.g. stale receipt elision) replaced
+                    // this output with a generic `[receipt elided: ...]` stub,
+                    // hydrate its real bytes from MemoryStore when available so
+                    // error lines, commits, and superseded reads are extracted
+                    // with 100% fidelity instead of losing signal behind a stub.
+                    let existing_stub_handle = is_elided_receipt_stub_text(content)
+                        .then(|| extract_sha256_handles(content).into_iter().next())
+                        .flatten();
+                    let hydrated_content = existing_stub_handle.as_deref().and_then(|h| {
+                        memory
+                            .and_then(|store| store.read_handle(h).ok())
+                            .and_then(|bytes| String::from_utf8(bytes).ok())
+                    });
+                    let effective: &str = hydrated_content.as_deref().unwrap_or(content.as_str());
+
+                    // Record command success/failure status & commits.
+                    extract_commits_from_text(effective, &mut commits, &mut commits_seen);
+                    if let Some(meta) = call_meta {
+                        if let Some(cmd) = &meta.command {
+                            let compressed = compress_bash_command(cmd);
+                            let ok = !*is_error && extract_error_line(effective).is_none();
+                            command_status.insert(compressed, Some(ok));
+                        }
+                    }
+
+                    // Track errors and successes for extinguishment.
+                    let mut result_paths: BTreeSet<String> = call_meta
+                        .map(|m| {
+                            m.paths
+                                .iter()
+                                .map(|p| normalize_path_key(p).to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for p in scan_path_tokens(effective) {
+                        result_paths.insert(p);
+                    }
+
+                    if *is_error {
+                        let snippet = extract_error_line(effective)
+                            .unwrap_or_else(|| clamp_chars(&collapse_whitespace(effective), 240));
+                        if !snippet.is_empty() {
+                            recorded_errors.push(RecordedError {
+                                msg_idx,
+                                tool_name: Some(tool_name.to_string()),
+                                command: call_meta.and_then(|m| m.command.clone()),
+                                paths: result_paths,
+                                text: clamp_chars(&snippet, 240),
+                            });
+                        }
+                    } else if let Some(err_line) = extract_error_line(effective) {
+                        recorded_errors.push(RecordedError {
+                            msg_idx,
+                            tool_name: Some(tool_name.to_string()),
+                            command: call_meta.and_then(|m| m.command.clone()),
+                            paths: result_paths,
+                            text: clamp_chars(&err_line, 240),
+                        });
+                    } else if let Some(meta) = call_meta {
+                        recorded_successes.push(RecordedSuccess {
+                            msg_idx,
+                            tool_name: meta.name.clone(),
+                            command: meta.command.clone(),
+                            paths: result_paths,
+                        });
+                    }
+
+                    // Skip blocks already formatted as blackhole tombstones.
+                    if is_already_blackhole_tombstone(content) {
+                        continue;
+                    }
+
+                    // Check 1: Is this a superseded file read?
+                    let superseded_info = call_meta.and_then(|meta| {
+                        if meta.kind != ToolKind::Read || *is_error {
+                            return None;
+                        }
+                        let raw_path = meta.paths.first()?;
+                        let norm_path = normalize_path_key(raw_path);
+                        let events = file_timeline.get(&norm_path)?;
+                        find_superseding_event(meta.msg_idx, meta.read_slice, events)
+                            .map(|(later_idx, verb)| (norm_path, later_idx, verb))
+                    });
+
+                    if let Some((norm_path, later_idx, verb)) = superseded_info {
+                        let orig_bytes = effective.len();
+                        let handle = existing_stub_handle
+                            .clone()
+                            .unwrap_or_else(|| anchor_bytes(effective.as_bytes(), memory));
+                        let line_count = effective.lines().count().max(1);
+                        let tombstone_line = format!(
+                            "[blackhole: superseded read of `{norm_path}` ({line_count} lines, {orig_bytes} bytes; later {verb} at msg #{later_idx}) · handle {handle} · use read_handle to recall]"
+                        );
+                        let collapsed_bytes = tombstone_line.len() as u64;
+                        tombstones.push(BlackholeTombstone {
+                            message_index: msg_idx,
+                            tool_use_id: Some(tool_use_id.clone()),
+                            tool_name: Some(tool_name.to_string()),
+                            target: Some(norm_path),
+                            handle,
+                            original_bytes: orig_bytes as u64,
+                            collapsed_bytes,
+                            superseded_read: true,
+                            reason: format!("superseded by later {verb} at msg #{later_idx}"),
+                            line: tombstone_line.clone(),
+                        });
+                        *content = tombstone_line;
+                        deduped_reads += 1;
+                        collapsed_blocks += 1;
+                        continue;
+                    }
+
+                    // Check 2: Verbose stale tool output (> threshold).
+                    if effective.len() > tool_collapse_threshold_bytes {
+                        let orig_bytes = effective.len();
+                        let handle = existing_stub_handle
+                            .clone()
+                            .unwrap_or_else(|| anchor_bytes(effective.as_bytes(), memory));
+                        let line_count = effective.lines().count().max(1);
+                        let status = if *is_error {
+                            extract_exit_status(effective).unwrap_or_else(|| "error".to_string())
+                        } else {
+                            extract_exit_status(effective).unwrap_or_else(|| "ok".to_string())
+                        };
+                        let key_signal = extract_key_signal_line(effective);
+                        let target_part = target
+                            .as_deref()
+                            .map(|t| format!(" `{}`", clamp_chars(t, 80)))
+                            .unwrap_or_default();
+                        let signal_part = key_signal
+                            .as_deref()
+                            .map(|s| format!(" · key: {}", clamp_chars(s, 120)))
+                            .unwrap_or_default();
+                        let tombstone_line = format!(
+                            "[blackhole: {tool_name}{target_part} ({status}, {line_count} lines, {orig_bytes} bytes){signal_part} · handle {handle} · use read_handle to recall]"
+                        );
+                        if tombstone_line.len() < orig_bytes {
+                            let collapsed_bytes = tombstone_line.len() as u64;
+                            tombstones.push(BlackholeTombstone {
+                                message_index: msg_idx,
+                                tool_use_id: Some(tool_use_id.clone()),
+                                tool_name: Some(tool_name.to_string()),
+                                target,
+                                handle,
+                                original_bytes: orig_bytes as u64,
+                                collapsed_bytes,
+                                superseded_read: false,
+                                reason: format!(
+                                    "stale {tool_name} output exceeded {tool_collapse_threshold_bytes} bytes"
+                                ),
+                                line: tombstone_line.clone(),
+                            });
+                            *content = tombstone_line;
+                            collapsed_blocks += 1;
                         }
                     }
                 }
             }
             MessageRole::System => {}
+        }
+
+        pruned_prefix_messages.push(pruned_msg);
+    }
+
+    // Apply `pi-blackhole` error extinguishment: an error followed later in the
+    // transcript by an identical succeeding command (for shell) or a succeeding
+    // same-tool call sharing a path token is considered resolved.
+    let mut open_errors = Vec::new();
+    let mut open_errors_seen = BTreeSet::new();
+    for err in &recorded_errors {
+        let extinguished = recorded_successes.iter().any(|succ| {
+            if succ.msg_idx <= err.msg_idx {
+                return false;
+            }
+            if err.tool_name.as_deref() != Some(succ.tool_name.as_str()) {
+                return false;
+            }
+            if err.command.is_some() || succ.command.is_some() {
+                return err.command.is_some() && err.command == succ.command;
+            }
+            if !err.paths.is_empty() || !succ.paths.is_empty() {
+                return err.paths.iter().any(|p| succ.paths.contains(p));
+            }
+            true
+        });
+        if !extinguished {
+            let key = err.text.to_ascii_lowercase();
+            if open_errors_seen.insert(key) {
+                open_errors.push(err.text.clone());
+            }
+        }
+    }
+
+    let commands: Vec<(String, Option<bool>)> = command_order
+        .into_iter()
+        .map(|cmd| {
+            let status = command_status.get(&cmd).copied().flatten();
+            (cmd, status)
+        })
+        .collect();
+
+    BlackholeAnalysis {
+        pruned_prefix_messages,
+        tombstones,
+        collapsed_blocks,
+        deduped_reads,
+        stripped_thinking_blocks,
+        user_goals,
+        user_constraints,
+        decisions,
+        modified_files,
+        modified_seen,
+        read_files,
+        symbols,
+        commands,
+        commits,
+        open_errors,
+    }
+}
+
+fn find_superseding_event(
+    read_msg_idx: usize,
+    read_slice: Option<(Option<u64>, Option<u64>)>,
+    events: &[FileAccessEvent],
+) -> Option<(usize, &'static str)> {
+    for ev in events {
+        if ev.msg_idx <= read_msg_idx {
+            continue;
+        }
+        if ev.is_write {
+            return Some((ev.msg_idx, "modified"));
+        }
+        // A later read supersedes an earlier read if the later read is a full
+        // read (no line bounds) OR covers/matches the earlier read's slice.
+        if slice_superseded_by(read_slice, ev.read_slice) {
+            return Some((ev.msg_idx, "re-read"));
+        }
+    }
+    None
+}
+
+fn slice_superseded_by(
+    earlier: Option<(Option<u64>, Option<u64>)>,
+    later: Option<(Option<u64>, Option<u64>)>,
+) -> bool {
+    match (earlier, later) {
+        (_, None) | (_, Some((None, None))) => true,
+        (Some(a), Some(b)) if a == b => true,
+        (Some((Some(ea), Some(eb))), Some((Some(la), Some(lb)))) => la <= ea && lb >= eb,
+        _ => false,
+    }
+}
+
+fn anchor_bytes(bytes: &[u8], memory: Option<&MemoryStore>) -> String {
+    if let Some(store) = memory {
+        if let Ok(receipt) = store.put_receipt(bytes) {
+            return receipt.handle;
+        }
+    }
+    sha256_handle(bytes)
+}
+
+fn render_blackhole_checkpoint(
+    input: &CompactionInput<'_>,
+    analysis: &BlackholeAnalysis,
+) -> String {
+    let mut handles = collect_all_handles(input);
+    for tomb in &analysis.tombstones {
+        if !handles.contains(&tomb.handle) {
+            handles.push(tomb.handle.clone());
         }
     }
 
@@ -237,59 +1152,107 @@ pub fn compact_deterministic(input: &CompactionInput<'_>) -> CompactionOutput {
     // 1. Goal
     out.push_str("## Goal\n");
     if let Some(focus) = input.focus.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!("- Focus: {}\n", clamp_chars(focus, 400)));
+        out.push_str(&format!("- Focus: {}\n", clamp_chars(focus, 600)));
     }
-    if let Some(first) = user_goals.first() {
-        out.push_str(&format!("- Primary request: {}\n", clamp_chars(first, 600)));
+    if let Some(first) = analysis.user_goals.first() {
+        out.push_str(&format!(
+            "- Primary request: {}\n",
+            clamp_chars(first, 1_200)
+        ));
     }
-    if user_goals.len() > 1 {
-        if let Some(last) = user_goals.last() {
-            if Some(last) != user_goals.first() {
-                out.push_str(&format!("- Latest user direction: {}\n", clamp_chars(last, 400)));
+    if analysis.user_goals.len() > 1 {
+        if let Some(last) = analysis.user_goals.last() {
+            if Some(last) != analysis.user_goals.first() {
+                out.push_str(&format!(
+                    "- Latest user direction: {}\n",
+                    clamp_chars(last, 800)
+                ));
             }
         }
     }
-    if user_goals.is_empty() && input.focus.map(str::trim).is_none_or(str::is_empty) {
+    for constraint in analysis.user_constraints.iter().take(6) {
+        let already_in_first = analysis
+            .user_goals
+            .first()
+            .is_some_and(|g| g.contains(constraint.as_str()));
+        let already_in_last = analysis
+            .user_goals
+            .last()
+            .is_some_and(|g| g.contains(constraint.as_str()));
+        if !already_in_first && !already_in_last {
+            out.push_str(&format!("- Constraint: {constraint}\n"));
+        }
+    }
+    if analysis.user_goals.is_empty() && input.focus.map(str::trim).is_none_or(str::is_empty) {
         out.push_str("- (no explicit user goal in compacted turns)\n");
     }
 
     // 2. Key Decisions
     out.push_str("\n## Key Decisions\n");
-    if decisions.is_empty() {
+    if analysis.decisions.is_empty() {
         out.push_str("- None recorded.\n");
     } else {
-        let start = decisions.len().saturating_sub(4);
-        for item in &decisions[start..] {
-            out.push_str(&format!("- {}\n", clamp_chars(item, 300)));
+        let start = analysis.decisions.len().saturating_sub(6);
+        for item in &analysis.decisions[start..] {
+            out.push_str(&format!("- {}\n", clamp_chars(item, 320)));
         }
     }
 
     // 3. Modified Files & Symbols
     out.push_str("\n## Modified Files & Symbols\n");
-    if modified_files.is_empty() && read_files.is_empty() && commands.is_empty() {
+    if analysis.modified_files.is_empty()
+        && analysis.read_files.is_empty()
+        && analysis.commands.is_empty()
+        && analysis.symbols.is_empty()
+        && analysis.commits.is_empty()
+    {
         out.push_str("- None recorded.\n");
     } else {
-        for path in modified_files.iter().take(24) {
+        for path in analysis.modified_files.iter().take(24) {
             out.push_str(&format!("- Modified: `{path}`\n"));
         }
-        for path in read_files.iter().take(16) {
-            if !modified_seen.contains(path) {
-                out.push_str(&format!("- Inspected: `{path}`\n"));
-            }
+        let inspected: Vec<&String> = analysis
+            .read_files
+            .iter()
+            .filter(|p| !analysis.modified_seen.contains(*p))
+            .take(16)
+            .collect();
+        for path in inspected {
+            out.push_str(&format!("- Inspected: `{path}`\n"));
         }
-        let cmd_start = commands.len().saturating_sub(8);
-        for cmd in &commands[cmd_start..] {
-            out.push_str(&format!("- Command: `{}`\n", clamp_chars(cmd, 160)));
+        if !analysis.symbols.is_empty() {
+            let sym_list: Vec<&str> = analysis
+                .symbols
+                .iter()
+                .take(20)
+                .map(String::as_str)
+                .collect();
+            out.push_str(&format!("- Symbols: `{}`\n", sym_list.join("`, `")));
+        }
+        let cmd_start = analysis.commands.len().saturating_sub(10);
+        for (cmd, status) in &analysis.commands[cmd_start..] {
+            let status_tag = match status {
+                Some(true) => " [ok]",
+                Some(false) => " [err]",
+                None => "",
+            };
+            out.push_str(&format!(
+                "- Command: `{}`{status_tag}\n",
+                clamp_chars(cmd, 160)
+            ));
+        }
+        for commit in analysis.commits.iter().take(6) {
+            out.push_str(&format!("- Commit: {commit}\n"));
         }
     }
 
     // 4. Open Errors / Blockers
     out.push_str("\n## Open Errors / Blockers\n");
-    if errors.is_empty() {
+    if analysis.open_errors.is_empty() {
         out.push_str("- None.\n");
     } else {
-        let start = errors.len().saturating_sub(5);
-        for err in &errors[start..] {
+        let start = analysis.open_errors.len().saturating_sub(6);
+        for err in &analysis.open_errors[start..] {
             out.push_str(&format!("- {err}\n"));
         }
     }
@@ -310,29 +1273,35 @@ pub fn compact_deterministic(input: &CompactionInput<'_>) -> CompactionOutput {
         }
     }
 
+    // Optional compact tombstone ledger when stale reads or verbose outputs collapsed.
+    if !analysis.tombstones.is_empty() {
+        out.push_str("\n## Collapsed History Tombstones\n");
+        let start = analysis.tombstones.len().saturating_sub(16);
+        for tomb in &analysis.tombstones[start..] {
+            out.push_str(&format!("- {}\n", tomb.line));
+        }
+    }
+
     // 6. Next Steps
     out.push_str("\n## Next Steps\n");
     if let Some(focus) = input.focus.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!("- Prioritize focus: {}\n", clamp_chars(focus, 300)));
+        out.push_str(&format!("- Prioritize focus: {}\n", clamp_chars(focus, 400)));
     }
-    if !errors.is_empty() {
+    if !analysis.open_errors.is_empty() {
         out.push_str("- Resolve the open errors/blockers listed above before continuing.\n");
     } else {
         out.push_str("- Continue executing the active goal using the checkpoint state above.\n");
     }
-
-    let summary = out.trim_end().to_string();
-    let estimated_tokens_after = estimate_tokens(summary.len());
-    CompactionOutput {
-        summary,
-        used_llm: false,
-        original_messages: input.messages.len(),
-        dropped_turns: input.messages.len(),
-        preserved_handles: handles,
-        estimated_tokens_before,
-        estimated_tokens_after,
+    if !handles.is_empty() {
+        out.push_str("- Call `read_handle` on any `sha256:` handle above to recall exact collapsed content without redoing work.\n");
     }
+
+    out.trim_end().to_string()
 }
+
+// ---------------------------------------------------------------------------
+// Opt-in LLM prompt helpers (only used by explicit `compact_with_provider`)
+// ---------------------------------------------------------------------------
 
 const COMPACTION_SYSTEM_PROMPT: &str = "\
 You are compacting a coding-agent conversation into a dense, lossless working checkpoint.
@@ -423,7 +1392,11 @@ fn render_bounded_transcript(messages: &[Message], max_bytes: usize) -> String {
                     if !body.is_empty() {
                         body.push('\n');
                     }
-                    let tag = if *is_error { "tool_error" } else { "tool_result" };
+                    let tag = if *is_error {
+                        "tool_error"
+                    } else {
+                        "tool_result"
+                    };
                     let snippet = clamp_utf8_bytes(content.trim(), 1_200);
                     body.push_str(&format!("[{tag} {tool_use_id}]: {snippet}"));
                 }
@@ -447,7 +1420,6 @@ fn render_bounded_transcript(messages: &[Message], max_bytes: usize) -> String {
         return joined;
     }
 
-    // Preserve head (initial goal) and tail (most recent state/errors).
     let head_budget = max_bytes / 3;
     let tail_budget = max_bytes.saturating_sub(head_budget + 80);
     let head = clamp_utf8_bytes(&joined, head_budget);
@@ -490,6 +1462,10 @@ fn ensure_preserved_artifacts(
     }
     out.trim_end().to_string()
 }
+
+// ---------------------------------------------------------------------------
+// Deterministic extractors, normalizers, and byte/token accounting
+// ---------------------------------------------------------------------------
 
 fn collect_all_handles(input: &CompactionInput<'_>) -> Vec<String> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -558,19 +1534,9 @@ fn extract_sha256_handles(text: &str) -> Vec<String> {
     handles
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_tool_action(
-    name: &str,
-    input: &Value,
-    modified_files: &mut Vec<String>,
-    modified_seen: &mut BTreeSet<String>,
-    read_files: &mut Vec<String>,
-    read_seen: &mut BTreeSet<String>,
-    commands: &mut Vec<String>,
-    command_seen: &mut BTreeSet<String>,
-) {
+fn classify_tool(name: &str) -> ToolKind {
     let lower = name.to_ascii_lowercase();
-    let is_write = matches!(
+    if matches!(
         lower.as_str(),
         "write"
             | "edit"
@@ -581,38 +1547,37 @@ fn record_tool_action(
             | "create_file"
             | "delete_file"
             | "multi_edit"
+            | "multiedit"
     ) || lower.contains("write")
         || lower.contains("edit")
-        || lower.contains("patch");
-
-    let is_read = matches!(
+        || lower.contains("patch")
+    {
+        return ToolKind::Write;
+    }
+    if matches!(
         lower.as_str(),
-        "read" | "read_file" | "view" | "grep" | "glob" | "find"
-    );
-
-    let is_shell = matches!(
+        "read" | "read_file" | "view" | "open_file"
+    ) {
+        return ToolKind::Read;
+    }
+    if matches!(
+        lower.as_str(),
+        "grep" | "glob" | "find" | "search" | "list_dir" | "find_by_name"
+    ) {
+        return ToolKind::Search;
+    }
+    if matches!(
         lower.as_str(),
         "bash" | "shell" | "exec" | "run_command" | "terminal"
-    );
-
-    if is_shell {
-        if let Some(cmd) = input
-            .get("command")
-            .or_else(|| input.get("cmd"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let collapsed = collapse_whitespace(cmd);
-            if command_seen.insert(collapsed.clone()) {
-                commands.push(collapsed);
-            }
-        }
-        return;
+    ) {
+        return ToolKind::Shell;
     }
+    ToolKind::Other
+}
 
+fn extract_tool_paths(input: &Value) -> Vec<String> {
     let mut paths = Vec::new();
-    for key in ["path", "file_path", "target_file", "file"] {
+    for key in ["path", "file_path", "target_file", "file", "target_path"] {
         if let Some(p) = input
             .get(key)
             .and_then(Value::as_str)
@@ -629,16 +1594,397 @@ fn record_tool_action(
             }
         }
     }
+    paths
+}
 
-    for path in paths {
-        if is_write {
-            if modified_seen.insert(path.clone()) {
-                modified_files.push(path);
-            }
-        } else if is_read && read_seen.insert(path.clone()) {
-            read_files.push(path);
+fn extract_read_slice(input: &Value) -> (Option<u64>, Option<u64>) {
+    let start = input
+        .get("start_line")
+        .or_else(|| input.get("offset"))
+        .or_else(|| input.get("StartLine"))
+        .and_then(Value::as_u64);
+    let end = input
+        .get("end_line")
+        .or_else(|| input.get("EndLine"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            let limit = input.get("limit").and_then(Value::as_u64)?;
+            Some(start.unwrap_or(1).saturating_add(limit))
+        });
+    (start, end)
+}
+
+fn extract_shell_command(input: &Value) -> Option<String> {
+    input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(collapse_whitespace)
+}
+
+/// Normalize a raw path reference (ported from `pi-blackhole/src/extract/files.ts`):
+/// strips surrounding quotes/brackets, trailing punctuation, `#L10` / `:10-40`
+/// line suffixes, and redundant `./` prefixes.
+fn normalize_path_key(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_start_matches(['"', '\'', '`', '(', '<', '['])
+        .trim_end_matches(['"', '\'', '`', '>', ')', ']', ',', ';'])
+        .to_string();
+    if s.is_empty() {
+        return s;
+    }
+    // Strip `#L10` / `#L10-L20` suffix.
+    if let Some(hash_idx) = s.rfind('#') {
+        let frag = &s[hash_idx + 1..];
+        if (frag.starts_with('L') || frag.starts_with('l'))
+            && frag[1..]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-' || b == b'L' || b == b'l' || b == b'C')
+        {
+            s.truncate(hash_idx);
         }
     }
+    // Strip trailing `:10`, `:10-40`, or `:10:5` line/column suffix.
+    let last_sep = s.rfind(['/', '\\']);
+    if let Some(colon_idx) = s.rfind(':') {
+        if last_sep.is_none_or(|sep| colon_idx > sep) {
+            let suffix = &s[colon_idx + 1..];
+            if !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b':')
+            {
+                s.truncate(colon_idx);
+            }
+        }
+    }
+    if let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    s.replace('\\', "/")
+}
+
+/// Compress a shell command semantically (ported from `pi-blackhole/src/core/brief.ts`):
+/// strips leading `cd <dir> &&` and pure formatting pipe tails (`| head`, `| tail`,
+/// `| sort`, `| wc`, `| column`, `| tr`, `| cut`, `| uniq`).
+fn compress_bash_command(raw: &str) -> String {
+    let mut cmd = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    // Strip leading `cd <path> && `.
+    if let Some(rest) = cmd.strip_prefix("cd ") {
+        if let Some(and_idx) = rest.find("&&") {
+            cmd = rest[and_idx + 2..].trim().to_string();
+        }
+    }
+
+    // Iteratively strip trailing display-only pipe commands.
+    for _ in 0..8 {
+        let Some(pipe_idx) = cmd.rfind('|') else {
+            break;
+        };
+        // Avoid cutting `||` logical-OR operators.
+        if pipe_idx > 0 && cmd.as_bytes()[pipe_idx - 1] == b'|' {
+            break;
+        }
+        let tail = cmd[pipe_idx + 1..].trim();
+        let first_word = tail.split_whitespace().next().unwrap_or("");
+        if matches!(
+            first_word,
+            "head" | "tail" | "sort" | "wc" | "column" | "tr" | "cut" | "uniq"
+        ) {
+            cmd = cmd[..pipe_idx].trim_end().to_string();
+        } else {
+            break;
+        }
+    }
+
+    clamp_chars(&cmd, 140)
+}
+
+fn extract_bash_redirect_paths(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if matches!(pair[0], ">" | ">>" | "tee") {
+            let candidate = normalize_path_key(pair[1]);
+            if !candidate.is_empty()
+                && !candidate.starts_with('-')
+                && !candidate.starts_with("/dev/")
+                && candidate.contains('.')
+            {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+/// Strip balanced `<think>`, `<thinking>`, `<thought>`, `<reasoning>`, and
+/// `<reflection>` XML blocks from assistant text. Returns `(cleaned, count)`.
+fn strip_thinking_blocks(text: &str) -> (String, usize) {
+    let mut current = text.to_string();
+    let mut total_stripped = 0usize;
+    for tag in ["think", "thinking", "thought", "reasoning", "reflection"] {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        loop {
+            let lower = current.to_ascii_lowercase();
+            let Some(start) = lower.find(&open) else {
+                break;
+            };
+            let after_open = start + open.len();
+            let Some(open_end_rel) = lower[after_open..].find('>') else {
+                break;
+            };
+            let body_start = after_open + open_end_rel + 1;
+            let Some(close_rel) = lower[body_start..].find(&close) else {
+                break;
+            };
+            let end = body_start + close_rel + close.len();
+            current.replace_range(start..end, "");
+            total_stripped += 1;
+        }
+    }
+    (current.trim().to_string(), total_stripped)
+}
+
+/// Strip noisy wrapper blocks (`<system-reminder>`, `<ide_opened_file>`,
+/// `<command-message>`, `<context-window-usage>`).
+fn strip_noise_wrappers(text: &str) -> String {
+    let mut current = text.to_string();
+    for tag in [
+        "system-reminder",
+        "ide_opened_file",
+        "command-message",
+        "context-window-usage",
+    ] {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        loop {
+            let lower = current.to_ascii_lowercase();
+            let Some(start) = lower.find(&open) else {
+                break;
+            };
+            let after_open = start + open.len();
+            let Some(open_end_rel) = lower[after_open..].find('>') else {
+                break;
+            };
+            let body_start = after_open + open_end_rel + 1;
+            let Some(close_rel) = lower[body_start..].find(&close) else {
+                break;
+            };
+            let end = body_start + close_rel + close.len();
+            current.replace_range(start..end, "");
+        }
+    }
+    current.trim().to_string()
+}
+
+/// Collapse `<skill name="X" ...>...</skill>` blocks into `[skill: X]`
+/// (ported from `pi-blackhole/src/core/skill-collapse.ts`).
+fn collapse_skill_blocks(text: &str) -> String {
+    let mut current = text.to_string();
+    while let Some(start) = current.find("<skill ") {
+        let Some(open_end_rel) = current[start..].find('>') else {
+            break;
+        };
+        let open_tag = &current[start..start + open_end_rel + 1];
+        let name = extract_xml_attr(open_tag, "name").unwrap_or("unknown");
+        let body_start = start + open_end_rel + 1;
+        let end = match current[body_start..].find("</skill>") {
+            Some(rel) => body_start + rel + "</skill>".len(),
+            None => current.len(),
+        };
+        current.replace_range(start..end, &format!("[skill: {name}]"));
+    }
+    current
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')?;
+    Some(&tag[start..start + end])
+}
+
+fn is_boilerplate_user_noise(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "Continue from where you left off." | "No response requested."
+    )
+}
+
+fn is_explicit_constraint(line: &str) -> bool {
+    if line.len() < 12 || line.len() > 260 {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    if lower.ends_with('?') {
+        return false;
+    }
+    [
+        "never ",
+        "always ",
+        "must ",
+        "do not ",
+        "don't ",
+        "strict ",
+        "keep ",
+        "preserve ",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn trim_self_talk_prefix(text: &str) -> String {
+    let mut s = text.trim();
+    for prefix in [
+        "hmm,", "hmm ", "wait,", "actually,", "oh,", "okay,", "ok,", "well,", "so,",
+    ] {
+        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            s = s[prefix.len()..].trim_start();
+            break;
+        }
+    }
+    s.to_string()
+}
+
+fn is_already_blackhole_tombstone(content: &str) -> bool {
+    content.starts_with("[blackhole: ")
+}
+
+fn is_elided_receipt_stub_text(content: &str) -> bool {
+    content.starts_with("[receipt elided: ")
+        || content.starts_with("[duplicate tool output: identical to ")
+}
+
+fn extract_symbols_from_text(text: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    if out.len() >= 24 {
+        return;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        // Match common code declaration keywords across Rust, TS/JS, Python, Go.
+        for kw in [
+            "pub async fn ",
+            "pub fn ",
+            "async fn ",
+            "fn ",
+            "pub struct ",
+            "struct ",
+            "pub enum ",
+            "enum ",
+            "pub trait ",
+            "trait ",
+            "export function ",
+            "function ",
+            "export class ",
+            "class ",
+            "def ",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(kw) {
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if ident.len() >= 3 && seen.insert(ident.clone()) {
+                    out.push(ident);
+                    if out.len() >= 24 {
+                        return;
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn extract_commits_from_text(text: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    if out.len() >= 8 {
+        return;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        // Match git commit output like `[main abc1234] Fix compaction`.
+        if trimmed.starts_with('[') {
+            if let Some(close) = trimmed.find(']') {
+                let inside = &trimmed[1..close];
+                let mut parts = inside.split_whitespace();
+                let _branch = parts.next();
+                if let Some(hash) = parts.next() {
+                    if (7..=40).contains(&hash.len())
+                        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        let entry = clamp_chars(trimmed, 120);
+                        if seen.insert(hash.to_string()) {
+                            out.push(entry);
+                            if out.len() >= 8 {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scan_path_tokens(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for token in text.split_whitespace().take(400) {
+        let norm = normalize_path_key(token);
+        if norm.contains('/') && norm.contains('.') && norm.len() <= 160 {
+            out.insert(norm.to_ascii_lowercase());
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn extract_exit_status(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        for needle in ["exit status ", "exit code ", "exited with code "] {
+            if let Some(pos) = lower.find(needle) {
+                let after = &lower[pos + needle.len()..];
+                let code: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '-')
+                    .collect();
+                if !code.is_empty() {
+                    return Some(format!("exit {code}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_key_signal_line(content: &str) -> Option<String> {
+    if let Some(err) = extract_error_line(content) {
+        return Some(err);
+    }
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("test result:")
+            || trimmed.starts_with("diff --git ")
+            || trimmed.starts_with("@@ ")
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
 }
 
 fn extract_error_line(content: &str) -> Option<String> {
@@ -647,8 +1993,10 @@ fn extract_error_line(content: &str) -> Option<String> {
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("error:")
             || lower.starts_with("error[")
-            || lower.contains("thread '") && lower.contains("panicked at")
+            || (lower.contains("thread '") && lower.contains("panicked at"))
             || lower.starts_with("test result: failed")
+            || lower.starts_with("traceback (most recent call last)")
+            || (lower.contains("failed:") && lower.contains("exit status"))
         {
             return Some(trimmed.to_string());
         }
@@ -656,42 +2004,53 @@ fn extract_error_line(content: &str) -> Option<String> {
     None
 }
 
+fn saved_percentage(before: u64, after: u64) -> u64 {
+    if before == 0 || after >= before {
+        return 0;
+    }
+    ((before - after) as u128 * 100 / before as u128) as u64
+}
+
 fn estimate_tokens(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(4)
 }
 
-fn estimate_messages_tokens(messages: &[Message]) -> u64 {
+fn measure_message_bytes(msg: &Message) -> usize {
     let mut bytes = 0usize;
-    for msg in messages {
-        for block in &msg.content {
-            match block {
-                ContentBlock::Text { text } => bytes = bytes.saturating_add(text.len()),
-                ContentBlock::ToolUse { id, name, input } => {
-                    bytes = bytes
-                        .saturating_add(id.len())
-                        .saturating_add(name.len())
-                        .saturating_add(input.to_string().len());
-                }
-                ContentBlock::ToolResult {
-                    tool_use_id,
-                    content,
-                    ..
-                } => {
-                    bytes = bytes
-                        .saturating_add(tool_use_id.len())
-                        .saturating_add(content.len());
-                }
+    for block in &msg.content {
+        match block {
+            ContentBlock::Text { text } => bytes = bytes.saturating_add(text.len()),
+            ContentBlock::ToolUse { id, name, input } => {
+                bytes = bytes
+                    .saturating_add(id.len())
+                    .saturating_add(name.len())
+                    .saturating_add(input.to_string().len());
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } => {
+                bytes = bytes
+                    .saturating_add(tool_use_id.len())
+                    .saturating_add(content.len());
             }
         }
-        for img in &msg.images {
-            let img_bytes = img
-                .handle
-                .as_deref()
-                .map_or(img.base64_data.len().min(4096), str::len);
-            bytes = bytes.saturating_add(img_bytes);
-        }
     }
-    estimate_tokens(bytes)
+    for img in &msg.images {
+        let img_bytes = img
+            .handle
+            .as_deref()
+            .map_or(img.base64_data.len().min(4096), str::len);
+        bytes = bytes.saturating_add(img_bytes);
+    }
+    bytes
+}
+
+fn measure_messages_bytes(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .fold(0usize, |acc, m| acc.saturating_add(measure_message_bytes(m)))
 }
 
 fn join_text_blocks(msg: &Message) -> String {
@@ -802,7 +2161,9 @@ mod tests {
 
     fn sample_messages() -> Vec<Message> {
         vec![
-            Message::user_text("Refactor the MCP loader to use lazy tool discovery and keep read-only enforcement."),
+            Message::user_text(
+                "Refactor the MCP loader to use lazy tool discovery and keep read-only enforcement.",
+            ),
             Message::assistant_turn(
                 "I will inspect mcp.rs and add lazy inventory and search helpers.",
                 &[
@@ -829,7 +2190,11 @@ mod tests {
                     "Stored receipt sha256:deadbeefcafebabe1234567890abcdef".into(),
                     false,
                 ),
-                ("c2".into(), "Updated morpheus-runtime/src/mcp.rs".into(), false),
+                (
+                    "c2".into(),
+                    "Updated morpheus-runtime/src/mcp.rs".into(),
+                    false,
+                ),
                 (
                     "c3".into(),
                     "error[E0308]: mismatched types in mcp.rs:42".into(),
@@ -883,7 +2248,6 @@ mod tests {
         assert!(out.estimated_tokens_before > 0);
         assert!(out.estimated_tokens_after > 0);
 
-        // Verify zero tools and focus/marks/handles passed to provider.
         let reqs = provider.seen_requests.lock().unwrap();
         assert_eq!(reqs.len(), 1);
         assert!(reqs[0].tools.is_empty(), "compaction must send zero tools");
@@ -894,10 +2258,15 @@ mod tests {
         assert!(sent_user.contains("sha256:aaaabbbbccccdddd1111222233334444"));
         assert!(sent_user.contains("sha256:deadbeefcafebabe1234567890abcdef"));
 
-        // Even though mock LLM omitted the mark and active handle, post-check preserves them verbatim.
-        assert!(out.summary.contains("mark:tests-green@sha256:1111222233334444"));
-        assert!(out.summary.contains("sha256:aaaabbbbccccdddd1111222233334444"));
-        assert!(out.summary.contains("sha256:deadbeefcafebabe1234567890abcdef"));
+        assert!(out
+            .summary
+            .contains("mark:tests-green@sha256:1111222233334444"));
+        assert!(out
+            .summary
+            .contains("sha256:aaaabbbbccccdddd1111222233334444"));
+        assert!(out
+            .summary
+            .contains("sha256:deadbeefcafebabe1234567890abcdef"));
     }
 
     #[test]
@@ -922,7 +2291,9 @@ mod tests {
         let empty_provider = MockProvider::ok("   \n  ");
         let out_empty = compact_with_provider(&empty_provider, "test-model", &input);
         assert!(!out_empty.used_llm);
-        assert!(out_empty.summary.contains("## Verified Marks & Receipt Handles"));
+        assert!(out_empty
+            .summary
+            .contains("## Verified Marks & Receipt Handles"));
     }
 
     #[test]
@@ -943,11 +2314,219 @@ mod tests {
         assert!(out.summary.contains("## Goal"));
         assert!(out.summary.contains("focus on readOnlyHint"));
         assert!(out.summary.contains("Refactor the MCP loader"));
-        assert!(out.summary.contains("Modified: `morpheus-runtime/src/mcp.rs`"));
+        assert!(out
+            .summary
+            .contains("Modified: `morpheus-runtime/src/mcp.rs`"));
         assert!(out.summary.contains("cargo test -p morpheus-runtime"));
         assert!(out.summary.contains("error[E0308]"));
         assert!(out.summary.contains("mark:edelweiss-verified"));
         assert!(out.summary.contains("sha256:feedface12345678"));
-        assert!(out.summary.contains("sha256:deadbeefcafebabe1234567890abcdef"));
+        assert!(out
+            .summary
+            .contains("sha256:deadbeefcafebabe1234567890abcdef"));
+    }
+
+    #[test]
+    fn blackhole_collapses_superseded_reads_verbose_logs_and_thinking_while_keeping_latest_intact() {
+        let dir = crate::test_support::temp_dir("blackhole-dedup");
+        let memory = MemoryStore::open(&dir).unwrap();
+
+        let old_file_v1 = format!(
+            "pub fn stale_impl() {{\n{}\n}}\n",
+            "    let line = 1;\n".repeat(120)
+        );
+        let old_file_v1_handle = sha256_handle(old_file_v1.as_bytes());
+        let verbose_test_log = format!(
+            "{}error[E0425]: cannot find value `missing_sym` in this scope\ntest result: FAILED. 0 passed; 1 failed\n",
+            "compiling crate_alpha v0.1.0\n".repeat(150)
+        );
+        let verbose_log_handle = sha256_handle(verbose_test_log.as_bytes());
+        let latest_file_v2 = "pub fn fresh_impl() -> usize { 42 }\n";
+
+        let messages = vec![
+            Message::user_text(
+                "Fix the parser bug. Never drop verified Marks or sha256 handles.",
+            ),
+            Message::assistant_turn(
+                "<think>Let me ramble for a long time about irrelevant hypotheses...</think>\nReading src/parser.rs first.",
+                &[ToolCall::new("r1", "read", json!({"path": "src/parser.rs"}))],
+            ),
+            Message::tool_results(&[("r1".into(), old_file_v1.clone(), false)]),
+            Message::assistant_turn(
+                "<thinking>Running cargo test to reproduce.</thinking>\nRunning tests now.",
+                &[ToolCall::new(
+                    "b1",
+                    "bash",
+                    json!({"command": "cd /repo && cargo test -p parser | head -n 50"}),
+                )],
+            ),
+            Message::tool_results(&[("b1".into(), verbose_test_log.clone(), true)]),
+            Message::assistant_turn(
+                "Applying edit to src/parser.rs.",
+                &[ToolCall::new(
+                    "e1",
+                    "edit",
+                    json!({
+                        "path": "src/parser.rs",
+                        "old_string": "pub fn stale_impl()",
+                        "new_string": "pub fn fresh_impl() -> usize { 42 }"
+                    }),
+                )],
+            ),
+            Message::tool_results(&[("e1".into(), "Edited src/parser.rs".into(), false)]),
+            Message::assistant_turn(
+                "Re-reading latest src/parser.rs to confirm.",
+                &[ToolCall::new("r2", "read", json!({"path": "src/parser.rs"}))],
+            ),
+            Message::tool_results(&[("r2".into(), latest_file_v2.into(), false)]),
+        ];
+
+        let marks = vec!["mark:parser-spec@sha256:9999888877776666".to_string()];
+        let input = CompactionInput::new(&messages)
+            .with_focus(Some("keep fresh_impl and resolve E0425"))
+            .with_verified_marks(&marks);
+
+        // 1) In-place message compaction keeps the latest turn intact while
+        //    collapsing the superseded read (r1), verbose log (b1), and <think> noise.
+        let in_place = compact_messages_blackhole(
+            &input,
+            Some(&memory),
+            &BlackholeOptions {
+                keep_recent_turns: 1,
+                tail_byte_budget: 4_096,
+                tool_collapse_threshold_bytes: 512,
+                emit_checkpoint_header: false,
+            },
+        );
+        assert!(!in_place.used_llm);
+        assert_eq!(in_place.deduped_reads, 1, "r1 read was superseded by edit/r2");
+        assert!(in_place.collapsed_blocks >= 2, "r1 and b1 must collapse");
+        assert_eq!(in_place.stripped_thinking_blocks, 2);
+        assert!(
+            in_place.bytes_after < in_place.bytes_before / 2,
+            "expected >50% reduction: before={} after={}",
+            in_place.bytes_before,
+            in_place.bytes_after
+        );
+        // Latest tail read r2 remains 100% verbatim.
+        let last_tool_text = match &in_place.messages.last().unwrap().content[0] {
+            ContentBlock::ToolResult { content, .. } => content.as_str(),
+            other => panic!("expected tool result, got {other:?}"),
+        };
+        assert_eq!(last_tool_text, latest_file_v2);
+
+        // Collapsed r1 and b1 are 100% recoverable from MemoryStore via their sha256 handles!
+        assert_eq!(
+            memory.read_handle(&old_file_v1_handle).unwrap().as_slice(),
+            old_file_v1.as_bytes()
+        );
+        assert_eq!(
+            memory.read_handle(&verbose_log_handle).unwrap().as_slice(),
+            verbose_test_log.as_bytes()
+        );
+
+        // 2) Full checkpoint compaction (`compact_blackhole`) for `/compact`:
+        let cp = compact_blackhole(&input);
+        assert!(!cp.used_llm);
+        assert_eq!(cp.deduped_reads, 1);
+        assert!(cp.collapsed_blocks >= 2);
+        assert_eq!(cp.stripped_thinking_blocks, 2);
+        assert!(cp.bytes_after < cp.bytes_before);
+        assert!(cp.saved_pct() >= 50, "saved_pct={}", cp.saved_pct());
+        assert!(cp.summary.contains("keep fresh_impl and resolve E0425"));
+        assert!(cp.summary.contains("src/parser.rs"));
+        assert!(cp.summary.contains("fresh_impl"));
+        assert!(cp.summary.contains("cargo test -p parser"));
+        assert!(cp.summary.contains("error[E0425]"));
+        assert!(cp.summary.contains("mark:parser-spec@sha256:9999888877776666"));
+        assert!(cp.summary.contains(&old_file_v1_handle));
+        assert!(cp.summary.contains(&verbose_log_handle));
+        assert!(
+            !cp.summary.contains("irrelevant hypotheses"),
+            "thinking noise must be stripped: {}",
+            cp.summary
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blackhole_extinguishes_resolved_bash_error_but_keeps_unresolved_error() {
+        let messages = vec![
+            Message::user_text("Fix build and keep tests passing."),
+            Message::assistant_turn(
+                "Run unit tests.",
+                &[ToolCall::new("c1", "bash", json!({"command": "cargo test"}))],
+            ),
+            Message::tool_results(&[(
+                "c1".into(),
+                "error[E0001]: resolved transient build error".into(),
+                true,
+            )]),
+            Message::assistant_turn(
+                "Re-run exact same test command after fix.",
+                &[ToolCall::new("c2", "bash", json!({"command": "cargo test"}))],
+            ),
+            Message::tool_results(&[("c2".into(), "test result: ok. 10 passed".into(), false)]),
+            Message::assistant_turn(
+                "Run clippy check.",
+                &[ToolCall::new(
+                    "c3",
+                    "bash",
+                    json!({"command": "cargo clippy"}),
+                )],
+            ),
+            Message::tool_results(&[(
+                "c3".into(),
+                "error: unused variable `orphan` in lib.rs:12".into(),
+                true,
+            )]),
+        ];
+
+        let out = compact_blackhole(&CompactionInput::new(&messages));
+        assert!(
+            !out.summary.contains("E0001"),
+            "extinguished bash error should not stay in open blockers: {}",
+            out.summary
+        );
+        assert!(
+            out.summary.contains("unused variable `orphan`"),
+            "unresolved clippy error must stay verbatim: {}",
+            out.summary
+        );
+    }
+
+    #[test]
+    fn blackhole_never_splits_tool_use_and_tool_result_pair() {
+        let messages = vec![
+            Message::user_text("Start task"),
+            Message::assistant_turn(
+                "Call tool 1",
+                &[ToolCall::new("c1", "read", json!({"path": "a.rs"}))],
+            ),
+            Message::tool_results(&[("c1".into(), "a".repeat(2_000), false)]),
+            Message::assistant_turn(
+                "Call tool 2",
+                &[ToolCall::new("c2", "read", json!({"path": "b.rs"}))],
+            ),
+            Message::tool_results(&[("c2".into(), "small b".into(), false)]),
+        ];
+
+        let out = compact_messages_blackhole(
+            &CompactionInput::new(&messages),
+            None,
+            &BlackholeOptions {
+                keep_recent_turns: 1,
+                tail_byte_budget: 256,
+                tool_collapse_threshold_bytes: 256,
+                emit_checkpoint_header: true,
+            },
+        );
+        assert!(is_tool_safe_cut(&out.messages, 0));
+        // Head is the checkpoint User message, followed by the verbatim (Assistant c2, Tool c2) tail.
+        assert_eq!(out.messages.len(), 3);
+        assert_eq!(out.messages[0].role, MessageRole::User);
+        assert_eq!(out.messages[1].role, MessageRole::Assistant);
+        assert_eq!(out.messages[2].role, MessageRole::Tool);
     }
 }

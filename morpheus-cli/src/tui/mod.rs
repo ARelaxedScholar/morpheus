@@ -18,6 +18,7 @@ mod skills_ui;
 #[cfg(test)]
 mod tests;
 mod voice_ui;
+mod welcome_ui;
 mod wrap;
 
 use self::ask_ui::{
@@ -38,6 +39,7 @@ use self::skills_ui::{
 use self::voice_ui::{
     draw_stash_modal, draw_voice_overlay, StashModal, VoiceCommit, VoiceOverlay, VoicePhase,
 };
+use self::welcome_ui::*;
 
 use crate::commands::{self, CliError};
 use crate::plan_turn::{
@@ -91,7 +93,7 @@ use morpheus_runtime::profiles::{
     RoleProfile,
 };
 use morpheus_runtime::compaction::{
-    compact_deterministic, compact_with_provider, CompactionInput, CompactionOutput,
+    compact_blackhole, compact_with_provider, CompactionInput, CompactionOutput,
 };
 use morpheus_runtime::providers::{
     provider_for, ContentBlock, Message, MessageRole, Provider, ProviderConfig,
@@ -155,7 +157,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/force", "[msg]  interrupt the active turn and send now (Ctrl+S / Alt+Enter)"),
     ("/fork", "[name]  branch current conversation into a new tab"),
     ("/tree", "browse full history & branches; type to fuzzy-find a jump point, Enter to rewind or switch"),
-    ("/compact", "[focus | --continue <next>]  LLM-compact context & reset warm session"),
+    ("/compact", "[focus | --continue <next> | --llm]  deterministic zero-LLM blackhole compact & reset warm session"),
     ("/copy", "copy last assistant reply to clipboard"),
     ("/image", "[path|clear]  attach an image file (or press Ctrl+V to paste from clipboard)"),
     ("/export", "[path]  export conversation transcript to Markdown"),
@@ -2244,6 +2246,237 @@ struct InspectorSnapshot {
     instructions: Vec<String>,
     git_branch: Option<String>,
     workspace_trusted: bool,
+}
+
+/// Minimum terminal width (in columns) required to show the compact Harness Tax
+/// pill in the top status bar. Narrower terminals hide it gracefully.
+const HARNESS_TAX_STATUS_MIN_WIDTH: u16 = 100;
+
+/// Conservative average schema tokens per eager MCP tool definition saved when
+/// deferred behind `mcp_search_tools` / `mcp_call`.
+const EST_MCP_TOOL_SCHEMA_TOKENS: u64 = 400;
+
+/// Approximate schema tokens for the 2 lazy MCP bridge tools (`mcp_search_tools` + `mcp_call`).
+const EST_MCP_LAZY_BRIDGE_TOKENS: u64 = 180;
+
+fn bytes_to_tokens_est(bytes: usize) -> u64 {
+    ((bytes as u64).saturating_add(3)) / 4
+}
+
+/// Parse cached tool counts from [`McpRegistry::lazy_server_inventory`] output
+/// (lines of the form `- <name> (<N> tool)` or `- <name> (<N> tools)`).
+fn parse_lazy_inventory_tool_count(inv: &str) -> usize {
+    let mut total = 0usize;
+    for line in inv.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("- ") {
+            continue;
+        }
+        let Some(open) = trimmed.rfind('(') else {
+            continue;
+        };
+        let Some(close) = trimmed.rfind(')') else {
+            continue;
+        };
+        if close <= open + 1 {
+            continue;
+        }
+        let inner = trimmed[open + 1..close].trim();
+        if let Some(count_str) = inner.split_whitespace().next() {
+            if inner.ends_with("tool") || inner.ends_with("tools") {
+                if let Ok(count) = count_str.parse::<usize>() {
+                    total = total.saturating_add(count);
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Per-turn and active-surface overhead telemetry ("Harness Tax"):
+/// active prompt/rules/skills/tool-schema overhead, lazy MCP schema savings,
+/// and provider-reported cached vs uncached input token breakdown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct HarnessTaxTelemetry {
+    rules_tokens_est: u64,
+    skills_tokens_est: u64,
+    tool_schema_tokens_est: u64,
+    active_tools_count: usize,
+    mcp_lazy_active: bool,
+    mcp_servers_enabled: usize,
+    mcp_deferred_tools: usize,
+    mcp_lazy_saved_tokens_est: u64,
+    last_turn_cached_input_tokens: u64,
+    last_turn_uncached_input_tokens: u64,
+    last_turn_cache_creation_tokens: u64,
+    has_provider_cache_report: bool,
+}
+
+impl HarnessTaxTelemetry {
+    fn active_tax_tokens_est(&self) -> u64 {
+        self.rules_tokens_est
+            .saturating_add(self.skills_tokens_est)
+            .saturating_add(self.tool_schema_tokens_est)
+    }
+
+    fn record_turn_usage(&mut self, harness: &str, usage: Option<TurnUsage>) {
+        let Some(u) = usage else {
+            return;
+        };
+        if u.tokens.is_zero() {
+            return;
+        }
+        let mode = u
+            .accounting
+            .unwrap_or_else(|| input_accounting_for_harness(harness));
+        let eff_in = u.tokens.effective_input_with(mode);
+        let cached = u.tokens.cached_input_tokens;
+        let cache_creation = u.tokens.cache_creation_input_tokens;
+        let uncached = eff_in
+            .saturating_sub(cached)
+            .saturating_sub(cache_creation);
+        self.last_turn_cached_input_tokens = cached;
+        self.last_turn_uncached_input_tokens = uncached;
+        self.last_turn_cache_creation_tokens = cache_creation;
+        self.has_provider_cache_report = eff_in > 0;
+    }
+
+    fn clear_turn_cache_report(&mut self) {
+        self.last_turn_cached_input_tokens = 0;
+        self.last_turn_uncached_input_tokens = 0;
+        self.last_turn_cache_creation_tokens = 0;
+        self.has_provider_cache_report = false;
+    }
+
+    /// Compact status-bar pill for wide terminals (`>= 100` cols).
+    /// Returns `None` on narrow terminals (`< 100` cols) so the status bar
+    /// stays uncluttered.
+    fn format_status_pill(&self, width: u16) -> Option<String> {
+        if width < HARNESS_TAX_STATUS_MIN_WIDTH {
+            return None;
+        }
+        let active = self.active_tax_tokens_est();
+        let primary = if self.mcp_lazy_active && self.mcp_lazy_saved_tokens_est > 0 {
+            if width >= 136 && active > 0 {
+                format!(
+                    "tax {} · MCP lazy -{} tok",
+                    format_compact_tokens(active),
+                    format_compact_tokens(self.mcp_lazy_saved_tokens_est),
+                )
+            } else {
+                format!(
+                    "MCP lazy -{} tok",
+                    format_compact_tokens(self.mcp_lazy_saved_tokens_est),
+                )
+            }
+        } else if self.mcp_lazy_active {
+            if active > 0 {
+                format!("tax {} · MCP lazy", format_compact_tokens(active))
+            } else {
+                "MCP lazy".to_string()
+            }
+        } else if active > 0 {
+            format!("tax {} tok", format_compact_tokens(active))
+        } else {
+            String::new()
+        };
+
+        let out = if self.has_provider_cache_report && width >= 120 {
+            let cache_part = format!(
+                "{}c/{}u",
+                format_compact_tokens(self.last_turn_cached_input_tokens),
+                format_compact_tokens(self.last_turn_uncached_input_tokens),
+            );
+            if primary.is_empty() {
+                cache_part
+            } else if width >= 128 {
+                format!("{primary} · {cache_part}")
+            } else {
+                primary
+            }
+        } else {
+            primary
+        };
+
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Compute active-surface Harness Tax estimates from already-loaded local
+    /// data without spawning MCP servers or performing network calls.
+    fn estimate_surface(
+        instructions: &[morpheus_runtime::ProjectInstruction],
+        skills: &morpheus_runtime::SkillRegistry,
+        pinned_skills: &[String],
+        grant: Option<Grant>,
+        policy: Option<PolicyAxes>,
+        mcp: &McpRegistry,
+        read_only: bool,
+    ) -> Self {
+        let rules_bytes: usize = instructions.iter().map(|i| i.bytes).sum();
+        let rules_tokens_est = bytes_to_tokens_est(rules_bytes);
+
+        let mut skills_bytes = skills
+            .prompt_index_block(morpheus_runtime::DEFAULT_PROMPT_INDEX_MAX_BYTES)
+            .map(|b| b.len())
+            .unwrap_or(0);
+        for name in pinned_skills {
+            if let Some(skill) = skills.get(name) {
+                skills_bytes = skills_bytes.saturating_add(skill.prompt_block().len());
+            }
+        }
+        let skills_tokens_est = bytes_to_tokens_est(skills_bytes);
+
+        let (active_tools_count, mut tool_schema_tokens_est) = match (grant, policy) {
+            (Some(g), Some(a)) => {
+                let tools = morpheus_runtime::tools::active_tools_with_plugins(g, a, &[]);
+                let bytes = serde_json::to_vec(&tools).map(|v| v.len()).unwrap_or(0);
+                (tools.len(), bytes_to_tokens_est(bytes))
+            }
+            _ => (0, 0),
+        };
+
+        let mcp_servers_enabled = mcp.enabled().count();
+        let lazy_inv = mcp.lazy_server_inventory(read_only);
+        let cached_tools = lazy_inv
+            .as_deref()
+            .map(parse_lazy_inventory_tool_count)
+            .unwrap_or(0);
+        let mcp_lazy_active = cached_tools > morpheus_runtime::LAZY_MCP_TOOL_THRESHOLD
+            || mcp_servers_enabled > morpheus_runtime::LAZY_MCP_TOOL_THRESHOLD;
+        let (mcp_deferred_tools, mcp_lazy_saved_tokens_est) = if mcp_lazy_active {
+            let inv_tokens = lazy_inv
+                .as_deref()
+                .map(|s| bytes_to_tokens_est(s.len()))
+                .unwrap_or(0);
+            let lazy_overhead = inv_tokens.saturating_add(EST_MCP_LAZY_BRIDGE_TOKENS);
+            tool_schema_tokens_est = tool_schema_tokens_est.saturating_add(lazy_overhead);
+            let saved = if cached_tools > 0 {
+                (cached_tools as u64)
+                    .saturating_mul(EST_MCP_TOOL_SCHEMA_TOKENS)
+                    .saturating_sub(lazy_overhead)
+            } else {
+                0
+            };
+            (cached_tools, saved)
+        } else {
+            (0, 0)
+        };
+
+        Self {
+            rules_tokens_est,
+            skills_tokens_est,
+            tool_schema_tokens_est,
+            active_tools_count,
+            mcp_lazy_active,
+            mcp_servers_enabled,
+            mcp_deferred_tools,
+            mcp_lazy_saved_tokens_est,
+            last_turn_cached_input_tokens: 0,
+            last_turn_uncached_input_tokens: 0,
+            last_turn_cache_creation_tokens: 0,
+            has_provider_cache_report: false,
+        }
+    }
 }
 
 type ModelFilterCache = std::cell::RefCell<Option<(String, Option<String>, Vec<usize>)>>;
@@ -4493,10 +4726,17 @@ struct TuiState {
     /// O(1) scroll height summation and viewport culling.
     rendered_entry_heights: Vec<(u16, usize)>,
     transcript_width: u16,
-    /// `(width, height, role, wrapped_rows)` of the title page. Its height is
-    /// time-invariant, so a scrolled-away title page never needs the emblem
-    /// projected again just to know how many rows to skip.
-    welcome_rows_cache: Option<(u16, u16, String, usize)>,
+    /// `(width, height, receipt_version, wrapped_rows)` of the title page. Its
+    /// height is time-invariant, so a scrolled-away title page never needs the
+    /// emblem projected again just to know how many rows to skip.
+    welcome_rows_cache: Option<(u16, u16, u64, usize)>,
+    /// Cached read-only first-run Absorption Receipt computed once at startup.
+    absorption_receipt: AbsorptionReceipt,
+    /// Monotonic counter bumped whenever `absorption_receipt` updates (e.g.
+    /// when background session indexing completes or `/reload` runs).
+    absorption_receipt_version: u64,
+    /// Live per-turn & active-surface overhead telemetry ("Harness Tax").
+    harness_tax: HarnessTaxTelemetry,
     /// Whether the pentachoron emblem intersects the transcript viewport.
     /// Updated by `draw_transcript`; drives the intro / voice animation so an
     /// off-screen or settled pentachoron stops rendering (and ticking) entirely.
@@ -4835,17 +5075,53 @@ impl TuiState {
                     .and_then(PermissionPosture::parse)
             })
             .unwrap_or_default();
+        let absorb_started = Instant::now();
         let harness_commands = discover_harness_commands(&app.dir, spec.name);
         let custom_commands = discover_custom_commands(&app.dir);
         let cached_skills = engine.skills();
-        let cached_mcp_servers: Vec<String> = {
-            let trusted = morpheus_runtime::is_workspace_trusted(&app.dir);
-            McpRegistry::discover(Some(&app.dir), discovery_home.as_deref(), trusted)
-                .servers()
-                .iter()
-                .map(|s| s.name.clone())
-                .collect()
-        };
+        let workspace_trusted = morpheus_runtime::is_workspace_trusted(&app.dir);
+        let startup_mcp_registry =
+            McpRegistry::discover(Some(&app.dir), discovery_home.as_deref(), workspace_trusted);
+        let cached_mcp_servers: Vec<String> = startup_mcp_registry
+            .servers()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        let startup_instructions = morpheus_runtime::discover_all_instructions(
+            Some(&app.dir),
+            discovery_home.as_deref(),
+            workspace_trusted,
+        );
+        let ready_harnesses = detect_ready_harnesses();
+        let absorption_receipt = AbsorptionReceipt::from_discovered(
+            absorb_started.elapsed().as_millis() as u64,
+            ready_harnesses,
+            &startup_instructions,
+            cached_skills.len(),
+            startup_mcp_registry.len(),
+            None,
+        );
+        let startup_policy = profile.policy_axes().ok().map(|mut a| {
+            if let Some(fh) = freehand_override {
+                a.freehand = fh;
+            }
+            a
+        });
+        let startup_grant = workspace_mask(&profile.workspaces).ok().and_then(|wm| {
+            engine
+                .grant_for_role(engine.operator_grant(), &role, model_tier, wm)
+                .ok()
+        });
+        let startup_read_only = !profile.workspaces.iter().any(|w| w == "repo_write");
+        let harness_tax = HarnessTaxTelemetry::estimate_surface(
+            &startup_instructions,
+            &cached_skills,
+            &[],
+            startup_grant,
+            startup_policy,
+            &startup_mcp_registry,
+            startup_read_only,
+        );
         let cached_themes = available_themes(&app.dir);
         let thinking_level = prefs.thinking.clone();
         let host = crate::sanitize_segment(&crate::host_name(), "local");
@@ -5004,6 +5280,9 @@ impl TuiState {
             rendered_entry_heights: Vec::new(),
             transcript_width: 0,
             welcome_rows_cache: None,
+            absorption_receipt,
+            absorption_receipt_version: 0,
+            harness_tax,
             emblem_visible: true,
             emblem_anim_mode: emblem_anim_mode_from_env(),
             onboarding_notice,
@@ -5292,6 +5571,7 @@ impl TuiState {
             self.apply_profile_default(next);
         }
         self.save_prefs();
+        self.refresh_harness_tax();
         if self.show_inspector {
             self.refresh_meta();
         }
@@ -5310,6 +5590,79 @@ impl TuiState {
                 self.max_fuel
             ));
         }
+    }
+
+    fn refresh_harness_tax(&mut self) {
+        let prev_cached = self.harness_tax.last_turn_cached_input_tokens;
+        let prev_uncached = self.harness_tax.last_turn_uncached_input_tokens;
+        let prev_creation = self.harness_tax.last_turn_cache_creation_tokens;
+        let prev_has_report = self.harness_tax.has_provider_cache_report;
+
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let trusted = morpheus_runtime::is_workspace_trusted(&self.dir);
+        let instructions =
+            morpheus_runtime::discover_all_instructions(Some(&self.dir), home.as_deref(), trusted);
+        let mcp = McpRegistry::discover(Some(&self.dir), home.as_deref(), trusted);
+        let profile = self
+            .cached_profiles
+            .iter()
+            .find(|p| p.role == self.role)
+            .cloned();
+        let read_only = profile
+            .as_ref()
+            .is_some_and(|p| !p.workspaces.iter().any(|w| w == "repo_write"));
+        let policy = profile
+            .as_ref()
+            .and_then(|p| p.policy_axes().ok())
+            .map(|mut a| {
+                a.freehand = self.effective_freehand();
+                a
+            });
+        let grant = profile
+            .as_ref()
+            .and_then(|p| workspace_mask(&p.workspaces).ok())
+            .and_then(|wm| {
+                self.open_engine().ok().and_then(|engine| {
+                    engine
+                        .grant_for_role(engine.operator_grant(), &self.role, self.model_tier, wm)
+                        .ok()
+                })
+            });
+
+        let mut next = HarnessTaxTelemetry::estimate_surface(
+            &instructions,
+            &self.cached_skills,
+            &self.pinned_skills,
+            grant,
+            policy,
+            &mcp,
+            read_only,
+        );
+        next.last_turn_cached_input_tokens = prev_cached;
+        next.last_turn_uncached_input_tokens = prev_uncached;
+        next.last_turn_cache_creation_tokens = prev_creation;
+        next.has_provider_cache_report = prev_has_report;
+        self.harness_tax = next;
+    }
+
+    fn refresh_absorption_receipt(&mut self) {
+        let started = Instant::now();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let trusted = morpheus_runtime::is_workspace_trusted(&self.dir);
+        let instructions =
+            morpheus_runtime::discover_all_instructions(Some(&self.dir), home.as_deref(), trusted);
+        let harnesses = detect_ready_harnesses();
+        let sessions_count = self.absorption_receipt.sessions_count;
+        self.absorption_receipt = AbsorptionReceipt::from_discovered(
+            started.elapsed().as_millis() as u64,
+            harnesses,
+            &instructions,
+            self.cached_skills.len(),
+            self.cached_mcp_servers.len(),
+            sessions_count,
+        );
+        self.absorption_receipt_version = self.absorption_receipt_version.wrapping_add(1);
+        self.welcome_rows_cache = None;
     }
 
     fn refresh_meta(&mut self) {
@@ -5703,9 +6056,11 @@ impl TuiState {
         self.last_handoff = None;
         self.context_usage = None;
         self.usage_ledger = SessionUsageLedger::new();
+        self.harness_tax.clear_turn_cache_report();
         self.pending_skill = None;
         self.skill_for_turn = None;
         self.pinned_skills.clear();
+        self.refresh_harness_tax();
         self.last_prompt = None;
         self.last_prompt_images.clear();
         self.queued_prompts.clear();
@@ -7692,6 +8047,7 @@ impl TuiState {
             self.apply_profile_default(profile);
         }
         self.save_prefs();
+        self.refresh_harness_tax();
         if self.show_inspector {
             self.refresh_meta();
         }
@@ -8803,6 +9159,7 @@ impl TuiState {
                     }
                     if !harness.starts_with("$ ") {
                         self.usage_ledger.record_turn(&harness, &self.model, usage);
+                        self.harness_tax.record_turn_usage(&harness, usage);
                     }
                     let footer_failed =
                         footer.starts_with("exit ") || footer.starts_with("terminated");
@@ -10816,6 +11173,7 @@ impl TuiState {
                         let had_pending = self.pending_skill.take().is_some();
                         let had_pinned = !self.pinned_skills.is_empty();
                         self.pinned_skills.clear();
+                        self.refresh_harness_tax();
                         self.role_toast = Some(if had_pending || had_pinned {
                             "cleared queued and pinned skills".into()
                         } else {
@@ -10864,6 +11222,7 @@ impl TuiState {
                                     .any(|p| p.eq_ignore_ascii_case(&canonical))
                                 {
                                     self.pinned_skills.push(canonical.clone());
+                                    self.refresh_harness_tax();
                                 }
                                 self.role_toast = Some(format!(
                                     "pinned skill for session: {canonical} ({} pinned)",
@@ -10897,6 +11256,7 @@ impl TuiState {
                         self.pinned_skills
                             .retain(|p| !p.eq_ignore_ascii_case(name));
                         if self.pinned_skills.len() < before {
+                            self.refresh_harness_tax();
                             self.role_toast = Some(format!(
                                 "unpinned skill: {name} ({} remaining)",
                                 self.pinned_skills.len()
@@ -11351,17 +11711,23 @@ impl TuiState {
             }
             "compact" => {
                 let raw_arg = rest.join(" ");
-                let (focus, continue_prompt) = parse_compact_command(&raw_arg);
+                let args = parse_compact_args(&raw_arg);
                 let engine = self.open_engine().ok();
                 let (verified_marks, active_handles) =
                     collect_compaction_artifacts(engine.as_ref(), &self.entries);
-                let provider_pair = engine
-                    .as_ref()
-                    .and_then(|e| self.resolve_compaction_provider(e));
+                // Deterministic zero-LLM `pi-blackhole` compaction is the default.
+                // Only invoke an LLM provider when the operator explicitly opts in via `--llm`.
+                let provider_pair = if args.use_llm {
+                    engine
+                        .as_ref()
+                        .and_then(|e| self.resolve_compaction_provider(e))
+                } else {
+                    None
+                };
                 let Some(res) = build_compacted_context_with_provider(
                     &self.entries,
                     &self.harness,
-                    &focus,
+                    &args.focus,
                     &verified_marks,
                     &active_handles,
                     provider_pair
@@ -11375,49 +11741,22 @@ impl TuiState {
                     );
                     return;
                 };
-                let after_chars = res.compacted.len();
-                let mode_label = if res.output.used_llm {
-                    "LLM structured checkpoint"
-                } else {
-                    "deterministic structured checkpoint"
-                };
-                let mut artifact_parts = Vec::new();
-                if res.verified_marks_count > 0 {
-                    artifact_parts.push(format!("{} mark(s)", res.verified_marks_count));
-                }
-                if !res.output.preserved_handles.is_empty() {
-                    artifact_parts.push(format!(
-                        "{} receipt handle(s)",
-                        res.output.preserved_handles.len()
-                    ));
-                }
-                let preserved_note = if artifact_parts.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · preserved {}", artifact_parts.join(" & "))
-                };
+                let stats_line = format_compaction_stats_line(&res);
                 self.resumed_context = Some(res.compacted);
                 self.reset_cli_session();
                 self.reset_warm_acp();
                 self.prewarm_acp();
-                let next_hint = if continue_prompt.is_some() {
+                let next_hint = if args.continue_prompt.is_some() {
                     "Continuing immediately with your next instruction on the compacted checkpoint."
                 } else {
                     "Your next message will carry the compacted checkpoint forward."
                 };
                 self.push_system(
                     "context compacted",
-                    format!(
-                        "{} turns compacted ({mode_label} · ~{} -> ~{} tok · {} -> {} chars{preserved_note}) · warm session reset.\n{next_hint}",
-                        res.turns,
-                        res.output.estimated_tokens_before,
-                        res.output.estimated_tokens_after,
-                        res.before_chars,
-                        after_chars,
-                    ),
+                    format!("{stats_line}\n{next_hint}"),
                     SystemTone::Success,
                 );
-                if let Some(next_instruction) = continue_prompt {
+                if let Some(next_instruction) = args.continue_prompt {
                     if self.is_busy() {
                         self.queued_prompts.push_back(QueuedPrompt {
                             display: next_instruction.clone(),
@@ -11455,6 +11794,8 @@ impl TuiState {
                 morpheus_runtime::models::clear_live_model_cache();
                 self.model_catalog.refresh();
                 self.refresh_harness_commands();
+                self.refresh_absorption_receipt();
+                self.refresh_harness_tax();
                 self.refresh_meta();
                 self.role_toast = Some(if custom_count > 0 {
                     format!(
@@ -11961,6 +12302,7 @@ impl TuiState {
                 };
                 self.freehand_override = Some(next);
                 self.save_prefs();
+                self.refresh_harness_tax();
                 if next == FreehandMode::On {
                     if !harness_supports_freehand_in_tui(&self.harness) {
                         self.push_system(
@@ -16476,6 +16818,20 @@ pub fn run(
         if !state.session_index.scanning && state.session_index.pending_refresh {
             state.session_index.refresh(&state.state_dir, &state.host);
         }
+        if index_changed || (was_scanning && !state.session_index.scanning) {
+            let new_count = (!state.session_index.sessions.is_empty()
+                || !state.session_index.scanning)
+                .then_some(state.session_index.sessions.len());
+            if state.absorption_receipt.sessions_count != new_count {
+                state.absorption_receipt.sessions_count = new_count;
+                state.absorption_receipt_version =
+                    state.absorption_receipt_version.wrapping_add(1);
+                state.welcome_rows_cache = None;
+                if state.entries.is_empty() {
+                    dirty = true;
+                }
+            }
+        }
         if index_changed && picker_open {
             dirty = true;
         }
@@ -19311,6 +19667,33 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
         Style::default().fg(p.muted).bg(p.surface),
     ));
 
+    let left_len: usize = left
+        .iter()
+        .map(|s| str_display_width(s.content.as_ref()))
+        .sum();
+    let base_right_len: usize = right_items
+        .iter()
+        .enumerate()
+        .map(|(idx, (text, _))| {
+            let sep = if idx > 0 { 2 } else { 0 };
+            sep + str_display_width(text) + 1
+        })
+        .sum();
+    if let Some(tax_pill) = state.harness_tax.format_status_pill(area.width) {
+        // Insert before `ctx`/`tok`/`fuel`/`mark`/`theme` so right-aligned
+        // suffixes stay anchored and the pill is elided if space is tight.
+        let extra = str_display_width(&tax_pill) + 1 + if right_items.is_empty() { 0 } else { 2 };
+        if left_len + base_right_len + extra < area.width as usize {
+            let tax_color =
+                if state.harness_tax.mcp_lazy_active && state.harness_tax.mcp_lazy_saved_tokens_est > 0 {
+                    p.success
+                } else {
+                    p.text_dim
+                };
+            right_items.insert(0, (tax_pill, Style::default().fg(tax_color).bg(p.surface)));
+        }
+    }
+
     let mut right_spans: Vec<Span<'static>> = Vec::with_capacity(right_items.len() * 2);
     for (idx, (text, style)) in right_items.into_iter().enumerate() {
         if idx > 0 {
@@ -19322,10 +19705,6 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
         right_spans.push(Span::styled(format!("{text} "), style));
     }
     let right_len: usize = right_spans
-        .iter()
-        .map(|s| str_display_width(s.content.as_ref()))
-        .sum();
-    let left_len: usize = left
         .iter()
         .map(|s| str_display_width(s.content.as_ref()))
         .sum();
@@ -19342,124 +19721,6 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
         Paragraph::new(Line::from(spans)).style(Style::default().bg(p.surface)),
         area,
     );
-}
-
-/// Rows the pentachoron emblem occupies inside a viewport of `height` rows.
-/// Mirrors the row clamp in [`render_3d_morpheus_emblem`] so the scroll code
-/// can tell whether the emblem is in frame without running the 4D projection.
-fn welcome_emblem_rows(height: u16) -> usize {
-    (height.saturating_sub(11) as usize)
-        .clamp(14, 28)
-        .min(height as usize)
-}
-
-/// Static part of the title page below the pentachoron: wordmark, tagline,
-/// role, and first-run hints. Kept separate from the emblem so it can still be
-/// drawn when only this tail remains in frame.
-fn welcome_tail(role: &str, p: &TuiPalette) -> Vec<Line<'static>> {
-    let mut tail: Vec<Line<'static>> = Vec::new();
-    tail.push(Line::default());
-    const WORDMARK: &[&str] = &[
-        "█▄ ▄█  ▄▀▀▄  █▀▀▄  █▀▀▄  █  █  █▀▀▀  █  █  ▄▀▀▀",
-        "█ ▀ █  █  █  █▄▄▀  █▄▄▀  █▄▄█  █▀▀   █  █   ▀▀▄",
-        "▀   ▀   ▀▀   ▀  ▀  ▀     ▀  ▀  ▀▀▀▀   ▀▀   ▀▀▀ ",
-    ];
-    for row in WORDMARK {
-        tail.push(Line::from(Span::styled(
-            (*row).to_string(),
-            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
-        )));
-    }
-    tail.push(Line::from(vec![
-        Span::styled(
-            "◆ ",
-            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "T H E   P A R E T O - O P T I M A L   H A R N E S S",
-            Style::default().fg(p.muted),
-        ),
-    ]));
-    tail.push(Line::default());
-    tail.push(Line::from(vec![
-        Span::styled(
-            format!("{role} "),
-            Style::default()
-                .fg(p.accent_alt)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("({}) · Tab to cycle roles", role_description(role)),
-            Style::default().fg(p.text_dim),
-        ),
-    ]));
-    tail.push(Line::from(vec![
-        Span::styled("/model", Style::default().fg(p.accent)),
-        Span::styled(" fuzzy-find models · ", Style::default().fg(p.muted)),
-        Span::styled("/freehand", Style::default().fg(p.accent)),
-        Span::styled(" bash-only · ", Style::default().fg(p.muted)),
-        Span::styled("/theme", Style::default().fg(p.accent)),
-        Span::styled(" palettes · ", Style::default().fg(p.muted)),
-        Span::styled("Ctrl+I", Style::default().fg(p.accent)),
-        Span::styled(" inspector", Style::default().fg(p.muted)),
-    ]));
-    tail
-}
-
-/// The welcome title page: the pentachoron emblem, wordmark, tagline, and
-/// first-run hints. It is rendered at the top of the transcript stream (not
-/// pinned to the viewport) so it scrolls up with the conversation exactly like
-/// the turns below it.
-fn welcome_lines(
-    role: &str,
-    elapsed_secs: f64,
-    width: u16,
-    height: u16,
-    p: &TuiPalette,
-) -> Vec<Line<'static>> {
-    welcome_lines_culled(role, elapsed_secs, width, height, p, true)
-}
-
-/// Build the title page, optionally skipping the 4D projection while keeping
-/// its exact row budget. The transcript scrolls the emblem above the fold
-/// before the wordmark/hints tail, so the tail can still be on screen after
-/// the emblem itself has left the viewport. In that window the projection must
-/// not run: blank rows stand in for it so scroll math stays unchanged.
-fn welcome_lines_culled(
-    role: &str,
-    elapsed_secs: f64,
-    width: u16,
-    height: u16,
-    p: &TuiPalette,
-    show_emblem: bool,
-) -> Vec<Line<'static>> {
-    let mut welcome: Vec<Line<'static>> = if show_emblem {
-        render_3d_morpheus_emblem(elapsed_secs, width, height, p)
-    } else {
-        vec![Line::default(); welcome_emblem_rows(height)]
-    };
-    let mut tail = welcome_tail(role, p);
-    normalize_display_lines(&mut tail);
-    welcome.extend(tail);
-    // Per-line alignment keeps the title page centered when it shares a
-    // paragraph with the left-aligned transcript turns. The emblem rows keep
-    // their exact fixed `cols` width (trailing spaces intact) so centering
-    // never shifts or shears the 4D projection per row.
-    for line in &mut welcome {
-        line.alignment = Some(ratatui::layout::Alignment::Center);
-    }
-    welcome
-}
-
-/// Wrapped height of the whole title page (emblem + tail + turn separator).
-/// Row count is independent of animation time, so this can be cached per
-/// `(width, height, role)` and reused while the page is scrolled out of frame.
-/// It deliberately measures blank emblem rows instead of projecting the 4D
-/// shape, so even the first measurement costs nothing.
-fn welcome_block_rows(role: &str, width: u16, height: u16, p: &TuiPalette) -> usize {
-    let mut hero = welcome_lines_culled(role, 0.0, width, height, p, false);
-    hero.push(Line::default());
-    wrapped_line_count(&hero, width)
 }
 
 /// Compose the visible slice of the scrollable transcript for a viewport that
@@ -19749,8 +20010,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
 
     if state.entries.is_empty() && !state.is_busy() {
         state.emblem_visible = true;
-        let mut welcome = welcome_lines(
-            &state.role,
+        let mut welcome = welcome_lines_with_receipt(
+            &state.absorption_receipt,
             emblem_pose_secs(state.started_at.elapsed(), state.emblem_anim_mode),
             inner.width,
             inner.height,
@@ -19778,7 +20039,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         };
         // Avoid running WordWrapper over the emblem on wide terminals where
         // every welcome line already fits in `inner.width`.
-        let needs_wrap = inner.width < 76 || state.onboarding_notice.is_some();
+        let needs_wrap = inner.width < 96 || state.onboarding_notice.is_some();
         let para = if needs_wrap {
             Paragraph::new(welcome).wrap(Wrap { trim: false })
         } else {
@@ -19789,21 +20050,34 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
     }
 
     // The welcome title page is the first block of the transcript stream, so
-    // the pentachoron and wordmark scroll up with the turns below them instead
-    // of being pinned in place or vanishing when the first turn arrives.
+    // the pentachoron and Absorption Receipt scroll up with the turns below
+    // them instead of being pinned in place or vanishing when the first turn
+    // arrives.
     //
-    // Its wrapped height only depends on geometry + role, so cache it: once
-    // the page has scrolled out of frame the height is still needed for scroll
-    // math, but the 4D emblem itself must not be projected again.
+    // Its wrapped height only depends on geometry + receipt version, so cache
+    // it: once the page has scrolled out of frame the height is still needed
+    // for scroll math, but the 4D emblem itself must not be projected again.
     let hero_rows = match state.welcome_rows_cache.as_ref() {
-        Some((w, h, role, rows))
-            if *w == inner.width && *h == inner.height && role == &state.role =>
+        Some((w, h, ver, rows))
+            if *w == inner.width
+                && *h == inner.height
+                && *ver == state.absorption_receipt_version =>
         {
             *rows
         }
         _ => {
-            let rows = welcome_block_rows(&state.role, inner.width, inner.height, p);
-            state.welcome_rows_cache = Some((inner.width, inner.height, state.role.clone(), rows));
+            let rows = welcome_block_rows_with_receipt(
+                &state.absorption_receipt,
+                inner.width,
+                inner.height,
+                p,
+            );
+            state.welcome_rows_cache = Some((
+                inner.width,
+                inner.height,
+                state.absorption_receipt_version,
+                rows,
+            ));
             rows
         }
     };
@@ -20089,8 +20363,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
     // window `welcome_lines_culled` emits blank rows of the same height so the
     // scroll math is identical without running the projection.
     let hero = if title_in_frame {
-        let mut hero = welcome_lines_culled(
-            &state.role,
+        let mut hero = welcome_lines_culled_with_receipt(
+            &state.absorption_receipt,
             emblem_pose_secs(state.started_at.elapsed(), state.emblem_anim_mode),
             inner.width,
             inner.height,
@@ -21669,6 +21943,75 @@ fn draw_inspector(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalett
         lines.push(Line::default());
     }
 
+    {
+        let tax = &state.harness_tax;
+        lines.push(Line::from(Span::styled(
+            "HARNESS TAX",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(kv_line(
+            "prompt",
+            &format!(
+                "~{} tok (rules {} · skills {})",
+                format_compact_tokens(tax.active_tax_tokens_est()),
+                format_compact_tokens(tax.rules_tokens_est),
+                format_compact_tokens(tax.skills_tokens_est),
+            ),
+            p,
+        ));
+        lines.push(kv_line(
+            "tools",
+            &format!(
+                "{} active (~{} tok)",
+                tax.active_tools_count,
+                format_compact_tokens(tax.tool_schema_tokens_est),
+            ),
+            p,
+        ));
+        let mcp_line = if tax.mcp_lazy_active && tax.mcp_lazy_saved_tokens_est > 0 {
+            format!(
+                "lazy · {} srv · {} deferred (-{} tok)",
+                tax.mcp_servers_enabled,
+                tax.mcp_deferred_tools,
+                format_compact_tokens(tax.mcp_lazy_saved_tokens_est),
+            )
+        } else if tax.mcp_lazy_active {
+            format!("lazy · {} srv (deferred)", tax.mcp_servers_enabled)
+        } else if tax.mcp_servers_enabled > 0 {
+            format!("direct · {} srv", tax.mcp_servers_enabled)
+        } else {
+            "none".to_string()
+        };
+        lines.push(kv_line("mcp", &mcp_line, p));
+        if tax.has_provider_cache_report {
+            let total_in = tax
+                .last_turn_cached_input_tokens
+                .saturating_add(tax.last_turn_uncached_input_tokens)
+                .saturating_add(tax.last_turn_cache_creation_tokens);
+            let pct_note = if total_in > 0 && tax.last_turn_cached_input_tokens > 0 {
+                let pct = ((tax.last_turn_cached_input_tokens as u128) * 100
+                    + (total_in as u128) / 2)
+                    / (total_in as u128);
+                format!(" ({}% cached)", pct.min(100))
+            } else {
+                String::new()
+            };
+            let mut last_in = format!(
+                "{} cached · {} uncached{pct_note}",
+                format_compact_tokens(tax.last_turn_cached_input_tokens),
+                format_compact_tokens(tax.last_turn_uncached_input_tokens),
+            );
+            if tax.last_turn_cache_creation_tokens > 0 {
+                last_in.push_str(&format!(
+                    " · {} write",
+                    format_compact_tokens(tax.last_turn_cache_creation_tokens)
+                ));
+            }
+            lines.push(kv_line("last in", &last_in, p));
+        }
+        lines.push(Line::default());
+    }
+
     let snap = &state.inspector;
     lines.push(Line::from(Span::styled(
         "POLICY & GRANT",
@@ -23017,11 +23360,13 @@ fn handle_skills_modal_key(state: &mut TuiState, key: KeyEvent) {
                     .any(|p| p.eq_ignore_ascii_case(&canonical))
                 {
                     state.pinned_skills.push(canonical);
+                    state.refresh_harness_tax();
                 }
             } else {
                 state
                     .pinned_skills
                     .retain(|p| !p.eq_ignore_ascii_case(&name));
+                state.refresh_harness_tax();
             }
         }
         SkillsModalAction::RunDag(name) => {
@@ -24542,6 +24887,142 @@ struct CompactedContextResult {
     verified_marks_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompactCommandArgs {
+    focus: String,
+    continue_prompt: Option<String>,
+    use_llm: bool,
+}
+
+/// Parse `/compact` arguments including the optional `--llm` opt-in flag.
+///
+/// By default (`use_llm == false`), `/compact` uses Morpheus's deterministic,
+/// zero-LLM `pi-blackhole` compaction layer.
+fn parse_compact_args(raw_arg: &str) -> CompactCommandArgs {
+    let mut use_llm = false;
+    let mut remaining = raw_arg.trim();
+    if remaining == "--llm" {
+        use_llm = true;
+        remaining = "";
+    } else if let Some(rest) = remaining.strip_prefix("--llm ") {
+        use_llm = true;
+        remaining = rest.trim_start();
+    } else if let Some((before_sep, after_sep)) = remaining.split_once(" -- ") {
+        let tokens: Vec<&str> = before_sep.split_whitespace().collect();
+        if tokens.contains(&"--llm") {
+            use_llm = true;
+            let kept = tokens
+                .into_iter()
+                .filter(|t| *t != "--llm")
+                .collect::<Vec<_>>()
+                .join(" ");
+            let (focus, continue_prompt) =
+                parse_compact_command(&format!("{kept} -- {after_sep}"));
+            return CompactCommandArgs {
+                focus,
+                continue_prompt,
+                use_llm,
+            };
+        }
+    } else if let Some(stripped) = remaining.strip_suffix(" --llm") {
+        use_llm = true;
+        remaining = stripped.trim_end();
+    }
+    let (focus, continue_prompt) = parse_compact_command(remaining);
+    CompactCommandArgs {
+        focus,
+        continue_prompt,
+        use_llm,
+    }
+}
+
+fn format_kib_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_compaction_stats_line(res: &CompactedContextResult) -> String {
+    let before_bytes = if res.output.bytes_before > 0 {
+        res.output.bytes_before
+    } else {
+        res.before_chars as u64
+    };
+    let after_bytes = if res.output.bytes_after > 0 {
+        res.output.bytes_after
+    } else {
+        res.compacted.len() as u64
+    };
+    let saved_pct = res.output.saved_pct();
+
+    let mut artifact_parts = Vec::new();
+    if res.verified_marks_count > 0 {
+        artifact_parts.push(format!("{} mark(s)", res.verified_marks_count));
+    }
+    if !res.output.preserved_handles.is_empty() {
+        artifact_parts.push(format!(
+            "{} receipt handle(s)",
+            res.output.preserved_handles.len()
+        ));
+    }
+    let preserved_note = if artifact_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · preserved {}", artifact_parts.join(" & "))
+    };
+
+    if res.output.used_llm {
+        format!(
+            "LLM compacted: {} -> {} ({saved_pct}% saved) · {} turns · ~{} -> ~{} tok{preserved_note} · warm session reset.",
+            format_kib_bytes(before_bytes),
+            format_kib_bytes(after_bytes),
+            res.turns,
+            res.output.estimated_tokens_before,
+            res.output.estimated_tokens_after,
+        )
+    } else {
+        let mut details = vec![format!("{saved_pct}% saved")];
+        if res.output.deduped_reads > 0 {
+            let noun = if res.output.deduped_reads == 1 {
+                "read"
+            } else {
+                "reads"
+            };
+            details.push(format!("{} stale {noun} collapsed", res.output.deduped_reads));
+        } else if res.output.collapsed_blocks > 0 {
+            let noun = if res.output.collapsed_blocks == 1 {
+                "block"
+            } else {
+                "blocks"
+            };
+            details.push(format!(
+                "{} verbose {noun} collapsed",
+                res.output.collapsed_blocks
+            ));
+        }
+        if res.output.stripped_thinking_blocks > 0 {
+            details.push(format!(
+                "{} thinking stripped",
+                res.output.stripped_thinking_blocks
+            ));
+        }
+        details.push("0 LLM tokens".to_string());
+        format!(
+            "blackhole compacted: {} -> {} ({}) · {} turns · ~{} -> ~{} tok{preserved_note} · warm session reset.",
+            format_kib_bytes(before_bytes),
+            format_kib_bytes(after_bytes),
+            details.join(", "),
+            res.turns,
+            res.output.estimated_tokens_before,
+            res.output.estimated_tokens_after,
+        )
+    }
+}
+
 /// Parse `/compact` arguments into `(focus, optional_continue_prompt)`.
 ///
 /// - `/compact` -> `("", None)`
@@ -24635,7 +25116,11 @@ fn entries_to_compaction_messages(entries: &[EntryKind]) -> (Vec<Message>, usize
                         name: pill.tool.clone(),
                         input,
                     });
-                    if pill.is_error || pill.elided.is_some() {
+                    let is_read_tool = matches!(
+                        lower.as_str(),
+                        "read" | "read_file" | "view" | "view_file" | "cat"
+                    );
+                    if pill.is_error || pill.elided.is_some() || is_read_tool {
                         let mut content = pill.summary.clone();
                         if let Some(handle) =
                             pill.elided.as_deref().and_then(normalize_sha256_handle)
@@ -24760,12 +25245,12 @@ fn build_compacted_context_with_provider(
         .with_active_handles(active_handles);
     let output = match provider {
         Some((prov, model)) => compact_with_provider(prov, model, &input),
-        None => compact_deterministic(&input),
+        None => compact_blackhole(&input),
     };
     let mode = if output.used_llm {
         "llm"
     } else {
-        "deterministic"
+        "blackhole"
     };
     let compacted = format!(
         "[MORPHEUS COMPACTED CONTEXT · {harness} · {turns} turns · {mode}]\n{}\n---\n",
@@ -25645,6 +26130,7 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
                     };
                     state.freehand_override = Some(next);
                     state.save_prefs();
+                    state.refresh_harness_tax();
                 }
                 6 => {
                     state.model_tier = match state.model_tier {

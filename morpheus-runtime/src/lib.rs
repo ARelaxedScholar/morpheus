@@ -95,8 +95,11 @@ pub use barricade::{reviewer_verdict_schema, BarricadeOutcome, ReviewerFinding, 
 pub use builtin_loop::{CompactionDecision, CompactionKind, DEDUP_TOOL_OUTPUT_MIN_BYTES};
 pub use codex::{CodexCancelHandle, CodexSession};
 pub use compaction::{
-    compact_deterministic, compact_with_provider, should_auto_compact, CompactionInput,
-    CompactionOutput, AUTO_COMPACT_THRESHOLD_PCT, COMPACTION_MAX_OUTPUT_TOKENS,
+    compact_blackhole, compact_deterministic, compact_messages_blackhole, compact_with_provider,
+    infer_context_window, should_auto_compact, BlackholeCompactionOutput, BlackholeOptions,
+    BlackholeTombstone, CompactionInput, CompactionOutput, AUTO_COMPACT_THRESHOLD_PCT,
+    COMPACTION_MAX_OUTPUT_TOKENS, DEFAULT_BLACKHOLE_TAIL_BUDGET_BYTES,
+    DEFAULT_BLACKHOLE_TAIL_TURNS, DEFAULT_BLACKHOLE_TOOL_COLLAPSE_THRESHOLD_BYTES,
     MAX_COMPACTION_TRANSCRIPT_BYTES,
 };
 pub use custom_commands::{

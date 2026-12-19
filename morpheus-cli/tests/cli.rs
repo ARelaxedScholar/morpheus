@@ -9210,3 +9210,285 @@ fn help_uses_plain_english_and_hides_internal_subcommands_while_keeping_them_cal
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+fn write_executable_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, body).unwrap();
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+#[test]
+fn absorb_reports_read_only_inventory_in_json_and_receipt_card() {
+    let dir = temp_dir("absorb-inventory");
+    let home = dir.join(".home");
+    let xdg_config = dir.join(".xdg-config");
+    let xdg_cache = dir.join(".xdg-cache");
+    let fake_bin = dir.join(".fake-bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg_config).unwrap();
+    std::fs::create_dir_all(&xdg_cache).unwrap();
+    std::fs::create_dir_all(&fake_bin).unwrap();
+
+    // Global user rule (active even in untrusted workspace) + workspace rule (gated).
+    let home_morpheus_dir = home.join(".config").join("morpheus");
+    std::fs::create_dir_all(&home_morpheus_dir).unwrap();
+    std::fs::write(
+        home_morpheus_dir.join("AGENTS.md"),
+        "# Global rule\nKeep diffs crisp.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "# Repo rule\nRun cargo test.\n").unwrap();
+
+    // One Agent Skill under ~/.agents/skills/.
+    let skill_dir = home
+        .join(".agents")
+        .join("skills")
+        .join("demo-absorb-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-absorb-skill\ndescription: Demo skill for absorb test\n---\n# Demo\n",
+    )
+    .unwrap();
+
+    // One MCP server in $XDG_CONFIG_HOME/morpheus/mcp.toml with 15 cached tools (>12 -> lazy mode).
+    let xdg_morpheus_dir = xdg_config.join("morpheus");
+    std::fs::create_dir_all(&xdg_morpheus_dir).unwrap();
+    std::fs::write(
+        xdg_morpheus_dir.join("mcp.toml"),
+        "[[servers]]\nname = \"demo_mcp\"\ncommand = \"/bin/echo\"\nargs = [\"ok\"]\nenabled = true\n",
+    )
+    .unwrap();
+
+    let mcp_cfg = morpheus_runtime::McpConfigFile::load(&xdg_morpheus_dir.join("mcp.toml")).unwrap();
+    let server = mcp_cfg
+        .servers
+        .iter()
+        .find(|s| s.name == "demo_mcp")
+        .expect("demo_mcp server");
+    let tools: Vec<Value> = (0..15)
+        .map(|idx| {
+            json!({
+                "name": format!("tool_{idx}"),
+                "description": format!("Synthetic tool #{idx} for lazy-MCP detection"),
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "query": { "type": "string" } },
+                    "required": ["query"]
+                },
+                "read_only": true
+            })
+        })
+        .collect();
+    let cache_dir = xdg_cache.join("morpheus").join("mcp-tools");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(
+        cache_dir.join(format!("{}.json", server.fingerprint())),
+        serde_json::to_string(&json!({
+            "fetched_at_unix_s": morpheus_runtime::now_unix_s(),
+            "tools": tools,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // One past searchable Claude session file.
+    let claude_sess = home.join(".claude").join("projects").join("demo");
+    std::fs::create_dir_all(&claude_sess).unwrap();
+    std::fs::write(
+        claude_sess.join("session-1.jsonl"),
+        "{\"type\":\"user\",\"message\":\"hello\"}\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    write_executable_script(
+        &fake_bin.join("claude"),
+        "#!/bin/sh\necho \"claude 1.2.3-test\"\n",
+    );
+
+    let output = base(&dir)
+        .env("PATH", &fake_bin)
+        .env("ANTHROPIC_API_KEY", "test-placeholder-not-real")
+        .args(["absorb", "--json"])
+        .output()
+        .expect("spawn morpheus absorb --json");
+    assert!(
+        output.status.success(),
+        "morpheus absorb --json failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !dir.join(".morpheus").exists(),
+        "morpheus absorb must be read-only and never create .morpheus/ in the workspace"
+    );
+
+    let value = json_of(&output);
+    assert_eq!(value["status"], "ok", "{value:#}");
+    assert_eq!(value["read_only"], true);
+    assert_eq!(value["configs_modified"], 0);
+    assert!(value["absorption_ms"].as_f64().unwrap() >= 0.0);
+    assert_eq!(value["rules"]["global_count"], 1, "{value:#}");
+    assert_eq!(value["rules"]["workspace_count"], 0, "{value:#}");
+    assert_eq!(value["rules"]["workspace_gated_count"], 1, "{value:#}");
+    assert_eq!(value["skills"]["total"], 1, "{value:#}");
+    assert_eq!(value["skills"]["sources"]["agents"], 1, "{value:#}");
+    assert_eq!(value["mcp"]["servers_total"], 1, "{value:#}");
+    assert_eq!(value["mcp"]["servers_enabled"], 1, "{value:#}");
+    assert_eq!(value["mcp"]["tools_cached"], 15, "{value:#}");
+    assert_eq!(value["mcp"]["lazy_mode"], true, "{value:#}");
+    assert_eq!(value["sessions"]["total"], 1, "{value:#}");
+    assert_eq!(value["sessions"]["sources"]["claude"], 1, "{value:#}");
+
+    #[cfg(unix)]
+    {
+        assert_eq!(value["harnesses"]["detected_count"], 2, "{value:#}");
+    }
+
+    let human_out = base(&dir)
+        .env("PATH", &fake_bin)
+        .env("ANTHROPIC_API_KEY", "test-placeholder-not-real")
+        .args(["absorb"])
+        .output()
+        .expect("spawn morpheus absorb");
+    assert!(
+        human_out.status.success(),
+        "morpheus absorb failed:\n{}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let card = stdout(&human_out);
+    assert!(card.contains("MORPHEUS ABSORPTION RECEIPT"), "{card}");
+    assert!(card.contains("read-only"), "{card}");
+    assert!(card.contains("lazy-MCP active (>12 tools)"), "{card}");
+    assert!(card.contains("1 skill"), "{card}");
+    assert!(
+        !card.contains('\x1b'),
+        "piped NO_COLOR output must not contain ANSI escapes"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bench_json_markdown_and_terminal_measure_real_metrics_deterministically() {
+    let dir = temp_dir("bench-scoreboard");
+    let fake_bin = dir.join(".fake-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+
+    #[cfg(unix)]
+    write_executable_script(
+        &fake_bin.join("claude"),
+        "#!/bin/sh\necho \"claude 2.0.0-fake\"\n",
+    );
+
+    let json_out = base(&dir)
+        .env("PATH", &fake_bin)
+        .args(["bench", "--json", "--runs", "2"])
+        .output()
+        .expect("spawn morpheus bench --json --runs 2");
+    assert!(
+        json_out.status.success(),
+        "morpheus bench --json --runs 2 failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&json_out),
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let value = json_of(&json_out);
+    assert_eq!(value["runs"], 2, "{value:#}");
+    assert!(value["morpheus"]["binary_bytes"].as_u64().unwrap() > 1024);
+    assert_eq!(value["morpheus"]["timing"]["runs"], 2);
+    let morpheus_med = value["morpheus"]["timing"]["median_ms"].as_f64().unwrap();
+    let morpheus_p95 = value["morpheus"]["timing"]["p95_ms"].as_f64().unwrap();
+    assert!(morpheus_med >= 0.0);
+    assert!(morpheus_p95 >= morpheus_med);
+
+    assert!(value["absorption"]["absorption_ms"].as_f64().unwrap() >= 0.0);
+
+    let eager_bytes = value["mcp_schema"]["eager_bytes"].as_u64().unwrap();
+    let lazy_bytes = value["mcp_schema"]["lazy_bytes"].as_u64().unwrap();
+    let saved_pct = value["mcp_schema"]["saved_pct"].as_f64().unwrap();
+    assert!(eager_bytes > lazy_bytes, "{value:#}");
+    assert!(saved_pct > 50.0, "expected >50% lazy-MCP savings: {value:#}");
+
+    let handoff_med_us = value["handoff"]["median_us"].as_f64().unwrap();
+    let handoff_p95_us = value["handoff"]["p95_us"].as_f64().unwrap();
+    assert!(handoff_med_us >= 0.0);
+    assert!(handoff_p95_us >= handoff_med_us);
+    assert!(value["handoff"]["packet_bytes"].as_u64().unwrap() > 500);
+
+    let comparisons = value["comparisons"].as_array().expect("comparisons array");
+    assert_eq!(comparisons.len(), 5);
+    #[cfg(unix)]
+    {
+        let claude = comparisons
+            .iter()
+            .find(|c| c["name"] == "claude")
+            .expect("claude comparison row");
+        assert_eq!(claude["installed"], true, "{claude:#}");
+        assert_eq!(claude["timed_out"], false, "{claude:#}");
+        assert_eq!(claude["timing"]["runs"], 2, "{claude:#}");
+        assert_eq!(claude["version"], "claude 2.0.0-fake", "{claude:#}");
+
+        let codex = comparisons
+            .iter()
+            .find(|c| c["name"] == "codex")
+            .expect("codex comparison row");
+        assert_eq!(codex["installed"], false, "{codex:#}");
+    }
+
+    let md_out = base(&dir)
+        .env("PATH", &fake_bin)
+        .args(["bench", "--markdown", "--runs", "2"])
+        .output()
+        .expect("spawn morpheus bench --markdown --runs 2");
+    assert!(
+        md_out.status.success(),
+        "morpheus bench --markdown --runs 2 failed:\n{}",
+        String::from_utf8_lossy(&md_out.stderr)
+    );
+    let md = stdout(&md_out);
+    assert!(md.contains("### Morpheus Overhead Scoreboard"), "{md}");
+    assert!(md.contains("| Metric | Measured |"), "{md}");
+    assert!(
+        md.contains("| CLI | Median (ms) | p95 (ms) | Relative | Runtime / Size |"),
+        "{md}"
+    );
+    assert!(md.contains("**`morpheus`**"), "{md}");
+    assert!(md.contains("saved**"), "{md}");
+    #[cfg(unix)]
+    {
+        assert!(md.contains("| `claude` |"), "{md}");
+        assert!(md.contains("Not installed on PATH (skipped):"), "{md}");
+    }
+    assert!(
+        !md.contains('\x1b'),
+        "markdown output must not contain ANSI escapes"
+    );
+
+    let term_out = base(&dir)
+        .env("PATH", &fake_bin)
+        .args(["bench", "--runs", "2"])
+        .output()
+        .expect("spawn morpheus bench --runs 2");
+    assert!(
+        term_out.status.success(),
+        "morpheus bench --runs 2 failed:\n{}",
+        String::from_utf8_lossy(&term_out.stderr)
+    );
+    let term = stdout(&term_out);
+    assert!(term.contains("MORPHEUS BENCH"), "{term}");
+    assert!(term.contains("Core Overhead"), "{term}");
+    assert!(term.contains("Cold-Start Comparison"), "{term}");
+    assert!(
+        !term.contains('\x1b'),
+        "NO_COLOR output must not contain ANSI escapes"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

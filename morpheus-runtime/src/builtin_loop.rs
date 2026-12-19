@@ -1272,7 +1272,6 @@ impl<'a> LoopState<'a> {
         &mut self,
         turn: u64,
         used_tokens: u64,
-        provider: &dyn Provider,
         sink: &mut dyn EventSink,
     ) -> Result<bool> {
         let Some(window) = self.context_window else {
@@ -1295,23 +1294,50 @@ impl<'a> LoopState<'a> {
             all_handles.push(transcript_receipt.handle.clone());
         }
 
+        // Deterministic, zero-LLM blackhole compaction: zero provider calls,
+        // zero token burn, zero hallucinated fact loss, with every collapsed
+        // block anchored in MemoryStore for lossless `read_handle` recall.
         let input = crate::compaction::CompactionInput {
             messages: self.messages.as_slice(),
             focus: None,
             verified_marks: &verified_marks,
             active_handles: &all_handles,
         };
-        let output = crate::compaction::compact_with_provider(provider, &self.model, &input);
-        let checkpoint_text = format!(
-            "[CONVERSATION CHECKPOINT · auto-compacted {} messages · full transcript {}]\n\n{}\n\nContinue from this checkpoint.",
-            output.original_messages, transcript_receipt.handle, output.summary
+        let mut options = crate::compaction::BlackholeOptions::for_context_window(window);
+        let mut output = crate::compaction::compact_messages_blackhole(
+            &input,
+            Some(self.engine.memory()),
+            &options,
         );
-        let retained_bytes = checkpoint_text.len() as u64;
+        // If keeping the trailing turns verbatim still leaves the history
+        // above the auto-compact threshold (or produced no prefix fold),
+        // fold the entire history into a single structured blackhole checkpoint.
+        if output.kept_tail_messages > 0
+            && (output.compacted_messages >= output.original_messages
+                || crate::compaction::should_auto_compact(output.estimated_tokens_after, window))
+        {
+            options.keep_recent_turns = 0;
+            output = crate::compaction::compact_messages_blackhole(
+                &input,
+                Some(self.engine.memory()),
+                &options,
+            );
+        }
+
+        let compacted_messages = if output.messages.is_empty() {
+            vec![Message::user_text(format!(
+                "[CONVERSATION CHECKPOINT · blackhole deterministic · {} messages · full transcript {}]\n\n{}\n\nContinue from this checkpoint.",
+                output.original_messages, transcript_receipt.handle, output.summary
+            ))]
+        } else {
+            output.messages
+        };
+        let retained_bytes = serde_json::to_vec(&compacted_messages)?.len() as u64;
         let saved_tokens = sat_sub(
             estimate_tokens(original_bytes as usize),
             estimate_tokens(retained_bytes as usize),
         );
-        self.messages = Arc::new(vec![Message::user_text(checkpoint_text)]);
+        self.messages = Arc::new(compacted_messages);
         self.last_compacted_message_count = self.messages.len();
         self.elided_bytes = self.elided_bytes.saturating_add(transcript_receipt.bytes);
         let ref_id = format!("{turn}:auto_compact");
@@ -1334,17 +1360,21 @@ impl<'a> LoopState<'a> {
             retained_bytes,
             saved_tokens,
             reason: format!(
-                "context utilization reached {used_tokens}/{window} tokens (>= {}%; used_llm={})",
+                "blackhole deterministic auto-compaction at {used_tokens}/{window} tokens (>= {}%; used_llm=false, collapsed={}, deduped_reads={})",
                 crate::compaction::AUTO_COMPACT_THRESHOLD_PCT,
-                output.used_llm
+                output.collapsed_blocks,
+                output.deduped_reads,
             ),
         };
         crate::diagnostics::record(
             crate::diagnostics::DiagnosticEventKind::Phase,
             Some("builtin"),
             format!(
-                "turn {turn} auto-compacted {} messages ({used_tokens}/{window} tok, used_llm={})",
-                output.original_messages, output.used_llm
+                "turn {turn} blackhole auto-compacted {} -> {} messages ({used_tokens}/{window} tok, used_llm=false, collapsed={}, deduped_reads={})",
+                output.original_messages,
+                output.compacted_messages,
+                output.collapsed_blocks,
+                output.deduped_reads,
             ),
         );
         sink.emit(&BuiltinEvent::Compacted(decision.clone()));
@@ -1692,7 +1722,7 @@ pub fn run_builtin_loop(
         {
             // Drop `plan` before mutating `state.messages` so the Arc is unique.
             drop(plan);
-            let _ = state.maybe_auto_compact_context(turn, pre_compact_tokens, provider, sink)?;
+            let _ = state.maybe_auto_compact_context(turn, pre_compact_tokens, sink)?;
             plan = state.plan_turn()?;
         }
         let ctx = state.turn_context(turn, &plan);

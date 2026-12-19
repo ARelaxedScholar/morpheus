@@ -4,6 +4,7 @@
 //! while every grant, sight, Mark and barricade decision flows through
 //! `morpheus-runtime` into the verified `morpheus-core` gates.
 
+mod bench;
 mod cli;
 mod commands;
 mod doctor;

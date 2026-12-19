@@ -222,6 +222,12 @@ pub enum Command {
         harness: Option<String>,
     },
 
+    /// Fast read-only inventory of harnesses, rules, skills, MCP servers, and sessions.
+    Absorb,
+
+    /// Benchmark Morpheus startup, absorption, lazy MCP savings, handoff speed, and installed CLIs.
+    Bench(BenchArgs),
+
     /// Diagnose the workspace, configuration and (with --deep / --auth) live integrations.
     Doctor {
         /// Also probe installed harnesses, provider origins, the full ledger
@@ -1095,6 +1101,17 @@ pub enum StashCmd {
         #[arg(value_name = "ID")]
         id: String,
     },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct BenchArgs {
+    /// Emit a copy-pasteable GitHub/HN/blog Markdown scoreboard table.
+    #[arg(long)]
+    pub markdown: bool,
+
+    /// Number of cold-start `--version` timing runs per CLI (default 5, clamped 1..=50).
+    #[arg(long, default_value_t = 5, value_name = "N")]
+    pub runs: usize,
 }
 
 #[derive(Debug, clap::Args)]

@@ -2,6 +2,13 @@
 name = "morpheus-core"
 version = "0.1.0"
 edition = "2021"
+description = "Formally verified (Verus) policy kernel for Morpheus: grant narrowing, sight gate, deterministic marks, and artifact barricade."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["formal-verification", "verus", "ai-agents", "policy", "security"]
+categories = ["development-tools"]
 
 [dependencies]
 vstd = "=0.0.0-2026-12-06-0432"

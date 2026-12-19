@@ -1593,8 +1593,15 @@ fn pentachoron_projection_skipped_while_wordmark_tail_stays_in_frame() {
         culled.iter().any(|line| line
             .spans
             .iter()
-            .any(|span| span.content.contains("P A R E T O"))),
-        "the wordmark tail must survive while the emblem is culled"
+            .any(|span| span.content.contains("Absorbed from your machine"))),
+        "the absorption receipt tail must survive while the emblem is culled"
+    );
+    assert!(
+        culled.iter().any(|line| line
+            .spans
+            .iter()
+            .any(|span| span.content.contains("█▄ ▄█"))),
+        "the wordmark must survive while the emblem is culled"
     );
 }
 
@@ -9460,6 +9467,554 @@ fn real_compact_uses_llm_provider_preserves_marks_handles_and_supports_continue(
             .is_some_and(|ctx| ctx.contains("## Goal") && ctx.contains("src/auth.rs")),
         "the dispatched turn must carry the structured compacted checkpoint: {:?}",
         state.pending_handoff
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn welcome_ui_absorption_receipt_renders_wide_and_narrow_with_zero_jargon() {
+    use ratatui::backend::TestBackend;
+
+    let p = TuiPalette::morpheus();
+    let instructions = vec![
+        morpheus_runtime::ProjectInstruction {
+            path: PathBuf::from("/repo/AGENTS.md"),
+            relative_path: "AGENTS.md".into(),
+            source: "agents",
+            sha256: "a".repeat(64),
+            bytes: 1200,
+            truncated: false,
+            body: "workspace rules".into(),
+            description: None,
+            globs: Vec::new(),
+            is_global: false,
+            trigger: morpheus_runtime::RuleTrigger::AlwaysOn,
+        },
+        morpheus_runtime::ProjectInstruction {
+            path: PathBuf::from("/repo/CLAUDE.md"),
+            relative_path: "CLAUDE.md".into(),
+            source: "claude",
+            sha256: "b".repeat(64),
+            bytes: 800,
+            truncated: false,
+            body: "claude rules".into(),
+            description: None,
+            globs: Vec::new(),
+            is_global: false,
+            trigger: morpheus_runtime::RuleTrigger::AlwaysOn,
+        },
+        morpheus_runtime::ProjectInstruction {
+            path: PathBuf::from("/home/u/.config/morpheus/AGENTS.md"),
+            relative_path: "~/.config/morpheus/AGENTS.md".into(),
+            source: "morpheus-global",
+            sha256: "c".repeat(64),
+            bytes: 400,
+            truncated: false,
+            body: "global rules".into(),
+            description: None,
+            globs: Vec::new(),
+            is_global: true,
+            trigger: morpheus_runtime::RuleTrigger::AlwaysOn,
+        },
+    ];
+    let receipt = AbsorptionReceipt::from_discovered(
+        14,
+        vec![
+            "claude".into(),
+            "codex".into(),
+            "agy".into(),
+            "opencode".into(),
+            "pi".into(),
+            "ollama".into(),
+        ],
+        &instructions,
+        42,
+        5,
+        Some(19),
+    );
+    assert_eq!(receipt.elapsed_ms, 14);
+    assert_eq!(receipt.rules_total, 3);
+    assert_eq!(receipt.rules_workspace, 2);
+    assert_eq!(receipt.rules_global, 1);
+    assert_eq!(
+        receipt.rule_labels,
+        vec!["AGENTS.md", "CLAUDE.md", "global"]
+    );
+    assert_eq!(receipt.skills_count, 42);
+    assert_eq!(receipt.mcp_servers_count, 5);
+    assert_eq!(receipt.sessions_count, Some(19));
+
+    let render_screen = |width: u16, height: u16| -> String {
+        let lines = welcome_lines_with_receipt(&receipt, 1.5, width, height, &p);
+        let backend = TestBackend::new(width, height);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            let para = if width < 96 {
+                Paragraph::new(lines.clone()).wrap(Wrap { trim: false })
+            } else {
+                Paragraph::new(lines.clone())
+            };
+            f.render_widget(para, area);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        screen
+    };
+
+    // Wide terminal (120x42): full block wordmark + single-line receipt + full quickstart.
+    let wide = render_screen(120, 42);
+    assert!(
+        wide.contains("Absorbed from your machine in 14 ms (read-only, zero configs modified)"),
+        "wide welcome must render the full absorption receipt header:\n{wide}"
+    );
+    assert!(
+        wide.contains("claude · codex · agy · opencode · pi · ollama"),
+        "wide welcome must list detected ready harnesses:\n{wide}"
+    );
+    assert!(
+        wide.contains("3 rules (AGENTS.md, CLAUDE.md, global)"),
+        "wide welcome must render exact rules count and labels:\n{wide}"
+    );
+    assert!(
+        wide.contains("42 skills") && wide.contains("5 MCP servers") && wide.contains("19 sessions"),
+        "wide welcome must render exact skills, MCP servers, and cached sessions counts:\n{wide}"
+    );
+    assert!(
+        wide.contains("Ctrl+P hotswap mid-thread · /skills browse · /resume search all tools · /undo safe git rollback"),
+        "wide welcome must render the plain-English quickstart footer:\n{wide}"
+    );
+    assert!(
+        !wide.contains("P A R E T O") && !wide.contains("Tab to cycle roles"),
+        "welcome screen must not contain legacy insider jargon:\n{wide}"
+    );
+
+    // Narrow terminal (46x42): graceful compact degradation without losing key receipt facts.
+    let narrow = render_screen(46, 42);
+    assert!(
+        narrow.contains("M O R P H E U S"),
+        "narrow welcome must fall back to compact wordmark:\n{narrow}"
+    );
+    assert!(
+        narrow.contains("Absorbed from your machine in 14 ms"),
+        "narrow welcome must preserve absorption timing headline:\n{narrow}"
+    );
+    assert!(
+        narrow.contains("(read-only, zero configs modified)"),
+        "narrow welcome must preserve read-only assurance:\n{narrow}"
+    );
+    assert!(
+        narrow.contains("42 skills")
+            && narrow.contains("5 MCP servers")
+            && narrow.contains("19 sessions")
+            && narrow.contains("3 rules"),
+        "narrow welcome must preserve exact counts:\n{narrow}"
+    );
+    assert!(
+        narrow.contains("Ctrl+P hotswap mid-thread")
+            && narrow.contains("/undo safe git rollback"),
+        "narrow welcome must preserve plain-English quickstart lines:\n{narrow}"
+    );
+    assert!(
+        !narrow.contains("P A R E T O") && !narrow.contains("Tab to cycle roles"),
+        "narrow welcome must not contain legacy insider jargon:\n{narrow}"
+    );
+}
+
+#[test]
+fn welcome_ui_hermetic_path_detection_orders_ready_harnesses() {
+    let dir = std::env::temp_dir().join(format!("morpheus-welcome-path-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for bin in ["pi", "claude", "codex", "ollama"] {
+        let p = dir.join(bin);
+        std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+    let found = detect_ready_harnesses_in_path(Some(dir.as_os_str()), false);
+    assert_eq!(found, vec!["claude", "codex", "pi", "ollama"]);
+
+    // Empty PATH with OLLAMA_HOST set still reports ollama ready.
+    let ollama_only = detect_ready_harnesses_in_path(None, true);
+    assert_eq!(ollama_only, vec!["ollama"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn harness_tax_telemetry_formats_wide_pill_elides_narrow_and_renders_inspector_breakdown() {
+    use ratatui::backend::TestBackend;
+
+    // Lazy MCP inventory parser counts cached tools cleanly and ignores uncached `(lazy)` entries.
+    let inv = "<mcp_servers>\nMCP tools are loaded lazily.\n- github (18 tools)\n- linear (1 tool)\n- postgres (lazy)\n</mcp_servers>";
+    assert_eq!(parse_lazy_inventory_tool_count(inv), 19);
+
+    let mut tax = HarnessTaxTelemetry {
+        rules_tokens_est: 420,
+        skills_tokens_est: 280,
+        tool_schema_tokens_est: 700,
+        active_tools_count: 8,
+        mcp_lazy_active: false,
+        mcp_servers_enabled: 1,
+        mcp_deferred_tools: 0,
+        mcp_lazy_saved_tokens_est: 0,
+        last_turn_cached_input_tokens: 0,
+        last_turn_uncached_input_tokens: 0,
+        last_turn_cache_creation_tokens: 0,
+        has_provider_cache_report: false,
+    };
+
+    // Narrow terminals (<100 cols) hide the extra pill completely.
+    assert_eq!(tax.format_status_pill(80), None);
+    assert_eq!(tax.format_status_pill(99), None);
+
+    // Wide terminal (>=100 cols) shows compact overhead estimate.
+    assert_eq!(tax.format_status_pill(100).as_deref(), Some("tax 1.4k tok"));
+
+    // Deferred MCP lazy mode surfaces schema token savings cleanly.
+    tax.mcp_lazy_active = true;
+    tax.mcp_servers_enabled = 3;
+    tax.mcp_deferred_tools = 46;
+    tax.mcp_lazy_saved_tokens_est = 18_000;
+    assert_eq!(
+        tax.format_status_pill(110).as_deref(),
+        Some("MCP lazy -18.0k tok")
+    );
+    assert_eq!(
+        tax.format_status_pill(140).as_deref(),
+        Some("tax 1.4k · MCP lazy -18.0k tok")
+    );
+
+    // Provider cached vs uncached breakdown appears on wide terminals and in the inspector.
+    tax.record_turn_usage(
+        "claude",
+        Some(TurnUsage {
+            tokens: TokenTotals {
+                input_tokens: 1_800,
+                output_tokens: 450,
+                cached_input_tokens: 12_400,
+                cache_creation_input_tokens: 600,
+            },
+            context_used: None,
+            window_tokens: None,
+            accounting: Some(morpheus_runtime::InputTokenAccounting::UncachedOnly),
+        }),
+    );
+    assert!(tax.has_provider_cache_report);
+    assert_eq!(tax.last_turn_cached_input_tokens, 12_400);
+    assert_eq!(tax.last_turn_uncached_input_tokens, 1_800);
+    assert_eq!(tax.last_turn_cache_creation_tokens, 600);
+    let wide_pill = tax
+        .format_status_pill(150)
+        .expect("wide terminal must format harness tax pill");
+    assert!(
+        wide_pill.contains("MCP lazy -18.0k tok") && wide_pill.contains("12.4kc/1.8ku"),
+        "wide pill must include lazy MCP savings and cached/uncached ratio: {wide_pill}"
+    );
+    assert_eq!(tax.format_status_pill(99), None);
+
+    // Render top bar at narrow (90 cols) vs wide (160 cols) and verify graceful elision.
+    let dir = std::env::temp_dir().join(format!("morpheus-harness-tax-ui-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.harness_tax = tax.clone();
+    let p = TuiPalette::morpheus();
+
+    let render_bar = |state: &mut TuiState, width: u16| -> String {
+        let backend = TestBackend::new(width, 1);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw_top_bar(f, f.area(), state, &p)).unwrap();
+        let buf = term.backend().buffer();
+        (0..width).map(|x| buf[(x, 0)].symbol()).collect()
+    };
+
+    let narrow_bar = render_bar(&mut state, 90);
+    assert!(
+        !narrow_bar.contains("MCP lazy") && !narrow_bar.contains("tax "),
+        "narrow (<100 col) top bar must elide harness tax pill:\n{narrow_bar}"
+    );
+    let wide_bar = render_bar(&mut state, 160);
+    assert!(
+        wide_bar.contains("MCP lazy -18.0k tok"),
+        "wide top bar must render harness tax pill:\n{wide_bar}"
+    );
+
+    // Inspector drawer renders the full HARNESS TAX breakdown.
+    let backend = TestBackend::new(56, 36);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| draw_inspector(f, f.area(), &state, &p))
+        .unwrap();
+    let buf = term.backend().buffer();
+    let mut inspector_screen = String::new();
+    for y in 0..36 {
+        for x in 0..56 {
+            inspector_screen.push_str(buf[(x, y)].symbol());
+        }
+        inspector_screen.push('\n');
+    }
+    assert!(
+        inspector_screen.contains("HARNESS TAX"),
+        "inspector must render HARNESS TAX section:\n{inspector_screen}"
+    );
+    assert!(
+        inspector_screen.contains("~1.4k tok")
+            && inspector_screen.contains("rules 420")
+            && inspector_screen.contains("skills 280")
+            && inspector_screen.contains("8 active (~700 tok)"),
+        "inspector must show detailed prompt/rules/skills/tools overhead breakdown:\n{inspector_screen}"
+    );
+    assert!(
+        inspector_screen.contains("lazy · 3 srv · 46 deferred (-18.0k tok)"),
+        "inspector must show lazy MCP savings:\n{inspector_screen}"
+    );
+    assert!(
+        inspector_screen.contains("12.4k cached · 1.8k uncached")
+            && inspector_screen.contains("600 write"),
+        "inspector must show provider cached vs uncached breakdown:\n{inspector_screen}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compact_uses_deterministic_zero_llm_blackhole_by_default_with_stats_and_llm_opt_in() {
+    // 1) Argument parsing: zero-LLM blackhole by default, `--llm` explicit opt-in.
+    assert_eq!(
+        parse_compact_args(""),
+        CompactCommandArgs {
+            focus: String::new(),
+            continue_prompt: None,
+            use_llm: false,
+        }
+    );
+    assert_eq!(
+        parse_compact_args("preserve parser invariants"),
+        CompactCommandArgs {
+            focus: "preserve parser invariants".into(),
+            continue_prompt: None,
+            use_llm: false,
+        }
+    );
+    assert_eq!(
+        parse_compact_args("--next run cargo test"),
+        CompactCommandArgs {
+            focus: "run cargo test".into(),
+            continue_prompt: Some("run cargo test".into()),
+            use_llm: false,
+        }
+    );
+    assert_eq!(
+        parse_compact_args("--llm"),
+        CompactCommandArgs {
+            focus: String::new(),
+            continue_prompt: None,
+            use_llm: true,
+        }
+    );
+    assert_eq!(
+        parse_compact_args("--llm --continue ship the fix"),
+        CompactCommandArgs {
+            focus: "ship the fix".into(),
+            continue_prompt: Some("ship the fix".into()),
+            use_llm: true,
+        }
+    );
+    assert_eq!(
+        parse_compact_args("focus on jwt --llm -- run auth tests"),
+        CompactCommandArgs {
+            focus: "focus on jwt".into(),
+            continue_prompt: Some("run auth tests".into()),
+            use_llm: true,
+        }
+    );
+
+    // 2) Build a multi-turn transcript with superseded file reads, errors, verified marks,
+    //    and sha256 receipt handles. Verify 0 LLM provider calls on the default path.
+    struct PanicIfCalledProvider {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl morpheus_runtime::providers::Provider for PanicIfCalledProvider {
+        fn name(&self) -> &str {
+            "forbidden-llm"
+        }
+        fn complete(
+            &self,
+            _request: &morpheus_runtime::providers::ProviderRequest,
+        ) -> morpheus_runtime::Result<morpheus_runtime::providers::ProviderResponse> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            panic!("default /compact must make 0 LLM calls");
+        }
+    }
+
+    let handle = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mark =
+        "task-parser-7 [Marked] verifier=cargo_test artifact=src/parser.rs sha256:fedcba9876543210";
+    let entries = vec![
+        EntryKind::User {
+            text: "Fix parser escape handling in src/parser.rs without breaking streaming.".into(),
+            expanded: None,
+        },
+        EntryKind::Assistant {
+            harness: "morpheus".into(),
+            text: format!(
+                "<think>internal noisy scratchpad {}</think>Read src/parser.rs first.",
+                "scratch ".repeat(60)
+            ),
+            tools: vec![ToolPill {
+                tool: "read".into(),
+                summary: "src/parser.rs".into(),
+                elided: Some(handle.into()),
+                is_error: false,
+                running: false,
+                started_at: None,
+                duration_ms: Some(4),
+            }],
+            footer: "ok".into(),
+            thought: None,
+        },
+        EntryKind::User {
+            text: "Now patch src/parser.rs and re-run the failing test.".into(),
+            expanded: None,
+        },
+        EntryKind::Assistant {
+            harness: "morpheus".into(),
+            text: "Edited src/parser.rs and hit one remaining parse_token_failed error.".into(),
+            tools: vec![
+                ToolPill {
+                    tool: "edit".into(),
+                    summary: "src/parser.rs".into(),
+                    elided: None,
+                    is_error: false,
+                    running: false,
+                    started_at: None,
+                    duration_ms: Some(9),
+                },
+                ToolPill {
+                    tool: "bash".into(),
+                    summary: "cargo test parse_token_failed".into(),
+                    elided: Some(handle.into()),
+                    is_error: true,
+                    running: false,
+                    started_at: None,
+                    duration_ms: Some(120),
+                },
+            ],
+            footer: "ok".into(),
+            thought: None,
+        },
+    ];
+
+    let forbidden = PanicIfCalledProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let parsed_default = parse_compact_args("focus on escape handling");
+    let provider_arg: Option<(&dyn morpheus_runtime::providers::Provider, &str)> =
+        if parsed_default.use_llm {
+            Some((&forbidden, "forbidden-model"))
+        } else {
+            None
+        };
+    let res = build_compacted_context_with_provider(
+        &entries,
+        "morpheus",
+        &parsed_default.focus,
+        &[mark.to_string()],
+        &[handle.to_string()],
+        provider_arg,
+    )
+    .expect("blackhole compaction result");
+
+    assert_eq!(
+        forbidden.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "default /compact must make zero LLM calls"
+    );
+    assert!(!res.output.used_llm);
+    assert!(
+        res.compacted.contains("blackhole"),
+        "compacted header must tag blackhole mode:\n{}",
+        res.compacted
+    );
+    assert!(
+        res.compacted.contains("focus on escape handling"),
+        "focus must survive verbatim:\n{}",
+        res.compacted
+    );
+    assert!(
+        res.compacted.contains("src/parser.rs"),
+        "file path must survive verbatim:\n{}",
+        res.compacted
+    );
+    assert!(
+        res.compacted.contains("parse_token_failed"),
+        "unresolved error must survive verbatim:\n{}",
+        res.compacted
+    );
+    assert!(
+        res.compacted.contains(mark),
+        "verified Mark must survive verbatim:\n{}",
+        res.compacted
+    );
+    assert!(
+        res.compacted.contains(handle),
+        "sha256 receipt handle must survive verbatim:\n{}",
+        res.compacted
+    );
+    assert!(
+        res.output.deduped_reads >= 1,
+        "stale read of src/parser.rs before edit must be collapsed (deduped_reads={})",
+        res.output.deduped_reads
+    );
+
+    let stats = format_compaction_stats_line(&res);
+    assert!(
+        stats.starts_with("blackhole compacted: ")
+            && stats.contains("0 LLM tokens")
+            && stats.contains("stale read collapsed")
+            && stats.contains("% saved"),
+        "stats line must report blackhole compression metrics:\n{stats}"
+    );
+
+    // 3) End-to-end `/compact` slash handler reports blackhole stats & supports `--next`.
+    let dir = std::env::temp_dir().join(format!("morpheus-compact-blackhole-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.entries = entries;
+
+    state.handle_slash("compact focus on escape handling");
+    let compacted_ctx = state
+        .resumed_context
+        .as_deref()
+        .expect("/compact must arm resumed_context");
+    assert!(compacted_ctx.contains("blackhole"));
+    assert!(compacted_ctx.contains("src/parser.rs"));
+    assert!(compacted_ctx.contains(handle));
+
+    let notice_body = state
+        .entries
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EntryKind::System { title, body, .. } if title == "context compacted" => Some(body),
+            _ => None,
+        })
+        .expect("/compact must emit a context compacted system notice");
+    assert!(
+        notice_body.contains("blackhole compacted:") && notice_body.contains("0 LLM tokens"),
+        "system notice must display deterministic blackhole stats:\n{notice_body}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

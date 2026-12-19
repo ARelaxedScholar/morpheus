@@ -218,6 +218,8 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Stash { action }) => cmd_stash(app, action),
         Some(Command::Remote(args)) => crate::remote::run_remote_bridge(app, args),
         Some(Command::Capabilities { harness }) => cmd_capabilities(app, harness),
+        Some(Command::Absorb) => crate::bench::cmd_absorb(app),
+        Some(Command::Bench(args)) => crate::bench::cmd_bench(app, args),
         Some(Command::Doctor { deep, auth }) => crate::doctor::run(app, deep, auth),
         Some(Command::Update(args)) => cmd_update(app, args),
         Some(Command::Pane {

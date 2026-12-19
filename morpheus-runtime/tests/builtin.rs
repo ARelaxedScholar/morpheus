@@ -1709,14 +1709,8 @@ fn auto_compaction_triggers_at_context_window_threshold_and_preserves_marks_and_
     let provider = ScriptedProvider::new(
         "scripted",
         vec![
-            // 1st provider call: zero-tool structured compaction (deliberately omits handle & mark
-            // to prove compaction post-check preserves them verbatim!).
-            ProviderResponse::final_text(
-                "## Goal\nShip Phase 1 safely.\n\n## Key Decisions\n- Keep gates intact.\n\n## Modified Files & Symbols\n- None.\n\n## Open Errors / Blockers\n- None.\n\n## Verified Marks & Receipt Handles\n- (omitted by mock)\n\n## Next Steps\n- Continue.",
-                120,
-                40,
-            ),
-            // 2nd provider call: actual turn seeing the compacted checkpoint.
+            // Only 1 provider call: the actual main turn seeing the deterministic
+            // zero-LLM blackhole checkpoint (0 LLM calls burned for compaction!).
             ProviderResponse::final_text("Continued cleanly from checkpoint.", 60, 10),
         ],
     );
@@ -1730,23 +1724,23 @@ fn auto_compaction_triggers_at_context_window_threshold_and_preserves_marks_and_
     let reqs = provider.requests();
     assert_eq!(
         reqs.len(),
-        2,
-        "expected 1 compaction call + 1 main turn call, got {}",
+        1,
+        "blackhole auto-compaction must make ZERO LLM calls (expected only 1 main turn call, got {})",
         reqs.len()
     );
-    assert!(
-        reqs[0].tools.is_empty(),
-        "compaction provider call must send zero tools"
-    );
     assert_eq!(
-        reqs[1].messages.len(),
+        reqs[0].messages.len(),
         1,
-        "main turn should receive a single compacted checkpoint message"
+        "main turn should receive a single compacted checkpoint + active user message"
     );
-    let checkpoint_debug = format!("{:?}", reqs[1].messages[0]);
+    let checkpoint_debug = format!("{:?}", reqs[0].messages[0]);
     assert!(
         checkpoint_debug.contains("CONVERSATION CHECKPOINT"),
         "{checkpoint_debug}"
+    );
+    assert!(
+        checkpoint_debug.contains("Continue the work."),
+        "active user turn must survive verbatim: {checkpoint_debug}"
     );
     assert!(
         checkpoint_debug.contains(handle_in_history),
@@ -1763,6 +1757,17 @@ fn auto_compaction_triggers_at_context_window_threshold_and_preserves_marks_and_
         .find(|d| d.kind == CompactionKind::ContextWindowAutoCompaction)
         .expect("expected ContextWindowAutoCompaction decision");
     assert!(
+        auto_decision.reason.contains("used_llm=false"),
+        "auto-compaction must be deterministic and zero-LLM: {}",
+        auto_decision.reason
+    );
+    assert!(
+        auto_decision.retained_bytes < auto_decision.original_bytes,
+        "auto-compaction must reduce bytes: before={} after={}",
+        auto_decision.original_bytes,
+        auto_decision.retained_bytes
+    );
+    assert!(
         engine.read_handle(&auto_decision.handle).is_ok(),
         "pre-compaction transcript handle must be recoverable via read_handle"
     );
@@ -1770,6 +1775,173 @@ fn auto_compaction_triggers_at_context_window_threshold_and_preserves_marks_and_
         ev,
         BuiltinEvent::Compacted(d) if d.kind == CompactionKind::ContextWindowAutoCompaction
     )));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn blackhole_auto_compaction_dedups_superseded_reads_preserves_facts_and_makes_zero_llm_calls() {
+    use morpheus_runtime::{sha256_handle, CompactionKind, Message};
+
+    let root = temp_dir("blackhole-auto-compact");
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let workspace = root.join("workspace");
+    let _env = IsolatedEnvGuard::enter(&home, &xdg);
+
+    let engine = MorpheusEngine::open(&workspace, "host", "tab").unwrap();
+    let artifact = workspace.join("gate.txt");
+    std::fs::write(&artifact, "gate-verified\n").unwrap();
+    let mark_hash = sha256_hex(b"gate-verified\n");
+    engine
+        .verify_and_record_file_hash(
+            "req_verify_bh",
+            "mark-bh-1",
+            "gate verified",
+            &artifact,
+            &mark_hash,
+        )
+        .unwrap();
+
+    let profile = engine.profile("implementer").unwrap().clone();
+    let grant = narrow_grant(&engine, "implementer", ModelTier::Frontier, 6);
+    let v1_body = format!(
+        "pub fn old_gate() {{\n{}\n}}\n",
+        "    let stale_line = 0;\n".repeat(160)
+    );
+    let v1_handle = sha256_handle(v1_body.as_bytes());
+    let noisy_log = format!(
+        "{}error[E0308]: mismatched types in src/engine.rs:88\ntest result: FAILED. 0 passed; 1 failed\n",
+        "   Compiling morpheus-runtime v0.1.0\n".repeat(140)
+    );
+    let log_handle = sha256_handle(noisy_log.as_bytes());
+    let v2_body = "pub fn run_gate() -> bool { true }\n";
+    let existing_handle = "sha256:cafebabedeadbeef0123456789abcdef";
+
+    let history = vec![
+        Message::user_text(
+            "Fix src/engine.rs gate logic. Never weaken assertions or drop receipt handles.",
+        ),
+        Message::assistant_turn(
+            "<think>Internal rambling that must be stripped from compacted history.</think>\nReading src/engine.rs first.",
+            &[ToolCall::new("r1", "read", json!({"path": "src/engine.rs"}))],
+        ),
+        Message::tool_results(&[("r1".into(), v1_body.clone(), false)]),
+        Message::assistant_turn(
+            "Running cargo test to capture failure.",
+            &[ToolCall::new(
+                "b1",
+                "bash",
+                json!({"command": "cargo test -p morpheus-runtime"}),
+            )],
+        ),
+        Message::tool_results(&[("b1".into(), noisy_log.clone(), true)]),
+        Message::assistant_turn(
+            format!("Applying edit to src/engine.rs referencing {existing_handle}."),
+            &[ToolCall::new(
+                "e1",
+                "edit",
+                json!({
+                    "path": "src/engine.rs",
+                    "old_string": "pub fn old_gate()",
+                    "new_string": "pub fn run_gate() -> bool { true }"
+                }),
+            )],
+        ),
+        Message::tool_results(&[("e1".into(), "Updated src/engine.rs".into(), false)]),
+        Message::assistant_turn(
+            "Confirming latest src/engine.rs.",
+            &[ToolCall::new("r2", "read", json!({"path": "src/engine.rs"}))],
+        ),
+        Message::tool_results(&[("r2".into(), v2_body.into(), false)]),
+    ];
+
+    for receipts_mode in [ReceiptsMode::Full, ReceiptsMode::Handle] {
+        let mut ctx = context(
+            &engine,
+            "implementer",
+            ModelTier::Frontier,
+            FreehandMode::Off,
+            receipts_mode,
+        );
+        ctx.request_id = format!("req_bh_{receipts_mode:?}");
+
+        let provider = ScriptedProvider::new(
+            "scripted",
+            vec![ProviderResponse::final_text("Fixed and verified.", 80, 12)],
+        );
+        let mut sink = CollectingSink::default();
+        let req = request(&engine, &profile, ctx, grant, "Verify remaining errors.")
+            .with_history(history.clone())
+            .with_context_window(Some(3_000));
+        let res = run_builtin_loop(&engine, req, &provider, &mut sink).unwrap();
+        assert_eq!(res.final_text, "Fixed and verified.");
+
+        // ZERO LLM calls for compaction: only the single main turn reached the provider.
+        assert_eq!(provider.call_count(), 1);
+        let sent = &provider.requests()[0];
+        let rendered = format!("{:?}", sent.messages);
+
+        assert!(rendered.contains("CONVERSATION CHECKPOINT"), "{rendered}");
+        assert!(rendered.contains("src/engine.rs"), "{rendered}");
+        assert!(rendered.contains("run_gate"), "{rendered}");
+        assert!(
+            rendered.contains("error[E0308]"),
+            "error line must survive verbatim in {receipts_mode:?}: {rendered}"
+        );
+        assert!(rendered.contains("Verify remaining errors."), "{rendered}");
+        assert!(rendered.contains(existing_handle), "{rendered}");
+        assert!(rendered.contains(&v1_handle), "{rendered}");
+        assert!(rendered.contains(&log_handle), "{rendered}");
+        assert!(
+            rendered.contains("mark-bh-1") && rendered.contains(&mark_hash),
+            "verified Mark must survive verbatim: {rendered}"
+        );
+        assert!(
+            !rendered.contains("Internal rambling that must be stripped"),
+            "thinking noise must be stripped: {rendered}"
+        );
+        // Latest v2 file read in the verbatim tail must survive intact.
+        let kept_latest_v2 = sent
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|b| matches!(
+                b,
+                morpheus_runtime::providers::ContentBlock::ToolResult { content, .. } if content == v2_body
+            ));
+        assert!(
+            kept_latest_v2,
+            "latest file content must stay intact verbatim in the kept tail: {rendered}"
+        );
+
+        // Every collapsed tombstone payload must be 100% lossless via read_handle!
+        assert_eq!(engine.read_handle(&v1_handle).unwrap(), v1_body.as_bytes());
+        assert_eq!(
+            engine.read_handle(&log_handle).unwrap(),
+            noisy_log.as_bytes()
+        );
+
+        let auto_decision = res
+            .compaction_decisions
+            .iter()
+            .find(|d| d.kind == CompactionKind::ContextWindowAutoCompaction)
+            .expect("expected ContextWindowAutoCompaction decision");
+        assert!(auto_decision.reason.contains("used_llm=false"));
+        assert!(
+            auto_decision.reason.contains("deduped_reads=1"),
+            "expected superseded read dedup count in reason ({receipts_mode:?}): {}",
+            auto_decision.reason
+        );
+        if receipts_mode == ReceiptsMode::Full {
+            assert!(
+                auto_decision.retained_bytes < auto_decision.original_bytes / 2,
+                "expected >50% deterministic byte reduction: before={} after={}",
+                auto_decision.original_bytes,
+                auto_decision.retained_bytes
+            );
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
