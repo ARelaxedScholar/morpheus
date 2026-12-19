@@ -27,6 +27,88 @@ impl HttpGetResponse {
     }
 }
 
+/// Outcome of executing a `ureq` request under a panic guard and validating
+/// every parsed response header against `ureq 2.12`'s colonless-header slice bug.
+pub(crate) enum SafeUreqError {
+    /// Upstream returned an HTTP >= 400 status with validated response headers.
+    Status(u16, Box<ureq::Response>),
+    /// Transport / network / protocol error reported by `ureq`.
+    Transport(Box<ureq::Transport>),
+    /// Upstream sent malformed HTTP framing (such as a colonless header line)
+    /// that triggered or would trigger a parser panic in `ureq 2.12`.
+    MalformedResponse(String),
+}
+
+fn panic_payload_summary(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected HTTP parser panic".to_string()
+    }
+}
+
+/// Probe every parsed response header to detect colonless headers that
+/// `ureq 2.12.1`'s `HeaderLine::into_header` accepts without a `:` delimiter
+/// (which then panic in `Header::value` when indexed at `index + 1`).
+///
+/// Must be called inside `std::panic::catch_unwind`.
+fn probe_ureq_response_headers(response: &ureq::Response) {
+    for name in response.headers_names() {
+        let _ = response.all(&name);
+    }
+}
+
+fn finish_ureq_result(
+    res: std::result::Result<ureq::Response, ureq::Error>,
+) -> std::result::Result<ureq::Response, SafeUreqError> {
+    match res {
+        Ok(response) => {
+            probe_ureq_response_headers(&response);
+            Ok(response)
+        }
+        Err(ureq::Error::Status(code, response)) => {
+            probe_ureq_response_headers(&response);
+            Err(SafeUreqError::Status(code, Box::new(response)))
+        }
+        Err(ureq::Error::Transport(transport)) => {
+            Err(SafeUreqError::Transport(Box::new(transport)))
+        }
+    }
+}
+
+fn unwrap_ureq_unwind(
+    outcome: std::thread::Result<std::result::Result<ureq::Response, SafeUreqError>>,
+) -> std::result::Result<ureq::Response, SafeUreqError> {
+    match outcome {
+        Ok(result) => result,
+        Err(payload) => Err(SafeUreqError::MalformedResponse(format!(
+            "malformed HTTP response ({})",
+            panic_payload_summary(payload)
+        ))),
+    }
+}
+
+/// Execute `request.call()` under a panic guard and reject any response
+/// carrying malformed colonless headers.
+pub(crate) fn call_ureq(request: ureq::Request) -> std::result::Result<ureq::Response, SafeUreqError> {
+    unwrap_ureq_unwind(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || finish_ureq_result(request.call()),
+    )))
+}
+
+/// Execute `request.send_json(body)` under a panic guard and reject any
+/// response carrying malformed colonless headers.
+pub(crate) fn send_json_ureq(
+    request: ureq::Request,
+    body: &serde_json::Value,
+) -> std::result::Result<ureq::Response, SafeUreqError> {
+    unwrap_ureq_unwind(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || finish_ureq_result(request.send_json(body)),
+    )))
+}
+
 /// GET `url` with bounded connect/read/write timeouts.
 ///
 /// Transport failures and bodies larger than `max_bytes` are returned as an
@@ -50,18 +132,19 @@ pub fn http_get(url: &str, timeout: Duration, max_bytes: u64) -> Result<HttpGetR
             "Accept",
             "application/vnd.github+json, application/octet-stream;q=0.9, */*;q=0.8",
         );
-    match request.call() {
+    match call_ureq(request) {
         Ok(response) => {
             let status = response.status();
             let body = read_bounded(response, max_bytes)?;
             Ok(HttpGetResponse { status, body })
         }
         // ureq reports a non-2xx status as an error carrying the response.
-        Err(ureq::Error::Status(status, response)) => {
-            let body = read_bounded(response, max_bytes)?;
+        Err(SafeUreqError::Status(status, response)) => {
+            let body = read_bounded(*response, max_bytes)?;
             Ok(HttpGetResponse { status, body })
         }
-        Err(ureq::Error::Transport(transport)) => Err(format!("network error: {transport}")),
+        Err(SafeUreqError::Transport(transport)) => Err(format!("network error: {transport}")),
+        Err(SafeUreqError::MalformedResponse(reason)) => Err(reason),
     }
 }
 
@@ -97,6 +180,36 @@ mod tests {
                 body: Vec::new()
             }
             .is_success());
+        }
+    }
+
+    #[test]
+    fn http_get_rejects_malformed_colonless_headers_without_panicking() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for raw_response in [
+            b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\nok".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length\r\n\r\n".as_slice(),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = raw_response.to_vec();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(&payload);
+                    let _ = stream.flush();
+                }
+            });
+            let result = http_get(&format!("http://{addr}/test"), Duration::from_secs(2), 1024);
+            let _ = handle.join();
+            let err = result.expect_err("colonless header must fail cleanly");
+            assert!(
+                err.contains("malformed HTTP response"),
+                "unexpected error: {err}"
+            );
         }
     }
 }

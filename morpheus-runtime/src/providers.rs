@@ -15,6 +15,7 @@
 //! preset's environment variable at construction time.
 
 use crate::error::{Result, RuntimeError};
+use crate::http::{call_ureq, send_json_ureq, SafeUreqError};
 use crate::tools::{ToolCall, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1005,6 +1006,8 @@ pub fn shared_http_agent() -> ureq::Agent {
                 .timeout_connect(Duration::from_secs(20))
                 .timeout_read(Duration::from_secs(180))
                 .timeout_write(Duration::from_secs(180))
+                .redirects(0)
+                .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
                 .max_idle_connections(32)
                 .max_idle_connections_per_host(8)
                 .build()
@@ -1051,10 +1054,11 @@ pub fn prewarm_provider_origin(base_url: &str) {
     let _ = std::thread::Builder::new()
         .name("morpheus-tls-prewarm".into())
         .spawn(move || {
-            let _ = shared_http_agent()
-                .head(&origin)
-                .timeout(Duration::from_secs(4))
-                .call();
+            let _ = call_ureq(
+                shared_http_agent()
+                    .head(&origin)
+                    .timeout(Duration::from_secs(4)),
+            );
         });
 }
 
@@ -1076,6 +1080,7 @@ pub enum AuthProbeOutcome {
 
 const MAX_AUTH_PROBE_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_AUTH_PROBE_ERROR_BYTES: usize = 4 * 1024;
+const MAX_PROVIDER_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 fn read_bounded_response_text(response: ureq::Response, max_bytes: usize) -> String {
     let mut bytes = Vec::new();
@@ -1084,15 +1089,41 @@ fn read_bounded_response_text(response: ureq::Response, max_bytes: usize) -> Str
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn scrub_probe_detail(raw: &str, api_key: &str) -> String {
-    let mut cleaned = raw.replace(['\r', '\n'], " ");
-    if !api_key.is_empty() {
-        cleaned = cleaned.replace(api_key, "[REDACTED]");
-        let trimmed = api_key.trim();
-        if !trimmed.is_empty() && trimmed != api_key {
-            cleaned = cleaned.replace(trimmed, "[REDACTED]");
+fn read_bounded_error_body(response: ureq::Response, max_bytes: usize) -> String {
+    let mut bytes = Vec::new();
+    let mut reader = response.into_reader().take(max_bytes as u64);
+    match reader.read_to_end(&mut bytes) {
+        Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) if !bytes.is_empty() => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => "(unreadable error body)".into(),
+    }
+}
+
+/// Redact the configured API key (plus trimmed and JSON-escaped variants) from
+/// any provider error text before truncation or surface in `RuntimeError::Provider`.
+fn scrub_provider_secret(raw: &str, api_key: &str) -> String {
+    if api_key.is_empty() || raw.is_empty() {
+        return raw.to_string();
+    }
+    let mut cleaned = raw.replace(api_key, "[REDACTED]");
+    let trimmed = api_key.trim();
+    if !trimmed.is_empty() && trimmed != api_key {
+        cleaned = cleaned.replace(trimmed, "[REDACTED]");
+    }
+    if let Ok(escaped) = serde_json::to_string(api_key) {
+        let inner = escaped
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(&escaped);
+        if !inner.is_empty() && inner != api_key && inner != trimmed {
+            cleaned = cleaned.replace(inner, "[REDACTED]");
         }
     }
+    cleaned
+}
+
+fn scrub_probe_detail(raw: &str, api_key: &str) -> String {
+    let cleaned = scrub_provider_secret(&raw.replace(['\r', '\n'], " "), api_key);
     let sanitized = crate::diagnostics::sanitize_text(&cleaned);
     let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate(&collapsed, 200)
@@ -1128,6 +1159,8 @@ pub fn probe_provider_auth(config: &ProviderConfig, timeout: Duration) -> AuthPr
         .timeout_read(timeout)
         .timeout_write(timeout)
         .timeout(timeout)
+        .redirects(0)
+        .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
         .build();
     let url = format!("{}/models", config.base_url.trim_end_matches('/'));
     let mut request = agent.get(&url).set("accept", "application/json");
@@ -1143,9 +1176,19 @@ pub fn probe_provider_auth(config: &ProviderConfig, timeout: Duration) -> AuthPr
                 .set("anthropic-version", "2023-06-01");
         }
     }
-    match request.call() {
+    match call_ureq(request) {
         Ok(response) => {
             let status = response.status();
+            if (300..400).contains(&status) {
+                return AuthProbeOutcome::Unreachable {
+                    detail: format!("HTTP {status}: redirects disabled"),
+                };
+            }
+            if !(200..300).contains(&status) {
+                return AuthProbeOutcome::Unreachable {
+                    detail: format!("HTTP {status}"),
+                };
+            }
             let body = read_bounded_response_text(response, MAX_AUTH_PROBE_BODY_BYTES);
             let model_count = extract_models_count(&body);
             AuthProbeOutcome::Authenticated {
@@ -1153,8 +1196,8 @@ pub fn probe_provider_auth(config: &ProviderConfig, timeout: Duration) -> AuthPr
                 model_count,
             }
         }
-        Err(ureq::Error::Status(code, response)) => {
-            let raw = read_bounded_response_text(response, MAX_AUTH_PROBE_ERROR_BYTES);
+        Err(SafeUreqError::Status(code, response)) => {
+            let raw = read_bounded_response_text(*response, MAX_AUTH_PROBE_ERROR_BYTES);
             let detail = scrub_probe_detail(&raw, &api_key);
             match code {
                 401 | 403 => AuthProbeOutcome::Unauthorized {
@@ -1182,13 +1225,16 @@ pub fn probe_provider_auth(config: &ProviderConfig, timeout: Duration) -> AuthPr
                 },
             }
         }
-        Err(ureq::Error::Transport(transport)) => {
+        Err(SafeUreqError::Transport(transport)) => {
             let detail = scrub_probe_detail(
                 &format_ureq_transport_error(&config.name, &transport),
                 &api_key,
             );
             AuthProbeOutcome::Unreachable { detail }
         }
+        Err(SafeUreqError::MalformedResponse(reason)) => AuthProbeOutcome::Unreachable {
+            detail: scrub_probe_detail(&reason, &api_key),
+        },
     }
 }
 
@@ -1259,6 +1305,15 @@ impl HttpProvider {
         self
     }
 
+    fn scrub_error(&self, err: RuntimeError) -> RuntimeError {
+        match err {
+            RuntimeError::Provider(msg) => {
+                RuntimeError::Provider(scrub_provider_secret(&msg, &self.api_key))
+            }
+            other => other,
+        }
+    }
+
     fn post_json_once(
         &self,
         endpoint: &str,
@@ -1280,16 +1335,47 @@ impl HttpProvider {
                     .set("anthropic-version", "2023-06-01");
             }
         }
-        match request.send_json(body) {
+        match send_json_ureq(request, body) {
             Ok(response) => {
+                let status = response.status();
+                if (300..400).contains(&status) {
+                    return Err(HttpAttemptError {
+                        retryable: false,
+                        retry_after: None,
+                        status_code: Some(status),
+                        raw_detail: None,
+                        message: scrub_provider_secret(
+                            &format!(
+                                "{} returned HTTP {status} redirect (redirects disabled)",
+                                self.config.name
+                            ),
+                            &self.api_key,
+                        ),
+                    });
+                }
+                if !(200..300).contains(&status) {
+                    return Err(HttpAttemptError {
+                        retryable: false,
+                        retry_after: None,
+                        status_code: Some(status),
+                        raw_detail: None,
+                        message: scrub_provider_secret(
+                            &format!("{} returned unexpected HTTP {status}", self.config.name),
+                            &self.api_key,
+                        ),
+                    });
+                }
                 let text = response.into_string().map_err(|err| HttpAttemptError {
                     retryable: is_retryable_io_kind(err.kind()),
                     retry_after: None,
                     status_code: None,
                     raw_detail: None,
-                    message: format_transport_io_error(
-                        &format!("{} read response body", self.config.name),
-                        &err,
+                    message: scrub_provider_secret(
+                        &format_transport_io_error(
+                            &format!("{} read response body", self.config.name),
+                            &err,
+                        ),
+                        &self.api_key,
                     ),
                 })?;
                 serde_json::from_str::<Value>(&text).map_err(|err| HttpAttemptError {
@@ -1297,32 +1383,47 @@ impl HttpProvider {
                     retry_after: None,
                     status_code: None,
                     raw_detail: None,
-                    message: format!("{} decode response: {err}", self.config.name),
+                    message: scrub_provider_secret(
+                        &format!("{} decode response: {err}", self.config.name),
+                        &self.api_key,
+                    ),
                 })
             }
-            Err(ureq::Error::Status(code, response)) => {
+            Err(SafeUreqError::Status(code, response)) => {
                 let retry_after = parse_retry_after_header(response.header("retry-after"));
-                let detail = response
-                    .into_string()
-                    .unwrap_or_else(|_| "(unreadable error body)".into());
+                let raw_detail = read_bounded_error_body(*response, MAX_PROVIDER_ERROR_BODY_BYTES);
+                let scrubbed_detail = scrub_provider_secret(&raw_detail, &self.api_key);
                 Err(HttpAttemptError {
                     retryable: is_retryable_http_status(code),
                     retry_after,
                     status_code: Some(code),
-                    raw_detail: Some(detail.clone()),
+                    raw_detail: Some(scrubbed_detail.clone()),
                     message: format!(
                         "{} returned HTTP {code}: {}",
                         self.config.name,
-                        truncate(&detail, 800)
+                        truncate(&scrubbed_detail, 800)
                     ),
                 })
             }
-            Err(ureq::Error::Transport(transport)) => Err(HttpAttemptError {
+            Err(SafeUreqError::Transport(transport)) => Err(HttpAttemptError {
                 retryable: is_retryable_transport_kind(transport.kind()),
                 retry_after: None,
                 status_code: None,
                 raw_detail: None,
-                message: format_ureq_transport_error(&self.config.name, &transport),
+                message: scrub_provider_secret(
+                    &format_ureq_transport_error(&self.config.name, &transport),
+                    &self.api_key,
+                ),
+            }),
+            Err(SafeUreqError::MalformedResponse(reason)) => Err(HttpAttemptError {
+                retryable: false,
+                retry_after: None,
+                status_code: None,
+                raw_detail: None,
+                message: scrub_provider_secret(
+                    &format!("{}: {reason}", self.config.name),
+                    &self.api_key,
+                ),
             }),
         }
     }
@@ -1372,7 +1473,10 @@ impl HttpProvider {
                     } else {
                         err.message
                     };
-                    return Err(RuntimeError::Provider(msg));
+                    return Err(RuntimeError::Provider(scrub_provider_secret(
+                        &msg,
+                        &self.api_key,
+                    )));
                 }
             }
         }
@@ -1487,12 +1591,14 @@ impl Provider for HttpProvider {
             ProviderKind::OpenAiCompatible => {
                 let body = openai_body(request);
                 let value = self.post_json(&body)?;
-                parse_openai_response(&value)
+                parse_openai_response_scrubbed(&value, &self.api_key)
+                    .map_err(|err| self.scrub_error(err))
             }
             ProviderKind::Anthropic => {
                 let body = anthropic_body(request);
                 let value = self.post_json(&body)?;
-                parse_anthropic_response(&value)
+                parse_anthropic_response_scrubbed(&value, &self.api_key)
+                    .map_err(|err| self.scrub_error(err))
             }
         }
     }
@@ -1564,13 +1670,31 @@ impl Provider for HttpProvider {
                         .set("anthropic-version", "2023-06-01");
                 }
             }
-            match http.send_json(&body) {
-                Ok(response) => break response,
-                Err(ureq::Error::Status(code, response)) => {
+            match send_json_ureq(http, &body) {
+                Ok(response) => {
+                    let status = response.status();
+                    if (300..400).contains(&status) {
+                        return Err(RuntimeError::Provider(scrub_provider_secret(
+                            &format!(
+                                "{} returned HTTP {status} redirect (redirects disabled)",
+                                self.config.name
+                            ),
+                            &self.api_key,
+                        )));
+                    }
+                    if !(200..300).contains(&status) {
+                        return Err(RuntimeError::Provider(scrub_provider_secret(
+                            &format!("{} returned unexpected HTTP {status}", self.config.name),
+                            &self.api_key,
+                        )));
+                    }
+                    break response;
+                }
+                Err(SafeUreqError::Status(code, response)) => {
                     let retry_after = parse_retry_after_header(response.header("retry-after"));
-                    let detail = response
-                        .into_string()
-                        .unwrap_or_else(|_| "(unreadable error body)".into());
+                    let raw_detail =
+                        read_bounded_error_body(*response, MAX_PROVIDER_ERROR_BODY_BYTES);
+                    let detail = scrub_provider_secret(&raw_detail, &self.api_key);
                     if self.config.kind == ProviderKind::OpenAiCompatible
                         && !stripped_extensions
                         && is_unsupported_param_error(code, &detail)
@@ -1598,12 +1722,20 @@ impl Provider for HttpProvider {
                     } else {
                         base_msg
                     };
-                    return Err(RuntimeError::Provider(msg));
+                    return Err(RuntimeError::Provider(scrub_provider_secret(
+                        &msg,
+                        &self.api_key,
+                    )));
                 }
-                Err(error) => {
+                Err(SafeUreqError::MalformedResponse(reason)) => {
+                    return Err(RuntimeError::Provider(scrub_provider_secret(
+                        &format!("{}: {reason}", self.config.name),
+                        &self.api_key,
+                    )));
+                }
+                Err(SafeUreqError::Transport(_transport)) => {
                     // A streaming request that never started is safe to retry as a
                     // normal completion unless the caller already stopped.
-                    let _ = error;
                     if should_stop() {
                         return Err(RuntimeError::Cancelled);
                     }
@@ -1611,12 +1743,14 @@ impl Provider for HttpProvider {
                         ProviderKind::OpenAiCompatible => {
                             let body = openai_body(request);
                             let value = self.post_json_until(&body, should_stop)?;
-                            parse_openai_response(&value)
+                            parse_openai_response_scrubbed(&value, &self.api_key)
+                                .map_err(|err| self.scrub_error(err))
                         }
                         ProviderKind::Anthropic => {
                             let body = anthropic_body(request);
                             let value = self.post_json_until(&body, should_stop)?;
-                            parse_anthropic_response(&value)
+                            parse_anthropic_response_scrubbed(&value, &self.api_key)
+                                .map_err(|err| self.scrub_error(err))
                         }
                     };
                 }
@@ -1624,13 +1758,20 @@ impl Provider for HttpProvider {
         };
         let reader = BufReader::new(response.into_reader());
         match self.config.kind {
-            ProviderKind::OpenAiCompatible => {
-                parse_openai_stream_events_until(reader, should_stop, on_event)
-            }
-            ProviderKind::Anthropic => {
-                parse_anthropic_stream_events_until(reader, should_stop, on_event)
-            }
+            ProviderKind::OpenAiCompatible => parse_openai_stream_events_until_scrubbed(
+                reader,
+                should_stop,
+                &self.api_key,
+                on_event,
+            ),
+            ProviderKind::Anthropic => parse_anthropic_stream_events_until_scrubbed(
+                reader,
+                should_stop,
+                &self.api_key,
+                on_event,
+            ),
         }
+        .map_err(|err| self.scrub_error(err))
     }
 }
 
@@ -1945,9 +2086,19 @@ fn parse_openai_stream_until<R: BufRead>(
     })
 }
 
+#[cfg(test)]
 fn parse_openai_stream_events_until<R: BufRead>(
     reader: R,
     should_stop: &dyn Fn() -> bool,
+    on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
+) -> Result<ProviderResponse> {
+    parse_openai_stream_events_until_scrubbed(reader, should_stop, "", on_event)
+}
+
+fn parse_openai_stream_events_until_scrubbed<R: BufRead>(
+    reader: R,
+    should_stop: &dyn Fn() -> bool,
+    secret: &str,
     on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
 ) -> Result<ProviderResponse> {
     let mut text = String::new();
@@ -1972,9 +2123,10 @@ fn parse_openai_stream_events_until<R: BufRead>(
             return Ok(true);
         };
         if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+            let scrubbed = scrub_provider_secret(&error.to_string(), secret);
             return Err(RuntimeError::Provider(format!(
                 "streaming error: {}",
-                truncate(&error.to_string(), 600)
+                truncate(&scrubbed, 600)
             )));
         }
         if let Some(usage) = value.get("usage") {
@@ -2120,9 +2272,19 @@ fn parse_anthropic_stream_until<R: BufRead>(
     })
 }
 
+#[cfg(test)]
 fn parse_anthropic_stream_events_until<R: BufRead>(
     reader: R,
     should_stop: &dyn Fn() -> bool,
+    on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
+) -> Result<ProviderResponse> {
+    parse_anthropic_stream_events_until_scrubbed(reader, should_stop, "", on_event)
+}
+
+fn parse_anthropic_stream_events_until_scrubbed<R: BufRead>(
+    reader: R,
+    should_stop: &dyn Fn() -> bool,
+    secret: &str,
     on_event: &mut dyn FnMut(ProviderStreamEvent<'_>),
 ) -> Result<ProviderResponse> {
     let mut text = String::new();
@@ -2245,9 +2407,10 @@ fn parse_anthropic_stream_events_until<R: BufRead>(
             }
             "message_stop" => return Ok(false),
             "error" => {
+                let scrubbed = scrub_provider_secret(data, secret);
                 return Err(RuntimeError::Provider(format!(
                     "streaming error: {}",
-                    truncate(data, 400)
+                    truncate(&scrubbed, 400)
                 )));
             }
             _ => {}
@@ -2266,11 +2429,17 @@ fn parse_anthropic_stream_events_until<R: BufRead>(
     })
 }
 
+#[cfg(test)]
 fn parse_openai_response(value: &Value) -> Result<ProviderResponse> {
+    parse_openai_response_scrubbed(value, "")
+}
+
+fn parse_openai_response_scrubbed(value: &Value, secret: &str) -> Result<ProviderResponse> {
     if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+        let scrubbed = scrub_provider_secret(&error.to_string(), secret);
         return Err(RuntimeError::Provider(format!(
             "provider error: {}",
-            truncate(&error.to_string(), 600)
+            truncate(&scrubbed, 600)
         )));
     }
     let choice = value
@@ -2540,11 +2709,17 @@ fn anthropic_body(request: &ProviderRequest) -> Value {
     Value::Object(body)
 }
 
+#[cfg(test)]
 fn parse_anthropic_response(value: &Value) -> Result<ProviderResponse> {
+    parse_anthropic_response_scrubbed(value, "")
+}
+
+fn parse_anthropic_response_scrubbed(value: &Value, secret: &str) -> Result<ProviderResponse> {
     if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+        let scrubbed = scrub_provider_secret(&error.to_string(), secret);
         return Err(RuntimeError::Provider(format!(
             "provider error: {}",
-            truncate(&error.to_string(), 600)
+            truncate(&scrubbed, 600)
         )));
     }
     let content = value
@@ -4288,5 +4463,361 @@ mod tests {
             detect_failover_trigger(&err.to_string(), None),
             Some(FailoverReason::QuotaExceeded)
         );
+    }
+
+    fn local_authed_http_provider(
+        base_url: String,
+        kind: ProviderKind,
+        api_key: &str,
+    ) -> HttpProvider {
+        HttpProvider {
+            config: ProviderConfig {
+                name: match kind {
+                    ProviderKind::OpenAiCompatible => "test-openai".into(),
+                    ProviderKind::Anthropic => "test-anthropic".into(),
+                },
+                kind,
+                base_url,
+                api_key_env: String::new(),
+                key_optional: true,
+            },
+            api_key: api_key.to_string(),
+            agent: shared_http_agent(),
+            max_retries: 0,
+            retry_base_delay: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn http_provider_scrubs_api_key_from_all_error_bodies_and_streaming_paths() {
+        let secret = "custom-token-secret-XYZ987654321";
+
+        for kind in [ProviderKind::OpenAiCompatible, ProviderKind::Anthropic] {
+            // 1) HTTP 401 and HTTP 500 echoing the raw api_key on both complete and complete_streaming.
+            for (status_line, body, expected_marker) in [
+                (
+                    "401 Unauthorized",
+                    format!(r#"{{"error":{{"message":"invalid credential {secret} rejected"}}}}"#),
+                    "[REDACTED]",
+                ),
+                (
+                    "500 Internal Server Error",
+                    format!("upstream exploded while checking {secret}"),
+                    "[REDACTED]",
+                ),
+                // Key straddling the 800-char truncation boundary must be scrubbed before truncation
+                // (leaving the truncated `[REDA…` marker instead of a leaked key prefix).
+                (
+                    "401 Unauthorized",
+                    format!("{}{secret} trailing", "x".repeat(795)),
+                    "[REDA",
+                ),
+            ] {
+                let raw_http = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes();
+
+                // Non-streaming complete()
+                let (base_url, _hits, handle) = spawn_mock_http_server(vec![raw_http.clone()]);
+                let provider = local_authed_http_provider(base_url, kind, secret);
+                let err = provider.complete(&request()).unwrap_err();
+                let _ = handle.join();
+                let msg = err.to_string();
+                assert!(
+                    !msg.contains(secret) && !msg.contains("custom-token-secret") && !msg.contains("custom"),
+                    "complete() leaked api_key for {kind:?} {status_line}: {msg}"
+                );
+                assert!(
+                    msg.contains(expected_marker),
+                    "expected {expected_marker} marker for {kind:?} {status_line}: {msg}"
+                );
+
+                // Streaming complete_streaming()
+                let (base_url, _hits, handle) = spawn_mock_http_server(vec![raw_http]);
+                let provider = local_authed_http_provider(base_url, kind, secret);
+                let err = provider
+                    .complete_streaming(&request(), &mut |_| {})
+                    .unwrap_err();
+                let _ = handle.join();
+                let msg = err.to_string();
+                assert!(
+                    !msg.contains(secret) && !msg.contains("custom-token-secret") && !msg.contains("custom"),
+                    "complete_streaming() leaked api_key for {kind:?} {status_line}: {msg}"
+                );
+                assert!(
+                    msg.contains(expected_marker),
+                    "expected {expected_marker} marker in streaming error for {kind:?} {status_line}: {msg}"
+                );
+            }
+
+            // 2) HTTP 200 JSON payload carrying an `"error"` object echoing the api_key.
+            let ok_err_body =
+                format!(r#"{{"error":{{"message":"auth failed for {secret}"}}}}"#);
+            let ok_err_http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_err_body}",
+                ok_err_body.len()
+            )
+            .into_bytes();
+            let (base_url, _hits, handle) = spawn_mock_http_server(vec![ok_err_http]);
+            let provider = local_authed_http_provider(base_url, kind, secret);
+            let err = provider.complete(&request()).unwrap_err();
+            let _ = handle.join();
+            let msg = err.to_string();
+            assert!(
+                !msg.contains(secret),
+                "HTTP 200 error payload leaked api_key for {kind:?}: {msg}"
+            );
+            assert!(msg.contains("[REDACTED]"), "got: {msg}");
+
+            // 3) Inline SSE error event echoing the api_key.
+            let sse_err_body = match kind {
+                ProviderKind::OpenAiCompatible => format!(
+                    "data: {{\"error\":{{\"message\":\"bad token {secret}\"}}}}\n\ndata: [DONE]\n\n"
+                ),
+                ProviderKind::Anthropic => format!(
+                    "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"message\":\"bad token {secret}\"}}}}\n\n"
+                ),
+            };
+            let sse_err_http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_err_body}",
+                sse_err_body.len()
+            )
+            .into_bytes();
+            let (base_url, _hits, handle) = spawn_mock_http_server(vec![sse_err_http]);
+            let provider = local_authed_http_provider(base_url, kind, secret);
+            let err = provider
+                .complete_streaming(&request(), &mut |_| {})
+                .unwrap_err();
+            let _ = handle.join();
+            let msg = err.to_string();
+            assert!(
+                !msg.contains(secret),
+                "inline SSE error leaked api_key for {kind:?}: {msg}"
+            );
+            assert!(msg.contains("[REDACTED]"), "got: {msg}");
+        }
+
+        // 4) probe_provider_auth on HTTP 500 echoing api_key.
+        let env_name = "MORPHEUS_TEST_SCRUB_PROBE_500_KEY";
+        unsafe { std::env::set_var(env_name, secret) };
+        let body = format!("internal error echoing {secret}");
+        let raw_500 = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        let (base_url, _hits, handle) = spawn_mock_http_server(vec![raw_500]);
+        let mut cfg = ProviderConfig::resolve("anthropic", Some(&base_url)).unwrap();
+        cfg.api_key_env = env_name.into();
+        let outcome = probe_provider_auth(&cfg, Duration::from_secs(2));
+        let _ = handle.join();
+        unsafe { std::env::remove_var(env_name) };
+        match outcome {
+            AuthProbeOutcome::Unreachable { detail } => {
+                assert!(!detail.contains(secret), "probe 500 leaked key: {detail}");
+                assert!(detail.contains("[REDACTED]"), "got: {detail}");
+            }
+            other => panic!("expected Unreachable for 500, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn http_provider_and_probe_never_follow_redirects_or_forward_credentials() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Sink listener representing an untrusted second host. Must NEVER receive a request.
+        let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        sink_listener.set_nonblocking(true).unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let sink_stop = Arc::new(AtomicBool::new(false));
+        let sink_hits_bg = Arc::clone(&sink_hits);
+        let sink_stop_bg = Arc::clone(&sink_stop);
+        let sink_handle = std::thread::spawn(move || {
+            while !sink_stop_bg.load(Ordering::Relaxed) {
+                match sink_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        sink_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let secret = "sk-redirect-secret-never-forward-42";
+        let env_name = "MORPHEUS_TEST_REDIRECT_PROBE_KEY";
+        unsafe { std::env::set_var(env_name, secret) };
+
+        for status_line in [
+            "302 Found",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let redirect_resp = format!(
+                "HTTP/1.1 {status_line}\r\nLocation: http://{sink_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+
+            for kind in [ProviderKind::OpenAiCompatible, ProviderKind::Anthropic] {
+                // 1) HttpProvider::complete
+                let (base_url, primary_hits, handle) =
+                    spawn_mock_http_server(vec![redirect_resp.clone()]);
+                let provider = local_authed_http_provider(base_url, kind, secret);
+                let err = provider.complete(&request()).unwrap_err();
+                let _ = handle.join();
+                assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("redirect"),
+                    "expected redirect refusal for complete() {kind:?} {status_line}, got: {msg}"
+                );
+                assert!(!msg.contains(secret), "leaked secret: {msg}");
+
+                // 2) HttpProvider::complete_streaming
+                let (base_url, primary_hits, handle) =
+                    spawn_mock_http_server(vec![redirect_resp.clone()]);
+                let provider = local_authed_http_provider(base_url, kind, secret);
+                let err = provider
+                    .complete_streaming(&request(), &mut |_| {})
+                    .unwrap_err();
+                let _ = handle.join();
+                assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("redirect"),
+                    "expected redirect refusal for complete_streaming() {kind:?} {status_line}, got: {msg}"
+                );
+                assert!(!msg.contains(secret), "leaked secret: {msg}");
+
+                // 3) probe_provider_auth
+                let (base_url, primary_hits, handle) =
+                    spawn_mock_http_server(vec![redirect_resp.clone()]);
+                let mut cfg = ProviderConfig::resolve(
+                    match kind {
+                        ProviderKind::OpenAiCompatible => "openai",
+                        ProviderKind::Anthropic => "anthropic",
+                    },
+                    Some(&base_url),
+                )
+                .unwrap();
+                cfg.api_key_env = env_name.into();
+                let outcome = probe_provider_auth(&cfg, Duration::from_secs(2));
+                let _ = handle.join();
+                assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+                assert!(
+                    matches!(outcome, AuthProbeOutcome::Unreachable { .. }),
+                    "probe_provider_auth must reject {status_line} redirect for {kind:?}, got: {outcome:?}"
+                );
+            }
+        }
+
+        unsafe { std::env::remove_var(env_name) };
+        sink_stop.store(true, Ordering::SeqCst);
+        let _ = sink_handle.join();
+        assert_eq!(
+            sink_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target host must receive zero requests and zero forwarded credentials"
+        );
+    }
+
+    #[test]
+    fn http_provider_and_probe_handle_malformed_colonless_headers_without_panicking() {
+        let malformed_payloads: &[(&str, &[u8])] = &[
+            (
+                "badheaderwithoutcolon_empty",
+                b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\n",
+            ),
+            (
+                "badheaderwithoutcolon_with_body",
+                b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}",
+            ),
+            (
+                "colonless_content_length",
+                b"HTTP/1.1 200 OK\r\nContent-Length\r\n\r\n",
+            ),
+            (
+                "colonless_retry_after_on_429",
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After\r\n\r\nrate limited",
+            ),
+        ];
+
+        for &(label, raw) in malformed_payloads {
+            // 1) complete_streaming must return Err(RuntimeError::Provider), never panic.
+            let (base_url, hits, handle) = spawn_mock_http_server(vec![raw.to_vec()]);
+            let provider = local_http_provider(base_url).with_retry_policy(0, Duration::ZERO);
+            let err = provider
+                .complete_streaming(&request(), &mut |_| {})
+                .expect_err(&format!("complete_streaming must fail cleanly on {label}"));
+            let _ = handle.join();
+            assert!(
+                matches!(err, RuntimeError::Provider(_)),
+                "{label}: expected RuntimeError::Provider, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("malformed HTTP response"),
+                "{label}: unexpected error message: {err}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "{label}: must not retry or fall back on malformed headers"
+            );
+
+            // 2) complete must return Err(RuntimeError::Provider), never panic.
+            let (base_url, hits, handle) = spawn_mock_http_server(vec![raw.to_vec()]);
+            let provider = local_http_provider(base_url).with_retry_policy(0, Duration::ZERO);
+            let err = provider
+                .complete(&request())
+                .expect_err(&format!("complete must fail cleanly on {label}"));
+            let _ = handle.join();
+            assert!(
+                matches!(err, RuntimeError::Provider(_)),
+                "{label}: expected RuntimeError::Provider, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("malformed HTTP response"),
+                "{label}: unexpected error message: {err}"
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            // 3) probe_provider_auth must return Unreachable, never panic.
+            let (base_url, hits, handle) = spawn_mock_http_server(vec![raw.to_vec()]);
+            let cfg = ProviderConfig::resolve("ollama", Some(&base_url)).unwrap();
+            let outcome = probe_provider_auth(&cfg, Duration::from_secs(2));
+            let _ = handle.join();
+            assert!(
+                matches!(outcome, AuthProbeOutcome::Unreachable { .. }),
+                "{label}: expected Unreachable, got {outcome:?}"
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 4) Confirm shared_http_agent's connection pool is NOT poisoned after catching panics.
+        let (base_url, hits, handle) = spawn_mock_http_server(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length\r\n\r\n".to_vec(),
+            ok_openai_http_response("healthy after malformed response"),
+        ]);
+        let provider = local_http_provider(base_url).with_retry_policy(0, Duration::ZERO);
+        assert!(provider.complete(&request()).is_err());
+        let ok = provider
+            .complete(&request())
+            .expect("subsequent request must succeed with unpoisoned agent pool");
+        let _ = handle.join();
+        assert_eq!(ok.text, "healthy after malformed response");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }
