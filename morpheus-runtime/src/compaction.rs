@@ -201,6 +201,7 @@ pub struct BlackholeTombstone {
     pub tool_name: Option<String>,
     pub target: Option<String>,
     pub handle: String,
+    pub persisted: bool,
     pub original_bytes: u64,
     pub collapsed_bytes: u64,
     pub superseded_read: bool,
@@ -287,6 +288,16 @@ pub fn should_auto_compact(used_tokens: u64, context_window: u64) -> bool {
 /// verbatim, while collapsing superseded file reads, verbose stale tool
 /// outputs, and `<think>`/`<thinking>` reasoning noise.
 pub fn compact_blackhole(input: &CompactionInput<'_>) -> CompactionOutput {
+    compact_blackhole_with_memory(input, None)
+}
+
+/// Deterministic zero-LLM compaction entry point that optionally persists
+/// collapsed blobs into `memory` so emitted tombstones can include valid
+/// `read_handle` recall pointers.
+pub fn compact_blackhole_with_memory(
+    input: &CompactionInput<'_>,
+    memory: Option<&MemoryStore>,
+) -> CompactionOutput {
     let bytes_before = measure_messages_bytes(input.messages) as u64;
     let estimated_tokens_before = estimate_tokens(bytes_before as usize);
 
@@ -295,19 +306,14 @@ pub fn compact_blackhole(input: &CompactionInput<'_>) -> CompactionOutput {
     let analysis = analyze_blackhole_prefix(
         input.messages,
         input.messages.len(),
-        None,
+        memory,
         DEFAULT_BLACKHOLE_TOOL_COLLAPSE_THRESHOLD_BYTES,
     );
     let summary = render_blackhole_checkpoint(input, &analysis);
     let bytes_after = summary.len() as u64;
     let estimated_tokens_after = estimate_tokens(summary.len());
 
-    let mut preserved_handles = collect_all_handles(input);
-    for tomb in &analysis.tombstones {
-        if !preserved_handles.contains(&tomb.handle) {
-            preserved_handles.push(tomb.handle.clone());
-        }
-    }
+    let preserved_handles = collect_persisted_handles(input, &analysis);
 
     CompactionOutput {
         summary,
@@ -384,12 +390,7 @@ pub fn compact_messages_blackhole(
         options.tool_collapse_threshold_bytes,
     );
 
-    let mut preserved_handles = collect_all_handles(input);
-    for tomb in &analysis.tombstones {
-        if !preserved_handles.contains(&tomb.handle) {
-            preserved_handles.push(tomb.handle.clone());
-        }
-    }
+    let preserved_handles = collect_persisted_handles(input, &analysis);
 
     // Build the structured checkpoint summary over the compacted prefix (or
     // full messages if split_idx == 0 and no prefix was cut).
@@ -566,6 +567,9 @@ struct BlackholeAnalysis {
     collapsed_blocks: usize,
     deduped_reads: usize,
     stripped_thinking_blocks: usize,
+    inherited_focus: Option<String>,
+    inherited_marks: Vec<String>,
+    inherited_handles: Vec<String>,
     user_goals: Vec<String>,
     user_constraints: Vec<String>,
     decisions: Vec<String>,
@@ -720,14 +724,23 @@ fn analyze_blackhole_prefix(
     // exact deterministic facts.
     let mut pruned_prefix_messages: Vec<Message> = Vec::with_capacity(prefix_end);
     let mut tombstones: Vec<BlackholeTombstone> = Vec::new();
+    let mut tombstone_lines_seen: BTreeSet<String> = BTreeSet::new();
     let mut collapsed_blocks = 0usize;
     let mut deduped_reads = 0usize;
     let mut stripped_thinking_blocks = 0usize;
 
+    let mut inherited_focus: Option<String> = None;
+    let mut inherited_marks: Vec<String> = Vec::new();
+    let mut inherited_marks_seen: BTreeSet<String> = BTreeSet::new();
+    let mut inherited_handles: Vec<String> = Vec::new();
+    let mut inherited_handles_seen: BTreeSet<String> = BTreeSet::new();
+
     let mut user_goals: Vec<String> = Vec::new();
+    let mut user_goals_seen: BTreeSet<String> = BTreeSet::new();
     let mut user_constraints: Vec<String> = Vec::new();
     let mut user_constraints_seen: BTreeSet<String> = BTreeSet::new();
     let mut decisions: Vec<String> = Vec::new();
+    let mut decisions_seen: BTreeSet<String> = BTreeSet::new();
     let mut modified_files: Vec<String> = Vec::new();
     let mut modified_seen: BTreeSet<String> = BTreeSet::new();
     let mut read_files: Vec<String> = Vec::new();
@@ -761,19 +774,133 @@ fn analyze_blackhole_prefix(
 
         match msg.role {
             MessageRole::User => {
-                let raw = join_text_blocks(msg);
-                let cleaned = strip_noise_wrappers(&raw);
-                let collapsed_skills = collapse_skill_blocks(&cleaned);
-                let compact = collapse_whitespace(&collapsed_skills);
-                if !compact.is_empty() && !is_boilerplate_user_noise(&compact) {
-                    user_goals.push(compact);
+                let mut plain_user_parts: Vec<&str> = Vec::new();
+                for block in &msg.content {
+                    let ContentBlock::Text { text } = block else {
+                        continue;
+                    };
+                    if let Some((checkpoint_part, trailing_user)) = split_prior_checkpoint(text) {
+                        let parsed = parse_prior_checkpoint(checkpoint_part);
+                        if inherited_focus.is_none() {
+                            inherited_focus = parsed.focus;
+                        }
+                        for goal in parsed.user_goals {
+                            if user_goals_seen.insert(goal.clone()) {
+                                user_goals.push(goal);
+                            }
+                        }
+                        for constraint in parsed.user_constraints {
+                            let key = constraint.to_ascii_lowercase();
+                            if user_constraints_seen.insert(key) {
+                                user_constraints.push(constraint);
+                            }
+                        }
+                        for decision in parsed.decisions {
+                            if decisions_seen.insert(decision.clone()) {
+                                decisions.push(decision);
+                            }
+                        }
+                        for path in parsed.modified_files {
+                            if modified_seen.insert(path.clone()) {
+                                modified_files.push(path);
+                            }
+                        }
+                        for path in parsed.read_files {
+                            if read_seen.insert(path.clone()) {
+                                read_files.push(path);
+                            }
+                        }
+                        for sym in parsed.symbols {
+                            if symbols_seen.insert(sym.clone()) {
+                                symbols.push(sym);
+                            }
+                        }
+                        for (cmd, status) in parsed.commands {
+                            command_status.entry(cmd.clone()).or_insert_with(|| {
+                                command_order.push(cmd);
+                                status
+                            });
+                        }
+                        for commit in parsed.commits {
+                            if commits_seen.insert(commit.clone()) {
+                                commits.push(commit);
+                            }
+                        }
+                        for err_text in parsed.open_errors {
+                            recorded_errors.push(RecordedError {
+                                msg_idx,
+                                tool_name: None,
+                                command: None,
+                                paths: scan_path_tokens(&err_text),
+                                text: err_text,
+                            });
+                        }
+                        for mark in parsed.marks {
+                            if inherited_marks_seen.insert(mark.clone()) {
+                                inherited_marks.push(mark);
+                            }
+                        }
+                        for handle in parsed.handles {
+                            if inherited_handles_seen.insert(handle.clone()) {
+                                inherited_handles.push(handle);
+                            }
+                        }
+                        for tomb_line in parsed.tombstone_lines {
+                            if tombstone_lines_seen.insert(tomb_line.clone()) {
+                                let persisted = tomb_line.contains("use read_handle");
+                                let handle = if persisted {
+                                    extract_sha256_handles(&tomb_line)
+                                        .into_iter()
+                                        .next()
+                                        .unwrap_or_default()
+                                } else {
+                                    extract_raw_sha256_digest(&tomb_line).unwrap_or_default()
+                                };
+                                let collapsed_bytes = tomb_line.len() as u64;
+                                let superseded_read = tomb_line.contains("superseded read");
+                                tombstones.push(BlackholeTombstone {
+                                    message_index: msg_idx,
+                                    tool_use_id: None,
+                                    tool_name: None,
+                                    target: None,
+                                    handle,
+                                    persisted,
+                                    original_bytes: 0,
+                                    collapsed_bytes,
+                                    superseded_read,
+                                    reason: "preserved from prior checkpoint".to_string(),
+                                    line: tomb_line,
+                                });
+                            }
+                        }
+                        if let Some(rest) = trailing_user {
+                            let rest_trimmed = rest.trim();
+                            if !rest_trimmed.is_empty() {
+                                plain_user_parts.push(rest_trimmed);
+                            }
+                        }
+                    } else {
+                        plain_user_parts.push(text.as_str());
+                    }
                 }
-                for line in collapsed_skills.lines() {
-                    let trimmed = line.trim();
-                    if is_explicit_constraint(trimmed) {
-                        let key = trimmed.to_ascii_lowercase();
-                        if user_constraints_seen.insert(key) {
-                            user_constraints.push(clamp_chars(trimmed, 240));
+                if !plain_user_parts.is_empty() {
+                    let raw = plain_user_parts.join("\n");
+                    let cleaned = strip_noise_wrappers(&raw);
+                    let collapsed_skills = collapse_skill_blocks(&cleaned);
+                    let compact = collapse_whitespace(&collapsed_skills);
+                    if !compact.is_empty()
+                        && !is_boilerplate_user_noise(&compact)
+                        && user_goals_seen.insert(compact.clone())
+                    {
+                        user_goals.push(compact);
+                    }
+                    for line in collapsed_skills.lines() {
+                        let trimmed = line.trim();
+                        if is_explicit_constraint(trimmed) {
+                            let key = trimmed.to_ascii_lowercase();
+                            if user_constraints_seen.insert(key) {
+                                user_constraints.push(clamp_chars(trimmed, 240));
+                            }
                         }
                     }
                 }
@@ -849,7 +976,7 @@ fn analyze_blackhole_prefix(
                     }
                 }
                 let joined_dec = visible_texts.join(" ");
-                if !joined_dec.is_empty() {
+                if !joined_dec.is_empty() && decisions_seen.insert(joined_dec.clone()) {
                     decisions.push(joined_dec);
                 }
             }
@@ -960,20 +1087,29 @@ fn analyze_blackhole_prefix(
 
                     if let Some((norm_path, later_idx, verb)) = superseded_info {
                         let orig_bytes = effective.len();
-                        let handle = existing_stub_handle
-                            .clone()
-                            .unwrap_or_else(|| anchor_bytes(effective.as_bytes(), memory));
+                        let (handle, persisted) = match existing_stub_handle.clone() {
+                            Some(h) => (h, true),
+                            None => anchor_bytes(effective.as_bytes(), memory),
+                        };
                         let line_count = effective.lines().count().max(1);
-                        let tombstone_line = format!(
-                            "[blackhole: superseded read of `{norm_path}` ({line_count} lines, {orig_bytes} bytes; later {verb} at msg #{later_idx}) · handle {handle} · use read_handle to recall]"
-                        );
+                        let tombstone_line = if persisted {
+                            format!(
+                                "[blackhole: superseded read of `{norm_path}` ({line_count} lines, {orig_bytes} bytes; later {verb} at msg #{later_idx}) · handle {handle} · use read_handle to recall]"
+                            )
+                        } else {
+                            format!(
+                                "[blackhole: superseded read of `{norm_path}` ({line_count} lines, {orig_bytes} bytes; later {verb} at msg #{later_idx}) · digest {handle} · not persisted]"
+                            )
+                        };
                         let collapsed_bytes = tombstone_line.len() as u64;
+                        tombstone_lines_seen.insert(tombstone_line.clone());
                         tombstones.push(BlackholeTombstone {
                             message_index: msg_idx,
                             tool_use_id: Some(tool_use_id.clone()),
                             tool_name: Some(tool_name.to_string()),
                             target: Some(norm_path),
                             handle,
+                            persisted,
                             original_bytes: orig_bytes as u64,
                             collapsed_bytes,
                             superseded_read: true,
@@ -989,9 +1125,10 @@ fn analyze_blackhole_prefix(
                     // Check 2: Verbose stale tool output (> threshold).
                     if effective.len() > tool_collapse_threshold_bytes {
                         let orig_bytes = effective.len();
-                        let handle = existing_stub_handle
-                            .clone()
-                            .unwrap_or_else(|| anchor_bytes(effective.as_bytes(), memory));
+                        let (handle, persisted) = match existing_stub_handle.clone() {
+                            Some(h) => (h, true),
+                            None => anchor_bytes(effective.as_bytes(), memory),
+                        };
                         let line_count = effective.lines().count().max(1);
                         let status = if *is_error {
                             extract_exit_status(effective).unwrap_or_else(|| "error".to_string())
@@ -1007,17 +1144,25 @@ fn analyze_blackhole_prefix(
                             .as_deref()
                             .map(|s| format!(" · key: {}", clamp_chars(s, 120)))
                             .unwrap_or_default();
-                        let tombstone_line = format!(
-                            "[blackhole: {tool_name}{target_part} ({status}, {line_count} lines, {orig_bytes} bytes){signal_part} · handle {handle} · use read_handle to recall]"
-                        );
+                        let tombstone_line = if persisted {
+                            format!(
+                                "[blackhole: {tool_name}{target_part} ({status}, {line_count} lines, {orig_bytes} bytes){signal_part} · handle {handle} · use read_handle to recall]"
+                            )
+                        } else {
+                            format!(
+                                "[blackhole: {tool_name}{target_part} ({status}, {line_count} lines, {orig_bytes} bytes){signal_part} · digest {handle} · not persisted]"
+                            )
+                        };
                         if tombstone_line.len() < orig_bytes {
                             let collapsed_bytes = tombstone_line.len() as u64;
+                            tombstone_lines_seen.insert(tombstone_line.clone());
                             tombstones.push(BlackholeTombstone {
                                 message_index: msg_idx,
                                 tool_use_id: Some(tool_use_id.clone()),
                                 tool_name: Some(tool_name.to_string()),
                                 target,
                                 handle,
+                                persisted,
                                 original_bytes: orig_bytes as u64,
                                 collapsed_bytes,
                                 superseded_read: false,
@@ -1081,6 +1226,9 @@ fn analyze_blackhole_prefix(
         collapsed_blocks,
         deduped_reads,
         stripped_thinking_blocks,
+        inherited_focus,
+        inherited_marks,
+        inherited_handles,
         user_goals,
         user_constraints,
         decisions,
@@ -1127,23 +1275,55 @@ fn slice_superseded_by(
     }
 }
 
-fn anchor_bytes(bytes: &[u8], memory: Option<&MemoryStore>) -> String {
+fn anchor_bytes(bytes: &[u8], memory: Option<&MemoryStore>) -> (String, bool) {
     if let Some(store) = memory {
         if let Ok(receipt) = store.put_receipt(bytes) {
-            return receipt.handle;
+            return (receipt.handle, true);
         }
     }
-    sha256_handle(bytes)
+    (sha256_handle(bytes), false)
+}
+
+fn collect_persisted_handles(
+    input: &CompactionInput<'_>,
+    analysis: &BlackholeAnalysis,
+) -> Vec<String> {
+    let mut handles = collect_all_handles(input);
+    for h in &analysis.inherited_handles {
+        if !handles.contains(h) {
+            handles.push(h.clone());
+        }
+    }
+    for tomb in &analysis.tombstones {
+        if tomb.persisted && !tomb.handle.is_empty() && !handles.contains(&tomb.handle) {
+            handles.push(tomb.handle.clone());
+        }
+    }
+    handles
 }
 
 fn render_blackhole_checkpoint(
     input: &CompactionInput<'_>,
     analysis: &BlackholeAnalysis,
 ) -> String {
-    let mut handles = collect_all_handles(input);
-    for tomb in &analysis.tombstones {
-        if !handles.contains(&tomb.handle) {
-            handles.push(tomb.handle.clone());
+    let handles = collect_persisted_handles(input, analysis);
+    let effective_focus = input
+        .focus
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(analysis.inherited_focus.as_deref());
+
+    let mut all_marks: Vec<&str> = Vec::new();
+    for mark in &analysis.inherited_marks {
+        let trimmed = mark.trim();
+        if !trimmed.is_empty() && !all_marks.contains(&trimmed) {
+            all_marks.push(trimmed);
+        }
+    }
+    for mark in input.verified_marks {
+        let trimmed = mark.trim();
+        if !trimmed.is_empty() && !all_marks.contains(&trimmed) {
+            all_marks.push(trimmed);
         }
     }
 
@@ -1151,7 +1331,7 @@ fn render_blackhole_checkpoint(
 
     // 1. Goal
     out.push_str("## Goal\n");
-    if let Some(focus) = input.focus.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(focus) = effective_focus {
         out.push_str(&format!("- Focus: {}\n", clamp_chars(focus, 600)));
     }
     if let Some(first) = analysis.user_goals.first() {
@@ -1183,7 +1363,7 @@ fn render_blackhole_checkpoint(
             out.push_str(&format!("- Constraint: {constraint}\n"));
         }
     }
-    if analysis.user_goals.is_empty() && input.focus.map(str::trim).is_none_or(str::is_empty) {
+    if analysis.user_goals.is_empty() && effective_focus.is_none() {
         out.push_str("- (no explicit user goal in compacted turns)\n");
     }
 
@@ -1259,14 +1439,11 @@ fn render_blackhole_checkpoint(
 
     // 5. Verified Marks & Receipt Handles
     out.push_str("\n## Verified Marks & Receipt Handles\n");
-    if input.verified_marks.is_empty() && handles.is_empty() {
+    if all_marks.is_empty() && handles.is_empty() {
         out.push_str("- None.\n");
     } else {
-        for mark in input.verified_marks {
-            let trimmed = mark.trim();
-            if !trimmed.is_empty() {
-                out.push_str(&format!("- Mark: {trimmed}\n"));
-            }
+        for mark in all_marks {
+            out.push_str(&format!("- Mark: {mark}\n"));
         }
         for handle in &handles {
             out.push_str(&format!("- Handle: {handle}\n"));
@@ -1284,7 +1461,7 @@ fn render_blackhole_checkpoint(
 
     // 6. Next Steps
     out.push_str("\n## Next Steps\n");
-    if let Some(focus) = input.focus.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(focus) = effective_focus {
         out.push_str(&format!("- Prioritize focus: {}\n", clamp_chars(focus, 400)));
     }
     if !analysis.open_errors.is_empty() {
@@ -1519,19 +1696,251 @@ fn extract_sha256_handles(text: &str) -> Vec<String> {
     let mut handles = Vec::new();
     let mut rest = text;
     while let Some(pos) = rest.find("sha256:") {
+        let before = &rest[..pos];
         let after = &rest[pos + "sha256:".len()..];
         let hex_len = after
             .bytes()
             .take_while(|b| b.is_ascii_hexdigit())
             .count();
         if hex_len >= 8 {
-            handles.push(format!("sha256:{}", &after[..hex_len]));
-            rest = &after[hex_len..];
+            let tail = &after[hex_len..];
+            // Never promote unpersisted tombstone digests into recallable handles.
+            let is_unpersisted_digest =
+                before.ends_with("digest ") && tail.starts_with(" · not persisted");
+            if !is_unpersisted_digest {
+                handles.push(format!("sha256:{}", &after[..hex_len]));
+            }
+            rest = tail;
         } else {
             rest = after;
         }
     }
     handles
+}
+
+fn extract_raw_sha256_digest(text: &str) -> Option<String> {
+    let pos = text.find("sha256:")?;
+    let after = &text[pos + "sha256:".len()..];
+    let hex_len = after
+        .bytes()
+        .take_while(|b| b.is_ascii_hexdigit())
+        .count();
+    (hex_len >= 8).then(|| format!("sha256:{}", &after[..hex_len]))
+}
+
+#[derive(Default)]
+struct ParsedPriorCheckpoint {
+    focus: Option<String>,
+    user_goals: Vec<String>,
+    user_constraints: Vec<String>,
+    decisions: Vec<String>,
+    modified_files: Vec<String>,
+    read_files: Vec<String>,
+    symbols: Vec<String>,
+    commands: Vec<(String, Option<bool>)>,
+    commits: Vec<String>,
+    open_errors: Vec<String>,
+    marks: Vec<String>,
+    handles: Vec<String>,
+    tombstone_lines: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointSection {
+    None,
+    Goal,
+    KeyDecisions,
+    ModifiedFiles,
+    OpenErrors,
+    MarksAndHandles,
+    Tombstones,
+    NextSteps,
+}
+
+fn classify_checkpoint_heading(line: &str) -> Option<CheckpointSection> {
+    match line.trim() {
+        "## Goal" => Some(CheckpointSection::Goal),
+        "## Key Decisions" => Some(CheckpointSection::KeyDecisions),
+        "## Modified Files & Symbols" | "## Modified Files" => {
+            Some(CheckpointSection::ModifiedFiles)
+        }
+        "## Open Errors / Blockers" | "## Open Errors" => Some(CheckpointSection::OpenErrors),
+        "## Verified Marks & Receipt Handles" | "## Preserved Marks & Receipt Handles" => {
+            Some(CheckpointSection::MarksAndHandles)
+        }
+        "## Collapsed History Tombstones" | "## Tombstones" => Some(CheckpointSection::Tombstones),
+        "## Next Steps" => Some(CheckpointSection::NextSteps),
+        _ => None,
+    }
+}
+
+fn looks_like_prior_checkpoint(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("[CONVERSATION CHECKPOINT")
+        || trimmed.starts_with("[MORPHEUS COMPACTED CONTEXT")
+    {
+        return true;
+    }
+    let mut heading_hits = 0usize;
+    for line in trimmed.lines() {
+        if classify_checkpoint_heading(line).is_some() {
+            heading_hits += 1;
+            if heading_hits >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn split_prior_checkpoint(text: &str) -> Option<(&str, Option<&str>)> {
+    if !looks_like_prior_checkpoint(text) {
+        return None;
+    }
+    const ACTIVE_MARKER: &str = "[ACTIVE USER TURN]";
+    if let Some(pos) = text.find(ACTIVE_MARKER) {
+        let checkpoint_part = text[..pos].trim_end();
+        let checkpoint_part = checkpoint_part
+            .strip_suffix("---")
+            .map(str::trim_end)
+            .unwrap_or(checkpoint_part);
+        let trailing = text[pos + ACTIVE_MARKER.len()..].trim();
+        let trailing_opt = (!trailing.is_empty()).then_some(trailing);
+        return Some((checkpoint_part, trailing_opt));
+    }
+    Some((text, None))
+}
+
+fn parse_prior_checkpoint(text: &str) -> ParsedPriorCheckpoint {
+    let mut out = ParsedPriorCheckpoint::default();
+    let mut section = CheckpointSection::None;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed == "---"
+            || trimmed == "Continue from this checkpoint."
+            || trimmed.starts_with("[CONVERSATION CHECKPOINT")
+            || trimmed.starts_with("[MORPHEUS COMPACTED CONTEXT")
+        {
+            continue;
+        }
+        if let Some(next_section) = classify_checkpoint_heading(trimmed) {
+            section = next_section;
+            continue;
+        }
+        let Some(bullet) = trimmed.strip_prefix("- ") else {
+            continue;
+        };
+        let bullet = bullet.trim();
+        if bullet.is_empty()
+            || bullet == "None."
+            || bullet == "None recorded."
+            || bullet == "(no explicit user goal in compacted turns)"
+        {
+            continue;
+        }
+
+        match section {
+            CheckpointSection::None | CheckpointSection::NextSteps => {}
+            CheckpointSection::Goal => {
+                if let Some(val) = bullet.strip_prefix("Focus:") {
+                    let v = val.trim();
+                    if !v.is_empty() && out.focus.is_none() {
+                        out.focus = Some(v.to_string());
+                    }
+                } else if let Some(val) = bullet.strip_prefix("Primary request:") {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        out.user_goals.push(v.to_string());
+                    }
+                } else if let Some(val) = bullet.strip_prefix("Latest user direction:") {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        out.user_goals.push(v.to_string());
+                    }
+                } else if let Some(val) = bullet.strip_prefix("Constraint:") {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        out.user_constraints.push(v.to_string());
+                    }
+                } else {
+                    out.user_goals.push(bullet.to_string());
+                }
+            }
+            CheckpointSection::KeyDecisions => {
+                out.decisions.push(bullet.to_string());
+            }
+            CheckpointSection::ModifiedFiles => {
+                if let Some(val) = bullet.strip_prefix("Modified:") {
+                    let norm = normalize_path_key(val);
+                    if !norm.is_empty() {
+                        out.modified_files.push(norm);
+                    }
+                } else if let Some(val) = bullet.strip_prefix("Inspected:") {
+                    let norm = normalize_path_key(val);
+                    if !norm.is_empty() {
+                        out.read_files.push(norm);
+                    }
+                } else if let Some(val) = bullet.strip_prefix("Symbols:") {
+                    for part in val.split(',') {
+                        let sym = part.trim().trim_matches('`').trim();
+                        if !sym.is_empty() {
+                            out.symbols.push(sym.to_string());
+                        }
+                    }
+                } else if let Some(val) = bullet.strip_prefix("Command:") {
+                    let v = val.trim();
+                    let (cmd_raw, status) = if let Some(stripped) = v.strip_suffix("[ok]") {
+                        (stripped.trim(), Some(true))
+                    } else if let Some(stripped) = v.strip_suffix("[err]") {
+                        (stripped.trim(), Some(false))
+                    } else {
+                        (v, None)
+                    };
+                    let cmd = cmd_raw.trim_matches('`').trim();
+                    if !cmd.is_empty() {
+                        out.commands.push((cmd.to_string(), status));
+                    }
+                } else if let Some(val) = bullet.strip_prefix("Commit:") {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        out.commits.push(v.to_string());
+                    }
+                } else {
+                    let norm = normalize_path_key(bullet);
+                    if !norm.is_empty() {
+                        out.modified_files.push(norm);
+                    }
+                }
+            }
+            CheckpointSection::OpenErrors => {
+                out.open_errors.push(bullet.to_string());
+            }
+            CheckpointSection::MarksAndHandles => {
+                if let Some(val) = bullet.strip_prefix("Mark:") {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        out.marks.push(v.to_string());
+                    }
+                } else if let Some(val) = bullet.strip_prefix("Handle:") {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        out.handles.push(v.to_string());
+                    }
+                } else if bullet.starts_with("sha256:") {
+                    out.handles.push(bullet.to_string());
+                } else if bullet.starts_with("mark:") {
+                    out.marks.push(bullet.to_string());
+                }
+            }
+            CheckpointSection::Tombstones => {
+                out.tombstone_lines.push(bullet.to_string());
+            }
+        }
+    }
+
+    out
 }
 
 fn classify_tool(name: &str) -> ToolKind {
@@ -1790,20 +2199,36 @@ fn strip_noise_wrappers(text: &str) -> String {
 
 /// Collapse `<skill name="X" ...>...</skill>` blocks into `[skill: X]`
 /// (ported from `pi-blackhole/src/core/skill-collapse.ts`).
+///
+/// Unclosed `<skill ...>` tags (without a matching `</skill>`) are preserved
+/// intact so trailing user or assistant content is never deleted.
 fn collapse_skill_blocks(text: &str) -> String {
     let mut current = text.to_string();
-    while let Some(start) = current.find("<skill ") {
+    let mut search_from = 0usize;
+    while search_from < current.len() {
+        let Some(rel_start) = current[search_from..].find("<skill ") else {
+            break;
+        };
+        let start = search_from + rel_start;
         let Some(open_end_rel) = current[start..].find('>') else {
             break;
         };
-        let open_tag = &current[start..start + open_end_rel + 1];
-        let name = extract_xml_attr(open_tag, "name").unwrap_or("unknown");
         let body_start = start + open_end_rel + 1;
-        let end = match current[body_start..].find("</skill>") {
-            Some(rel) => body_start + rel + "</skill>".len(),
-            None => current.len(),
+        let Some(close_rel) = current[body_start..].find("</skill>") else {
+            break;
         };
-        current.replace_range(start..end, &format!("[skill: {name}]"));
+        if let Some(nested_open_rel) = current[body_start..body_start + close_rel].find("<skill ")
+        {
+            search_from = body_start + nested_open_rel;
+            continue;
+        }
+        let open_tag = &current[start..body_start];
+        let name = extract_xml_attr(open_tag, "name").unwrap_or("unknown");
+        let end = body_start + close_rel + "</skill>".len();
+        let replacement = format!("[skill: {name}]");
+        let rep_len = replacement.len();
+        current.replace_range(start..end, &replacement);
+        search_from = start + rep_len;
     }
     current
 }
@@ -1849,7 +2274,10 @@ fn trim_self_talk_prefix(text: &str) -> String {
     for prefix in [
         "hmm,", "hmm ", "wait,", "actually,", "oh,", "okay,", "ok,", "well,", "so,",
     ] {
-        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if s.len() > prefix.len()
+            && s.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
             s = s[prefix.len()..].trim_start();
             break;
         }
@@ -2053,6 +2481,7 @@ fn measure_messages_bytes(messages: &[Message]) -> usize {
         .fold(0usize, |acc, m| acc.saturating_add(measure_message_bytes(m)))
 }
 
+#[cfg(test)]
 fn join_text_blocks(msg: &Message) -> String {
     msg.content
         .iter()
@@ -2528,5 +2957,359 @@ mod tests {
         assert_eq!(out.messages[0].role, MessageRole::User);
         assert_eq!(out.messages[1].role, MessageRole::Assistant);
         assert_eq!(out.messages[2].role, MessageRole::Tool);
+    }
+
+    #[test]
+    fn bug_5a_leading_multibyte_emoji_does_not_panic_in_blackhole_compaction() {
+        let messages = vec![
+            Message::user_text("Fix the unicode crash"),
+            Message::assistant_text("🚀 Fixed the bug in compaction.rs"),
+            Message::assistant_text("Oh, 🚀 Also handled self-talk prefix before emoji"),
+            Message::assistant_text("日本語のテスト応答"),
+            Message::user_text("Verify final state"),
+            Message::assistant_text("All checks green"),
+        ];
+
+        let input = CompactionInput::new(&messages);
+        let cp = compact_blackhole(&input);
+        assert!(cp.summary.contains("🚀 Fixed the bug in compaction.rs"));
+        assert!(cp
+            .summary
+            .contains("🚀 Also handled self-talk prefix before emoji"));
+        assert!(cp.summary.contains("日本語のテスト応答"));
+
+        let in_loop = compact_messages_blackhole(
+            &input,
+            None,
+            &BlackholeOptions {
+                keep_recent_turns: 1,
+                tail_byte_budget: 4_096,
+                tool_collapse_threshold_bytes: 512,
+                emit_checkpoint_header: true,
+            },
+        );
+        assert!(in_loop.summary.contains("🚀 Fixed the bug in compaction.rs"));
+        assert_eq!(trim_self_talk_prefix("🚀 Fixed the bug"), "🚀 Fixed the bug");
+        assert_eq!(
+            trim_self_talk_prefix("Ok, 🚀 Fixed the bug"),
+            "🚀 Fixed the bug"
+        );
+    }
+
+    #[test]
+    fn bug_5b_unclosed_skill_tag_preserves_trailing_text() {
+        assert_eq!(
+            collapse_skill_blocks("<skill name=\"x\">important user answer"),
+            "<skill name=\"x\">important user answer"
+        );
+        assert_eq!(
+            collapse_skill_blocks("prefix <skill name=\"x\">secret body</skill> suffix"),
+            "prefix [skill: x] suffix"
+        );
+        assert_eq!(
+            collapse_skill_blocks(
+                "<skill name=\"outer\">keep outer <skill name=\"inner\">body</skill> tail"
+            ),
+            "<skill name=\"outer\">keep outer [skill: inner] tail"
+        );
+
+        let messages = vec![
+            Message::user_text("Start <skill name=\"x\">important user answer"),
+            Message::assistant_text("Reply <skill name=\"y\">important assistant answer"),
+        ];
+        let cp = compact_blackhole(&CompactionInput::new(&messages));
+        assert!(
+            cp.summary.contains("important user answer"),
+            "unclosed <skill> in user turn must not wipe trailing text: {}",
+            cp.summary
+        );
+        assert!(
+            cp.summary.contains("important assistant answer"),
+            "unclosed <skill> in assistant turn must not wipe trailing text: {}",
+            cp.summary
+        );
+    }
+
+    #[test]
+    fn bug_5c_multi_pass_compaction_preserves_structured_sections() {
+        let dir = crate::test_support::temp_dir("blackhole-multipass");
+        let memory = MemoryStore::open(&dir).unwrap();
+
+        let large_read = format!("pub fn validate_token() {{\n{}\n}}\n", "    step();\n".repeat(120));
+        let pass1_messages = vec![
+            Message::user_text(
+                "Harden the auth middleware. Never weaken token expiry verification.",
+            ),
+            Message::assistant_turn(
+                "Decided to keep JWT validation strictly synchronous in src/auth.rs.",
+                &[
+                    ToolCall::new("r1", "read", json!({"path": "src/auth.rs"})),
+                    ToolCall::new(
+                        "e1",
+                        "edit",
+                        json!({
+                            "path": "src/auth.rs",
+                            "old_string": "fn old()",
+                            "new_string": "pub fn validate_token() -> bool { true }"
+                        }),
+                    ),
+                    ToolCall::new("b1", "bash", json!({"command": "cargo test -p auth"})),
+                ],
+            ),
+            Message::tool_results(&[
+                ("r1".into(), large_read.clone(), false),
+                ("e1".into(), "Edited src/auth.rs".into(), false),
+                (
+                    "b1".into(),
+                    "error[E0308]: mismatched types in src/auth.rs:42".into(),
+                    true,
+                ),
+            ]),
+            Message::user_text("Check session cache next"),
+            Message::assistant_text("Will inspect src/session.rs next."),
+        ];
+
+        let marks = vec!["mark:auth-audit@sha256:1122334455667788".to_string()];
+        let pass1 = compact_messages_blackhole(
+            &CompactionInput::new(&pass1_messages)
+                .with_focus(Some("finish auth middleware hardening"))
+                .with_verified_marks(&marks),
+            Some(&memory),
+            &BlackholeOptions {
+                keep_recent_turns: 1,
+                tail_byte_budget: 4_096,
+                tool_collapse_threshold_bytes: 256,
+                emit_checkpoint_header: true,
+            },
+        );
+        assert!(!pass1.tombstones.is_empty());
+        let tomb_line = pass1.tombstones[0].line.clone();
+        let persisted_handle = pass1.tombstones[0].handle.clone();
+        assert!(pass1.tombstones[0].persisted);
+
+        // Pass 2: append new work onto Pass 1's compacted messages and compact again.
+        let mut pass2_messages = pass1.messages.clone();
+        pass2_messages.push(Message::user_text("Now patch src/session.rs too"));
+        pass2_messages.push(Message::assistant_turn(
+            "Decided to invalidate cached sessions on key rotation.",
+            &[
+                ToolCall::new("e2", "edit", json!({"path": "src/session.rs"})),
+                ToolCall::new("b2", "bash", json!({"command": "cargo test -p session"})),
+            ],
+        ));
+        pass2_messages.push(Message::tool_results(&[
+            ("e2".into(), "Edited src/session.rs".into(), false),
+            (
+                "b2".into(),
+                "error[E0599]: no method named `purge` in src/session.rs:88".into(),
+                true,
+            ),
+        ]));
+        pass2_messages.push(Message::user_text("Continue"));
+        pass2_messages.push(Message::assistant_text("Working on purge method."));
+
+        let pass2 = compact_messages_blackhole(
+            &CompactionInput::new(&pass2_messages),
+            Some(&memory),
+            &BlackholeOptions {
+                keep_recent_turns: 1,
+                tail_byte_budget: 4_096,
+                tool_collapse_threshold_bytes: 256,
+                emit_checkpoint_header: true,
+            },
+        );
+
+        // Structured prior-checkpoint sections must survive Pass 2 intact without
+        // collapsing the entire prior checkpoint into a clamped Primary request.
+        assert!(
+            !pass2
+                .summary
+                .contains("Primary request: [CONVERSATION CHECKPOINT"),
+            "prior checkpoint must be parsed structurally, not flattened into Primary request: {}",
+            pass2.summary
+        );
+        assert!(
+            pass2.summary.contains("Harden the auth middleware"),
+            "original goal missing: {}",
+            pass2.summary
+        );
+        assert!(
+            pass2.summary.contains("finish auth middleware hardening"),
+            "focus missing: {}",
+            pass2.summary
+        );
+        assert!(
+            pass2
+                .summary
+                .contains("keep JWT validation strictly synchronous in src/auth.rs"),
+            "pass 1 Key Decision dropped: {}",
+            pass2.summary
+        );
+        assert!(
+            pass2
+                .summary
+                .contains("invalidate cached sessions on key rotation"),
+            "pass 2 Key Decision missing: {}",
+            pass2.summary
+        );
+        assert!(
+            pass2.summary.contains("Modified: `src/auth.rs`"),
+            "pass 1 Modified File dropped: {}",
+            pass2.summary
+        );
+        assert!(
+            pass2.summary.contains("Modified: `src/session.rs`"),
+            "pass 2 Modified File missing: {}",
+            pass2.summary
+        );
+        assert!(
+            pass2
+                .summary
+                .contains("error[E0308]: mismatched types in src/auth.rs:42"),
+            "pass 1 Open Error dropped: {}",
+            pass2.summary
+        );
+        assert!(
+            pass2
+                .summary
+                .contains("error[E0599]: no method named `purge` in src/session.rs:88"),
+            "pass 2 Open Error missing: {}",
+            pass2.summary
+        );
+        assert!(
+            pass2
+                .summary
+                .contains("mark:auth-audit@sha256:1122334455667788"),
+            "pass 1 Verified Mark dropped: {}",
+            pass2.summary
+        );
+        assert!(
+            pass2.summary.contains(&persisted_handle),
+            "pass 1 persisted handle dropped: {}",
+            pass2.summary
+        );
+        assert!(
+            pass2.summary.contains(&tomb_line),
+            "pass 1 Tombstone dropped: {}",
+            pass2.summary
+        );
+
+        // Also verify standalone `compact_blackhole` two-pass preservation.
+        let standalone_p1 = compact_blackhole(&CompactionInput::new(&pass1_messages));
+        let standalone_p2_msgs = vec![
+            Message::user_text(standalone_p1.summary.clone()),
+            Message::user_text("Follow-up pass"),
+            Message::assistant_text("Follow-up decision recorded."),
+        ];
+        let standalone_p2 = compact_blackhole(&CompactionInput::new(&standalone_p2_msgs));
+        assert!(standalone_p2.summary.contains("Modified: `src/auth.rs`"));
+        assert!(standalone_p2
+            .summary
+            .contains("error[E0308]: mismatched types in src/auth.rs:42"));
+        assert!(standalone_p2
+            .summary
+            .contains("keep JWT validation strictly synchronous in src/auth.rs"));
+        assert!(standalone_p2
+            .summary
+            .contains("## Collapsed History Tombstones"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_5d_no_dangling_read_handle_pointers_when_memory_is_none() {
+        let big_log = format!(
+            "{}test result: ok. 42 passed; 0 failed\n",
+            "running test_case_alpha ... ok\n".repeat(80)
+        );
+        let old_read = "fn v1() {}\n".repeat(100);
+        let messages = vec![
+            Message::user_text("Inspect and test"),
+            Message::assistant_turn(
+                "Read and run tests.",
+                &[
+                    ToolCall::new("r1", "read", json!({"path": "src/lib.rs"})),
+                    ToolCall::new("b1", "bash", json!({"command": "cargo test"})),
+                ],
+            ),
+            Message::tool_results(&[
+                ("r1".into(), old_read.clone(), false),
+                ("b1".into(), big_log.clone(), false),
+            ]),
+            Message::assistant_turn(
+                "Edit lib.rs",
+                &[ToolCall::new("e1", "edit", json!({"path": "src/lib.rs"}))],
+            ),
+            Message::tool_results(&[("e1".into(), "ok".into(), false)]),
+        ];
+
+        // 1) `compact_blackhole` has `memory: None` -> must NEVER emit `read_handle` pointers.
+        let cp = compact_blackhole(&CompactionInput::new(&messages));
+        assert!(cp.collapsed_blocks >= 2);
+        assert_eq!(cp.deduped_reads, 1);
+        assert!(
+            cp.preserved_handles.is_empty(),
+            "unpersisted digests must not appear in preserved_handles: {:?}",
+            cp.preserved_handles
+        );
+        assert!(
+            !cp.summary.contains("read_handle"),
+            "compact_blackhole with memory=None must never emit read_handle pointers: {}",
+            cp.summary
+        );
+        assert!(
+            cp.summary.contains("not persisted"),
+            "unpersisted tombstones should explicitly state not persisted: {}",
+            cp.summary
+        );
+
+        // 2) `compact_messages_blackhole` with `memory: None` (in-place + checkpoint).
+        let in_place = compact_messages_blackhole(
+            &CompactionInput::new(&messages),
+            None,
+            &BlackholeOptions {
+                keep_recent_turns: 1,
+                tail_byte_budget: 4_096,
+                tool_collapse_threshold_bytes: 256,
+                emit_checkpoint_header: false,
+            },
+        );
+        assert!(in_place.tombstones.iter().all(|t| !t.persisted));
+        assert!(!in_place.summary.contains("read_handle"));
+        for msg in &in_place.messages {
+            for block in &msg.content {
+                if let ContentBlock::ToolResult { content, .. } = block {
+                    assert!(
+                        !content.contains("read_handle"),
+                        "in-place tombstone with memory=None emitted dangling read_handle: {content}"
+                    );
+                }
+            }
+        }
+
+        // 3) 2nd pass over unpersisted Pass 1 checkpoint must still never invent `read_handle`.
+        let pass2 = compact_blackhole(&CompactionInput::new(&[
+            Message::user_text(cp.summary.clone()),
+            Message::user_text("Next step"),
+        ]));
+        assert!(
+            !pass2.summary.contains("read_handle"),
+            "pass 2 must not promote unpersisted digests to read_handle: {}",
+            pass2.summary
+        );
+
+        // 4) With a real `MemoryStore`, tombstones ARE persisted and `read_handle` works.
+        let dir = crate::test_support::temp_dir("blackhole-persisted");
+        let memory = MemoryStore::open(&dir).unwrap();
+        let persisted = compact_blackhole_with_memory(&CompactionInput::new(&messages), Some(&memory));
+        assert!(persisted.summary.contains("use read_handle to recall"));
+        assert!(!persisted.preserved_handles.is_empty());
+        for handle in &persisted.preserved_handles {
+            assert!(
+                memory.read_handle(handle).is_ok(),
+                "persisted handle {handle} must be readable from MemoryStore"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

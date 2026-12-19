@@ -129,18 +129,19 @@ impl TokenTotals {
 ///
 /// - If `current == previous`: returns zero (no double-counting on duplicate
 ///   notifications or zero-token turns).
-/// - If any counter decreased (`current < previous` on any field): the backend
-///   started a new/reset thread, so `current` is the new turn's full delta.
-/// - Otherwise: returns the exact component-wise `current - previous`.
+/// - If either monotonic primary total (`input_tokens` or `output_tokens`)
+///   decreased (`current < previous`): the backend started a new/reset thread,
+///   so `current` is the new turn's full delta.
+/// - Otherwise: returns the exact component-wise saturating `current - previous`
+///   so a transient dip in `cached_input_tokens` or `cache_creation_input_tokens`
+///   never triggers a bogus full reset or double-counts prior tokens.
 pub fn thread_total_delta(previous: TokenTotals, current: TokenTotals) -> TokenTotals {
     if current == previous {
         return TokenTotals::default();
     }
-    let reset = current.input_tokens < previous.input_tokens
-        || current.output_tokens < previous.output_tokens
-        || current.cached_input_tokens < previous.cached_input_tokens
-        || current.cache_creation_input_tokens < previous.cache_creation_input_tokens;
-    if reset {
+    let primary_reset = current.input_tokens < previous.input_tokens
+        || current.output_tokens < previous.output_tokens;
+    if primary_reset {
         current
     } else {
         current.saturating_sub(previous)
@@ -202,7 +203,22 @@ impl TurnUsageAccumulator {
         let tokens = match (self.latest_thread_total, prev_thread_total) {
             (Some(total), Some(prev)) => {
                 let delta = thread_total_delta(*prev, total);
-                *prev = total;
+                let primary_reset = total.input_tokens < prev.input_tokens
+                    || total.output_tokens < prev.output_tokens;
+                if primary_reset {
+                    *prev = total;
+                } else {
+                    *prev = TokenTotals {
+                        input_tokens: total.input_tokens,
+                        output_tokens: total.output_tokens,
+                        cached_input_tokens: prev
+                            .cached_input_tokens
+                            .max(total.cached_input_tokens),
+                        cache_creation_input_tokens: prev
+                            .cache_creation_input_tokens
+                            .max(total.cache_creation_input_tokens),
+                    };
+                }
                 delta
             }
             (Some(total), None) => total,
@@ -984,8 +1000,8 @@ mod tests {
             cached_input_tokens: 500,
             cache_creation_input_tokens: 100,
         };
-        // Reset triggered by decrease in each field individually.
-        let cases = [
+        // Reset triggered by decrease in primary monotonic counters (input/output).
+        let reset_cases = [
             TokenTotals {
                 input_tokens: 999,
                 ..base
@@ -994,6 +1010,16 @@ mod tests {
                 output_tokens: 199,
                 ..base
             },
+        ];
+        for case in reset_cases {
+            assert_eq!(
+                thread_total_delta(base, case),
+                case,
+                "decrease in primary total must treat current total as fresh delta: {case:?}"
+            );
+        }
+        // Transient dip in cache sub-counters alone must NOT reset or double-count.
+        let cache_dip_cases = [
             TokenTotals {
                 cached_input_tokens: 499,
                 ..base
@@ -1003,11 +1029,11 @@ mod tests {
                 ..base
             },
         ];
-        for case in cases {
+        for case in cache_dip_cases {
             assert_eq!(
                 thread_total_delta(base, case),
-                case,
-                "decrease in any field must treat current total as fresh delta: {case:?}"
+                TokenTotals::default(),
+                "transient cache counter dip must not trigger a full thread reset: {case:?}"
             );
         }
 
@@ -1117,5 +1143,72 @@ mod tests {
             .unwrap();
         assert_eq!(sat_done.tokens.input_tokens, u64::MAX);
         assert_eq!(sat_done.tokens.output_tokens, u64::MAX);
+    }
+
+    #[test]
+    fn bug_12b_transient_cached_token_dip_does_not_reset_or_double_count() {
+        // Exact repro: input rises 10000 -> 12000, output rises 500 -> 700,
+        // while cached_input_tokens transiently dips 4000 -> 3000.
+        let prev = TokenTotals {
+            input_tokens: 10_000,
+            output_tokens: 500,
+            cached_input_tokens: 4_000,
+            cache_creation_input_tokens: 0,
+        };
+        let curr = TokenTotals {
+            input_tokens: 12_000,
+            output_tokens: 700,
+            cached_input_tokens: 3_000,
+            cache_creation_input_tokens: 0,
+        };
+        let delta = thread_total_delta(prev, curr);
+        assert_eq!(delta.input_tokens, 2_000);
+        assert_eq!(delta.output_tokens, 200);
+        assert_eq!(delta.cached_input_tokens, 0);
+        assert_eq!(delta.cache_creation_input_tokens, 0);
+
+        // Multi-turn accumulator preserves high-water mark for cache counters so
+        // recovery from 3000 -> 5000 does not double-count 3000..4000.
+        let mut baseline = prev;
+        let mut acc1 = TurnUsageAccumulator::default();
+        acc1.push(ContextUsage {
+            input_tokens: 2_000,
+            output_tokens: 200,
+            cached_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            total_tokens: 2_200,
+            window_tokens: Some(128_000),
+            thread_total: Some(curr),
+        });
+        let turn1 = acc1
+            .finish(Some(&mut baseline), InputTokenAccounting::CacheInclusive)
+            .unwrap();
+        assert_eq!(turn1.tokens.input_tokens, 2_000);
+        assert_eq!(turn1.tokens.output_tokens, 200);
+        assert_eq!(turn1.tokens.cached_input_tokens, 0);
+        assert_eq!(baseline.cached_input_tokens, 4_000);
+
+        let mut acc2 = TurnUsageAccumulator::default();
+        acc2.push(ContextUsage {
+            input_tokens: 2_000,
+            output_tokens: 200,
+            cached_input_tokens: 1_000,
+            cache_creation_input_tokens: 0,
+            total_tokens: 2_200,
+            window_tokens: Some(128_000),
+            thread_total: Some(TokenTotals {
+                input_tokens: 14_000,
+                output_tokens: 900,
+                cached_input_tokens: 5_000,
+                cache_creation_input_tokens: 0,
+            }),
+        });
+        let turn2 = acc2
+            .finish(Some(&mut baseline), InputTokenAccounting::CacheInclusive)
+            .unwrap();
+        assert_eq!(turn2.tokens.input_tokens, 2_000);
+        assert_eq!(turn2.tokens.output_tokens, 200);
+        assert_eq!(turn2.tokens.cached_input_tokens, 1_000);
+        assert_eq!(baseline.cached_input_tokens, 5_000);
     }
 }

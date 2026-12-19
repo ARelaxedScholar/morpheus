@@ -382,13 +382,40 @@ impl SightLedger {
         &self.path
     }
 
+    /// Sidecar file where truncated/torn trailing bytes recovered after a
+    /// mid-write crash are preserved for audit without polluting `*.jsonl`.
+    pub fn quarantine_path(&self) -> PathBuf {
+        quarantine_path_for(&self.path)
+    }
+
+    /// Detect and truncate/quarantine an incomplete trailing JSONL line (for
+    /// example after a mid-write crash), leaving all valid prior rows intact.
+    ///
+    /// Returns `Ok(true)` if a torn trailing line was quarantined and
+    /// truncated, or `Ok(false)` if the ledger was already clean or absent.
+    pub fn recover_torn_tail(&self) -> Result<bool> {
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        file.lock()?;
+        let (_, _, recovered) = Self::recover_and_read_last_row(&self.path, &mut file)?;
+        Ok(recovered)
+    }
+
     /// Append one row, assigning `seq` and the hash-chain link.
     ///
     /// Writers take an exclusive lock on the ledger file for the whole
     /// read-head/seal/append sequence, and the serialized row plus its trailing
-    /// newline is written with a single `write_all`. This keeps the chain valid
-    /// even when several Morpheus processes share one profile state directory
-    /// (for example two unpinned TUI windows on the `default` profile).
+    /// newline is written with a single `write_all`. If a prior crash left a
+    /// torn trailing JSONL line at EOF, it is quarantined to
+    /// `<ledger>.quarantine` and truncated before sealing the new row so valid
+    /// prior rows and the hash chain recover deterministically.
     pub fn append(&self, row: LedgerRow) -> Result<LedgerRow> {
         let mut file = OpenOptions::new()
             .create(true)
@@ -396,12 +423,18 @@ impl SightLedger {
             .append(true)
             .open(&self.path)?;
         file.lock()?;
-        let (seq, prev) = match Self::read_last_row(&mut file)? {
+        let (last_row, needs_leading_newline, _) =
+            Self::recover_and_read_last_row(&self.path, &mut file)?;
+        let (seq, prev) = match last_row {
             Some(last) => (last.seq + 1, last.row_sha256),
             None => (1, GENESIS_SHA256.to_string()),
         };
         let sealed = row.seal(seq, prev)?;
-        let mut line = serde_json::to_vec(&sealed)?;
+        let mut line = Vec::new();
+        if needs_leading_newline {
+            line.push(b'\n');
+        }
+        serde_json::to_writer(&mut line, &sealed)?;
         line.push(b'\n');
         file.write_all(&line)?;
         file.sync_all()?;
@@ -423,48 +456,118 @@ impl SightLedger {
         Self::read_last_row(&mut file)
     }
 
+    fn recover_and_read_last_row(
+        path: &Path,
+        file: &mut File,
+    ) -> Result<(Option<LedgerRow>, bool, bool)> {
+        let len = file.metadata()?.len();
+        let Some(span) = Self::find_last_non_empty_line(file, len)? else {
+            return Ok((None, false, false));
+        };
+
+        if let Ok(row) = Self::parse_ledger_row_bytes(&span.bytes) {
+            return Ok((Some(row), !span.file_ends_with_newline, false));
+        }
+
+        // The final non-empty line is incomplete/corrupt (for example a crash
+        // mid-write). Quarantine the exact trailing bytes and truncate cleanly
+        // to the preceding newline boundary (or byte 0 if it was the first row).
+        file.seek(SeekFrom::Start(span.file_start))?;
+        let mut torn_bytes = Vec::new();
+        file.read_to_end(&mut torn_bytes)?;
+        quarantine_torn_tail(path, &torn_bytes);
+        file.set_len(span.file_start)?;
+        file.sync_all()?;
+
+        if span.file_start == 0 {
+            return Ok((None, false, true));
+        }
+
+        let prev_row = Self::read_last_row_before(file, span.file_start)?;
+        Ok((prev_row, false, true))
+    }
+
     fn read_last_row(file: &mut File) -> Result<Option<LedgerRow>> {
         let len = file.metadata()?.len();
-        if len == 0 {
+        let Some(span) = Self::find_last_non_empty_line(file, len)? else {
+            return Ok(None);
+        };
+        match Self::parse_ledger_row_bytes(&span.bytes) {
+            Ok(row) => Ok(Some(row)),
+            Err(_) if !span.file_ends_with_newline => {
+                // Unterminated partial line at EOF (crash mid-write before a
+                // writer has recovered it): return the last complete prior row.
+                if span.file_start == 0 {
+                    Ok(None)
+                } else {
+                    Self::read_last_row_before(file, span.file_start)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn read_last_row_before(file: &mut File, end_offset: u64) -> Result<Option<LedgerRow>> {
+        let Some(span) = Self::find_last_non_empty_line(file, end_offset)? else {
+            return Ok(None);
+        };
+        let row = Self::parse_ledger_row_bytes(&span.bytes)?;
+        Ok(Some(row))
+    }
+
+    fn parse_ledger_row_bytes(bytes: &[u8]) -> Result<LedgerRow> {
+        let line = std::str::from_utf8(bytes)
+            .map_err(|e| RuntimeError::Ledger(format!("invalid utf-8: {e}")))?;
+        serde_json::from_str::<LedgerRow>(line)
+            .map_err(|e| RuntimeError::Ledger(format!("invalid final row: {e}")))
+    }
+
+    fn find_last_non_empty_line(file: &mut File, end_offset: u64) -> Result<Option<LastLineSpan>> {
+        if end_offset == 0 {
             return Ok(None);
         }
 
-        let mut window = TAIL_WINDOW_BYTES.min(len);
+        let mut window = TAIL_WINDOW_BYTES.min(end_offset);
         loop {
-            let start = len - window;
+            let start = end_offset - window;
+            let read_len = (end_offset - start) as usize;
             file.seek(SeekFrom::Start(start))?;
-            let mut buf = Vec::with_capacity(window as usize);
-            file.read_to_end(&mut buf)?;
+            let mut buf = vec![0u8; read_len];
+            file.read_exact(&mut buf)?;
+
+            let file_ends_with_newline = buf.last() == Some(&b'\n');
 
             // The last non-empty segment is the final row, unless the window
             // starts mid-line and that segment is the window's first one: then
             // it may be truncated, so grow the window instead of parsing it.
-            let mut last_non_empty: Option<(usize, &[u8])> = None;
-            for (idx, line) in buf.split(|&b| b == b'\n').enumerate() {
-                if !line.trim_ascii().is_empty() {
-                    last_non_empty = Some((idx, line));
+            let mut last_non_empty: Option<(usize, usize)> = None;
+            let mut cursor = 0usize;
+            for segment in buf.split(|&b| b == b'\n') {
+                let seg_start = cursor;
+                let seg_end = cursor + segment.len();
+                if !segment.trim_ascii().is_empty() {
+                    last_non_empty = Some((seg_start, seg_end));
                 }
+                cursor = seg_end + 1;
             }
 
             match last_non_empty {
-                // A non-empty first segment while the window starts mid-file
-                // may be truncated: grow the window instead of parsing it.
                 Some((0, _)) if start > 0 => {
-                    window = window.saturating_mul(2).min(len);
+                    window = window.saturating_mul(2).min(end_offset);
                 }
-                Some((_, line)) => {
-                    let line = std::str::from_utf8(line)
-                        .map_err(|e| RuntimeError::Ledger(format!("invalid utf-8: {e}")))?;
-                    let row = serde_json::from_str::<LedgerRow>(line)
-                        .map_err(|e| RuntimeError::Ledger(format!("invalid final row: {e}")))?;
-                    return Ok(Some(row));
+                Some((rel_start, rel_end)) => {
+                    return Ok(Some(LastLineSpan {
+                        file_start: start + rel_start as u64,
+                        bytes: buf[rel_start..rel_end].to_vec(),
+                        file_ends_with_newline,
+                    }));
                 }
                 None => {
                     if start == 0 {
-                        // File is non-empty but holds no rows (whitespace only).
+                        // Region is non-empty but holds no rows (whitespace only).
                         return Ok(None);
                     }
-                    window = window.saturating_mul(2).min(len);
+                    window = window.saturating_mul(2).min(end_offset);
                 }
             }
         }
@@ -666,6 +769,36 @@ impl SightLedger {
     /// SHA-256 of every row against its stored `row_sha256`.
     pub fn verify_chain(&self) -> Result<ChainReport> {
         Ok(self.verify_chain_with_recent(0)?.0)
+    }
+}
+
+struct LastLineSpan {
+    file_start: u64,
+    bytes: Vec<u8>,
+    file_ends_with_newline: bool,
+}
+
+fn quarantine_path_for(ledger_path: &Path) -> PathBuf {
+    let mut name = ledger_path.as_os_str().to_os_string();
+    name.push(".quarantine");
+    PathBuf::from(name)
+}
+
+fn quarantine_torn_tail(ledger_path: &Path, torn_bytes: &[u8]) {
+    if torn_bytes.is_empty() {
+        return;
+    }
+    let quarantine_path = quarantine_path_for(ledger_path);
+    if let Ok(mut qfile) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&quarantine_path)
+    {
+        let _ = qfile.write_all(torn_bytes);
+        if !torn_bytes.ends_with(b"\n") {
+            let _ = qfile.write_all(b"\n");
+        }
+        let _ = qfile.sync_all();
     }
 }
 
@@ -988,5 +1121,120 @@ mod tests {
             refusal_reason_str(RefusalReason::MalformedBarricadeArtifact),
             "malformed_barricade_artifact"
         );
+    }
+
+    #[test]
+    fn bug_11_append_recovers_from_torn_trailing_jsonl_line() {
+        let dir = crate::test_support::temp_dir("ledger-torn-tail");
+        let ledger = SightLedger::open(&dir, "host-crash", "tab-1").unwrap();
+
+        let r1 = ledger.append(sample_request_row("req_1")).unwrap();
+        let r2 = ledger
+            .append(LedgerRow::response_observed("req_1", "reasonix", 1))
+            .unwrap();
+        let _r3 = ledger
+            .append(LedgerRow::response_observed("req_2", "reasonix", 2))
+            .unwrap();
+
+        // Simulate a crash mid-write by truncating the trailing line inside a JSON string.
+        let full_bytes = std::fs::read(ledger.path()).unwrap();
+        let torn_len = full_bytes.len() - 32;
+        let line_start = full_bytes[..torn_len]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .unwrap()
+            + 1;
+        let expected_torn = full_bytes[line_start..torn_len].to_vec();
+        std::fs::write(ledger.path(), &full_bytes[..torn_len]).unwrap();
+
+        // Read-only `last_row()` sees the last complete prior row before recovery.
+        assert_eq!(ledger.last_row().unwrap(), Some(r2.clone()));
+
+        // `append()` must quarantine & truncate the torn trailing line and recover cleanly.
+        let r3_recovered = ledger
+            .append(LedgerRow::response_observed("req_3", "reasonix", 3))
+            .unwrap();
+        assert_eq!(r3_recovered.seq, 3);
+        assert_eq!(r3_recovered.prev_row_sha256, r2.row_sha256);
+
+        // Prior valid rows are untouched, chain verifies, and torn bytes were quarantined.
+        let rows = ledger.rows().unwrap();
+        assert_eq!(rows, vec![r1, r2, r3_recovered.clone()]);
+        let report = ledger.verify_chain().unwrap();
+        assert!(report.verified);
+        assert_eq!(report.rows, 3);
+        assert_eq!(report.head_sha256, r3_recovered.row_sha256);
+
+        let quarantined = std::fs::read(ledger.quarantine_path()).unwrap();
+        assert!(
+            quarantined.starts_with(&expected_torn),
+            "quarantine file must preserve torn bytes"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_11_recovers_lone_torn_row_large_torn_row_and_missing_newline() {
+        let dir = crate::test_support::temp_dir("ledger-torn-edges");
+
+        // 1) Crash during the very first row -> truncates cleanly to 0 and restarts at seq 1.
+        let lone = SightLedger::open(&dir, "host-lone", "tab-1").unwrap();
+        std::fs::write(lone.path(), b"{\"seq\":1,\"kind\":\"RequestSha").unwrap();
+        assert_eq!(lone.last_row().unwrap(), None);
+        let first = lone.append(sample_request_row("req_fresh")).unwrap();
+        assert_eq!(first.seq, 1);
+        assert_eq!(first.prev_row_sha256, GENESIS_SHA256);
+        assert!(lone.verify_chain().unwrap().verified);
+
+        // 2) Torn trailing row larger than TAIL_WINDOW_BYTES (8 KiB) forces window doubling.
+        let big = SightLedger::open(&dir, "host-big", "tab-2").unwrap();
+        let b1 = big.append(sample_request_row("req_b1")).unwrap();
+        let mut torn_large = b"{\"seq\":2,\"detail\":\"".to_vec();
+        torn_large.extend(std::iter::repeat_n(b'z', 20_000));
+        {
+            let mut f = OpenOptions::new().append(true).open(big.path()).unwrap();
+            f.write_all(&torn_large).unwrap();
+        }
+        let b2 = big
+            .append(LedgerRow::response_observed("req_b2", "morpheus", 1))
+            .unwrap();
+        assert_eq!(b2.seq, 2);
+        assert_eq!(b2.prev_row_sha256, b1.row_sha256);
+        let report = big.verify_chain().unwrap();
+        assert!(report.verified);
+        assert_eq!(report.rows, 2);
+
+        // 3) Invalid UTF-8 / NUL zero-fill tail after a valid row recovers cleanly.
+        let nul = SightLedger::open(&dir, "host-nul", "tab-3").unwrap();
+        let n1 = nul.append(sample_request_row("req_n1")).unwrap();
+        {
+            let mut f = OpenOptions::new().append(true).open(nul.path()).unwrap();
+            f.write_all(&[0xff, 0xfe, 0x00, 0x00]).unwrap();
+        }
+        assert!(nul.recover_torn_tail().unwrap());
+        assert!(!nul.recover_torn_tail().unwrap());
+        let n2 = nul
+            .append(LedgerRow::response_observed("req_n2", "morpheus", 1))
+            .unwrap();
+        assert_eq!(n2.seq, 2);
+        assert_eq!(n2.prev_row_sha256, n1.row_sha256);
+        assert!(nul.verify_chain().unwrap().verified);
+
+        // 4) Valid trailing row missing its final '\n' is preserved and separated cleanly.
+        let no_nl = SightLedger::open(&dir, "host-nonl", "tab-4").unwrap();
+        let m1 = no_nl.append(sample_request_row("req_m1")).unwrap();
+        let mut raw = std::fs::read(no_nl.path()).unwrap();
+        assert_eq!(raw.pop(), Some(b'\n'));
+        std::fs::write(no_nl.path(), raw).unwrap();
+        let m2 = no_nl
+            .append(LedgerRow::response_observed("req_m2", "morpheus", 1))
+            .unwrap();
+        assert_eq!(m2.seq, 2);
+        assert_eq!(m2.prev_row_sha256, m1.row_sha256);
+        assert_eq!(no_nl.rows().unwrap().len(), 2);
+        assert!(no_nl.verify_chain().unwrap().verified);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

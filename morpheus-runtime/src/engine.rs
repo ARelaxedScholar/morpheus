@@ -52,6 +52,7 @@ pub struct MorpheusEngine {
     ledger: SightLedger,
     memory: MemoryStore,
     profiles: Vec<RoleProfile>,
+    profile_warnings: Vec<String>,
     /// Discovered lazily on first access so `MorpheusEngine::open` does not
     /// scan ambient plugin directories when a command never uses plugins.
     plugins: Arc<OnceLock<Vec<PluginManifest>>>,
@@ -137,15 +138,24 @@ impl MorpheusEngine {
         let dot_profiles_authoritative =
             dot_profiles_dir.join(PROFILES_INITIALIZED_MARKER).is_file();
         let legacy_profiles_dir = workspace.join("profiles");
+        let mut profile_warnings = Vec::new();
         let mut profiles = if workspace_trusted && dot_profiles_authoritative {
-            let loaded = profiles::load_profiles(&dot_profiles_dir)?;
+            let (loaded, warnings) = profiles::load_profiles_lenient(&dot_profiles_dir)?;
+            for warning in warnings {
+                eprintln!("morpheus: warning: {warning}");
+                profile_warnings.push(warning);
+            }
             if loaded.is_empty() {
                 profiles::default_profiles()
             } else {
                 loaded
             }
         } else if workspace_trusted && legacy_profiles_dir.is_dir() {
-            let loaded = profiles::load_profiles(&legacy_profiles_dir)?;
+            let (loaded, warnings) = profiles::load_profiles_lenient(&legacy_profiles_dir)?;
+            for warning in warnings {
+                eprintln!("morpheus: warning: {warning}");
+                profile_warnings.push(warning);
+            }
             if loaded.is_empty() {
                 profiles::default_profiles()
             } else {
@@ -175,7 +185,12 @@ impl MorpheusEngine {
         }
         for overlay_dir in overlay_dirs {
             if overlay_dir.is_dir() {
-                for extra in profiles::load_profiles(&overlay_dir)? {
+                let (extras, warnings) = profiles::load_profiles_lenient(&overlay_dir)?;
+                for warning in warnings {
+                    eprintln!("morpheus: warning: {warning}");
+                    profile_warnings.push(warning);
+                }
+                for extra in extras {
                     if let Some(existing) = profiles.iter_mut().find(|p| p.role == extra.role) {
                         *existing = extra;
                     } else {
@@ -194,6 +209,7 @@ impl MorpheusEngine {
             ledger,
             memory,
             profiles,
+            profile_warnings,
             plugins: Arc::new(OnceLock::new()),
             mcp: OnceLock::new(),
             skills_cache: Arc::new(RwLock::new(None)),
@@ -222,6 +238,7 @@ impl MorpheusEngine {
             ledger,
             memory: self.memory.clone(),
             profiles: self.profiles.clone(),
+            profile_warnings: self.profile_warnings.clone(),
             plugins: Arc::clone(&self.plugins),
             mcp: self.mcp.clone(),
             skills_cache: Arc::clone(&self.skills_cache),
@@ -380,6 +397,12 @@ impl MorpheusEngine {
 
     pub fn profiles(&self) -> &[RoleProfile] {
         &self.profiles
+    }
+
+    /// Warnings recorded while skipping malformed `.morpheus/profiles/*.toml`
+    /// files during engine startup.
+    pub fn profile_warnings(&self) -> &[String] {
+        &self.profile_warnings
     }
 
     pub fn profile(&self, role: &str) -> Result<&RoleProfile> {
@@ -1401,5 +1424,71 @@ enum = ["bus", "transformer", "breaker"]
         let _ = std::fs::remove_dir_all(&state);
         let _ = std::fs::remove_dir_all(&legacy_ws);
         let _ = std::fs::remove_dir_all(&legacy_state);
+    }
+
+    #[test]
+    fn bug_12c_malformed_profile_toml_warns_and_skips_without_bricking_engine() {
+        // 1) Overlay `.morpheus/profiles/broken.toml` alongside a valid custom role.
+        let workspace = crate::test_support::temp_dir("engine-corrupt-profile-ws");
+        let state = crate::test_support::temp_dir("engine-corrupt-profile-state");
+        crate::trust::trust_workspace_for_test(&workspace);
+        let prof_dir = workspace.join(".morpheus").join("profiles");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::write(prof_dir.join("broken.toml"), "role = [not valid toml").unwrap();
+
+        let mut custom = crate::profiles::default_profiles()
+            .into_iter()
+            .next()
+            .unwrap();
+        custom.role = "custom_valid".into();
+        std::fs::write(
+            prof_dir.join("custom_valid.toml"),
+            toml::to_string_pretty(&custom).unwrap(),
+        )
+        .unwrap();
+
+        let engine =
+            MorpheusEngine::open_with_state_dir(&workspace, &state, "host-a", "tab-1").unwrap();
+        assert!(engine.profile("implementer").is_ok());
+        assert!(engine.profile("custom_valid").is_ok());
+        assert!(
+            engine
+                .profile_warnings()
+                .iter()
+                .any(|w| w.contains("broken.toml")),
+            "expected warning naming broken.toml, got {:?}",
+            engine.profile_warnings()
+        );
+
+        // `MorpheusEngine::open` (same workspace/state) also succeeds and warns.
+        let direct = MorpheusEngine::open(&workspace, "host-a", "tab-2").unwrap();
+        assert!(direct.profile("custom_valid").is_ok());
+        assert!(direct
+            .profile_warnings()
+            .iter()
+            .any(|w| w.contains("broken.toml")));
+
+        // 2) Authoritative `.morpheus/profiles/.initialized` with only a broken TOML
+        //    falls back to default profiles without bricking startup.
+        let auth_ws = crate::test_support::temp_dir("engine-corrupt-auth-ws");
+        let auth_state = crate::test_support::temp_dir("engine-corrupt-auth-state");
+        crate::trust::trust_workspace_for_test(&auth_ws);
+        let auth_prof_dir = auth_ws.join(".morpheus").join("profiles");
+        std::fs::create_dir_all(&auth_prof_dir).unwrap();
+        std::fs::write(auth_prof_dir.join(PROFILES_INITIALIZED_MARKER), b"").unwrap();
+        std::fs::write(auth_prof_dir.join("broken.toml"), "invalid = = toml").unwrap();
+
+        let auth_engine =
+            MorpheusEngine::open_with_state_dir(&auth_ws, &auth_state, "host-a", "tab-1").unwrap();
+        assert!(auth_engine.profile("implementer").is_ok());
+        assert!(auth_engine
+            .profile_warnings()
+            .iter()
+            .any(|w| w.contains("broken.toml")));
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&auth_ws);
+        let _ = std::fs::remove_dir_all(&auth_state);
     }
 }

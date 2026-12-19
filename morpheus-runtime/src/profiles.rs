@@ -368,6 +368,29 @@ pub fn load_profiles(dir: impl AsRef<Path>) -> Result<Vec<RoleProfile>> {
     files.into_iter().map(load_profile).collect()
 }
 
+/// Load every valid `*.toml` profile in a directory, ordered by file name,
+/// skipping individual malformed files and returning `(profiles, warnings)` so
+/// a single corrupt profile TOML never bricks engine startup.
+pub fn load_profiles_lenient(dir: impl AsRef<Path>) -> Result<(Vec<RoleProfile>, Vec<String>)> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("toml"))
+        .collect();
+    files.sort();
+    let mut loaded = Vec::new();
+    let mut warnings = Vec::new();
+    for path in files {
+        match load_profile(&path) {
+            Ok(profile) => loaded.push(profile),
+            Err(error) => {
+                warnings.push(format!("skipping malformed profile: {error}"));
+            }
+        }
+    }
+    Ok((loaded, warnings))
+}
+
 /// Result of zero-config harness and provider auto-detection (pure `PATH` and
 /// environment variable inspection, zero subprocesses).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1081,5 +1104,22 @@ mod tests {
         assert_eq!(verifier.harness, "morpheus");
         assert_eq!(verifier.provider, "local");
         assert_eq!(verifier.model, "deterministic");
+    }
+
+    #[test]
+    fn load_profiles_lenient_skips_malformed_files_and_keeps_valid_ones() {
+        let dir = crate::test_support::temp_dir("profiles-lenient");
+        write_default_profiles(&dir).unwrap();
+        std::fs::write(dir.join("broken.toml"), "role = [unterminated").unwrap();
+
+        let (loaded, warnings) = load_profiles_lenient(&dir).unwrap();
+        assert_eq!(loaded.len(), 5);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("broken.toml"),
+            "warning must name the skipped file: {}",
+            warnings[0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
