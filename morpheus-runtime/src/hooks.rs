@@ -245,12 +245,12 @@ impl RegexParser {
             return Err("trailing backslash in regex".into());
         };
         let item = match esc {
-            'd' => Some(ClassItem::Digit),
-            'D' => Some(ClassItem::NonDigit),
-            'w' => Some(ClassItem::Word),
-            'W' => Some(ClassItem::NonWord),
-            's' => Some(ClassItem::Space),
-            'S' => Some(ClassItem::NonSpace),
+            'd' => ClassItem::Digit,
+            'D' => ClassItem::NonDigit,
+            'w' => ClassItem::Word,
+            'W' => ClassItem::NonWord,
+            's' => ClassItem::Space,
+            'S' => ClassItem::NonSpace,
             'b' => return Ok(Ast::WordBoundary(false)),
             'B' => return Ok(Ast::WordBoundary(true)),
             'n' => {
@@ -279,7 +279,7 @@ impl RegexParser {
             }
         };
         Ok(Ast::Matcher(CharMatcher::Class {
-            ranges: vec![item.unwrap()],
+            ranges: vec![item],
             negated: false,
             ci: self.ci,
         }))
@@ -555,11 +555,11 @@ impl NfaCompiler {
                 Ok(next)
             }
             Ast::Alt(branches) => {
-                if branches.is_empty() {
-                    return Ok(target);
-                }
                 let mut iter = branches.iter().rev();
-                let mut acc = self.compile(iter.next().unwrap(), target)?;
+                let Some(last) = iter.next() else {
+                    return Ok(target);
+                };
+                let mut acc = self.compile(last, target)?;
                 for branch in iter {
                     let b_start = self.compile(branch, target)?;
                     acc = self.push(NfaState::Split { a: b_start, b: acc })?;
