@@ -15,7 +15,10 @@
 //! preset's environment variable at construction time.
 
 use crate::error::{Result, RuntimeError};
-use crate::http::{call_ureq, send_json_ureq, SafeUreqError};
+use crate::http::{
+    call_ureq, hardened_agent_config, read_response_string, response_header, send_json_ureq,
+    HttpResponse, SafeUreqError,
+};
 use crate::tools::{ToolCall, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -939,13 +942,14 @@ pub fn is_retryable_http_status(code: u16) -> bool {
     matches!(code, 408 | 429 | 500 | 502 | 503 | 504 | 520..=529)
 }
 
-fn is_retryable_transport_kind(kind: ureq::ErrorKind) -> bool {
+fn is_retryable_transport_error(err: &ureq::Error) -> bool {
     matches!(
-        kind,
-        ureq::ErrorKind::Dns
-            | ureq::ErrorKind::ConnectionFailed
-            | ureq::ErrorKind::Io
-            | ureq::ErrorKind::ProxyConnect
+        err,
+        ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::ConnectProxyFailed(_)
     )
 }
 
@@ -1002,15 +1006,16 @@ pub fn shared_http_agent() -> ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT
         .get_or_init(|| {
-            ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(20))
-                .timeout_read(Duration::from_secs(180))
-                .timeout_write(Duration::from_secs(180))
-                .redirects(0)
-                .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
+            hardened_agent_config()
+                .timeout_connect(Some(Duration::from_secs(20)))
+                .timeout_per_read(Some(Duration::from_secs(180)))
+                .timeout_per_write(Some(Duration::from_secs(180)))
+                .max_redirects(0)
+                .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
                 .max_idle_connections(32)
                 .max_idle_connections_per_host(8)
                 .build()
+                .into()
         })
         .clone()
 }
@@ -1057,7 +1062,9 @@ pub fn prewarm_provider_origin(base_url: &str) {
             let _ = call_ureq(
                 shared_http_agent()
                     .head(&origin)
-                    .timeout(Duration::from_secs(4)),
+                    .config()
+                    .timeout_global(Some(Duration::from_secs(4)))
+                    .build(),
             );
         });
 }
@@ -1082,16 +1089,16 @@ const MAX_AUTH_PROBE_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_AUTH_PROBE_ERROR_BYTES: usize = 4 * 1024;
 const MAX_PROVIDER_ERROR_BODY_BYTES: usize = 64 * 1024;
 
-fn read_bounded_response_text(response: ureq::Response, max_bytes: usize) -> String {
+fn read_bounded_response_text(response: HttpResponse, max_bytes: usize) -> String {
     let mut bytes = Vec::new();
-    let mut reader = response.into_reader().take(max_bytes as u64);
+    let mut reader = response.into_body().into_reader().take(max_bytes as u64);
     let _ = reader.read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn read_bounded_error_body(response: ureq::Response, max_bytes: usize) -> String {
+fn read_bounded_error_body(response: HttpResponse, max_bytes: usize) -> String {
     let mut bytes = Vec::new();
-    let mut reader = response.into_reader().take(max_bytes as u64);
+    let mut reader = response.into_body().into_reader().take(max_bytes as u64);
     match reader.read_to_end(&mut bytes) {
         Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) if !bytes.is_empty() => String::from_utf8_lossy(&bytes).into_owned(),
@@ -1154,31 +1161,32 @@ pub fn probe_provider_auth(config: &ProviderConfig, timeout: Duration) -> AuthPr
         }
     };
     let timeout = timeout.max(Duration::from_millis(1));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(timeout)
-        .timeout_read(timeout)
-        .timeout_write(timeout)
-        .timeout(timeout)
-        .redirects(0)
-        .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
-        .build();
+    let agent: ureq::Agent = hardened_agent_config()
+        .timeout_connect(Some(timeout))
+        .timeout_per_read(Some(timeout))
+        .timeout_per_write(Some(timeout))
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+        .build()
+        .into();
     let url = format!("{}/models", config.base_url.trim_end_matches('/'));
-    let mut request = agent.get(&url).set("accept", "application/json");
+    let mut request = agent.get(&url).header("accept", "application/json");
     match config.kind {
         ProviderKind::OpenAiCompatible => {
             if !api_key.is_empty() {
-                request = request.set("authorization", &format!("Bearer {api_key}"));
+                request = request.header("authorization", &format!("Bearer {api_key}"));
             }
         }
         ProviderKind::Anthropic => {
             request = request
-                .set("x-api-key", &api_key)
-                .set("anthropic-version", "2023-06-01");
+                .header("x-api-key", &api_key)
+                .header("anthropic-version", "2023-06-01");
         }
     }
     match call_ureq(request) {
         Ok(response) => {
-            let status = response.status();
+            let status = response.status().as_u16();
             if (300..400).contains(&status) {
                 return AuthProbeOutcome::Unreachable {
                     detail: format!("HTTP {status}: redirects disabled"),
@@ -1239,6 +1247,15 @@ pub fn probe_provider_auth(config: &ProviderConfig, timeout: Duration) -> AuthPr
 }
 
 fn format_transport_io_error(context: &str, err: &std::io::Error) -> String {
+    if err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+        .is_some_and(|inner| matches!(inner, ureq::Error::Timeout(_)))
+    {
+        return format!(
+            "{context}: transport stalled (timed out: {err}); retry or resume the turn"
+        );
+    }
     match err.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => format!(
             "{context}: transport stalled (timed out: {err}); retry or resume the turn"
@@ -1253,19 +1270,15 @@ fn format_transport_io_error(context: &str, err: &std::io::Error) -> String {
     }
 }
 
-fn transport_source_io_kind(transport: &ureq::Transport) -> Option<std::io::ErrorKind> {
-    let mut source = std::error::Error::source(transport);
-    for _ in 0..8 {
-        let current = source?;
-        if let Some(io_err) = current.downcast_ref::<std::io::Error>() {
-            return Some(io_err.kind());
-        }
-        source = current.source();
+fn transport_source_io_kind(transport: &ureq::Error) -> Option<std::io::ErrorKind> {
+    match transport {
+        ureq::Error::Io(io_err) => Some(io_err.kind()),
+        ureq::Error::Timeout(_) => Some(std::io::ErrorKind::TimedOut),
+        _ => None,
     }
-    None
 }
 
-fn format_ureq_transport_error(provider: &str, transport: &ureq::Transport) -> String {
+fn format_ureq_transport_error(provider: &str, transport: &ureq::Error) -> String {
     match transport_source_io_kind(transport) {
         Some(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => format!(
             "{provider} transport stalled ({transport}); retry or resume the turn"
@@ -1278,7 +1291,7 @@ fn format_ureq_transport_error(provider: &str, transport: &ureq::Transport) -> S
         ) => format!(
             "{provider} transport disconnected ({transport}); check provider/network health and retry or resume the turn"
         ),
-        _ if transport.kind() == ureq::ErrorKind::ConnectionFailed => format!(
+        _ if matches!(transport, ureq::Error::ConnectionFailed) => format!(
             "{provider} transport disconnected ({transport}); check provider/network health and retry or resume the turn"
         ),
         _ => format!("{provider} transport error: {transport}"),
@@ -1322,22 +1335,22 @@ impl HttpProvider {
         let mut request = self
             .agent
             .post(endpoint)
-            .set("content-type", "application/json");
+            .header("content-type", "application/json");
         match self.config.kind {
             ProviderKind::OpenAiCompatible => {
                 if !self.api_key.is_empty() {
-                    request = request.set("authorization", &format!("Bearer {}", self.api_key));
+                    request = request.header("authorization", &format!("Bearer {}", self.api_key));
                 }
             }
             ProviderKind::Anthropic => {
                 request = request
-                    .set("x-api-key", &self.api_key)
-                    .set("anthropic-version", "2023-06-01");
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", "2023-06-01");
             }
         }
         match send_json_ureq(request, body) {
             Ok(response) => {
-                let status = response.status();
+                let status = response.status().as_u16();
                 if (300..400).contains(&status) {
                     return Err(HttpAttemptError {
                         retryable: false,
@@ -1365,18 +1378,53 @@ impl HttpProvider {
                         ),
                     });
                 }
-                let text = response.into_string().map_err(|err| HttpAttemptError {
-                    retryable: is_retryable_io_kind(err.kind()),
-                    retry_after: None,
-                    status_code: None,
-                    raw_detail: None,
-                    message: scrub_provider_secret(
-                        &format_transport_io_error(
-                            &format!("{} read response body", self.config.name),
-                            &err,
+                let text = read_response_string(response).map_err(|err| match err {
+                    ureq::Error::Io(io_err) => HttpAttemptError {
+                        retryable: is_retryable_io_kind(io_err.kind()),
+                        retry_after: None,
+                        status_code: None,
+                        raw_detail: None,
+                        message: scrub_provider_secret(
+                            &format_transport_io_error(
+                                &format!("{} read response body", self.config.name),
+                                &io_err,
+                            ),
+                            &self.api_key,
                         ),
-                        &self.api_key,
-                    ),
+                    },
+                    ureq::Error::Timeout(timeout) => HttpAttemptError {
+                        retryable: true,
+                        retry_after: None,
+                        status_code: None,
+                        raw_detail: None,
+                        message: scrub_provider_secret(
+                            &format!(
+                                "{} read response body: transport stalled (timed out: {timeout}); retry or resume the turn",
+                                self.config.name
+                            ),
+                            &self.api_key,
+                        ),
+                    },
+                    ureq::Error::Protocol(proto) => HttpAttemptError {
+                        retryable: false,
+                        retry_after: None,
+                        status_code: None,
+                        raw_detail: None,
+                        message: scrub_provider_secret(
+                            &format!("{}: malformed HTTP response ({proto})", self.config.name),
+                            &self.api_key,
+                        ),
+                    },
+                    other => HttpAttemptError {
+                        retryable: false,
+                        retry_after: None,
+                        status_code: None,
+                        raw_detail: None,
+                        message: scrub_provider_secret(
+                            &format!("{} read response body: {other}", self.config.name),
+                            &self.api_key,
+                        ),
+                    },
                 })?;
                 serde_json::from_str::<Value>(&text).map_err(|err| HttpAttemptError {
                     retryable: err.is_eof(),
@@ -1390,7 +1438,8 @@ impl HttpProvider {
                 })
             }
             Err(SafeUreqError::Status(code, response)) => {
-                let retry_after = parse_retry_after_header(response.header("retry-after"));
+                let retry_after =
+                    parse_retry_after_header(response_header(&response, "retry-after"));
                 let raw_detail = read_bounded_error_body(*response, MAX_PROVIDER_ERROR_BODY_BYTES);
                 let scrubbed_detail = scrub_provider_secret(&raw_detail, &self.api_key);
                 Err(HttpAttemptError {
@@ -1406,7 +1455,7 @@ impl HttpProvider {
                 })
             }
             Err(SafeUreqError::Transport(transport)) => Err(HttpAttemptError {
-                retryable: is_retryable_transport_kind(transport.kind()),
+                retryable: is_retryable_transport_error(&transport),
                 retry_after: None,
                 status_code: None,
                 raw_detail: None,
@@ -1657,22 +1706,22 @@ impl Provider for HttpProvider {
             let mut http = self
                 .agent
                 .post(&endpoint)
-                .set("content-type", "application/json");
+                .header("content-type", "application/json");
             match self.config.kind {
                 ProviderKind::OpenAiCompatible => {
                     if !self.api_key.is_empty() {
-                        http = http.set("authorization", &format!("Bearer {}", self.api_key));
+                        http = http.header("authorization", &format!("Bearer {}", self.api_key));
                     }
                 }
                 ProviderKind::Anthropic => {
                     http = http
-                        .set("x-api-key", &self.api_key)
-                        .set("anthropic-version", "2023-06-01");
+                        .header("x-api-key", &self.api_key)
+                        .header("anthropic-version", "2023-06-01");
                 }
             }
             match send_json_ureq(http, &body) {
                 Ok(response) => {
-                    let status = response.status();
+                    let status = response.status().as_u16();
                     if (300..400).contains(&status) {
                         return Err(RuntimeError::Provider(scrub_provider_secret(
                             &format!(
@@ -1691,7 +1740,8 @@ impl Provider for HttpProvider {
                     break response;
                 }
                 Err(SafeUreqError::Status(code, response)) => {
-                    let retry_after = parse_retry_after_header(response.header("retry-after"));
+                    let retry_after =
+                        parse_retry_after_header(response_header(&response, "retry-after"));
                     let raw_detail =
                         read_bounded_error_body(*response, MAX_PROVIDER_ERROR_BODY_BYTES);
                     let detail = scrub_provider_secret(&raw_detail, &self.api_key);
@@ -1756,7 +1806,7 @@ impl Provider for HttpProvider {
                 }
             }
         };
-        let reader = BufReader::new(response.into_reader());
+        let reader = BufReader::new(response.into_body().into_reader());
         match self.config.kind {
             ProviderKind::OpenAiCompatible => parse_openai_stream_events_until_scrubbed(
                 reader,

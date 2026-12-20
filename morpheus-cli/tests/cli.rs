@@ -9898,3 +9898,92 @@ fn absorb_and_bench_are_strictly_readonly_and_respect_workspace_trust() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn morpheus_run_handles_malformed_colonless_headers_with_zero_panic_stderr() {
+    let dir = temp_dir("malformed-http-headers");
+    assert!(run(&dir, &["trust"]).status.success());
+
+    for (label, raw_response) in [
+        (
+            "badheaderwithoutcolon",
+            b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\n".as_slice(),
+        ),
+        (
+            "colonless_content_length",
+            b"HTTP/1.1 200 OK\r\nContent-Length\r\n\r\n".as_slice(),
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = raw_response.to_vec();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_server.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            if n > 0 {
+                                let _ = stream.write_all(&payload);
+                                let _ = stream.flush();
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let output = base(&dir)
+            .env("OPENAI_API_KEY", "sk-test-malformed-key")
+            .args([
+                "run",
+                "--role",
+                "free",
+                "--harness",
+                "morpheus",
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-4o-mini",
+                "--base-url",
+                &format!("http://{addr}/v1"),
+                "say hello",
+            ])
+            .output()
+            .expect("spawn morpheus run");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        let stdout_text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success(),
+            "{label}: expected non-zero exit on malformed response, stdout={stdout_text}, stderr={stderr_text}"
+        );
+        assert!(
+            !stderr_text.contains("panicked at"),
+            "{label}: stderr must not contain panic hook output:\n{stderr_text}"
+        );
+        assert!(
+            !stderr_text.contains("range start index"),
+            "{label}: stderr must not contain ureq slice panic:\n{stderr_text}"
+        );
+        assert!(
+            stderr_text.contains("malformed HTTP response")
+                || stdout_text.contains("malformed HTTP response"),
+            "{label}: expected clean malformed HTTP response error:\nstdout={stdout_text}\nstderr={stderr_text}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

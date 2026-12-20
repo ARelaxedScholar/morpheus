@@ -2100,10 +2100,11 @@ struct HttpClient {
 }
 
 fn http_agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(timeout)
+    crate::http::hardened_agent_config()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(timeout))
         .build()
+        .into()
 }
 
 impl HttpClient {
@@ -2163,29 +2164,39 @@ impl HttpClient {
     }
 
     fn post(&mut self, payload: &Value, want_id: Option<u64>) -> Result<Option<Value>> {
-        let mut request = self
-            .agent
-            .post(&self.url)
-            .set("content-type", "application/json")
-            .set("accept", "application/json, text/event-stream");
+        let has_content_type = self
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("content-type"));
+        let has_accept = self
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("accept"));
+        let mut request = self.agent.post(&self.url);
+        if !has_content_type {
+            request = request.header("content-type", "application/json");
+        }
+        if !has_accept {
+            request = request.header("accept", "application/json, text/event-stream");
+        }
         for (key, value) in &self.headers {
-            request = request.set(key, value);
+            request = request.header(key, value);
         }
         if let Some(session_id) = &self.session_id {
-            request = request.set("mcp-session-id", session_id);
+            request = request.header("mcp-session-id", session_id);
         }
         if let Some(version) = &self.protocol_version {
-            request = request.set("mcp-protocol-version", version);
+            request = request.header("mcp-protocol-version", version);
         }
-        let response = match request.send_json(payload) {
-            Ok(response) => response,
-            Err(ureq::Error::Status(code, response)) if code == 202 || code == 204 => {
-                let _ = response;
-                return Ok(None);
+        let response = match crate::http::send_json_ureq(request, payload) {
+            Ok(response) => {
+                if matches!(response.status().as_u16(), 202 | 204) {
+                    return Ok(None);
+                }
+                response
             }
-            Err(ureq::Error::Status(code, response)) => {
-                let detail = response
-                    .into_string()
+            Err(crate::http::SafeUreqError::Status(code, response)) => {
+                let detail = crate::http::read_response_string(*response)
                     .unwrap_or_else(|_| "(unreadable body)".into());
                 return Err(RuntimeError::Mcp(format!(
                     "{} returned HTTP {code}: {}",
@@ -2193,29 +2204,31 @@ impl HttpClient {
                     truncate_text(&detail, 800)
                 )));
             }
-            Err(error) => {
+            Err(crate::http::SafeUreqError::Transport(error)) => {
                 return Err(RuntimeError::Mcp(format!(
                     "{} transport error: {error}",
                     self.label
                 )));
             }
+            Err(crate::http::SafeUreqError::MalformedResponse(reason)) => {
+                return Err(RuntimeError::Mcp(format!("{}: {reason}", self.label)));
+            }
         };
-        if let Some(session_id) = response.header("mcp-session-id") {
+        if let Some(session_id) = crate::http::response_header(&response, "mcp-session-id") {
             self.session_id = Some(session_id.to_string());
         }
-        let content_type = response
-            .header("content-type")
+        let content_type = crate::http::response_header(&response, "content-type")
             .unwrap_or("application/json")
             .to_ascii_lowercase();
         if content_type.contains("text/event-stream") {
             if want_id.is_none() {
-                let _ = response.into_string();
+                let _ = crate::http::read_response_string(response);
                 return Ok(None);
             }
-            return parse_sse_reader(response.into_reader(), want_id, &self.label).map(Some);
+            return parse_sse_reader(response.into_body().into_reader(), want_id, &self.label)
+                .map(Some);
         }
-        let text = response
-            .into_string()
+        let text = crate::http::read_response_string(response)
             .map_err(|error| RuntimeError::Mcp(format!("{} read response: {error}", self.label)))?;
         if text.trim().is_empty() {
             return Ok(None);
@@ -2304,22 +2317,37 @@ impl SseClient {
         let stream_headers = expand_map(&server.headers);
         let label = server.name.clone();
         std::thread::spawn(move || {
-            let agent = ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(10))
-                .timeout_read(Duration::from_secs(60 * 60))
-                .build();
-            let mut request = agent.get(&stream_url).set("accept", "text/event-stream");
-            for (key, value) in &stream_headers {
-                request = request.set(key, value);
+            let agent: ureq::Agent = crate::http::hardened_agent_config()
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_per_read(Some(Duration::from_secs(60 * 60)))
+                .build()
+                .into();
+            let has_accept = stream_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("accept"));
+            let mut request = agent.get(&stream_url);
+            if !has_accept {
+                request = request.header("accept", "text/event-stream");
             }
-            let response = match request.call() {
+            for (key, value) in &stream_headers {
+                request = request.header(key, value);
+            }
+            let response = match crate::http::call_ureq(request) {
                 Ok(response) => response,
-                Err(error) => {
+                Err(crate::http::SafeUreqError::Status(code, _)) => {
+                    let _ = endpoint_tx.send(Err(format!("SSE connect failed: HTTP {code}")));
+                    return;
+                }
+                Err(crate::http::SafeUreqError::Transport(error)) => {
                     let _ = endpoint_tx.send(Err(format!("SSE connect failed: {error}")));
                     return;
                 }
+                Err(crate::http::SafeUreqError::MalformedResponse(reason)) => {
+                    let _ = endpoint_tx.send(Err(format!("SSE connect failed: {reason}")));
+                    return;
+                }
             };
-            let mut reader = BufReader::new(response.into_reader());
+            let mut reader = BufReader::new(response.into_body().into_reader());
             let mut event = String::new();
             let mut data: Vec<String> = Vec::new();
             while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES) {
@@ -2414,33 +2442,45 @@ impl SseClient {
     }
 
     fn post(&mut self, payload: &Value) -> Result<Option<Value>> {
-        let mut request = self
-            .agent
-            .post(&self.message_url)
-            .set("content-type", "application/json")
-            .set("accept", "application/json, text/event-stream");
+        let has_content_type = self
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("content-type"));
+        let has_accept = self
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("accept"));
+        let mut request = self.agent.post(&self.message_url);
+        if !has_content_type {
+            request = request.header("content-type", "application/json");
+        }
+        if !has_accept {
+            request = request.header("accept", "application/json, text/event-stream");
+        }
         for (key, value) in &self.headers {
-            request = request.set(key, value);
+            request = request.header(key, value);
         }
         if let Some(session_id) = &self.session_id {
-            request = request.set("mcp-session-id", session_id);
+            request = request.header("mcp-session-id", session_id);
         }
-        match request.send_json(payload) {
+        match crate::http::send_json_ureq(request, payload) {
             Ok(response) => {
-                if let Some(session_id) = response.header("mcp-session-id") {
+                if matches!(response.status().as_u16(), 202 | 204) {
+                    return Ok(None);
+                }
+                if let Some(session_id) = crate::http::response_header(&response, "mcp-session-id")
+                {
                     self.session_id = Some(session_id.to_string());
                 }
-                let text = response.into_string().unwrap_or_default();
+                let text = crate::http::read_response_string(response).unwrap_or_default();
                 if text.trim().is_empty() {
                     Ok(None)
                 } else {
                     Ok(serde_json::from_str::<Value>(&text).ok())
                 }
             }
-            Err(ureq::Error::Status(code, _)) if code == 202 || code == 204 => Ok(None),
-            Err(ureq::Error::Status(code, response)) => {
-                let detail = response
-                    .into_string()
+            Err(crate::http::SafeUreqError::Status(code, response)) => {
+                let detail = crate::http::read_response_string(*response)
                     .unwrap_or_else(|_| "(unreadable body)".into());
                 Err(RuntimeError::Mcp(format!(
                     "{} returned HTTP {code}: {}",
@@ -2448,10 +2488,13 @@ impl SseClient {
                     truncate_text(&detail, 800)
                 )))
             }
-            Err(error) => Err(RuntimeError::Mcp(format!(
+            Err(crate::http::SafeUreqError::Transport(error)) => Err(RuntimeError::Mcp(format!(
                 "{} transport error: {error}",
                 self.label
             ))),
+            Err(crate::http::SafeUreqError::MalformedResponse(reason)) => {
+                Err(RuntimeError::Mcp(format!("{}: {reason}", self.label)))
+            }
         }
     }
 
@@ -5353,5 +5396,153 @@ done
         assert_eq!(before_entries, after_entries);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn http_and_sse_transports_reject_malformed_colonless_headers_without_panicking() {
+        let _guard = mcp_test_lock();
+
+        // 1) Streamable HTTP (`HttpClient::post`) against colonless header.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                // `initialize` may iterate protocol versions; answer every connection.
+                let _ = listener.set_nonblocking(false);
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\n");
+                    let _ = stream.flush();
+                }
+            });
+            let config = McpServer {
+                name: "malformed-http".into(),
+                transport: Some(McpTransport::Http),
+                command: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+                url: Some(format!("http://{addr}/mcp")),
+                headers: BTreeMap::new(),
+                enabled: true,
+                startup_timeout_ms: Some(2_000),
+                call_timeout_ms: Some(2_000),
+                source: "test".into(),
+                sources: vec!["test".into()],
+                source_path: PathBuf::new(),
+            };
+            let err = match HttpClient::connect(&config) {
+                Ok(_) => panic!("HttpClient::connect must fail cleanly on colonless header"),
+                Err(err) => err,
+            };
+            // Drop any remaining server loop cleanly by connecting once if needed.
+            let _ = std::net::TcpStream::connect(addr);
+            let _ = std::net::TcpStream::connect(addr);
+            let _ = std::net::TcpStream::connect(addr);
+            let _ = server.join();
+            assert!(
+                err.to_string().contains("malformed HTTP response"),
+                "unexpected HttpClient error: {err}"
+            );
+        }
+
+        // 2) SSE initial GET (`SseClient::connect`) against colonless header.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type\r\n\r\n");
+                    let _ = stream.flush();
+                }
+            });
+            let config = McpServer {
+                name: "malformed-sse-get".into(),
+                transport: Some(McpTransport::Sse),
+                command: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+                url: Some(format!("http://{addr}/sse")),
+                headers: BTreeMap::new(),
+                enabled: true,
+                startup_timeout_ms: Some(2_000),
+                call_timeout_ms: Some(2_000),
+                source: "test".into(),
+                sources: vec!["test".into()],
+                source_path: PathBuf::new(),
+            };
+            let err = match SseClient::connect(&config) {
+                Ok(_) => panic!("SseClient::connect must fail cleanly on colonless GET header"),
+                Err(err) => err,
+            };
+            let _ = server.join();
+            assert!(
+                err.to_string().contains("malformed HTTP response"),
+                "unexpected SseClient GET error: {err}"
+            );
+        }
+
+        // 3) SSE message POST (`SseClient::post`) against colonless header.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let Ok((mut sse_stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sse_stream.read(&mut buf);
+                let _ = sse_stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\nevent: endpoint\ndata: /messages\n\n",
+                );
+                let _ = sse_stream.flush();
+                // Serve up to 4 initialize POSTs with malformed headers.
+                for _ in 0..4 {
+                    let Ok((mut post_stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut pbuf = [0u8; 4096];
+                    let _ = post_stream.read(&mut pbuf);
+                    let _ = post_stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\n");
+                    let _ = post_stream.flush();
+                }
+            });
+            let config = McpServer {
+                name: "malformed-sse-post".into(),
+                transport: Some(McpTransport::Sse),
+                command: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+                url: Some(format!("http://{addr}/sse")),
+                headers: BTreeMap::new(),
+                enabled: true,
+                startup_timeout_ms: Some(2_000),
+                call_timeout_ms: Some(2_000),
+                source: "test".into(),
+                sources: vec!["test".into()],
+                source_path: PathBuf::new(),
+            };
+            let err = match SseClient::connect(&config) {
+                Ok(_) => panic!("SseClient::post must fail cleanly on colonless POST header"),
+                Err(err) => err,
+            };
+            let _ = std::net::TcpStream::connect(addr);
+            let _ = std::net::TcpStream::connect(addr);
+            let _ = std::net::TcpStream::connect(addr);
+            let _ = server.join();
+            assert!(
+                err.to_string().contains("malformed HTTP response"),
+                "unexpected SseClient POST error: {err}"
+            );
+        }
     }
 }

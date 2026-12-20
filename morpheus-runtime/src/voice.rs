@@ -1522,20 +1522,44 @@ pub fn transcribe_wav_with_raw(
     let agent = crate::providers::shared_http_agent();
     let mut req = agent
         .post(&endpoint.url)
-        .timeout(Duration::from_secs(20))
-        .set(
+        .config()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .header(
             "Content-Type",
             &format!("multipart/form-data; boundary={boundary}"),
         );
     if let Some(ref key) = endpoint.api_key {
-        req = req.set("Authorization", &format!("Bearer {key}"));
+        req = req.header("Authorization", &format!("Bearer {key}"));
     }
 
-    let resp = req.send_bytes(&body).map_err(|e| {
-        let msg = scrub_secret(&e.to_string(), endpoint.api_key.as_deref());
-        RuntimeError::Adapter(format!("STT request ({}) failed: {msg}", endpoint.label))
-    })?;
-    let text = resp.into_string().map_err(|e| {
+    let resp = match crate::http::send_bytes_ureq(req, &body) {
+        Ok(resp) => resp,
+        Err(crate::http::SafeUreqError::Status(code, resp)) => {
+            let detail = crate::http::read_response_string(*resp).unwrap_or_default();
+            let detail = scrub_secret(&detail, endpoint.api_key.as_deref());
+            return Err(RuntimeError::Adapter(format!(
+                "STT request ({}) failed: HTTP {code}: {}",
+                endpoint.label,
+                detail.trim()
+            )));
+        }
+        Err(crate::http::SafeUreqError::Transport(e)) => {
+            let msg = scrub_secret(&e.to_string(), endpoint.api_key.as_deref());
+            return Err(RuntimeError::Adapter(format!(
+                "STT request ({}) failed: {msg}",
+                endpoint.label
+            )));
+        }
+        Err(crate::http::SafeUreqError::MalformedResponse(reason)) => {
+            let msg = scrub_secret(&reason, endpoint.api_key.as_deref());
+            return Err(RuntimeError::Adapter(format!(
+                "STT request ({}) failed: {msg}",
+                endpoint.label
+            )));
+        }
+    };
+    let text = crate::http::read_response_string(resp).map_err(|e| {
         let msg = scrub_secret(&e.to_string(), endpoint.api_key.as_deref());
         RuntimeError::Adapter(format!("read STT response: {msg}"))
     })?;
@@ -2215,5 +2239,53 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcribe_wav_rejects_malformed_colonless_headers_without_panicking() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let mut speech_pcm = Vec::with_capacity(4000);
+        for _ in 0..2000 {
+            speech_pcm.extend_from_slice(&1200i16.to_le_bytes());
+        }
+        let wav = pcm_s16le_to_wav(&speech_pcm, 16_000, 1);
+        assert!(wav_has_audible_signal(&wav));
+
+        for raw in [
+            b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\n{\"text\":\"hi\"}".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length\r\n\r\n".as_slice(),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = raw.to_vec();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(&payload);
+                    let _ = stream.flush();
+                }
+            });
+            let endpoint = SttEndpoint {
+                label: "test-stt".into(),
+                url: format!("http://{addr}/v1/audio/transcriptions"),
+                model: "whisper-1".into(),
+                api_key: Some("sk-secret-voice-token".into()),
+            };
+            let err = transcribe_wav_with_raw(&endpoint, &wav, &RepoLexicon::default())
+                .expect_err("colonless header must fail cleanly");
+            let _ = handle.join();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("malformed HTTP response"),
+                "unexpected STT error: {msg}"
+            );
+            assert!(
+                !msg.contains("sk-secret-voice-token"),
+                "STT error must scrub API key: {msg}"
+            );
+        }
     }
 }

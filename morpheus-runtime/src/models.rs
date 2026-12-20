@@ -1861,10 +1861,11 @@ fn morpheus_models_with_trust(
 }
 
 fn local_probe_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(LOCAL_TCP_PROBE_TIMEOUT)
-        .timeout(Duration::from_millis(300))
+    crate::http::hardened_agent_config()
+        .timeout_connect(Some(LOCAL_TCP_PROBE_TIMEOUT))
+        .timeout_global(Some(Duration::from_millis(300)))
         .build()
+        .into()
 }
 
 /// Probe a running Ollama server's `/api/tags` endpoint for installed local models.
@@ -1879,10 +1880,10 @@ fn probe_ollama_models_with_reachability(base_url: &str) -> (bool, Vec<Discovere
     }
     let root = base_url.trim_end_matches('/').trim_end_matches("/v1");
     let url = format!("{root}/api/tags");
-    let Ok(resp) = local_probe_agent().get(&url).call() else {
+    let Ok(resp) = crate::http::call_ureq(local_probe_agent().get(&url)) else {
         return (true, Vec::new());
     };
-    let Ok(body) = resp.into_string() else {
+    let Ok(body) = crate::http::read_response_string(resp) else {
         return (true, Vec::new());
     };
     let Ok(json) = serde_json::from_str::<Value>(&body) else {
@@ -1981,15 +1982,17 @@ fn probe_openai_local_models_with_reachability(
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let mut request = local_probe_agent().get(&url);
     if let Some(key) = api_key.as_deref() {
-        request = request.set("authorization", &format!("Bearer {key}"));
+        request = request.header("authorization", &format!("Bearer {key}"));
     }
-    let resp = match request.call() {
+    let resp = match crate::http::call_ureq(request) {
         Ok(resp) => resp,
-        Err(ureq::Error::Status(code, resp))
+        Err(crate::http::SafeUreqError::Status(code, resp))
             if provider.eq_ignore_ascii_case("unsloth") && matches!(code, 401 | 403) =>
         {
-            let content_type = resp.header("content-type").unwrap_or("").to_string();
-            let body = resp.into_string().unwrap_or_default();
+            let content_type = crate::http::response_header(&resp, "content-type")
+                .unwrap_or("")
+                .to_string();
+            let body = crate::http::read_response_string(*resp).unwrap_or_default();
             if looks_like_api_auth_error(&content_type, &body) {
                 let mut hint = make(
                     "unsloth-studio",
@@ -2009,7 +2012,7 @@ fn probe_openai_local_models_with_reachability(
         }
         Err(_) => return (true, Vec::new()),
     };
-    let Ok(body) = resp.into_string() else {
+    let Ok(body) = crate::http::read_response_string(resp) else {
         return (true, Vec::new());
     };
     let Ok(json) = serde_json::from_str::<Value>(&body) else {
@@ -3247,6 +3250,54 @@ tier = "lower"
             Some("lmstudio · local")
         );
         assert!(lm_models[0].available);
+    }
+
+    #[test]
+    fn local_probes_handle_malformed_colonless_headers_without_panicking() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn spawn_malformed(raw: &'static [u8]) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                // Accept probe #1 (TCP reachability check) + probe #2 (HTTP GET).
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 1024];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        if n > 0 {
+                            let _ = stream.write_all(raw);
+                            let _ = stream.flush();
+                            break;
+                        }
+                    }
+                }
+            });
+            (format!("http://{addr}/v1"), handle)
+        }
+
+        for raw in [
+            b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\n{}".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length\r\n\r\n".as_slice(),
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Type\r\n\r\nunauthorized".as_slice(),
+        ] {
+            let (ollama_url, h1) = spawn_malformed(raw);
+            let (reachable, models) = probe_ollama_models_with_reachability(&ollama_url);
+            let _ = h1.join();
+            assert!(reachable);
+            assert!(models.is_empty());
+
+            let (openai_url, h2) = spawn_malformed(raw);
+            let (reachable, models) =
+                probe_openai_local_models_with_reachability("unsloth", &openai_url, None);
+            let _ = h2.join();
+            assert!(reachable);
+            assert!(models.is_empty());
+        }
     }
 
     #[test]

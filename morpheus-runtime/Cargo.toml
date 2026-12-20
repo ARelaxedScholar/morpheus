@@ -19,5 +19,5 @@ toml = "1"
 libc = "0.2"
 sha2 = "0.10"
 rusqlite = { version = "0.43", features = ["bundled"] }
-ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+ureq = { version = "3.6", default-features = false, features = ["json", "rustls"] }
 thiserror = "2"

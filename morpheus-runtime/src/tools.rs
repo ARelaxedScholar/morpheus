@@ -3198,17 +3198,20 @@ fn run_webfetch(input: &Value, policy: SsrfPolicy) -> Result<(String, bool)> {
         }
         let request = agent
             .get(&parsed.url)
-            .timeout(remaining)
-            .set("User-Agent", "morpheus/0.1 (+webfetch)")
-            .set(
+            .config()
+            .timeout_global(Some(remaining))
+            .build()
+            .header("User-Agent", "morpheus/0.1 (+webfetch)")
+            .header(
                 "Accept",
                 "text/html, text/plain, application/json;q=0.9, */*;q=0.1",
             );
-        match request.call() {
+        match crate::http::call_ureq(request) {
             Ok(response) => {
-                let status = response.status();
+                let status = response.status().as_u16();
                 if (300..400).contains(&status) {
-                    let location = response.header("location").map(str::to_string);
+                    let location =
+                        crate::http::response_header(&response, "location").map(str::to_string);
                     let Some(location) = location else {
                         // A 3xx with no Location is not a followable redirect;
                         // report it like any other non-2xx response.
@@ -3223,16 +3226,21 @@ fn run_webfetch(input: &Value, policy: SsrfPolicy) -> Result<(String, bool)> {
                 }
                 return read_webfetch_response(&parsed.url, status, response);
             }
-            Err(ureq::Error::Status(status, response)) => {
-                return read_webfetch_error(&parsed.url, status, response);
+            Err(crate::http::SafeUreqError::Status(status, response)) => {
+                return read_webfetch_error(&parsed.url, status, *response);
             }
-            Err(ureq::Error::Transport(transport)) => {
+            Err(crate::http::SafeUreqError::Transport(transport)) => {
                 let code = if is_webfetch_timeout(&transport) {
                     "timeout".to_string()
                 } else {
-                    format!("network:{}", transport.kind())
+                    format!("network:{}", webfetch_error_kind(&transport))
                 };
                 return Err(RuntimeError::Tool(code));
+            }
+            Err(crate::http::SafeUreqError::MalformedResponse(reason)) => {
+                return Err(RuntimeError::Tool(format!(
+                    "network:malformed_response: {reason}"
+                )));
             }
         }
     }
@@ -3257,11 +3265,12 @@ fn webfetch_agent() -> ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT
         .get_or_init(|| {
-            ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout_connect(Duration::from_secs(10))
+            crate::http::hardened_agent_config()
+                .max_redirects(0)
+                .timeout_connect(Some(Duration::from_secs(10)))
                 .max_idle_connections(4)
                 .build()
+                .into()
         })
         .clone()
 }
@@ -3461,37 +3470,58 @@ fn resolve_redirect(
     Err("bad_redirect")
 }
 
-fn is_webfetch_timeout(transport: &ureq::Transport) -> bool {
-    if let Some(source) = std::error::Error::source(transport) {
-        if let Some(io) = source.downcast_ref::<std::io::Error>() {
-            return matches!(
-                io.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            );
-        }
+fn is_webfetch_timeout(transport: &ureq::Error) -> bool {
+    match transport {
+        ureq::Error::Timeout(_) => true,
+        ureq::Error::Io(io) => matches!(
+            io.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ),
+        _ => false,
     }
-    transport
-        .message()
-        .map(|message| message.contains("timed out") || message.contains("timeout"))
-        .unwrap_or(false)
+}
+
+fn webfetch_error_kind(transport: &ureq::Error) -> &'static str {
+    match transport {
+        ureq::Error::HostNotFound => "Dns",
+        ureq::Error::ConnectionFailed => "ConnectionFailed",
+        ureq::Error::Io(_) => "Io",
+        ureq::Error::Timeout(_) => "Timeout",
+        ureq::Error::Protocol(_) | ureq::Error::LargeResponseHeader(_, _) => "Protocol",
+        ureq::Error::BadUri(_) => "InvalidUrl",
+        ureq::Error::TooManyRedirects => "TooManyRedirects",
+        ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => "ProxyFailed",
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::TlsRequired => "Tls",
+        _ => "Transport",
+    }
 }
 
 fn read_webfetch_response(
     url: &str,
     status: u16,
-    response: ureq::Response,
+    response: crate::http::HttpResponse,
 ) -> Result<(String, bool)> {
     if !(200..300).contains(&status) {
         return read_webfetch_error(url, status, response);
     }
-    let content_type = response
-        .header("content-type")
+    let content_type = crate::http::response_header(&response, "content-type")
         .map(str::trim)
         .unwrap_or("")
         .to_string();
     let lower_type = content_type.to_ascii_lowercase();
-    let bytes = read_webfetch_body(response)
-        .map_err(|err| RuntimeError::Tool(format!("network:{:?}", err.kind())))?;
+    let bytes = read_webfetch_body(response).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::TimedOut
+            || err.kind() == std::io::ErrorKind::WouldBlock
+            || err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+                .is_some_and(is_webfetch_timeout)
+        {
+            RuntimeError::Tool("timeout".into())
+        } else {
+            RuntimeError::Tool(format!("network:{:?}", err.kind()))
+        }
+    })?;
     // Convert first, then cap the final text: lossy UTF-8 can expand invalid
     // bytes to 3-byte replacement characters, so the raw byte length alone is
     // not enough to guarantee the body cap.
@@ -3524,7 +3554,11 @@ fn read_webfetch_response(
     Ok((output, false))
 }
 
-fn read_webfetch_error(url: &str, status: u16, response: ureq::Response) -> Result<(String, bool)> {
+fn read_webfetch_error(
+    url: &str,
+    status: u16,
+    response: crate::http::HttpResponse,
+) -> Result<(String, bool)> {
     let bytes = read_webfetch_body(response).unwrap_or_default();
     let preview = truncate_char_boundary(&String::from_utf8_lossy(&bytes), 2048);
     Ok((
@@ -3535,8 +3569,8 @@ fn read_webfetch_error(url: &str, status: u16, response: ureq::Response) -> Resu
 
 /// Read at most `MAX_WEBFETCH_BYTES + 1` bytes so overflow is detectable
 /// without ever buffering more than one byte past the hard cap.
-fn read_webfetch_body(response: ureq::Response) -> std::io::Result<Vec<u8>> {
-    let mut reader = response.into_reader();
+fn read_webfetch_body(response: crate::http::HttpResponse) -> std::io::Result<Vec<u8>> {
+    let mut reader = response.into_body().into_reader();
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -5022,6 +5056,23 @@ mod tests {
         assert!(content.contains("http_status:304"), "{content}");
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn webfetch_rejects_malformed_colonless_headers_without_panicking() {
+        for raw in [
+            b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\nok".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length\r\n\r\n".to_vec(),
+        ] {
+            let (addr, handle) = spawn_webfetch_raw_server(raw);
+            let err = webfetch_for_test(&json!({"url": format!("http://{addr}/bad")}), true)
+                .expect_err("colonless header must fail cleanly");
+            handle.join().unwrap();
+            assert!(
+                err.to_string().contains("malformed HTTP response"),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     #[test]

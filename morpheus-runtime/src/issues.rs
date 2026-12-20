@@ -373,11 +373,12 @@ pub struct GitHubClient {
 
 impl GitHubClient {
     pub fn new(target: IssueTarget, token: Option<String>) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(20))
-            .timeout_write(Duration::from_secs(20))
-            .build();
+        let agent: ureq::Agent = crate::http::hardened_agent_config()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_read(Some(Duration::from_secs(20)))
+            .timeout_per_write(Some(Duration::from_secs(20)))
+            .build()
+            .into();
         Self {
             target,
             token,
@@ -509,31 +510,41 @@ impl GitHubClient {
             return Err(IssueError::RepoInvalid(self.target.repo.clone()));
         }
         let endpoint = format!("{}{}", self.target.api_base.trim_end_matches('/'), path);
-        let request = self
-            .agent
-            .request(method, &endpoint)
-            .set("accept", "application/vnd.github+json")
-            .set("x-github-api-version", "2022-11-28")
-            .set(
-                "user-agent",
-                &format!("morpheus/{}", env!("CARGO_PKG_VERSION")),
-            );
-        let request = match self.token.as_deref() {
-            Some(token) => request.set("authorization", &format!("Bearer {token}")),
-            None => request,
-        };
+        let user_agent = format!("morpheus/{}", env!("CARGO_PKG_VERSION"));
+        let auth_header = self.token.as_deref().map(|token| format!("Bearer {token}"));
         let outcome = match (method, body) {
-            ("POST", Some(body)) => request.send_json(body),
-            _ => request.call(),
+            ("POST", Some(body)) => {
+                let mut request = self
+                    .agent
+                    .post(&endpoint)
+                    .header("accept", "application/vnd.github+json")
+                    .header("x-github-api-version", "2022-11-28")
+                    .header("user-agent", &user_agent);
+                if let Some(auth) = auth_header.as_deref() {
+                    request = request.header("authorization", auth);
+                }
+                crate::http::send_json_ureq(request, &body)
+            }
+            _ => {
+                let mut request = self
+                    .agent
+                    .get(&endpoint)
+                    .header("accept", "application/vnd.github+json")
+                    .header("x-github-api-version", "2022-11-28")
+                    .header("user-agent", &user_agent);
+                if let Some(auth) = auth_header.as_deref() {
+                    request = request.header("authorization", auth);
+                }
+                crate::http::call_ureq(request)
+            }
         };
         match outcome {
             Ok(response) => decode_json(response, "response"),
-            Err(ureq::Error::Status(status, response)) => {
-                let reset = response
-                    .header("x-ratelimit-reset")
+            Err(crate::http::SafeUreqError::Status(status, response)) => {
+                let reset = crate::http::response_header(&response, "x-ratelimit-reset")
                     .and_then(|value| value.parse::<u64>().ok());
-                let text =
-                    read_limited(response.into_reader(), MAX_RESPONSE_BYTES).unwrap_or_default();
+                let text = read_limited(response.into_body().into_reader(), MAX_RESPONSE_BYTES)
+                    .unwrap_or_default();
                 let message = serde_json::from_str::<Value>(&text)
                     .ok()
                     .and_then(|value| {
@@ -552,8 +563,11 @@ impl GitHubClient {
                     _ => Err(IssueError::Http { status, message }),
                 }
             }
-            Err(ureq::Error::Transport(transport)) => {
+            Err(crate::http::SafeUreqError::Transport(transport)) => {
                 Err(IssueError::Network(transport.to_string()))
+            }
+            Err(crate::http::SafeUreqError::MalformedResponse(reason)) => {
+                Err(IssueError::InvalidResponse(reason))
             }
         }
     }
@@ -573,8 +587,8 @@ fn remote_url(value: Option<&Value>, fallback: impl FnOnce() -> String) -> Strin
     fallback()
 }
 
-fn decode_json(response: ureq::Response, label: &str) -> Result<Value, IssueError> {
-    let text = read_limited(response.into_reader(), MAX_RESPONSE_BYTES)
+fn decode_json(response: crate::http::HttpResponse, label: &str) -> Result<Value, IssueError> {
+    let text = read_limited(response.into_body().into_reader(), MAX_RESPONSE_BYTES)
         .map_err(|error| IssueError::Network(format!("read {label}: {error}")))?;
     serde_json::from_str::<Value>(&text)
         .map_err(|error| IssueError::InvalidResponse(format!("decode {label}: {error}")))
@@ -713,5 +727,68 @@ mod tests {
             target.issue_url(7),
             "https://github.com/acme/widgets/issues/7"
         );
+    }
+
+    #[test]
+    fn github_client_rejects_malformed_colonless_headers_without_panicking() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn spawn_malformed(raw: &'static [u8]) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(raw);
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        for raw in [
+            b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\n[]".as_slice(),
+            b"HTTP/1.1 429 Too Many Requests\r\nX-RateLimit-Reset\r\n\r\n{}".as_slice(),
+        ] {
+            let (api_base, h1) = spawn_malformed(raw);
+            let client = GitHubClient::new(
+                IssueTarget {
+                    repo: "acme/widgets".into(),
+                    visibility: RepoVisibility::Public,
+                    api_base,
+                    web_base: "https://github.com".into(),
+                },
+                Some("ghp_test".into()),
+            );
+            let err = client
+                .list_issues()
+                .expect_err("GET list_issues must fail cleanly on colonless header");
+            let _ = h1.join();
+            assert!(
+                matches!(err, IssueError::InvalidResponse(ref msg) if msg.contains("malformed HTTP response")),
+                "unexpected list_issues error: {err:?}"
+            );
+
+            let (api_base, h2) = spawn_malformed(raw);
+            let client = GitHubClient::new(
+                IssueTarget {
+                    repo: "acme/widgets".into(),
+                    visibility: RepoVisibility::Public,
+                    api_base,
+                    web_base: "https://github.com".into(),
+                },
+                Some("ghp_test".into()),
+            );
+            let err = client
+                .submit("bug title", "bug body")
+                .expect_err("POST submit must fail cleanly on colonless header");
+            let _ = h2.join();
+            assert!(
+                matches!(err, IssueError::InvalidResponse(ref msg) if msg.contains("malformed HTTP response")),
+                "unexpected submit error: {err:?}"
+            );
+        }
     }
 }
