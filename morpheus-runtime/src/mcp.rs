@@ -412,6 +412,41 @@ impl McpRegistry {
         registry
     }
 
+    /// Discover servers without writing any cache files or directories to disk.
+    ///
+    /// Reads an existing valid disk snapshot when present (so warm callers stay
+    /// fast) and otherwise falls back to [`Self::discover_uncached`] without
+    /// persisting anything. Intended for strictly read-only inspection paths
+    /// such as `morpheus absorb`, `morpheus bench`, `morpheus doctor`, and
+    /// welcome-screen startup receipts.
+    pub fn discover_readonly(
+        workspace: Option<&Path>,
+        home: Option<&Path>,
+        workspace_trusted: bool,
+    ) -> Self {
+        Self::discover_readonly_with_cache_dir(
+            workspace,
+            home,
+            workspace_trusted,
+            registry_cache_dir().as_deref(),
+        )
+    }
+
+    fn discover_readonly_with_cache_dir(
+        workspace: Option<&Path>,
+        home: Option<&Path>,
+        workspace_trusted: bool,
+        cache_dir: Option<&Path>,
+    ) -> Self {
+        if let Some(dir) = cache_dir {
+            let fingerprint = registry_fingerprint(workspace, home, workspace_trusted);
+            if let Some(registry) = read_cached_registry(dir, &fingerprint) {
+                return registry;
+            }
+        }
+        Self::discover_uncached(workspace, home, workspace_trusted)
+    }
+
     fn discover_uncached(
         workspace: Option<&Path>,
         home: Option<&Path>,
@@ -5207,5 +5242,116 @@ done
         }
         assert!(dead, "MCP stdio background child (pid {bg_pid}) leaked as orphan");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_readonly_reads_cache_if_present_and_never_writes_to_disk() {
+        let root = temp_dir("mcp-discover-readonly");
+        let home = root.join("home");
+        let ws = root.join("ws");
+        let cache_dir = root.join("nonexistent-cache/mcp-registry");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let global_cfg = home.join(".claude.json");
+        std::fs::write(
+            &global_cfg,
+            r#"{"mcpServers":{"global-srv":{"command":"echo","args":["g"]}}}"#,
+        )
+        .unwrap();
+        let ws_cfg = ws.join(".mcp.json");
+        std::fs::write(
+            &ws_cfg,
+            r#"{"mcpServers":{"ws-srv":{"command":"echo","args":["w"]}}}"#,
+        )
+        .unwrap();
+
+        // Untrusted workspace on a cold cache: discovers global server only and
+        // creates zero files or directories in `cache_dir`.
+        let untrusted = McpRegistry::discover_readonly_with_cache_dir(
+            Some(&ws),
+            Some(&home),
+            false,
+            Some(&cache_dir),
+        );
+        assert_eq!(untrusted.len(), 1);
+        assert!(untrusted.get("global-srv").is_some());
+        assert!(untrusted.get("ws-srv").is_none());
+        assert!(
+            !cache_dir.exists(),
+            "discover_readonly must never create cache directories"
+        );
+        assert!(
+            !root.join("nonexistent-cache").exists(),
+            "discover_readonly must never create parent cache directories"
+        );
+
+        // Trusted workspace on a cold cache: discovers both global and workspace
+        // servers, still creating zero files or directories in `cache_dir`.
+        let trusted = McpRegistry::discover_readonly_with_cache_dir(
+            Some(&ws),
+            Some(&home),
+            true,
+            Some(&cache_dir),
+        );
+        assert_eq!(trusted.len(), 2);
+        assert!(trusted.get("global-srv").is_some());
+        assert!(trusted.get("ws-srv").is_some());
+        assert!(!cache_dir.exists());
+
+        // Public entrypoint respects workspace trust isolation as well.
+        assert_eq!(
+            McpRegistry::discover_readonly(Some(&ws), Some(&home), false).len(),
+            1
+        );
+        assert_eq!(
+            McpRegistry::discover_readonly(Some(&ws), Some(&home), true).len(),
+            2
+        );
+
+        // Warm cache hit: returns cached registry without adding or modifying files.
+        let fp = registry_fingerprint(Some(&ws), Some(&home), false);
+        let seeded = McpRegistry::from_servers(vec![McpServer {
+            name: "cached-sentinel".into(),
+            transport: None,
+            command: Some("echo".into()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
+            enabled: true,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+            source: "test".into(),
+            sources: Vec::new(),
+            source_path: global_cfg.clone(),
+        }]);
+        write_cached_registry(&cache_dir, &fp, &seeded);
+        let before_entries: Vec<PathBuf> = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+
+        let hit = McpRegistry::discover_readonly_with_cache_dir(
+            Some(&ws),
+            Some(&home),
+            false,
+            Some(&cache_dir),
+        );
+        assert_eq!(hit.len(), 1);
+        assert!(
+            hit.get("cached-sentinel").is_some(),
+            "discover_readonly should read a valid pre-existing cache snapshot"
+        );
+        let after_entries: Vec<PathBuf> = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(before_entries, after_entries);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -432,7 +432,7 @@ fn collect(app: &App, deep: bool, auth: bool) -> Result<Report, CliError> {
     }
 
     let t = Instant::now();
-    let registry = morpheus_runtime::McpRegistry::discover(
+    let registry = morpheus_runtime::McpRegistry::discover_readonly(
         Some(&app.dir),
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
         trusted,

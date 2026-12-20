@@ -9674,3 +9674,227 @@ fn sandbox_and_parallel_writers_cli_flags_parse_and_wire() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn snapshot_tree(root: &Path) -> Vec<(PathBuf, bool, u64)> {
+    fn walk(base: &Path, current: &Path, out: &mut Vec<(PathBuf, bool, u64)>) {
+        let Ok(entries) = std::fs::read_dir(current) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
+            let meta = std::fs::symlink_metadata(&path).expect("metadata");
+            let is_dir = meta.is_dir();
+            let len = if is_dir { 0 } else { meta.len() };
+            out.push((rel, is_dir, len));
+            if is_dir {
+                walk(base, &path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn absorb_and_bench_are_strictly_readonly_and_respect_workspace_trust() {
+    let root = temp_dir("absorb-bench-readonly");
+    let ws = root.join("ws");
+    let home = root.join("home");
+    let xdg_cache = root.join("xdg-cache");
+    let xdg_config = root.join("xdg-config");
+    let xdg_data = root.join("xdg-data");
+    let xdg_state = root.join("xdg-state");
+    for d in [&ws, &home, &xdg_cache, &xdg_config, &xdg_data, &xdg_state] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // Plant workspace-scoped MCP config and instruction rule; since `ws` is
+    // untrusted, neither may be loaded or modified.
+    std::fs::write(
+        ws.join(".mcp.json"),
+        r#"{"mcpServers":{"untrusted-ws-srv":{"command":"echo","args":["hi"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(ws.join("AGENTS.md"), "Workspace rule for untrusted test.\n").unwrap();
+
+    let ws_before = snapshot_tree(&ws);
+    assert_eq!(ws_before.len(), 2);
+
+    let isolated_cmd = |include_xdg_cache: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_morpheus"));
+        cmd.arg("--dir")
+            .arg(&ws)
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env_remove("MORPHEUS_PROFILE")
+            .env_remove("MORPHEUS_MCP_REGISTRY_CACHE_DIR")
+            .env_remove("MORPHEUS_MCP_CACHE_DIR")
+            .env_remove("CODEX_HOME");
+        if include_xdg_cache {
+            cmd.env("XDG_CACHE_HOME", &xdg_cache);
+        } else {
+            cmd.env_remove("XDG_CACHE_HOME");
+        }
+        cmd
+    };
+
+    let assert_all_clean = |label: &str| {
+        assert!(
+            snapshot_tree(&home).is_empty(),
+            "{label} wrote into HOME: {:?}",
+            snapshot_tree(&home)
+        );
+        assert!(
+            snapshot_tree(&xdg_cache).is_empty(),
+            "{label} wrote into XDG_CACHE_HOME: {:?}",
+            snapshot_tree(&xdg_cache)
+        );
+        assert!(
+            snapshot_tree(&xdg_config).is_empty(),
+            "{label} wrote into XDG_CONFIG_HOME: {:?}",
+            snapshot_tree(&xdg_config)
+        );
+        assert!(
+            snapshot_tree(&xdg_data).is_empty(),
+            "{label} wrote into XDG_DATA_HOME: {:?}",
+            snapshot_tree(&xdg_data)
+        );
+        assert!(
+            snapshot_tree(&xdg_state).is_empty(),
+            "{label} wrote into XDG_STATE_HOME: {:?}",
+            snapshot_tree(&xdg_state)
+        );
+        assert_eq!(
+            snapshot_tree(&ws),
+            ws_before,
+            "{label} modified workspace directory"
+        );
+    };
+
+    // 1. Live `morpheus --dir <ws> --json absorb` with XDG_CACHE_HOME set.
+    let absorb_out = isolated_cmd(true)
+        .args(["--json", "absorb"])
+        .output()
+        .expect("spawn morpheus absorb");
+    assert!(
+        absorb_out.status.success(),
+        "absorb failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&absorb_out),
+        String::from_utf8_lossy(&absorb_out.stderr)
+    );
+    let absorb_val = json_of(&absorb_out);
+    assert_eq!(absorb_val["status"], "ok", "{absorb_val:#}");
+    assert_eq!(absorb_val["read_only"], true, "{absorb_val:#}");
+    assert_eq!(absorb_val["configs_modified"], 0, "{absorb_val:#}");
+    assert_eq!(absorb_val["workspace_trusted"], false, "{absorb_val:#}");
+    assert_eq!(absorb_val["mcp"]["servers_total"], 0, "{absorb_val:#}");
+    assert_eq!(absorb_val["rules"]["workspace_count"], 0, "{absorb_val:#}");
+    assert_eq!(
+        absorb_val["rules"]["workspace_gated_count"], 1,
+        "{absorb_val:#}"
+    );
+    assert_all_clean("absorb (with XDG_CACHE_HOME)");
+
+    // 2. Live `morpheus --dir <ws> --json absorb` with XDG_CACHE_HOME unset
+    //    (exercises the `$HOME/.cache/morpheus/mcp-registry` fallback).
+    let absorb_home_fallback = isolated_cmd(false)
+        .args(["--json", "absorb"])
+        .output()
+        .expect("spawn morpheus absorb (HOME fallback)");
+    assert!(absorb_home_fallback.status.success());
+    let fallback_val = json_of(&absorb_home_fallback);
+    assert_eq!(fallback_val["status"], "ok", "{fallback_val:#}");
+    assert_all_clean("absorb (HOME/.cache fallback)");
+
+    // 3. Live `morpheus --dir <ws> --json bench --runs 1` (including any
+    //    external CLIs installed on PATH).
+    let bench_out = isolated_cmd(true)
+        .args(["--json", "bench", "--runs", "1"])
+        .output()
+        .expect("spawn morpheus bench");
+    assert!(
+        bench_out.status.success(),
+        "bench failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&bench_out),
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
+    let bench_val = json_of(&bench_out);
+    assert_eq!(bench_val["runs"], 1, "{bench_val:#}");
+    assert_eq!(bench_val["morpheus"]["name"], "morpheus", "{bench_val:#}");
+    assert!(
+        bench_val["morpheus"]["timing"]["median_ms"].is_number(),
+        "{bench_val:#}"
+    );
+    assert_eq!(bench_val["absorption"]["mcp_servers"], 0, "{bench_val:#}");
+    assert_eq!(bench_val["absorption"]["rules_active"], 0, "{bench_val:#}");
+    assert!(
+        bench_val["mcp_schema"]["saved_pct"].is_number(),
+        "{bench_val:#}"
+    );
+    assert!(
+        bench_val["handoff"]["iterations"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "{bench_val:#}"
+    );
+    assert_all_clean("bench --runs 1");
+
+    // 4. Live `morpheus --dir <ws> --json bench --runs 1` with XDG_CACHE_HOME
+    //    unset (exercises the `$HOME/.cache` fallback).
+    let bench_home_fallback = isolated_cmd(false)
+        .args(["--json", "bench", "--runs", "1"])
+        .output()
+        .expect("spawn morpheus bench (HOME fallback)");
+    assert!(bench_home_fallback.status.success());
+    let bench_fallback_val = json_of(&bench_home_fallback);
+    assert_eq!(bench_fallback_val["runs"], 1, "{bench_fallback_val:#}");
+    assert_all_clean("bench --runs 1 (HOME/.cache fallback)");
+
+    // 5. After trusting `ws`, `absorb --json` sees the workspace MCP server and
+    //    workspace rule, while STILL making zero filesystem writes.
+    let trust_out = isolated_cmd(true)
+        .arg("trust")
+        .output()
+        .expect("spawn morpheus trust");
+    assert!(
+        trust_out.status.success(),
+        "trust failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&trust_out),
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+    let home_after_trust = snapshot_tree(&home);
+    let cache_after_trust = snapshot_tree(&xdg_cache);
+    let config_after_trust = snapshot_tree(&xdg_config);
+    let data_after_trust = snapshot_tree(&xdg_data);
+    let state_after_trust = snapshot_tree(&xdg_state);
+
+    let trusted_absorb = isolated_cmd(true)
+        .args(["--json", "absorb"])
+        .output()
+        .expect("spawn morpheus absorb (trusted)");
+    assert!(trusted_absorb.status.success());
+    let trusted_val = json_of(&trusted_absorb);
+    assert_eq!(trusted_val["status"], "ok", "{trusted_val:#}");
+    assert_eq!(trusted_val["workspace_trusted"], true, "{trusted_val:#}");
+    assert_eq!(trusted_val["mcp"]["servers_total"], 1, "{trusted_val:#}");
+    assert_eq!(trusted_val["rules"]["workspace_count"], 1, "{trusted_val:#}");
+    assert_eq!(
+        trusted_val["rules"]["workspace_gated_count"], 0,
+        "{trusted_val:#}"
+    );
+    assert_eq!(snapshot_tree(&home), home_after_trust);
+    assert_eq!(snapshot_tree(&xdg_cache), cache_after_trust);
+    assert_eq!(snapshot_tree(&xdg_config), config_after_trust);
+    assert_eq!(snapshot_tree(&xdg_data), data_after_trust);
+    assert_eq!(snapshot_tree(&xdg_state), state_after_trust);
+    assert_eq!(snapshot_tree(&ws), ws_before);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

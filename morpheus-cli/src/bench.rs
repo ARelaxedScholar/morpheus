@@ -553,7 +553,7 @@ fn collect_mcp_inventory(
     home: Option<&Path>,
     trusted: bool,
 ) -> (McpInventory, CachedServerTools, Vec<String>) {
-    let registry = McpRegistry::discover(Some(dir), home, trusted);
+    let registry = McpRegistry::discover_readonly(Some(dir), home, trusted);
     let cache_dir = mcp_tools_cache_dir();
 
     let mut sources: BTreeMap<String, usize> = BTreeMap::new();
@@ -1213,9 +1213,19 @@ fn benchmark_cli(
     let mut version: Option<String> = None;
     let mut timed_out = false;
 
+    // Isolate external CLI `--version` probes from the caller's HOME/XDG/workspace
+    // directories because some third-party CLIs (e.g., `opencode --version`)
+    // eagerly create cache/state/config/log directories on startup.
+    let probe_env = (!builtin).then(|| TempProbeEnv::create(name));
+
     for idx in 0..runs {
         let capture_output = idx == 0;
-        match run_version_timed(path, EXTERNAL_CLI_TIMEOUT, capture_output) {
+        match run_version_timed(
+            path,
+            EXTERNAL_CLI_TIMEOUT,
+            capture_output,
+            probe_env.as_ref(),
+        ) {
             VersionRun::Completed {
                 duration_ms,
                 version_line,
@@ -1307,12 +1317,60 @@ enum VersionRun {
     Failed,
 }
 
+struct TempProbeEnv {
+    root: PathBuf,
+}
+
+impl TempProbeEnv {
+    fn create(name: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let safe_name = crate::sanitize_segment(name, "cli");
+        let root = std::env::temp_dir().join(format!(
+            "morpheus-bench-probe-{safe_name}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        Self { root }
+    }
+
+    fn apply(&self, cmd: &mut Command) {
+        if self.root.is_dir() {
+            cmd.current_dir(&self.root);
+        }
+        cmd.env("HOME", &self.root)
+            .env("USERPROFILE", &self.root)
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("CODEX_HOME", self.root.join("codex"))
+            .env("CLAUDE_CONFIG_DIR", self.root.join("claude"))
+            .env("PI_CODING_AGENT_DIR", self.root.join("pi"));
+    }
+}
+
+impl Drop for TempProbeEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 /// Time `<program> --version` with blocking `wait()` (zero polling jitter!)
 /// guarded by a watchdog thread enforcing `timeout`.
-fn run_version_timed(program: &Path, timeout: Duration, capture_output: bool) -> VersionRun {
+fn run_version_timed(
+    program: &Path,
+    timeout: Duration,
+    capture_output: bool,
+    probe_env: Option<&TempProbeEnv>,
+) -> VersionRun {
     let started = Instant::now();
     let mut cmd = Command::new(program);
     cmd.arg("--version").stdin(Stdio::null());
+    if let Some(env) = probe_env {
+        env.apply(&mut cmd);
+    }
     if capture_output {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     } else {

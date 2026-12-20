@@ -5244,8 +5244,11 @@ impl TuiState {
         let custom_commands = discover_custom_commands(&app.dir);
         let cached_skills = engine.skills();
         let workspace_trusted = morpheus_runtime::is_workspace_trusted(&app.dir);
-        let startup_mcp_registry =
-            McpRegistry::discover(Some(&app.dir), discovery_home.as_deref(), workspace_trusted);
+        let startup_mcp_registry = McpRegistry::discover_readonly(
+            Some(&app.dir),
+            discovery_home.as_deref(),
+            workspace_trusted,
+        );
         let cached_mcp_servers: Vec<String> = startup_mcp_registry
             .servers()
             .iter()
@@ -5774,7 +5777,7 @@ impl TuiState {
         let trusted = morpheus_runtime::is_workspace_trusted(&self.dir);
         let instructions =
             morpheus_runtime::discover_all_instructions(Some(&self.dir), home.as_deref(), trusted);
-        let mcp = McpRegistry::discover(Some(&self.dir), home.as_deref(), trusted);
+        let mcp = McpRegistry::discover_readonly(Some(&self.dir), home.as_deref(), trusted);
         let profile = self
             .cached_profiles
             .iter()
