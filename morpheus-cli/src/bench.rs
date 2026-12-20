@@ -275,7 +275,7 @@ pub fn cmd_absorb(app: &App) -> Result<i32, CliError> {
 pub fn cmd_bench(app: &App, args: BenchArgs) -> Result<i32, CliError> {
     let runs = args.runs.clamp(1, 50);
     let host = crate::sanitize_segment(&crate::host_name(), "local");
-    let report = run_benchmark(&app.dir, &host, runs);
+    let report = run_benchmark(&app.dir, &host, runs)?;
 
     if app.json {
         let value = serde_json::to_value(&report)?;
@@ -1131,7 +1131,7 @@ fn format_source_breakdown(sources: &BTreeMap<String, usize>, max_items: usize) 
 // Reproducible Harness Overhead Scoreboard (`morpheus bench`)
 // ---------------------------------------------------------------------------
 
-fn run_benchmark(dir: &Path, host: &str, runs: usize) -> BenchReport {
+fn run_benchmark(dir: &Path, host: &str, runs: usize) -> Result<BenchReport, CliError> {
     // 1. Current morpheus binary size & cold-start `--version` timing.
     let self_path = resolve_self_executable()
         .map(|s| s.program)
@@ -1147,7 +1147,7 @@ fn run_benchmark(dir: &Path, host: &str, runs: usize) -> BenchReport {
     let mcp_schema = benchmark_mcp_schema_overhead(&absorb);
 
     // 4. Real HandoffPacket serialize + verify latency.
-    let handoff = benchmark_handoff_packet();
+    let handoff = benchmark_handoff_packet()?;
 
     // 5. Cold-start `--version` comparison against installed external CLIs.
     let mut comparisons = Vec::with_capacity(BENCH_EXTERNAL_CLIS.len());
@@ -1172,7 +1172,7 @@ fn run_benchmark(dir: &Path, host: &str, runs: usize) -> BenchReport {
         }
     }
 
-    BenchReport {
+    Ok(BenchReport {
         morpheus_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -1194,7 +1194,7 @@ fn run_benchmark(dir: &Path, host: &str, runs: usize) -> BenchReport {
         mcp_schema,
         handoff,
         comparisons,
-    }
+    })
 }
 
 fn benchmark_cli(
@@ -1659,7 +1659,7 @@ fn reference_mcp_fixture() -> Vec<(String, Vec<McpToolInfo>)> {
         .collect()
 }
 
-fn benchmark_handoff_packet() -> HandoffBench {
+fn benchmark_handoff_packet() -> Result<HandoffBench, CliError> {
     let intent = "Refactor the authentication middleware to enforce strict token expiry checks, \
                   preserve backwards compatibility for existing session cookies, and keep all \
                   workspace tests and clippy checks green without adding external dependencies.";
@@ -1702,9 +1702,9 @@ fn benchmark_handoff_packet() -> HandoffBench {
         )
         .with_conversation(messages.clone());
         packet.set_packet_receipt("sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
-        let serialized = packet.to_json().unwrap_or_default();
-        let parsed = HandoffPacket::from_json(&serialized).expect("round-trip handoff packet");
-        parsed.verify().expect("verify handoff packet");
+        let serialized = packet.to_json()?;
+        let parsed = HandoffPacket::from_json(&serialized)?;
+        parsed.verify()?;
         let rendered = parsed.render_prompt_block(None);
         let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
         packet_bytes = std::hint::black_box(serialized.len());
@@ -1724,7 +1724,7 @@ fn benchmark_handoff_packet() -> HandoffBench {
         .min(n - 1);
     let p95_us = samples_us[p95_idx];
 
-    HandoffBench {
+    Ok(HandoffBench {
         iterations: HANDOFF_BENCH_ITERATIONS,
         messages: messages.len(),
         handles: handles.len(),
@@ -1734,7 +1734,7 @@ fn benchmark_handoff_packet() -> HandoffBench {
         p95_us: round2(p95_us),
         median_ms: round3(median_us / 1000.0),
         p95_ms: round3(p95_us / 1000.0),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2235,8 +2235,8 @@ mod tests {
     }
 
     #[test]
-    fn handoff_benchmark_round_trips_and_verifies() {
-        let h = benchmark_handoff_packet();
+    fn handoff_benchmark_round_trips_and_verifies() -> Result<(), CliError> {
+        let h = benchmark_handoff_packet()?;
         assert_eq!(h.iterations, HANDOFF_BENCH_ITERATIONS);
         assert_eq!(h.messages, 12);
         assert_eq!(h.handles, 8);
@@ -2244,5 +2244,6 @@ mod tests {
         assert!(h.prompt_block_bytes > 500);
         assert!(h.median_us >= 0.0);
         assert!(h.p95_us >= h.median_us);
+        Ok(())
     }
 }
