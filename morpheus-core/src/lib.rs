@@ -7,12 +7,21 @@ pub mod barricade;
 pub mod grant;
 pub mod mark;
 pub mod sight;
+pub mod sim;
 pub mod spec;
 
 pub use barricade::DefaultBarricadePolicy;
 pub use grant::DefaultGrantPolicy;
 pub use mark::DefaultMarkPolicy;
 pub use sight::DefaultSightPolicy;
+pub use sim::{
+    append_accepted_attempt, apply_crsi_round, clone_entry_record, clone_entry_records,
+    compare_trial_scores, gate_optimizer_feedback, merge_identical_problem_entries,
+    project_condition, reconcile_predictions, validate_task_splits, CrsiRoundTransition,
+    PredictionOutcome, ScoreOrder, SimAttemptRecord, SimCondition, SimEntryRecord,
+    SimProjectionSummary, SimRefusal, SimRoundSelection, TaskSplit, HARD_MAX_CRSI_CANDIDATES,
+    HARD_MAX_CRSI_ROUNDS, MAX_TRIALS_BOUND,
+};
 
 pub use spec::{
     AdapterCapabilities, AdapterTier, BarricadeDecision, BarricadePolicy, BudgetMeterMode, EdgMode,

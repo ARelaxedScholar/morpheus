@@ -252,6 +252,18 @@ pub enum Command {
     /// List discovered lifecycle hooks across workspace and user configs (`--json` for agents).
     Hooks,
 
+    /// Self-Improvement Memory (SIM) and Continual Recursive Self-Improvement (`--json` for agents).
+    Sim {
+        /// Override path to `sim.json` (defaults to `<profile_state_dir>/sim/sim.json`).
+        #[arg(long = "sim-file", global = true, value_name = "PATH")]
+        sim_file: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<SimCmd>,
+    },
+
+    /// Shorthand for `morpheus sim evolve`: run a Continual RSI optimization loop.
+    Evolve(SimEvolveArgs),
+
     /// Durable cross-project intent stash queue (`--json` for scripts and agents).
     Stash {
         #[command(subcommand)]
@@ -1172,4 +1184,162 @@ pub struct RemoteArgs {
     /// Also drain trusted stash items for closed projects in the background while serving.
     #[arg(long)]
     pub drain: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SimCmd {
+    /// Show SIM summary, problem count, unresolved predictions, and SHA-256.
+    Status,
+    /// List problem entries grouped by root-cause hypothesis.
+    List {
+        /// Filter by domain substring.
+        #[arg(long, value_name = "DOMAIN")]
+        domain: Option<String>,
+        /// Filter by policy model/harness substring.
+        #[arg(long, value_name = "POLICY")]
+        policy: Option<String>,
+        /// Only list entries with unresolved (`missed`) task predictions.
+        #[arg(long)]
+        unresolved: bool,
+    },
+    /// Inspect one SIM problem entry (`P1` or root-cause substring) and all attempts.
+    Show {
+        #[arg(value_name = "ID_OR_QUERY")]
+        query: String,
+    },
+    /// Record or backfill a harness modification attempt into SIM.
+    Record(SimRecordArgs),
+    /// Render the optimizer-facing SIM prompt block under a transfer condition.
+    Render {
+        /// Memory condition (`full`, `problem-only`, `harness-transfer`, `cold-start`).
+        #[arg(long, default_value = "full", value_name = "CONDITION")]
+        condition: String,
+    },
+    /// Export the current SIM document to a standalone JSON file.
+    Export {
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+    },
+    /// Import and deterministically merge (or `--replace`) a SIM JSON file.
+    Import {
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// Replace existing SIM instead of merging entries by root-cause diagnosis.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Clear the active SIM file (saving a lossless `sha256:` backup receipt first).
+    Clear,
+    /// Run a fuel-bounded Continual Recursive Self-Improvement (`R x K`) loop.
+    Evolve(SimEvolveArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SimRecordArgs {
+    /// Root-cause harness problem diagnosis `c`.
+    #[arg(long, value_name = "DIAGNOSIS")]
+    pub problem: String,
+    /// Concise description of the harness modification `m_j`.
+    #[arg(long, value_name = "MODIFICATION")]
+    pub what: String,
+    /// Optional explicit rationale `rho_j`.
+    #[arg(long, value_name = "WHY")]
+    pub rationale: Option<String>,
+    /// Optional existing problem ID (`P1`, `P2`, ...) to append to.
+    #[arg(long = "cited-id", value_name = "ID")]
+    pub cited_id: Option<String>,
+    /// Modified workspace-relative harness file path (repeatable).
+    #[arg(long = "file", value_name = "PATH")]
+    pub files: Vec<String>,
+    /// Task ID predicted to be fixed before evaluation (repeatable).
+    #[arg(long = "predicted", value_name = "TASK_ID")]
+    pub predicted: Vec<String>,
+    /// Predicted task ID observed fixed after evaluation (repeatable).
+    #[arg(long = "fixed", value_name = "TASK_ID")]
+    pub fixed: Vec<String>,
+    /// Explicit missed task ID when `predicted` was omitted (repeatable).
+    #[arg(long = "missed", value_name = "TASK_ID")]
+    pub missed: Vec<String>,
+    /// Successful evolve-split trials.
+    #[arg(long, default_value_t = 0)]
+    pub passed: u64,
+    /// Total evolve-split trials.
+    #[arg(long, default_value_t = 0)]
+    pub total: u64,
+    /// Domain / setting identifier.
+    #[arg(long, default_value = "coding")]
+    pub domain: String,
+    /// Benchmark identifier.
+    #[arg(long)]
+    pub benchmark: Option<String>,
+    /// Policy model/harness identifier.
+    #[arg(long)]
+    pub policy: Option<String>,
+    /// Optimization stage (`source`, `target`, `interactive`).
+    #[arg(long, default_value = "target")]
+    pub stage: String,
+    /// Round number (defaults to monotonic attempt index).
+    #[arg(long)]
+    pub round: Option<u64>,
+    /// Candidate sample index within the round (1-based).
+    #[arg(long, default_value_t = 1)]
+    pub sample: u64,
+    /// Mark this entry as backfilled rather than selected live in a round.
+    #[arg(long)]
+    pub backfilled: bool,
+    /// Optional file containing unified diff text to store behind a `sha256:` receipt.
+    #[arg(long = "diff-file", value_name = "PATH")]
+    pub diff_file: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SimEvolveArgs {
+    /// Path to the JSON `CrsiSuiteManifest` defining `evolve` / `held_out` tasks.
+    #[arg(long, value_name = "PATH")]
+    pub suite: PathBuf,
+    /// Optional path to `sim.json` (defaults to `<profile_state_dir>/sim/sim.json`).
+    #[arg(long = "sim-file", value_name = "PATH")]
+    pub sim_file: Option<PathBuf>,
+    /// Memory transfer condition (`full`, `problem-only`, `harness-transfer`, `cold-start`).
+    #[arg(long, default_value = "full", value_name = "CONDITION")]
+    pub condition: String,
+    /// Optimization rounds budget `R` (1..=64, paper default 10).
+    #[arg(long, default_value_t = 10)]
+    pub rounds: u64,
+    /// Candidate proposals per round `K` (1..=32, paper default 3).
+    #[arg(long, default_value_t = 3)]
+    pub candidates: u64,
+    /// Task-solving policy label recorded in SIM provenance.
+    #[arg(long, default_value = "morpheus")]
+    pub policy: String,
+    /// Stage label (`source` or `target`).
+    #[arg(long, default_value = "target")]
+    pub stage: String,
+    /// Optional seed harness directory restored before round 1 under `--condition cold-start`.
+    #[arg(long = "seed-dir", value_name = "PATH")]
+    pub seed_dir: Option<PathBuf>,
+    /// Optional policy executable invoked before each task's `verify_argv`.
+    #[arg(long = "policy-cmd", value_name = "PROG")]
+    pub policy_cmd: Option<String>,
+    /// Arguments forwarded to `--policy-cmd` (repeatable).
+    #[arg(long = "policy-arg", value_name = "ARG")]
+    pub policy_args: Vec<String>,
+    /// Built-in BYOK or local LLM provider for Proposer & Selector.
+    #[arg(long, value_name = "NAME")]
+    pub provider: Option<String>,
+    /// Model ID for Proposer & Selector.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Custom base URL for Proposer & Selector provider.
+    #[arg(long = "base-url", value_name = "URL")]
+    pub base_url: Option<String>,
+    /// Optional external executable optimizer (receives JSON propose/select requests on stdin).
+    #[arg(long = "optimizer-cmd", value_name = "PROG")]
+    pub optimizer_cmd: Option<String>,
+    /// Arguments forwarded to `--optimizer-cmd` (repeatable).
+    #[arg(long = "optimizer-arg", value_name = "ARG")]
+    pub optimizer_args: Vec<String>,
+    /// Also record per-round diagnostic held-out scores (traces remain firewalled).
+    #[arg(long = "round-curve")]
+    pub round_curve: bool,
 }

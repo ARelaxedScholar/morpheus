@@ -45,6 +45,7 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/rules", "show absorbed project instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, ...)"),
     ("/hooks", "list discovered lifecycle hooks (source, event, matcher, command, trust status)"),
     ("/goal", "<objective|off>  enable or clear goal-verification stop gate on built-in turns"),
+    ("/sim", "[status|list|show <id>|record <cause> :: <edit> [:: <why>]|prompt|clear]  Self-Improvement Memory"),
     ("/mcp", "[list|tools|show|add|remove|import|enable|disable|reload]  MCP servers from every harness"),
     ("/diff", "[staged|stat|turn [n]|checkpoint [id]|<ref>]  colorized git diff in-pane"),
     ("/gitview", "open interactive Git review drawer: stage, commit, log, $EDITOR (Alt+G)"),
@@ -74,6 +75,7 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/base-url", "<url>  provider base URL override"),
     ("/verify", "<crate> <lock>  run in-process Edelweiss check"),
     ("/status", "workspace, harnesses, ledger & marks summary"),
+    ("/fuel", "[reset]  show active role fuel budget or reset tab fuel"),
     ("/profiles", "show roles and what each role can do"),
     ("/ledger", "[n]  recent hash-chained Sight ledger rows"),
     ("/cards", "[query]  list or search Mark-promoted cards"),
@@ -678,6 +680,28 @@ pub(super) fn matching_slash_arguments(
                     harness: None,
                 })
                 .collect()
+        }
+        "/sim" => {
+            let needle = rest_trimmed.to_ascii_lowercase();
+            if needle.contains(' ') {
+                return Vec::new();
+            }
+            [
+                ("status", "summary of SIM diagnoses, attempts, and SHA-256"),
+                ("list", "list or filter problem entries"),
+                ("show", "inspect one SIM problem entry (`P1`) and all attempts"),
+                ("record", "record `<root_cause> :: <modification> [:: <rationale>]`"),
+                ("prompt", "preview Appendix D.2 optimizer SIM prompt (`full` or `problem-only`)"),
+                ("clear", "clear active SIM with lossless `sha256:` backup receipt"),
+            ]
+            .into_iter()
+            .filter(|(sub, _)| needle.is_empty() || sub.starts_with(&needle))
+            .map(|(sub, desc)| SlashMatch {
+                cmd: format!("/sim {sub}"),
+                desc: desc.to_string(),
+                harness: None,
+            })
+            .collect()
         }
         _ => {
             // Show argument-hint when typing `/<skill-name> ` (with no args yet).

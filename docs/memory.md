@@ -233,3 +233,14 @@ A zero-card profile pays one `readdir` per turn. A 200-card profile adds
 ~3.7 ms to a 41 ms warm turn (measured in [`perf.md`](perf.md)). If a profile
 ever reaches thousands of cards, the escape hatch is a one-file digest written
 on promotion — not a second store, and not a daemon.
+
+## Optimizer-facing Self-Improvement Memory (SIM, `arXiv:2611.18856v2`)
+
+While `cards/*.md` serve the **task-solving agent**, `profiles/<profile>/sim/sim.json`
+implements **Self-Improvement Memory (SIM)** for the **harness optimizer** during
+Continual Recursive Self-Improvement (CRSI; Yu et al., 2026, `arXiv:2611.18856v2`):
+
+- **Grouped by recurring harness diagnosis:** problem entries `{id, name, opened_round, attempts[]}` group selected harness edits by root-cause hypothesis `c`, linking each attempt's modification (`what`, `files`, optional `sha256:` diff handle), `rationale`, pre-evaluation `predicted` tasks, post-evaluation `fixed` and `missed` tasks, `passed/total` evolve trials, and provenance (`domain`, `benchmark`, `policy`, `stage`, `round`).
+- **Deterministic merge and history retention:** entries with identical whitespace-normalized root-cause text merge deterministically while keeping `min(opened_round)` and every attempt, including accepted edits whose predictions remained unresolved or that were later replaced.
+- **Four transfer conditions and split firewall:** `morpheus sim evolve` (or `morpheus evolve`) supports `full`, `problem-only`, `harness-transfer`, and `cold-start` over editable Morpheus harness surfaces (profiles, hooks, rules, skills, commands, plus manifest `editable_paths`) with byte-exact rollback and a Verus-verified `evolve` vs. `held_out` split firewall (`morpheus-core/src/sim.rs`) ensuring held-out traces and task outcomes never enter Proposer, Selector, or SIM.
+- **Live hotswap and `/ask` continuity:** when `sim.json` is non-empty, `/swap` (`HandoffPacket`) attaches a bounded provenance summary plus a `sha256:` snapshot handle, and `/ask` isolated worktree fix workers read and backfill SIM automatically. Empty-SIM workspaces pay zero startup I/O and emit zero extra handoff fields.

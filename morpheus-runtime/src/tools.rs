@@ -153,7 +153,8 @@ impl ToolDefinition {
             }),
             parameters: manifest
                 .parameters
-                .clone()
+                .as_ref()
+                .map(crate::mcp::sanitize_mcp_input_schema)
                 .unwrap_or_else(|| json!({"type": "object", "additionalProperties": true})),
         }
     }
@@ -165,7 +166,7 @@ impl ToolDefinition {
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.parameters,
+                "parameters": crate::mcp::sanitize_mcp_input_schema(&self.parameters),
             }
         })
     }
@@ -175,7 +176,7 @@ impl ToolDefinition {
         json!({
             "name": self.name,
             "description": self.description,
-            "input_schema": self.parameters,
+            "input_schema": crate::mcp::sanitize_mcp_input_schema(&self.parameters),
         })
     }
 }

@@ -97,6 +97,13 @@ pub struct HandoffPacket {
     /// harnesses receive real readable file paths instead of `read_handle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handles_dir: Option<String>,
+    /// Bounded Self-Improvement Memory (SIM) continuity summary carried across
+    /// model/harness switches when `<state_dir>/sim/sim.json` is non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_summary: Option<String>,
+    /// Receipt handle (`sha256:...`) for the full persisted `sim.json` snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_receipt: Option<String>,
     pub source_harness: String,
     pub target_harness: String,
     pub created_at_unix_ms: u64,
@@ -137,6 +144,8 @@ impl HandoffPacket {
             earlier_messages: Vec::new(),
             packet_receipt: None,
             handles_dir: None,
+            sim_summary: None,
+            sim_receipt: None,
             source_harness: source_harness.into(),
             target_harness: target_harness.into(),
             created_at_unix_ms: crate::now_unix_ms(),
@@ -194,6 +203,21 @@ impl HandoffPacket {
         self.seal();
     }
 
+    /// Attach bounded Self-Improvement Memory (SIM) provenance and its optional
+    /// `sha256:` snapshot receipt handle, then reseal the packet.
+    pub fn set_sim_context(&mut self, summary: impl Into<String>, receipt: Option<String>) {
+        let s = summary.into();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            self.sim_summary = None;
+            self.sim_receipt = None;
+        } else {
+            self.sim_summary = Some(trimmed.to_string());
+            self.sim_receipt = receipt;
+        }
+        self.seal();
+    }
+
     /// Resolve a `sha256:` handle to its persisted `<sha256>.blob` path when
     /// `handles_dir` is set and non-empty.
     pub fn receipt_blob_path(&self, handle: &str) -> Option<PathBuf> {
@@ -246,6 +270,14 @@ impl HandoffPacket {
             out.push_str("\nHandles:\n");
             for handle in &self.memory_and_artifact_handles {
                 out.push_str(&format!("- {handle}\n"));
+            }
+        }
+        if let Some(sim) = self.sim_summary.as_deref() {
+            out.push_str("\nSelf-Improvement Memory (SIM):\n");
+            out.push_str(sim.trim_end());
+            out.push('\n');
+            if let Some(handle) = self.sim_receipt.as_deref() {
+                out.push_str(&format!("SIM snapshot handle: {handle}\n"));
             }
         }
         out
@@ -356,6 +388,27 @@ impl HandoffPacket {
             out.push_str("\nEarlier verbatim user intent and rules captured in the packet:\n");
             out.push_str(&remaining.join("\n\n"));
             out.push('\n');
+        }
+        if let Some(sim) = self.sim_summary.as_deref() {
+            out.push('\n');
+            out.push_str(sim.trim_end());
+            out.push('\n');
+            if let Some(handle) = self.sim_receipt.as_deref() {
+                if builtin_target {
+                    out.push_str(&format!(
+                        "- full SIM record: {handle} (retrieve with read_handle)\n"
+                    ));
+                } else if let Some(path) = self.receipt_blob_path(handle) {
+                    out.push_str(&format!(
+                        "- full SIM record: {handle} (file: {}, or `morpheus handles get {handle}`)\n",
+                        path.display()
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "- full SIM record: {handle} (retrieve via `morpheus handles get {handle}`)\n"
+                    ));
+                }
+            }
         }
         out.push_str("---\n");
         out

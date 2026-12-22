@@ -152,6 +152,8 @@ pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
         "git",
         "hooks",
         "goal",
+        "sim",
+        "evolve",
         "help",
         "?",
     ];
@@ -226,6 +228,8 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Skills { action }) => cmd_skills(app, action),
         Some(Command::Plugins { action }) => cmd_plugins(app, action),
         Some(Command::Hooks) => cmd_hooks(app),
+        Some(Command::Sim { sim_file, action }) => crate::sim_cmd::cmd_sim(app, sim_file, action),
+        Some(Command::Evolve(args)) => crate::sim_cmd::cmd_evolve(app, args),
         Some(Command::Stash { action }) => cmd_stash(app, action),
         Some(Command::Remote(args)) => crate::remote::run_remote_bridge(app, args),
         Some(Command::Capabilities { harness }) => cmd_capabilities(app, harness),

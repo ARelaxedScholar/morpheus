@@ -14,6 +14,7 @@ use crate::mcp::{McpManager, McpRegistry};
 use crate::memory::{Card, CardDraft, CardSearchHit, MemoryStore, ReceiptHandle};
 use crate::plugins::{discover_plugins_for_profile, notify_hooks, PluginKind, PluginManifest};
 use crate::profiles::{self, RoleProfile};
+use crate::sim::SimStore;
 use crate::skills::SkillRegistry;
 use morpheus_core::{
     DefaultGrantPolicy, DefaultSightPolicy, Grant, GrantPolicy, MarkState, ModelTier,
@@ -220,6 +221,12 @@ impl MorpheusEngine {
     pub fn set_profile_name(&mut self, name: impl Into<String>) {
         self.profile_name = Some(name.into());
         self.plugins = Arc::new(OnceLock::new());
+    }
+
+    /// Access the profile-scoped Self-Improvement Memory (SIM) store
+    /// (`<state_dir>/sim/sim.json`) with zero eager disk I/O.
+    pub fn sim(&self) -> SimStore {
+        SimStore::new(&self.state_dir)
     }
 
     /// Fork a lightweight child engine on a separate ledger tab while reusing
@@ -573,10 +580,29 @@ impl MorpheusEngine {
                 Ok(metrics)
             }
             SightDecision::Refused(reason) => {
-                let detail = format!(
-                    "{reason:?} while shaping built-in turn {} on {}",
-                    ctx.request_id, spec.name
-                );
+                let turn_kind = if spec.name == "morpheus" {
+                    "built-in turn"
+                } else if spec.name == "codex" {
+                    "Codex turn"
+                } else if spec
+                    .cli
+                    .is_some_and(|cli| cli.prompt_mode == crate::adapters::CliPrompt::Acp)
+                {
+                    "ACP turn"
+                } else {
+                    "turn"
+                };
+                let detail = if reason == RefusalReason::BudgetExhausted {
+                    format!(
+                        "{reason:?} while shaping {turn_kind} {} on {} (remaining_fuel={}, grant.max_fuel={})",
+                        ctx.request_id, spec.name, ctx.remaining_fuel, grant.max_fuel
+                    )
+                } else {
+                    format!(
+                        "{reason:?} while shaping {turn_kind} {} on {}",
+                        ctx.request_id, spec.name
+                    )
+                };
                 self.append_and_notify(LedgerRow::delivery_refused(
                     ctx.request_id.clone(),
                     spec.name,
@@ -1024,6 +1050,42 @@ impl MorpheusEngine {
         barricade::require_structured(raw, profile.artifact_schema.as_deref(), profile.barricade)
     }
 
+    fn attach_sim_if_present(&self, packet: &mut HandoffPacket) {
+        if packet.sim_summary.is_none() && packet.sim_receipt.is_none() && self.sim().exists() {
+            match self.sim().load() {
+                Ok(doc) => {
+                    if let Some(summary) = crate::sim::render_sim_handoff_summary(
+                        &doc,
+                        &packet.source_harness,
+                        &packet.target_harness,
+                    ) {
+                        let receipt = match serde_json::to_vec_pretty(&doc) {
+                            Ok(bytes) => match self.memory().put_receipt(&bytes) {
+                                Ok(r) => Some(r.handle),
+                                Err(err) => {
+                                    crate::diagnostics::record_runtime_error(Some("sim"), &err);
+                                    None
+                                }
+                            },
+                            Err(err) => {
+                                crate::diagnostics::record_error(
+                                    "sim",
+                                    Some("handoff"),
+                                    format!("failed to serialize SIM receipt: {err}"),
+                                );
+                                None
+                            }
+                        };
+                        packet.set_sim_context(summary, receipt);
+                    }
+                }
+                Err(err) => {
+                    crate::diagnostics::record_runtime_error(Some("sim"), &err);
+                }
+            }
+        }
+    }
+
     pub fn handoff(
         &self,
         verbatim_user_intent_and_rules: impl Into<String>,
@@ -1040,6 +1102,7 @@ impl MorpheusEngine {
             target_harness,
         );
         packet.set_handles_dir(self.memory().handles_dir());
+        self.attach_sim_if_present(&mut packet);
         packet
     }
 
@@ -1065,6 +1128,7 @@ impl MorpheusEngine {
         )
         .with_conversation(messages);
         packet.set_handles_dir(self.memory().handles_dir());
+        self.attach_sim_if_present(&mut packet);
         packet
     }
 
@@ -1079,6 +1143,7 @@ impl MorpheusEngine {
         {
             packet.set_handles_dir(self.memory().handles_dir());
         }
+        self.attach_sim_if_present(packet);
         if packet.packet_receipt.is_some() {
             return Ok(());
         }

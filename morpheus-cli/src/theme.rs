@@ -941,7 +941,9 @@ pub(crate) fn refusal_hint(reason: RefusalReason) -> &'static str {
         RefusalReason::UnboundReceipt => "bind a handle first, or use --receipts full.",
         RefusalReason::StalePolicy => "reopen the pane, then retry.",
         RefusalReason::UnknownHarness => "run `morpheus status` to see every known harness.",
-        RefusalReason::BudgetExhausted => "raise max_fuel on the role profile or start a new tab.",
+        RefusalReason::BudgetExhausted => {
+            "run /fuel reset, raise max_fuel on the role profile, or start a new tab (/new)."
+        }
         RefusalReason::UnsupportedAdapterAxis => {
             "drop the axis (e.g. /freehand off), or use the built-in morpheus harness."
         }

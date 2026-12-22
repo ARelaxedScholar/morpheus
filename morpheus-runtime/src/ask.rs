@@ -484,7 +484,12 @@ impl AskSessionSnapshot {
                 out.push_str("_(Older or oversized turn content was truncated.)_\n");
             }
             for turn in &self.recent_turns {
-                let _ = writeln!(out, "[{}]: {}", turn.role, turn.text);
+                let _ = writeln!(
+                    out,
+                    "[{}]: {}",
+                    turn.role,
+                    escape_leading_slash_commands(&turn.text)
+                );
             }
         }
 
@@ -1316,6 +1321,44 @@ pub fn format_keybindings_summary(keymap: &Keymap) -> String {
     truncate_utf8(out.trim_end(), MAX_ASK_KEYBINDINGS_BYTES)
 }
 
+/// Neutralize bare line-leading `/command` tokens inside embedded reference
+/// sections so external harnesses (for example `agy acp`) never interpret
+/// Morpheus's slash-command catalog or quoted session history as live harness
+/// slash-command invocations (such as `/learn` or `/compact`).
+///
+/// Filesystem paths containing additional `/` separators (such as `/home/user/x`)
+/// and tokens already wrapped in backticks are preserved verbatim.
+fn escape_leading_slash_commands(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let ws_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let leading_ws = &line[..ws_len];
+        let rest = &line[ws_len..];
+        let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let first_tok = &rest[..tok_len];
+        let is_bare_slash_cmd = first_tok.starts_with('/')
+            && first_tok.len() >= 2
+            && !first_tok[1..].contains('/')
+            && first_tok.as_bytes()[1].is_ascii_alphabetic()
+            && first_tok[1..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if is_bare_slash_cmd {
+            out.push_str(leading_ws);
+            out.push('`');
+            out.push_str(first_tok);
+            out.push('`');
+            out.push_str(&rest[tok_len..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Build a bounded, strictly read-only prompt for the ephemeral `/ask`
 /// side-thread.
 pub fn build_ask_prompt(input: &AskPromptInput<'_>) -> String {
@@ -1325,9 +1368,9 @@ pub fn build_ask_prompt(input: &AskPromptInput<'_>) -> String {
         "# Morpheus `/ask` Ephemeral Read-Only Side-Thread\n\n\
          You are answering inside Morpheus's ephemeral `/ask` side-thread (which subsumes `/btw`).\n\
          Strict rules:\n\
-         - You are **STRICTLY READ-ONLY**: NEVER edit, write, create, or delete files, and NEVER run mutating shell or git commands.\n\
+         - You are **STRICTLY READ-ONLY**: NEVER edit, write, create, or delete files, and NEVER invoke shell or terminal command tools (such as `bash` or `run_command`), because terminal/command approvals are disabled in `/ask` and will be denied.\n\
          - Do not modify the user's main conversation or workspace state.\n\
-         - Answer concisely and directly using the runtime self-knowledge, session snapshot, and any provided Morpheus source excerpts.\n\
+         - Answer concisely and directly using the runtime self-knowledge, session snapshot, and any provided Morpheus source excerpts; if you must inspect additional files, use only dedicated read-only file/search tools (such as `read_file`, `read`, `search`, `grep`, or `glob`).\n\
          - **Bug / UX gap proposal rule:** ONLY when concrete evidence clearly points to a bug or actionable UX gap in **Morpheus itself** (NEVER for bugs in the user's own project, and NEVER speculatively), append a single fenced JSON block at the very end of your reply:\n\
          ```morpheus-bug-proposal\n\
          {\"title\":\"short imperative title\",\"summary\":\"concise root cause or UX gap\",\"area\":\"tui|runtime|cli|adapters|mcp|git\",\"repro\":\"minimal reproduction steps without secrets\",\"files\":[\"relative/path/in/morpheus.rs\"]}\n\
@@ -1341,10 +1384,8 @@ pub fn build_ask_prompt(input: &AskPromptInput<'_>) -> String {
 
     if !input.slash_commands_table.trim().is_empty() {
         prompt.push_str("\n### Live Slash Commands\n\n");
-        prompt.push_str(&truncate_utf8(
-            input.slash_commands_table.trim(),
-            MAX_ASK_SLASH_TABLE_BYTES,
-        ));
+        let escaped_slash = escape_leading_slash_commands(input.slash_commands_table.trim());
+        prompt.push_str(&truncate_utf8(&escaped_slash, MAX_ASK_SLASH_TABLE_BYTES));
         prompt.push('\n');
     }
 
@@ -1414,7 +1455,12 @@ pub fn build_ask_prompt(input: &AskPromptInput<'_>) -> String {
         if !bounded_history.is_empty() {
             prompt.push_str("\n## Prior `/ask` Side-Thread History\n\n");
             for turn in &bounded_history {
-                let _ = writeln!(prompt, "[{}]: {}", turn.role, turn.text);
+                let _ = writeln!(
+                    prompt,
+                    "[{}]: {}",
+                    turn.role,
+                    escape_leading_slash_commands(&turn.text)
+                );
             }
         }
     }
@@ -1735,12 +1781,94 @@ pub fn build_fix_worker_prompt(
     proposal: &BugFixProposal,
     diagnostic_summary: &str,
 ) -> String {
-    build_fix_worker_prompt_with_trust(
+    build_fix_worker_prompt_with_sim(worktree_root, proposal, diagnostic_summary, None)
+}
+
+/// Like [`build_fix_worker_prompt`], additionally conditioning the isolated
+/// Morpheus fix worker on Self-Improvement Memory (`sim_doc`) when non-empty
+/// so self-improvement runs inspect prior diagnoses and rationales instead of
+/// reverting inherited guards or repeating failed repairs (arXiv:2611.18856v2).
+pub fn build_fix_worker_prompt_with_sim(
+    worktree_root: &Path,
+    proposal: &BugFixProposal,
+    diagnostic_summary: &str,
+    sim_doc: Option<&crate::sim::SimDocument>,
+) -> String {
+    let mut prompt = build_fix_worker_prompt_with_trust(
         worktree_root,
         proposal,
         diagnostic_summary,
         crate::trust::is_workspace_trusted(worktree_root),
-    )
+    );
+    if let Some(doc) = sim_doc {
+        if let Some(sim_block) = crate::sim::render_sim_ask_context(doc) {
+            prompt.push_str("\n## Prior Self-Improvement Memory (SIM)\n\n");
+            prompt.push_str(&sim_block);
+            if !prompt.ends_with('\n') {
+                prompt.push('\n');
+            }
+        }
+    }
+    prompt
+}
+
+/// Record a completed `/ask` isolated worktree fix outcome into a [`crate::sim::SimStore`]
+/// as a backfilled self-improvement attempt so future turns and `/swap` inherit
+/// why the edit was made and whether verification passed.
+pub fn record_ask_fix_to_sim(
+    sim_store: &crate::sim::SimStore,
+    memory: Option<&crate::memory::MemoryStore>,
+    proposal: &BugFixProposal,
+    result: &AskFixWorkerResult,
+    policy_label: &str,
+) -> Result<String> {
+    let mut doc = sim_store.load()?;
+    let root_cause = if !proposal.area.trim().is_empty() {
+        format!("{}: {}", proposal.area.trim(), proposal.title.trim())
+    } else {
+        proposal.title.trim().to_string()
+    };
+    let next_round = doc.total_attempts().saturating_add(1) as u64;
+    let passed = u64::from(result.success);
+    let problem_id = doc.record_attempt(
+        crate::sim::SimRecordInput {
+            cited_problem_id: None,
+            root_cause,
+            opened_round_hint: Some(next_round),
+            round: next_round,
+            sample: 1,
+            accepted: result.success,
+            backfilled: true,
+            what: format!("{} (branch {})", proposal.title.trim(), result.branch),
+            rationale: proposal.summary.trim().to_string(),
+            files: proposal.files.clone(),
+            predicted: vec![proposal.title.trim().to_string()],
+            fixed: if result.success {
+                vec![proposal.title.trim().to_string()]
+            } else {
+                Vec::new()
+            },
+            missed: if result.success {
+                Vec::new()
+            } else {
+                vec![proposal.title.trim().to_string()]
+            },
+            passed,
+            total: 1,
+            domain: "morpheus-self-fix".to_string(),
+            benchmark: "ask-worktree".to_string(),
+            policy: policy_label.trim().to_string(),
+            stage: "interactive".to_string(),
+            diff_text: if result.diff_stat.trim().is_empty() {
+                None
+            } else {
+                Some(result.diff_stat.clone())
+            },
+        },
+        memory,
+    )?;
+    sim_store.save(&doc)?;
+    Ok(problem_id)
 }
 
 fn build_fix_worker_prompt_with_trust(
@@ -3297,5 +3425,58 @@ mod tests {
             let run_pos = args.iter().position(|a| a == "run").unwrap();
             assert!(sb_pos < run_pos, "expected --sandbox before run: {args:?}");
         }
+    }
+
+    #[test]
+    fn build_ask_prompt_escapes_bare_leading_slash_commands_and_forbids_shell_tools() {
+        let diag = DiagnosticBuffer::new(8);
+        let snap = AskSessionSnapshot::capture_with_diagnostics(
+            AskRuntimeMeta::current(),
+            vec![
+                AskTurnExcerpt::new("user", "/learn remember this"),
+                AskTurnExcerpt::new("user", "first line\n/compact focus\n/home/user/morpheus/README.md"),
+                AskTurnExcerpt::new("user", "what is /undo?"),
+            ],
+            &diag.snapshot(),
+        );
+        let raw_slash_table = "/model  [name]  pick model\n/learn  <text>  remember a note\n/goal  <obj>  goal loop\n";
+        let history = [AskTurnExcerpt::new("user", "/plan list")];
+
+        let prompt = build_ask_prompt(&AskPromptInput {
+            build_info: BuildInfo::current(),
+            self_knowledge: SelfKnowledge::embedded(),
+            slash_commands_table: raw_slash_table,
+            keybindings_summary: "",
+            snapshot: &snap,
+            morpheus_source: None,
+            source_excerpts: &[],
+            ask_history: &history,
+            question: "what is morpheus?",
+        });
+
+        // Explicit non-shell instruction so ACP read-only turns do not trigger run_command approvals.
+        assert!(prompt.contains("run_command"));
+        assert!(prompt.contains("read_file"));
+
+        let before_question = prompt
+            .split("## User Question")
+            .next()
+            .expect("prefix before user question");
+        for line in before_question.lines() {
+            let trimmed = line.trim_start();
+            for cmd in ["/learn", "/compact", "/goal", "/plan", "/model"] {
+                assert!(
+                    !trimmed.starts_with(cmd),
+                    "bare leading slash command {cmd:?} leaked unescaped on line: {line:?}"
+                );
+            }
+        }
+        assert!(before_question.contains("`/learn`"));
+        assert!(before_question.contains("`/compact`"));
+        assert!(before_question.contains("`/goal`"));
+        assert!(before_question.contains("[user]: `/learn` remember this"));
+        assert!(before_question.contains("[user]: `/plan` list"));
+        assert!(before_question.contains("/home/user/morpheus/README.md"));
+        assert!(before_question.contains("what is /undo?"));
     }
 }

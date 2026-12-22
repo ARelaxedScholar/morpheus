@@ -3102,6 +3102,7 @@ fn drive_assistant_reply(state: &mut TuiState, text: &str) {
     state.worker_rx = Some(rx);
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
+        turn_role: String::new(),
         harness: "codex".into(),
         text: text.into(),
         tools: Vec::new(),
@@ -5306,6 +5307,7 @@ fn usage_and_handoff_commands_report_exact_accounting_and_transparency() {
     state.worker_rx = Some(rx);
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
+        turn_role: String::new(),
         harness: "claude".into(),
         text: "checked accounting".into(),
         tools: Vec::new(),
@@ -5391,6 +5393,7 @@ fn usage_and_handoff_commands_report_exact_accounting_and_transparency() {
     state.worker_rx = Some(rx2);
     tx2.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
+        turn_role: String::new(),
         harness: "codex".into(),
         text: "continued on codex".into(),
         tools: Vec::new(),
@@ -5479,6 +5482,7 @@ fn inv_ua_6_and_hr_5_session_isolation_abandoned_switches_and_failed_delivery() 
     tx_fail
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
+            turn_role: String::new(),
             harness: "gemini".into(),
             text: "error".into(),
             tools: Vec::new(),
@@ -5504,6 +5508,7 @@ fn inv_ua_6_and_hr_5_session_isolation_abandoned_switches_and_failed_delivery() 
     tx_ok
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
+            turn_role: String::new(),
             harness: "gemini".into(),
             text: "done".into(),
             tools: Vec::new(),
@@ -5754,6 +5759,7 @@ fn inv_ua_4_and_ua_5_tui_codex_delta_reset_and_acp_multi_step_accumulation() {
     tx.send(WorkerMsg::Usage(step2)).unwrap();
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
+        turn_role: String::new(),
         harness: "codex".into(),
         text: "turn 1".into(),
         tools: Vec::new(),
@@ -5789,6 +5795,7 @@ fn inv_ua_4_and_ua_5_tui_codex_delta_reset_and_acp_multi_step_accumulation() {
     state.worker_rx = Some(rx2);
     tx2.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
+        turn_role: String::new(),
         harness: "codex".into(),
         text: "turn 2 dup".into(),
         tools: Vec::new(),
@@ -5829,6 +5836,7 @@ fn inv_ua_4_and_ua_5_tui_codex_delta_reset_and_acp_multi_step_accumulation() {
     state.worker_rx = Some(rx3);
     tx3.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
+        turn_role: String::new(),
         harness: "codex".into(),
         text: "turn 3 reset".into(),
         tools: Vec::new(),
@@ -5871,6 +5879,7 @@ fn inv_ua_4_and_ua_5_tui_codex_delta_reset_and_acp_multi_step_accumulation() {
     state.worker_rx = Some(rx4);
     tx4.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
+        turn_role: String::new(),
         harness: "reasonix".into(),
         text: "acp multi-step".into(),
         tools: Vec::new(),
@@ -5935,6 +5944,7 @@ fn inv_ua_6_model_attribution_abandoned_switches_and_tab_scope_isolation() {
     state.worker_rx = Some(rx);
     tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
+        turn_role: String::new(),
         harness: "gemini".into(),
         text: "delivered".into(),
         tools: Vec::new(),
@@ -6071,6 +6081,7 @@ fn inv_hr_5_failed_cancelled_and_shell_turns_never_mark_handoff_delivered() {
     tx_term
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
+            turn_role: String::new(),
             harness: "codex".into(),
             text: "killed".into(),
             tools: Vec::new(),
@@ -6093,6 +6104,7 @@ fn inv_hr_5_failed_cancelled_and_shell_turns_never_mark_handoff_delivered() {
     tx_sh
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
+            turn_role: String::new(),
             harness: "$ ls".into(),
             text: "README.md".into(),
             tools: Vec::new(),
@@ -6124,6 +6136,7 @@ fn inv_hr_5_failed_cancelled_and_shell_turns_never_mark_handoff_delivered() {
     tx_ok
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
+            turn_role: String::new(),
             harness: "codex".into(),
             text: "ok".into(),
             tools: Vec::new(),
@@ -6243,6 +6256,7 @@ fn inv_ua_6_quota_failover_after_undelivered_switch_reattributes_to_target_c_nor
     tx_ok
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
+            turn_role: String::new(),
             harness: "morpheus".into(),
             text: "fixed".into(),
             tools: Vec::new(),
@@ -6326,6 +6340,7 @@ fn inv_ua_6_quota_failover_after_undelivered_switch_reattributes_to_target_c_nor
     naked_state.worker_rx = Some(rx_n);
     tx_n.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
+        turn_role: String::new(),
         harness: "morpheus".into(),
         text: "done".into(),
         tools: Vec::new(),
@@ -6472,6 +6487,7 @@ fn inv_hr_5_compact_turn_failure_preserves_prior_delivered_switch_handoff() {
     tx_ok
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
+            turn_role: String::new(),
             harness: "codex".into(),
             text: "codex reply".into(),
             tools: Vec::new(),
@@ -6572,6 +6588,7 @@ fn inv_ua_6_apply_role_binding_updates_undelivered_handoff_target_model_on_same_
     tx_ok
         .send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
             acp_session_id: None,
+            turn_role: String::new(),
             harness: "claude".into(),
             text: "looks good".into(),
             tools: Vec::new(),
@@ -10559,6 +10576,7 @@ fn bug_5e_tui_compact_reduces_wire_context_and_preserves_across_turn_2_plus() {
     state.worker_rx = Some(rx1);
     tx1.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
+        turn_role: String::new(),
         harness: "morpheus".into(),
         text: "Turn 1 finished auth_token fix".into(),
         tools: Vec::new(),
@@ -10602,6 +10620,7 @@ fn bug_5e_tui_compact_reduces_wire_context_and_preserves_across_turn_2_plus() {
     state.worker_rx = Some(rx2);
     tx2.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
         acp_session_id: None,
+        turn_role: String::new(),
         harness: "morpheus".into(),
         text: "Turn 2 verified tests".into(),
         tools: Vec::new(),
@@ -10812,6 +10831,194 @@ fn bug_7a_draw_handles_tiny_terminal_sizes_without_panicking() {
         terminal.draw(|f| draw(f, &mut state)).unwrap();
     }
     state.gitview_modal = None;
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn role_switch_while_busy_never_poisons_fuel_from_stale_worker_or_streaming_events() {
+    let dir = std::env::temp_dir().join(format!("morpheus-fuel-race-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    // Start on `free` (max_fuel = 500) with an in-flight worker turn.
+    state.role = "free".into();
+    state.max_fuel = 500;
+    state.fuel = 499;
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    state.in_flight_turn_role = Some("free".into());
+
+    // Switch role to `orchestrator` (max_fuel = 50) while the `free` turn is still busy.
+    state.cycle_role();
+    assert_eq!(state.role, "orchestrator");
+    assert_eq!(state.max_fuel, 50);
+    assert_eq!(state.fuel, 50);
+
+    // Stale streaming BuiltinEvent fuel updates from `free` must not overwrite `orchestrator`.
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::TurnStarted {
+        turn: 1,
+        remaining_fuel: 499,
+    }))
+    .unwrap();
+    tx.send(WorkerMsg::BuiltinEvent(BuiltinEvent::Fuel {
+        turn: 1,
+        remaining_fuel: 498,
+    }))
+    .unwrap();
+    // Stale Assistant completion carrying `next_fuel: Some(498)` from `free` must not poison `orchestrator`.
+    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "agy".into(),
+        turn_role: "free".into(),
+        text: "finished long turn".into(),
+        tools: Vec::new(),
+        footer: "ok · warm · 4349.9s · fuel 498 · seq 4".into(),
+        next_fuel: Some(498),
+        usage: None,
+    })))
+    .unwrap();
+    state.poll_worker();
+
+    assert_eq!(state.role, "orchestrator");
+    assert_eq!(state.max_fuel, 50);
+    assert_eq!(
+        state.fuel, 50,
+        "stale next_fuel=498 from `free` must never overwrite `orchestrator` fuel=50"
+    );
+    assert!(state.in_flight_turn_role.is_none());
+
+    // When role matches `turn_role`, valid next_fuel updates normally (and stays clamped <= max_fuel).
+    let (tx2, rx2) = mpsc::channel();
+    state.worker_rx = Some(rx2);
+    state.in_flight_turn_role = Some("orchestrator".into());
+    tx2.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        harness: "agy".into(),
+        turn_role: "orchestrator".into(),
+        text: "follow-up ok".into(),
+        tools: Vec::new(),
+        footer: "ok · warm · 1.2s · fuel 49 · seq 6".into(),
+        next_fuel: Some(49),
+        usage: None,
+    })))
+    .unwrap();
+    state.poll_worker();
+    assert_eq!(state.fuel, 49);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn activate_orchestrator_role_fallback_and_refusal_clamp_fuel_within_ceiling() {
+    let dir = std::env::temp_dir().join(format!("morpheus-fuel-clamp-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    // Fallback branch when cached_profiles is empty must still update max_fuel and fuel.
+    state.role = "free".into();
+    state.max_fuel = 500;
+    state.fuel = 498;
+    state.cached_profiles.clear();
+    state.activate_orchestrator_role();
+    assert_eq!(state.role, "orchestrator");
+    assert_eq!(state.max_fuel, 50);
+    assert_eq!(state.fuel, 50);
+
+    // Defensive clamp on BudgetExhausted refusal prevents permanent wedging if fuel > max_fuel.
+    state.fuel = 498;
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Refused {
+        reason: morpheus_core::RefusalReason::BudgetExhausted,
+        detail: "BudgetExhausted while shaping ACP turn req_1 on agy (remaining_fuel=498, grant.max_fuel=50)".into(),
+        ledger: None,
+    })))
+    .unwrap();
+    state.poll_worker();
+    assert_eq!(state.fuel, 50);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn interactive_external_cli_fuel_resets_per_operator_prompt_while_internal_loops_decrement() {
+    let dir = std::env::temp_dir().join(format!("morpheus-fuel-scope-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    state.role = "orchestrator".into();
+    state.harness = "agy".into();
+    state.max_fuel = 50;
+    state.fuel = 1;
+    state.dry_run = true;
+    state.plan_mode = PlanMode::Off;
+
+    // A fresh operator prompt (`internal = false`, `PlanMode::Off`) restores `self.fuel` to `self.max_fuel`.
+    state.dispatch_prompt_with_images_inner(
+        "hello".into(),
+        "hello".into(),
+        Vec::new(),
+        false,
+    );
+    assert_eq!(state.fuel, 50);
+    state.worker_rx = None;
+    state.in_flight_turn_role = None;
+    state.busy_since = None;
+
+    // An internal / plan-repair continuation keeps the decremented fuel so bounded loops terminate at 0.
+    state.fuel = 3;
+    state.plan_mode = PlanMode::Repairing;
+    state.dispatch_prompt_with_images_inner(
+        "repair".into(),
+        "repair".into(),
+        Vec::new(),
+        true,
+    );
+    assert_eq!(state.fuel, 3);
+    state.worker_rx = None;
+    state.in_flight_turn_role = None;
+    state.busy_since = None;
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fuel_and_evolve_slash_commands_work_cleanly() {
+    let dir = std::env::temp_dir().join(format!("morpheus-fuel-slash-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    assert!(SLASH_COMMANDS.iter().any(|(c, _)| *c == "/fuel"));
+
+    state.role = "orchestrator".into();
+    state.max_fuel = 50;
+    state.fuel = 7;
+
+    state.handle_slash("fuel");
+    let last_body = match state.entries.last() {
+        Some(EntryKind::System { body, .. }) => body.clone(),
+        other => panic!("expected System entry for /fuel, got {other:?}"),
+    };
+    assert!(last_body.contains("7/50"), "unexpected /fuel output: {last_body}");
+
+    state.handle_slash("fuel reset");
+    assert_eq!(state.fuel, 50);
+
+    // `/evolve` must show CRSI CLI usage instead of erroring with `unknown /sim`.
+    state.handle_slash("evolve --suite tasks.json");
+    let evolve_body = match state.entries.last() {
+        Some(EntryKind::System { body, .. }) => body.clone(),
+        other => panic!("expected System entry for /evolve, got {other:?}"),
+    };
+    assert!(
+        evolve_body.contains("morpheus evolve"),
+        "expected /evolve guidance, got: {evolve_body}"
+    );
+    assert!(
+        !evolve_body.contains("unknown `/sim"),
+        "/evolve must not fall through to unknown /sim error: {evolve_body}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

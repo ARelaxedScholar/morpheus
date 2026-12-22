@@ -186,7 +186,31 @@ impl AcpPermissionRequest {
             .map(|option| AcpPermissionAnswer::Selected(option.option_id.clone()))
             .unwrap_or(AcpPermissionAnswer::Cancelled)
     }
+
+    /// The answer a `reject` / read-only posture gives without a human: the
+    /// first explicit `reject_*` option when the agent offers one, falling back
+    /// to [`AcpPermissionAnswer::Cancelled`] for questions or option-less cards.
+    pub fn first_reject_answer(&self) -> AcpPermissionAnswer {
+        if self.is_question() {
+            return AcpPermissionAnswer::Cancelled;
+        }
+        self.options
+            .iter()
+            .find(|option| option.is_reject())
+            .map(|option| AcpPermissionAnswer::Selected(option.option_id.clone()))
+            .unwrap_or(AcpPermissionAnswer::Cancelled)
+    }
 }
+
+/// Prompt sent once on a live [`AcpSession`] when an ACP agent (such as `agy acp`)
+/// ends a turn with zero assistant text immediately after a read-only / `Reject`
+/// tool permission denial.
+pub const ACP_READ_ONLY_DENIAL_RECOVERY_PROMPT: &str =
+    "[MORPHEUS READ-ONLY]: Tool permission was denied because this session runs in \
+     strict read-only / reject-approvals mode with shell and mutating tool approvals disabled. \
+     Do NOT invoke shell/command tools (such as `run_command` or `bash`) or any mutating tool. \
+     Answer the user's request directly using only dedicated read-only file/search tools \
+     (such as `read_file`) or the context already in this conversation.";
 
 /// One selectable answer on an [`AcpPermissionRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +228,13 @@ impl AcpPermissionOption {
         self.kind
             .as_deref()
             .is_some_and(|kind| kind.starts_with("allow"))
+    }
+
+    /// Whether choosing this option explicitly rejects/denies the tool call.
+    pub fn is_reject(&self) -> bool {
+        self.kind
+            .as_deref()
+            .is_some_and(|kind| kind.starts_with("reject"))
     }
 }
 
@@ -453,6 +484,9 @@ pub(crate) fn run_acp_prompt_streaming_with_images(
     // assistant text separate from the transport events used by the monitor.
     let mut active = HashMap::new();
     let prompt_response = wire.expect_response_streaming(prompt_id, "session/prompt", |params| {
+        if extract_session_update_error(params).is_some() {
+            return;
+        }
         if let Some(update) = params.get("update") {
             let kind = update["sessionUpdate"].as_str();
             if matches!(kind, Some("tool_call" | "tool_call_update")) {
@@ -470,25 +504,41 @@ pub(crate) fn run_acp_prompt_streaming_with_images(
             }
         }
         if let Some(text) = extract_update_text(params) {
-            emit(&json!({"type":"delta","text":text}).to_string());
+            if detect_acp_executor_error(&text).is_none() {
+                emit(&json!({"type":"delta","text":text}).to_string());
+            }
         }
     })?;
 
     // Most ACP agents stream every token as `session/update`; a few return the
     // final text only in the response. Prefer what was streamed, then fall
     // back to the response.
-    if wire.text.is_empty() {
-        if let Some(result) = prompt_response.get("result") {
+    if let Some(result) = prompt_response.get("result") {
+        if wire.text.is_empty() && wire.turn_error.is_none() {
             if let Some(text) = extract_final_text(result) {
-                emit(&json!({"type":"delta","text":text}).to_string());
-                wire.text = text;
+                if let Some(exec_err) = detect_acp_executor_error(&text) {
+                    wire.turn_error = Some(exec_err);
+                } else {
+                    emit(&json!({"type":"delta","text":text}).to_string());
+                    wire.text = text;
+                }
             }
         }
+        if wire.turn_error.is_none() {
+            wire.turn_error = extract_prompt_result_error(result);
+        }
+    }
+    if wire.turn_error.is_none() {
+        wire.turn_error = detect_acp_executor_error(&wire.text);
     }
 
     wire.close_stdin();
     let status = wire.wait()?;
     let stderr = wire.finish_stderr();
+
+    if let Some(err) = wire.turn_error {
+        return Err(RuntimeError::Adapter(err));
+    }
 
     Ok(AcpRunResult {
         request_id: request_id.to_string(),
@@ -905,6 +955,20 @@ impl AcpSession {
         })
     }
 
+    /// Issue one bounded read-only recovery turn on this live session when an
+    /// ACP agent halted with empty output right after a denied tool approval.
+    pub fn recover_read_only_denial<F>(&mut self, on_event: F) -> Result<String>
+    where
+        F: FnMut(AcpEvent),
+    {
+        self.prompt_events_with_images_answering(
+            ACP_READ_ONLY_DENIAL_RECOVERY_PROMPT,
+            &[],
+            on_event,
+            |request| request.first_reject_answer(),
+        )
+    }
+
     /// Run one multimodal prompt turn while letting `answer_permission` decide
     /// every `session/request_permission` the agent raises — tool approvals and
     /// `ask` questions alike.
@@ -944,6 +1008,7 @@ impl AcpSession {
         )?;
 
         let mut text = String::new();
+        let mut turn_error: Option<String> = None;
         let mut active_tools: HashMap<String, String> = HashMap::new();
         loop {
             let Some(event) = self.next_event()? else {
@@ -957,13 +1022,26 @@ impl AcpSession {
                         error,
                     )));
                 }
-                // A few agents return the final text only in the response.
-                if text.is_empty() {
-                    if let Some(result) = event.get("result") {
+                if let Some(result) = event.get("result") {
+                    // A few agents return the final text only in the response.
+                    if text.is_empty() && turn_error.is_none() {
                         if let Some(final_text) = extract_final_text(result) {
-                            text = final_text;
+                            if let Some(exec_err) = detect_acp_executor_error(&final_text) {
+                                turn_error = Some(exec_err);
+                            } else {
+                                text = final_text;
+                            }
                         }
                     }
+                    if turn_error.is_none() {
+                        turn_error = extract_prompt_result_error(result);
+                    }
+                }
+                if turn_error.is_none() {
+                    turn_error = detect_acp_executor_error(&text);
+                }
+                if let Some(err) = turn_error {
+                    return Err(RuntimeError::Adapter(err));
                 }
                 return Ok(text);
             }
@@ -977,6 +1055,12 @@ impl AcpSession {
                 let Some(params) = event.get("params") else {
                     continue;
                 };
+                if let Some(err) = extract_session_update_error(params) {
+                    if turn_error.is_none() {
+                        turn_error = Some(err);
+                    }
+                    continue;
+                }
                 if let Some(update) = params.get("update") {
                     match update.get("sessionUpdate").and_then(Value::as_str) {
                         Some("agent_thought_chunk") => {
@@ -1070,6 +1154,12 @@ impl AcpSession {
                     }
                 }
                 if let Some(chunk) = extract_update_text(params) {
+                    if let Some(exec_err) = detect_acp_executor_error(&chunk) {
+                        if turn_error.is_none() {
+                            turn_error = Some(exec_err);
+                        }
+                        continue;
+                    }
                     append_acp_text(&mut text, chunk, &mut on_event);
                 }
             }
@@ -1980,6 +2070,137 @@ fn extract_final_text(result: &Value) -> Option<String> {
     None
 }
 
+/// Detect fatal executor failure banners streamed as plain `agent_message_chunk`
+/// text by ACP servers (such as `agy acp` emitting
+/// `"⚠ agent executor error: building toolbox: ..."` and closing with `end_turn`).
+fn detect_acp_executor_error(text: &str) -> Option<String> {
+    let mut rest = text.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    while let Some(after) = rest.strip_prefix('\u{26a0}') {
+        rest = after.trim_start_matches('\u{fe0f}').trim_start();
+    }
+    let lower = rest.to_ascii_lowercase();
+    if lower.starts_with("agent executor error:")
+        || lower.starts_with("acp executor error:")
+        || lower.starts_with("fatal executor error:")
+    {
+        Some(text.trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract an error reported via a `session/update` notification
+/// (`sessionUpdate == "error"` / `"agent_error"` / `"turn_error"` / `"fatal_error"`,
+/// or a top-level `params.error` payload).
+fn extract_session_update_error(params: &Value) -> Option<String> {
+    if let Some(update) = params.get("update") {
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        if matches!(
+            kind,
+            Some("error" | "agent_error" | "turn_error" | "fatal_error")
+        ) {
+            if let Some(err_obj) = update.get("error").filter(|v| !v.is_null()) {
+                if let Some(s) = err_obj.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(format!("ACP session/update error: {s}"));
+                }
+                if err_obj.is_object() {
+                    return Some(format_acp_rpc_error("session/update", err_obj));
+                }
+            }
+            for key in ["message", "detail", "reason"] {
+                if let Some(s) = update
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(format!("ACP session/update error: {s}"));
+                }
+            }
+            if let Some(s) = update_text(update)
+                .map(|t| t.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(format!("ACP session/update error: {s}"));
+            }
+            return Some("ACP session/update reported an error".to_string());
+        }
+    } else if let Some(err_obj) = params.get("error").filter(|v| !v.is_null()) {
+        if let Some(s) = err_obj.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(format!("ACP session/update error: {s}"));
+        }
+        if err_obj.is_object() {
+            return Some(format_acp_rpc_error("session/update", err_obj));
+        }
+        return Some("ACP session/update reported an error".to_string());
+    }
+    None
+}
+
+/// Detect error completions carried inside `session/prompt`'s `result` object
+/// (`stopReason: "error"`, `isError: true`, `status: "error"`, or `result.error`).
+fn extract_prompt_result_error(result: &Value) -> Option<String> {
+    let stop = result
+        .get("stopReason")
+        .or_else(|| result.get("stop_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let stop_is_error = stop.is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "error" | "failed" | "failure" | "executor_error" | "internal_error"
+        )
+    });
+    let flag_is_error = result
+        .get("isError")
+        .or_else(|| result.get("is_error"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let status_is_error = result
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "error" | "failed"));
+    let err_field = result
+        .get("error")
+        .filter(|v| !v.is_null() && *v != &Value::Bool(false));
+
+    if !stop_is_error && !flag_is_error && !status_is_error && err_field.is_none() {
+        return None;
+    }
+
+    if let Some(err_val) = err_field {
+        if let Some(s) = err_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(format!("ACP session/prompt failed: {s}"));
+        }
+        if err_val.is_object() {
+            return Some(format_acp_rpc_error("session/prompt", err_val));
+        }
+    }
+    for key in ["message", "detail", "errorMessage", "error_message"] {
+        if let Some(s) = result
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(format!("ACP session/prompt failed: {s}"));
+        }
+    }
+    if let Some(final_text) = extract_final_text(result) {
+        let trimmed = final_text.trim();
+        if !trimmed.is_empty() {
+            return Some(format!("ACP session/prompt failed: {trimmed}"));
+        }
+    }
+    Some(format!(
+        "ACP session/prompt failed (stopReason={}, isError={flag_is_error})",
+        stop.unwrap_or("error")
+    ))
+}
+
 /// One live stdio wire. Reads are line-oriented; writes are one JSON object
 /// per line, flushed immediately.
 ///
@@ -1993,6 +2214,7 @@ struct Wire {
     stderr: StderrDrain,
     raw_events: Vec<Value>,
     text: String,
+    turn_error: Option<String>,
     permission_requests: usize,
     permission: PermissionPosture,
 }
@@ -2028,6 +2250,7 @@ impl Wire {
             stderr: stderr_drain,
             raw_events: Vec::new(),
             text: String::new(),
+            turn_error: None,
             permission_requests: 0,
             permission,
         })
@@ -2173,7 +2396,19 @@ impl Wire {
         let Some(params) = event.get("params") else {
             return;
         };
+        if let Some(err) = extract_session_update_error(params) {
+            if self.turn_error.is_none() {
+                self.turn_error = Some(err);
+            }
+            return;
+        }
         if let Some(text) = extract_update_text(params) {
+            if let Some(exec_err) = detect_acp_executor_error(&text) {
+                if self.turn_error.is_none() {
+                    self.turn_error = Some(exec_err);
+                }
+                return;
+            }
             self.text.push_str(&text);
         }
     }
@@ -4932,5 +5167,80 @@ done
         }
         assert!(dead, "ACP background child (pid {bg_pid}) leaked as orphan");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reject_posture_picks_first_reject_option_and_falls_back_to_cancelled() {
+        let with_reject = AcpPermissionRequest {
+            title: "Run rg?".into(),
+            tool_name: Some("run_command".into()),
+            tool_kind: Some("execute".into()),
+            options: vec![
+                AcpPermissionOption {
+                    option_id: "allow".into(),
+                    name: "Allow".into(),
+                    kind: Some("allow_once".into()),
+                },
+                AcpPermissionOption {
+                    option_id: "deny".into(),
+                    name: "Deny".into(),
+                    kind: Some("reject_once".into()),
+                },
+            ],
+        };
+        assert_eq!(
+            with_reject.first_reject_answer(),
+            AcpPermissionAnswer::Selected("deny".into())
+        );
+
+        let allow_only = AcpPermissionRequest {
+            title: "Run rg?".into(),
+            tool_name: Some("run_command".into()),
+            tool_kind: Some("execute".into()),
+            options: vec![AcpPermissionOption {
+                option_id: "allow".into(),
+                name: "Allow".into(),
+                kind: Some("allow_once".into()),
+            }],
+        };
+        assert_eq!(
+            allow_only.first_reject_answer(),
+            AcpPermissionAnswer::Cancelled
+        );
+
+        let question = AcpPermissionRequest {
+            title: "Pick one".into(),
+            tool_name: Some("ask".into()),
+            tool_kind: Some("other".into()),
+            options: vec![AcpPermissionOption {
+                option_id: "deny".into(),
+                name: "No".into(),
+                kind: Some("reject_once".into()),
+            }],
+        };
+        assert_eq!(
+            question.first_reject_answer(),
+            AcpPermissionAnswer::Cancelled
+        );
+    }
+
+    #[test]
+    fn acp_executor_and_protocol_error_helpers_reject_silent_ok_misclassification() {
+        let banner = "⚠ agent executor error: building toolbox: tool \"mcp_google-workspace_chat_sendDm\" advertises an invalid parameter schema:";
+        assert!(detect_acp_executor_error(banner).is_some());
+        assert!(detect_acp_executor_error("Normal answer mentioning agent executor error: fixed.").is_none());
+
+        assert!(extract_prompt_result_error(&json!({"stopReason": "error"})).is_some());
+        assert!(extract_prompt_result_error(&json!({"stopReason": "end_turn", "isError": true})).is_some());
+        assert!(extract_prompt_result_error(&json!({"stopReason": "end_turn"})).is_none());
+
+        assert!(extract_session_update_error(&json!({
+            "update": {"sessionUpdate": "error", "message": "toolbox build failed"}
+        }))
+        .is_some());
+        assert!(extract_session_update_error(&json!({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}
+        }))
+        .is_none());
     }
 }

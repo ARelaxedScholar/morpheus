@@ -501,6 +501,7 @@ Reviewer verdict format errors are repaired without re-running the implementer. 
 - **Operator notes:** `morpheus learn "<fact>"` (or `/learn <fact>`) stores what you typed as an `operator` card immediately (no Mark, no model, no key) and the next turn carries it. It is labelled `[operator]`, never `[verified]`; `/unlearn <slug>` forgets it (the ledger Mark, if any, stays).
 - **Automatic recall:** A passing check promotes its card without a second command, and relevant cards are injected into every granted turn (freehand included). Ranking is recency x use: cards decay on a 14-day half-life and rise as they are actually used, and cards with no keyword overlap are not recalled. `morpheus learn` / `/learn` is deterministic by default; `--model` opt-in lets a lower-tier model rewrite a Mark into friendlier prose, and the evidence footer is appended afterwards, so a paraphrase can never erase provenance. Full design: [docs/memory.md](memory.md).
 - **Large output handles:** Large tool outputs are stored as SHA-256 blobs under `profiles/<profile>/handles/` and recalled on demand via `read_handle` instead of bloating your prompt.
+- **Self-Improvement Memory (SIM) & Continual RSI (`arXiv:2611.18856v2`):** Optimizer-facing harness memory under `profiles/<profile>/sim/sim.json` (`morpheus sim status|list|show|record|render|import|export|clear`, `morpheus evolve --suite <suite.json>`, and `/sim` in the TUI) groups harness edits by root-cause diagnosis with pre-evaluation `predicted` vs. post-evaluation `fixed`/`missed` outcomes, `passed/total` trials, rationale, and provenance, enforces a Verus-verified `evolve`/`held_out` split firewall across `full`, `problem-only`, `harness-transfer`, and `cold-start` conditions, and carries SIM provenance across `/swap` and `/ask` worktree fixes when present.
 - **Persistent preferences:** Your last harness, model, provider, role, theme, thinking effort, and `/naked` preference are saved to `~/.config/morpheus/prefs.json`.
 
 ---
@@ -524,6 +525,7 @@ morpheus-core     Small pure policy kernel (Verus-checked via Edelweiss, 1,615 L
 - **Guaranteed loop termination:** each step consumes exactly 1 fuel unit and stops at `0`.
 - **Verified-only promotion:** checkpoint states (`mark.rs`) only reach verified status through a passing deterministic verifier, never narrative output.
 - **Structured-only boundaries:** when a role requires machine-readable output (`barricade.rs`), prose is refused at the edge.
+- **SIM & Continual RSI invariants (`sim.rs`):** disjoint `evolve`/`held_out` split hygiene and functional non-interference (held-out outcomes cannot influence optimizer feedback or SIM transitions), pre-evaluation prediction partitioning (`fixed` disjoint from `missed`, `fixed | missed == predicted`), exact integer cross-product trial scoring (`p1 * t2` vs. `p2 * t1` bounded up to `10^9` trials without IEEE-754 float rounding), lossless identical-root-cause merging, four-condition projections, and fuel-bounded Equation (3) round transitions.
 
 ### Scope & TCB Boundary
 

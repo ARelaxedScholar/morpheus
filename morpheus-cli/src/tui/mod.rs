@@ -1656,6 +1656,7 @@ enum WorkerResult {
     Assistant {
         acp_session_id: Option<String>,
         harness: String,
+        turn_role: String,
         text: String,
         tools: Vec<ToolPill>,
         footer: String,
@@ -4987,6 +4988,10 @@ struct TuiState {
     busy_since: Option<Instant>,
     started_at: Instant,
     worker_rx: Option<Receiver<WorkerMsg>>,
+    /// Role active when the currently running worker turn was dispatched, so
+    /// streaming/final fuel updates from an old role never poison a newly
+    /// switched role's fuel ceiling.
+    in_flight_turn_role: Option<String>,
     /// Plan execution thread. Kept until its completion message arrives so a
     /// cancelled plan cannot be replaced by a concurrent new plan.
     plan_thread: Option<std::thread::JoinHandle<()>>,
@@ -5528,6 +5533,7 @@ impl TuiState {
             busy_since: None,
             started_at: Instant::now(),
             worker_rx: None,
+            in_flight_turn_role: None,
             plan_thread: None,
             plan_cancel_requested: false,
             decisions: Default::default(),
@@ -8492,6 +8498,13 @@ impl TuiState {
                 .unwrap_or(FreehandMode::Off);
         } else {
             self.role = "orchestrator".into();
+            let fallback_max = self
+                .open_engine()
+                .ok()
+                .and_then(|e| e.profile("orchestrator").ok().map(|p| p.max_fuel))
+                .unwrap_or(50);
+            self.max_fuel = fallback_max;
+            self.fuel = fallback_max;
         }
         if let Some(sup) = self.orchestrator_team.supervisor.clone() {
             self.apply_role_binding(&sup);
@@ -9114,7 +9127,9 @@ impl TuiState {
                                 turn,
                                 remaining_fuel,
                             } => {
-                                self.fuel = remaining_fuel;
+                                if self.in_flight_turn_role.as_deref() == Some(self.role.as_str()) {
+                                    self.fuel = remaining_fuel.min(self.max_fuel);
+                                }
                                 self.live_phase_thought = false;
                                 self.live_status =
                                     Some(format!("turn {turn} · fuel {remaining_fuel}"));
@@ -9185,7 +9200,9 @@ impl TuiState {
                                 );
                             }
                             BuiltinEvent::Fuel { remaining_fuel, .. } => {
-                                self.fuel = remaining_fuel;
+                                if self.in_flight_turn_role.as_deref() == Some(self.role.as_str()) {
+                                    self.fuel = remaining_fuel.min(self.max_fuel);
+                                }
                             }
                             BuiltinEvent::Truncated {
                                 turn,
@@ -9454,6 +9471,7 @@ impl TuiState {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .clear();
             self.worker_rx = None;
+            self.in_flight_turn_role = None;
             self.busy_since = None;
             self.live_status = None;
             self.reset_live_stream();
@@ -9579,6 +9597,7 @@ impl TuiState {
                 },
             );
             self.worker_rx = None;
+            self.in_flight_turn_role = None;
             self.busy_since = None;
             self.live_status = None;
             self.approval_modal = None;
@@ -9601,6 +9620,7 @@ impl TuiState {
                 WorkerResult::Assistant {
                     acp_session_id,
                     harness,
+                    turn_role,
                     text,
                     tools,
                     footer,
@@ -9608,8 +9628,11 @@ impl TuiState {
                     usage,
                 } => {
                     if let Some(f) = next_fuel {
-                        self.fuel = f;
+                        if turn_role.is_empty() || self.role == turn_role {
+                            self.fuel = f.min(self.max_fuel);
+                        }
                     }
+                    self.fuel = self.fuel.min(self.max_fuel);
                     if !harness.starts_with("$ ") {
                         self.usage_ledger.record_turn(&harness, &self.model, usage);
                         self.harness_tax.record_turn_usage(&harness, usage);
@@ -9821,6 +9844,9 @@ impl TuiState {
                     detail,
                     ledger,
                 } => {
+                    if reason == RefusalReason::BudgetExhausted && self.fuel > self.max_fuel {
+                        self.fuel = self.max_fuel;
+                    }
                     diagnostics::record_error(
                         format!("refusal:{reason:?}"),
                         Some("tui"),
@@ -9918,6 +9944,7 @@ impl TuiState {
             self.finish_plan_thread();
             self.plan_cancel_requested = false;
             self.worker_rx = None;
+            self.in_flight_turn_role = None;
             self.busy_since = None;
             self.live_status = None;
             self.plan_mode = PlanMode::Off;
@@ -13017,10 +13044,27 @@ impl TuiState {
                         .usage_ledger
                         .format_compact_summary()
                         .unwrap_or_else(|| "none yet".to_string());
+                    let sim_line = if engine.sim().exists() {
+                        engine
+                            .sim()
+                            .load()
+                            .ok()
+                            .filter(|d| !d.problems.is_empty())
+                            .map(|d| {
+                                format!(
+                                    "\nsim       {} problems · {} attempts",
+                                    d.problems.len(),
+                                    d.total_attempts()
+                                )
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     self.push_system(
                         "status",
                         format!(
-                            "workspace {}\nrole      {} · harness {} ({})\nmodel     {} ({})\ntokens    {}\nfuel      {}/{}\nledger    {} · tab {}\ncards     {} · latest mark {}",
+                            "workspace {}\nrole      {} · harness {} ({})\nmodel     {} ({})\ntokens    {}\nfuel      {}/{}\nledger    {} · tab {}\ncards     {} · latest mark {}{}",
                             self.dir.display(),
                             self.role,
                             theme::harness_display(&self.harness),
@@ -13034,6 +13078,34 @@ impl TuiState {
                             self.tab,
                             cards,
                             theme::mark_label(self.mark),
+                            sim_line,
+                        ),
+                        SystemTone::Accent,
+                    );
+                }
+            }
+            "fuel" => {
+                if rest.first().copied() == Some("reset") {
+                    if let Ok(engine) = self.open_engine() {
+                        if let Ok(profile) = engine.profile(&self.role) {
+                            self.max_fuel = profile.max_fuel;
+                        }
+                    }
+                    self.fuel = self.max_fuel;
+                    self.push_system(
+                        "fuel reset",
+                        format!(
+                            "role {} · fuel {}/{}\nInteractive turns start from max_fuel; autonomous, /goal, and plan-repair loops hard-stop at 0.",
+                            self.role, self.fuel, self.max_fuel
+                        ),
+                        SystemTone::Success,
+                    );
+                } else {
+                    self.push_system(
+                        "fuel",
+                        format!(
+                            "role {} · fuel {}/{}\nInteractive turns start with the active role's max_fuel; autonomous, /goal, and plan-repair loops decrement until 0.\nRun `/fuel reset` to restore fuel now, or edit `.morpheus/profiles/{}.toml` to change `max_fuel`.",
+                            self.role, self.fuel, self.max_fuel, self.role
                         ),
                         SystemTone::Accent,
                     );
@@ -13132,6 +13204,50 @@ impl TuiState {
                     };
                     self.push_system("cards", body, SystemTone::Accent);
                 }
+            }
+            "sim" => {
+                match self.open_engine() {
+                    Ok(engine) => {
+                        let (title, body, is_error) = crate::sim_cmd::tui_sim_dispatch(
+                            &engine,
+                            &self.harness,
+                            &self.model,
+                            &rest,
+                        );
+                        let tone = if is_error {
+                            SystemTone::Error
+                        } else if title.contains("recorded") || title.contains("cleared") {
+                            SystemTone::Success
+                        } else {
+                            SystemTone::Accent
+                        };
+                        self.push_system(title, body, tone);
+                    }
+                    Err(error) => {
+                        self.push_system("sim error", error.to_string(), SystemTone::Error);
+                    }
+                }
+            }
+            "evolve" => {
+                let status_suffix = match self.open_engine() {
+                    Ok(engine) => {
+                        let (_, status_body, _) = crate::sim_cmd::tui_sim_dispatch(
+                            &engine,
+                            &self.harness,
+                            &self.model,
+                            &["status"],
+                        );
+                        format!("\n\n{status_body}")
+                    }
+                    Err(_) => String::new(),
+                };
+                self.push_system(
+                    "evolve (CRSI)",
+                    format!(
+                        "Run Continual RSI from the CLI:\n  morpheus evolve --suite <tasks.json> --rounds 5 --candidates 2\nInspect or record SIM entries in-pane with `/sim [status|list|show <id>|record <cause> :: <edit>|prompt|clear]`.{status_suffix}"
+                    ),
+                    SystemTone::Accent,
+                );
             }
             "learn" => {
                 let request = crate::learn::LearnRequest::parse(&rest);
@@ -13673,6 +13789,7 @@ impl TuiState {
         self.next_turn_id = self.next_turn_id.wrapping_add(1);
         let turn = TurnToken::new(self.next_turn_id);
         self.worker_rx = Some(rx);
+        self.in_flight_turn_role = Some(self.role.clone());
         self.busy_since = Some(Instant::now());
         self.live_tools.clear();
         self.reset_live_stream();
@@ -13760,6 +13877,7 @@ impl TuiState {
             }
             let _ = tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
                 harness: format!("$ {cmd_owned}"),
+                turn_role: String::new(),
                 acp_session_id: None,
                 text: body,
                 tools: Vec::new(),
@@ -14796,6 +14914,7 @@ impl TuiState {
         }));
         let (tx, rx) = mpsc::channel();
         self.worker_rx = Some(rx);
+        self.in_flight_turn_role = Some(self.role.clone());
         self.busy_since = Some(Instant::now());
         self.live_status = Some(format!("{harness} · loading native ACP session…"));
         std::thread::spawn(move || {
@@ -15605,6 +15724,7 @@ impl TuiState {
             let _ = journal.update(|run| run.status = PlanRunStatus::Running);
         }
         self.worker_rx = Some(rx);
+        self.in_flight_turn_role = Some(self.role.clone());
         self.busy_since = Some(Instant::now());
         // Stay AwaitingPlan while executing: the next assistant reply we accept
         // is the synthesis turn, which flips to Synthesizing on PlanDone.
@@ -16042,6 +16162,7 @@ impl TuiState {
         self.next_turn_id = self.next_turn_id.wrapping_add(1);
         let turn = TurnToken::new(self.next_turn_id);
         self.worker_rx = Some(rx);
+        self.in_flight_turn_role = Some(self.role.clone());
         self.busy_since = Some(Instant::now());
         self.live_tools.clear();
         self.reset_live_stream();
@@ -16082,6 +16203,16 @@ impl TuiState {
         let sandbox_mode = self.sandbox_mode;
         let goal_mode = self.goal_mode.clone();
         let dry_run = self.dry_run;
+        // Option A: match built-in `morpheus` (`builtin_loop.rs`) by scoping
+        // fuel per fresh operator-initiated prompt on interactive external CLIs,
+        // while autonomous/internal/plan-repair/synthesis/goal loops still
+        // decrement strictly within `max_fuel` and hard-stop cleanly at 0.
+        let fresh_operator_prompt =
+            !internal && matches!(self.plan_mode, PlanMode::Off | PlanMode::AwaitingPlan);
+        if fresh_operator_prompt && !is_builtin_harness(&self.harness) {
+            self.fuel = self.max_fuel;
+        }
+        self.fuel = self.fuel.min(self.max_fuel);
         let fuel = self.fuel;
         let warm_acp = Arc::clone(&self.warm_acp);
         let warm_codex = Arc::clone(&self.warm_codex);
@@ -16464,6 +16595,7 @@ fn execute_worker(
                 );
                 return WorkerResult::Assistant {
                     harness: "morpheus".into(),
+                    turn_role: role.to_string(),
                     acp_session_id: None,
                     text: res.final_text,
                     tools: Vec::new(),
@@ -16709,6 +16841,7 @@ fn execute_worker(
                 turn.finish();
                 return WorkerResult::Assistant {
                     harness: spec.name.to_string(),
+                    turn_role: role.to_string(),
                     acp_session_id: None,
                     text: if text.trim().is_empty() {
                         "(no output)".to_string()
@@ -16838,8 +16971,13 @@ fn execute_worker(
         {
             let _ = tx.send(WorkerMsg::Status(format!("setting {} model…", spec.name)));
             let switched = if let Some(lvl) = ctx.thinking_effort.as_deref() {
-                let with_effort = format!("{}-{lvl}", ctx.model);
-                warm.session.set_model(&with_effort) || warm.session.set_model(&ctx.model)
+                let suffix = format!("-{lvl}");
+                if ctx.model.ends_with(&suffix) {
+                    warm.session.set_model(&ctx.model)
+                } else {
+                    let with_effort = format!("{}{suffix}", ctx.model);
+                    warm.session.set_model(&with_effort) || warm.session.set_model(&ctx.model)
+                }
             } else {
                 warm.session.set_model(&ctx.model)
             };
@@ -16915,7 +17053,7 @@ fn execute_worker(
                 match acp_permission {
                     PermissionPosture::Allow => request.first_allow_answer(),
                     // Reject refuses anything that would need approval.
-                    _ => AcpPermissionAnswer::Cancelled,
+                    _ => request.first_reject_answer(),
                 }
             },
         ) {
@@ -16954,6 +17092,7 @@ fn execute_worker(
                 turn.finish();
                 return WorkerResult::Assistant {
                     harness: spec.name.to_string(),
+                    turn_role: role.to_string(),
                     acp_session_id: Some(warm.session.session_id().to_owned()),
                     text: final_text,
                     tools: Vec::new(),
@@ -17067,6 +17206,7 @@ fn execute_worker(
             });
             WorkerResult::Assistant {
                 harness: spec.name.to_string(),
+                turn_role: role.to_string(),
                 acp_session_id: None,
                 text,
                 tools: Vec::new(),

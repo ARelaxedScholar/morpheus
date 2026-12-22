@@ -45,6 +45,7 @@ pub mod sandbox;
 pub mod secrets;
 pub mod self_exec;
 pub mod sessions;
+pub mod sim;
 pub mod skill_dag;
 pub mod skill_mine;
 pub mod skills;
@@ -59,6 +60,7 @@ pub mod voice;
 pub use acp::{
     run_acp_logout, run_acp_prompt, AcpCancelHandle, AcpEvent, AcpPermissionAnswer,
     AcpPermissionOption, AcpPermissionRequest, AcpRunResult, AcpSession, ContextUsage,
+    ACP_READ_ONLY_DENIAL_RECOVERY_PROMPT,
 };
 pub use adapters::{
     acp_command_for, acp_permission_args, acp_permission_args_for, adapter_for, all_harness_specs,
@@ -80,19 +82,21 @@ pub use agents::{
     MAX_NATIVE_SUBAGENTS_PER_PARENT,
 };
 pub use ask::{
-    build_ask_prompt, build_fix_worker_args, build_fix_worker_prompt, ensure_morpheus_git_checkout,
+    build_ask_prompt, build_fix_worker_args, build_fix_worker_prompt,
+    build_fix_worker_prompt_with_sim, ensure_morpheus_git_checkout,
     ensure_morpheus_source_checkout, format_fix_next_steps, format_keybindings_summary,
     is_valid_morpheus_checkout, morpheus_source_cache_dir, parse_bug_proposal,
-    prepare_fix_worktree, read_morpheus_source_file, resolve_morpheus_source, run_ask_fix_worker,
-    search_morpheus_source, AskDiagnosticEvent, AskFixWorkerConfig, AskFixWorkerResult,
-    AskPromptInput, AskRuntimeMeta, AskSessionSnapshot, AskSourceExcerpt, AskTurnExcerpt,
-    BugFixProposal, BuildInfo, FixWorktreePrep, MorpheusSearchHit, MorpheusSource,
-    MorpheusSourceKind, SelfKnowledge, DEFAULT_FIX_WORKER_MAX_OUTPUT_BYTES,
-    DEFAULT_FIX_WORKER_TIMEOUT, DEFAULT_MORPHEUS_SOURCE_REPO, DEFAULT_SOURCE_CLONE_TIMEOUT,
-    MAX_ASK_DIAGNOSTIC_EVENTS, MAX_ASK_HISTORY_TURNS, MAX_ASK_PROMPT_BYTES, MAX_ASK_RECENT_TURNS,
-    MAX_ASK_TURNS_TOTAL_BYTES, MAX_ASK_TURN_EXCERPT_BYTES, MAX_PROPOSAL_AREA_CHARS,
-    MAX_PROPOSAL_FILES, MAX_PROPOSAL_REPRO_CHARS, MAX_PROPOSAL_SUMMARY_CHARS,
-    MAX_PROPOSAL_TITLE_CHARS, MAX_SOURCE_FILE_BYTES, MAX_SOURCE_SEARCH_HITS,
+    prepare_fix_worktree, read_morpheus_source_file, record_ask_fix_to_sim,
+    resolve_morpheus_source, run_ask_fix_worker, search_morpheus_source, AskDiagnosticEvent,
+    AskFixWorkerConfig, AskFixWorkerResult, AskPromptInput, AskRuntimeMeta, AskSessionSnapshot,
+    AskSourceExcerpt, AskTurnExcerpt, BugFixProposal, BuildInfo, FixWorktreePrep,
+    MorpheusSearchHit, MorpheusSource, MorpheusSourceKind, SelfKnowledge,
+    DEFAULT_FIX_WORKER_MAX_OUTPUT_BYTES, DEFAULT_FIX_WORKER_TIMEOUT, DEFAULT_MORPHEUS_SOURCE_REPO,
+    DEFAULT_SOURCE_CLONE_TIMEOUT, MAX_ASK_DIAGNOSTIC_EVENTS, MAX_ASK_HISTORY_TURNS,
+    MAX_ASK_PROMPT_BYTES, MAX_ASK_RECENT_TURNS, MAX_ASK_TURNS_TOTAL_BYTES,
+    MAX_ASK_TURN_EXCERPT_BYTES, MAX_PROPOSAL_AREA_CHARS, MAX_PROPOSAL_FILES,
+    MAX_PROPOSAL_REPRO_CHARS, MAX_PROPOSAL_SUMMARY_CHARS, MAX_PROPOSAL_TITLE_CHARS,
+    MAX_SOURCE_FILE_BYTES, MAX_SOURCE_SEARCH_HITS,
 };
 pub use barricade::{reviewer_verdict_schema, BarricadeOutcome, ReviewerFinding, ReviewerVerdict};
 pub use builtin_loop::{CompactionDecision, CompactionKind, DEDUP_TOOL_OUTPUT_MIN_BYTES};
@@ -224,6 +228,20 @@ pub use sessions::{
     ResumableSession, SessionLineage, SessionLineageRecord, SessionResolution, SessionSearchQuery,
     SessionSearchReport, SessionSearchStop, SessionSource, TabRenameReport,
     HANDOFF_MAX_USER_MESSAGES,
+};
+pub use sim::{
+    collect_editable_harness_files, deterministic_key64, normalize_root_cause,
+    parse_sim_condition, partition_tasks_deterministic, reconcile_task_predictions_verified,
+    render_sim_ask_context, render_sim_handoff_summary, render_sim_prompt_block, run_crsi,
+    score_percentage_2dp, sim_condition_label, sim_document_json, sim_projection_summary,
+    validate_editable_harness_path, CandidateProposal, CommandTaskEvaluator, CrsiOptimizer,
+    CrsiProposeContext, CrsiRoundRecord, CrsiRunConfig, CrsiRunReport, CrsiScreenContext,
+    CrsiSelectContext, CrsiSplitTag, CrsiSuiteManifest, CrsiTaskEvaluator, CrsiTaskSpec,
+    EvaluatedCandidate, EvolveFeedback, EvolveTaskFeedback, HarnessFileEdit, HarnessSnapshot,
+    HeldOutScoreOnly, ProviderCrsiOptimizer, RolloutOutcome, SimAttempt, SimDocument,
+    SimProblemEntry, SimRecordInput, SimStore, DEFAULT_CRSI_CANDIDATES, DEFAULT_CRSI_ROUNDS,
+    DEFAULT_TASK_VERIFY_TIMEOUT_MS, MAX_ROLLOUT_TRACE_BYTES, MAX_SIM_ASK_CONTEXT_CHARS,
+    MAX_SIM_HANDOFF_SUMMARY_CHARS, SIM_SCHEMA_VERSION,
 };
 pub use skill_dag::{
     evaluate_guard, execute_compiled_skill, parse_compiled_skill, parse_step_out, render_template,

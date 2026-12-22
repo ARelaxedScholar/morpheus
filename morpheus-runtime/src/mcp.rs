@@ -812,7 +812,7 @@ impl McpRegistry {
                         name: tool.name,
                         qualified_name,
                         description: tool.description,
-                        input_schema: tool.input_schema,
+                        input_schema: sanitize_mcp_input_schema(&tool.input_schema),
                         read_only: tool.read_only,
                     },
                 ));
@@ -1687,12 +1687,13 @@ impl McpToolInfo {
                 .unwrap_or(""),
             4_000,
         );
-        let input_schema = value
+        let raw_schema = value
             .get("inputSchema")
             .or_else(|| value.get("input_schema"))
             .cloned()
             .filter(Value::is_object)
             .unwrap_or_else(default_input_schema);
+        let input_schema = sanitize_mcp_input_schema(&raw_schema);
         let read_only = value
             .pointer("/annotations/readOnlyHint")
             .and_then(Value::as_bool)
@@ -3167,7 +3168,7 @@ fn read_disk_tools_in(
     }
     match cache.error {
         Some(error) => Some(Err(error)),
-        None => Some(Ok(cache.tools)),
+        None => Some(Ok(sanitize_tool_info_vec(cache.tools))),
     }
 }
 
@@ -3264,7 +3265,7 @@ fn cached_tools_without_connect(server: &McpServer) -> Option<Vec<McpToolInfo>> 
     if let Ok(cache) = tool_cache().lock() {
         if let Some((at, tools)) = cache.get(&key) {
             if at.elapsed() < TOOL_CACHE_TTL {
-                return Some(tools.clone());
+                return Some(sanitize_tool_info_vec(tools.clone()));
             }
         }
     }
@@ -3370,7 +3371,7 @@ fn list_tools_cached(server: &McpServer) -> Result<Vec<McpToolInfo>> {
     if let Ok(cache) = tool_cache().lock() {
         if let Some((at, tools)) = cache.get(&key) {
             if at.elapsed() < TOOL_CACHE_TTL {
-                return Ok(tools.clone());
+                return Ok(sanitize_tool_info_vec(tools.clone()));
             }
         }
     }
@@ -3722,7 +3723,7 @@ impl McpManager {
                         name: tool.name.clone(),
                         qualified_name,
                         description: truncate_text(tool.description.trim(), 240),
-                        input_schema: tool.input_schema.clone(),
+                        input_schema: sanitize_mcp_input_schema(&tool.input_schema),
                         read_only: tool.read_only,
                     },
                 ));
@@ -3779,7 +3780,8 @@ impl McpManager {
                         truncate_text(tool.description.trim(), 512)
                     )
                 };
-                let schema_len = serde_json::to_vec(&tool.input_schema)
+                let parameters = sanitize_mcp_input_schema(&tool.input_schema);
+                let schema_len = serde_json::to_vec(&parameters)
                     .map(|bytes| bytes.len())
                     .unwrap_or(usize::MAX);
                 if schema_len > 64 * 1024
@@ -3788,7 +3790,6 @@ impl McpManager {
                     continue;
                 }
                 schema_bytes = schema_bytes.saturating_add(schema_len);
-                let parameters = tool.input_schema.clone();
                 definitions.push(ToolDefinition {
                     name: std::borrow::Cow::Owned(exposed.clone()),
                     description: std::borrow::Cow::Owned(description),
@@ -4083,6 +4084,532 @@ fn sanitize_component(raw: &str) -> String {
         format!("{}_{}", truncate_ascii(&out, 39), &hash[..8])
     } else {
         out
+    }
+}
+
+fn sanitize_tool_info_vec(mut tools: Vec<McpToolInfo>) -> Vec<McpToolInfo> {
+    for tool in &mut tools {
+        tool.input_schema = sanitize_mcp_input_schema(&tool.input_schema);
+    }
+    tools
+}
+
+/// Recursively sanitize an MCP JSON Schema so invalid or unsupported Perl/PCRE
+/// `pattern` regular expressions (lookarounds `(?!`, `(?=`, `(?<=`, `(?<!`,
+/// backreferences `\1`..`\9`, possessive quantifiers, unclosed classes/groups)
+/// are stripped before provider or ACP toolbox compilers reject the whole tool,
+/// while preserving all valid RE2 patterns and every sibling schema field.
+pub fn sanitize_mcp_input_schema(schema: &Value) -> Value {
+    sanitize_schema_node(schema, false, 0)
+}
+
+const MAX_SCHEMA_SANITIZE_DEPTH: usize = 64;
+
+fn sanitize_schema_node(value: &Value, is_named_subschema_map: bool, depth: usize) -> Value {
+    if depth > MAX_SCHEMA_SANITIZE_DEPTH {
+        return value.clone();
+    }
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| sanitize_schema_node(item, false, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            if is_named_subschema_map {
+                // Keys here are property or `$defs`/`definitions` names (e.g. a
+                // tool parameter literally named `"pattern"`), never keywords.
+                for (name, subschema) in map {
+                    out.insert(
+                        name.clone(),
+                        sanitize_schema_node(subschema, false, depth + 1),
+                    );
+                }
+                return Value::Object(out);
+            }
+
+            for (key, val) in map {
+                match key.as_str() {
+                    "pattern" => {
+                        if let Some(pat) = val.as_str() {
+                            if is_valid_re2_pattern(pat) {
+                                out.insert(key.clone(), Value::String(pat.to_string()));
+                            }
+                        }
+                    }
+                    "patternProperties" => {
+                        if let Some(pat_map) = val.as_object() {
+                            let mut clean_map = serde_json::Map::with_capacity(pat_map.len());
+                            for (pat_key, subschema) in pat_map {
+                                if is_valid_re2_pattern(pat_key) {
+                                    clean_map.insert(
+                                        pat_key.clone(),
+                                        sanitize_schema_node(subschema, false, depth + 1),
+                                    );
+                                }
+                            }
+                            if !clean_map.is_empty() {
+                                out.insert(key.clone(), Value::Object(clean_map));
+                            }
+                        }
+                    }
+                    "properties" | "$defs" | "definitions" | "dependentSchemas"
+                    | "dependencies" => {
+                        out.insert(key.clone(), sanitize_schema_node(val, true, depth + 1));
+                    }
+                    _ => {
+                        out.insert(key.clone(), sanitize_schema_node(val, false, depth + 1));
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        _ => value.clone(),
+    }
+}
+
+const MAX_RE2_GROUP_DEPTH: usize = 64;
+const MAX_RE2_REPEAT: u32 = 1000;
+
+/// Validate that `pattern` uses only portable RE2 regular expression syntax
+/// accepted by strict provider/ACP schema validators (rejecting Perl lookaround,
+/// backreferences, possessive quantifiers, unknown escapes, and syntax errors).
+pub fn is_valid_re2_pattern(pattern: &str) -> bool {
+    let mut validator = Re2Validator {
+        chars: pattern.chars().collect(),
+        pos: 0,
+    };
+    validator.parse_expr(0, false) && validator.pos == validator.chars.len()
+}
+
+#[derive(Clone, Copy)]
+enum ClassAtom {
+    Single(char),
+    Set,
+}
+
+struct Re2Validator {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl Re2Validator {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<char> {
+        self.chars.get(self.pos + offset).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn parse_expr(&mut self, depth: usize, in_group: bool) -> bool {
+        if depth > MAX_RE2_GROUP_DEPTH {
+            return false;
+        }
+        loop {
+            if !self.parse_branch(depth, in_group) {
+                return false;
+            }
+            if self.peek() == Some('|') {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    fn parse_branch(&mut self, depth: usize, in_group: bool) -> bool {
+        let mut can_quantify = false;
+        while let Some(ch) = self.peek() {
+            match ch {
+                '|' => break,
+                ')' => {
+                    if in_group {
+                        break;
+                    }
+                    return false;
+                }
+                '^' | '$' => {
+                    self.next();
+                    can_quantify = false;
+                }
+                '*' | '+' | '?' => {
+                    if !can_quantify {
+                        return false;
+                    }
+                    self.next();
+                    if !self.consume_quantifier_modifier() {
+                        return false;
+                    }
+                    can_quantify = false;
+                }
+                '{' => {
+                    if !can_quantify || !self.parse_counted_repeat() {
+                        return false;
+                    }
+                    if !self.consume_quantifier_modifier() {
+                        return false;
+                    }
+                    can_quantify = false;
+                }
+                '.' => {
+                    self.next();
+                    can_quantify = true;
+                }
+                '[' => {
+                    self.next();
+                    if !self.parse_char_class() {
+                        return false;
+                    }
+                    can_quantify = true;
+                }
+                '(' => {
+                    self.next();
+                    match self.parse_group(depth + 1) {
+                        Some(quantifiable) => can_quantify = quantifiable,
+                        None => return false,
+                    }
+                }
+                '\\' => {
+                    self.next();
+                    match self.parse_outer_escape() {
+                        Some(quantifiable) => can_quantify = quantifiable,
+                        None => return false,
+                    }
+                }
+                _ => {
+                    self.next();
+                    can_quantify = true;
+                }
+            }
+        }
+        true
+    }
+
+    fn consume_quantifier_modifier(&mut self) -> bool {
+        match self.peek() {
+            // Lazy quantifier (`*?`, `+?`, `??`, `{n,m}?`) is valid RE2,
+            // provided no extra quantifier immediately stacks onto it.
+            Some('?') => {
+                self.next();
+                !matches!(self.peek(), Some('*' | '+' | '?' | '{'))
+            }
+            // Possessive (`*+`, `++`, `?+`, `{n,m}+`) or stacked (`**`) is rejected by RE2.
+            Some('*' | '+' | '{') => false,
+            _ => true,
+        }
+    }
+
+    fn parse_counted_repeat(&mut self) -> bool {
+        if self.next() != Some('{') {
+            return false;
+        }
+        let Some(min) = self.parse_repeat_num() else {
+            return false;
+        };
+        if min > MAX_RE2_REPEAT {
+            return false;
+        }
+        match self.next() {
+            Some('}') => true,
+            Some(',') => {
+                if self.peek() == Some('}') {
+                    self.next();
+                    return true;
+                }
+                let Some(max) = self.parse_repeat_num() else {
+                    return false;
+                };
+                if max > MAX_RE2_REPEAT || min > max {
+                    return false;
+                }
+                self.next() == Some('}')
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_repeat_num(&mut self) -> Option<u32> {
+        let start = self.pos;
+        let mut val: u32 = 0;
+        while let Some(c) = self.peek() {
+            if !c.is_ascii_digit() {
+                break;
+            }
+            self.next();
+            val = val.checked_mul(10)?.checked_add(c as u32 - '0' as u32)?;
+        }
+        (self.pos > start).then_some(val)
+    }
+
+    /// Parse after `(`. Returns `Some(is_quantifiable)` if valid, `None` if invalid.
+    fn parse_group(&mut self, depth: usize) -> Option<bool> {
+        if self.peek() != Some('?') {
+            if !self.parse_expr(depth, true) || self.next() != Some(')') {
+                return None;
+            }
+            return Some(true);
+        }
+        self.next(); // consume '?'
+        match self.peek()? {
+            // Perl lookahead, atomic group, conditional, comment, recursion/subroutine: all invalid in RE2.
+            '=' | '!' | '>' | '(' | '#' | '&' | 'R' | '0'..='9' => None,
+            ':' => {
+                self.next();
+                if !self.parse_expr(depth, true) || self.next() != Some(')') {
+                    return None;
+                }
+                Some(true)
+            }
+            'P' => {
+                self.next();
+                // `(?P<name>...)` is valid RE2; `(?P=name)` and `(?P>name)` are Perl backrefs/subroutines.
+                if self.next() != Some('<') || !self.consume_group_name_until_gt() {
+                    return None;
+                }
+                if !self.parse_expr(depth, true) || self.next() != Some(')') {
+                    return None;
+                }
+                Some(true)
+            }
+            '<' => {
+                self.next();
+                // `(?<=...)` and `(?<!...)` are Perl lookbehinds (rejected!).
+                if matches!(self.peek(), Some('=' | '!')) || !self.consume_group_name_until_gt() {
+                    return None;
+                }
+                if !self.parse_expr(depth, true) || self.next() != Some(')') {
+                    return None;
+                }
+                Some(true)
+            }
+            // Inline RE2 flags: `(?imsU-imsU)` or `(?imsU-imsU:...)`.
+            'i' | 'm' | 's' | 'U' | '-' => {
+                let mut saw_flag = false;
+                let mut after_dash = false;
+                let mut saw_after_dash = false;
+                while let Some(c) = self.peek() {
+                    match c {
+                        'i' | 'm' | 's' | 'U' => {
+                            self.next();
+                            saw_flag = true;
+                            if after_dash {
+                                saw_after_dash = true;
+                            }
+                        }
+                        '-' if !after_dash => {
+                            self.next();
+                            after_dash = true;
+                        }
+                        ':' => {
+                            if !saw_flag || (after_dash && !saw_after_dash) {
+                                return None;
+                            }
+                            self.next();
+                            if !self.parse_expr(depth, true) || self.next() != Some(')') {
+                                return None;
+                            }
+                            return Some(true);
+                        }
+                        ')' => {
+                            if !saw_flag || (after_dash && !saw_after_dash) {
+                                return None;
+                            }
+                            self.next();
+                            return Some(false);
+                        }
+                        _ => return None,
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn consume_group_name_until_gt(&mut self) -> bool {
+        let Some(first) = self.next() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return false;
+        }
+        while let Some(c) = self.next() {
+            if c == '>' {
+                return true;
+            }
+            if !(c.is_ascii_alphanumeric() || c == '_') {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Parse escape sequence outside `[...]`. Returns `Some(is_quantifiable)`.
+    fn parse_outer_escape(&mut self) -> Option<bool> {
+        let esc = self.next()?;
+        match esc {
+            // Backreferences `\1`..`\9` are rejected by RE2.
+            '1'..='9' => None,
+            '0' => {
+                if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                Some(true)
+            }
+            'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'a' | 'f' | 'n' | 'r' | 't' | 'v' => Some(true),
+            'b' | 'B' | 'A' | 'z' => Some(false),
+            'x' => self.parse_hex_escape().map(|_| true),
+            'p' | 'P' => self.parse_unicode_prop().then_some(true),
+            c if !c.is_ascii_alphanumeric() => Some(true),
+            // Reject Perl/unknown letter escapes (`\Z`, `\G`, `\K`, `\R`, `\X`, `\k`, `\g`, `\u`, `\Q`, `\E`, ...).
+            _ => None,
+        }
+    }
+
+    fn parse_hex_escape(&mut self) -> Option<char> {
+        if self.peek() == Some('{') {
+            self.next();
+            let start = self.pos;
+            let mut code: u32 = 0;
+            while let Some(c) = self.peek() {
+                if c == '}' {
+                    self.next();
+                    if self.pos - 1 == start || self.pos - 1 - start > 6 {
+                        return None;
+                    }
+                    return char::from_u32(code);
+                }
+                let digit = c.to_digit(16)?;
+                self.next();
+                code = code.checked_mul(16)?.checked_add(digit)?;
+            }
+            None
+        } else {
+            let h1 = self.next()?.to_digit(16)?;
+            let h2 = self.next()?.to_digit(16)?;
+            char::from_u32(h1 * 16 + h2)
+        }
+    }
+
+    fn parse_unicode_prop(&mut self) -> bool {
+        match self.next() {
+            Some('{') => {
+                let start = self.pos;
+                while let Some(c) = self.next() {
+                    if c == '}' {
+                        return self.pos - 1 > start;
+                    }
+                    if !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '=' | '^')) {
+                        return false;
+                    }
+                }
+                false
+            }
+            Some(c) => c.is_ascii_alphabetic(),
+            None => false,
+        }
+    }
+
+    fn parse_char_class(&mut self) -> bool {
+        if self.peek() == Some('^') {
+            self.next();
+        }
+        let mut first = true;
+        while let Some(c) = self.peek() {
+            if c == ']' && !first {
+                self.next();
+                return true;
+            }
+            first = false;
+            let Some(lo_atom) = self.parse_class_atom() else {
+                return false;
+            };
+            // Check for `lo-hi` range (when `-` is not immediately followed by closing `]`).
+            if self.peek() == Some('-') && self.peek_at(1) != Some(']') {
+                self.next(); // consume '-'
+                let Some(hi_atom) = self.parse_class_atom() else {
+                    return false;
+                };
+                match (lo_atom, hi_atom) {
+                    (ClassAtom::Single(lo), ClassAtom::Single(hi)) if lo <= hi => {}
+                    _ => return false,
+                }
+            }
+        }
+        false
+    }
+
+    fn parse_class_atom(&mut self) -> Option<ClassAtom> {
+        let c = self.next()?;
+        if c == '[' && self.peek() == Some(':') {
+            self.next(); // consume ':'
+            if self.peek() == Some('^') {
+                self.next();
+            }
+            let mut name = String::new();
+            while let Some(nc) = self.next() {
+                if nc == ':' && self.peek() == Some(']') {
+                    self.next();
+                    return matches!(
+                        name.as_str(),
+                        "alnum"
+                            | "alpha"
+                            | "ascii"
+                            | "blank"
+                            | "cntrl"
+                            | "digit"
+                            | "graph"
+                            | "lower"
+                            | "print"
+                            | "punct"
+                            | "space"
+                            | "upper"
+                            | "word"
+                            | "xdigit"
+                    )
+                    .then_some(ClassAtom::Set);
+                }
+                if !nc.is_ascii_alphabetic() || name.len() >= 16 {
+                    return None;
+                }
+                name.push(nc);
+            }
+            return None;
+        }
+        if c != '\\' {
+            return Some(ClassAtom::Single(c));
+        }
+        let esc = self.next()?;
+        match esc {
+            '1'..='9' => None,
+            '0' => {
+                if self.peek().is_some_and(|d| d.is_ascii_digit()) {
+                    return None;
+                }
+                Some(ClassAtom::Single('\0'))
+            }
+            'a' => Some(ClassAtom::Single('\x07')),
+            'f' => Some(ClassAtom::Single('\x0c')),
+            'n' => Some(ClassAtom::Single('\n')),
+            'r' => Some(ClassAtom::Single('\r')),
+            't' => Some(ClassAtom::Single('\t')),
+            'v' => Some(ClassAtom::Single('\x0b')),
+            'd' | 'D' | 'w' | 'W' | 's' | 'S' => Some(ClassAtom::Set),
+            'x' => self.parse_hex_escape().map(ClassAtom::Single),
+            'p' | 'P' => self.parse_unicode_prop().then_some(ClassAtom::Set),
+            ch if !ch.is_ascii_alphanumeric() => Some(ClassAtom::Single(ch)),
+            _ => None,
+        }
     }
 }
 
@@ -5544,5 +6071,78 @@ done
                 "unexpected SseClient POST error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_mcp_input_schema_strips_perl_and_invalid_patterns_while_preserving_siblings() {
+        let raw = json!({
+            "type": "object",
+            "required": ["email"],
+            "$defs": {
+                "Tag": {
+                    "type": "string",
+                    "description": "Tag name",
+                    "pattern": "^(?!reserved_)[a-z0-9_]+$"
+                }
+            },
+            "properties": {
+                "email": {
+                    "type": "string",
+                    "format": "email",
+                    "pattern": "^(?!\\.)(?!.*\\.\\.)([A-Za-z0-9_'+\\-\\.]*)[A-Za-z0-9_+-]@([A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                },
+                "cc": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "pattern": "^(?=.*[a-z])[a-z0-9_]+$"
+                    }
+                },
+                "broken_filter": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[unclosed"
+                },
+                "slug": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_-]{1,64}$"
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": "Literal property named pattern must survive"
+                }
+            }
+        });
+
+        let clean = sanitize_mcp_input_schema(&raw);
+        assert!(clean.pointer("/$defs/Tag/pattern").is_none());
+        assert_eq!(clean.pointer("/$defs/Tag/type"), Some(&json!("string")));
+        assert_eq!(
+            clean.pointer("/$defs/Tag/description"),
+            Some(&json!("Tag name"))
+        );
+        assert!(clean.pointer("/properties/email/pattern").is_none());
+        assert_eq!(
+            clean.pointer("/properties/email/format"),
+            Some(&json!("email"))
+        );
+        assert!(clean.pointer("/properties/cc/items/pattern").is_none());
+        assert_eq!(
+            clean.pointer("/properties/cc/items/type"),
+            Some(&json!("string"))
+        );
+        assert!(clean.pointer("/properties/broken_filter/pattern").is_none());
+        assert_eq!(
+            clean.pointer("/properties/broken_filter/minLength"),
+            Some(&json!(1))
+        );
+        assert_eq!(
+            clean.pointer("/properties/slug/pattern"),
+            Some(&json!("^[a-z0-9_-]{1,64}$"))
+        );
+        assert_eq!(
+            clean.pointer("/properties/pattern/type"),
+            Some(&json!("string"))
+        );
     }
 }

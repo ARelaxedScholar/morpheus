@@ -4,6 +4,22 @@
 
 ### Added
 
+- **Self-Improvement Memory (SIM) and Continual Recursive Self-Improvement (`arXiv:2611.18856v2`).**
+  Added pure Verus-verified SIM and CRSI invariants in `morpheus-core/src/sim.rs`
+  (leaving frozen `spec.rs` and `spec.edw.lock.json` untouched), proving
+  `evolve`/`held_out` split disjointness and held-out non-interference, exact
+  prediction partitioning, overflow-safe integer cross-product score ordering,
+  lossless identical-root-cause merging, four-condition memory projections, and
+  fuel-bounded Equation (3) round transitions. Added `morpheus-runtime/src/sim.rs`
+  (`SimStore`, `SimDocument`, Appendix B.2 odd-split partitioning, editable
+  harness surface containment with byte-exact snapshot rollback, Appendix D.2
+  prompt rendering, `ProviderCrsiOptimizer`, `CommandTaskEvaluator`, and
+  `run_crsi`), CLI `morpheus sim` (`status`, `list`, `show`, `record`, `render`,
+  `import`, `export`, `clear`, `evolve`) and `morpheus evolve`, TUI `/sim` and
+  `/status` reporting, automatic `/swap` `HandoffPacket` SIM provenance and
+  receipt handles when SIM is non-empty, and `/ask` fix-worker SIM conditioning
+  and backfill.
+
 - **`morpheus update` installs release binaries and local builds in-process.**
   The default path fetches release metadata from GitHub, selects
   `morpheus-<target>.tar.gz` for the host triple, verifies the published

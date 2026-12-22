@@ -13,6 +13,7 @@ mod pane;
 mod plan_turn;
 mod pty_login;
 mod remote;
+mod sim_cmd;
 mod theme;
 mod tui;
 mod tui_theme;

@@ -3145,49 +3145,68 @@ impl<'a> NativeCli<'a> {
                         if let Some(hook) = on_started {
                             hook();
                         }
-                        session.prompt_events_with_images_answering(
+                        let mut emit_acp_event = |ev: crate::acp::AcpEvent| match ev {
+                            crate::acp::AcpEvent::Text(text) => {
+                                saw_text = true;
+                                on_stdout_line(
+                                    &serde_json::json!({"type":"delta","text":text}).to_string(),
+                                );
+                            }
+                            crate::acp::AcpEvent::ToolStart { name, title } => {
+                                on_stdout_line(
+                                    &serde_json::json!({
+                                        "type":"tool_execution_start",
+                                        "name":name,
+                                        "title":title
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            crate::acp::AcpEvent::ToolEnd { name, ok } => {
+                                on_stdout_line(
+                                    &serde_json::json!({
+                                        "type":"tool_execution_end",
+                                        "name":name,
+                                        "is_error":!ok
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            crate::acp::AcpEvent::Thought(_)
+                            | crate::acp::AcpEvent::Commands(_)
+                            | crate::acp::AcpEvent::Usage(_) => {}
+                        };
+                        let mut auto_denied = false;
+                        let mut text = session.prompt_events_with_images_answering(
                             prompt,
                             images,
-                            |ev| match ev {
-                                crate::acp::AcpEvent::Text(text) => {
-                                    saw_text = true;
-                                    on_stdout_line(
-                                        &serde_json::json!({"type":"delta","text":text})
-                                            .to_string(),
-                                    );
-                                }
-                                crate::acp::AcpEvent::ToolStart { name, title } => {
-                                    on_stdout_line(
-                                        &serde_json::json!({
-                                            "type":"tool_execution_start",
-                                            "name":name,
-                                            "title":title
-                                        })
-                                        .to_string(),
-                                    );
-                                }
-                                crate::acp::AcpEvent::ToolEnd { name, ok } => {
-                                    on_stdout_line(
-                                        &serde_json::json!({
-                                            "type":"tool_execution_end",
-                                            "name":name,
-                                            "is_error":!ok
-                                        })
-                                        .to_string(),
-                                    );
-                                }
-                                crate::acp::AcpEvent::Thought(_)
-                                | crate::acp::AcpEvent::Commands(_)
-                                | crate::acp::AcpEvent::Usage(_) => {}
-                            },
+                            &mut emit_acp_event,
                             |request| {
                                 if ctx.permission == PermissionPosture::Allow {
                                     request.first_allow_answer()
                                 } else {
-                                    crate::acp::AcpPermissionAnswer::Cancelled
+                                    auto_denied = true;
+                                    request.first_reject_answer()
                                 }
                             },
-                        )
+                        )?;
+                        if text.trim().is_empty()
+                            && auto_denied
+                            && !cancel_flag.load(Ordering::Relaxed)
+                            && session.is_alive()
+                        {
+                            match session.prompt_events_with_images_answering(
+                                crate::acp::ACP_READ_ONLY_DENIAL_RECOVERY_PROMPT,
+                                &[],
+                                &mut emit_acp_event,
+                                |request| request.first_reject_answer(),
+                            ) {
+                                Ok(recovered) => text = recovered,
+                                Err(err) if cancel_flag.load(Ordering::Relaxed) => return Err(err),
+                                Err(_) => {}
+                            }
+                        }
+                        Ok(text)
                     })();
                     {
                         let (lock, cvar) = &done_pair;

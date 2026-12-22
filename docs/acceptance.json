@@ -273,6 +273,26 @@
         "tests/fault_matrix.rs::result_limits_apply_after_filtering_and_incomplete_searches_say_so"
       ],
       "limitations": "Exercises deterministic local HTTP/subprocess and session-store faults against the compiled binary; long-running soak and real network/disk-full faults remain open."
+    },
+    {
+      "id": "CAP-19",
+      "name": "Self-Improvement Memory and Continual RSI (`arXiv:2611.18856v2`)",
+      "status": "verified_fixture",
+      "live": false,
+      "tests": [
+        "tests/sim_crsi.rs::cli_sim_lifecycle_merges_identical_root_causes_and_carries_across_swap_handoff",
+        "tests/sim_crsi.rs::cli_crsi_evolve_over_live_http_provider_enforces_held_out_firewall_and_beats_no_sim",
+        "tests/sim_crsi.rs::tui_sim_slash_commands_record_inspect_and_carry_across_swap_in_real_pty"
+      ],
+      "runtime_tests": [
+        "morpheus-runtime/src/sim.rs::appendix_b2_table4_odd_split_rule_and_disjointness",
+        "morpheus-runtime/src/sim.rs::split_firewall_and_held_out_non_interference_end_to_end",
+        "morpheus-runtime/src/sim.rs::deterministic_root_cause_merge_and_unresolved_prediction_retention_cases_p3_p8",
+        "morpheus-runtime/src/sim.rs::editable_path_containment_and_candidate_rollback_isolation",
+        "morpheus-runtime/src/sim.rs::property_splitmix64_crsi_invariants_across_200_random_runs",
+        "morpheus-runtime/src/sim.rs::four_condition_cross_dataset_cross_model_and_ten_pair_crsi_ablation"
+      ],
+      "limitations": "Pure split-firewall, prediction-partition, cross-product scoring, lossless root-cause merging, and Equation (3) transitions are Verus-verified in morpheus-core/src/sim.rs; HTTP/CLI/PTY and 4-condition ablations run against deterministic local fixtures rather than live vendor endpoints."
     }
   ]
 }

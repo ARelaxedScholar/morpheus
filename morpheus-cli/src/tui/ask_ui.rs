@@ -36,13 +36,14 @@ use morpheus_core::{
     ModelTier, ReceiptsMode,
 };
 use morpheus_runtime::ask::{
-    build_ask_prompt, build_fix_worker_prompt, ensure_morpheus_git_checkout,
+    build_ask_prompt, build_fix_worker_prompt_with_sim, ensure_morpheus_git_checkout,
     ensure_morpheus_source_checkout, format_keybindings_summary, parse_bug_proposal,
-    prepare_fix_worktree, read_morpheus_source_file, resolve_morpheus_source, run_ask_fix_worker,
-    search_morpheus_source, AskFixWorkerConfig, AskFixWorkerResult, AskPromptInput, AskRuntimeMeta,
-    AskSessionSnapshot, AskSourceExcerpt, AskTurnExcerpt, BugFixProposal, BuildInfo,
-    MorpheusSource, MorpheusSourceKind, SelfKnowledge, MAX_PROPOSAL_AREA_CHARS,
-    MAX_PROPOSAL_REPRO_CHARS, MAX_PROPOSAL_SUMMARY_CHARS, MAX_PROPOSAL_TITLE_CHARS,
+    prepare_fix_worktree, read_morpheus_source_file, record_ask_fix_to_sim,
+    resolve_morpheus_source, run_ask_fix_worker, search_morpheus_source, AskFixWorkerConfig,
+    AskFixWorkerResult, AskPromptInput, AskRuntimeMeta, AskSessionSnapshot, AskSourceExcerpt,
+    AskTurnExcerpt, BugFixProposal, BuildInfo, MorpheusSource, MorpheusSourceKind, SelfKnowledge,
+    MAX_PROPOSAL_AREA_CHARS, MAX_PROPOSAL_REPRO_CHARS, MAX_PROPOSAL_SUMMARY_CHARS,
+    MAX_PROPOSAL_TITLE_CHARS,
 };
 use morpheus_runtime::builtin_loop::{
     run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
@@ -58,8 +59,8 @@ use morpheus_runtime::tools::read_only_grant;
 use morpheus_runtime::{
     adapter_for, cli_permission_args_for, is_acp_harness, read_only_native_tools,
     resolve_unenforced_axes, sha256_hex, supports_native_read_only, AcpCancelHandle, AcpEvent,
-    AcpPermissionAnswer, AcpSession, CallContext, HarnessSpec, MorpheusEngine, PermissionPosture,
-    RuntimeError, ShapeAccounting,
+    AcpSession, CallContext, HarnessSpec, MorpheusEngine, PermissionPosture, RuntimeError,
+    ShapeAccounting, ACP_READ_ONLY_DENIAL_RECOVERY_PROMPT,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -147,7 +148,7 @@ pub(super) fn build_ask_snapshot(state: &TuiState) -> AskSessionSnapshot {
 pub(super) fn build_ask_run_config(state: &TuiState) -> AskRunConfig {
     let slash_commands_table = SLASH_COMMANDS
         .iter()
-        .map(|(cmd, desc)| format!("{cmd}  {desc}"))
+        .map(|(cmd, desc)| format!("- `{cmd}`  {desc}"))
         .collect::<Vec<_>>()
         .join("\n");
     let keybindings_summary = format_keybindings_summary(&state.keymap);
@@ -428,15 +429,33 @@ fn run_fix_job_thread(
         branch: prep.branch.clone(),
     });
 
-    let prompt = build_fix_worker_prompt(
+    let sim_store = morpheus_runtime::SimStore::new(&launch.state_dir);
+    let sim_doc = if sim_store.exists() {
+        sim_store.load().ok()
+    } else {
+        None
+    };
+    let prompt = build_fix_worker_prompt_with_sim(
         &prep.worktree_path,
         &launch.proposal,
         &launch.diagnostic_summary,
+        sim_doc.as_ref(),
     );
     let worker_cfg = build_fix_worker_config(&launch);
 
     match run_ask_fix_worker(&prep, &launch.proposal, &prompt, &worker_cfg, &cancel) {
         Ok(res) => {
+            let mem = morpheus_runtime::MemoryStore::open(&launch.state_dir).ok();
+            let policy_label = format!("{}/{}", launch.harness, launch.model);
+            if let Err(err) = record_ask_fix_to_sim(
+                &sim_store,
+                mem.as_ref(),
+                &launch.proposal,
+                &res,
+                &policy_label,
+            ) {
+                morpheus_runtime::record_runtime_error(Some("ask fix SIM backfill"), &err);
+            }
             let _ = tx.send(AskFixJobMsg::Finished(Box::new(res)));
         }
         Err(RuntimeError::Cancelled) => {
@@ -1572,7 +1591,9 @@ fn run_ask_worker_thread(
         }
     }
     let source_excerpts = if let Some(src) = morpheus_source.as_ref() {
-        if looks_morpheus_related(&question, &config.snapshot) {
+        if src.kind == MorpheusSourceKind::Workspace
+            || looks_morpheus_related(&question, &config.snapshot)
+        {
             let _ = tx.send(AskWorkerMsg::Status(
                 "searching local Morpheus source (read-only)…".into(),
             ));
@@ -1827,8 +1848,13 @@ fn run_ask_worker_thread(
                 spec.name
             )));
             if let Some(lvl) = config.thinking_level.as_deref() {
-                let with_effort = format!("{}-{lvl}", config.model);
-                let _ = session.set_model(&with_effort) || session.set_model(&config.model);
+                let suffix = format!("-{lvl}");
+                if config.model.ends_with(&suffix) {
+                    let _ = session.set_model(&config.model);
+                } else {
+                    let with_effort = format!("{}{suffix}", config.model);
+                    let _ = session.set_model(&with_effort) || session.set_model(&config.model);
+                }
             } else {
                 let _ = session.set_model(&config.model);
             }
@@ -1838,8 +1864,9 @@ fn run_ask_worker_thread(
             "{} thinking (read-only)…",
             spec.name
         )));
+        let mut denied_tools: Vec<String> = Vec::new();
         let stream_tx = tx.clone();
-        let res = session.prompt_events_with_images_answering(
+        let mut res = session.prompt_events_with_images_answering(
             &prompt,
             &[],
             |ev| match ev {
@@ -1856,9 +1883,68 @@ fn run_ask_worker_thread(
                 }
                 AcpEvent::Thought(_) | AcpEvent::Commands(_) | AcpEvent::Usage(_) => {}
             },
-            // Strictly read-only: refuse/cancel every permission request automatically.
-            |_request| AcpPermissionAnswer::Cancelled,
+            // Strictly read-only: explicitly reject every permission request.
+            |request| {
+                let label = request
+                    .tool_name
+                    .clone()
+                    .unwrap_or_else(|| request.title.clone());
+                if !denied_tools.contains(&label) {
+                    denied_tools.push(label);
+                }
+                request.first_reject_answer()
+            },
         );
+
+        // Some ACP agents (such as `agy acp`) end the prompt turn with zero
+        // assistant output immediately after a tool permission is denied. When
+        // that happens and `/ask` was not cancelled, issue a single follow-up
+        // on the live session so the model answers without shell/mutating tools.
+        if let Ok(ref text) = res {
+            if text.trim().is_empty()
+                && !denied_tools.is_empty()
+                && !cancel_flag.load(Ordering::Relaxed)
+                && session.is_alive()
+            {
+                let _ = tx.send(AskWorkerMsg::Status(format!(
+                    "{} answering without shell tools (read-only)…",
+                    spec.name
+                )));
+                let stream_tx_retry = tx.clone();
+                match session.prompt_events_with_images_answering(
+                    ACP_READ_ONLY_DENIAL_RECOVERY_PROMPT,
+                    &[],
+                    |ev| match ev {
+                        AcpEvent::Text(chunk) => {
+                            let _ = stream_tx_retry.send(AskWorkerMsg::TextChunk(chunk));
+                        }
+                        AcpEvent::ToolStart { name, title } => {
+                            let _ = stream_tx_retry
+                                .send(AskWorkerMsg::Status(format!("read-only · {name}: {title}")));
+                        }
+                        AcpEvent::ToolEnd { name, .. } => {
+                            let _ = stream_tx_retry
+                                .send(AskWorkerMsg::Status(format!("read-only · {name} done")));
+                        }
+                        AcpEvent::Thought(_) | AcpEvent::Commands(_) | AcpEvent::Usage(_) => {}
+                    },
+                    |request| {
+                        let label = request
+                            .tool_name
+                            .clone()
+                            .unwrap_or_else(|| request.title.clone());
+                        if !denied_tools.contains(&label) {
+                            denied_tools.push(label);
+                        }
+                        request.first_reject_answer()
+                    },
+                ) {
+                    Ok(recovered) => res = Ok(recovered),
+                    Err(e) if cancel_flag.load(Ordering::Relaxed) => res = Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
 
         if let Ok(mut guard) = acp_cancel.lock() {
             *guard = None;
@@ -1870,12 +1956,21 @@ fn run_ask_worker_thread(
                     let _ = tx.send(AskWorkerMsg::Cancelled);
                 } else {
                     let _ = engine.record_response_observed(&ctx.request_id, spec.name, 1);
+                    let answer = if text.trim().is_empty() && !denied_tools.is_empty() {
+                        format!(
+                            "_(read-only `/ask` denied tool permission for `{}` and `{}` emitted no reply; ask again without shell commands)_",
+                            denied_tools.join("`, `"),
+                            spec.name
+                        )
+                    } else {
+                        text
+                    };
                     let note = format!(
                         "{} · read-only · {:.1}s",
                         spec.name,
                         started.elapsed().as_secs_f64()
                     );
-                    let _ = tx.send(AskWorkerMsg::Done { answer: text, note });
+                    let _ = tx.send(AskWorkerMsg::Done { answer, note });
                 }
             }
             Err(_) if cancel_flag.load(Ordering::Relaxed) => {
@@ -2135,6 +2230,30 @@ fn looks_morpheus_related(question: &str, snapshot: &AskSessionSnapshot) -> bool
         "voice",
         "plan",
         "bug",
+        "fuel",
+        "grant",
+        "sight",
+        "mark",
+        "barricade",
+        "role",
+        "hook",
+        "goal",
+        "sandbox",
+        "compact",
+        "tier",
+        "freehand",
+        "naked",
+        "steer",
+        "rewind",
+        "undo",
+        "checkpoint",
+        "edelweiss",
+        "verus",
+        "sim",
+        "crsi",
+        "failover",
+        "byok",
+        "provider",
     ];
     if HINTS.iter().any(|h| lower.contains(h)) {
         return true;
@@ -2199,10 +2318,11 @@ fn gather_tier2_excerpts(
             break;
         }
         if let Ok(hits) = search_morpheus_source(&source.root, &term, 8) {
-            // Prefer Rust source files under morpheus-cli/src and morpheus-runtime/src.
+            // Prefer Rust source files under morpheus-core/src, morpheus-cli/src, and morpheus-runtime/src.
             let mut prioritized = hits;
             prioritized.sort_by_key(|h| {
-                if h.path.starts_with("morpheus-cli/src/")
+                if h.path.starts_with("morpheus-core/src/")
+                    || h.path.starts_with("morpheus-cli/src/")
                     || h.path.starts_with("morpheus-runtime/src/")
                 {
                     0u8
@@ -3578,5 +3698,170 @@ mod tests {
                 assert!(!args.iter().any(|a| a == "--sandbox"));
             }
         }
+    }
+
+    #[test]
+    fn looks_morpheus_related_matches_core_concepts_like_fuel_and_marks() {
+        let snap = AskSessionSnapshot::default();
+        assert!(looks_morpheus_related("what's fuel?", &snap));
+        assert!(looks_morpheus_related("how do marks and grants work?", &snap));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ask_worker_recovers_when_acp_harness_ends_turn_empty_after_permission_denial() {
+        use morpheus_runtime::{
+            register_custom_harness_manifest, HarnessManifest, HarnessPermissionsManifest,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("morpheus-ask-acp-rec-{}", new_req_id()));
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let script = dir.join("mock_agy_acp.py");
+        let reply_log = dir.join("perm_reply.json");
+        let script_src = r#"#!/usr/bin/env python3
+import json, sys
+
+REPLY_LOG = __REPLY_LOG__
+prompt_turn = 0
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "sess_ask_rec"}})
+    elif method == "session/set_model":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        prompt_turn += 1
+        if prompt_turn == 1:
+            emit({
+                "jsonrpc": "2.0",
+                "id": "perm-1",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "sess_ask_rec",
+                    "toolCall": {
+                        "toolCallId": "call_1",
+                        "name": "run_command",
+                        "kind": "execute",
+                        "title": "rg -n morpheus",
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                    ],
+                },
+            })
+            perm_line = sys.stdin.readline().strip()
+            with open(REPLY_LOG, "w", encoding="utf-8") as fh:
+                fh.write(perm_line)
+            # Simulate `agy acp` ending Turn 1 with zero assistant chunks on tool denial.
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        else:
+            prompt_text = msg["params"]["prompt"][0]["text"]
+            assert "[MORPHEUS READ-ONLY]" in prompt_text
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess_ask_rec",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Morpheus is a fast Rust terminal control plane."},
+                    },
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#
+        .replace(
+            "__REPLY_LOG__",
+            &format!("{:?}", reply_log.to_string_lossy().as_ref()),
+        );
+        std::fs::write(&script, script_src).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let harness_name = format!("agy-ask-test-{}", new_req_id());
+        let manifest_toml = format!(
+            "name = {harness_name:?}\n\
+             program = {prog:?}\n\
+             transport = \"acp\"\n\
+             prefix_args = []\n",
+            prog = script.to_string_lossy().as_ref()
+        );
+        let manifest: HarnessManifest = toml::from_str(&manifest_toml).unwrap();
+        let _ = HarnessPermissionsManifest::default();
+        register_custom_harness_manifest(manifest).unwrap();
+
+        let cfg = AskRunConfig {
+            dir: dir.clone(),
+            state_dir,
+            memory_profile: "default".into(),
+            host: "testhost".into(),
+            harness: harness_name,
+            model: "gemini-4-carbon-high".into(),
+            model_tier: ModelTier::Frontier,
+            provider: Some("native".into()),
+            base_url: None,
+            api_key_env: None,
+            thinking_level: None,
+            slash_commands_table: "- `/learn`  remember a note".into(),
+            keybindings_summary: "- `alt+?` -> `app.ask`".into(),
+            snapshot: AskSessionSnapshot::default(),
+        };
+
+        let (tx, rx) = mpsc::channel();
+        run_ask_worker_thread(
+            cfg,
+            BuildInfo::current(),
+            None,
+            Vec::new(),
+            "what is morpheus?".into(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+            tx,
+        );
+
+        let mut final_answer = None;
+        let mut streamed = String::new();
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                AskWorkerMsg::TextChunk(c) => streamed.push_str(&c),
+                AskWorkerMsg::Done { answer, .. } => {
+                    final_answer = Some(answer);
+                    break;
+                }
+                AskWorkerMsg::Error(e) => panic!("unexpected /ask worker error: {e}"),
+                AskWorkerMsg::Cancelled => panic!("unexpected /ask worker cancel"),
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            final_answer.as_deref(),
+            Some("Morpheus is a fast Rust terminal control plane.")
+        );
+        assert_eq!(streamed, "Morpheus is a fast Rust terminal control plane.");
+
+        let perm_reply: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&reply_log).unwrap()).unwrap();
+        assert_eq!(perm_reply["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(perm_reply["result"]["outcome"]["optionId"], "deny");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
