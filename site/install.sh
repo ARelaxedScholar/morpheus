@@ -255,7 +255,10 @@ main() {
       ;;
   esac
 
-  printf '\nRun \033[1;36mmorpheus\033[0m to launch the control pane (use \033[1;36m/auth\033[0m inside to manage accounts), or \033[1;36mmorpheus status\033[0m to inspect your setup.\n'
+  printf '\n\033[1;32m✓ Morpheus is ready\033[0m (100%% local Rust binary · 0 telemetry · 0 vendor configs modified)\n'
+  printf '  1. \033[1;36mmorpheus\033[0m                      Launch the interactive terminal control plane\n'
+  printf '  2. \033[1;36mmorpheus onboard\033[0m              30s guided setup (CLIs, 0600 API keys, Ollama, /trust & tour)\n'
+  printf '  3. \033[1;36mmorpheus completions zsh\033[0m      Generate shell tab-completions (bash | zsh | fish)\n'
 }
 
 main "$@"

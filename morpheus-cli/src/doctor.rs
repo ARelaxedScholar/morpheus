@@ -83,11 +83,42 @@ impl Report {
             Status::Ok
         }
     }
+
+    fn remediations(&self) -> Vec<String> {
+        let mut fixes = Vec::new();
+        for check in &self.checks {
+            if !matches!(check.status, Status::Warn | Status::Fail) {
+                continue;
+            }
+            let hint = match check.id {
+                "trust" => Some(
+                    "Enable repo-scoped rules, MCP, hooks, and profiles: `morpheus trust` (or `/trust` in the TUI).",
+                ),
+                "harness.path" | "provider.keys" => Some(
+                    "Connect an agent CLI, 0600 API key, or local Ollama in 30s: `morpheus onboard` (or `/onboard` in the TUI).",
+                ),
+                "profiles" => Some(
+                    "Re-initialize default workspace role profiles: `morpheus init`.",
+                ),
+                "secrets.perms" => Some(
+                    "Fix secrets permissions: `chmod 600 ~/.config/morpheus/secrets.toml`.",
+                ),
+                _ => None,
+            };
+            if let Some(h) = hint {
+                if !fixes.iter().any(|existing| existing == h) {
+                    fixes.push(h.to_string());
+                }
+            }
+        }
+        fixes
+    }
 }
 
 pub fn run(app: &App, deep: bool, auth: bool) -> Result<i32, CliError> {
     let report = collect(app, deep, auth)?;
     let overall = report.worst();
+    let remediations = report.remediations();
 
     if app.json {
         let value = json!({
@@ -102,6 +133,7 @@ pub fn run(app: &App, deep: bool, auth: bool) -> Result<i32, CliError> {
                 "detail": check.detail,
                 "duration_ms": check.duration_ms,
             })).collect::<Vec<_>>(),
+            "remediations": remediations,
         });
         app.emit("", value);
     } else {
@@ -136,6 +168,12 @@ pub fn run(app: &App, deep: bool, auth: bool) -> Result<i32, CliError> {
                     String::new()
                 }
             ));
+        }
+        if !remediations.is_empty() {
+            out.push('\n');
+            for fix in &remediations {
+                out.push_str(&format!("  {} {fix}\n", app.theme.teal("fix:")));
+            }
         }
         let tone = match overall {
             Status::Ok => app.theme.green("ok"),

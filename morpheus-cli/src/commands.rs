@@ -154,6 +154,12 @@ pub(crate) fn is_builtin_slash_name(name: &str) -> bool {
         "goal",
         "sim",
         "evolve",
+        "onboard",
+        "setup",
+        "quickstart",
+        "welcome",
+        "tour",
+        "trust",
         "help",
         "?",
     ];
@@ -178,7 +184,12 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
     // session. Only `init` is allowed to create the directory.
     if !matches!(
         &command,
-        Some(Command::Init | Command::Capabilities { .. } | Command::Update(_))
+        Some(
+            Command::Init
+                | Command::Capabilities { .. }
+                | Command::Completions(_)
+                | Command::Update(_)
+        )
     ) && !app.dir.is_dir()
     {
         return Err(CliError::Message(format!(
@@ -234,6 +245,8 @@ pub fn dispatch(app: &App, command: Option<Command>) -> Result<i32, CliError> {
         Some(Command::Remote(args)) => crate::remote::run_remote_bridge(app, args),
         Some(Command::Capabilities { harness }) => cmd_capabilities(app, harness),
         Some(Command::Absorb) => crate::bench::cmd_absorb(app),
+        Some(Command::Onboard(args)) => crate::onboard::cmd_onboard(app, args),
+        Some(Command::Completions(args)) => crate::onboard::cmd_completions(app, args),
         Some(Command::Bench(args)) => crate::bench::cmd_bench(app, args),
         Some(Command::Doctor { deep, auth }) => crate::doctor::run(app, deep, auth),
         Some(Command::Update(args)) => cmd_update(app, args),
@@ -1934,6 +1947,7 @@ fn overview(app: &App) -> Result<i32, CliError> {
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", app.theme.section("quick start"));
+    let _ = writeln!(out, "  {} onboard", app.theme.cyan("morpheus"));
     let _ = writeln!(out, "  {} init", app.theme.cyan("morpheus"));
     let _ = writeln!(out, "  {} status", app.theme.cyan("morpheus"));
     let _ = writeln!(

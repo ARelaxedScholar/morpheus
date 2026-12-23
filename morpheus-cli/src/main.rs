@@ -9,6 +9,7 @@ mod cli;
 mod commands;
 mod doctor;
 mod learn;
+mod onboard;
 mod pane;
 mod plan_turn;
 mod pty_login;

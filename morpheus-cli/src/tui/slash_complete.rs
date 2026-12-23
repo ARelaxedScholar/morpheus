@@ -14,6 +14,8 @@ use ratatui::Frame;
 use std::path::{Path, PathBuf};
 
 pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/onboard", "[backends|trust|tour|shell|reset]  30s guided setup & interactive tour"),
+    ("/trust", "[status|enable|revoke|list]  inspect & enable repo rules, MCP, hooks & profiles"),
     ("/model", "[name|#]  fuzzy-find models across all harnesses"),
     ("/new", "[name]  start a fresh session / tab (clears context & warm ACP)"),
     ("/resume", "[query]  resume a Morpheus tab or foreign session (agy/pi/claude/codex/reasonix)"),
@@ -500,6 +502,47 @@ pub(super) fn matching_slash_arguments(
     ];
     let rest_trimmed = rest_raw.trim_start();
     match head {
+        "/onboard" | "/setup" | "/quickstart" | "/welcome" | "/tour" => {
+            if rest_trimmed.contains(' ') {
+                return Vec::new();
+            }
+            let needle = rest_trimmed.to_ascii_lowercase();
+            [
+                ("backends", "connect agent CLIs, 0600 API keys, or local Ollama"),
+                ("trust", "workspace trust, tool posture, 429 failover & live theme"),
+                ("tour", "60-second hands-on tryout of Ctrl+P, /resume, /undo & Ctrl+G"),
+                ("shell", "completions, tmux popup, Neovim plugin & portable dotfiles"),
+                ("reset", "reset onboarding state and start at step 1"),
+            ]
+            .into_iter()
+            .filter(|(sub, _)| needle.is_empty() || sub.starts_with(&needle))
+            .map(|(sub, desc)| SlashMatch {
+                cmd: format!("{head} {sub}"),
+                desc: desc.to_string(),
+                harness: None,
+            })
+            .collect()
+        }
+        "/trust" => {
+            if rest_trimmed.contains(' ') {
+                return Vec::new();
+            }
+            let needle = rest_trimmed.to_ascii_lowercase();
+            [
+                ("status", "inspect gated or active repo-scoped files (read-only)"),
+                ("enable", "trust this workspace and hot-reload rules, MCP & hooks"),
+                ("revoke", "untrust this workspace and disable repo-scoped configs"),
+                ("list", "list all trusted workspaces on this machine"),
+            ]
+            .into_iter()
+            .filter(|(sub, _)| needle.is_empty() || sub.starts_with(&needle))
+            .map(|(sub, desc)| SlashMatch {
+                cmd: format!("/trust {sub}"),
+                desc: desc.to_string(),
+                harness: None,
+            })
+            .collect()
+        }
         "/skills" => {
             if let Some((sub, tail)) = rest_trimmed.split_once(' ') {
                 let needle = tail.trim().to_ascii_lowercase();

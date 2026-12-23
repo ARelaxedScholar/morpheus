@@ -284,6 +284,13 @@ pub enum Command {
     /// Fast read-only inventory of harnesses, rules, skills, MCP servers, and sessions.
     Absorb,
 
+    /// Interactive guided setup, Day-0 readiness check, and portable dotfiles guide.
+    #[command(visible_alias = "setup")]
+    Onboard(OnboardArgs),
+
+    /// Generate shell tab-completion scripts (bash, zsh, fish).
+    Completions(CompletionsArgs),
+
     /// Benchmark Morpheus startup, absorption, lazy MCP savings, handoff speed, and installed CLIs.
     Bench(BenchArgs),
 
@@ -1342,4 +1349,37 @@ pub struct SimEvolveArgs {
     /// Also record per-round diagnostic held-out scores (traces remain firewalled).
     #[arg(long = "round-curve")]
     pub round_curve: bool,
+}
+
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct OnboardArgs {
+    /// Print non-interactive Day-0 readiness report instead of launching the TUI wizard.
+    #[arg(long)]
+    pub check: bool,
+
+    /// Trust this workspace during setup so repo-scoped rules, MCP, hooks, and profiles load.
+    #[arg(long)]
+    pub trust: bool,
+
+    /// Probe local loopback LLM servers (Ollama, LM Studio, vLLM, llama.cpp).
+    #[arg(long = "probe-local")]
+    pub probe_local: bool,
+
+    /// Print the multi-machine portable `~/.config/morpheus/` dotfiles inventory & `.gitignore`.
+    #[arg(long = "export-dotfiles")]
+    pub export_dotfiles: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ShellArg {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct CompletionsArgs {
+    /// Target shell (`bash`, `zsh`, or `fish`).
+    #[arg(value_name = "SHELL")]
+    pub shell: ShellArg,
 }

@@ -138,6 +138,62 @@ fn handle_slash(
             commands::dispatch(app, Some(Command::Status))?;
             return Ok(true);
         }
+        "onboard" | "setup" | "quickstart" | "welcome" | "tour" => {
+            let mut args = crate::cli::OnboardArgs {
+                check: true,
+                ..Default::default()
+            };
+            if rest.first().copied() == Some("dotfiles") {
+                args.export_dotfiles = true;
+            }
+            crate::onboard::cmd_onboard(app, args)?;
+            return Ok(false);
+        }
+        "trust" => {
+            match rest.first().copied() {
+                None | Some("on" | "enable" | "yes" | "true") => {
+                    commands::dispatch(
+                        app,
+                        Some(Command::Trust {
+                            path: None,
+                            revoke: false,
+                            list: false,
+                        }),
+                    )?;
+                }
+                Some("status" | "inspect" | "check") => {
+                    let surface = crate::onboard::inspect_workspace_trust_surface(&app.dir);
+                    let human = surface.format_report(&app.dir);
+                    say(app, &human, surface.to_json(&app.dir))?;
+                }
+                Some("revoke" | "--revoke" | "off" | "untrust" | "disable" | "false" | "no") => {
+                    commands::dispatch(
+                        app,
+                        Some(Command::Trust {
+                            path: None,
+                            revoke: true,
+                            list: false,
+                        }),
+                    )?;
+                }
+                Some("list" | "--list") => {
+                    commands::dispatch(
+                        app,
+                        Some(Command::Trust {
+                            path: None,
+                            revoke: false,
+                            list: true,
+                        }),
+                    )?;
+                }
+                Some(other) => {
+                    return Err(CliError::Message(format!(
+                        "unknown `/trust` action `{other}` (expected: status, enable, revoke, or list)"
+                    )));
+                }
+            }
+            return Ok(true);
+        }
         "profiles" => {
             commands::dispatch(
                 app,

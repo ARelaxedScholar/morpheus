@@ -13,10 +13,13 @@ mod gitview;
 mod herdr;
 mod layout;
 mod markdown;
+mod math;
 mod mermaid;
+mod onboard_ui;
 mod selection;
 mod skills_ui;
 mod slash_complete;
+mod table;
 #[cfg(test)]
 mod tests;
 mod voice_ui;
@@ -33,7 +36,8 @@ use self::failover_ui::{draw_failover_banner, FailoverBanner, FailoverBannerActi
 use self::gitview::{draw_gitview_modal, resolve_editor_command, GitViewAction, GitViewModal};
 use self::herdr::{HerdrAgentState, HerdrReporter};
 use self::layout::*;
-use self::markdown::Markdown;
+use self::markdown::{Markdown, MarkdownStreamState};
+use self::onboard_ui::*;
 use self::selection::*;
 use self::skills_ui::{
     render_skills_modal, SkillModalItem, SkillsModalAction, SkillsModalState,
@@ -3946,6 +3950,10 @@ struct TuiPrefs {
     /// Persisted tool-authority posture: `reject`, `ask`, or `allow`.
     #[serde(default)]
     permission: Option<String>,
+    /// True once the operator has dismissed or completed first-run onboarding,
+    /// or dispatched their first prompt.
+    #[serde(default)]
+    onboarding_seen: bool,
     thinking: Option<String>,
 }
 
@@ -4804,6 +4812,7 @@ struct TuiState {
     resume_picker: Option<ResumePicker>,
     tree_modal: Option<TreeModal>,
     settings_modal: Option<SettingsModal>,
+    onboard_modal: Option<OnboardModal>,
     skills_modal: Option<SkillsModalState>,
     voice_overlay: Option<VoiceOverlay>,
     stash_modal: Option<StashModal>,
@@ -4910,15 +4919,18 @@ struct TuiState {
     /// Shown on the empty welcome screen when no coding CLI harness or built-in
     /// provider key is detected yet on a clean machine.
     onboarding_notice: Option<String>,
+    onboarding_seen: bool,
+    workspace_trusted: bool,
+    trust_surface: crate::onboard::WorkspaceTrustSurface,
     queued_prompts: VecDeque<QueuedPrompt>,
     live_tools: Vec<ToolPill>,
     live_text: String,
     live_text_version: u64,
     cached_live_version: u64,
     /// Bytes of `live_text` (always ending at a `\n` boundary) already parsed
-    /// into `cached_live_complete_lines`, plus the fenced-code state at that point.
+    /// into `cached_live_complete_lines`, plus the incremental Markdown block state.
     cached_live_bytes: usize,
-    cached_live_in_code: bool,
+    cached_live_stream: MarkdownStreamState,
     cached_live_complete_lines: Vec<Line<'static>>,
     /// Per-line wrapped heights of `cached_live_complete_lines` for `cached_live_width`.
     cached_live_complete_heights: Vec<usize>,
@@ -5174,7 +5186,7 @@ impl TuiState {
                 .is_none_or(|cfg| !cfg.has_api_key())
         {
             Some(
-                "No coding CLI or API key detected yet. Set an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or DEEPSEEK_API_KEY), run /auth, install claude/codex/opencode, or start Ollama."
+                "No coding CLI or API key detected yet. Run /onboard for 30s guided setup, /auth to sign in, set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / DEEPSEEK_API_KEY, or start Ollama."
                     .to_string(),
             )
         } else {
@@ -5248,7 +5260,8 @@ impl TuiState {
         let harness_commands = discover_harness_commands(&app.dir, spec.name);
         let custom_commands = discover_custom_commands(&app.dir);
         let cached_skills = engine.skills();
-        let workspace_trusted = morpheus_runtime::is_workspace_trusted(&app.dir);
+        let trust_surface = crate::onboard::inspect_workspace_trust_surface(&app.dir);
+        let workspace_trusted = trust_surface.trusted;
         let startup_mcp_registry = McpRegistry::discover_readonly(
             Some(&app.dir),
             discovery_home.as_deref(),
@@ -5409,6 +5422,9 @@ impl TuiState {
             resume_picker: None,
             tree_modal: None,
             settings_modal: None,
+            onboard_modal: (!cfg!(test)
+                && should_auto_open_onboard(onboarding_notice.is_some(), prefs.onboarding_seen))
+            .then(|| OnboardModal::open(OnboardStep::Backends)),
             skills_modal: None,
             voice_overlay: None,
             stash_modal: None,
@@ -5466,13 +5482,16 @@ impl TuiState {
             emblem_visible: true,
             emblem_anim_mode: emblem_anim_mode_from_env(),
             onboarding_notice,
+            onboarding_seen: prefs.onboarding_seen,
+            workspace_trusted,
+            trust_surface,
             queued_prompts: VecDeque::new(),
             live_tools: Vec::new(),
             live_text: String::new(),
             live_text_version: 0,
             cached_live_version: 0,
             cached_live_bytes: 0,
-            cached_live_in_code: false,
+            cached_live_stream: MarkdownStreamState::default(),
             cached_live_complete_lines: Vec::new(),
             cached_live_complete_heights: Vec::new(),
             cached_live_complete_rows: 0,
@@ -6159,7 +6178,7 @@ impl TuiState {
 
     fn invalidate_live_cache(&mut self) {
         self.cached_live_bytes = 0;
-        self.cached_live_in_code = false;
+        self.cached_live_stream = MarkdownStreamState::default();
         self.cached_live_complete_lines.clear();
         self.cached_live_complete_heights.clear();
         self.cached_live_complete_rows = 0;
@@ -6933,6 +6952,7 @@ impl TuiState {
             mouse_capture: Some(self.mouse_capture),
             mouse_capture_explicit: self.mouse_capture_explicit,
             permission: Some(self.permission.label().to_string()),
+            onboarding_seen: self.onboarding_seen,
             thinking: self.thinking_level.clone(),
         };
         prefs.save();
@@ -6984,6 +7004,7 @@ impl TuiState {
             || self.resume_picker.is_some()
             || self.tree_modal.is_some()
             || self.settings_modal.is_some()
+            || self.onboard_modal.is_some()
             || self.skills_modal.is_some()
             || self.plan_pane.is_some()
             || self.report_pane.is_some()
@@ -7101,6 +7122,7 @@ impl TuiState {
             || self.resume_picker.is_some()
             || self.tree_modal.is_some()
             || self.settings_modal.is_some()
+            || self.onboard_modal.is_some()
             || self.skills_modal.is_some()
             || self.plan_pane.is_some()
             || self.report_pane.is_some()
@@ -8136,6 +8158,17 @@ impl TuiState {
                 self.cursor = 0;
                 self.composer_scroll = 0;
                 self.open_team_modal();
+            }
+            "/onboard" | "/setup" | "/quickstart" | "/welcome" | "/tour" => {
+                self.input.clear();
+                self.cursor = 0;
+                self.composer_scroll = 0;
+                let step = if cmd == "/tour" {
+                    OnboardStep::Workflows
+                } else {
+                    OnboardStep::Backends
+                };
+                self.open_onboard_modal(step);
             }
             _ => {
                 self.input = format!("{cmd} ");
@@ -12432,6 +12465,69 @@ impl TuiState {
                 self.clear_entries();
                 self.reset_cli_session();
             }
+            "tour" => {
+                self.open_onboard_modal(OnboardStep::Workflows);
+            }
+            "onboard" | "setup" | "quickstart" | "welcome" => {
+                let step = match rest.first().copied() {
+                    Some("reset") => {
+                        self.onboarding_seen = false;
+                        self.save_prefs();
+                        OnboardStep::Backends
+                    }
+                    Some("2" | "trust" | "safety" | "prefs") => OnboardStep::TrustAndPrefs,
+                    Some("3" | "tour" | "workflows" | "try") => OnboardStep::Workflows,
+                    Some("4" | "shell" | "dotfiles" | "env") => OnboardStep::Environment,
+                    _ => OnboardStep::Backends,
+                };
+                self.open_onboard_modal(step);
+            }
+            "trust" => match rest.first().copied() {
+                None | Some("on" | "enable" | "yes" | "true") => {
+                    match self.set_workspace_trust(true) {
+                        Ok(summary) => {
+                            self.push_system("workspace trusted", summary, SystemTone::Success);
+                        }
+                        Err(err) => self.push_system("trust", err, SystemTone::Error),
+                    }
+                }
+                Some("status" | "inspect" | "check") => {
+                    self.trust_surface = crate::onboard::inspect_workspace_trust_surface(&self.dir);
+                    self.workspace_trusted = self.trust_surface.trusted;
+                    let report = self.trust_surface.format_report(&self.dir);
+                    self.push_system("workspace trust", report, SystemTone::Accent);
+                }
+                Some("list" | "--list") => {
+                    let workspaces = morpheus_runtime::trusted_workspaces();
+                    let body = if workspaces.is_empty() {
+                        "no trusted workspaces recorded yet".to_string()
+                    } else {
+                        workspaces
+                            .iter()
+                            .map(|w| w.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    self.push_system("trusted workspaces", body, SystemTone::Accent);
+                }
+                Some("revoke" | "--revoke" | "off" | "untrust" | "disable" | "false" | "no") => {
+                    match self.set_workspace_trust(false) {
+                        Ok(summary) => {
+                            self.push_system("workspace untrusted", summary, SystemTone::Warning);
+                        }
+                        Err(err) => self.push_system("trust", err, SystemTone::Error),
+                    }
+                }
+                Some(other) => {
+                    self.push_system(
+                        "usage: /trust [status|enable|revoke|list]",
+                        format!(
+                            "unrecognized `/trust` action `{other}`; workspace trust was not modified."
+                        ),
+                        SystemTone::Warning,
+                    );
+                }
+            },
             "inspect" | "inspector" => {
                 self.show_inspector = match rest.first().copied() {
                     Some("on") => true,
@@ -15938,6 +16034,10 @@ impl TuiState {
         prompt: String,
         images: Vec<AttachedImage>,
     ) {
+        if !self.onboarding_seen {
+            self.onboarding_seen = true;
+            self.save_prefs();
+        }
         self.dispatch_prompt_with_images_inner(display, prompt, images, false);
     }
 
@@ -17247,6 +17347,17 @@ pub fn run(
     provider: Option<String>,
     base_url: Option<String>,
 ) -> Result<i32, CliError> {
+    run_with_onboard(app, role, harness, provider, base_url, false)
+}
+
+pub fn run_with_onboard(
+    app: &App,
+    role: Option<String>,
+    harness: Option<String>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    force_onboard: bool,
+) -> Result<i32, CliError> {
     let prefs = TuiPrefs::load();
     let (memory_profile, state_dir) = resolve_tui_profile_state_dir(&app.dir, &prefs);
     let host = crate::sanitize_segment(&crate::host_name(), "local");
@@ -17255,6 +17366,9 @@ pub fn run(
         MorpheusEngine::open_with_profile(&app.dir, &state_dir, &memory_profile, host, tab)?;
     let mut state = TuiState::new(app, &engine, role, harness, provider, base_url)?;
     state.restore_tab_history();
+    if force_onboard {
+        state.open_onboard_modal(OnboardStep::Backends);
+    }
     if state.harness != "agy" && state.acp_resume.is_none() {
         state.prewarm_acp();
     }
@@ -17889,6 +18003,10 @@ fn handle_paste_event(state: &mut TuiState, text: String) {
     {
         // These modals own the keyboard and do not accept pasted text; never
         // leak the payload into the hidden composer behind them.
+    } else if let Some(modal) = state.onboard_modal.as_mut() {
+        if let Some(draft) = modal.key_draft.as_mut() {
+            draft.value.push_str(text.trim());
+        }
     } else {
         state.handle_paste(text);
     }
@@ -18204,6 +18322,13 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
                 return false;
             }
 
+            if state.onboard_modal.is_some() {
+                if handle_onboard_mouse_click(state, col, row) {
+                    return true;
+                }
+                return false;
+            }
+
             // Click on persistent orchestrator team strip above composer.
             if let Some(agents_rect) = state.hit_map.orchestrator_strip_agents_pill {
                 if rect_contains(agents_rect, col, row) {
@@ -18424,6 +18549,19 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
             modal.selected = modal.selected.saturating_sub(1);
         } else if modal.selected + 1 < SETTINGS_COUNT {
             modal.selected += 1;
+        }
+        return true;
+    }
+
+    if state.onboard_modal.is_some() {
+        let len = state.build_onboard_backend_rows().len();
+        if let Some(modal) = state.onboard_modal.as_mut() {
+            let max_rows = modal.row_count(len);
+            if delta_up {
+                modal.selected = modal.selected.saturating_sub(1);
+            } else if modal.selected + 1 < max_rows {
+                modal.selected += 1;
+            }
         }
         return true;
     }
@@ -19292,6 +19430,10 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         handle_settings_key(state, key);
         return;
     }
+    if state.onboard_modal.is_some() {
+        handle_onboard_modal_key(state, key);
+        return;
+    }
     // A proposed plan owns the keyboard until the operator decides.
     if state.pending_plan.is_some() {
         handle_plan_review_key(state, key);
@@ -19760,6 +19902,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         || state.resume_picker.is_some()
         || state.tree_modal.is_some()
         || state.settings_modal.is_some()
+        || state.onboard_modal.is_some()
         || state.skills_modal.is_some()
         || state.voice_overlay.is_some()
         || state.stash_modal.is_some()
@@ -19860,6 +20003,8 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         draw_settings_modal(frame, area, settings, state, &p, &mut hit);
         state.hit_map.modal_rect = hit.modal_rect;
         state.hit_map.modal_list_area = hit.modal_list_area;
+    } else if state.onboard_modal.is_some() {
+        draw_onboard_overlay(frame, area, state, &p);
     }
 }
 
@@ -20815,9 +20960,9 @@ fn update_live_markdown_cache(state: &mut TuiState, width: u16, p: &TuiPalette) 
             let line_end = cursor + nl_rel;
             let raw = remainder[cursor..line_end].trim_end_matches('\r');
             let before = state.cached_live_complete_lines.len();
-            md.line(
+            md.push_stream_line(
+                &mut state.cached_live_stream,
                 &mut state.cached_live_complete_lines,
-                &mut state.cached_live_in_code,
                 raw,
             );
             if state.cached_live_width == width {
@@ -20834,10 +20979,11 @@ fn update_live_markdown_cache(state: &mut TuiState, width: u16, p: &TuiPalette) 
 
         let tail = remainder[cursor..].trim_end_matches('\r');
         state.cached_live_tail_lines.clear();
-        if !tail.is_empty() {
-            let mut code = state.cached_live_in_code;
-            md.line(&mut state.cached_live_tail_lines, &mut code, tail);
-        }
+        md.finish_stream(
+            &state.cached_live_stream,
+            &mut state.cached_live_tail_lines,
+            (!tail.is_empty()).then_some(tail),
+        );
         state.cached_live_version = state.live_text_version;
     }
 
@@ -20877,7 +21023,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
             inner.height,
             p,
         );
+        let mut extra_welcome_banner = false;
         if let Some(notice) = state.onboarding_notice.as_deref() {
+            extra_welcome_banner = true;
             welcome.push(Line::default());
             let mut note = Line::from(vec![
                 Span::styled(
@@ -20885,6 +21033,38 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
                     Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(notice.to_string(), Style::default().fg(p.text_dim)),
+            ]);
+            note.alignment = Some(ratatui::layout::Alignment::Center);
+            welcome.push(note);
+        } else if !state.workspace_trusted && state.trust_surface.total_items() > 0 {
+            extra_welcome_banner = true;
+            welcome.push(Line::default());
+            let gated_msg = format!(
+                "{} repo config(s) gated ({}) · run /trust to inspect & enable · /onboard guided setup",
+                state.trust_surface.total_items(),
+                state.trust_surface.concise_labels(3).join(", ")
+            );
+            let mut note = Line::from(vec![
+                Span::styled(
+                    "trust  ",
+                    Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(gated_msg, Style::default().fg(p.text_dim)),
+            ]);
+            note.alignment = Some(ratatui::layout::Alignment::Center);
+            welcome.push(note);
+        } else if !cfg!(test) && !state.onboarding_seen {
+            extra_welcome_banner = true;
+            welcome.push(Line::default());
+            let mut note = Line::from(vec![
+                Span::styled(
+                    "start  ",
+                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "New here? Type /onboard for 30s personalization & hands-on workflow tour",
+                    Style::default().fg(p.text_dim),
+                ),
             ]);
             note.alignment = Some(ratatui::layout::Alignment::Center);
             welcome.push(note);
@@ -20899,7 +21079,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         };
         // Avoid running WordWrapper over the emblem on wide terminals where
         // every welcome line already fits in `inner.width`.
-        let needs_wrap = inner.width < 96 || state.onboarding_notice.is_some();
+        let needs_wrap = inner.width < 96 || extra_welcome_banner;
         let para = if needs_wrap {
             Paragraph::new(welcome).wrap(Wrap { trim: false })
         } else {
@@ -23299,6 +23479,8 @@ fn draw_bottom_bar(frame: &mut Frame, area: Rect, state: &TuiState, p: &TuiPalet
         Cow::Borrowed(
             " Type to filter · ↑/↓ select · Enter rewind+branch · Ctrl+Enter branch only · Ctrl+U clear · Esc close",
         )
+    } else if let Some(onboard) = state.onboard_modal.as_ref() {
+        Cow::Borrowed(onboard_bottom_hints(onboard))
     } else if state.is_busy() {
         Cow::Borrowed(
             " Enter: queue · Alt+S: steer · Ctrl+S: force-send · Esc: cancel · Alt+G: git · Alt+A: agents · Ctrl+O: tools",
@@ -26372,6 +26554,751 @@ fn handle_settings_key(state: &mut TuiState, key: KeyEvent) {
     }
 }
 
+fn should_auto_open_onboard(has_zero_backend_notice: bool, onboarding_seen: bool) -> bool {
+    if !has_zero_backend_notice || onboarding_seen {
+        return false;
+    }
+    let skip_env = std::env::var("MORPHEUS_SKIP_ONBOARD").unwrap_or_default();
+    !matches!(
+        skip_env.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+impl TuiState {
+    fn open_onboard_modal(&mut self, step: OnboardStep) {
+        if !self.auth_hub.probing && !self.auth_hub.startup_notified {
+            self.auth_hub
+                .probe_all(self.provider.clone(), self.dir.clone());
+        }
+        self.trust_surface = crate::onboard::inspect_workspace_trust_surface(&self.dir);
+        self.workspace_trusted = self.trust_surface.trusted;
+        self.onboard_modal = Some(OnboardModal::open(step));
+    }
+
+    fn ready_api_key_names(&self) -> Vec<String> {
+        ONBOARD_API_KEY_ENVS
+            .iter()
+            .filter(|(env_name, _, _)| morpheus_runtime::secrets::has_key(env_name))
+            .map(|(env_name, _, _)| (*env_name).to_string())
+            .collect()
+    }
+
+    fn build_onboard_backend_rows(&self) -> Vec<OnboardBackendRow> {
+        let ready_keys = self.ready_api_key_names();
+        let mut rows = Vec::with_capacity(9);
+
+        // 1. Built-in Morpheus BYOK (`0600 secrets.toml`)
+        let keys_ready = !ready_keys.is_empty();
+        rows.push(OnboardBackendRow {
+            id: "morpheus-keys".to_string(),
+            label: "Built-in BYOK".to_string(),
+            state: if keys_ready {
+                OnboardHarnessState::Ready
+            } else {
+                OnboardHarnessState::NeedsLogin
+            },
+            detail: if keys_ready {
+                format!(
+                    "{} ready · Enter to add/update 0600 key",
+                    ready_keys.join(", ")
+                )
+            } else {
+                "Enter (or `a`) to paste Anthropic / OpenAI / Gemini / DeepSeek / OpenRouter key (0600 secrets.toml)".into()
+            },
+            is_active: self.harness == "morpheus"
+                && self.provider.as_deref() != Some("ollama")
+                && keys_ready,
+        });
+
+        // 2. Local LLM endpoints (Ollama / LM Studio / vLLM / llama.cpp)
+        let probed_live = self
+            .onboard_modal
+            .as_ref()
+            .and_then(|m| m.local_probes.iter().find(|p| p.reachable));
+        let ollama_on_path = self.absorption_receipt.harnesses.iter().any(|h| h == "ollama");
+        let (local_state, local_detail) = if let Some(live) = probed_live {
+            (
+                OnboardHarnessState::Ready,
+                format!(
+                    "{} live at {} · Enter to connect now",
+                    live.label, live.base_url
+                ),
+            )
+        } else if ollama_on_path {
+            (
+                OnboardHarnessState::NeedsLogin,
+                "ollama installed · Enter (or `o`) to probe localhost:11434 / :1234 / :8000".into(),
+            )
+        } else {
+            (
+                OnboardHarnessState::NotInstalled,
+                "Enter (or `o`) to probe Ollama (:11434), LM Studio (:1234), vLLM (:8000), llama.cpp (:8080)".into(),
+            )
+        };
+        rows.push(OnboardBackendRow {
+            id: "local-llm".to_string(),
+            label: "Local LLM".to_string(),
+            state: local_state,
+            detail: local_detail,
+            is_active: self.harness == "morpheus" && self.provider.as_deref() == Some("ollama"),
+        });
+
+        // 3. External coding CLIs in canonical order
+        for &h in &["claude", "codex", "agy", "opencode", "pi", "reasonix"] {
+            let installed = harness_is_available(h);
+            let auth_entry = self.auth_hub.entry(h);
+            let (st, detail) = if !installed {
+                (
+                    OnboardHarnessState::NotInstalled,
+                    format!("not on PATH · {}", crate::onboard::harness_install_hint(h)),
+                )
+            } else if let Some(entry) = auth_entry {
+                match entry.status {
+                    AuthStatusKind::SignedIn | AuthStatusKind::ApiKeyReady => (
+                        OnboardHarnessState::Ready,
+                        format!("{} · Enter to select as active harness", entry.account),
+                    ),
+                    AuthStatusKind::QuotaExhausted => (
+                        OnboardHarnessState::NeedsLogin,
+                        format!("{} (quota 0%) · Enter to switch account", entry.account),
+                    ),
+                    AuthStatusKind::SignedOut | AuthStatusKind::ApiKeyMissing => (
+                        OnboardHarnessState::NeedsLogin,
+                        "installed (signed out) · Enter to sign in inside Morpheus".into(),
+                    ),
+                    AuthStatusKind::Checking => (
+                        OnboardHarnessState::Ready,
+                        "installed on PATH · Enter to use or sign in".into(),
+                    ),
+                    AuthStatusKind::NotInstalled => (
+                        OnboardHarnessState::NotInstalled,
+                        format!("not on PATH · {}", crate::onboard::harness_install_hint(h)),
+                    ),
+                }
+            } else {
+                (
+                    OnboardHarnessState::Ready,
+                    "installed on PATH · Enter to use or sign in".into(),
+                )
+            };
+            rows.push(OnboardBackendRow {
+                id: h.to_string(),
+                label: h.to_string(),
+                state: st,
+                detail,
+                is_active: self.harness == h,
+            });
+        }
+        rows
+    }
+
+    fn pick_builtin_model_for_provider(
+        &self,
+        provider_name: &str,
+        fallback_id: &str,
+    ) -> (String, ModelTier) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let ws = self.workspace_trusted.then_some(self.dir.as_path());
+        let catalog = discover_models_with("morpheus", ws, home.as_deref(), false);
+        let matching: Vec<DiscoveredModel> = catalog
+            .into_iter()
+            .filter(|m| m.provider.as_deref() == Some(provider_name))
+            .collect();
+        if let Some(best) = morpheus_runtime::models::pick_default_model(&matching) {
+            return (best.id, best.tier);
+        }
+        let id = match provider_name {
+            "anthropic" => "claude-sonnet-4-6",
+            "openai" if fallback_id != "auto" => fallback_id,
+            "openai" => "gpt-5.4",
+            "gemini" => "gemini-2.5-pro",
+            "deepseek" => "deepseek-chat",
+            "openrouter" => "anthropic/claude-sonnet-4.6",
+            "ollama" if fallback_id != "auto" => fallback_id,
+            "ollama" => "llama3.2",
+            _ => fallback_id,
+        };
+        let tier = morpheus_runtime::models::resolve_model_tier(id, ws);
+        (id.to_string(), tier)
+    }
+
+    fn set_workspace_trust(&mut self, trust: bool) -> Result<String, String> {
+        let pre_surface = crate::onboard::inspect_workspace_trust_surface(&self.dir);
+        let note = if trust {
+            let cfg_path =
+                morpheus_runtime::trust_workspace(&self.dir).map_err(|e| e.to_string())?;
+            format!("trusted {} (saved {})", self.dir.display(), cfg_path.display())
+        } else {
+            let changed =
+                morpheus_runtime::untrust_workspace(&self.dir).map_err(|e| e.to_string())?;
+            if changed {
+                format!("revoked trust for {}", self.dir.display())
+            } else {
+                format!("{} was already untrusted", self.dir.display())
+            }
+        };
+
+        self.trust_surface = crate::onboard::inspect_workspace_trust_surface(&self.dir);
+        self.workspace_trusted = self.trust_surface.trusted;
+
+        // Live hot-reload all repo-scoped surfaces without restarting Morpheus,
+        // and purge any live MCP caches or revoked workspace assets.
+        morpheus_runtime::clear_mcp_caches();
+        let _ = reload_custom_harnesses(Some(&self.dir));
+        if adapter_for(&self.harness).is_err() {
+            self.harness = "morpheus".to_string();
+            if let Ok(spec) = adapter_for("morpheus") {
+                self.adapter_tier = spec.tier;
+            }
+            self.reset_cli_session();
+        }
+        self.custom_commands = discover_custom_commands(&self.dir);
+        if let Ok(engine) = self.open_engine() {
+            self.cached_skills = engine.reload_skills();
+        } else {
+            self.cached_skills = morpheus_runtime::SkillRegistry::discover_for(Some(&self.dir));
+        }
+        self.pinned_skills
+            .retain(|name| self.cached_skills.get(name).is_some());
+        if self
+            .pending_skill
+            .as_ref()
+            .is_some_and(|(name, _)| self.cached_skills.get(name).is_none())
+        {
+            self.pending_skill = None;
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let readonly_mcp = McpRegistry::discover_readonly(
+            Some(&self.dir),
+            home.as_deref(),
+            self.workspace_trusted,
+        );
+        self.cached_mcp_servers = readonly_mcp
+            .servers()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        self.cached_themes = available_themes(&self.dir);
+        if !self.cached_themes.iter().any(|t| t == &self.palette.name) {
+            self.palette = TuiPalette::morpheus();
+            self.agents_pane.invalidate_render_caches();
+            self.rebuild_rendered_entries();
+        }
+        let (keymap, km_source, km_warnings) = load_keymap(&self.dir);
+        self.keymap = keymap;
+        self.keymap_source = km_source;
+        self.keymap_warnings = km_warnings;
+        if !cfg!(test) {
+            self.team_fingerprint = team_file_fingerprint(&self.dir);
+            if let Ok(team_load) = team_config::load(&self.dir) {
+                self.orchestrator_team = state_team_from_config(&team_load.config);
+                self.team_ignored_untrusted = team_load.workspace_ignored_untrusted;
+            }
+        }
+        self.model_catalog.refresh();
+        self.refresh_harness_commands();
+        self.refresh_absorption_receipt();
+        self.refresh_harness_tax();
+        self.refresh_meta();
+
+        let total = pre_surface.total_items();
+        let detail = if trust {
+            if total > 0 {
+                format!(
+                    "{note}\nactivated {total} repo config(s): {}\nabsorbed  {} rules · {} skills · {} MCP servers",
+                    pre_surface.concise_labels(5).join(", "),
+                    self.absorption_receipt.rules_total,
+                    self.absorption_receipt.skills_count,
+                    self.absorption_receipt.mcp_servers_count
+                )
+            } else {
+                format!("{note}\nrepo-scoped rules, MCP, hooks, and profiles are now enabled.")
+            }
+        } else if self.workspace_trusted {
+            format!(
+                "{note}\nnote: MORPHEUS_TRUST_WORKSPACE=1 is set in the environment, so repo-scoped configs remain active for this process."
+            )
+        } else {
+            format!(
+                "{note}\nrepo-scoped plugins, harnesses, hooks, MCP, and rules are now gated."
+            )
+        };
+        Ok(detail)
+    }
+
+    fn apply_onboard_action(&mut self, action: OnboardAction) {
+        match action {
+            OnboardAction::None => {}
+            OnboardAction::Quit => {
+                self.onboard_modal = None;
+                self.should_quit = true;
+            }
+            OnboardAction::Close {
+                seed_starter_prompt,
+            } => {
+                self.onboard_modal = None;
+                self.onboarding_seen = true;
+                if seed_starter_prompt && self.input.trim().is_empty() {
+                    self.input = crate::onboard::STARTER_EXPLORE_PROMPT.to_string();
+                    self.cursor = self.input.len();
+                    self.composer_scroll = 0;
+                }
+                self.save_prefs();
+            }
+            OnboardAction::PassSlashToComposer => {
+                self.onboard_modal = None;
+                self.onboarding_seen = true;
+                self.save_prefs();
+                if self.input.is_empty() {
+                    self.input.push('/');
+                    self.cursor = 1;
+                    self.slash_selection = 0;
+                }
+            }
+            OnboardAction::PasteClipboardIntoKey => {
+                if let Some(text) = read_clipboard_text() {
+                    if let Some(d) = self
+                        .onboard_modal
+                        .as_mut()
+                        .and_then(|m| m.key_draft.as_mut())
+                    {
+                        d.value.push_str(text.trim());
+                    }
+                }
+            }
+            OnboardAction::SaveApiKey {
+                env_key,
+                provider_label,
+                provider_name,
+                value,
+            } => {
+                match crate::onboard::save_persistent_api_key(env_key, &value) {
+                    Ok(saved_path) => {
+                        self.onboarding_notice = None;
+                        self.harness = "morpheus".to_string();
+                        if let Ok(spec) = adapter_for("morpheus") {
+                            self.adapter_tier = spec.tier;
+                        }
+                        self.provider = Some(provider_name.to_string());
+                        self.base_url = None;
+                        self.api_key_env = Some(env_key.to_string());
+                        let (picked_id, picked_tier) =
+                            self.pick_builtin_model_for_provider(provider_name, "auto");
+                        self.model = picked_id;
+                        self.model_tier = picked_tier;
+                        self.model_auto = true;
+                        self.reset_cli_session();
+                        self.refresh_harness_commands();
+                        self.bump_auth_epoch("morpheus");
+                        self.auth_hub.mark_bumped_for_probe("morpheus");
+                        self.auth_hub.probe_one(
+                            "morpheus",
+                            self.provider.clone(),
+                            self.dir.clone(),
+                        );
+                        self.model_catalog.refresh();
+                        self.record_current_role_binding();
+                        self.save_prefs();
+                        if let Some(m) = self.onboard_modal.as_mut() {
+                            m.status_banner = Some((
+                                format!(
+                                    "Saved {provider_label} ({env_key}) to 0600 {} & activated morpheus ({})",
+                                    saved_path.display(),
+                                    self.model
+                                ),
+                                true,
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(m) = self.onboard_modal.as_mut() {
+                            m.status_banner = Some((err, false));
+                        }
+                    }
+                }
+            }
+            OnboardAction::ProbeLocalEndpoints => {
+                let probes = crate::onboard::probe_local_llm_endpoints();
+                let live = probes.iter().find(|p| p.reachable).cloned();
+                if let Some(m) = self.onboard_modal.as_mut() {
+                    m.local_probes = probes;
+                }
+                if let Some(found) = live {
+                    self.apply_onboard_action(OnboardAction::ConnectLocalEndpoint {
+                        provider: found.provider,
+                        base_url: found.base_url,
+                        model: found.default_model,
+                        label: found.label,
+                    });
+                } else if let Some(m) = self.onboard_modal.as_mut() {
+                    m.status_banner = Some((
+                        "No local LLM listening on :11434 (Ollama), :1234 (LM Studio), :8000 (vLLM), or :8080 (llama.cpp). Start `ollama serve` and press `o` again.".into(),
+                        false,
+                    ));
+                }
+            }
+            OnboardAction::ConnectLocalEndpoint {
+                provider,
+                base_url,
+                model,
+                label,
+            } => {
+                self.onboarding_notice = None;
+                self.harness = "morpheus".to_string();
+                if let Ok(spec) = adapter_for("morpheus") {
+                    self.adapter_tier = spec.tier;
+                }
+                self.provider = Some(provider.to_string());
+                self.base_url = Some(base_url.clone());
+                self.api_key_env = None;
+                if provider == "ollama" {
+                    let (picked_id, picked_tier) =
+                        self.pick_builtin_model_for_provider("ollama", model);
+                    self.model = picked_id;
+                    self.model_tier = picked_tier;
+                } else {
+                    let ws = self.workspace_trusted.then_some(self.dir.as_path());
+                    self.model = model.to_string();
+                    self.model_tier = morpheus_runtime::models::resolve_model_tier(model, ws);
+                }
+                self.model_auto = true;
+                self.reset_cli_session();
+                self.refresh_harness_commands();
+                self.record_current_role_binding();
+                self.save_prefs();
+                if let Some(m) = self.onboard_modal.as_mut() {
+                    m.status_banner = Some((
+                        format!("Connected to local {label} at {base_url} (model: {})", self.model),
+                        true,
+                    ));
+                }
+            }
+            OnboardAction::UseOrLoginHarness(target) => {
+                if !harness_is_available(&target) {
+                    if let Some(m) = self.onboard_modal.as_mut() {
+                        m.status_banner = Some((
+                            format!(
+                                "{target} is not on PATH yet · install: {}",
+                                crate::onboard::harness_install_hint(&target)
+                            ),
+                            false,
+                        ));
+                    }
+                    return;
+                }
+                let needs_login = self.auth_hub.entry(&target).is_some_and(|e| {
+                    matches!(
+                        e.status,
+                        AuthStatusKind::SignedOut
+                            | AuthStatusKind::ApiKeyMissing
+                            | AuthStatusKind::QuotaExhausted
+                    )
+                });
+                if needs_login {
+                    self.auth_modal = Some(AuthModal::open_for(&target));
+                    self.trigger_auth_login(&target, None, true);
+                } else if let Ok(spec) = adapter_for(&target) {
+                    self.onboarding_notice = None;
+                    self.harness = spec.name.to_string();
+                    self.adapter_tier = spec.tier;
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    if let Some(m) = morpheus_runtime::models::default_model_fast(
+                        spec.name,
+                        Some(&self.dir),
+                        home.as_deref(),
+                    ) {
+                        self.model = m.id;
+                        self.model_tier = m.tier;
+                        self.model_auto = true;
+                        self.provider = m.provider;
+                        self.base_url = m.base_url;
+                        self.api_key_env = m.api_key_env;
+                    } else {
+                        self.provider = None;
+                        self.base_url = None;
+                        self.api_key_env = None;
+                    }
+                    self.reset_cli_session();
+                    self.refresh_harness_commands();
+                    self.record_current_role_binding();
+                    self.save_prefs();
+                    self.prewarm_acp();
+                    if let Some(m) = self.onboard_modal.as_mut() {
+                        m.status_banner = Some((
+                            format!("Switched active harness to {} ({})", self.harness, self.model),
+                            true,
+                        ));
+                    }
+                }
+            }
+            OnboardAction::OpenAuthHub => {
+                self.open_auth_modal();
+            }
+            OnboardAction::ToggleWorkspaceTrust => {
+                let target = !self.workspace_trusted;
+                match self.set_workspace_trust(target) {
+                    Ok(summary) => {
+                        let first_line = summary.lines().next().unwrap_or("updated trust").to_string();
+                        if let Some(m) = self.onboard_modal.as_mut() {
+                            m.status_banner = Some((first_line, true));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(m) = self.onboard_modal.as_mut() {
+                            m.status_banner = Some((err, false));
+                        }
+                    }
+                }
+            }
+            OnboardAction::CyclePermission { reverse } => {
+                let next = if reverse {
+                    match self.permission {
+                        PermissionPosture::Ask => PermissionPosture::Allow,
+                        PermissionPosture::Reject => PermissionPosture::Ask,
+                        PermissionPosture::Allow => PermissionPosture::Reject,
+                    }
+                } else {
+                    next_permission(self.permission)
+                };
+                self.set_permission(next);
+                if let Some(m) = self.onboard_modal.as_mut() {
+                    m.status_banner = Some((
+                        format!("Tool permission posture set to `{}`", self.permission.label()),
+                        true,
+                    ));
+                }
+            }
+            OnboardAction::ToggleAutoFailover => {
+                self.auto_failover = !self.auto_failover;
+                self.save_prefs();
+                if let Some(m) = self.onboard_modal.as_mut() {
+                    m.status_banner = Some((
+                        format!(
+                            "429 / quota auto-failover {}",
+                            if self.auto_failover { "enabled" } else { "disabled" }
+                        ),
+                        true,
+                    ));
+                }
+            }
+            OnboardAction::CycleTheme { reverse } => {
+                let themes = available_themes(&self.dir);
+                if themes.len() > 1 {
+                    let pos = themes
+                        .iter()
+                        .position(|t| t == &self.palette.name)
+                        .unwrap_or(0);
+                    let next_idx = if reverse {
+                        (pos + themes.len() - 1) % themes.len()
+                    } else {
+                        (pos + 1) % themes.len()
+                    };
+                    let next = &themes[next_idx];
+                    if let Ok(pal) = TuiPalette::resolve(&self.dir, Some(next)) {
+                        self.palette = pal;
+                        self.agents_pane.invalidate_render_caches();
+                        self.rebuild_rendered_entries();
+                        self.save_prefs();
+                        if let Some(m) = self.onboard_modal.as_mut() {
+                            m.status_banner =
+                                Some((format!("Live theme switched to `{}`", self.palette.name), true));
+                        }
+                    }
+                }
+            }
+            OnboardAction::ToggleMouseCapture => {
+                self.mouse_capture = !self.mouse_capture;
+                self.mouse_capture_explicit = true;
+                self.save_prefs();
+                if let Some(m) = self.onboard_modal.as_mut() {
+                    m.status_banner = Some((
+                        format!(
+                            "Mouse capture {}",
+                            if self.mouse_capture { "enabled" } else { "disabled" }
+                        ),
+                        true,
+                    ));
+                }
+            }
+            OnboardAction::TryModelPicker => {
+                self.model_picker =
+                    Some(ModelPicker::open_from(&self.model_catalog, String::new()));
+                if let Some(m) = self.onboard_modal.as_mut() {
+                    m.status_banner = Some((
+                        "Tried Ctrl+P hotswap picker (mid-thread swaps seal a 13 ms SHA-256 HandoffPacket).".into(),
+                        true,
+                    ));
+                }
+            }
+            OnboardAction::TryResumePicker => {
+                self.open_resume_picker(String::new());
+                if let Some(m) = self.onboard_modal.as_mut() {
+                    m.status_banner = Some((
+                        "Tried /resume cross-harness session search.".into(),
+                        true,
+                    ));
+                }
+            }
+            OnboardAction::TryGitSafetyCheck => {
+                let msg = match morpheus_runtime::list_checkpoints(&self.dir, &self.tab) {
+                    Ok(list) => format!(
+                        "Git safety active in this repo ({} checkpoint(s) on tab `{}` under refs/morpheus/checkpoints/*; HEAD & index untouched).",
+                        list.len(),
+                        self.tab
+                    ),
+                    Err(_) => {
+                        "Not a Git repo yet (run `git init` to enable automatic per-turn `/undo` checkpoints under refs/morpheus/checkpoints/*).".to_string()
+                    }
+                };
+                if let Some(m) = self.onboard_modal.as_mut() {
+                    m.status_banner = Some((msg, true));
+                }
+            }
+            OnboardAction::TryTeamModal => {
+                self.open_team_modal();
+                if let Some(m) = self.onboard_modal.as_mut() {
+                    m.status_banner = Some((
+                        "Tried Ctrl+G one-pane team configurator (`Alt+A` opens the live sub-agent monitor).".into(),
+                        true,
+                    ));
+                }
+            }
+            OnboardAction::CopySnippet { label, text } => match copy_to_clipboard(&text) {
+                Ok(method) => {
+                    if let Some(m) = self.onboard_modal.as_mut() {
+                        m.status_banner = Some((
+                            format!("Copied {label} via {method}: {text}"),
+                            true,
+                        ));
+                    }
+                }
+                Err(_) => {
+                    if let Some(m) = self.onboard_modal.as_mut() {
+                        m.status_banner = Some((format!("Command: {text}"), true));
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn handle_onboard_modal_key(state: &mut TuiState, key: KeyEvent) {
+    let backend_rows = state.build_onboard_backend_rows();
+    let action = match state.onboard_modal.as_mut() {
+        Some(modal) => handle_onboard_key(modal, key, &backend_rows),
+        None => OnboardAction::None,
+    };
+    state.apply_onboard_action(action);
+}
+
+fn handle_onboard_mouse_click(state: &mut TuiState, col: u16, row: u16) -> bool {
+    let backend_rows = state.build_onboard_backend_rows();
+    let (in_key_draft, hit) = match state.onboard_modal.as_ref() {
+        Some(m) => (m.key_draft.is_some(), m.hit.clone()),
+        None => return false,
+    };
+    if let Some(modal_rect) = hit.modal_rect {
+        if !rect_contains(modal_rect, col, row) {
+            if !in_key_draft {
+                state.apply_onboard_action(OnboardAction::Close {
+                    seed_starter_prompt: false,
+                });
+                return true;
+            }
+            return false;
+        }
+    }
+    for (tab_rect, step) in hit.step_tabs {
+        if rect_contains(tab_rect, col, row) {
+            if let Some(m) = state.onboard_modal.as_mut() {
+                m.set_step(step);
+            }
+            return true;
+        }
+    }
+    if let Some(prev_rect) = hit.prev_button {
+        if rect_contains(prev_rect, col, row) {
+            if let Some(m) = state.onboard_modal.as_mut() {
+                m.set_step(m.step.prev());
+            }
+            return true;
+        }
+    }
+    if let Some(next_rect) = hit.next_button {
+        if rect_contains(next_rect, col, row) {
+            let is_last = state
+                .onboard_modal
+                .as_ref()
+                .is_some_and(|m| m.step == OnboardStep::Environment);
+            if is_last {
+                state.apply_onboard_action(OnboardAction::Close {
+                    seed_starter_prompt: false,
+                });
+            } else if let Some(m) = state.onboard_modal.as_mut() {
+                m.set_step(m.step.next());
+            }
+            return true;
+        }
+    }
+    if let Some(close_rect) = hit.close_button {
+        if rect_contains(close_rect, col, row) {
+            state.apply_onboard_action(OnboardAction::Close {
+                seed_starter_prompt: false,
+            });
+            return true;
+        }
+    }
+    if !in_key_draft {
+        for (row_rect, idx) in hit.row_rects {
+            if rect_contains(row_rect, col, row) {
+                let was_selected = state
+                    .onboard_modal
+                    .as_ref()
+                    .is_some_and(|m| m.selected == idx);
+                if let Some(m) = state.onboard_modal.as_mut() {
+                    m.selected = idx;
+                }
+                if was_selected {
+                    let action = state
+                        .onboard_modal
+                        .as_mut()
+                        .map(|m| activate_row(m, &backend_rows, false))
+                        .unwrap_or(OnboardAction::None);
+                    state.apply_onboard_action(action);
+                }
+                return true;
+            }
+        }
+    }
+    true
+}
+
+fn draw_onboard_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState, p: &TuiPalette) {
+    let backend_rows = state.build_onboard_backend_rows();
+    let ready_keys = state.ready_api_key_names();
+    let Some(mut modal) = state.onboard_modal.take() else {
+        return;
+    };
+    {
+        let ctx = OnboardRenderCtx {
+            receipt: &state.absorption_receipt,
+            trust: &state.trust_surface,
+            backend_rows: &backend_rows,
+            active_harness: &state.harness,
+            active_model: &state.model,
+            permission: state.permission,
+            auto_failover: state.auto_failover,
+            theme_name: &state.palette.name,
+            mouse_capture: state.mouse_capture,
+            ready_keys: &ready_keys,
+        };
+        draw_onboard_modal(frame, area, &mut modal, &ctx, p);
+    }
+    state.hit_map.modal_rect = modal.hit.modal_rect;
+    state.onboard_modal = Some(modal);
+}
+
 /// Floating card for a blocking `session/request_permission`.
 ///
 /// Tool approvals and `ask` questions share the wire shape, so the card changes
@@ -26875,22 +27802,40 @@ fn handle_auth_key(state: &mut TuiState, key: KeyEvent) {
                                 Some((format!("{env_key} unchanged (empty input)"), false));
                         }
                     } else {
-                        std::env::set_var(env_key, trimmed);
-                        state.bump_auth_epoch("morpheus");
-                        state.auth_hub.mark_bumped_for_probe("morpheus");
-                        state.auth_hub.probe_one(
-                            "morpheus",
-                            state.provider.clone(),
-                            state.dir.clone(),
-                        );
-                        state.model_catalog.refresh();
-                        if let Some(m) = state.auth_modal.as_mut() {
-                            m.status_line = Some((
-                                format!(
-                                    "saved {label} key ({env_key}) for this session · export in shell rc to persist"
-                                ),
-                                true,
-                            ));
+                        match crate::onboard::normalize_api_key_input(env_key, trimmed) {
+                            Err(err) => {
+                                if let Some(m) = state.auth_modal.as_mut() {
+                                    m.status_line = Some((err, false));
+                                }
+                            }
+                            Ok(cleaned) => {
+                                let status_msg =
+                                    match crate::onboard::save_persistent_api_key(env_key, cleaned)
+                                    {
+                                        Ok(saved_path) => format!(
+                                            "saved {label} key ({env_key}) to 0600 {}",
+                                            saved_path.display()
+                                        ),
+                                        Err(_) => {
+                                            std::env::set_var(env_key, cleaned);
+                                            format!(
+                                                "saved {label} key ({env_key}) for this session · export in shell rc to persist"
+                                            )
+                                        }
+                                    };
+                                state.onboarding_notice = None;
+                                state.bump_auth_epoch("morpheus");
+                                state.auth_hub.mark_bumped_for_probe("morpheus");
+                                state.auth_hub.probe_one(
+                                    "morpheus",
+                                    state.provider.clone(),
+                                    state.dir.clone(),
+                                );
+                                state.model_catalog.refresh();
+                                if let Some(m) = state.auth_modal.as_mut() {
+                                    m.status_line = Some((status_msg, true));
+                                }
+                            }
                         }
                     }
                 }

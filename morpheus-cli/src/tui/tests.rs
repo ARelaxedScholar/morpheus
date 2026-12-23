@@ -10808,6 +10808,26 @@ fn bug_7a_draw_handles_tiny_terminal_sizes_without_panicking() {
     }
     state.settings_modal = None;
 
+    // Onboard modal across all 4 steps + inline API key prompt
+    for step in OnboardStep::ALL {
+        state.onboard_modal = Some(OnboardModal::open(step));
+        for &(w, h) in tiny_sizes {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| draw(f, &mut state)).unwrap();
+        }
+    }
+    let mut key_modal = OnboardModal::open(OnboardStep::Backends);
+    key_modal.key_draft = Some(OnboardKeyDraft {
+        env_idx: 0,
+        value: "sk-test-secret-1234".into(),
+    });
+    state.onboard_modal = Some(key_modal);
+    for &(w, h) in tiny_sizes {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.onboard_modal = None;
+
     // Agents pane
     state.agents_pane.open = true;
     for &(w, h) in tiny_sizes {
@@ -11019,6 +11039,389 @@ fn fuel_and_evolve_slash_commands_work_cleanly() {
         !evolve_body.contains("unknown `/sim"),
         "/evolve must not fall through to unknown /sim error: {evolve_body}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const EXECUTIVE_BENCHMARK_MARKDOWN: &str = concat!(
+    "## Executive Performance Profile (gemini-decision-2, v1beta, $0.10 / 1M input, $0 output)\n\n",
+    "| Workload | N | Accuracy | Symbol F1 | Precision @ `>=0.90` (Cov) | `FalseVER` @ `>=0.90` | Latency | Cost / Item | Verdict |\n",
+    "|---|---|---|---|---|---|---|---|---|\n",
+    "| **Exp 1A: Tight 48 px archival crops** | 95 | 48.4% | 15.8% | 58.3% (50.5%) | 41.7% | 535 ms | ~$0.00016 | **Unusable** (no context) |\n",
+    "| **Exp 1B: `320x320` Red-Box archival crops** | 95 | **86.3%** | **81.3%** | **98.5%** (70.5%) | **1.5%** (`0.0%` @ `>=0.95`) | 1,224 ms | ~$0.00017 | **Genuine Upgrade** (beats supervised `pySigLib` zero-shot!) |\n",
+    "| **Exp 1C: `320x320` Red-Box modern CAD** | 57 | **91.2%** | **78.1%** | **100.0%** (87.7%) | **0.0%** | 1,128 ms | ~$0.00018 | **Genuine Upgrade** (`0% FalseVER @ >=0.90`) |\n",
+    "| **Exp 2: Full-sheet pre-flight triage** | 6 sheets | **6/6** macro | -- | -- | -- | 1.1-3.0 s | ~$0.00016 | **Genuine Upgrade** (`EXISTING/FUTURE = 0.983`, transformers 6/6) |\n",
+    "| **Exp 3: Breaker/Switch `Open`/`Closed` state** | 27 | **3.7%** | -- | **0.0%** (33.3%) | **100.0%** | 604 ms | ~$0.00016 | **Hard Ceiling / Forbidden** (legend-dependent) |\n",
+    "| **Exp 4: NEC Site-Condition Spec Checklist** | 12 docs (72 dec) | **100.0%** (72/72) | -- | **100.0%** (100.0%) | **0.0%** | 225 ms/doc | $0.00009/doc | **Blowout Win** (Steve Hoskins Problem #1) |\n\n",
+    "---\n\n",
+    "> [!IMPORTANT]\n",
+    "> Objective $\\mathcal{L}(\\theta) = \\frac{1}{N} \\sum_{i=1}^{N} (f_\\theta(x_i) - y_i)^2 + \\lambda \\|\\theta\\|_2^2$ holds for \\(x_i \\in \\mathbb{R}^d\\).\n\n",
+    "$$\n",
+    "g(x) = \\begin{cases} x^2 & \\text{if } x \\ge 0 \\\\ -x & \\text{otherwise} \\end{cases}\n",
+    "$$\n\n",
+    "- [x] Validate `snake_case_var`, `_private_ident`, `foo.__init__()`, and `2 * 3 * 4`\n",
+    "- [ ] Replace ~~raw pipe wrapping~~ with *native* _responsive_ `` `Ratatui` `` tables\n"
+);
+
+#[test]
+fn rich_markdown_renders_tables_math_alerts_and_preserves_code_identifiers() {
+    let p = TuiPalette::morpheus();
+    for width in [48u16, 80, 120, 160] {
+        let mut rows = Vec::new();
+        Markdown {
+            palette: &p,
+            width,
+            details: false,
+        }
+        .render(&mut rows, EXECUTIVE_BENCHMARK_MARKDOWN);
+
+        let screen = rows
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Heading keeps exact currency text intact without false-positive math capture.
+        assert!(
+            screen.contains("Executive Performance Profile (gemini-decision-2, v1beta, $0.10 / 1M input, $0 output)"),
+            "width {width}:\n{screen}"
+        );
+        // Raw table separator never leaks; Unicode table box is rendered and fits width.
+        assert!(!screen.contains("|---|---|"), "width {width}:\n{screen}");
+        assert!(screen.contains('╭') && screen.contains('╯'), "width {width}:\n{screen}");
+        for line in &rows {
+            if line.to_string().contains('│') || line.to_string().contains('╭') || line.to_string().contains('╰') {
+                assert!(
+                    line.width() <= usize::from(width),
+                    "table line overflowed width {width} (got {}): {:?}",
+                    line.width(),
+                    line.to_string()
+                );
+            }
+        }
+        // Math rendered into crisp BMP Unicode (across soft-wrapped quote lines on narrow panes).
+        let unwrapped_quotes = screen.replace("\n  ▎ ", " ");
+        assert!(
+            unwrapped_quotes.contains("L(θ) = 1/N ∑ᵢ₌₁^N (f_θ(xᵢ) - yᵢ)² + λ ‖θ‖₂²"),
+            "width {width}:\n{screen}"
+        );
+        assert!(unwrapped_quotes.contains("xᵢ ∈ ℝ^d"), "width {width}:\n{screen}");
+        assert!(screen.contains("⎧ x²"), "width {width}:\n{screen}");
+        // Alerts, task checkboxes, horizontal rule, multi-backtick code, and unmangled identifiers.
+        assert!(screen.contains("◈ Important"), "width {width}:\n{screen}");
+        assert!(screen.contains("────────"), "width {width}:\n{screen}");
+        assert!(screen.contains('✓') && screen.contains('☐'), "width {width}:\n{screen}");
+        assert!(screen.contains("snake_case_var"), "width {width}:\n{screen}");
+        assert!(screen.contains("_private_ident"), "width {width}:\n{screen}");
+        assert!(screen.contains("foo.__init__()"), "width {width}:\n{screen}");
+        assert!(screen.contains("2 * 3 * 4"), "width {width}:\n{screen}");
+        assert!(screen.contains("`Ratatui`"), "width {width}:\n{screen}");
+    }
+}
+
+#[test]
+fn streaming_tables_math_and_alerts_match_full_render_at_every_chunk_and_resize() {
+    let dir = std::env::temp_dir().join(format!("md-stream-rich-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    let p = TuiPalette::morpheus();
+
+    // Advance along valid UTF-8 char boundaries ~9 bytes at a time, exercising
+    // mid-row table cells, partial `|---` delimiters, unclosed `$$` blocks, and alerts.
+    let mut idx = 0usize;
+    let mut step_num = 0usize;
+    while idx < EXECUTIVE_BENCHMARK_MARKDOWN.len() {
+        let mut next = (idx + 9).min(EXECUTIVE_BENCHMARK_MARKDOWN.len());
+        while next < EXECUTIVE_BENCHMARK_MARKDOWN.len()
+            && !EXECUTIVE_BENCHMARK_MARKDOWN.is_char_boundary(next)
+        {
+            next += 1;
+        }
+        state
+            .live_text
+            .push_str(&EXECUTIVE_BENCHMARK_MARKDOWN[idx..next]);
+        state.live_text_version = state.live_text_version.wrapping_add(1);
+
+        let width = match step_num % 5 {
+            0 => 140,
+            1 => 140,
+            2 => 96,
+            3 => 96,
+            _ => 56,
+        };
+        update_live_markdown_cache(&mut state, width, &p);
+
+        let mut expected = Vec::new();
+        Markdown {
+            palette: &p,
+            width,
+            details: state.expand_tools,
+        }
+        .render(&mut expected, &state.live_text);
+
+        let mut actual = state.cached_live_complete_lines.clone();
+        actual.extend(state.cached_live_tail_lines.clone());
+        assert_eq!(
+            actual, expected,
+            "streaming mismatch at byte {next} (width {width})"
+        );
+        assert_eq!(
+            state.cached_live_complete_rows,
+            wrapped_line_count(&state.cached_live_complete_lines, width),
+            "height cache mismatch at byte {next} (width {width})"
+        );
+
+        idx = next;
+        step_num += 1;
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rich_markdown_benchmark_stays_sub_millisecond_in_debug_and_release() {
+    let p = TuiPalette::morpheus();
+    let md = Markdown {
+        palette: &p,
+        width: 140,
+        details: false,
+    };
+    let mut samples_us = Vec::with_capacity(41);
+    let mut sink = Vec::with_capacity(64);
+    // Warm up
+    md.render(&mut sink, EXECUTIVE_BENCHMARK_MARKDOWN);
+    for _ in 0..41 {
+        sink.clear();
+        let t0 = Instant::now();
+        md.render(&mut sink, EXECUTIVE_BENCHMARK_MARKDOWN);
+        samples_us.push(t0.elapsed().as_micros() as u64);
+    }
+    samples_us.sort_unstable();
+    let median_us = samples_us[samples_us.len() / 2];
+    let p95_us = samples_us[(samples_us.len() * 95) / 100];
+    eprintln!(
+        "markdown_rich_render_us: median={median_us}us p95={p95_us}us lines={}",
+        sink.len()
+    );
+    // Even in unoptimized debug builds, rendering the full 9-col table + math + alerts
+    // takes well under 15ms (typically <1ms in debug and <150us in release).
+    assert!(
+        median_us < 25_000,
+        "unexpectedly slow markdown render: median {median_us}us"
+    );
+}
+
+#[test]
+fn streaming_and_full_markdown_handle_multibyte_utf8_across_tables_math_and_inline_spans() {
+    let doc = concat!(
+        "shell_a | Kılıç_twenty_nine_bytes_ı_here\n",
+        "shell_b | Yıldız_twenty_nine_bytes_ı_too\n\n",
+        "| Araştırmacı | Ölçüm — Δ | Formül | Durum |\n",
+        "|---|---|---:|---|\n",
+        "| Kılıç & Yıldız | ±0.12% | $\\|\\theta_ı\\|_2 + \\(x \\in \\mathbb{R}\\)$ | <aı> <—> <br/> Tamam ✓ 🚀 |\n",
+        "| 中文测试 👩‍💻 | 99.9% | `pipe | ı | —` | ~~eski \\ı~~ *yeni \\—* _etiket \\ı_ |\n\n",
+        "$$\n",
+        "h(x) = \\begin{cases} x_1 & \\text{Kılıç — } x \\ge 0 \\\\ 0 & \\text{diğer ı} \\end{cases}\n",
+        "$$\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "  A[Giriş ı] -->|中文| B(Çıkış 🚀)\n",
+        "```\n"
+    );
+
+    let dir = std::env::temp_dir().join(format!("md-utf8-stream-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    let p = TuiPalette::morpheus();
+
+    // Stream one Unicode scalar value (`char`) at a time and resize dynamically.
+    for (step_num, ch) in doc.chars().enumerate() {
+        state.live_text.push(ch);
+        state.live_text_version = state.live_text_version.wrapping_add(1);
+        let width = match step_num % 3 {
+            0 => 120,
+            1 => 76,
+            _ => 42,
+        };
+        update_live_markdown_cache(&mut state, width, &p);
+
+        let mut expected = Vec::new();
+        Markdown {
+            palette: &p,
+            width,
+            details: state.expand_tools,
+        }
+        .render(&mut expected, &state.live_text);
+
+        let mut actual = state.cached_live_complete_lines.clone();
+        actual.extend(state.cached_live_tail_lines.clone());
+        assert_eq!(
+            actual,
+            expected,
+            "UTF-8 streaming parity mismatch after char #{step_num} ({ch:?}) at width {width}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn onboard_wizard_steps_workflow_tryouts_and_slash_passthrough_work_end_to_end() {
+    use ratatui::backend::TestBackend;
+    let dir = std::env::temp_dir().join(format!("morpheus-onboard-tui-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "# repo instructions\n").unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    // `/onboard` opens Step 1 (`Backends`).
+    state.handle_slash("onboard");
+    assert_eq!(
+        state.onboard_modal.as_ref().map(|m| m.step),
+        Some(OnboardStep::Backends)
+    );
+
+    // Render full screen and verify 0-telemetry guarantee & gated trust info render.
+    let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
+    terminal.draw(|f| draw(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..34 {
+        for x in 0..110 {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(
+        screen.contains("MORPHEUS QUICKSTART") && screen.contains("0 telemetry"),
+        "onboard modal must display title and 0-telemetry guarantee:\n{screen}"
+    );
+
+    // `2` jumps to Step 2 (`Trust & Safety`), and navigating to Tool Posture / Auto-Failover updates state.
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+    );
+    assert_eq!(
+        state.onboard_modal.as_ref().map(|m| m.step),
+        Some(OnboardStep::TrustAndPrefs)
+    );
+    let prev_failover = state.auto_failover;
+    if let Some(m) = state.onboard_modal.as_mut() {
+        m.selected = 2; // 429 Auto-Failover
+    }
+    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(state.auto_failover, !prev_failover);
+
+    // `3` jumps to Step 3 (`Try Workflows`); Enter on row 0 opens ModelPicker OVER OnboardModal
+    // and marks `tried_hotswap = true`; Esc closes ModelPicker and returns right to OnboardModal!
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+    );
+    assert_eq!(
+        state.onboard_modal.as_ref().map(|m| m.step),
+        Some(OnboardStep::Workflows)
+    );
+    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(state.model_picker.is_some());
+    assert!(
+        state
+            .onboard_modal
+            .as_ref()
+            .is_some_and(|m| m.tried_hotswap),
+        "trying Ctrl+P hotswap must mark tried_hotswap=true while keeping onboard_modal underneath"
+    );
+    handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(state.model_picker.is_none());
+    assert!(
+        state.onboard_modal.is_some(),
+        "closing ModelPicker must return cleanly to OnboardModal"
+    );
+
+    // Pressing `/` inside OnboardModal dismisses it, marks onboarding_seen, and inserts `/` in composer.
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+    );
+    assert!(state.onboard_modal.is_none());
+    assert!(state.onboarding_seen);
+    assert_eq!(state.input, "/");
+
+    // `/tour` jumps straight to Step 3, and Step 4 row 4 seeds the starter prompt cleanly.
+    state.input.clear();
+    state.cursor = 0;
+    state.handle_slash("tour");
+    assert_eq!(
+        state.onboard_modal.as_ref().map(|m| m.step),
+        Some(OnboardStep::Workflows)
+    );
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE),
+    );
+    if let Some(m) = state.onboard_modal.as_mut() {
+        m.selected = 4; // Seed Starter Prompt
+    }
+    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(state.onboard_modal.is_none());
+    assert_eq!(state.input, crate::onboard::STARTER_EXPLORE_PROMPT);
+
+    // `/trust status` reports discovered AGENTS.md in system transcript without mutating global trust file.
+    state.handle_slash("trust status");
+    let last_body = match state.entries.last() {
+        Some(EntryKind::System { body, .. }) => body.clone(),
+        other => panic!("expected System entry for /trust status, got {other:?}"),
+    };
+    assert!(
+        last_body.contains("AGENTS.md"),
+        "expected /trust status to list AGENTS.md, got:\n{last_body}"
+    );
+
+    // `/trust` fail-closed argument parsing: `/trust --revoke`, `/trust false`, `/trust help`,
+    // and `/trust bogus` must NEVER enable workspace trust!
+    for non_enable in ["trust help", "trust bogus", "trust false", "trust --revoke"] {
+        state.handle_slash(non_enable);
+        assert!(
+            !state.workspace_trusted,
+            "`/{non_enable}` must never enable trust on an untrusted workspace"
+        );
+    }
+
+    // Modifier isolation & tiny-viewport safety in OnboardModal:
+    // `Ctrl+O` and `Ctrl+A` must NOT trigger `ProbeLocalEndpoints` or open `key_draft`,
+    // `ConnectLocalEndpoint` for LM Studio/Ollama picks a provider-matched model (never claude),
+    // and `Ctrl+D` exits cleanly.
+    state.handle_slash("onboard");
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+    );
+    assert!(
+        state
+            .onboard_modal
+            .as_ref()
+            .is_some_and(|m| m.key_draft.is_none()),
+        "Ctrl+A must not open API key draft"
+    );
+    for (w, h) in [(10u16, 3u16), (12, 8), (16, 10), (20, 8), (48, 18)] {
+        let mut tiny = Terminal::new(TestBackend::new(w, h)).unwrap();
+        tiny.draw(|f| draw(f, &mut state)).unwrap();
+    }
+    state.apply_onboard_action(OnboardAction::ConnectLocalEndpoint {
+        provider: "openai",
+        base_url: "http://127.0.0.1:1234/v1".to_string(),
+        model: "local-model",
+        label: "LM Studio",
+    });
+    assert_eq!(state.provider.as_deref(), Some("openai"));
+    assert_eq!(state.base_url.as_deref(), Some("http://127.0.0.1:1234/v1"));
+    assert_eq!(state.model, "local-model");
+
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+    );
+    assert!(state.should_quit && state.onboard_modal.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

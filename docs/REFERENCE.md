@@ -249,6 +249,8 @@ morpheus trust --revoke
 MORPHEUS_TRUST_WORKSPACE=1 morpheus run ...   # ephemeral/CI opt-in
 ```
 
+Inside the TUI, run `/trust` (or `/trust status`, `/trust revoke`, `/trust list`) to inspect discovered repo-scoped files (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, hooks, profiles, plugins) and enable or revoke workspace trust with live in-pane hot-reload (no restart needed).
+
 `morpheus init` trusts the workspace it initializes. User-level config under `~/.config/morpheus/` is always trusted. Plugin subprocesses also lose Morpheus's own provider credential variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc.) so a plugin cannot read your model keys.
 
 ---
@@ -320,6 +322,8 @@ morpheus update --local          # fast incremental `[profile.local]` build + in
 
 | Action | Shortcut / Command |
 |---|---|
+| Guided 4-step setup & hands-on workflow tour | `/onboard` (aliases `/setup`, `/quickstart`, `/tour`) |
+| Inspect & enable/revoke workspace trust with live hot-reload | `/trust` (`/trust status`, `/trust revoke`, `/trust list`) |
 | Fuzzy-switch model across all harnesses | `Ctrl+P` or `/model` (`Tab` filters by harness) |
 | Start a fresh conversation tab (resets context & warm ACP) | `/new` (or `/new <name>`) |
 | Fork, browse, or rewind conversation branches | `/fork [name]`, `/tree [phrase]` (full history incl. resumed turns & tool calls; fuzzy-find a jump point) |
@@ -369,6 +373,8 @@ The report includes the Morpheus version, platform, role, harness, model, execut
 Everything in the TUI also works scriptably (with `--json` support):
 
 ```sh
+morpheus onboard [--check|--trust|--probe-local|--export-dotfiles] [--json] # Guided Day-0 setup, readiness & dotfiles inventory
+morpheus completions <bash|zsh|fish>                 # Generate shell tab-completion script
 morpheus absorb [--json]                             # Read-only machine inventory (harnesses, rules, skills, MCP, sessions)
 morpheus bench [--markdown|--json] [--runs 5]        # Local reproducible overhead & cold-start scoreboard
 morpheus init                                        # Write role profiles and open the isolated profile store

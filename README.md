@@ -64,12 +64,23 @@ cargo binstall morpheus-cli
 cargo install --locked --git https://github.com/ARelaxedScholar/morpheus morpheus-cli
 ```
 
-Arch Linux AUR `PKGBUILD` lives in [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD). Then run:
+Arch Linux AUR `PKGBUILD` lives in [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD).
+
+### First 60 Seconds (Day-0 Quickstart)
+
+100% local single-binary Rust control plane: zero cloud account, zero telemetry, zero background daemon, and zero modified vendor configs.
 
 ```sh
-morpheus absorb    # read-only inventory of your existing harnesses, rules, skills & MCP
-morpheus           # launch the interactive terminal control plane
+morpheus                             # launch the TUI (auto-opens 30s guided setup if no CLI/key is ready)
+morpheus onboard                     # open the 4-step guided setup & hands-on workflow tour anytime
+morpheus onboard --check             # non-interactive Day-0 readiness & workspace trust report (--json ready)
+morpheus onboard --export-dotfiles   # multi-machine ~/.config/morpheus/ dotfiles inventory (0600 secrets excluded)
+morpheus completions zsh             # generate shell tab-completions (bash | zsh | fish)
 ```
+
+Inside `morpheus`:
+- **`/onboard` (or `/tour`)**: connect existing CLI logins (`claude`, `codex`, `agy`, `opencode`, `pi`, `reasonix`) via embedded PTY OAuth, save persistent `0600 ~/.config/morpheus/secrets.toml` API keys, or probe local `Ollama`/`LM Studio`/`vLLM`/`llama.cpp`; pick tool posture (`ask` vs `reject` vs `allow`), 429 auto-failover, and live color theme; and test `Ctrl+P` hotswap, `/resume`, `/undo`, and `Ctrl+G` team orchestration live.
+- **`/trust`**: inspect repo-scoped rules (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`), `.mcp.json`, hooks, and profiles in the current repository and enable/revoke them with instant in-pane hot-reload.
 
 ---
 

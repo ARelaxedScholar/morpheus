@@ -133,14 +133,17 @@ fn line_chrome(line: &Line<'_>) -> usize {
     }
 }
 
-/// Separator carried by a pre-wrapped list continuation row, if this is one.
+/// Separator carried by a pre-wrapped list or blockquote continuation row.
 ///
-/// `wrap_item` emits `[spaces, "", contents]`; a second empty span means the
-/// wrap split a long token, so the rows must be glued without a space.
+/// `wrap_item` and `wrap_quote` emit `[prefix, "", contents]`; a second empty
+/// span means the wrap split a long token, so the rows must be glued without a space.
 fn continuation_separator(line: &Line<'_>) -> Option<&'static str> {
     let spans = &line.spans;
     let first = spans.first()?.content.as_ref();
-    if first.is_empty() || !first.bytes().all(|byte| byte == b' ') {
+    let is_prefix = !first.is_empty()
+        && (first.bytes().all(|byte| byte == b' ')
+            || first.chars().all(|ch| ch == ' ' || ch == '▎'));
+    if !is_prefix {
         return None;
     }
     if !spans.get(1)?.content.is_empty() {
@@ -866,5 +869,36 @@ mod tests {
         assert!(buf[(7, 0)].modifier.contains(Modifier::REVERSED));
         assert!(!buf[(0, 0)].modifier.contains(Modifier::REVERSED));
         assert!(!buf[(15, 0)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn blockquote_alert_display_math_and_task_list_selection_strips_chrome_bars() {
+        let doc = concat!(
+            "> [!WARNING]\n",
+            "> Watch `latency` under $\\alpha \\ge 0.90$.\n\n",
+            ">>> nested quote\n\n",
+            "- [x] Ship responsive tables\n",
+            "- [ ] Benchmark cold path across narrow viewports\n\n",
+            "$$\n",
+            "f(x) = x^2 + 1\n",
+            "$$"
+        );
+        for width in [28u16, 48, 90] {
+            let rows = markdown(doc, width);
+            let copied = select_all(rows, width);
+            assert_paste_ready(&copied);
+            assert!(copied.contains("▲ Warning"), "width {width}: {copied}");
+            assert!(copied.contains("α ≥ 0.90"), "width {width}: {copied}");
+            assert!(copied.contains("nested quote"), "width {width}: {copied}");
+            assert!(
+                copied.contains("✓ Ship responsive tables"),
+                "width {width}: {copied}"
+            );
+            assert!(
+                copied.contains("☐ Benchmark cold path across narrow viewports"),
+                "width {width}: {copied}"
+            );
+            assert!(copied.contains("f(x) = x² + 1"), "width {width}: {copied}");
+        }
     }
 }

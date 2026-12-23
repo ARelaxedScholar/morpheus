@@ -3,6 +3,8 @@
 //! Every test gets a fresh workspace. Nothing here reaches a real model: runs
 //! are gated previews or typed refusals, and verification is deterministic.
 
+mod support;
+
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -9986,4 +9988,132 @@ fn morpheus_run_handles_malformed_colonless_headers_with_zero_panic_stderr() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn onboard_cli_check_trust_dotfiles_and_completions_work_end_to_end() {
+    let dir = temp_dir("onboard-cli");
+    assert!(run(&dir, &["init"]).status.success());
+    // Untrust after `init` so we can verify gated repo discovery and `--trust` flow.
+    assert!(run(&dir, &["trust", "--revoke"]).status.success());
+
+    std::fs::write(dir.join("AGENTS.md"), "# repo rules\n").unwrap();
+    std::fs::write(dir.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+    // 1. `morpheus --json onboard --check` reports privacy guarantees and gated repo files.
+    let check_out = run_json(&dir, &["onboard", "--check"]);
+    assert!(check_out.status.success(), "{}", stdout(&check_out));
+    let val = json_of(&check_out);
+    assert_eq!(val["status"], "ok");
+    assert_eq!(val["privacy"]["telemetry"], false);
+    assert_eq!(val["privacy"]["cloud_account_required"], false);
+    assert_eq!(val["privacy"]["vendor_configs_modified"], 0);
+    assert_eq!(val["trust"]["trusted"], false);
+    assert!(
+        val["trust"]["gated_count"].as_u64().unwrap_or(0) >= 2,
+        "expected AGENTS.md and .mcp.json to be gated:\n{val:#}"
+    );
+
+    // 2. `morpheus --json onboard --trust --check` enables workspace trust and clears gated count.
+    let trusted_out = run_json(&dir, &["onboard", "--trust", "--check"]);
+    assert!(trusted_out.status.success(), "{}", stdout(&trusted_out));
+    let tval = json_of(&trusted_out);
+    assert_eq!(tval["trust"]["trusted"], true);
+    assert_eq!(tval["trust"]["gated_count"], 0);
+
+    // 3. `morpheus --json onboard --export-dotfiles` excludes 0600 secrets.toml from git tracking.
+    let dot_out = run_json(&dir, &["onboard", "--export-dotfiles"]);
+    assert!(dot_out.status.success(), "{}", stdout(&dot_out));
+    let dval = json_of(&dot_out);
+    let gitignore = dval["dotfiles"]["gitignore_snippet"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(gitignore.contains("secrets.toml"), "{gitignore}");
+    assert!(
+        dval["dotfiles"]["machine_private_entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["relative_path"] == "secrets.toml"),
+        "{dval:#}"
+    );
+
+    // 4. `morpheus completions <shell>` works even when `--dir` does not exist.
+    let missing = dir.join("does-not-exist-yet");
+    for (sh, needle) in [
+        ("bash", "complete -F _morpheus_completions morpheus"),
+        ("zsh", "#compdef morpheus"),
+        ("fish", "complete -c morpheus"),
+    ] {
+        let comp = run(&missing, &["completions", sh]);
+        assert!(comp.status.success(), "{sh}: {}", stdout(&comp));
+        assert!(
+            stdout(&comp).contains(needle) && stdout(&comp).contains("onboard"),
+            "{sh}:\n{}",
+            stdout(&comp)
+        );
+    }
+
+    // 5. `morpheus doctor` emits actionable remediation hints on warnings.
+    assert!(run(&dir, &["trust", "--revoke"]).status.success());
+    let doc_json = run_json(&dir, &["doctor"]);
+    assert!(doc_json.status.success());
+    let djson = json_of(&doc_json);
+    assert!(
+        djson["remediations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap_or_default().contains("morpheus trust")),
+        "doctor should include actionable `morpheus trust` remediation:\n{djson:#}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zero_backend_first_run_pty_auto_opens_quickstart_saves_0600_key_and_supports_trust() {
+    let ws = support::TestWorkspace::new("onboard-pty-zero-backend");
+    ws.init();
+    // Revoke workspace trust and drop an AGENTS.md file to test in-pane `/trust`.
+    let revoke = ws.run(&["trust", "--revoke"]);
+    assert!(revoke.status.success());
+    std::fs::write(ws.dir.join("AGENTS.md"), "# project rules\n").unwrap();
+
+    // Launch with an isolated empty PATH and zero API keys so zero-backend first-run triggers.
+    let mut tui = ws.spawn_pane_with_env(&[], 42, 140, &[("PATH", ws.bin.display().to_string())]);
+    tui.wait_for_text("MORPHEUS QUICKSTART", Duration::from_secs(20));
+    tui.wait_for_text("0 telemetry", Duration::from_secs(5));
+
+    // Press `a` to open inline API key prompt, type key, press Enter -> saves 0600 secrets.toml!
+    tui.write_text("a").expect("open api key prompt");
+    tui.wait_for_text("secrets.toml", Duration::from_secs(5));
+    tui.write_text("sk-ant-test-onboard-key-9999\r")
+        .expect("submit api key");
+    tui.wait_for_text("Saved Anthropic", Duration::from_secs(10));
+
+    let secrets_path = ws.home.join(".config/morpheus/secrets.toml");
+    assert!(
+        secrets_path.is_file(),
+        "API key must persist to {}",
+        secrets_path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&secrets_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "secrets.toml must be 0600, got {mode:o}");
+    }
+
+    // Press `/` inside OnboardModal to pass straight through to slash commands and run `/trust`!
+    tui.write_text("/trust\r").expect("passthrough /trust");
+    tui.wait_for_text("workspace trusted", Duration::from_secs(10));
+    tui.wait_for_text("AGENTS.md", Duration::from_secs(5));
+
+    tui.ctrl('c').expect("ctrl+c");
+    tui.ctrl('c').expect("ctrl+c again");
+    let code = tui
+        .wait_for_exit(Duration::from_secs(15))
+        .unwrap_or_else(|| panic!("TUI did not exit\n{}", tui.dump()));
+    assert_eq!(code, 0);
 }

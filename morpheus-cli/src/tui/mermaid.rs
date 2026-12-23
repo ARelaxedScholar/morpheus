@@ -138,7 +138,7 @@ fn render_flowchart(
                 .cloned()
                 .unwrap_or_else(|| (id.clone(), NodeShape::Rect));
             let text = clamp_label(&lbl, 20);
-            let w = text.chars().count() + 2;
+            let w = Span::raw(text.as_str()).width() + 2;
             let (tl, tr, bl, br) = shape_corners(shape);
             top.push(tl);
             top.push_str(&"─".repeat(w));
@@ -153,13 +153,13 @@ fn render_flowchart(
             bot.push(br);
             if let Some(edge) = edges.get(idx) {
                 let conn = format_lr_arrow(edge.label.as_deref(), edge.dashed);
-                let pad = " ".repeat(conn.chars().count());
+                let pad = " ".repeat(Span::raw(conn.as_str()).width());
                 top.push_str(&pad);
                 mid.push_str(&conn);
                 bot.push_str(&pad);
             }
         }
-        if mid.chars().count() + 2 <= max_width.max(40) {
+        if Span::raw(mid.as_str()).width() + 2 <= max_width.max(40) {
             out.push(Line::styled(top, box_border));
             out.push(Line::styled(mid, box_text));
             out.push(Line::styled(bot, box_border));
@@ -428,7 +428,7 @@ fn push_node_box(
     text_style: Style,
 ) {
     let text = clamp_label(label, max_inner);
-    let w = text.chars().count() + 2;
+    let w = Span::raw(text.as_str()).width() + 2;
     let (tl, tr, bl, br) = shape_corners(shape);
     out.push(Line::styled(
         format!("  {tl}{}{tr}", "─".repeat(w)),
