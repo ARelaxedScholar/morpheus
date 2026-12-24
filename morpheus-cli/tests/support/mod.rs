@@ -101,8 +101,10 @@ impl TestWorkspace {
                 self.home.join(".cache").display().to_string(),
             ),
             // Keep TUI acceptance runs deterministic: no harness model command
-            // may spawn a background service during a test.
+            // may spawn a background service during a test, and Day-0 zero-backend
+            // quickstart auto-open stays off unless a test explicitly opts in.
             ("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY", "1".to_string()),
+            ("MORPHEUS_SKIP_ONBOARD", "1".to_string()),
             // Deterministic host segment for ledger/transcript discovery.
             ("HOSTNAME", "testhost".to_string()),
         ]

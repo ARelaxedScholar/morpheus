@@ -950,7 +950,20 @@ fn builtin_handle_receipts_add_read_handle_to_the_shaped_surface() {
 #[test]
 fn profiles_list_and_show_expose_policy_and_narrowed_grant() {
     let dir = temp_dir("profiles");
-    let list = run_json(&dir, &["profiles", "list"]);
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    support::harness::write_executable(&bin, "claude", "#!/bin/sh\nexit 0\n");
+
+    let run_with_path = |path: &Path, args: &[&str]| {
+        base(&dir)
+            .env("PATH", path)
+            .arg("--json")
+            .args(args)
+            .output()
+            .expect("spawn morpheus")
+    };
+
+    let list = run_with_path(&bin, &["profiles", "list"]);
     assert!(list.status.success());
     let value = json_of(&list);
     let roles: Vec<&str> = value["profiles"]
@@ -969,7 +982,7 @@ fn profiles_list_and_show_expose_policy_and_narrowed_grant() {
         assert!(roles.contains(&role), "missing role {role}");
     }
 
-    let show = run_json(&dir, &["profiles", "show", "implementer"]);
+    let show = run_with_path(&bin, &["profiles", "show", "implementer"]);
     assert!(show.status.success());
     let value = json_of(&show);
     assert_eq!(value["profile"]["role"], "implementer");
@@ -988,10 +1001,19 @@ fn profiles_list_and_show_expose_policy_and_narrowed_grant() {
         .iter()
         .any(|tool| tool == "terminal"));
 
-    let reviewer = run_json(&dir, &["profiles", "show", "reviewer"]);
+    let reviewer = run_with_path(&bin, &["profiles", "show", "reviewer"]);
     let value = json_of(&reviewer);
     assert_eq!(value["profile"]["barricade"], true);
     assert_eq!(value["profile"]["adapter_tier"], "native_cli");
+
+    let empty_bin = dir.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let reviewer_fallback = run_with_path(&empty_bin, &["profiles", "show", "reviewer"]);
+    assert!(reviewer_fallback.status.success());
+    let fallback_val = json_of(&reviewer_fallback);
+    assert_eq!(fallback_val["profile"]["barricade"], true);
+    assert_eq!(fallback_val["profile"]["harness"], "morpheus");
+    assert_eq!(fallback_val["profile"]["adapter_tier"], "wire_overlay");
 }
 
 #[test]
@@ -8139,16 +8161,6 @@ fn quiet_alive_delegated_child_emits_waiting_in_agents_watch_while_crashed_child
     use std::os::unix::fs::PermissionsExt;
 
     let dir = temp_dir("quiet-watchdog-cli");
-    assert!(run(&dir, &["init"]).status.success());
-    assert!(run(&dir, &["trust"]).status.success());
-    let profile_path = dir.join(".morpheus/profiles/implementer.toml");
-    let profile = set_toml_string(
-        &std::fs::read_to_string(&profile_path).unwrap(),
-        "harness",
-        "claude",
-    );
-    std::fs::write(&profile_path, profile).unwrap();
-
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let mode_file = dir.join("child-mode");
@@ -8197,6 +8209,13 @@ EOF\n\
         bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    assert!(base(&dir)
+        .env("PATH", &path)
+        .args(["init"])
+        .status()
+        .expect("init")
+        .success());
+    assert!(run(&dir, &["trust"]).status.success());
 
     // 1) Quiet alive child exceeds MORPHEUS_QUIET_WATCHDOG_MS=60 -> emits Waiting, never killed, completes cleanly.
     let output = base(&dir)
@@ -8593,16 +8612,6 @@ fn native_cli_interrupt_resume_steering_records_receipts_and_rejects_without_ses
     use std::os::unix::fs::PermissionsExt;
 
     let dir = temp_dir("ki4-steer-cli");
-    assert!(run(&dir, &["init"]).status.success());
-    assert!(run(&dir, &["trust"]).status.success());
-    let profile_path = dir.join(".morpheus/profiles/implementer.toml");
-    let profile = set_toml_string(
-        &std::fs::read_to_string(&profile_path).unwrap(),
-        "harness",
-        "claude",
-    );
-    std::fs::write(&profile_path, profile).unwrap();
-
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let mode_file = dir.join("steer-mode");
@@ -8672,6 +8681,13 @@ EOF\n\
         bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    assert!(base(&dir)
+        .env("PATH", &path)
+        .args(["init"])
+        .status()
+        .expect("init")
+        .success());
+    assert!(run(&dir, &["trust"]).status.success());
 
     // 1. Positive path: fake claude emits session_id, pauses, receives steer ->
     //    mode=interrupt_resume, state=queued, gets interrupted and resumed with
@@ -10080,8 +10096,16 @@ fn zero_backend_first_run_pty_auto_opens_quickstart_saves_0600_key_and_supports_
     assert!(revoke.status.success());
     std::fs::write(ws.dir.join("AGENTS.md"), "# project rules\n").unwrap();
 
-    // Launch with an isolated empty PATH and zero API keys so zero-backend first-run triggers.
-    let mut tui = ws.spawn_pane_with_env(&[], 42, 140, &[("PATH", ws.bin.display().to_string())]);
+    // Launch with an isolated empty PATH, zero API keys, and onboarding enabled so zero-backend first-run triggers.
+    let mut tui = ws.spawn_pane_with_env(
+        &[],
+        42,
+        140,
+        &[
+            ("PATH", ws.bin.display().to_string()),
+            ("MORPHEUS_SKIP_ONBOARD", "0".to_string()),
+        ],
+    );
     tui.wait_for_text("MORPHEUS QUICKSTART", Duration::from_secs(20));
     tui.wait_for_text("0 telemetry", Duration::from_secs(5));
 

@@ -2195,9 +2195,21 @@ fn orchestrator_team_slots_and_delegation_state_update_cleanly() {
 
 #[test]
 fn dispatch_config_prefers_team_bindings_and_falls_back_to_profiles() {
-    use morpheus_runtime::profiles::default_profiles;
+    use morpheus_runtime::profiles::{default_profiles, ProfileAdapterTier};
 
-    let profiles = default_profiles();
+    let mut profiles = default_profiles();
+    // Pin the reviewer fallback fixture to `claude` with a stale model ID so the
+    // test is deterministic on clean CI runners without external CLIs on PATH and
+    // verifies upgrade to `claude`'s current default model (`claude-opus-5-5`).
+    let reviewer_profile = profiles
+        .iter_mut()
+        .find(|profile| profile.role == "reviewer")
+        .expect("reviewer profile");
+    reviewer_profile.harness = "claude".into();
+    reviewer_profile.adapter_tier = ProfileAdapterTier::NativeCli;
+    reviewer_profile.provider = "anthropic".into();
+    reviewer_profile.model = "claude-opus".into();
+
     let workspace = std::env::temp_dir().join(format!("morpheus-dispatch-config-{}", new_req_id()));
     std::fs::create_dir_all(&workspace).unwrap();
     let team = OrchestratorTeam {
