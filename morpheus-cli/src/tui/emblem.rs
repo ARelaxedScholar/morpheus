@@ -24,33 +24,34 @@ use std::time::{Duration, Instant};
 // chrome (spinners, elapsed timers) stays at a cheaper 60ms grid.
 pub(super) const EMBLEM_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 pub(super) const BUSY_FRAME_INTERVAL: Duration = Duration::from_millis(60);
-/// Brief intro spin on launch so the emblem settles into a crisp static pose
-/// instead of burning idle CPU at 60 FPS indefinitely.
+/// Optional intro duration when `MORPHEUS_EMBLEM_ANIM=intro` is selected.
 pub(super) const EMBLEM_INTRO_DURATION: Duration = Duration::from_millis(1500);
 
 /// Animation mode for the welcome pentachoron emblem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EmblemAnimMode {
-    /// Animate for [`EMBLEM_INTRO_DURATION`] after launch, then settle static.
-    IntroThenStatic,
-    /// Render static immediately on launch (`MORPHEUS_EMBLEM_ANIM=0|off|static`).
-    Static,
-    /// Opt-in continuous 60 FPS animation (`MORPHEUS_EMBLEM_ANIM=1|true|on|continuous`).
+    /// Continuous 60 FPS animation while the emblem is in frame (default, or
+    /// `MORPHEUS_EMBLEM_ANIM=1|true|on|continuous`). Automatically stops
+    /// projecting and ticking once scrolled out of frame.
     Continuous,
+    /// Animate for [`EMBLEM_INTRO_DURATION`] after launch / new tab, then settle
+    /// static (`MORPHEUS_EMBLEM_ANIM=intro|brief|settle`).
+    IntroThenStatic,
+    /// Render static immediately (`MORPHEUS_EMBLEM_ANIM=0|off|static`).
+    Static,
+}
+
+pub(super) fn parse_emblem_anim_mode(raw: Option<&str>) -> EmblemAnimMode {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "false" | "no" | "off" | "static") => EmblemAnimMode::Static,
+        Some("intro" | "brief" | "settle") => EmblemAnimMode::IntroThenStatic,
+        Some("1" | "true" | "yes" | "on" | "continuous" | "always") => EmblemAnimMode::Continuous,
+        _ => EmblemAnimMode::Continuous,
+    }
 }
 
 pub(super) fn emblem_anim_mode_from_env() -> EmblemAnimMode {
-    match std::env::var("MORPHEUS_EMBLEM_ANIM")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("1" | "true" | "yes" | "on" | "continuous" | "always") => EmblemAnimMode::Continuous,
-        Some("0" | "false" | "no" | "off" | "static") => EmblemAnimMode::Static,
-        _ => EmblemAnimMode::IntroThenStatic,
-    }
+    parse_emblem_anim_mode(std::env::var("MORPHEUS_EMBLEM_ANIM").ok().as_deref())
 }
 
 pub(super) fn should_animate_emblem(

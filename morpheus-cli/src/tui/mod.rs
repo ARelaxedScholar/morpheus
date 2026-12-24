@@ -4908,10 +4908,13 @@ struct TuiState {
     /// Live per-turn & active-surface overhead telemetry ("Harness Tax").
     harness_tax: HarnessTaxTelemetry,
     /// Whether the pentachoron emblem intersects the transcript viewport.
-    /// Updated by `draw_transcript`; drives the intro / voice animation so an
-    /// off-screen or settled pentachoron stops rendering (and ticking) entirely.
+    /// Updated by `draw_transcript`; drives the 60Hz emblem / voice animation
+    /// so an off-screen pentachoron stops rendering (and ticking) entirely.
     emblem_visible: bool,
     emblem_anim_mode: EmblemAnimMode,
+    /// Anchor timestamp for the active tab's welcome pentachoron rotation
+    /// (reset when opening `/new` or clearing entries).
+    emblem_started_at: Instant,
     /// Shown on the empty welcome screen when no coding CLI harness or built-in
     /// provider key is detected yet on a clean machine.
     onboarding_notice: Option<String>,
@@ -5481,6 +5484,7 @@ impl TuiState {
             harness_tax,
             emblem_visible: true,
             emblem_anim_mode: emblem_anim_mode_from_env(),
+            emblem_started_at: Instant::now(),
             onboarding_notice,
             onboarding_seen: prefs.onboarding_seen,
             workspace_trusted,
@@ -6254,6 +6258,8 @@ impl TuiState {
         self.scroll = 0;
         self.last_max_scroll = 0;
         self.auto_scroll = true;
+        self.emblem_visible = true;
+        self.emblem_started_at = Instant::now();
         self.pending_compact = None;
     }
 
@@ -17756,11 +17762,11 @@ pub fn run_with_onboard(
             || auth_busy
             || ask_busy;
         let now = Instant::now();
-        // Animate the pentachoron briefly on launch (1.5s intro) or while voice
-        // mode is active, then settle to a crisp static emblem so idle CPU
-        // drops to ~0.0% and the event loop sleeps cleanly.
+        // Animate the pentachoron while it is visible in the viewport (or while
+        // voice mode is active); once turns scroll it out of frame, stop the
+        // 60Hz tick so the event loop sleeps cleanly.
         let emblem_anim = should_animate_emblem(
-            now.saturating_duration_since(state.started_at),
+            now.saturating_duration_since(state.emblem_started_at),
             state.emblem_visible,
             voice_anim,
             state.emblem_anim_mode,
@@ -21006,7 +21012,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
         state.emblem_visible = true;
         let mut welcome = welcome_lines_with_receipt(
             &state.absorption_receipt,
-            emblem_pose_secs(state.started_at.elapsed(), state.emblem_anim_mode),
+            emblem_pose_secs(state.emblem_started_at.elapsed(), state.emblem_anim_mode),
             inner.width,
             inner.height,
             p,
@@ -21396,7 +21402,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiP
     let hero = if title_in_frame {
         let mut hero = welcome_lines_culled_with_receipt(
             &state.absorption_receipt,
-            emblem_pose_secs(state.started_at.elapsed(), state.emblem_anim_mode),
+            emblem_pose_secs(state.emblem_started_at.elapsed(), state.emblem_anim_mode),
             inner.width,
             inner.height,
             p,

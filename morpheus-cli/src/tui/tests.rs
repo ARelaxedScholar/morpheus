@@ -8410,6 +8410,59 @@ fn emblem_intro_settles_to_static_pose_after_intro_duration() {
 }
 
 #[test]
+fn pentachoron_defaults_to_continuous_spin_while_in_frame_and_resets_on_new_tab() {
+    use super::emblem::parse_emblem_anim_mode;
+
+    assert_eq!(parse_emblem_anim_mode(None), EmblemAnimMode::Continuous);
+    assert_eq!(parse_emblem_anim_mode(Some("")), EmblemAnimMode::Continuous);
+    assert_eq!(
+        parse_emblem_anim_mode(Some("intro")),
+        EmblemAnimMode::IntroThenStatic
+    );
+    assert_eq!(
+        parse_emblem_anim_mode(Some("static")),
+        EmblemAnimMode::Static
+    );
+
+    // Default Continuous mode keeps spinning past 1.5s whenever visible in frame,
+    // and stops ticking when scrolled above the viewport.
+    assert!(should_animate_emblem(
+        Duration::from_secs(300),
+        true,
+        false,
+        parse_emblem_anim_mode(None),
+    ));
+    assert!(!should_animate_emblem(
+        Duration::from_secs(300),
+        false,
+        false,
+        parse_emblem_anim_mode(None),
+    ));
+
+    // Switching to a `/new` tab resets `emblem_visible` and `emblem_started_at`
+    // so even an `IntroThenStatic` session spins fresh on a new tab.
+    let dir = std::env::temp_dir().join(format!("morpheus-emblem-newtab-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+    state.emblem_visible = false;
+    state.emblem_started_at = Instant::now() - Duration::from_secs(60);
+    state.handle_slash("new fresh-tab");
+    assert!(state.emblem_visible, "/new must restore emblem_visible");
+    assert!(
+        state.emblem_started_at.elapsed() < EMBLEM_INTRO_DURATION,
+        "/new must reset emblem_started_at for the new tab"
+    );
+    assert!(should_animate_emblem(
+        state.emblem_started_at.elapsed(),
+        state.emblem_visible,
+        false,
+        state.emblem_anim_mode,
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn builtin_conversation_history_extracts_alternating_completed_turns() {
     let entries = vec![
         EntryKind::User {

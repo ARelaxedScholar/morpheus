@@ -1,8 +1,8 @@
 //! Welcome screen & first-run Absorption Receipt renderer.
 //!
-//! Renders the 1.5s intro-then-static 4D pentachoron emblem followed by a live,
-//! cached, read-only Absorption Receipt computed once at TUI startup without
-//! modifying any user or workspace configs.
+//! Renders the 4D pentachoron emblem (spinning at 60 FPS while in frame)
+//! followed by a live, cached, read-only Absorption Receipt computed once at
+//! TUI startup without modifying any user or workspace configs.
 
 use super::emblem::render_3d_morpheus_emblem;
 use super::{normalize_display_lines, wrapped_line_count};
