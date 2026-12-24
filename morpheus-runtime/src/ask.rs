@@ -56,6 +56,11 @@ const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
 /// Maximum files inspected during one [`search_morpheus_source`] walk.
 const MAX_SEARCH_FILES_SCANNED: usize = 4_000;
 
+/// Hardcap on Tier 2 source excerpts attached to an `/ask` prompt.
+pub const MAX_ASK_TIER2_EXCERPTS: usize = 5;
+/// Per-excerpt byte budget for hit-centered Tier 2 source windows.
+pub const MAX_ASK_TIER2_EXCERPT_BYTES: usize = 2_600;
+
 /// Overall hard cap on the assembled `/ask` prompt.
 pub const MAX_ASK_PROMPT_BYTES: usize = 48 * 1024;
 /// Hard cap on ephemeral `/ask` conversation history embedded in the prompt.
@@ -1047,14 +1052,7 @@ fn normalize_safe_relative_path(raw: &str) -> Option<PathBuf> {
     }
 }
 
-/// Strictly symlink-contained, canonicalized, bounded read-only file reader for
-/// Morpheus source inspection. Refuses absolute paths, `..`, NUL bytes, and any
-/// symlink resolving outside `source_root`.
-pub fn read_morpheus_source_file(
-    source_root: &Path,
-    rel_path: &str,
-    max_bytes: usize,
-) -> Result<String> {
+fn resolve_contained_source_file(source_root: &Path, rel_path: &str) -> Result<PathBuf> {
     let safe_rel = normalize_safe_relative_path(rel_path).ok_or_else(|| {
         RuntimeError::Tool(format!("refused unsafe Morpheus source path: {rel_path:?}"))
     })?;
@@ -1071,6 +1069,18 @@ pub fn read_morpheus_source_file(
             "Morpheus source path is not a regular file: {rel_path:?}"
         )));
     }
+    Ok(canon_target)
+}
+
+/// Strictly symlink-contained, canonicalized, bounded read-only file reader for
+/// Morpheus source inspection. Refuses absolute paths, `..`, NUL bytes, and any
+/// symlink resolving outside `source_root`.
+pub fn read_morpheus_source_file(
+    source_root: &Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<String> {
+    let canon_target = resolve_contained_source_file(source_root, rel_path)?;
 
     let cap = max_bytes.min(MAX_SOURCE_FILE_BYTES);
     if cap == 0 {
@@ -1101,6 +1111,99 @@ pub fn read_morpheus_source_file(
     }
 }
 
+/// Strictly symlink-contained, canonicalized, hit-centered windowed source
+/// reader for `/ask` Tier 2 excerpts.
+///
+/// Unlike [`read_morpheus_source_file`] (which reads bytes `0..max_bytes` from
+/// line 1), this helper centers a line-numbered window around `center_line`
+/// (1-indexed) so matches deep inside multi-thousand-line modules are preserved.
+pub fn read_morpheus_source_window(
+    source_root: &Path,
+    rel_path: &str,
+    center_line: usize,
+    max_bytes: usize,
+) -> Result<String> {
+    let canon_target = resolve_contained_source_file(source_root, rel_path)?;
+
+    let cap = max_bytes.min(MAX_SOURCE_FILE_BYTES);
+    if cap == 0 {
+        return Ok(String::new());
+    }
+
+    let file = File::open(&canon_target)?;
+    let mut buf = Vec::with_capacity(cap.min(32 * 1024));
+    file.take(MAX_SEARCH_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    let file_exceeded_scan_cap = buf.len() as u64 > MAX_SEARCH_FILE_BYTES;
+    if file_exceeded_scan_cap {
+        buf.truncate(MAX_SEARCH_FILE_BYTES as usize);
+    }
+
+    let full_text = String::from_utf8_lossy(&buf);
+    if !file_exceeded_scan_cap && full_text.len() <= cap {
+        return Ok(full_text.into_owned());
+    }
+
+    let lines: Vec<&str> = full_text.lines().collect();
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+
+    let total_lines = lines.len();
+    let target_idx = center_line
+        .saturating_sub(1)
+        .min(total_lines.saturating_sub(1));
+
+    // Reserve headroom for optional top/bottom omission banners.
+    let body_budget = cap.saturating_sub(96).max(cap / 2);
+    let format_numbered = |idx: usize| -> String {
+        let raw_line = clamp_chars(lines.get(idx).copied().unwrap_or(""), 260);
+        format!("{:>4}: {}\n", idx + 1, raw_line)
+    };
+
+    let mut start = target_idx;
+    let mut end = target_idx;
+    let mut used = format_numbered(target_idx).len();
+
+    loop {
+        let mut grew = false;
+        if start > 0 {
+            let cand_len = format_numbered(start - 1).len();
+            if used.saturating_add(cand_len) <= body_budget {
+                start -= 1;
+                used = used.saturating_add(cand_len);
+                grew = true;
+            }
+        }
+        if end + 1 < total_lines {
+            let cand_len = format_numbered(end + 1).len();
+            if used.saturating_add(cand_len) <= body_budget {
+                end += 1;
+                used = used.saturating_add(cand_len);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(cap.min(used + 96));
+    if start > 0 {
+        let _ = writeln!(out, "// ... [lines 1..{} omitted]", start);
+    }
+    for idx in start..=end {
+        out.push_str(&format_numbered(idx));
+    }
+    if file_exceeded_scan_cap {
+        let _ = write!(out, "// ... [lines {}.. omitted]", end + 2);
+    } else if end + 1 < total_lines {
+        let _ = write!(out, "// ... [lines {}..{} omitted]", end + 2, total_lines);
+    }
+
+    Ok(truncate_utf8(out.trim_end(), cap))
+}
+
 /// One bounded match returned by [`search_morpheus_source`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MorpheusSearchHit {
@@ -1109,9 +1212,15 @@ pub struct MorpheusSearchHit {
     pub excerpt: String,
 }
 
+/// Maximum primary hits emitted by a single file before diversifying across
+/// sibling files; overflow hits are retained and backfilled if fewer than
+/// `limit` primary hits exist across the tree.
+const MAX_PRIMARY_HITS_PER_FILE: usize = 2;
+
 /// Strictly symlink-contained, bounded read-only substring search across a
-/// Morpheus source tree. Skips `.git`, `target`, binary files, oversized files,
-/// and any symlink resolving outside `source_root`.
+/// Morpheus source tree. Skips `.git`, `target`, runtime dot-state directories,
+/// binary files, oversized files, and any symlink resolving outside `source_root`,
+/// while traversing implementation `.rs` crates ahead of root prose/changelog docs.
 pub fn search_morpheus_source(
     source_root: &Path,
     query: &str,
@@ -1131,7 +1240,8 @@ pub fn search_morpheus_source(
         )));
     }
 
-    let mut hits = Vec::new();
+    let mut primary_hits = Vec::new();
+    let mut overflow_hits = Vec::new();
     let mut visited_dirs = HashSet::new();
     visited_dirs.insert(canon_root.clone());
     let mut files_scanned = 0usize;
@@ -1143,12 +1253,81 @@ pub fn search_morpheus_source(
         limit,
         &mut visited_dirs,
         &mut files_scanned,
-        &mut hits,
+        &mut primary_hits,
+        &mut overflow_hits,
     );
 
-    Ok(hits)
+    if primary_hits.len() < limit && !overflow_hits.is_empty() {
+        let needed = limit - primary_hits.len();
+        primary_hits.extend(overflow_hits.into_iter().take(needed));
+    }
+
+    Ok(primary_hits)
 }
 
+fn is_skipped_search_entry(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "target"
+            | "node_modules"
+            | ".direnv"
+            | "dist"
+            | "build"
+            | ".morpheus"
+            | ".switchboard"
+            | ".reasonix"
+            | ".ruff_cache"
+            | ".wrangler"
+            | ".gate-artifacts"
+            | ".cache"
+            | ".cargo"
+    )
+}
+
+fn search_entry_priority(canon_root: &Path, entry: &Path) -> u8 {
+    let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let rel = entry
+        .strip_prefix(canon_root)
+        .unwrap_or(entry)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let is_test_path = name == "tests"
+        || name == "tests.rs"
+        || name.ends_with("_test.rs")
+        || rel.contains("/tests/");
+    let in_core_crates = rel.starts_with("morpheus-core")
+        || rel.starts_with("morpheus-runtime")
+        || rel.starts_with("morpheus-cli");
+
+    if matches!(
+        name,
+        "morpheus-core" | "morpheus-runtime" | "morpheus-cli" | "src"
+    ) {
+        return 0;
+    }
+    if name.ends_with(".rs") {
+        if is_test_path {
+            return 2;
+        }
+        return if in_core_crates { 0 } else { 1 };
+    }
+    if is_test_path {
+        return 2;
+    }
+    if name == "docs" || rel.starts_with("docs/") {
+        return 4;
+    }
+    if name.starts_with('.') || name.ends_with(".md") || name.ends_with(".txt") {
+        return 5;
+    }
+    if entry.is_dir() {
+        return if in_core_crates { 1 } else { 3 };
+    }
+    3
+}
+
+#[allow(clippy::too_many_arguments)]
 fn search_dir_recursive(
     canon_root: &Path,
     dir: &Path,
@@ -1156,28 +1335,30 @@ fn search_dir_recursive(
     limit: usize,
     visited_dirs: &mut HashSet<PathBuf>,
     files_scanned: &mut usize,
-    hits: &mut Vec<MorpheusSearchHit>,
+    primary_hits: &mut Vec<MorpheusSearchHit>,
+    overflow_hits: &mut Vec<MorpheusSearchHit>,
 ) {
-    if hits.len() >= limit || *files_scanned >= MAX_SEARCH_FILES_SCANNED {
+    if primary_hits.len() >= limit || *files_scanned >= MAX_SEARCH_FILES_SCANNED {
         return;
     }
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return;
     };
     let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
-    entries.sort();
+    entries.sort_by(|a, b| {
+        search_entry_priority(canon_root, a)
+            .cmp(&search_entry_priority(canon_root, b))
+            .then_with(|| a.cmp(b))
+    });
 
     for entry in entries {
-        if hits.len() >= limit || *files_scanned >= MAX_SEARCH_FILES_SCANNED {
+        if primary_hits.len() >= limit || *files_scanned >= MAX_SEARCH_FILES_SCANNED {
             break;
         }
         let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if matches!(
-            name,
-            ".git" | "target" | "node_modules" | ".direnv" | "dist" | "build"
-        ) {
+        if is_skipped_search_entry(name) {
             continue;
         }
 
@@ -1211,7 +1392,8 @@ fn search_dir_recursive(
                     limit,
                     visited_dirs,
                     files_scanned,
-                    hits,
+                    primary_hits,
+                    overflow_hits,
                 );
             }
             continue;
@@ -1247,19 +1429,196 @@ fn search_dir_recursive(
             .to_string_lossy()
             .replace('\\', "/");
 
+        let mut file_hits = 0usize;
         for (idx, line) in text.lines().enumerate() {
-            if hits.len() >= limit {
+            if primary_hits.len() >= limit {
                 break;
             }
             if line.to_ascii_lowercase().contains(needle_lower) {
-                hits.push(MorpheusSearchHit {
+                let hit = MorpheusSearchHit {
                     path: rel_path.clone(),
                     line: idx + 1,
                     excerpt: clamp_chars(line.trim(), 240),
-                });
+                };
+                file_hits += 1;
+                if file_hits <= MAX_PRIMARY_HITS_PER_FILE {
+                    primary_hits.push(hit);
+                } else if overflow_hits.len() < limit {
+                    overflow_hits.push(hit);
+                }
             }
         }
     }
+}
+
+/// Extract up to 5 high-signal search terms from an `/ask` question, retaining
+/// 3-letter domain terms (`acp`, `sim`, `mcp`, `tui`, `edg`) while stripping
+/// conversational filler words.
+pub fn extract_ask_search_terms(question: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one",
+        "our", "out", "day", "get", "has", "him", "his", "how", "man", "new", "now", "old", "see",
+        "two", "way", "who", "why", "did", "its", "let", "put", "say", "she", "too", "use", "what",
+        "when", "where", "which", "does", "dont", "doesn", "with", "from", "that", "this", "have",
+        "about", "there", "their", "would", "could", "should", "morpheus", "please", "thanks",
+        "help", "work", "works", "working", "issue", "problem", "exactly", "actually", "really",
+        "system", "explain", "mean", "means", "into", "just", "like", "make", "made", "some",
+        "than", "then", "them", "they", "will", "your",
+    ];
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in
+        question.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')))
+    {
+        let tok = raw.trim_matches(|c: char| matches!(c, '.' | '-' | '/'));
+        if tok.len() < 3 || tok.len() > 48 {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if STOP.contains(&lower.as_str()) {
+            continue;
+        }
+        if seen.insert(lower) {
+            terms.push(tok.to_string());
+            if terms.len() >= 5 {
+                break;
+            }
+        }
+    }
+    terms
+}
+
+fn score_ask_candidate_path(path: &str, terms_lower: &[String], matched_term_mask: u32) -> u32 {
+    let distinct_terms = matched_term_mask.count_ones();
+    let lower_path = path.to_ascii_lowercase();
+    let file_stem = Path::new(&lower_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let stem_bonus = if terms_lower
+        .iter()
+        .any(|t| file_stem == t || file_stem.contains(t.as_str()))
+    {
+        90
+    } else if terms_lower.iter().any(|t| lower_path.contains(t.as_str())) {
+        45
+    } else {
+        0
+    };
+    let is_test = lower_path.ends_with("/tests.rs")
+        || lower_path.ends_with("_test.rs")
+        || lower_path.contains("/tests/");
+    let tier_bonus = if (lower_path.starts_with("morpheus-core/src/")
+        || lower_path.starts_with("morpheus-runtime/src/")
+        || lower_path.starts_with("morpheus-cli/src/"))
+        && lower_path.ends_with(".rs")
+        && !is_test
+    {
+        70
+    } else if lower_path.ends_with(".rs") && !is_test {
+        45
+    } else if lower_path.ends_with(".rs") {
+        25
+    } else if lower_path.starts_with("docs/") {
+        20
+    } else {
+        5
+    };
+    distinct_terms
+        .saturating_mul(100)
+        .saturating_add(stem_bonus)
+        .saturating_add(tier_bonus)
+}
+
+/// Gather hit-centered, strictly read-only Tier 2 Morpheus source excerpts for
+/// an `/ask` question, ranking implementation `.rs` modules ahead of prose docs
+/// and skipping Tier-1 docs already embedded via [`SelfKnowledge`].
+pub fn gather_ask_source_excerpts(
+    source: &MorpheusSource,
+    question: &str,
+    skip_embedded_tier1_docs: bool,
+    cancel_flag: &AtomicBool,
+) -> Vec<AskSourceExcerpt> {
+    let terms = extract_ask_search_terms(question);
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let terms_lower: Vec<String> = terms.iter().map(|t| t.to_ascii_lowercase()).collect();
+
+    struct FileCandidate {
+        path: String,
+        term_mask: u32,
+        hit_lines: Vec<usize>,
+    }
+
+    let mut candidates: Vec<FileCandidate> = Vec::new();
+    for (term_idx, term) in terms.iter().enumerate() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let bit = 1u32.checked_shl(term_idx as u32).unwrap_or(0);
+        if let Ok(hits) = search_morpheus_source(&source.root, term, 32) {
+            for hit in hits {
+                if skip_embedded_tier1_docs
+                    && matches!(
+                        hit.path.as_str(),
+                        "README.md" | "AGENTS.md" | "CONTRIBUTING.md"
+                    )
+                {
+                    continue;
+                }
+                if let Some(existing) = candidates.iter_mut().find(|c| c.path == hit.path) {
+                    existing.term_mask |= bit;
+                    if !existing.hit_lines.contains(&hit.line) {
+                        existing.hit_lines.push(hit.line);
+                    }
+                } else {
+                    candidates.push(FileCandidate {
+                        path: hit.path,
+                        term_mask: bit,
+                        hit_lines: vec![hit.line],
+                    });
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        let sa = score_ask_candidate_path(&a.path, &terms_lower, a.term_mask);
+        let sb = score_ask_candidate_path(&b.path, &terms_lower, b.term_mask);
+        sb.cmp(&sa).then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut excerpts = Vec::new();
+    for cand in candidates.into_iter().take(MAX_ASK_TIER2_EXCERPTS) {
+        if cancel_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        // Pick the hit line with the densest cluster of sibling hits within ±40 lines.
+        let center_line = cand
+            .hit_lines
+            .iter()
+            .copied()
+            .max_by_key(|&line| {
+                cand.hit_lines
+                    .iter()
+                    .filter(|&&other| other.abs_diff(line) <= 40)
+                    .count()
+            })
+            .unwrap_or(1);
+        if let Ok(content) = read_morpheus_source_window(
+            &source.root,
+            &cand.path,
+            center_line,
+            MAX_ASK_TIER2_EXCERPT_BYTES,
+        ) {
+            excerpts.push(AskSourceExcerpt {
+                path: cand.path,
+                content,
+            });
+        }
+    }
+    excerpts
 }
 
 // ---------------------------------------------------------------------------
@@ -1370,8 +1729,8 @@ pub fn build_ask_prompt(input: &AskPromptInput<'_>) -> String {
          Strict rules:\n\
          - You are **STRICTLY READ-ONLY**: NEVER edit, write, create, or delete files, and NEVER invoke shell or terminal command tools (such as `bash` or `run_command`), because terminal/command approvals are disabled in `/ask` and will be denied.\n\
          - Do not modify the user's main conversation or workspace state.\n\
-         - Answer concisely and directly using the runtime self-knowledge, session snapshot, and any provided Morpheus source excerpts; if you must inspect additional files, use only dedicated read-only file/search tools (such as `read_file`, `read`, `search`, `grep`, or `glob`).\n\
-         - **Bug / UX gap proposal rule:** ONLY when concrete evidence clearly points to a bug or actionable UX gap in **Morpheus itself** (NEVER for bugs in the user's own project, and NEVER speculatively), append a single fenced JSON block at the very end of your reply:\n\
+         - **Fast interactive Q&A budget:** Answer concisely and directly from the runtime self-knowledge, session snapshot, and attached Morpheus source excerpts whenever they cover the question. If you must inspect additional files, use only dedicated read-only file/search tools (such as `read_file`, `read`, `search`, `grep`, or `glob`), perform at most 1-2 targeted read batches, and then answer immediately; never paginate entire large files or run open-ended codebase audits.\n\
+         - **Bug / UX gap proposal rule:** For informational \"what/how/why\" questions, answer directly and NEVER hunt through unrelated files looking for bugs to propose. ONLY when the user reports broken behavior or concrete evidence in already-inspected lines clearly points to a bug or actionable UX gap in **Morpheus itself** (NEVER for bugs in the user's own project, and NEVER speculatively), append a single fenced JSON block at the very end of your reply:\n\
          ```morpheus-bug-proposal\n\
          {\"title\":\"short imperative title\",\"summary\":\"concise root cause or UX gap\",\"area\":\"tui|runtime|cli|adapters|mcp|git\",\"repro\":\"minimal reproduction steps without secrets\",\"files\":[\"relative/path/in/morpheus.rs\"]}\n\
          ```\n\
@@ -2035,11 +2394,7 @@ pub fn build_fix_worker_args(
         args.push("--sandbox".to_string());
         args.push(config.sandbox_mode.as_str().to_string());
     }
-    args.extend([
-        "run".to_string(),
-        "--role".to_string(),
-        role.to_string(),
-    ]);
+    args.extend(["run".to_string(), "--role".to_string(), role.to_string()]);
     if let Some(harness) = config
         .harness
         .as_deref()
@@ -3415,8 +3770,7 @@ mod tests {
             };
             let args = build_fix_worker_args(&repo, "fix it", &cfg);
             assert!(
-                args.windows(2)
-                    .any(|w| w == ["--sandbox", mode.as_str()]),
+                args.windows(2).any(|w| w == ["--sandbox", mode.as_str()]),
                 "expected --sandbox {} in {args:?}",
                 mode.as_str()
             );
@@ -3434,7 +3788,10 @@ mod tests {
             AskRuntimeMeta::current(),
             vec![
                 AskTurnExcerpt::new("user", "/learn remember this"),
-                AskTurnExcerpt::new("user", "first line\n/compact focus\n/home/user/morpheus/README.md"),
+                AskTurnExcerpt::new(
+                    "user",
+                    "first line\n/compact focus\n/home/user/morpheus/README.md",
+                ),
                 AskTurnExcerpt::new("user", "what is /undo?"),
             ],
             &diag.snapshot(),
@@ -3478,5 +3835,84 @@ mod tests {
         assert!(before_question.contains("[user]: `/plan` list"));
         assert!(before_question.contains("/home/user/morpheus/README.md"));
         assert!(before_question.contains("what is /undo?"));
+    }
+
+    #[test]
+    fn search_and_gather_excerpts_prioritize_windowed_rust_sources_and_skip_state_dirs() {
+        let root = temp_dir("ask-tier2-rank");
+        let repo = root.join("repo");
+        make_fake_morpheus_repo(&repo);
+        fs::create_dir_all(repo.join("morpheus-core/src")).unwrap();
+        fs::create_dir_all(repo.join(".morpheus")).unwrap();
+        fs::write(
+            repo.join("morpheus-core/Cargo.toml"),
+            "[package]\nname = \"morpheus-core\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let noisy = "- fuel note\n".repeat(12);
+        fs::write(repo.join("CHANGELOG.md"), &noisy).unwrap();
+        fs::write(repo.join("README.md"), &noisy).unwrap();
+        fs::write(repo.join("SECURITY.md"), &noisy).unwrap();
+        fs::write(
+            repo.join(".morpheus/sessions_cache.json"),
+            "{\"q\":\"fuel hidden_session_cache_token\"}\n",
+        )
+        .unwrap();
+
+        let mut deep_rs = "// header padding line\n".repeat(260);
+        assert!(deep_rs.len() > 5_500);
+        deep_rs.push_str(
+            "pub fn fuel_gate(remaining_fuel: u64) -> bool {\n    // DEEP_WINDOW_FUEL_MARKER\n    remaining_fuel > 0\n}\n",
+        );
+        fs::write(repo.join("morpheus-core/src/sight.rs"), &deep_rs).unwrap();
+
+        let top = search_morpheus_source(&repo, "fuel", 8).unwrap();
+        assert!(
+            top.iter().any(|h| h.path == "morpheus-core/src/sight.rs"),
+            "expected sight.rs ahead of root docs: {top:?}"
+        );
+        assert!(
+            search_morpheus_source(&repo, "hidden_session_cache_token", 10)
+                .unwrap()
+                .is_empty(),
+            "must skip .morpheus runtime state dir"
+        );
+
+        let src = MorpheusSource {
+            root: fs::canonicalize(&repo).unwrap(),
+            kind: MorpheusSourceKind::Workspace,
+            is_git_repo: false,
+        };
+        let excerpts = gather_ask_source_excerpts(
+            &src,
+            "what does the fuel system do exactly?",
+            true,
+            &AtomicBool::new(false),
+        );
+        assert!(!excerpts.is_empty());
+        assert_eq!(excerpts[0].path, "morpheus-core/src/sight.rs");
+        assert!(
+            excerpts[0].content.contains("DEEP_WINDOW_FUEL_MARKER"),
+            "windowed excerpt missed deep hit line:\n{}",
+            excerpts[0].content
+        );
+        assert!(
+            !excerpts.iter().any(|e| e.path == "README.md"),
+            "must skip embedded Tier-1 README.md duplicate"
+        );
+
+        // Files larger than MAX_SEARCH_FILE_BYTES (512 KiB) must emit an open-ended
+        // trailing omission banner rather than an inverted `N+1..N` range.
+        let huge_rs = "// padding line for oversized module window test\n".repeat(12_000);
+        assert!(huge_rs.len() as u64 > MAX_SEARCH_FILE_BYTES);
+        fs::write(repo.join("morpheus-core/src/huge.rs"), &huge_rs).unwrap();
+        let huge_win =
+            read_morpheus_source_window(&repo, "morpheus-core/src/huge.rs", 50_000, 1_200).unwrap();
+        assert!(
+            huge_win.contains(".. omitted]"),
+            "expected open-ended omission banner on >512 KiB window:\n{huge_win}"
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 }

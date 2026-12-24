@@ -609,10 +609,7 @@ mod stage2_real_git_worktrees {
                         .args(["worktree", "prune"])
                         .current_dir(&self.workspace)
                         .output();
-                    self.preserved_snapshots
-                        .lock()
-                        .unwrap()
-                        .extend(preserved);
+                    self.preserved_snapshots.lock().unwrap().extend(preserved);
                 }
             }
         }
@@ -706,7 +703,10 @@ mod stage2_real_git_worktrees {
             "pub fn b() -> i32 { 202 }\n"
         );
         assert_eq!(git_head(&repo), head_before);
-        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index_before);
+        assert_eq!(
+            std::fs::read(repo.join(".git/index")).unwrap(),
+            index_before
+        );
         assert_eq!(git_worktree_count(&repo), 1, "0 leaked git worktrees");
         assert_eq!(git_branches(&repo), branches_before, "0 orphan branches");
 
@@ -797,7 +797,10 @@ mod stage2_real_git_worktrees {
         assert!(!repo.join("w1_extra.rs").exists());
         assert!(!repo.join("w2_extra.rs").exists());
         assert_eq!(git_head(&repo), head_before);
-        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index_before);
+        assert_eq!(
+            std::fs::read(repo.join(".git/index")).unwrap(),
+            index_before
+        );
         assert_eq!(git_worktree_count(&repo), 1, "0 leaked git worktrees");
         assert_eq!(git_branches(&repo), branches_before, "0 orphan branches");
 
@@ -876,7 +879,10 @@ mod stage2_real_git_worktrees {
         );
         assert!(!repo.join("w1_new.rs").exists());
         assert_eq!(git_head(&repo), head_before);
-        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index_before);
+        assert_eq!(
+            std::fs::read(repo.join(".git/index")).unwrap(),
+            index_before
+        );
         assert_eq!(git_worktree_count(&repo), 1, "0 leaked git worktrees");
         assert_eq!(git_branches(&repo), branches_before, "0 orphan branches");
         for (_, cwd) in runner.observed_cwds.lock().unwrap().iter() {
@@ -953,7 +959,10 @@ mod stage2_real_git_worktrees {
                 .contains("not a git repository"),
             "{rec:?}"
         );
-        assert!(rec.wave_wall_ms >= 30, "expected sequential wall time: {rec:?}");
+        assert!(
+            rec.wave_wall_ms >= 30,
+            "expected sequential wall time: {rec:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&non_git);
         let _ = std::fs::remove_dir_all(&state_dir);
@@ -1038,7 +1047,13 @@ mod stage2_real_git_worktrees {
             let _ = std::fs::remove_dir_all(&par_repo);
             let _ = std::fs::remove_dir_all(&par_state);
 
-            (seq_wall_ms, par_wall_ms, rec.wave_wall_ms, setup_ms, integrate_ms)
+            (
+                seq_wall_ms,
+                par_wall_ms,
+                rec.wave_wall_ms,
+                setup_ms,
+                integrate_ms,
+            )
         };
 
         let (seq_200, par_200, _, _, _) = run_pair(200);

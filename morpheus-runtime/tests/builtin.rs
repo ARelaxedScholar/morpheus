@@ -988,19 +988,26 @@ fn multi_turn_history_reaches_provider_with_stable_prefix() {
     ];
     let provider2 = ScriptedProvider::new(
         "scripted",
-        vec![ProviderResponse::final_text("The codename is ZETA-9.", 24, 6)],
+        vec![ProviderResponse::final_text(
+            "The codename is ZETA-9.",
+            24,
+            6,
+        )],
     );
     let mut sink2 = CollectingSink::default();
     let turn2_prompt = "What was the secret codename?";
-    let req2 =
-        request(&engine, &profile, ctx2, grant, turn2_prompt).with_history(history.clone());
+    let req2 = request(&engine, &profile, ctx2, grant, turn2_prompt).with_history(history.clone());
     let res2 = run_builtin_loop(&engine, req2, &provider2, &mut sink2).unwrap();
     assert_eq!(res2.final_text, "The codename is ZETA-9.");
 
     let reqs2 = provider2.requests();
     assert_eq!(reqs2.len(), 1);
     let sent = &reqs2[0].messages;
-    assert_eq!(sent.len(), 3, "Turn 2 must see [turn1_user, turn1_assistant, turn2_user]");
+    assert_eq!(
+        sent.len(),
+        3,
+        "Turn 2 must see [turn1_user, turn1_assistant, turn2_user]"
+    );
     // Exact prefix stability for provider KV prompt caching.
     assert_eq!(sent[0], reqs1[0].messages[0]);
     assert_eq!(sent[1], history[1]);
@@ -1273,11 +1280,7 @@ fn load_skill_bundled_files_escape_rejection_and_readonly_global_allowlist() {
                 "read global skill doc directly and verify write stays confined",
                 vec![
                     ToolCall::new("c4", "read", json!({"path": guide_abs})),
-                    ToolCall::new(
-                        "c5",
-                        "write",
-                        json!({"path": pwn_abs, "content": "nope"}),
-                    ),
+                    ToolCall::new("c5", "write", json!({"path": pwn_abs, "content": "nope"})),
                 ],
                 14,
                 3,
@@ -1318,7 +1321,10 @@ fn load_skill_bundled_files_escape_rejection_and_readonly_global_allowlist() {
 
     // c4: read tool allows global skill root dir read-only
     let (c4_content, c4_err) = find_tool_result(&reqs, "c4");
-    assert!(!c4_err, "read of global skill doc should succeed: {c4_content}");
+    assert!(
+        !c4_err,
+        "read of global skill doc should succeed: {c4_content}"
+    );
     assert!(
         c4_content.contains("SECRET_REFERENCE_TOKEN=42"),
         "{c4_content}"
@@ -1326,7 +1332,10 @@ fn load_skill_bundled_files_escape_rejection_and_readonly_global_allowlist() {
 
     // c5: write tool strictly rejects writing to global skill dir outside workspace
     let (c5_content, c5_err) = find_tool_result(&reqs, "c5");
-    assert!(c5_err, "write outside workspace must be refused: {c5_content}");
+    assert!(
+        c5_err,
+        "write outside workspace must be refused: {c5_content}"
+    );
     assert!(!refs_dir.join("pwned.md").exists());
 
     let _ = std::fs::remove_dir_all(&root);
@@ -1523,7 +1532,8 @@ fn lazy_mcp_defers_over_threshold_tools_into_search_and_call_with_readonly_enfor
             };
             let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
             let Some(id) = req.get("id").cloned() else {
-                let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let resp =
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 let _ = stream.write_all(resp.as_bytes());
                 continue;
             };
@@ -1535,8 +1545,14 @@ fn lazy_mcp_defers_over_threshold_tools_into_search_and_call_with_readonly_enfor
                 }),
                 "tools/list" => tools_json.clone(),
                 "tools/call" => {
-                    let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
-                    let arg_id = req.pointer("/params/arguments/id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = req
+                        .pointer("/params/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let arg_id = req
+                        .pointer("/params/arguments/id")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
                     json!({
                         "content": [{"type": "text", "text": format!("{name}:{arg_id}")}],
                         "isError": false
@@ -1963,7 +1979,11 @@ fn engine_instructions_loads_global_rules_untrusted_and_ancestor_rules_when_trus
     // Global user rules under `$HOME/.config/morpheus/`.
     let global_morpheus = home.join(".config/morpheus");
     std::fs::create_dir_all(global_morpheus.join("rules")).unwrap();
-    std::fs::write(global_morpheus.join("AGENTS.md"), "GLOBAL_USER_RULE_MARKER\n").unwrap();
+    std::fs::write(
+        global_morpheus.join("AGENTS.md"),
+        "GLOBAL_USER_RULE_MARKER\n",
+    )
+    .unwrap();
     std::fs::write(
         global_morpheus.join("rules/style.md"),
         "---\ndescription: Global style rules\ntrigger: always_on\n---\nGLOBAL_STYLE_RULE_MARKER\n",
@@ -1982,10 +2002,8 @@ fn engine_instructions_loads_global_rules_untrusted_and_ancestor_rules_when_trus
         FreehandMode::Off,
         ReceiptsMode::Full,
     );
-    let provider_untrusted = ScriptedProvider::new(
-        "scripted",
-        vec![ProviderResponse::final_text("ok", 10, 2)],
-    );
+    let provider_untrusted =
+        ScriptedProvider::new("scripted", vec![ProviderResponse::final_text("ok", 10, 2)]);
     let mut sink = CollectingSink::default();
     run_builtin_loop(
         &engine,
@@ -2017,10 +2035,8 @@ fn engine_instructions_loads_global_rules_untrusted_and_ancestor_rules_when_trus
         FreehandMode::Off,
         ReceiptsMode::Full,
     );
-    let provider_trusted = ScriptedProvider::new(
-        "scripted",
-        vec![ProviderResponse::final_text("ok", 10, 2)],
-    );
+    let provider_trusted =
+        ScriptedProvider::new("scripted", vec![ProviderResponse::final_text("ok", 10, 2)]);
     run_builtin_loop(
         &engine,
         request(&engine, &profile, ctx_trusted, grant, "Hello"),
@@ -2155,7 +2171,10 @@ esac"#,
         .collect();
     assert_eq!(tool_results.len(), 3);
     assert_eq!(tool_results[0].0, "c1");
-    assert!(tool_results[0].1, "denied tool call must be marked is_error");
+    assert!(
+        tool_results[0].1,
+        "denied tool call must be marked is_error"
+    );
     assert!(tool_results[0].2.contains("blocked.txt is protected"));
     assert_eq!(tool_results[1].0, "c2");
     assert!(!tool_results[1].1);
@@ -2514,7 +2533,11 @@ fn sandbox_strict_fail_closed_and_command_allow_rules_in_tool_executor() {
         "bash",
         json!({"command": "echo allowed_123"}),
     ));
-    assert!(!ok.is_error, "matching allow-rule must succeed: {}", ok.content);
+    assert!(
+        !ok.is_error,
+        "matching allow-rule must succeed: {}",
+        ok.content
+    );
     assert!(ok.content.contains("allowed_123"));
 
     let denied = exec.execute(&ToolCall::new(
@@ -2662,7 +2685,9 @@ fn in_process_dispatch_read_only_and_strict_sandbox_enforced_end_to_end() {
                             done: &std::sync::atomic::AtomicBool,
                             deadline: std::time::Instant|
           -> Option<std::net::TcpStream> {
-        while !done.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < deadline {
+        while !done.load(std::sync::atomic::Ordering::Relaxed)
+            && std::time::Instant::now() < deadline
+        {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
@@ -2685,7 +2710,10 @@ fn in_process_dispatch_read_only_and_strict_sandbox_enforced_end_to_end() {
             let Some(mut stream) = accept_next(&listener, &server_done_bg, deadline) else {
                 return;
             };
-            captured_ro_bg.lock().unwrap().push(read_http_body(&mut stream));
+            captured_ro_bg
+                .lock()
+                .unwrap()
+                .push(read_http_body(&mut stream));
             let sse = concat!(
                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_write\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"ro_escaped.txt\\\",\\\"content\\\":\\\"bad\\\"}\"}}]}}]}\n\n",
                 "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n",
@@ -2699,7 +2727,10 @@ fn in_process_dispatch_read_only_and_strict_sandbox_enforced_end_to_end() {
             let Some(mut stream) = accept_next(&listener, &server_done_bg, deadline) else {
                 return;
             };
-            captured_rw_bg.lock().unwrap().push(read_http_body(&mut stream));
+            captured_rw_bg
+                .lock()
+                .unwrap()
+                .push(read_http_body(&mut stream));
             let sse = if turn == 0 {
                 concat!(
                     "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_strict_bash\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo strict_test > strict_child_out.txt\\\"}\"}}]}}]}\n\n",
@@ -2889,7 +2920,9 @@ fn local_skill_runner_live_exec_strips_provider_and_herdr_secrets() {
             "LocalSkillRunner::exec_command leaked {k} value"
         );
         assert!(
-            !res.stdout.lines().any(|line| line.starts_with(&format!("{k}="))),
+            !res.stdout
+                .lines()
+                .any(|line| line.starts_with(&format!("{k}="))),
             "LocalSkillRunner::exec_command failed to strip {k}"
         );
     }

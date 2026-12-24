@@ -174,7 +174,9 @@ impl OnboardModal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum OnboardAction {
     None,
-    Close { seed_starter_prompt: bool },
+    Close {
+        seed_starter_prompt: bool,
+    },
     Quit,
     PassSlashToComposer,
     SaveApiKey {
@@ -194,15 +196,22 @@ pub(super) enum OnboardAction {
     UseOrLoginHarness(String),
     OpenAuthHub,
     ToggleWorkspaceTrust,
-    CyclePermission { reverse: bool },
+    CyclePermission {
+        reverse: bool,
+    },
     ToggleAutoFailover,
-    CycleTheme { reverse: bool },
+    CycleTheme {
+        reverse: bool,
+    },
     ToggleMouseCapture,
     TryModelPicker,
     TryResumePicker,
     TryGitSafetyCheck,
     TryTeamModal,
-    CopySnippet { label: &'static str, text: String },
+    CopySnippet {
+        label: &'static str,
+        text: String,
+    },
 }
 
 pub(super) struct OnboardRenderCtx<'a> {
@@ -388,9 +397,7 @@ pub(super) fn handle_onboard_key(
             modal.set_step(OnboardStep::Backends);
             OnboardAction::ProbeLocalEndpoints
         }
-        KeyCode::Char('l') | KeyCode::Char('L')
-            if plain && modal.step == OnboardStep::Backends =>
-        {
+        KeyCode::Char('l') | KeyCode::Char('L') if plain && modal.step == OnboardStep::Backends => {
             if let Some(row) = backend_rows.get(modal.selected) {
                 if row.id != "morpheus-keys" && row.id != "local-llm" {
                     return OnboardAction::UseOrLoginHarness(row.id.clone());
@@ -879,7 +886,10 @@ fn draw_backends_step(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{:<18}", truncate_cols(&format!("{}{active_tag}", row.label), 18)),
+                format!(
+                    "{:<18}",
+                    truncate_cols(&format!("{}{active_tag}", row.label), 18)
+                ),
                 Style::default()
                     .fg(if selected { p.text } else { p.accent_alt })
                     .bg(row_bg)
@@ -896,9 +906,15 @@ fn draw_backends_step(
                     .bg(row_bg),
             ),
         ];
-        let used: usize = spans.iter().map(|s| str_display_width(s.content.as_ref())).sum();
+        let used: usize = spans
+            .iter()
+            .map(|s| str_display_width(s.content.as_ref()))
+            .sum();
         if used < w {
-            spans.push(Span::styled(" ".repeat(w - used), Style::default().bg(row_bg)));
+            spans.push(Span::styled(
+                " ".repeat(w - used),
+                Style::default().bg(row_bg),
+            ));
         }
         lines.push(Line::from(spans));
         modal.hit.row_rects.push((
@@ -979,7 +995,10 @@ fn draw_trust_prefs_step(
         ("Workspace Trust", trust_val),
         ("Tool Posture", perm_val.to_string()),
         ("429 Auto-Failover", failover_val.to_string()),
-        ("Color Theme", format!("{} (←/→ live preview)", ctx.theme_name)),
+        (
+            "Color Theme",
+            format!("{} (←/→ live preview)", ctx.theme_name),
+        ),
         ("Mouse Capture", mouse_val.to_string()),
     ];
 
@@ -1010,19 +1029,27 @@ fn draw_trust_prefs_step(
             Span::styled(
                 format!(" {}", truncate_cols(val, val_budget)),
                 Style::default()
-                    .fg(if idx == 0 && !ctx.trust.trusted && ctx.trust.total_items() > 0 {
-                        p.warning
-                    } else if selected {
-                        p.accent_alt
-                    } else {
-                        p.text
-                    })
+                    .fg(
+                        if idx == 0 && !ctx.trust.trusted && ctx.trust.total_items() > 0 {
+                            p.warning
+                        } else if selected {
+                            p.accent_alt
+                        } else {
+                            p.text
+                        },
+                    )
                     .bg(row_bg),
             ),
         ];
-        let used: usize = spans.iter().map(|s| str_display_width(s.content.as_ref())).sum();
+        let used: usize = spans
+            .iter()
+            .map(|s| str_display_width(s.content.as_ref()))
+            .sum();
         if used < w {
-            spans.push(Span::styled(" ".repeat(w - used), Style::default().bg(row_bg)));
+            spans.push(Span::styled(
+                " ".repeat(w - used),
+                Style::default().bg(row_bg),
+            ));
         }
         modal.hit.row_rects.push((
             Rect {
@@ -1117,9 +1144,15 @@ fn draw_workflows_step(
                     .bg(row_bg),
             ),
         ];
-        let used: usize = spans.iter().map(|s| str_display_width(s.content.as_ref())).sum();
+        let used: usize = spans
+            .iter()
+            .map(|s| str_display_width(s.content.as_ref()))
+            .sum();
         if used < w {
-            spans.push(Span::styled(" ".repeat(w - used), Style::default().bg(row_bg)));
+            spans.push(Span::styled(
+                " ".repeat(w - used),
+                Style::default().bg(row_bg),
+            ));
         }
         modal.hit.row_rects.push((
             Rect {
@@ -1219,9 +1252,15 @@ fn draw_environment_step(
                     .bg(row_bg),
             ),
         ];
-        let used: usize = spans.iter().map(|s| str_display_width(s.content.as_ref())).sum();
+        let used: usize = spans
+            .iter()
+            .map(|s| str_display_width(s.content.as_ref()))
+            .sum();
         if used < w {
-            spans.push(Span::styled(" ".repeat(w - used), Style::default().bg(row_bg)));
+            spans.push(Span::styled(
+                " ".repeat(w - used),
+                Style::default().bg(row_bg),
+            ));
         }
         modal.hit.row_rects.push((
             Rect {

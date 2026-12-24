@@ -233,7 +233,10 @@ fn render_quickstart_line(items: &[(&str, &str)], p: &TuiPalette) -> Line<'stati
         if idx > 0 {
             spans.push(Span::styled(" · ", Style::default().fg(p.muted)));
         }
-        spans.push(Span::styled((*key).to_string(), Style::default().fg(p.accent)));
+        spans.push(Span::styled(
+            (*key).to_string(),
+            Style::default().fg(p.accent),
+        ));
         spans.push(Span::styled(
             format!(" {desc}"),
             Style::default().fg(p.muted),
@@ -505,7 +508,13 @@ pub(super) fn welcome_lines(
     height: u16,
     p: &TuiPalette,
 ) -> Vec<Line<'static>> {
-    welcome_lines_with_receipt(&AbsorptionReceipt::default(), elapsed_secs, width, height, p)
+    welcome_lines_with_receipt(
+        &AbsorptionReceipt::default(),
+        elapsed_secs,
+        width,
+        height,
+        p,
+    )
 }
 
 #[cfg(test)]

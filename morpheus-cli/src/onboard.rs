@@ -623,21 +623,57 @@ pub struct PortableDotfilesReport {
 pub fn collect_dotfiles_report() -> PortableDotfilesReport {
     let dir = morpheus_config_dir().unwrap_or_else(|| PathBuf::from("~/.config/morpheus"));
     let portable_specs: &[(&str, &'static str, &'static str)] = &[
-        ("models.toml", "file", "Custom BYOK and local LLM model catalog"),
-        ("team.toml", "file", "Default orchestrator supervisor/implementer/reviewer roster"),
-        ("keybindings.toml", "file", "Custom global keyboard shortcuts"),
+        (
+            "models.toml",
+            "file",
+            "Custom BYOK and local LLM model catalog",
+        ),
+        (
+            "team.toml",
+            "file",
+            "Default orchestrator supervisor/implementer/reviewer roster",
+        ),
+        (
+            "keybindings.toml",
+            "file",
+            "Custom global keyboard shortcuts",
+        ),
         ("hooks.json", "file", "User-level lifecycle hooks"),
         ("mcp.toml", "file", "User-level MCP server definitions"),
         ("AGENTS.md", "file", "Global personal agent instructions"),
-        ("rules", "dir", "Additional global personal rule markdown files"),
+        (
+            "rules",
+            "dir",
+            "Additional global personal rule markdown files",
+        ),
         ("themes", "dir", "Custom TOML TUI color palettes"),
-        ("harnesses", "dir", "Declarative custom ACP/CLI harness manifests"),
+        (
+            "harnesses",
+            "dir",
+            "Declarative custom ACP/CLI harness manifests",
+        ),
     ];
     let private_specs: &[(&str, &'static str, &'static str)] = &[
-        ("secrets.toml", "file", "0600 provider API keys (NEVER commit to Git)"),
-        ("trusted-workspaces.toml", "file", "Machine-local trusted workspace paths"),
-        ("auth_epochs.json", "file", "Local CLI sign-in epoch counters"),
-        ("prefs.json", "file", "Last active model, theme, and per-repo composer drafts"),
+        (
+            "secrets.toml",
+            "file",
+            "0600 provider API keys (NEVER commit to Git)",
+        ),
+        (
+            "trusted-workspaces.toml",
+            "file",
+            "Machine-local trusted workspace paths",
+        ),
+        (
+            "auth_epochs.json",
+            "file",
+            "Local CLI sign-in epoch counters",
+        ),
+        (
+            "prefs.json",
+            "file",
+            "Last active model, theme, and per-repo composer drafts",
+        ),
         ("history.jsonl", "file", "Local prompt history ring"),
     ];
 
@@ -774,8 +810,8 @@ fn build_remediations(
     local_probes: &[LocalEndpointProbe],
 ) -> Vec<String> {
     let mut steps = Vec::new();
-    let any_auth_ready = absorb.harnesses.iter().any(|h| h.auth_ready)
-        || local_probes.iter().any(|p| p.reachable);
+    let any_auth_ready =
+        absorb.harnesses.iter().any(|h| h.auth_ready) || local_probes.iter().any(|p| p.reachable);
 
     if !any_auth_ready {
         let installed_unauthed: Vec<&str> = absorb
@@ -829,7 +865,8 @@ fn format_onboard_human(
     out.push_str(&format!(
         "{} {}\n",
         app.theme.section("morpheus onboard"),
-        app.theme.dim(format!("absorbed in {:.1}ms", absorb.absorption_ms))
+        app.theme
+            .dim(format!("absorbed in {:.1}ms", absorb.absorption_ms))
     ));
     out.push_str(&format!(
         "  {} 100% local single-binary Rust control plane · 0 telemetry · 0 cloud account · 0 vendor configs modified\n",
@@ -843,14 +880,20 @@ fn format_onboard_human(
         ));
     }
 
-    out.push_str(&format!("\n{}\n", app.theme.teal("1. Agent Backends & Keys")));
+    out.push_str(&format!(
+        "\n{}\n",
+        app.theme.teal("1. Agent Backends & Keys")
+    ));
     for h in &absorb.harnesses {
         let (glyph, state_str) = if h.auth_ready {
             (app.theme.green("✓"), h.auth_detail.clone())
         } else if h.installed {
             (
                 app.theme.amber("!"),
-                format!("{} -> run `/login {}` inside `morpheus`", h.auth_detail, h.name),
+                format!(
+                    "{} -> run `/login {}` inside `morpheus`",
+                    h.auth_detail, h.name
+                ),
             )
         } else {
             (
@@ -864,10 +907,16 @@ fn format_onboard_human(
         let (glyph, detail) = if probe.reachable {
             (
                 app.theme.green("✓"),
-                format!("reachable at {} (`--provider {}`)", probe.base_url, probe.provider),
+                format!(
+                    "reachable at {} (`--provider {}`)",
+                    probe.base_url, probe.provider
+                ),
             )
         } else {
-            (app.theme.dim("·"), format!("not listening at {}", probe.base_url))
+            (
+                app.theme.dim("·"),
+                format!("not listening at {}", probe.base_url),
+            )
         };
         out.push_str(&format!("  {glyph} {:<12} {detail}\n", probe.label));
     }
@@ -885,7 +934,8 @@ fn format_onboard_human(
             trust.concise_labels(4).join(", ")
         ))
     } else {
-        app.theme.dim("untrusted (0 gated repo configs in this directory)")
+        app.theme
+            .dim("untrusted (0 gated repo configs in this directory)")
     };
     out.push_str(&format!("  trust        {trust_badge}\n"));
     out.push_str(&format!(
@@ -902,9 +952,15 @@ fn format_onboard_human(
     ));
     out.push_str("  Ctrl+P       Mid-thread model & harness hotswap (13 ms SHA-256 handoff)\n");
     out.push_str("  /resume      Search 10k+ sessions across Claude, Codex, AGY, Pi & Morpheus\n");
-    out.push_str("  /undo        Reversible per-turn Git snapshots (never touches HEAD or index)\n");
-    out.push_str("  Ctrl+G       Calm one-pane team orchestration (`Alt+A` monitor, `/ask` side-thread)\n");
-    out.push_str("  /trust       Inspect & enable repo-scoped rules, MCP, hooks, and profiles live\n");
+    out.push_str(
+        "  /undo        Reversible per-turn Git snapshots (never touches HEAD or index)\n",
+    );
+    out.push_str(
+        "  Ctrl+G       Calm one-pane team orchestration (`Alt+A` monitor, `/ask` side-thread)\n",
+    );
+    out.push_str(
+        "  /trust       Inspect & enable repo-scoped rules, MCP, hooks, and profiles live\n",
+    );
 
     out.push_str(&format!(
         "\n{}\n",
@@ -975,8 +1031,8 @@ pub fn cmd_onboard(app: &App, args: OnboardArgs) -> Result<i32, CliError> {
         Vec::new()
     };
     let remediations = build_remediations(&absorb, &trust, &local_probes);
-    let any_ready = absorb.harnesses.iter().any(|h| h.auth_ready)
-        || local_probes.iter().any(|p| p.reachable);
+    let any_ready =
+        absorb.harnesses.iter().any(|h| h.auth_ready) || local_probes.iter().any(|p| p.reachable);
     let shell = detect_user_shell();
 
     if app.json {
@@ -1138,10 +1194,7 @@ pub fn generate_completion_script(shell: ShellArg) -> String {
     }
 }
 
-fn render_bash_completions(
-    global_flags: &[GlobalFlagSpec],
-    subcmds: &[SubcmdSpec],
-) -> String {
+fn render_bash_completions(global_flags: &[GlobalFlagSpec], subcmds: &[SubcmdSpec]) -> String {
     let top_words: Vec<&str> = subcmds
         .iter()
         .map(|s| s.name.as_str())
@@ -1174,9 +1227,13 @@ fn render_bash_completions(
     out.push_str("  done\n\n");
     out.push_str("  case \"$prev\" in\n");
     out.push_str("    --permission) COMPREPLY=( $(compgen -W \"reject ask allow\" -- \"$cur\") ); return 0 ;;\n");
-    out.push_str("    --sandbox) COMPREPLY=( $(compgen -W \"off auto strict\" -- \"$cur\") ); return 0 ;;\n");
+    out.push_str(
+        "    --sandbox) COMPREPLY=( $(compgen -W \"off auto strict\" -- \"$cur\") ); return 0 ;;\n",
+    );
     out.push_str("    --theme) COMPREPLY=( $(compgen -W \"morpheus tokyo-night catppuccin-mocha gruvbox nord transparent\" -- \"$cur\") ); return 0 ;;\n");
-    out.push_str("    completions) COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"$cur\") ); return 0 ;;\n");
+    out.push_str(
+        "    completions) COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"$cur\") ); return 0 ;;\n",
+    );
     out.push_str("  esac\n\n");
     out.push_str("  if [[ -z \"$cmd\" ]]; then\n");
     out.push_str(&format!(
@@ -1209,10 +1266,7 @@ fn render_bash_completions(
     out
 }
 
-fn render_zsh_completions(
-    global_flags: &[GlobalFlagSpec],
-    subcmds: &[SubcmdSpec],
-) -> String {
+fn render_zsh_completions(global_flags: &[GlobalFlagSpec], subcmds: &[SubcmdSpec]) -> String {
     let value_taking_globals: Vec<&str> = global_flags
         .iter()
         .filter(|g| g.takes_value)
@@ -1286,18 +1340,12 @@ fn render_zsh_completions(
     out
 }
 
-fn render_fish_completions(
-    global_flags: &[GlobalFlagSpec],
-    subcmds: &[SubcmdSpec],
-) -> String {
+fn render_fish_completions(global_flags: &[GlobalFlagSpec], subcmds: &[SubcmdSpec]) -> String {
     let mut out = String::new();
     out.push_str("# fish completion for morpheus\n");
     for g in global_flags {
         if let Some(long) = g.flag.strip_prefix("--") {
-            out.push_str(&format!(
-                "complete -c morpheus -l {long} -d '{}'\n",
-                g.desc
-            ));
+            out.push_str(&format!("complete -c morpheus -l {long} -d '{}'\n", g.desc));
         }
     }
     for sub in subcmds {
@@ -1498,8 +1546,7 @@ mod tests {
             "sk-proj-abc123XYZ"
         );
         assert_eq!(
-            normalize_api_key_input("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY='sk-ant-999'")
-                .unwrap(),
+            normalize_api_key_input("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY='sk-ant-999'").unwrap(),
             "sk-ant-999"
         );
         let bad_secret = "sk-ant-secret\r\nEvil-Header:1";

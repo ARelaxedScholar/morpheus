@@ -2257,7 +2257,10 @@ fn discover_live_local_models_detailed(
                             model.base_url = Some(url.to_string());
                         }
                     }
-                    (url.trim().trim_end_matches('/').to_string(), (reachable, found))
+                    (
+                        url.trim().trim_end_matches('/').to_string(),
+                        (reachable, found),
+                    )
                 })
             })
             .collect();
@@ -2376,17 +2379,15 @@ fn apply_builtin_availability_cached(
                     model.note = None;
                 } else if let Some(&reachable) = probed_reachability.get(normalized) {
                     model.available = reachable;
-                    model.note = (!reachable).then(|| {
-                        format!("local endpoint not reachable at {}", config.base_url)
-                    });
+                    model.note = (!reachable)
+                        .then(|| format!("local endpoint not reachable at {}", config.base_url));
                 } else if *extra_probes_used < MAX_EXTRA_LOCAL_PROBES {
                     *extra_probes_used += 1;
                     let reachable = local_endpoint_reachable(&config.base_url);
                     probed_reachability.insert(normalized.to_string(), reachable);
                     model.available = reachable;
-                    model.note = (!reachable).then(|| {
-                        format!("local endpoint not reachable at {}", config.base_url)
-                    });
+                    model.note = (!reachable)
+                        .then(|| format!("local endpoint not reachable at {}", config.base_url));
                 } else {
                     model.available = false;
                     model.note = Some(format!(
@@ -2717,21 +2718,21 @@ openai/gpt-5\n";
         let cfg_picked = pick_default_model(&cfg_models).expect("cfg picked");
         assert_ne!(cfg_picked.id, "google/antigravity-claude-opus");
         assert!(
-            cfg_picked.id == "google/gemini-2.5-flash"
-                || cfg_picked.id == "github-copilot/gpt-4.1"
+            cfg_picked.id == "google/gemini-2.5-flash" || cfg_picked.id == "github-copilot/gpt-4.1"
         );
 
         // Explicit user config `"model": "google/antigravity-..."` is still respected.
         let mut explicit_models = parse_opencode_models_output(live_text, "opencode models");
-        mark_opencode_default(&mut explicit_models, Some("google/antigravity-gemini-3-pro"));
+        mark_opencode_default(
+            &mut explicit_models,
+            Some("google/antigravity-gemini-3-pro"),
+        );
         let explicit_picked = pick_default_model(&explicit_models).expect("explicit picked");
         assert_eq!(explicit_picked.id, "google/antigravity-gemini-3-pro");
 
         // If only `google/antigravity-*` models exist, still fall back to one.
-        let mut only_ag = parse_opencode_models_output(
-            "google/antigravity-gemini-3-pro\n",
-            "opencode models",
-        );
+        let mut only_ag =
+            parse_opencode_models_output("google/antigravity-gemini-3-pro\n", "opencode models");
         mark_opencode_default(&mut only_ag, None);
         assert_eq!(
             pick_default_model(&only_ag).unwrap().id,
@@ -3687,7 +3688,8 @@ tier = "lower"
         // 2) JSON 401 on Unsloth emits one actionable unavailable hint
         let err_401 = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"error\":\"Unauthorized token\"}";
         let (url, _, handle) = spawn_raw_server(err_401);
-        let hint_models = probe_openai_local_models("unsloth", &url, Some("MORPHEUS_TEST_UNSET_KEY"));
+        let hint_models =
+            probe_openai_local_models("unsloth", &url, Some("MORPHEUS_TEST_UNSET_KEY"));
         let _ = handle.join();
         assert_eq!(hint_models.len(), 1);
         assert_eq!(hint_models[0].id, "unsloth-studio");

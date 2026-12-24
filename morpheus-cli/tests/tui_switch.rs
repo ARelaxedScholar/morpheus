@@ -380,13 +380,8 @@ mod tui_resilience_pty {
             vec![Chunk::text("unused"), Chunk::Finish("stop"), Chunk::Done]
         });
 
-        let mut pty = RawPtyHarness::spawn(
-            &ws,
-            &[],
-            24,
-            80,
-            &[("OLLAMA_HOST", provider.base_url())],
-        );
+        let mut pty =
+            RawPtyHarness::spawn(&ws, &[], 24, 80, &[("OLLAMA_HOST", provider.base_url())]);
 
         pty.wait_for_raw_mode(START);
         pty.wait_for_captured_subslice(b"\x1b[?1049h", START);
@@ -457,13 +452,8 @@ mod tui_resilience_pty {
             vec![Chunk::text("unused"), Chunk::Finish("stop"), Chunk::Done]
         });
 
-        let mut pty = RawPtyHarness::spawn(
-            &ws,
-            &[],
-            24,
-            80,
-            &[("OLLAMA_HOST", provider.base_url())],
-        );
+        let mut pty =
+            RawPtyHarness::spawn(&ws, &[], 24, 80, &[("OLLAMA_HOST", provider.base_url())]);
 
         pty.wait_for_raw_mode(START);
         pty.wait_for_captured_subslice(b"MORPHEUS", START);

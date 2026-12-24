@@ -677,17 +677,22 @@ fn analyze_blackhole_prefix(
                 let kind = classify_tool(name);
                 let paths = extract_tool_paths(input);
                 let read_slice = (kind == ToolKind::Read).then(|| extract_read_slice(input));
-                let command = (kind == ToolKind::Shell).then(|| extract_shell_command(input)).flatten();
+                let command = (kind == ToolKind::Shell)
+                    .then(|| extract_shell_command(input))
+                    .flatten();
 
                 if matches!(kind, ToolKind::Read | ToolKind::Write) {
                     for p in &paths {
                         let norm = normalize_path_key(p);
                         if !norm.is_empty() {
-                            file_timeline.entry(norm).or_default().push(FileAccessEvent {
-                                msg_idx,
-                                is_write: kind == ToolKind::Write,
-                                read_slice,
-                            });
+                            file_timeline
+                                .entry(norm)
+                                .or_default()
+                                .push(FileAccessEvent {
+                                    msg_idx,
+                                    is_write: kind == ToolKind::Write,
+                                    read_slice,
+                                });
                         }
                     }
                 }
@@ -696,11 +701,14 @@ fn analyze_blackhole_prefix(
                     for mutated in extract_bash_redirect_paths(cmd) {
                         let norm = normalize_path_key(&mutated);
                         if !norm.is_empty() {
-                            file_timeline.entry(norm).or_default().push(FileAccessEvent {
-                                msg_idx,
-                                is_write: true,
-                                read_slice: None,
-                            });
+                            file_timeline
+                                .entry(norm)
+                                .or_default()
+                                .push(FileAccessEvent {
+                                    msg_idx,
+                                    is_write: true,
+                                    read_slice: None,
+                                });
                         }
                     }
                 }
@@ -912,13 +920,15 @@ fn analyze_blackhole_prefix(
                         ContentBlock::Text { text } => {
                             let (without_thinking, stripped_count) = strip_thinking_blocks(text);
                             stripped_thinking_blocks += stripped_count;
-                            let cleaned = collapse_skill_blocks(&strip_noise_wrappers(&without_thinking));
+                            let cleaned =
+                                collapse_skill_blocks(&strip_noise_wrappers(&without_thinking));
                             if stripped_count > 0 || cleaned.len() != text.len() {
                                 *text = cleaned.clone();
                             }
                             extract_symbols_from_text(&cleaned, &mut symbols, &mut symbols_seen);
                             extract_commits_from_text(&cleaned, &mut commits, &mut commits_seen);
-                            let compact_dec = trim_self_talk_prefix(&strip_code_fences_compact(&cleaned));
+                            let compact_dec =
+                                trim_self_talk_prefix(&strip_code_fences_compact(&cleaned));
                             if !compact_dec.is_empty() {
                                 visible_texts.push(compact_dec);
                             }
@@ -935,7 +945,8 @@ fn analyze_blackhole_prefix(
                                         }
                                     }
                                     for field in ["new_string", "content", "patch", "old_string"] {
-                                        if let Some(code) = input.get(field).and_then(Value::as_str) {
+                                        if let Some(code) = input.get(field).and_then(Value::as_str)
+                                        {
                                             extract_symbols_from_text(
                                                 code,
                                                 &mut symbols,
@@ -955,15 +966,17 @@ fn analyze_blackhole_prefix(
                                 ToolKind::Shell => {
                                     if let Some(cmd) = extract_shell_command(input) {
                                         let compressed = compress_bash_command(&cmd);
-                                        command_status
-                                            .entry(compressed.clone())
-                                            .or_insert_with(|| {
+                                        command_status.entry(compressed.clone()).or_insert_with(
+                                            || {
                                                 command_order.push(compressed);
                                                 None
-                                            });
+                                            },
+                                        );
                                         for mutated in extract_bash_redirect_paths(&cmd) {
                                             let norm = normalize_path_key(&mutated);
-                                            if !norm.is_empty() && modified_seen.insert(norm.clone()) {
+                                            if !norm.is_empty()
+                                                && modified_seen.insert(norm.clone())
+                                            {
                                                 modified_files.push(norm);
                                             }
                                         }
@@ -1462,7 +1475,10 @@ fn render_blackhole_checkpoint(
     // 6. Next Steps
     out.push_str("\n## Next Steps\n");
     if let Some(focus) = effective_focus {
-        out.push_str(&format!("- Prioritize focus: {}\n", clamp_chars(focus, 400)));
+        out.push_str(&format!(
+            "- Prioritize focus: {}\n",
+            clamp_chars(focus, 400)
+        ));
     }
     if !analysis.open_errors.is_empty() {
         out.push_str("- Resolve the open errors/blockers listed above before continuing.\n");
@@ -1698,10 +1714,7 @@ fn extract_sha256_handles(text: &str) -> Vec<String> {
     while let Some(pos) = rest.find("sha256:") {
         let before = &rest[..pos];
         let after = &rest[pos + "sha256:".len()..];
-        let hex_len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_hexdigit())
-            .count();
+        let hex_len = after.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
         if hex_len >= 8 {
             let tail = &after[hex_len..];
             // Never promote unpersisted tombstone digests into recallable handles.
@@ -1721,10 +1734,7 @@ fn extract_sha256_handles(text: &str) -> Vec<String> {
 fn extract_raw_sha256_digest(text: &str) -> Option<String> {
     let pos = text.find("sha256:")?;
     let after = &text[pos + "sha256:".len()..];
-    let hex_len = after
-        .bytes()
-        .take_while(|b| b.is_ascii_hexdigit())
-        .count();
+    let hex_len = after.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
     (hex_len >= 8).then(|| format!("sha256:{}", &after[..hex_len]))
 }
 
@@ -1963,10 +1973,7 @@ fn classify_tool(name: &str) -> ToolKind {
     {
         return ToolKind::Write;
     }
-    if matches!(
-        lower.as_str(),
-        "read" | "read_file" | "view" | "open_file"
-    ) {
+    if matches!(lower.as_str(), "read" | "read_file" | "view" | "open_file") {
         return ToolKind::Read;
     }
     if matches!(
@@ -2217,8 +2224,7 @@ fn collapse_skill_blocks(text: &str) -> String {
         let Some(close_rel) = current[body_start..].find("</skill>") else {
             break;
         };
-        if let Some(nested_open_rel) = current[body_start..body_start + close_rel].find("<skill ")
-        {
+        if let Some(nested_open_rel) = current[body_start..body_start + close_rel].find("<skill ") {
             search_from = body_start + nested_open_rel;
             continue;
         }
@@ -2272,7 +2278,15 @@ fn is_explicit_constraint(line: &str) -> bool {
 fn trim_self_talk_prefix(text: &str) -> String {
     let mut s = text.trim();
     for prefix in [
-        "hmm,", "hmm ", "wait,", "actually,", "oh,", "okay,", "ok,", "well,", "so,",
+        "hmm,",
+        "hmm ",
+        "wait,",
+        "actually,",
+        "oh,",
+        "okay,",
+        "ok,",
+        "well,",
+        "so,",
     ] {
         if s.len() > prefix.len()
             && s.get(..prefix.len())
@@ -2348,8 +2362,7 @@ fn extract_commits_from_text(text: &str, out: &mut Vec<String>, seen: &mut BTree
                 let mut parts = inside.split_whitespace();
                 let _branch = parts.next();
                 if let Some(hash) = parts.next() {
-                    if (7..=40).contains(&hash.len())
-                        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    if (7..=40).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit())
                     {
                         let entry = clamp_chars(trimmed, 120);
                         if seen.insert(hash.to_string()) {
@@ -2476,9 +2489,9 @@ fn measure_message_bytes(msg: &Message) -> usize {
 }
 
 fn measure_messages_bytes(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .fold(0usize, |acc, m| acc.saturating_add(measure_message_bytes(m)))
+    messages.iter().fold(0usize, |acc, m| {
+        acc.saturating_add(measure_message_bytes(m))
+    })
 }
 
 #[cfg(test)]
@@ -2756,7 +2769,8 @@ mod tests {
     }
 
     #[test]
-    fn blackhole_collapses_superseded_reads_verbose_logs_and_thinking_while_keeping_latest_intact() {
+    fn blackhole_collapses_superseded_reads_verbose_logs_and_thinking_while_keeping_latest_intact()
+    {
         let dir = crate::test_support::temp_dir("blackhole-dedup");
         let memory = MemoryStore::open(&dir).unwrap();
 
@@ -2828,7 +2842,10 @@ mod tests {
             },
         );
         assert!(!in_place.used_llm);
-        assert_eq!(in_place.deduped_reads, 1, "r1 read was superseded by edit/r2");
+        assert_eq!(
+            in_place.deduped_reads, 1,
+            "r1 read was superseded by edit/r2"
+        );
         assert!(in_place.collapsed_blocks >= 2, "r1 and b1 must collapse");
         assert_eq!(in_place.stripped_thinking_blocks, 2);
         assert!(
@@ -2867,7 +2884,9 @@ mod tests {
         assert!(cp.summary.contains("fresh_impl"));
         assert!(cp.summary.contains("cargo test -p parser"));
         assert!(cp.summary.contains("error[E0425]"));
-        assert!(cp.summary.contains("mark:parser-spec@sha256:9999888877776666"));
+        assert!(cp
+            .summary
+            .contains("mark:parser-spec@sha256:9999888877776666"));
         assert!(cp.summary.contains(&old_file_v1_handle));
         assert!(cp.summary.contains(&verbose_log_handle));
         assert!(
@@ -2885,7 +2904,11 @@ mod tests {
             Message::user_text("Fix build and keep tests passing."),
             Message::assistant_turn(
                 "Run unit tests.",
-                &[ToolCall::new("c1", "bash", json!({"command": "cargo test"}))],
+                &[ToolCall::new(
+                    "c1",
+                    "bash",
+                    json!({"command": "cargo test"}),
+                )],
             ),
             Message::tool_results(&[(
                 "c1".into(),
@@ -2894,7 +2917,11 @@ mod tests {
             )]),
             Message::assistant_turn(
                 "Re-run exact same test command after fix.",
-                &[ToolCall::new("c2", "bash", json!({"command": "cargo test"}))],
+                &[ToolCall::new(
+                    "c2",
+                    "bash",
+                    json!({"command": "cargo test"}),
+                )],
             ),
             Message::tool_results(&[("c2".into(), "test result: ok. 10 passed".into(), false)]),
             Message::assistant_turn(
@@ -2988,8 +3015,13 @@ mod tests {
                 emit_checkpoint_header: true,
             },
         );
-        assert!(in_loop.summary.contains("🚀 Fixed the bug in compaction.rs"));
-        assert_eq!(trim_self_talk_prefix("🚀 Fixed the bug"), "🚀 Fixed the bug");
+        assert!(in_loop
+            .summary
+            .contains("🚀 Fixed the bug in compaction.rs"));
+        assert_eq!(
+            trim_self_talk_prefix("🚀 Fixed the bug"),
+            "🚀 Fixed the bug"
+        );
         assert_eq!(
             trim_self_talk_prefix("Ok, 🚀 Fixed the bug"),
             "🚀 Fixed the bug"
@@ -3035,7 +3067,10 @@ mod tests {
         let dir = crate::test_support::temp_dir("blackhole-multipass");
         let memory = MemoryStore::open(&dir).unwrap();
 
-        let large_read = format!("pub fn validate_token() {{\n{}\n}}\n", "    step();\n".repeat(120));
+        let large_read = format!(
+            "pub fn validate_token() {{\n{}\n}}\n",
+            "    step();\n".repeat(120)
+        );
         let pass1_messages = vec![
             Message::user_text(
                 "Harden the auth middleware. Never weaken token expiry verification.",
@@ -3301,7 +3336,8 @@ mod tests {
         // 4) With a real `MemoryStore`, tombstones ARE persisted and `read_handle` works.
         let dir = crate::test_support::temp_dir("blackhole-persisted");
         let memory = MemoryStore::open(&dir).unwrap();
-        let persisted = compact_blackhole_with_memory(&CompactionInput::new(&messages), Some(&memory));
+        let persisted =
+            compact_blackhole_with_memory(&CompactionInput::new(&messages), Some(&memory));
         assert!(persisted.summary.contains("use read_handle to recall"));
         assert!(!persisted.preserved_handles.is_empty());
         for handle in &persisted.preserved_handles {

@@ -842,8 +842,7 @@ fn detach_preserved_worktree_links(workspace: &std::path::Path, preserved: &[Pat
         let dot_git = wt_dir.join(".git");
         let is_worktree_link_file = std::fs::symlink_metadata(&dot_git)
             .is_ok_and(|meta| meta.file_type().is_file())
-            && std::fs::read(&dot_git)
-                .is_ok_and(|bytes| bytes.starts_with(b"gitdir:"));
+            && std::fs::read(&dot_git).is_ok_and(|bytes| bytes.starts_with(b"gitdir:"));
         if is_worktree_link_file {
             let _ = std::fs::remove_file(&dot_git);
         }
@@ -2855,7 +2854,10 @@ esac
         assert_eq!(git_worktree_count(&repo), 1, "0 leaked git worktrees");
         assert_eq!(git_branch_list(&repo), branches_before, "0 orphan branches");
         assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), head_before);
-        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index_before);
+        assert_eq!(
+            std::fs::read(repo.join(".git/index")).unwrap(),
+            index_before
+        );
 
         let persisted = PlanJournal::read(&state_dir, &run_id).unwrap();
         assert_eq!(persisted.worktree_waves.len(), 1);
@@ -2965,7 +2967,10 @@ esac
         );
         assert!(!repo.join("w1_extra.rs").exists());
         assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), head_before);
-        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index_before);
+        assert_eq!(
+            std::fs::read(repo.join(".git/index")).unwrap(),
+            index_before
+        );
         assert_eq!(git_worktree_count(&repo), 1, "0 leaked git worktrees");
         assert_eq!(git_branch_list(&repo), branches_before, "0 orphan branches");
 
@@ -3071,7 +3076,10 @@ esac
             "pub fn b() -> i32 { 0 }\n"
         );
         assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), head_before);
-        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index_before);
+        assert_eq!(
+            std::fs::read(repo.join(".git/index")).unwrap(),
+            index_before
+        );
         assert_eq!(git_worktree_count(&repo), 1, "0 leaked git worktrees");
         assert_eq!(git_branch_list(&repo), branches_before, "0 orphan branches");
 

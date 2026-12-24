@@ -414,7 +414,15 @@ esac
         .env("PATH", path)
         .env_remove("MORPHEUS_DISABLE_LIVE_MODEL_DISCOVERY")
         .arg("--json")
-        .args(["run", "--role", "free", "--harness", "reasonix", "--dry-run", "hello"])
+        .args([
+            "run",
+            "--role",
+            "free",
+            "--harness",
+            "reasonix",
+            "--dry-run",
+            "hello",
+        ])
         .output()
         .expect("spawn morpheus");
     assert!(output.status.success(), "{}", stdout(&output));
@@ -1519,7 +1527,11 @@ fn capabilities_json_exposes_typed_harness_matrix_and_filters_by_alias() {
         "hashmal-py must be hidden from default capabilities list: {harnesses:?}"
     );
     let explicit_hashmal = run_json(&dir, &["capabilities", "--harness", "hashmal-py"]);
-    assert!(explicit_hashmal.status.success(), "{}", stdout(&explicit_hashmal));
+    assert!(
+        explicit_hashmal.status.success(),
+        "{}",
+        stdout(&explicit_hashmal)
+    );
     let hashmal_val = json_of(&explicit_hashmal);
     assert_eq!(hashmal_val["harnesses"][0]["name"], "hashmal-py");
 
@@ -2425,7 +2437,10 @@ fn pane_live_turn_prints_clean_text_and_one_muted_footer() {
     let dir = temp_dir("pane-live");
     assert!(run(&dir, &["init"]).status.success());
     assert!(run(&dir, &["trust"]).status.success());
-    let imp_path = dir.join(".morpheus").join("profiles").join("implementer.toml");
+    let imp_path = dir
+        .join(".morpheus")
+        .join("profiles")
+        .join("implementer.toml");
     let imp = std::fs::read_to_string(&imp_path).unwrap();
     let imp = set_toml_string(&imp, "harness", "reasonix");
     let imp = set_toml_string(&imp, "adapter_tier", "wire_overlay");
@@ -3052,7 +3067,10 @@ fn pane_runs_a_scripted_session_under_the_same_chrome() {
     let dir = temp_dir("pane");
     assert!(run(&dir, &["init"]).status.success());
     assert!(run(&dir, &["trust"]).status.success());
-    let imp_path = dir.join(".morpheus").join("profiles").join("implementer.toml");
+    let imp_path = dir
+        .join(".morpheus")
+        .join("profiles")
+        .join("implementer.toml");
     let imp = std::fs::read_to_string(&imp_path).unwrap();
     let imp = set_toml_string(&imp, "harness", "reasonix");
     let imp = set_toml_string(&imp, "adapter_tier", "wire_overlay");
@@ -9108,7 +9126,10 @@ fn cli_dry_run_and_doctor_honor_base_url_and_api_key_env() {
 #[test]
 fn run_defaults_to_free_role_when_role_flag_is_omitted() {
     let dir = temp_dir("run-default-role");
-    let output = run_json(&dir, &["run", "--harness", "morpheus", "--dry-run", "hello"]);
+    let output = run_json(
+        &dir,
+        &["run", "--harness", "morpheus", "--dry-run", "hello"],
+    );
     assert!(
         output.status.success(),
         "morpheus run without --role must default to free:\nstdout:\n{}\nstderr:\n{}",
@@ -9284,7 +9305,8 @@ fn absorb_reports_read_only_inventory_in_json_and_receipt_card() {
     )
     .unwrap();
 
-    let mcp_cfg = morpheus_runtime::McpConfigFile::load(&xdg_morpheus_dir.join("mcp.toml")).unwrap();
+    let mcp_cfg =
+        morpheus_runtime::McpConfigFile::load(&xdg_morpheus_dir.join("mcp.toml")).unwrap();
     let server = mcp_cfg
         .servers
         .iter()
@@ -9432,7 +9454,10 @@ fn bench_json_markdown_and_terminal_measure_real_metrics_deterministically() {
     let lazy_bytes = value["mcp_schema"]["lazy_bytes"].as_u64().unwrap();
     let saved_pct = value["mcp_schema"]["saved_pct"].as_f64().unwrap();
     assert!(eager_bytes > lazy_bytes, "{value:#}");
-    assert!(saved_pct > 50.0, "expected >50% lazy-MCP savings: {value:#}");
+    assert!(
+        saved_pct > 50.0,
+        "expected >50% lazy-MCP savings: {value:#}"
+    );
 
     let handoff_med_us = value["handoff"]["median_us"].as_f64().unwrap();
     let handoff_p95_us = value["handoff"]["p95_us"].as_f64().unwrap();
@@ -9548,9 +9573,9 @@ fn hooks_cli_lists_workspace_hooks_and_respects_trust_gate() {
         .as_array()
         .expect("skipped_workspace_sources array");
     assert!(
-        skipped
-            .iter()
-            .any(|p| p.as_str().is_some_and(|s| s.ends_with(".agents/hooks.json"))),
+        skipped.iter().any(|p| p
+            .as_str()
+            .is_some_and(|s| s.ends_with(".agents/hooks.json"))),
         "expected .agents/hooks.json in skipped_workspace_sources: {val_untrusted:#}"
     );
 
@@ -9648,7 +9673,10 @@ fn sandbox_and_parallel_writers_cli_flags_parse_and_wire() {
     assert!(strict_out.status.success());
     let strict_val = json_of(&strict_out);
     assert_eq!(strict_val["sandbox"]["mode"], "strict", "{strict_val:#}");
-    assert_eq!(strict_val["sandbox"]["applies_to_harness"], true, "{strict_val:#}");
+    assert_eq!(
+        strict_val["sandbox"]["applies_to_harness"], true,
+        "{strict_val:#}"
+    );
 
     // Default harness (non-builtin or builtin) also reports `sandbox` cleanly in dry-run JSON.
     let default_out = base(&dir)
@@ -9902,7 +9930,10 @@ fn absorb_and_bench_are_strictly_readonly_and_respect_workspace_trust() {
     assert_eq!(trusted_val["status"], "ok", "{trusted_val:#}");
     assert_eq!(trusted_val["workspace_trusted"], true, "{trusted_val:#}");
     assert_eq!(trusted_val["mcp"]["servers_total"], 1, "{trusted_val:#}");
-    assert_eq!(trusted_val["rules"]["workspace_count"], 1, "{trusted_val:#}");
+    assert_eq!(
+        trusted_val["rules"]["workspace_count"], 1,
+        "{trusted_val:#}"
+    );
     assert_eq!(
         trusted_val["rules"]["workspace_gated_count"], 0,
         "{trusted_val:#}"
@@ -10125,7 +10156,11 @@ fn zero_backend_first_run_pty_auto_opens_quickstart_saves_0600_key_and_supports_
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&secrets_path).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&secrets_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "secrets.toml must be 0600, got {mode:o}");
     }
 

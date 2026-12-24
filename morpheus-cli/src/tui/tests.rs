@@ -1601,10 +1601,9 @@ fn pentachoron_projection_skipped_while_wordmark_tail_stays_in_frame() {
         "the absorption receipt tail must survive while the emblem is culled"
     );
     assert!(
-        culled.iter().any(|line| line
-            .spans
+        culled
             .iter()
-            .any(|span| span.content.contains("█▄ ▄█"))),
+            .any(|line| line.spans.iter().any(|span| span.content.contains("█▄ ▄█"))),
         "the wordmark must survive while the emblem is culled"
     );
 }
@@ -8145,10 +8144,7 @@ fn compatible_model_choice_reconciles_unavailable_cloud_placeholder_to_live_loca
         .expect("unavailable cloud placeholder should reconcile to available local model");
     assert_eq!(picked.model_id, "unsloth/Qwen3.6-27B-GGUF");
     assert_eq!(picked.provider.as_deref(), Some("unsloth"));
-    assert_eq!(
-        picked.base_url.as_deref(),
-        Some("http://localhost:8888/v1")
-    );
+    assert_eq!(picked.base_url.as_deref(), Some("http://localhost:8888/v1"));
 
     // If every listed model is unavailable, keep the current listed model rather than churning.
     let all_unavailable = vec![
@@ -8455,7 +8451,11 @@ fn builtin_conversation_history_extracts_alternating_completed_turns() {
         },
     ];
     let history = builtin_conversation_history(&entries);
-    assert_eq!(history.len(), 4, "expected 2 completed (user, assistant) pairs");
+    assert_eq!(
+        history.len(),
+        4,
+        "expected 2 completed (user, assistant) pairs"
+    );
     assert_eq!(history[0], Message::user_text("turn 1 expanded payload"));
     assert_eq!(history[1], Message::assistant_text("answer 1"));
     assert_eq!(history[2], Message::user_text("turn 2"));
@@ -8469,7 +8469,9 @@ fn missing_harness_binary_preflight_is_plain_english_without_third_party_setup()
     assert!(msg.contains("Ctrl+P"), "{msg}");
     assert!(msg.contains("/auth"), "{msg}");
     assert!(!msg.contains("reasonix setup"), "{msg}");
-    assert!(!program_on_path("morpheus-definitely-nonexistent-binary-xyz"));
+    assert!(!program_on_path(
+        "morpheus-definitely-nonexistent-binary-xyz"
+    ));
 }
 
 fn write_test_workspace_skills(dir: &Path) -> morpheus_runtime::SkillRegistry {
@@ -8515,10 +8517,7 @@ fn slash_argument_autocomplete_works_after_spaces() {
     std::fs::create_dir_all(&dir).unwrap();
     let registry = write_test_workspace_skills(&dir);
     let pinned = vec!["deploy-check".to_string()];
-    let models = vec![
-        "claude-sonnet-4-6".to_string(),
-        "deepseek-chat".to_string(),
-    ];
+    let models = vec!["claude-sonnet-4-6".to_string(), "deepseek-chat".to_string()];
     let mcp_servers = vec!["github".to_string(), "postgres".to_string()];
     let themes = vec!["morpheus".to_string(), "tokyo-night".to_string()];
     let ctx = SlashCompleteCtx {
@@ -8557,8 +8556,7 @@ fn slash_argument_autocomplete_works_after_spaces() {
     assert_eq!(run_matches[0].cmd, "/skills run dag-check");
 
     // `/model `, `/swap `, `/mcp `, `/mcp show `, `/theme ` complete after spaces.
-    let model_matches =
-        matching_slash_commands_with_ctx("/model deep", "morpheus", &[], &[], &ctx);
+    let model_matches = matching_slash_commands_with_ctx("/model deep", "morpheus", &[], &[], &ctx);
     assert_eq!(model_matches.len(), 1, "{model_matches:?}");
     assert_eq!(model_matches[0].cmd, "/model deepseek-chat");
 
@@ -8578,8 +8576,7 @@ fn slash_argument_autocomplete_works_after_spaces() {
     assert_eq!(theme_matches[0].cmd, "/theme tokyo-night");
 
     // `/<skill-name> ` surfaces the skill's `argument-hint`.
-    let skill_hint =
-        matching_slash_commands_with_ctx("/deploy-check ", "morpheus", &[], &[], &ctx);
+    let skill_hint = matching_slash_commands_with_ctx("/deploy-check ", "morpheus", &[], &[], &ctx);
     assert_eq!(skill_hint.len(), 1, "{skill_hint:?}");
     assert_eq!(skill_hint[0].cmd, "/deploy-check");
     assert!(
@@ -8770,20 +8767,26 @@ fn multi_skill_session_pinning_and_interactive_skills_modal() {
 
     // Typing filters the modal; Space toggles session pin and syncs `state.pinned_skills`.
     for ch in "deploy".chars() {
-        handle_key(&mut state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
     }
-    handle_key(&mut state, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+    );
     assert!(
-        state
-            .pinned_skills
-            .iter()
-            .any(|p| p == "deploy-check"),
+        state.pinned_skills.iter().any(|p| p == "deploy-check"),
         "Space in /skills modal must pin selected skill: {:?}",
         state.pinned_skills
     );
 
     // Enter queues the skill once and closes the modal.
-    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
     assert!(state.skills_modal.is_none());
     assert_eq!(
         state.pending_skill.as_ref().map(|(n, _)| n.as_str()),
@@ -8843,7 +8846,8 @@ fn compact_uses_structured_llm_provider_and_preserves_marks_handles_and_focus() 
     }
 
     let handle = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let mark = "task-jwt-1 [Marked] verifier=cargo_test artifact=src/auth/jwt.rs sha256:fedcba9876543210";
+    let mark =
+        "task-jwt-1 [Marked] verifier=cargo_test artifact=src/auth/jwt.rs sha256:fedcba9876543210";
     let entries = vec![
         EntryKind::User {
             text: "Fix JWT refresh rotation in src/auth/jwt.rs and keep clock skew at 30s.".into(),
@@ -8928,7 +8932,8 @@ fn compact_deterministic_fallback_and_compact_continue_syntax() {
     );
 
     let handle = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-    let mark = "task-auth [Marked] verifier=cargo_test artifact=src/auth.rs sha256:1122334455667788";
+    let mark =
+        "task-auth [Marked] verifier=cargo_test artifact=src/auth.rs sha256:1122334455667788";
     let long_tail_marker = "IMPORTANT_LATE_REQUIREMENT_PAST_240_CHARS";
     let long_user_msg = format!(
         "Refactor session auth handling. {} {long_tail_marker}",
@@ -9018,7 +9023,10 @@ fn compact_deterministic_fallback_and_compact_continue_syntax() {
     state.handle_slash("compact --continue now fix auth_refresh");
     assert_eq!(state.last_prompt.as_deref(), Some("now fix auth_refresh"));
     assert!(
-        state.pending_handoff.as_deref().is_some_and(|h| h.contains("src/auth.rs")),
+        state
+            .pending_handoff
+            .as_deref()
+            .is_some_and(|h| h.contains("src/auth.rs")),
         "compact-and-continue must carry the compacted checkpoint into the dispatched turn"
     );
 
@@ -9056,10 +9064,19 @@ fn rules_report_surfaces_global_and_workspace_rules_with_trust_status() {
     let (title_untrusted, body_untrusted, tone_untrusted) = format_rules_report(&files, false);
     assert_eq!(title_untrusted, "rules (3)");
     assert!(matches!(tone_untrusted, SystemTone::Warning));
-    assert!(body_untrusted.contains("~/.config/morpheus/AGENTS.md"), "{body_untrusted}");
-    assert!(body_untrusted.contains("~/.config/morpheus/rules/style.md"), "{body_untrusted}");
+    assert!(
+        body_untrusted.contains("~/.config/morpheus/AGENTS.md"),
+        "{body_untrusted}"
+    );
+    assert!(
+        body_untrusted.contains("~/.config/morpheus/rules/style.md"),
+        "{body_untrusted}"
+    );
     assert!(body_untrusted.contains("untrusted"), "{body_untrusted}");
-    assert!(body_untrusted.contains("2 global user rule(s) remain active"), "{body_untrusted}");
+    assert!(
+        body_untrusted.contains("2 global user rule(s) remain active"),
+        "{body_untrusted}"
+    );
 
     let (title_trusted, body_trusted, tone_trusted) = format_rules_report(&files, true);
     assert_eq!(title_trusted, "rules (3)");
@@ -9115,10 +9132,7 @@ fn slash_argument_autocomplete_works_after_spaces_for_core_commands_and_skills()
         ),
     ];
     let pinned = vec!["deploy-check".to_string()];
-    let models = vec![
-        "claude-opus-4-6".to_string(),
-        "deepseek-chat".to_string(),
-    ];
+    let models = vec!["claude-opus-4-6".to_string(), "deepseek-chat".to_string()];
     let mcp_servers = vec!["github".to_string(), "postgres".to_string()];
     let themes = vec!["morpheus".to_string(), "tokyo-night".to_string()];
     let ctx = SlashCompleteCtx {
@@ -9164,10 +9178,16 @@ fn slash_argument_autocomplete_works_after_spaces_for_core_commands_and_skills()
     let skill_cmds = matching_slash_commands_with_ctx("/deploy", "morpheus", &[], &[], &ctx);
     assert_eq!(skill_cmds.len(), 1, "{skill_cmds:?}");
     assert_eq!(skill_cmds[0].cmd, "/deploy-check");
-    assert!(skill_cmds[0].desc.contains("<env> [--dry]"), "{skill_cmds:?}");
+    assert!(
+        skill_cmds[0].desc.contains("<env> [--dry]"),
+        "{skill_cmds:?}"
+    );
 
     let hidden = matching_slash_commands_with_ctx("/hidden", "morpheus", &[], &[], &ctx);
-    assert!(hidden.is_empty(), "disable_slash_command must hide skill: {hidden:?}");
+    assert!(
+        hidden.is_empty(),
+        "disable_slash_command must hide skill: {hidden:?}"
+    );
 
     let hint = matching_slash_commands_with_ctx("/deploy-check ", "morpheus", &[], &[], &ctx);
     assert_eq!(hint.len(), 1, "{hint:?}");
@@ -9320,7 +9340,10 @@ fn skill_slash_dispatch_multi_skill_pinning_and_interactive_skills_modal() {
         "Space in /skills modal must pin the selected skill in TuiState"
     );
 
-    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
     assert!(
         state.skills_modal.is_none(),
         "Enter in /skills modal must close modal"
@@ -9384,7 +9407,8 @@ fn real_compact_uses_llm_provider_preserves_marks_handles_and_supports_continue(
         "with detailed requirements ".repeat(15)
     );
     let handle = "sha256:abcdef0123456789abcdef0123456789";
-    let mark = "task-auth [Marked] verifier=cargo-test artifact=src/auth.rs sha256:1111222233334444";
+    let mark =
+        "task-auth [Marked] verifier=cargo-test artifact=src/auth.rs sha256:1111222233334444";
     let entries = vec![
         EntryKind::User {
             text: long_goal.clone(),
@@ -9445,7 +9469,11 @@ fn real_compact_uses_llm_provider_preserves_marks_handles_and_supports_continue(
             .contains("preserve auth refresh error"),
         "focus must reach the compaction provider"
     );
-    assert!(res.compacted.contains("Fix auth refresh."), "{}", res.compacted);
+    assert!(
+        res.compacted.contains("Fix auth refresh."),
+        "{}",
+        res.compacted
+    );
     assert!(
         res.compacted.contains(mark),
         "verified Mark must survive verbatim:\n{}",
@@ -9622,7 +9650,9 @@ fn welcome_ui_absorption_receipt_renders_wide_and_narrow_with_zero_jargon() {
         "wide welcome must render exact rules count and labels:\n{wide}"
     );
     assert!(
-        wide.contains("42 skills") && wide.contains("5 MCP servers") && wide.contains("19 sessions"),
+        wide.contains("42 skills")
+            && wide.contains("5 MCP servers")
+            && wide.contains("19 sessions"),
         "wide welcome must render exact skills, MCP servers, and cached sessions counts:\n{wide}"
     );
     assert!(
@@ -9656,8 +9686,7 @@ fn welcome_ui_absorption_receipt_renders_wide_and_narrow_with_zero_jargon() {
         "narrow welcome must preserve exact counts:\n{narrow}"
     );
     assert!(
-        narrow.contains("Ctrl+P hotswap mid-thread")
-            && narrow.contains("/undo safe git rollback"),
+        narrow.contains("Ctrl+P hotswap mid-thread") && narrow.contains("/undo safe git rollback"),
         "narrow welcome must preserve plain-English quickstart lines:\n{narrow}"
     );
     assert!(
@@ -10120,12 +10149,8 @@ fn failover_ui_429_trigger_tab_cycle_esc_dismiss_and_enter_hotswap() {
         },
         selected_index: 0,
     };
-    let mut banner = FailoverBanner::from_plan(
-        plan,
-        "fix the auth retry loop".into(),
-        false,
-        Vec::new(),
-    );
+    let mut banner =
+        FailoverBanner::from_plan(plan, "fix the auth retry loop".into(), false, Vec::new());
 
     let summary = banner.summary_text();
     assert!(
@@ -10259,7 +10284,10 @@ fn slash_hooks_goal_and_sandbox_pills_render_cleanly() {
         untrusted_report.contains("workspace trust: untrusted"),
         "{untrusted_report}"
     );
-    assert!(untrusted_report.contains("hooks.json"), "{untrusted_report}");
+    assert!(
+        untrusted_report.contains("hooks.json"),
+        "{untrusted_report}"
+    );
 
     // `/hooks` slash command renders the live discovered hooks report.
     state.handle_slash("hooks");
@@ -10615,10 +10643,7 @@ fn bug_5e_tui_compact_reduces_wire_context_and_preserves_across_turn_2_plus() {
         t1_retry_prompt,
         "Turn 2 message[0] must preserve compacted context byte-identically to Turn 1 for KV cache stability"
     );
-    assert_eq!(
-        msg_text(&t2_history[1]),
-        "Turn 1 finished auth_token fix"
-    );
+    assert_eq!(msg_text(&t2_history[1]), "Turn 1 finished auth_token fix");
     assert_eq!(t2_prompt, "follow up 2");
     assert!(
         t2_history
@@ -10987,12 +11012,7 @@ fn interactive_external_cli_fuel_resets_per_operator_prompt_while_internal_loops
     state.plan_mode = PlanMode::Off;
 
     // A fresh operator prompt (`internal = false`, `PlanMode::Off`) restores `self.fuel` to `self.max_fuel`.
-    state.dispatch_prompt_with_images_inner(
-        "hello".into(),
-        "hello".into(),
-        Vec::new(),
-        false,
-    );
+    state.dispatch_prompt_with_images_inner("hello".into(), "hello".into(), Vec::new(), false);
     assert_eq!(state.fuel, 50);
     state.worker_rx = None;
     state.in_flight_turn_role = None;
@@ -11001,12 +11021,7 @@ fn interactive_external_cli_fuel_resets_per_operator_prompt_while_internal_loops
     // An internal / plan-repair continuation keeps the decremented fuel so bounded loops terminate at 0.
     state.fuel = 3;
     state.plan_mode = PlanMode::Repairing;
-    state.dispatch_prompt_with_images_inner(
-        "repair".into(),
-        "repair".into(),
-        Vec::new(),
-        true,
-    );
+    state.dispatch_prompt_with_images_inner("repair".into(), "repair".into(), Vec::new(), true);
     assert_eq!(state.fuel, 3);
     state.worker_rx = None;
     state.in_flight_turn_role = None;
@@ -11032,7 +11047,10 @@ fn fuel_and_evolve_slash_commands_work_cleanly() {
         Some(EntryKind::System { body, .. }) => body.clone(),
         other => panic!("expected System entry for /fuel, got {other:?}"),
     };
-    assert!(last_body.contains("7/50"), "unexpected /fuel output: {last_body}");
+    assert!(
+        last_body.contains("7/50"),
+        "unexpected /fuel output: {last_body}"
+    );
 
     state.handle_slash("fuel reset");
     assert_eq!(state.fuel, 50);
@@ -11100,9 +11118,15 @@ fn rich_markdown_renders_tables_math_alerts_and_preserves_code_identifiers() {
         );
         // Raw table separator never leaks; Unicode table box is rendered and fits width.
         assert!(!screen.contains("|---|---|"), "width {width}:\n{screen}");
-        assert!(screen.contains('╭') && screen.contains('╯'), "width {width}:\n{screen}");
+        assert!(
+            screen.contains('╭') && screen.contains('╯'),
+            "width {width}:\n{screen}"
+        );
         for line in &rows {
-            if line.to_string().contains('│') || line.to_string().contains('╭') || line.to_string().contains('╰') {
+            if line.to_string().contains('│')
+                || line.to_string().contains('╭')
+                || line.to_string().contains('╰')
+            {
                 assert!(
                     line.width() <= usize::from(width),
                     "table line overflowed width {width} (got {}): {:?}",
@@ -11117,15 +11141,30 @@ fn rich_markdown_renders_tables_math_alerts_and_preserves_code_identifiers() {
             unwrapped_quotes.contains("L(θ) = 1/N ∑ᵢ₌₁^N (f_θ(xᵢ) - yᵢ)² + λ ‖θ‖₂²"),
             "width {width}:\n{screen}"
         );
-        assert!(unwrapped_quotes.contains("xᵢ ∈ ℝ^d"), "width {width}:\n{screen}");
+        assert!(
+            unwrapped_quotes.contains("xᵢ ∈ ℝ^d"),
+            "width {width}:\n{screen}"
+        );
         assert!(screen.contains("⎧ x²"), "width {width}:\n{screen}");
         // Alerts, task checkboxes, horizontal rule, multi-backtick code, and unmangled identifiers.
         assert!(screen.contains("◈ Important"), "width {width}:\n{screen}");
         assert!(screen.contains("────────"), "width {width}:\n{screen}");
-        assert!(screen.contains('✓') && screen.contains('☐'), "width {width}:\n{screen}");
-        assert!(screen.contains("snake_case_var"), "width {width}:\n{screen}");
-        assert!(screen.contains("_private_ident"), "width {width}:\n{screen}");
-        assert!(screen.contains("foo.__init__()"), "width {width}:\n{screen}");
+        assert!(
+            screen.contains('✓') && screen.contains('☐'),
+            "width {width}:\n{screen}"
+        );
+        assert!(
+            screen.contains("snake_case_var"),
+            "width {width}:\n{screen}"
+        );
+        assert!(
+            screen.contains("_private_ident"),
+            "width {width}:\n{screen}"
+        );
+        assert!(
+            screen.contains("foo.__init__()"),
+            "width {width}:\n{screen}"
+        );
         assert!(screen.contains("2 * 3 * 4"), "width {width}:\n{screen}");
         assert!(screen.contains("`Ratatui`"), "width {width}:\n{screen}");
     }
@@ -11268,8 +11307,7 @@ fn streaming_and_full_markdown_handle_multibyte_utf8_across_tables_math_and_inli
         let mut actual = state.cached_live_complete_lines.clone();
         actual.extend(state.cached_live_tail_lines.clone());
         assert_eq!(
-            actual,
-            expected,
+            actual, expected,
             "UTF-8 streaming parity mismatch after char #{step_num} ({ch:?}) at width {width}"
         );
     }
@@ -11321,7 +11359,10 @@ fn onboard_wizard_steps_workflow_tryouts_and_slash_passthrough_work_end_to_end()
     if let Some(m) = state.onboard_modal.as_mut() {
         m.selected = 2; // 429 Auto-Failover
     }
-    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
     assert_eq!(state.auto_failover, !prev_failover);
 
     // `3` jumps to Step 3 (`Try Workflows`); Enter on row 0 opens ModelPicker OVER OnboardModal
@@ -11334,7 +11375,10 @@ fn onboard_wizard_steps_workflow_tryouts_and_slash_passthrough_work_end_to_end()
         state.onboard_modal.as_ref().map(|m| m.step),
         Some(OnboardStep::Workflows)
     );
-    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
     assert!(state.model_picker.is_some());
     assert!(
         state
@@ -11374,7 +11418,10 @@ fn onboard_wizard_steps_workflow_tryouts_and_slash_passthrough_work_end_to_end()
     if let Some(m) = state.onboard_modal.as_mut() {
         m.selected = 4; // Seed Starter Prompt
     }
-    handle_key(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
     assert!(state.onboard_modal.is_none());
     assert_eq!(state.input, crate::onboard::STARTER_EXPLORE_PROMPT);
 
@@ -11434,6 +11481,82 @@ fn onboard_wizard_steps_workflow_tryouts_and_slash_passthrough_work_end_to_end()
         KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
     );
     assert!(state.should_quit && state.onboard_modal.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compact_submitted_while_turn_in_flight_waits_for_assistant_entry_commit() {
+    let dir = std::env::temp_dir().join(format!("morpheus-compact-inflight-{}", new_req_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, _engine, mut state) = plan_test_state(&dir);
+
+    // Simulate an in-flight Turn 0 whose User entry is recorded and whose stream
+    // delta has rendered, while `WorkerMsg::Finished` has not yet arrived.
+    state.entries.push(EntryKind::User {
+        text: "inspect src/critical_auth_fix.rs for token leak".into(),
+        expanded: None,
+    });
+    let (tx, rx) = mpsc::channel();
+    state.worker_rx = Some(rx);
+    assert!(state.is_busy());
+
+    // Operator submits `/compact` before `WorkerMsg::Finished` is drained.
+    state.handle_slash("compact focus on critical_auth_fix");
+    assert!(
+        state.resumed_context.is_none(),
+        "/compact must not run prematurely before the in-flight assistant reply commits"
+    );
+    assert_eq!(
+        state.pending_compact.as_deref(),
+        Some("focus on critical_auth_fix")
+    );
+
+    let verbose_reply = format!(
+        "Investigated src/critical_auth_fix.rs and identified the token leak.\n{}\nUNIQUE_INFLIGHT_TAIL_99999",
+        "verbose diagnostic line repeated for compaction testing. ".repeat(120)
+    );
+    tx.send(WorkerMsg::Finished(Box::new(WorkerResult::Assistant {
+        acp_session_id: None,
+        turn_role: "free".into(),
+        harness: "morpheus".into(),
+        text: verbose_reply,
+        tools: Vec::new(),
+        footer: "ok · 0.0s · 1 turns · seq 2".into(),
+        next_fuel: None,
+        usage: None,
+    })))
+    .unwrap();
+
+    state.poll_worker();
+
+    assert!(state.pending_compact.is_none());
+    let compacted = state
+        .resumed_context
+        .as_deref()
+        .expect("deferred /compact must arm resumed_context as soon as Turn 0 finishes");
+    assert!(compacted.contains("MORPHEUS COMPACTED CONTEXT"));
+    assert!(compacted.contains("critical_auth_fix"));
+    assert!(
+        matches!(
+            state.entries.last(),
+            Some(EntryKind::System { title, .. }) if title == "context compacted"
+        ),
+        "`context compacted` notice must appear AFTER the finished assistant entry so it stays visible and `builtin_history_start` covers the assistant reply"
+    );
+    assert_eq!(state.builtin_history_start, state.entries.len());
+
+    let (t1_history, t1_prompt, _) = state.prepare_turn_wire_inputs(
+        "apply the patch now".into(),
+        "apply the patch now",
+        &[],
+        false,
+    );
+    assert!(
+        t1_history.is_empty(),
+        "Turn 1 after deferred /compact must not leak pre-compact assistant bloat"
+    );
+    assert!(!t1_prompt.contains("UNIQUE_INFLIGHT_TAIL_99999"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

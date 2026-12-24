@@ -315,9 +315,7 @@ impl SkillRegistry {
         home: Option<&Path>,
         workspace_trusted: bool,
     ) -> Self {
-        let plugin_overrides = home
-            .map(read_gemini_plugin_overrides)
-            .unwrap_or_default();
+        let plugin_overrides = home.map(read_gemini_plugin_overrides).unwrap_or_default();
 
         let mut roots: Vec<DiscoveryRoot> = Vec::new();
         let mut visited_manifests: HashSet<PathBuf> = HashSet::new();
@@ -524,11 +522,7 @@ impl SkillRegistry {
                 continue;
             };
             let cap = budget.min(MAX_SKILL_ENTRIES_PER_ROOT);
-            let mut names: Vec<PathBuf> = entries
-                .flatten()
-                .take(cap)
-                .map(|e| e.path())
-                .collect();
+            let mut names: Vec<PathBuf> = entries.flatten().take(cap).map(|e| e.path()).collect();
             budget = budget.saturating_sub(names.len());
             names.sort();
             for entry in names {
@@ -838,7 +832,12 @@ fn collect_skills_manifest(
         let Some(target) = resolve_manifest_path(&inh.path, base_dir, repo_root, home) else {
             continue;
         };
-        let combined = combine_filters(inherited_filter, &manifest.exclude, inh.include_only, inh.exclude);
+        let combined = combine_filters(
+            inherited_filter,
+            &manifest.exclude,
+            inh.include_only,
+            inh.exclude,
+        );
         let next_base = target.parent().unwrap_or(base_dir).to_path_buf();
         collect_skills_manifest(
             &target,
@@ -857,8 +856,12 @@ fn collect_skills_manifest(
         let Some(target) = resolve_manifest_path(&entry.path, base_dir, repo_root, home) else {
             continue;
         };
-        let combined =
-            combine_filters(inherited_filter, &manifest.exclude, entry.include_only, entry.exclude);
+        let combined = combine_filters(
+            inherited_filter,
+            &manifest.exclude,
+            entry.include_only,
+            entry.exclude,
+        );
         roots.push(DiscoveryRoot {
             path: target,
             source,
@@ -971,10 +974,7 @@ fn collect_root(
     for entry in entries.flatten().take(cap) {
         *remaining_budget = remaining_budget.saturating_sub(1);
         let entry_path = entry.path();
-        let dir_name = entry
-            .file_name()
-            .to_string_lossy()
-            .into_owned();
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
         // Follow symlinks safely via canonicalize; dangling symlinks are skipped.
         let Ok(canon_entry) = std::fs::canonicalize(&entry_path) else {
             continue;
@@ -1270,13 +1270,7 @@ fn enumerate_bundled_files(root_dir: &Path) -> Vec<String> {
         if !canon_sub.starts_with(&canon_root) || !canon_sub.is_dir() {
             continue;
         }
-        walk_bundled_dir(
-            &canon_root,
-            &canon_sub,
-            0,
-            &mut visited,
-            &mut out,
-        );
+        walk_bundled_dir(&canon_root, &canon_sub, 0, &mut visited, &mut out);
     }
     out.sort();
     out.dedup();
@@ -1341,7 +1335,10 @@ fn one_line_description(desc: &str, max_chars: usize) -> String {
     if collapsed.chars().count() <= max_chars {
         return collapsed;
     }
-    let mut truncated: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+    let mut truncated: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
     truncated.push('…');
     truncated
 }
@@ -1924,7 +1921,11 @@ mod tests {
             "---\ndescription: v2 pre\n---\nV2 pre.\n",
         )
         .unwrap();
-        std::fs::write(v2.join("SKILL.md"), "---\ndescription: v2 stable\n---\nV2.\n").unwrap();
+        std::fs::write(
+            v2.join("SKILL.md"),
+            "---\ndescription: v2 stable\n---\nV2.\n",
+        )
+        .unwrap();
 
         // Global skills.json manifest with include_only and exclude
         let extra = root.join("extra-skills");
@@ -2019,9 +2020,7 @@ mod tests {
         assert!(content.contains("Check safety."));
 
         assert!(skill.read_bundled_file("../secret.txt", 1024).is_err());
-        assert!(skill
-            .read_bundled_file("/etc/passwd", 1024)
-            .is_err());
+        assert!(skill.read_bundled_file("/etc/passwd", 1024).is_err());
         #[cfg(unix)]
         assert!(skill
             .read_bundled_file("references/escape-link.md", 1024)

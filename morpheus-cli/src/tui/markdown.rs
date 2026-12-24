@@ -491,9 +491,7 @@ impl Markdown<'_> {
                     }
                 }
                 SpecialFenceKind::Math => {
-                    if let Some(rendered) =
-                        super::math::render_display_math(&src, self.width, p)
-                    {
+                    if let Some(rendered) = super::math::render_display_math(&src, self.width, p) {
                         let start = lines.len();
                         lines.extend(rendered);
                         super::normalize_display_lines(&mut lines[start..]);
@@ -569,7 +567,12 @@ impl Markdown<'_> {
         state.last_was_blank = false;
     }
 
-    fn emit_table(&self, lines: &mut Vec<Row>, state: &mut MarkdownStreamState, raw_lines: &[String]) {
+    fn emit_table(
+        &self,
+        lines: &mut Vec<Row>,
+        state: &mut MarkdownStreamState,
+        raw_lines: &[String],
+    ) {
         let refs: Vec<&str> = raw_lines.iter().map(String::as_str).collect();
         self.emit_table_refs(lines, state, &refs);
     }
@@ -610,23 +613,13 @@ impl Markdown<'_> {
         *code = state.in_code;
     }
 
-    fn line_with_state(
-        &self,
-        lines: &mut Vec<Row>,
-        state: &mut MarkdownStreamState,
-        raw: &str,
-    ) {
+    fn line_with_state(&self, lines: &mut Vec<Row>, state: &mut MarkdownStreamState, raw: &str) {
         let start = lines.len();
         self.line_inner(lines, state, raw);
         super::normalize_display_lines(&mut lines[start..]);
     }
 
-    fn line_inner(
-        &self,
-        lines: &mut Vec<Row>,
-        state: &mut MarkdownStreamState,
-        raw: &str,
-    ) {
+    fn line_inner(&self, lines: &mut Vec<Row>, state: &mut MarkdownStreamState, raw: &str) {
         // Expand tabulation before any width math: a raw `\t` scores 0 columns
         // in `unicode-width` but jumps a tab stop in a terminal, which shifted
         // every column after it and broke list wrapping and selection.
@@ -697,10 +690,7 @@ impl Markdown<'_> {
                     return;
                 }
             }
-            let bar_color = state
-                .active_alert
-                .map(|a| a.color(p))
-                .unwrap_or(p.muted);
+            let bar_color = state.active_alert.map(|a| a.color(p)).unwrap_or(p.muted);
             let bar_prefix = format!("  {}", "▎ ".repeat(depth));
             let body_style = if state.active_alert.is_some() {
                 Style::default().fg(p.text)
@@ -832,11 +822,7 @@ impl Markdown<'_> {
                         let rendered = super::math::render_inline_math(math_src);
                         pieces = SmallSpans::One(Span::styled(rendered, style.fg(p.accent_alt)));
                         consumed = len;
-                    } else if rest
-                        .as_bytes()
-                        .get(1)
-                        .is_some_and(u8::is_ascii_punctuation)
-                    {
+                    } else if rest.as_bytes().get(1).is_some_and(u8::is_ascii_punctuation) {
                         pieces = SmallSpans::One(Span::styled(rest[1..2].to_owned(), style));
                         consumed = 2;
                     }
@@ -874,10 +860,9 @@ impl Markdown<'_> {
                 }
                 b'~' => {
                     if rest.starts_with("~~") && !rest.starts_with("~~~") {
-                        let prev_non_space =
-                            i > 0 && !text[..i].ends_with(char::is_whitespace);
-                        let next_non_space = rest.len() > 2
-                            && !rest[2..].starts_with(char::is_whitespace);
+                        let prev_non_space = i > 0 && !text[..i].ends_with(char::is_whitespace);
+                        let next_non_space =
+                            rest.len() > 2 && !rest[2..].starts_with(char::is_whitespace);
                         if strike && prev_non_space {
                             strike = false;
                             consumed = 2;
@@ -889,10 +874,9 @@ impl Markdown<'_> {
                 }
                 b'*' => {
                     if rest.starts_with("***") && !rest.starts_with("****") {
-                        let prev_non_space =
-                            i > 0 && !text[..i].ends_with(char::is_whitespace);
-                        let next_non_space = rest.len() > 3
-                            && !rest[3..].starts_with(char::is_whitespace);
+                        let prev_non_space = i > 0 && !text[..i].ends_with(char::is_whitespace);
+                        let next_non_space =
+                            rest.len() > 3 && !rest[3..].starts_with(char::is_whitespace);
                         if bold && italic_star && prev_non_space {
                             bold = false;
                             italic_star = false;
@@ -914,8 +898,7 @@ impl Markdown<'_> {
                         consumed = 2;
                     }
                     if consumed == 0 && !rest.starts_with("**") {
-                        let prev_non_space =
-                            i > 0 && !text[..i].ends_with(char::is_whitespace);
+                        let prev_non_space = i > 0 && !text[..i].ends_with(char::is_whitespace);
                         let next_ok = rest
                             .get(1..)
                             .and_then(|s| s.chars().next())
@@ -944,8 +927,7 @@ impl Markdown<'_> {
                         } else {
                             let prev_boundary =
                                 prev_ch.is_none_or(|c| !c.is_alphanumeric() && c != '_');
-                            let next_ok =
-                                next_ch.is_some_and(|c| !c.is_whitespace() && c != '_');
+                            let next_ok = next_ch.is_some_and(|c| !c.is_whitespace() && c != '_');
                             if prev_boundary && next_ok && has_closing_word_underscore(&rest[1..]) {
                                 italic_under = true;
                                 consumed = 1;
@@ -976,8 +958,7 @@ impl Markdown<'_> {
                             } else {
                                 name.to_owned()
                             };
-                            pieces =
-                                SmallSpans::One(Span::styled(display, style.fg(p.code_fg)));
+                            pieces = SmallSpans::One(Span::styled(display, style.fg(p.code_fg)));
                             consumed = len;
                         } else if target.starts_with("https://") || target.starts_with("http://") {
                             pieces = SmallSpans::Three(

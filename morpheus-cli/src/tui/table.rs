@@ -421,56 +421,34 @@ where
 
     if chrome_padded + natural_sum <= box_budget {
         return Some(render_grid_table(
-            &headers,
-            &rows,
-            &aligns,
-            &natural,
-            1,
-            margin,
-            p,
+            &headers, &rows, &aligns, &natural, 1, margin, p,
         ));
     }
     if chrome_compact + natural_sum <= box_budget {
         return Some(render_grid_table(
-            &headers,
-            &rows,
-            &aligns,
-            &natural,
-            0,
-            margin,
-            p,
+            &headers, &rows, &aligns, &natural, 0, margin, p,
         ));
     }
 
-    let min_readable: usize = word_floors.iter().map(|&f| f.max(5)).sum::<usize>().min(
-        natural.iter().map(|&n| n.min(9)).sum(),
-    );
+    let min_readable: usize = word_floors
+        .iter()
+        .map(|&f| f.max(5))
+        .sum::<usize>()
+        .min(natural.iter().map(|&n| n.min(9)).sum());
     let inner_padded = box_budget.saturating_sub(chrome_padded);
     let inner_compact = box_budget.saturating_sub(chrome_compact);
 
     if box_budget > chrome_padded && inner_padded >= min_readable {
         let widths = distribute_widths(&natural, &word_floors, inner_padded);
         return Some(render_grid_table(
-            &headers,
-            &rows,
-            &aligns,
-            &widths,
-            1,
-            margin,
-            p,
+            &headers, &rows, &aligns, &widths, 1, margin, p,
         ));
     }
 
     if box_budget > chrome_compact && inner_compact >= min_readable {
         let widths = distribute_widths(&natural, &word_floors, inner_compact);
         return Some(render_grid_table(
-            &headers,
-            &rows,
-            &aligns,
-            &widths,
-            0,
-            margin,
-            p,
+            &headers, &rows, &aligns, &widths, 0, margin, p,
         ));
     }
 
@@ -492,7 +470,9 @@ fn is_numeric_metric(s: &str) -> bool {
         return false;
     }
     // Strip common leading signs/approximations/currencies.
-    t = t.trim_start_matches(['~', '+', '-', '$', '€', '£', '¥', '<', '>', '≤', '≥', '≈', ' ']);
+    t = t.trim_start_matches([
+        '~', '+', '-', '$', '€', '£', '¥', '<', '>', '≤', '≥', '≈', ' ',
+    ]);
     if t.is_empty() {
         return false;
     }
@@ -540,7 +520,11 @@ fn spans_width(spans: &[Span<'_>]) -> usize {
 }
 
 fn cell_natural_width(cell: &StyledCell) -> usize {
-    cell.iter().map(|sub| spans_width(sub)).max().unwrap_or(1).max(1)
+    cell.iter()
+        .map(|sub| spans_width(sub))
+        .max()
+        .unwrap_or(1)
+        .max(1)
 }
 
 fn cell_word_floor(cell: &StyledCell) -> usize {
@@ -894,11 +878,7 @@ fn render_stacked_cards(
         .iter()
         .map(|h| {
             h.iter()
-                .map(|sub| {
-                    sub.iter()
-                        .map(|s| s.content.as_ref())
-                        .collect::<String>()
-                })
+                .map(|sub| sub.iter().map(|s| s.content.as_ref()).collect::<String>())
                 .collect::<Vec<_>>()
                 .join(" ")
         })
@@ -968,7 +948,8 @@ fn render_stacked_cards(
 
         for (c, cell) in row.iter().enumerate() {
             let key_label = header_names.get(c).map(String::as_str).unwrap_or("");
-            let key_lines = wrap_span_slice_vec(&[Span::styled(key_label.to_string(), key_style)], key_w);
+            let key_lines =
+                wrap_span_slice_vec(&[Span::styled(key_label.to_string(), key_style)], key_w);
             let val_lines = wrap_styled_cell(cell, val_w);
             let field_h = key_lines.len().max(val_lines.len()).max(1);
             for line_i in 0..field_h {

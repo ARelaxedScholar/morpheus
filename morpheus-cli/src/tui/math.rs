@@ -861,7 +861,13 @@ fn read_script_arg(s: &str, depth: usize) -> (String, usize) {
 
 fn handle_command(cmd: &str, rest: &str, out: &mut String, depth: usize) -> usize {
     // `\left` and `\right` consume their following delimiter token (`(`, `)`, `[`, `]`, `\{`, `\|`, `.`, `\langle`, etc.).
-    if cmd == "left" || cmd == "right" || cmd == "bigl" || cmd == "bigr" || cmd == "Bigl" || cmd == "Bigr" {
+    if cmd == "left"
+        || cmd == "right"
+        || cmd == "bigl"
+        || cmd == "bigr"
+        || cmd == "Bigl"
+        || cmd == "Bigr"
+    {
         let trimmed = rest.trim_start_matches([' ', '\t']);
         let ws = rest.len() - trimmed.len();
         if trimmed.is_empty() {
@@ -964,14 +970,7 @@ fn handle_command(cmd: &str, rest: &str, out: &mut String, depth: usize) -> usiz
     // Text / font wrappers (`\text{...}`, `\mathrm{...}`, `\mathbf{...}`, etc.).
     if matches!(
         cmd,
-        "text"
-            | "textrm"
-            | "textbf"
-            | "textit"
-            | "texttt"
-            | "textsf"
-            | "mbox"
-            | "hbox"
+        "text" | "textrm" | "textbf" | "textit" | "texttt" | "textsf" | "mbox" | "hbox"
     ) {
         let (arg, consumed) = read_cmd_arg(rest);
         out.push_str(arg);
@@ -1061,11 +1060,9 @@ fn handle_command(cmd: &str, rest: &str, out: &mut String, depth: usize) -> usiz
         // otherwise let normal spacing breathe!
         if is_letter_symbol(cmd) {
             let trimmed = rest.trim_start_matches(' ');
-            if trimmed
-                .chars()
-                .next()
-                .is_some_and(|c| matches!(c, '_' | '^' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':'))
-            {
+            if trimmed.chars().next().is_some_and(|c| {
+                matches!(c, '_' | '^' | '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':')
+            }) {
                 return rest.len() - trimmed.len();
             }
         }
@@ -1133,9 +1130,7 @@ fn needs_denom_parens(den: &str) -> bool {
         return false;
     }
     // Optional single differential prefix (`∂`, `Δ`, `∇`, `d`) + single base glyph + optional Unicode scripts.
-    let stripped = den
-        .strip_prefix(['∂', 'Δ', '∇'])
-        .unwrap_or(den);
+    let stripped = den.strip_prefix(['∂', 'Δ', '∇']).unwrap_or(den);
     let mut chars = stripped.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -1729,6 +1724,9 @@ mod tests {
             .join("\n");
         assert!(joined.contains("Kılıç"));
         assert!(joined.contains("中文"));
-        assert_eq!(render_inline_math("\\softmax(x) + \\rank(A)"), "softmax(x) + rank(A)");
+        assert_eq!(
+            render_inline_math("\\softmax(x) + \\rank(A)"),
+            "softmax(x) + rank(A)"
+        );
     }
 }

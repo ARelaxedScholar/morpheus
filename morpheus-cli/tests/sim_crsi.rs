@@ -380,10 +380,7 @@ fn tui_sim_slash_commands_record_inspect_and_carry_across_swap_in_real_pty() {
     tui.wait_for_text("[P1]", Duration::from_secs(5));
 
     tui.write_text("/sim show P1\r").expect("type /sim show P1");
-    tui.wait_for_text(
-        "Feasibility check missed cost gap",
-        Duration::from_secs(10),
-    );
+    tui.wait_for_text("Feasibility check missed cost gap", Duration::from_secs(10));
 
     tui.write_text("/status\r").expect("type /status");
     tui.wait_for_text("1 problems", Duration::from_secs(10));

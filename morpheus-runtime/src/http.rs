@@ -41,7 +41,10 @@ pub(crate) fn hardened_agent_config() -> ureq::config::ConfigBuilder<ureq::types
 
 /// Read a single UTF-8 response header value by case-insensitive name.
 pub(crate) fn response_header<'a>(response: &'a HttpResponse, name: &str) -> Option<&'a str> {
-    response.headers().get(name).and_then(|value| value.to_str().ok())
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
 }
 
 /// Read a response body to a `String` using `ureq`'s default 10 MiB safety cap.

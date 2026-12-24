@@ -250,13 +250,19 @@ pub(super) fn parse_harness_passthrough_command(cmd: &str) -> Option<(&'static s
 pub(super) fn native_harness_commands(harness: &str) -> &'static [(&'static str, &'static str)] {
     match harness {
         "agy" => &[
-            ("goal", "Run until the specified goal is completely finished"),
+            (
+                "goal",
+                "Run until the specified goal is completely finished",
+            ),
             ("plan", "Step-by-step planning before execution"),
             ("grill-me", "Align on a plan through interactive Q&A"),
             ("teamwork", "Coordinate a team of autonomous agents"),
             ("learn", "Persist a lesson or behavior for future tasks"),
             ("boost", "Deep thinking and rigorous verification mode"),
-            ("schedule", "Run an instruction on a timer or recurring schedule"),
+            (
+                "schedule",
+                "Run an instruction on a timer or recurring schedule",
+            ),
             ("browser", "Web browsing and web app interaction"),
             ("compact", "Compact AGY native conversation context"),
         ],
@@ -508,10 +514,22 @@ pub(super) fn matching_slash_arguments(
             }
             let needle = rest_trimmed.to_ascii_lowercase();
             [
-                ("backends", "connect agent CLIs, 0600 API keys, or local Ollama"),
-                ("trust", "workspace trust, tool posture, 429 failover & live theme"),
-                ("tour", "60-second hands-on tryout of Ctrl+P, /resume, /undo & Ctrl+G"),
-                ("shell", "completions, tmux popup, Neovim plugin & portable dotfiles"),
+                (
+                    "backends",
+                    "connect agent CLIs, 0600 API keys, or local Ollama",
+                ),
+                (
+                    "trust",
+                    "workspace trust, tool posture, 429 failover & live theme",
+                ),
+                (
+                    "tour",
+                    "60-second hands-on tryout of Ctrl+P, /resume, /undo & Ctrl+G",
+                ),
+                (
+                    "shell",
+                    "completions, tmux popup, Neovim plugin & portable dotfiles",
+                ),
                 ("reset", "reset onboarding state and start at step 1"),
             ]
             .into_iter()
@@ -529,9 +547,18 @@ pub(super) fn matching_slash_arguments(
             }
             let needle = rest_trimmed.to_ascii_lowercase();
             [
-                ("status", "inspect gated or active repo-scoped files (read-only)"),
-                ("enable", "trust this workspace and hot-reload rules, MCP & hooks"),
-                ("revoke", "untrust this workspace and disable repo-scoped configs"),
+                (
+                    "status",
+                    "inspect gated or active repo-scoped files (read-only)",
+                ),
+                (
+                    "enable",
+                    "trust this workspace and hot-reload rules, MCP & hooks",
+                ),
+                (
+                    "revoke",
+                    "untrust this workspace and disable repo-scoped configs",
+                ),
                 ("list", "list all trusted workspaces on this machine"),
             ]
             .into_iter()
@@ -640,7 +667,14 @@ pub(super) fn matching_slash_arguments(
                 let needle = tail.trim().to_ascii_lowercase();
                 if matches!(
                     sub,
-                    "show" | "tools" | "probe" | "call" | "remove" | "import" | "enable" | "disable"
+                    "show"
+                        | "tools"
+                        | "probe"
+                        | "call"
+                        | "remove"
+                        | "import"
+                        | "enable"
+                        | "disable"
                 ) && !tail.trim().contains(' ')
                 {
                     return ctx
@@ -732,10 +766,22 @@ pub(super) fn matching_slash_arguments(
             [
                 ("status", "summary of SIM diagnoses, attempts, and SHA-256"),
                 ("list", "list or filter problem entries"),
-                ("show", "inspect one SIM problem entry (`P1`) and all attempts"),
-                ("record", "record `<root_cause> :: <modification> [:: <rationale>]`"),
-                ("prompt", "preview Appendix D.2 optimizer SIM prompt (`full` or `problem-only`)"),
-                ("clear", "clear active SIM with lossless `sha256:` backup receipt"),
+                (
+                    "show",
+                    "inspect one SIM problem entry (`P1`) and all attempts",
+                ),
+                (
+                    "record",
+                    "record `<root_cause> :: <modification> [:: <rationale>]`",
+                ),
+                (
+                    "prompt",
+                    "preview Appendix D.2 optimizer SIM prompt (`full` or `problem-only`)",
+                ),
+                (
+                    "clear",
+                    "clear active SIM with lossless `sha256:` backup receipt",
+                ),
             ]
             .into_iter()
             .filter(|(sub, _)| needle.is_empty() || sub.starts_with(&needle))

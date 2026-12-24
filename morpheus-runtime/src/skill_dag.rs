@@ -2642,7 +2642,9 @@ mod tests {
                 "LocalSkillRunner::exec_command leaked {k} value into child stdout"
             );
             assert!(
-                !res.stdout.lines().any(|line| line.starts_with(&format!("{k}="))),
+                !res.stdout
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{k}="))),
                 "LocalSkillRunner::exec_command must strip env var {k}"
             );
         }
@@ -2762,12 +2764,15 @@ mod tests {
         .unwrap();
         assert!(sbpl_cmd.sandboxed);
         assert_eq!(sbpl_cmd.args[0], "-p");
-        assert_eq!(&sbpl_cmd.args[2..], &["echo".to_string(), "hello".to_string()]);
+        assert_eq!(
+            &sbpl_cmd.args[2..],
+            &["echo".to_string(), "hello".to_string()]
+        );
 
         // 6. Live LocalSkillRunner rejects disallowed commands before spawning.
         let sentinel = dir.join("blocked_by_policy.txt");
-        let mut policy_runner = LocalSkillRunner::deterministic_only(&dir)
-            .with_sandbox_policy(policy);
+        let mut policy_runner =
+            LocalSkillRunner::deterministic_only(&dir).with_sandbox_policy(policy);
         assert!(policy_runner
             .exec_command(
                 "blocked",
@@ -2781,8 +2786,8 @@ mod tests {
         // 7. Live LocalSkillRunner in Strict mode fails closed if no OS backend exists.
         if !SandboxProbe::detect().is_supported() {
             let strict_sentinel = dir.join("blocked_by_strict.txt");
-            let mut strict_runner = LocalSkillRunner::deterministic_only(&dir)
-                .with_sandbox_mode(SandboxMode::Strict);
+            let mut strict_runner =
+                LocalSkillRunner::deterministic_only(&dir).with_sandbox_mode(SandboxMode::Strict);
             let err = strict_runner
                 .exec_command(
                     "strict_block",

@@ -1373,7 +1373,13 @@ mod tests {
             repair: true,
             repairs: None,
         });
-        let run = PlanRun::new(&dir, "main", &p, "parallel write", &DispatchConfig::default());
+        let run = PlanRun::new(
+            &dir,
+            "main",
+            &p,
+            "parallel write",
+            &DispatchConfig::default(),
+        );
         let journal = PlanJournal::create(&dir, run).unwrap();
 
         // Legacy omission: worktree_waves is skipped when empty.
@@ -1439,8 +1445,14 @@ mod tests {
     #[test]
     fn plan_run_roster_sandbox_mode_round_trips_and_defaults_legacy_json() {
         let dir = temp_dir("sandbox-roster");
-        let run = PlanRun::new(&dir, "main", &plan(), "sandbox test", &DispatchConfig::default())
-            .with_sandbox_mode(crate::SandboxMode::Strict);
+        let run = PlanRun::new(
+            &dir,
+            "main",
+            &plan(),
+            "sandbox test",
+            &DispatchConfig::default(),
+        )
+        .with_sandbox_mode(crate::SandboxMode::Strict);
         let journal = PlanJournal::create(&dir, run).unwrap();
         let reloaded = PlanJournal::read(&dir, &journal.run_id()).unwrap();
         assert_eq!(reloaded.roster.sandbox_mode, crate::SandboxMode::Strict);

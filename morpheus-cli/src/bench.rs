@@ -324,14 +324,13 @@ fn mcp_tools_cache_dir() -> Option<PathBuf> {
     if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(cache).join("morpheus").join("mcp-tools"));
     }
-    home_dir().map(|home| {
-        home.join(".cache")
-            .join("morpheus")
-            .join("mcp-tools")
-    })
+    home_dir().map(|home| home.join(".cache").join("morpheus").join("mcp-tools"))
 }
 
-fn read_cached_tools_readonly(cache_dir: Option<&Path>, server: &McpServer) -> Option<Vec<McpToolInfo>> {
+fn read_cached_tools_readonly(
+    cache_dir: Option<&Path>,
+    server: &McpServer,
+) -> Option<Vec<McpToolInfo>> {
     let dir = cache_dir?;
     let path = dir.join(format!("{}.json", server.fingerprint()));
     let text = std::fs::read_to_string(path).ok()?;
@@ -357,7 +356,10 @@ fn detect_ready_provider_keys() -> Vec<String> {
     ready
 }
 
-fn probe_harness_inventory(home: Option<&Path>, ready_keys: &[String]) -> Vec<HarnessInventoryItem> {
+fn probe_harness_inventory(
+    home: Option<&Path>,
+    ready_keys: &[String],
+) -> Vec<HarnessInventoryItem> {
     let codex_home = std::env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -381,13 +383,7 @@ fn probe_harness_inventory(home: Option<&Path>, ready_keys: &[String]) -> Vec<Ha
                 .ok()
                 .map(|p| p.display().to_string());
             let (auth_ready, auth_detail) = if !ready_keys.is_empty() {
-                (
-                    true,
-                    format!(
-                        "{} provider key(s)",
-                        ready_keys.len()
-                    ),
-                )
+                (true, format!("{} provider key(s)", ready_keys.len()))
             } else if ollama_installed {
                 (true, "built-in + local ollama".to_string())
             } else {
@@ -427,10 +423,9 @@ fn probe_harness_inventory(home: Option<&Path>, ready_keys: &[String]) -> Vec<Ha
                 "codex" => {
                     if env_non_empty("OPENAI_API_KEY") {
                         (true, "OPENAI_API_KEY".to_string())
-                    } else if codex_home
-                        .as_ref()
-                        .is_some_and(|d| d.join("auth.json").is_file() || d.join("config.toml").is_file())
-                    {
+                    } else if codex_home.as_ref().is_some_and(|d| {
+                        d.join("auth.json").is_file() || d.join("config.toml").is_file()
+                    }) {
                         (true, "auth/config".to_string())
                     } else {
                         (false, "login needed".to_string())
@@ -697,10 +692,7 @@ fn count_searchable_sessions_bounded(
 
         // 3. Antigravity (`agy`) sessions under `~/.gemini/antigravity-cli/brain/`.
         if !truncated && Instant::now() < deadline {
-            let brain = home
-                .join(".gemini")
-                .join("antigravity-cli")
-                .join("brain");
+            let brain = home.join(".gemini").join("antigravity-cli").join("brain");
             if let Ok(entries) = std::fs::read_dir(&brain) {
                 let mut agy_count = 0usize;
                 for entry in entries.flatten() {
@@ -919,7 +911,13 @@ fn render_absorb_receipt(theme: &Theme, report: &AbsorbReport) -> String {
             report.rules.workspace_gated_count
         ));
     } else if !report.rules.files.is_empty() {
-        let preview: Vec<&str> = report.rules.files.iter().take(4).map(String::as_str).collect();
+        let preview: Vec<&str> = report
+            .rules
+            .files
+            .iter()
+            .take(4)
+            .map(String::as_str)
+            .collect();
         let extra = report.rules.files.len().saturating_sub(preview.len());
         rules_val.push_str(&format!(" · {}", preview.join(", ")));
         if extra > 0 {
@@ -1000,7 +998,11 @@ fn render_absorb_receipt(theme: &Theme, report: &AbsorbReport) -> String {
             parts.push(format!(
                 "{} tool{}{suffix}",
                 format_usize(report.mcp.tools_cached),
-                if report.mcp.tools_cached == 1 { "" } else { "s" }
+                if report.mcp.tools_cached == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             ));
         } else if report.mcp.servers_uncached > 0 {
             parts.push(format!("{} uncached", report.mcp.servers_uncached));
@@ -1300,7 +1302,8 @@ fn detect_runtime_kind(path: &Path) -> Option<String> {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        if first_line.contains("node") || first_line.contains("bun") || first_line.contains("deno") {
+        if first_line.contains("node") || first_line.contains("bun") || first_line.contains("deno")
+        {
             return Some("js wrapper".to_string());
         }
         return Some("shell wrapper".to_string());
@@ -1535,7 +1538,11 @@ fn benchmark_mcp_schema_overhead(absorb: &AbsorbReport) -> McpSchemaBench {
                 absorb.uncached_mcp_servers.clone(),
             )
         } else {
-            ("reference_40_tool_fixture", reference_mcp_fixture(), Vec::new())
+            (
+                "reference_40_tool_fixture",
+                reference_mcp_fixture(),
+                Vec::new(),
+            )
         };
 
     // Exact eager payload: every tool serialized as an exposed `mcp__<server>__<tool>` definition.
@@ -1560,7 +1567,9 @@ fn benchmark_mcp_schema_overhead(absorb: &AbsorbReport) -> McpSchemaBench {
         inventory_lines.push(format!("- {name} (lazy)"));
     }
 
-    let eager_bytes = serde_json::to_vec(&eager_docs).map(|v| v.len()).unwrap_or(0);
+    let eager_bytes = serde_json::to_vec(&eager_docs)
+        .map(|v| v.len())
+        .unwrap_or(0);
 
     // Exact Morpheus lazy payload: `<mcp_servers>` prompt inventory + `mcp_search_tools` + `mcp_call`.
     let mut inventory = String::from(
@@ -1721,9 +1730,7 @@ fn benchmark_handoff_packet() -> Result<HandoffBench, CliError> {
     let intent = "Refactor the authentication middleware to enforce strict token expiry checks, \
                   preserve backwards compatibility for existing session cookies, and keep all \
                   workspace tests and clippy checks green without adding external dependencies.";
-    let handles: Vec<String> = (0..8)
-        .map(|i| format!("sha256:{i:064x}"))
-        .collect();
+    let handles: Vec<String> = (0..8).map(|i| format!("sha256:{i:064x}")).collect();
     let messages: Vec<HandoffMessage> = (0..6)
         .flat_map(|i| {
             [
@@ -1759,7 +1766,9 @@ fn benchmark_handoff_packet() -> Result<HandoffBench, CliError> {
             "codex",
         )
         .with_conversation(messages.clone());
-        packet.set_packet_receipt("sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
+        packet.set_packet_receipt(
+            "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        );
         let serialized = packet.to_json()?;
         let parsed = HandoffPacket::from_json(&serialized)?;
         parsed.verify()?;
@@ -1852,10 +1861,7 @@ fn render_bench_terminal(theme: &Theme, report: &BenchReport) -> String {
         }
     );
     let mcp_source_note = if report.mcp_schema.source == "local_mcp_cache" {
-        format!(
-            "{} local tools",
-            report.mcp_schema.tools_measured
-        )
+        format!("{} local tools", report.mcp_schema.tools_measured)
     } else {
         format!(
             "{}-tool ref fixture ({} local cached)",
@@ -1902,7 +1908,11 @@ fn render_bench_terminal(theme: &Theme, report: &BenchReport) -> String {
             Cell::toned(handoff_text, Tone::Verified),
         ],
     ];
-    out.push_str(&theme::render_table(theme, &["Metric", "Measured"], &core_rows));
+    out.push_str(&theme::render_table(
+        theme,
+        &["Metric", "Measured"],
+        &core_rows,
+    ));
     out.push_str("\n\n");
 
     // Section 2: Cold-start comparison against installed CLIs
@@ -1931,10 +1941,7 @@ fn render_bench_terminal(theme: &Theme, report: &BenchReport) -> String {
     if !missing.is_empty() {
         out.push_str(&format!(
             "\n\n{}",
-            theme.dim(format!(
-                "Skipped (not on PATH): {}",
-                missing.join(", ")
-            ))
+            theme.dim(format!("Skipped (not on PATH): {}", missing.join(", ")))
         ));
     }
     out.push_str(&format!(
@@ -2080,11 +2087,15 @@ fn render_bench_markdown(report: &BenchReport) -> String {
     out.push_str("| CLI | Median (ms) | p95 (ms) | Relative | Runtime / Size |\n");
     out.push_str("| --- | ---: | ---: | ---: | --- |\n");
 
-    let all_rows = std::iter::once(&report.morpheus)
-        .chain(report.comparisons.iter().filter(|r| r.installed));
+    let all_rows =
+        std::iter::once(&report.morpheus).chain(report.comparisons.iter().filter(|r| r.installed));
     for row in all_rows {
         let (med, p95, rel) = if row.timed_out {
-            ("timeout".to_string(), "timeout".to_string(), "stalled".to_string())
+            (
+                "timeout".to_string(),
+                "timeout".to_string(),
+                "stalled".to_string(),
+            )
         } else if let Some(t) = &row.timing {
             let rel_str = match row.relative_vs_morpheus {
                 Some(_) if row.builtin => "1.0x".to_string(),
@@ -2100,7 +2111,9 @@ fn render_bench_markdown(report: &BenchReport) -> String {
             ("failed".to_string(), "n/a".to_string(), "n/a".to_string())
         };
         let target = match (row.runtime_kind.as_deref(), row.binary_mib) {
-            (Some(kind), Some(mib)) if kind.starts_with("native") => format!("{kind}, {mib:.1} MiB"),
+            (Some(kind), Some(mib)) if kind.starts_with("native") => {
+                format!("{kind}, {mib:.1} MiB")
+            }
             (Some(kind), _) => kind.to_string(),
             (None, Some(mib)) => format!("{mib:.1} MiB"),
             _ => "n/a".to_string(),
@@ -2289,7 +2302,11 @@ mod tests {
         assert_eq!(mcp.tools_measured, 40);
         assert_eq!(mcp.mode, "lazy");
         assert!(mcp.eager_bytes > mcp.lazy_bytes * 5);
-        assert!(mcp.saved_pct > 80.0, "expected >80% saved, got {}", mcp.saved_pct);
+        assert!(
+            mcp.saved_pct > 80.0,
+            "expected >80% saved, got {}",
+            mcp.saved_pct
+        );
     }
 
     #[test]

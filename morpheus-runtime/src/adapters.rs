@@ -1358,7 +1358,19 @@ fn ensure_custom_harnesses_loaded() {
         .unwrap_or(false);
     if needs_init {
         let cwd = std::env::current_dir().ok();
-        let _ = reload_custom_harnesses(cwd.as_deref());
+        let manifests = discover_custom_harnesses(cwd.as_deref());
+        let mut by_name: BTreeMap<String, HarnessManifest> = builtin_harness_manifests()
+            .into_iter()
+            .map(|manifest| (manifest.name.trim().to_string(), manifest))
+            .collect();
+        for manifest in manifests {
+            by_name.insert(manifest.name.trim().to_string(), manifest);
+        }
+        if let Ok(mut store) = custom_harness_store().write() {
+            if !store.initialized {
+                store.load_into(by_name.into_values().collect());
+            }
+        }
     }
 }
 
@@ -3343,8 +3355,8 @@ impl<'a> NativeCli<'a> {
                     }
                     Ok(true) => {
                         let lossy = String::from_utf8_lossy(&raw_line);
-                        let line = truncate_str_to_bytes(&lossy, MAX_NATIVE_CLI_LINE_BYTES)
-                            .to_string();
+                        let line =
+                            truncate_str_to_bytes(&lossy, MAX_NATIVE_CLI_LINE_BYTES).to_string();
                         if tx.send(LineChunk::Line(line)).is_err() {
                             break;
                         }
@@ -3366,11 +3378,7 @@ impl<'a> NativeCli<'a> {
                 Ok(LineChunk::Line(line)) => {
                     if collected.len() < MAX_NATIVE_CLI_STDOUT_BYTES {
                         on_stdout_line(&line);
-                        append_bounded_stdout(
-                            &mut collected,
-                            &line,
-                            MAX_NATIVE_CLI_STDOUT_BYTES,
-                        );
+                        append_bounded_stdout(&mut collected, &line, MAX_NATIVE_CLI_STDOUT_BYTES);
                     }
                     if let Some(event) = terminal_stream_event(&line) {
                         terminal_event = Some(event);
@@ -4778,7 +4786,9 @@ program = "wire"
         .unwrap();
         let ro_args = args_of(&resumed_ro);
         assert!(
-            !ro_args.iter().any(|arg| arg == "--sandbox" || arg == "--ask-for-approval"),
+            !ro_args
+                .iter()
+                .any(|arg| arg == "--sandbox" || arg == "--ask-for-approval"),
             "codex exec resume must not pass rejected flags: {ro_args:?}"
         );
         assert!(
@@ -6236,8 +6246,14 @@ allow = ["--auto"]
         let first = materialize_image_attachments(&dir, &[png.clone(), jpg.clone()]).unwrap();
         assert_eq!(first.len(), 2);
         assert!(first[0].path.starts_with(dir.join("attachments")));
-        assert_eq!(first[0].path.extension().and_then(|e| e.to_str()), Some("png"));
-        assert_eq!(first[1].path.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert_eq!(
+            first[0].path.extension().and_then(|e| e.to_str()),
+            Some("png")
+        );
+        assert_eq!(
+            first[1].path.extension().and_then(|e| e.to_str()),
+            Some("jpg")
+        );
         assert_eq!(std::fs::read(&first[0].path).unwrap(), png_bytes);
         assert_eq!(std::fs::read(&first[1].path).unwrap(), jpeg_bytes);
 
@@ -6289,8 +6305,14 @@ allow = ["--auto"]
         .unwrap();
         assert!(codex.stdin_payload.is_none());
         let codex_args = args_of(&codex.command);
-        let p0 = codex.materialized_images[0].path.to_string_lossy().into_owned();
-        let p1 = codex.materialized_images[1].path.to_string_lossy().into_owned();
+        let p0 = codex.materialized_images[0]
+            .path
+            .to_string_lossy()
+            .into_owned();
+        let p1 = codex.materialized_images[1]
+            .path
+            .to_string_lossy()
+            .into_owned();
         assert!(
             codex_args.windows(2).any(|w| w == ["--image", p0.as_str()]),
             "codex must pass --image for first image: {codex_args:?}"
@@ -6304,7 +6326,10 @@ allow = ["--auto"]
             .iter()
             .position(|a| a == "inspect screenshots")
             .unwrap();
-        assert!(img_idx < prompt_idx, "codex --image must precede prompt: {codex_args:?}");
+        assert!(
+            img_idx < prompt_idx,
+            "codex --image must precede prompt: {codex_args:?}"
+        );
 
         // 1b) codex resume: `--image <path>` supported on `codex exec resume` too
         let codex_resumed = NativeCli::build_command_with_images(
@@ -6323,7 +6348,11 @@ allow = ["--auto"]
         )
         .unwrap();
         let cr_args = args_of(&codex_resumed.command);
-        assert!(cr_args.starts_with(&["exec".to_string(), "resume".to_string(), "--json".to_string()]));
+        assert!(cr_args.starts_with(&[
+            "exec".to_string(),
+            "resume".to_string(),
+            "--json".to_string()
+        ]));
         assert!(cr_args.windows(2).any(|w| w == ["--image", p0.as_str()]));
         assert_eq!(cr_args.last().map(String::as_str), Some("follow up"));
 
@@ -6367,13 +6396,22 @@ allow = ["--auto"]
         let pi_args = args_of(&pi.command);
         let at0 = format!("@{p0}");
         let at1 = format!("@{p1}");
-        let pos0 = pi_args.iter().position(|a| a == &at0).expect("pi @img0 missing");
-        let pos1 = pi_args.iter().position(|a| a == &at1).expect("pi @img1 missing");
+        let pos0 = pi_args
+            .iter()
+            .position(|a| a == &at0)
+            .expect("pi @img0 missing");
+        let pos1 = pi_args
+            .iter()
+            .position(|a| a == &at1)
+            .expect("pi @img1 missing");
         let prompt_pos = pi_args
             .iter()
             .position(|a| a == "what color is this?")
             .expect("pi prompt missing");
-        assert!(pos0 < pos1 && pos1 < prompt_pos, "pi @files must precede prompt: {pi_args:?}");
+        assert!(
+            pos0 < pos1 && pos1 < prompt_pos,
+            "pi @files must precede prompt: {pi_args:?}"
+        );
 
         // 4) claude: `--input-format stream-json` + `--add-dir <attachments>` + multimodal NDJSON stdin
         let claude = NativeCli::build_command_with_images(
@@ -6392,14 +6430,20 @@ allow = ["--auto"]
         )
         .unwrap();
         let cl_args = args_of(&claude.command);
-        assert!(cl_args.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+        assert!(cl_args
+            .windows(2)
+            .any(|w| w == ["--input-format", "stream-json"]));
         let attach_dir = state_dir.join("attachments").to_string_lossy().into_owned();
-        assert!(cl_args.windows(2).any(|w| w == ["--add-dir", attach_dir.as_str()]));
+        assert!(cl_args
+            .windows(2)
+            .any(|w| w == ["--add-dir", attach_dir.as_str()]));
         assert!(
             !cl_args.iter().any(|a| a == "describe diagram"),
             "claude stream-json mode must deliver prompt via stdin, not positional argv: {cl_args:?}"
         );
-        let stdin_bytes = claude.stdin_payload.expect("claude multimodal stdin payload");
+        let stdin_bytes = claude
+            .stdin_payload
+            .expect("claude multimodal stdin payload");
         let payload: Value = serde_json::from_slice(&stdin_bytes).unwrap();
         assert_eq!(payload["type"], "user");
         assert_eq!(payload["message"]["role"], "user");
@@ -6428,7 +6472,9 @@ allow = ["--auto"]
         )
         .unwrap();
         let rx_args = args_of(&reasonix.command);
-        assert!(rx_args.windows(2).any(|w| w == ["--add-dir", attach_dir.as_str()]));
+        assert!(rx_args
+            .windows(2)
+            .any(|w| w == ["--add-dir", attach_dir.as_str()]));
         assert!(rx_args.iter().any(|a| a.contains(&p0)));
 
         // Capability declarations stay truthful.
@@ -6527,24 +6573,32 @@ allow = ["--auto"]
             match name {
                 "codex" => {
                     assert!(argv.contains(&"--image"), "codex argv: {argv:?}");
-                    assert!(argv.iter().any(|a| a.ends_with(".png")), "codex argv: {argv:?}");
+                    assert!(
+                        argv.iter().any(|a| a.ends_with(".png")),
+                        "codex argv: {argv:?}"
+                    );
                     assert!(argv.contains(&"analyze image"), "codex argv: {argv:?}");
                 }
                 "opencode" => {
                     assert!(argv.contains(&"--file"), "opencode argv: {argv:?}");
-                    assert!(argv.iter().any(|a| a.ends_with(".png")), "opencode argv: {argv:?}");
+                    assert!(
+                        argv.iter().any(|a| a.ends_with(".png")),
+                        "opencode argv: {argv:?}"
+                    );
                     assert!(argv.contains(&"analyze image"), "opencode argv: {argv:?}");
                 }
                 "pi" => {
                     assert!(
-                        argv.iter().any(|a| a.starts_with('@') && a.ends_with(".png")),
+                        argv.iter()
+                            .any(|a| a.starts_with('@') && a.ends_with(".png")),
                         "pi argv: {argv:?}"
                     );
                     assert!(argv.contains(&"analyze image"), "pi argv: {argv:?}");
                 }
                 "claude" => {
                     assert!(
-                        argv.windows(2).any(|w| w == ["--input-format", "stream-json"]),
+                        argv.windows(2)
+                            .any(|w| w == ["--input-format", "stream-json"]),
                         "claude argv: {argv:?}"
                     );
                     assert!(argv.contains(&"--add-dir"), "claude argv: {argv:?}");
@@ -6682,7 +6736,10 @@ allow = ["--auto"]
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(dead, "NativeCli background child (pid {bg_pid}) leaked as orphan");
+        assert!(
+            dead,
+            "NativeCli background child (pid {bg_pid}) leaked as orphan"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

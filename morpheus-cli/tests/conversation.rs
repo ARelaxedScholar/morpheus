@@ -323,9 +323,7 @@ fn live_builtin_session_carries_turn_one_into_turn_two_without_restart() {
                     .map(|c| c.to_string())
                     .is_some_and(|s| s.contains(TURN_ONE_USER))
         })
-        .unwrap_or_else(|| {
-            panic!("Turn 2 request missing Turn 1 user message: {turn_two_req:#}")
-        });
+        .unwrap_or_else(|| panic!("Turn 2 request missing Turn 1 user message: {turn_two_req:#}"));
     let turn1_assistant_idx = messages
         .iter()
         .position(|m| {
@@ -345,9 +343,7 @@ fn live_builtin_session_carries_turn_one_into_turn_two_without_restart() {
                     .map(|c| c.to_string())
                     .is_some_and(|s| s.contains(TURN_TWO_USER))
         })
-        .unwrap_or_else(|| {
-            panic!("Turn 2 request missing Turn 2 user message: {turn_two_req:#}")
-        });
+        .unwrap_or_else(|| panic!("Turn 2 request missing Turn 2 user message: {turn_two_req:#}"));
 
     assert!(
         turn1_user_idx < turn1_assistant_idx && turn1_assistant_idx < turn2_user_idx,

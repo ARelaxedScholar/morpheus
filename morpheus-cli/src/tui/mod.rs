@@ -80,15 +80,18 @@ use morpheus_runtime::builtin_loop::{
     preview_builtin_turn, run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
     SteerMailbox,
 };
+use morpheus_runtime::compaction::{
+    compact_blackhole, compact_with_provider, CompactionInput, CompactionOutput,
+};
 use morpheus_runtime::diagnostics::{
     self as diagnostics, DiagnosticContext, DiagnosticEventKind, IssueKind, MAX_ISSUE_BODY_BYTES,
-};
-use morpheus_runtime::issues::{
-    self as issues, AuthStatus, CreatedComment, CreatedIssue, IssueError, IssueTarget, RemoteIssue,
 };
 use morpheus_runtime::failover::{
     detect_failover_trigger, extract_http_status, suggest_failover, FailoverCandidate,
     FailoverPlan, FailoverReason,
+};
+use morpheus_runtime::issues::{
+    self as issues, AuthStatus, CreatedComment, CreatedIssue, IssueError, IssueTarget, RemoteIssue,
 };
 use morpheus_runtime::keybindings::{
     self as keys, Context as KeyContext, KeyEvent as BindingKey, Keymap,
@@ -103,9 +106,6 @@ use morpheus_runtime::plan::{
 use morpheus_runtime::profiles::{
     detect_default_builtin_provider, detect_default_harness_and_provider, workspace_mask,
     RoleProfile,
-};
-use morpheus_runtime::compaction::{
-    compact_blackhole, compact_with_provider, CompactionInput, CompactionOutput,
 };
 use morpheus_runtime::providers::{
     provider_for, ContentBlock, Message, MessageRole, Provider, ProviderConfig,
@@ -1702,9 +1702,8 @@ struct SyncTermios(std::cell::UnsafeCell<std::mem::MaybeUninit<libc::termios>>);
 // happen only after observing `ORIG_TERMIOS_VALID == true` with `Acquire`.
 unsafe impl Sync for SyncTermios {}
 #[cfg(unix)]
-static ORIG_TERMIOS: SyncTermios = SyncTermios(std::cell::UnsafeCell::new(
-    std::mem::MaybeUninit::uninit(),
-));
+static ORIG_TERMIOS: SyncTermios =
+    SyncTermios(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
 #[cfg(unix)]
 static ORIG_TERMIOS_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 #[cfg(unix)]
@@ -2232,13 +2231,12 @@ impl ModelCatalog {
             }
         }
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let ws = if harness == "morpheus"
-            && !morpheus_runtime::is_workspace_trusted(&self.workspace)
-        {
-            None
-        } else {
-            Some(self.workspace.as_path())
-        };
+        let ws =
+            if harness == "morpheus" && !morpheus_runtime::is_workspace_trusted(&self.workspace) {
+                None
+            } else {
+                Some(self.workspace.as_path())
+            };
         discover_models_with(harness, ws, home.as_deref(), false)
             .into_iter()
             .map(|m| m.id)
@@ -2477,9 +2475,7 @@ impl HarnessTaxTelemetry {
         let eff_in = u.tokens.effective_input_with(mode);
         let cached = u.tokens.cached_input_tokens;
         let cache_creation = u.tokens.cache_creation_input_tokens;
-        let uncached = eff_in
-            .saturating_sub(cached)
-            .saturating_sub(cache_creation);
+        let uncached = eff_in.saturating_sub(cached).saturating_sub(cache_creation);
         self.last_turn_cached_input_tokens = cached;
         self.last_turn_uncached_input_tokens = uncached;
         self.last_turn_cache_creation_tokens = cache_creation;
@@ -4923,6 +4919,10 @@ struct TuiState {
     workspace_trusted: bool,
     trust_surface: crate::onboard::WorkspaceTrustSurface,
     queued_prompts: VecDeque<QueuedPrompt>,
+    /// Deferred `/compact` invocation submitted while a turn or ACP resume was
+    /// still in flight; runs as soon as the turn commits its final entry and
+    /// before any `queued_prompts` are dispatched.
+    pending_compact: Option<String>,
     live_tools: Vec<ToolPill>,
     live_text: String,
     live_text_version: u64,
@@ -5486,6 +5486,7 @@ impl TuiState {
             workspace_trusted,
             trust_surface,
             queued_prompts: VecDeque::new(),
+            pending_compact: None,
             live_tools: Vec::new(),
             live_text: String::new(),
             live_text_version: 0,
@@ -6253,6 +6254,7 @@ impl TuiState {
         self.scroll = 0;
         self.last_max_scroll = 0;
         self.auto_scroll = true;
+        self.pending_compact = None;
     }
 
     /// Clear every pending resume/swap artifact and session-scoped usage
@@ -6273,6 +6275,7 @@ impl TuiState {
         self.last_prompt = None;
         self.last_prompt_images.clear();
         self.queued_prompts.clear();
+        self.pending_compact = None;
     }
 
     fn clear_undelivered_handoff(&mut self) -> bool {
@@ -7507,8 +7510,8 @@ impl TuiState {
             self.failover_tried.push(failed_harness.to_string());
         }
         self.failover_banner = None;
-        let target_provider = (!target.provider.trim().is_empty())
-            .then(|| target.provider.trim().to_string());
+        let target_provider =
+            (!target.provider.trim().is_empty()).then(|| target.provider.trim().to_string());
         let target_model = target.model.trim();
         let (catalog_all, _) = self.model_catalog.snapshot();
         let matched_catalog = if !target_model.is_empty() {
@@ -9278,8 +9281,7 @@ impl TuiState {
                                     format!("turn {turn} · applying steer")
                                 });
                             }
-                            BuiltinEvent::AssistantText { .. }
-                            | BuiltinEvent::Refused { .. } => {}
+                            BuiltinEvent::AssistantText { .. } | BuiltinEvent::Refused { .. } => {}
                             BuiltinEvent::Compacted(decision) => {
                                 if decision.kind
                                     == morpheus_runtime::CompactionKind::ContextWindowAutoCompaction
@@ -9529,16 +9531,7 @@ impl TuiState {
                     SystemTone::Warning,
                 );
                 self.requeue_steers();
-                if let Some(next_prompt) = self.queued_prompts.pop_front() {
-                    self.role_toast = None;
-                    self.toast_seen = None;
-                    self.failover_used_for_turn = false;
-                    self.dispatch_prompt_with_images(
-                        next_prompt.display,
-                        next_prompt.text,
-                        next_prompt.images,
-                    );
-                }
+                self.drain_post_turn_queue();
             } else {
                 let incremental = self.decisions.active;
                 let prompt =
@@ -9597,16 +9590,7 @@ impl TuiState {
             // queued behind it must still get a chance to run.
             self.requeue_steers();
             if self.worker_rx.is_none() {
-                if let Some(next_prompt) = self.queued_prompts.pop_front() {
-                    self.role_toast = None;
-                    self.toast_seen = None;
-                    self.failover_used_for_turn = false;
-                    self.dispatch_prompt_with_images(
-                        next_prompt.display,
-                        next_prompt.text,
-                        next_prompt.images,
-                    );
-                }
+                self.drain_post_turn_queue();
             }
             changed = true;
         }
@@ -9949,24 +9933,7 @@ impl TuiState {
                 && self.pending_plan.is_none()
                 && self.failover_banner.is_none()
             {
-                if let Some(next_prompt) = self.queued_prompts.pop_front() {
-                    self.role_toast = None;
-                    self.toast_seen = None;
-                    self.failover_used_for_turn = false;
-                    self.failover_tried.clear();
-                    self.dispatch_prompt_with_images(
-                        next_prompt.display,
-                        next_prompt.text,
-                        next_prompt.images,
-                    );
-                } else if self
-                    .role_toast
-                    .as_deref()
-                    .is_some_and(|t| t.contains("force-sen") || t.starts_with("queued ("))
-                {
-                    self.role_toast = None;
-                    self.toast_seen = None;
-                }
+                self.drain_post_turn_queue();
             }
         } else if disconnected {
             diagnostics::record_error(
@@ -9992,6 +9959,109 @@ impl TuiState {
             self.push_system("cancelled", "worker stopped", SystemTone::Warning);
         }
         changed
+    }
+
+    fn drain_post_turn_queue(&mut self) {
+        if !self.is_busy() && self.acp_resume.is_none() {
+            if let Some(raw_arg) = self.pending_compact.take() {
+                self.role_toast = None;
+                self.toast_seen = None;
+                self.execute_compact(&raw_arg);
+            }
+        }
+        if !self.is_busy() && self.acp_resume.is_none() {
+            if let Some(next_prompt) = self.queued_prompts.pop_front() {
+                self.role_toast = None;
+                self.toast_seen = None;
+                self.failover_used_for_turn = false;
+                self.failover_tried.clear();
+                self.dispatch_prompt_with_images(
+                    next_prompt.display,
+                    next_prompt.text,
+                    next_prompt.images,
+                );
+            } else if self
+                .role_toast
+                .as_deref()
+                .is_some_and(|t| t.contains("force-sen") || t.starts_with("queued ("))
+            {
+                self.role_toast = None;
+                self.toast_seen = None;
+            }
+        }
+    }
+
+    fn execute_compact(&mut self, raw_arg: &str) {
+        let args = parse_compact_args(raw_arg);
+        let engine = self.open_engine().ok();
+        let (verified_marks, active_handles) =
+            collect_compaction_artifacts(engine.as_ref(), &self.entries);
+        // Deterministic zero-LLM `pi-blackhole` compaction is the default.
+        // Only invoke an LLM provider when the operator explicitly opts in via `--llm`.
+        let provider_pair = if args.use_llm {
+            engine
+                .as_ref()
+                .and_then(|e| self.resolve_compaction_provider(e))
+        } else {
+            None
+        };
+        let active_start = self.builtin_history_start.min(self.entries.len());
+        let prior_context = self
+            .resumed_context
+            .as_deref()
+            .or(self.builtin_delivered_context.as_deref());
+        let Some(res) = build_compacted_context_with_prior_and_provider(
+            &self.entries[active_start..],
+            prior_context,
+            &self.harness,
+            &args.focus,
+            &verified_marks,
+            &active_handles,
+            provider_pair
+                .as_ref()
+                .map(|(p, model)| (p.as_ref(), model.as_str())),
+        ) else {
+            self.push_system(
+                "compact",
+                "no conversation turns to compact yet",
+                SystemTone::Warning,
+            );
+            return;
+        };
+        let stats_line = format_compaction_stats_line(&res);
+        self.resumed_context = Some(res.compacted);
+        self.builtin_delivered_context = None;
+        self.pending_builtin_context = None;
+        self.reset_cli_session();
+        self.reset_warm_acp();
+        self.prewarm_acp();
+        let next_hint = if args.continue_prompt.is_some() {
+            "Continuing immediately with your next instruction on the compacted checkpoint."
+        } else {
+            "Your next message will carry the compacted checkpoint forward."
+        };
+        self.push_system(
+            "context compacted",
+            format!("{stats_line}\n{next_hint}"),
+            SystemTone::Success,
+        );
+        // Advance the built-in wire history boundary past every turn
+        // already folded into the compacted checkpoint so Turn 1 sends
+        // only the compacted checkpoint + new prompt (never doubling
+        // pre-compact entries) and Turn 2+ retains the compacted context.
+        self.builtin_history_start = self.entries.len();
+        if let Some(next_instruction) = args.continue_prompt {
+            if self.is_busy() {
+                self.queued_prompts.push_back(QueuedPrompt {
+                    display: next_instruction.clone(),
+                    text: next_instruction,
+                    images: Vec::new(),
+                });
+            } else {
+                self.failover_used_for_turn = false;
+                self.dispatch_prompt(next_instruction);
+            }
+        }
     }
 
     fn submit(&mut self) {
@@ -10255,6 +10325,7 @@ impl TuiState {
     fn finish_rewind(&mut self, index: usize) {
         self.entries.truncate(index);
         self.queued_prompts.clear();
+        self.pending_compact = None;
         self.pending_handoff = None;
         self.rebuild_rendered_entries();
         self.reset_cli_session();
@@ -11716,10 +11787,8 @@ impl TuiState {
                             self.cached_skills =
                                 morpheus_runtime::SkillRegistry::discover_for(Some(&self.dir));
                         }
-                        self.role_toast = Some(format!(
-                            "reloaded {} skill(s)",
-                            self.cached_skills.len()
-                        ));
+                        self.role_toast =
+                            Some(format!("reloaded {} skill(s)", self.cached_skills.len()));
                         return;
                     }
                     Some("pin") => {
@@ -11781,8 +11850,7 @@ impl TuiState {
                             return;
                         }
                         let before = self.pinned_skills.len();
-                        self.pinned_skills
-                            .retain(|p| !p.eq_ignore_ascii_case(name));
+                        self.pinned_skills.retain(|p| !p.eq_ignore_ascii_case(name));
                         if self.pinned_skills.len() < before {
                             self.refresh_harness_tax();
                             self.role_toast = Some(format!(
@@ -11995,10 +12063,8 @@ impl TuiState {
                 } else {
                     let obj = trimmed.to_string();
                     self.goal_mode = Some(obj.clone());
-                    self.role_toast = Some(format!(
-                        "goal active: {}",
-                        truncate_single_line(&obj, 48)
-                    ));
+                    self.role_toast =
+                        Some(format!("goal active: {}", truncate_single_line(&obj, 48)));
                     self.push_system(
                         "goal mode active",
                         format!(
@@ -12293,76 +12359,13 @@ impl TuiState {
             }
             "compact" => {
                 let raw_arg = rest.join(" ");
-                let args = parse_compact_args(&raw_arg);
-                let engine = self.open_engine().ok();
-                let (verified_marks, active_handles) =
-                    collect_compaction_artifacts(engine.as_ref(), &self.entries);
-                // Deterministic zero-LLM `pi-blackhole` compaction is the default.
-                // Only invoke an LLM provider when the operator explicitly opts in via `--llm`.
-                let provider_pair = if args.use_llm {
-                    engine
-                        .as_ref()
-                        .and_then(|e| self.resolve_compaction_provider(e))
-                } else {
-                    None
-                };
-                let active_start = self.builtin_history_start.min(self.entries.len());
-                let prior_context = self
-                    .resumed_context
-                    .as_deref()
-                    .or(self.builtin_delivered_context.as_deref());
-                let Some(res) = build_compacted_context_with_prior_and_provider(
-                    &self.entries[active_start..],
-                    prior_context,
-                    &self.harness,
-                    &args.focus,
-                    &verified_marks,
-                    &active_handles,
-                    provider_pair
-                        .as_ref()
-                        .map(|(p, model)| (p.as_ref(), model.as_str())),
-                ) else {
-                    self.push_system(
-                        "compact",
-                        "no conversation turns to compact yet",
-                        SystemTone::Warning,
-                    );
+                if self.is_busy() || self.acp_resume.is_some() {
+                    self.pending_compact = Some(raw_arg);
+                    self.role_toast =
+                        Some("compact queued · will run when active turn finishes".into());
                     return;
-                };
-                let stats_line = format_compaction_stats_line(&res);
-                self.resumed_context = Some(res.compacted);
-                self.builtin_delivered_context = None;
-                self.pending_builtin_context = None;
-                self.reset_cli_session();
-                self.reset_warm_acp();
-                self.prewarm_acp();
-                let next_hint = if args.continue_prompt.is_some() {
-                    "Continuing immediately with your next instruction on the compacted checkpoint."
-                } else {
-                    "Your next message will carry the compacted checkpoint forward."
-                };
-                self.push_system(
-                    "context compacted",
-                    format!("{stats_line}\n{next_hint}"),
-                    SystemTone::Success,
-                );
-                // Advance the built-in wire history boundary past every turn
-                // already folded into the compacted checkpoint so Turn 1 sends
-                // only the compacted checkpoint + new prompt (never doubling
-                // pre-compact entries) and Turn 2+ retains the compacted context.
-                self.builtin_history_start = self.entries.len();
-                if let Some(next_instruction) = args.continue_prompt {
-                    if self.is_busy() {
-                        self.queued_prompts.push_back(QueuedPrompt {
-                            display: next_instruction.clone(),
-                            text: next_instruction,
-                            images: Vec::new(),
-                        });
-                    } else {
-                        self.failover_used_for_turn = false;
-                        self.dispatch_prompt(next_instruction);
-                    }
                 }
+                self.execute_compact(&raw_arg);
             }
             "reload" => {
                 let custom_count = reload_custom_harnesses(Some(&self.dir));
@@ -13301,29 +13304,27 @@ impl TuiState {
                     self.push_system("cards", body, SystemTone::Accent);
                 }
             }
-            "sim" => {
-                match self.open_engine() {
-                    Ok(engine) => {
-                        let (title, body, is_error) = crate::sim_cmd::tui_sim_dispatch(
-                            &engine,
-                            &self.harness,
-                            &self.model,
-                            &rest,
-                        );
-                        let tone = if is_error {
-                            SystemTone::Error
-                        } else if title.contains("recorded") || title.contains("cleared") {
-                            SystemTone::Success
-                        } else {
-                            SystemTone::Accent
-                        };
-                        self.push_system(title, body, tone);
-                    }
-                    Err(error) => {
-                        self.push_system("sim error", error.to_string(), SystemTone::Error);
-                    }
+            "sim" => match self.open_engine() {
+                Ok(engine) => {
+                    let (title, body, is_error) = crate::sim_cmd::tui_sim_dispatch(
+                        &engine,
+                        &self.harness,
+                        &self.model,
+                        &rest,
+                    );
+                    let tone = if is_error {
+                        SystemTone::Error
+                    } else if title.contains("recorded") || title.contains("cleared") {
+                        SystemTone::Success
+                    } else {
+                        SystemTone::Accent
+                    };
+                    self.push_system(title, body, tone);
                 }
-            }
+                Err(error) => {
+                    self.push_system("sim error", error.to_string(), SystemTone::Error);
+                }
+            },
             "evolve" => {
                 let status_suffix = match self.open_engine() {
                     Ok(engine) => {
@@ -13731,12 +13732,7 @@ impl TuiState {
             } else {
                 self.model.clone()
             };
-            (
-                prov,
-                model,
-                self.base_url.clone(),
-                self.api_key_env.clone(),
-            )
+            (prov, model, self.base_url.clone(), self.api_key_env.clone())
         } else if let Some(prov) = self.provider.as_deref() {
             (
                 prov.to_string(),
@@ -13761,8 +13757,8 @@ impl TuiState {
             )
         };
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let trusted_workspace =
-            morpheus_runtime::is_workspace_trusted(engine.workspace()).then_some(engine.workspace());
+        let trusted_workspace = morpheus_runtime::is_workspace_trusted(engine.workspace())
+            .then_some(engine.workspace());
         let cfg = resolve_worker_provider_config(
             profile,
             &provider_name,
@@ -13773,8 +13769,7 @@ impl TuiState {
             home.as_deref(),
         )
         .ok()?;
-        if !cfg.key_optional
-            && !std::env::var(&cfg.api_key_env).is_ok_and(|v| !v.trim().is_empty())
+        if !cfg.key_optional && !std::env::var(&cfg.api_key_env).is_ok_and(|v| !v.trim().is_empty())
         {
             return None;
         }
@@ -13822,13 +13817,8 @@ impl TuiState {
         self.spawn_task("skills", title, move || {
             let mut runner = morpheus_runtime::LocalSkillRunner::deterministic_only(&dir)
                 .with_sandbox_mode(sandbox_mode);
-            let outcome = morpheus_runtime::execute_compiled_skill(
-                &dag,
-                &dag_hash,
-                &inputs,
-                &mut runner,
-                0,
-            );
+            let outcome =
+                morpheus_runtime::execute_compiled_skill(&dag, &dag_hash, &inputs, &mut runner, 0);
             let mut lines = vec![format!(
                 "skill {} · {} · exec:{} verify:{} llm:{} omitted_llm:{} · {}ms",
                 outcome.skill_name,
@@ -15425,14 +15415,7 @@ impl TuiState {
             "nothing was dispatched · ask for another plan or edit the request",
             SystemTone::Warning,
         );
-        if let Some(next_prompt) = self.queued_prompts.pop_front() {
-            self.failover_used_for_turn = false;
-            self.dispatch_prompt_with_images(
-                next_prompt.display,
-                next_prompt.text,
-                next_prompt.images,
-            );
-        }
+        self.drain_post_turn_queue();
     }
 
     /// Open the proposed plan's strict JSON in `$EDITOR`.
@@ -16122,7 +16105,8 @@ impl TuiState {
             } else {
                 prompt.to_string()
             };
-            let expanded = (!prompt.trim().is_empty() && prompt != display).then(|| prompt.to_string());
+            let expanded =
+                (!prompt.trim().is_empty() && prompt != display).then(|| prompt.to_string());
             self.record_visual_transcript(
                 PreviewRole::User,
                 None,
@@ -16425,7 +16409,9 @@ fn resolve_worker_provider_config(
     } else {
         None
     };
-    let same_provider = provider.trim().eq_ignore_ascii_case(profile.provider.trim());
+    let same_provider = provider
+        .trim()
+        .eq_ignore_ascii_case(profile.provider.trim());
     let same_model = model.trim() == profile.model.trim();
     let profile_matches_target = same_provider && same_model;
 
@@ -16631,8 +16617,8 @@ fn execute_worker(
         }
 
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let trusted_workspace =
-            morpheus_runtime::is_workspace_trusted(engine.workspace()).then_some(engine.workspace());
+        let trusted_workspace = morpheus_runtime::is_workspace_trusted(engine.workspace())
+            .then_some(engine.workspace());
         let cfg = match resolve_worker_provider_config(
             &profile,
             &ctx.provider,
@@ -16659,7 +16645,9 @@ fn execute_worker(
         let req = BuiltinLoopRequest::new(&profile, ctx.clone(), grant, prompt)
             .with_history(builtin_history)
             .with_active_skills(active_skills)
-            .with_context_window(morpheus_runtime::compaction::infer_context_window(&ctx.model))
+            .with_context_window(morpheus_runtime::compaction::infer_context_window(
+                &ctx.model,
+            ))
             .with_images(image_parts)
             .with_sandbox_mode(sandbox_mode)
             .with_goal_mode(goal_mode)
@@ -17667,8 +17655,7 @@ pub fn run_with_onboard(
                 .then_some(state.session_index.sessions.len());
             if state.absorption_receipt.sessions_count != new_count {
                 state.absorption_receipt.sessions_count = new_count;
-                state.absorption_receipt_version =
-                    state.absorption_receipt_version.wrapping_add(1);
+                state.absorption_receipt_version = state.absorption_receipt_version.wrapping_add(1);
                 state.welcome_rows_cache = None;
                 if state.entries.is_empty() {
                     dirty = true;
@@ -18535,11 +18522,7 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) -> bool {
     }
 
     if let Some(modal) = state.skills_modal.as_mut() {
-        let code = if delta_up {
-            KeyCode::Up
-        } else {
-            KeyCode::Down
-        };
+        let code = if delta_up { KeyCode::Up } else { KeyCode::Down };
         let _ = modal.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
         return true;
     }
@@ -19214,6 +19197,7 @@ fn handle_agents_key(state: &mut TuiState, key: KeyEvent) {
             KeyCode::Char('c') => {
                 if state.is_busy() {
                     state.queued_prompts.clear();
+                    state.pending_compact = None;
                     state.cancel_active_turn(true, "cancelled");
                     state.push_system("cancelled", "cancelled active request", SystemTone::Warning);
                 } else {
@@ -19490,6 +19474,7 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
             KeyCode::Char('c') | KeyCode::Char('d') => {
                 if state.is_busy() && key.code == KeyCode::Char('c') {
                     state.queued_prompts.clear();
+                    state.pending_compact = None;
                     state.cancel_active_turn(true, "cancelled");
                     state.push_system("cancelled", "cancelled active request", SystemTone::Warning);
                 } else if key.code == KeyCode::Char('c')
@@ -19509,8 +19494,9 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
                 return;
             }
             KeyCode::Char('x') => {
-                if !state.queued_prompts.is_empty() {
-                    let n = state.queued_prompts.len();
+                let had_compact = state.pending_compact.take().is_some();
+                if !state.queued_prompts.is_empty() || had_compact {
+                    let n = state.queued_prompts.len() + usize::from(had_compact);
                     state.queued_prompts.clear();
                     state.role_toast = Some(format!(
                         "dropped {n} queued {}",
@@ -19654,6 +19640,7 @@ fn handle_key(state: &mut TuiState, key: KeyEvent) {
         KeyCode::Esc => {
             if state.is_busy() {
                 state.queued_prompts.clear();
+                state.pending_compact = None;
                 state.cancel_active_turn(true, "cancelled");
                 state.push_system("cancelled", "cancelled active request", SystemTone::Warning);
             } else if state.role_toast.is_some() {
@@ -20689,12 +20676,13 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut TuiState, p: &TuiPale
         // suffixes stay anchored and the pill is elided if space is tight.
         let extra = str_display_width(&tax_pill) + 1 + if right_items.is_empty() { 0 } else { 2 };
         if left_len + base_right_len + extra < area.width as usize {
-            let tax_color =
-                if state.harness_tax.mcp_lazy_active && state.harness_tax.mcp_lazy_saved_tokens_est > 0 {
-                    p.success
-                } else {
-                    p.text_dim
-                };
+            let tax_color = if state.harness_tax.mcp_lazy_active
+                && state.harness_tax.mcp_lazy_saved_tokens_est > 0
+            {
+                p.success
+            } else {
+                p.text_dim
+            };
             right_items.insert(0, (tax_pill, Style::default().fg(tax_color).bg(p.surface)));
         }
     }
@@ -21646,7 +21634,7 @@ fn format_compact_bytes(bytes: u64) -> String {
     }
 }
 
-fn format_compact_chars(chars: usize) -> String {
+pub(super) fn format_compact_chars(chars: usize) -> String {
     if chars >= 1000 {
         format!("{:.1}k chars", chars as f64 / 1000.0)
     } else {
@@ -22293,7 +22281,7 @@ fn reap_stale_running_tools(tools: &mut [ToolPill]) {
 /// Word-wrap streaming thought text to `width` and return the newest `max_lines`
 /// non-empty lines so the live tail is always visible instead of freezing on
 /// the first 80 characters of a long paragraph.
-fn wrap_thought_tail(raw: &str, width: usize, max_lines: usize) -> Vec<String> {
+pub(super) fn wrap_thought_tail(raw: &str, width: usize, max_lines: usize) -> Vec<String> {
     if width == 0 || max_lines == 0 {
         return Vec::new();
     }
@@ -25243,8 +25231,7 @@ fn parse_compact_args(raw_arg: &str) -> CompactCommandArgs {
                 .filter(|t| *t != "--llm")
                 .collect::<Vec<_>>()
                 .join(" ");
-            let (focus, continue_prompt) =
-                parse_compact_command(&format!("{kept} -- {after_sep}"));
+            let (focus, continue_prompt) = parse_compact_command(&format!("{kept} -- {after_sep}"));
             return CompactCommandArgs {
                 focus,
                 continue_prompt,
@@ -25319,7 +25306,10 @@ fn format_compaction_stats_line(res: &CompactedContextResult) -> String {
             } else {
                 "reads"
             };
-            details.push(format!("{} stale {noun} collapsed", res.output.deduped_reads));
+            details.push(format!(
+                "{} stale {noun} collapsed",
+                res.output.deduped_reads
+            ));
         } else if res.output.collapsed_blocks > 0 {
             let noun = if res.output.collapsed_blocks == 1 {
                 "block"
@@ -25521,8 +25511,8 @@ fn collect_compaction_artifacts(
                 .then_some(row.mark)
                 .flatten()
             {
-                let hash = normalize_sha256_handle(&mark.artifact_sha256)
-                    .unwrap_or(mark.artifact_sha256);
+                let hash =
+                    normalize_sha256_handle(&mark.artifact_sha256).unwrap_or(mark.artifact_sha256);
                 let line = format!(
                     "{} [{}] verifier={} artifact={} {}",
                     mark.task_id, mark.mark_state, mark.verifier, mark.artifact_ref, hash
@@ -25600,11 +25590,7 @@ fn build_compacted_context_with_prior_and_provider(
         Some((prov, model)) => compact_with_provider(prov, model, &input),
         None => compact_blackhole(&input),
     };
-    let mode = if output.used_llm {
-        "llm"
-    } else {
-        "blackhole"
-    };
+    let mode = if output.used_llm { "llm" } else { "blackhole" };
     let compacted = format!(
         "[MORPHEUS COMPACTED CONTEXT · {harness} · {turns} turns · {mode}]\n{}\n---\n",
         output.summary
@@ -26616,7 +26602,11 @@ impl TuiState {
             .onboard_modal
             .as_ref()
             .and_then(|m| m.local_probes.iter().find(|p| p.reachable));
-        let ollama_on_path = self.absorption_receipt.harnesses.iter().any(|h| h == "ollama");
+        let ollama_on_path = self
+            .absorption_receipt
+            .harnesses
+            .iter()
+            .any(|h| h == "ollama");
         let (local_state, local_detail) = if let Some(live) = probed_live {
             (
                 OnboardHarnessState::Ready,
@@ -26728,7 +26718,11 @@ impl TuiState {
         let note = if trust {
             let cfg_path =
                 morpheus_runtime::trust_workspace(&self.dir).map_err(|e| e.to_string())?;
-            format!("trusted {} (saved {})", self.dir.display(), cfg_path.display())
+            format!(
+                "trusted {} (saved {})",
+                self.dir.display(),
+                cfg_path.display()
+            )
         } else {
             let changed =
                 morpheus_runtime::untrust_workspace(&self.dir).map_err(|e| e.to_string())?;
@@ -26820,9 +26814,7 @@ impl TuiState {
                 "{note}\nnote: MORPHEUS_TRUST_WORKSPACE=1 is set in the environment, so repo-scoped configs remain active for this process."
             )
         } else {
-            format!(
-                "{note}\nrepo-scoped plugins, harnesses, hooks, MCP, and rules are now gated."
-            )
+            format!("{note}\nrepo-scoped plugins, harnesses, hooks, MCP, and rules are now gated.")
         };
         Ok(detail)
     }
@@ -26872,36 +26864,32 @@ impl TuiState {
                 provider_label,
                 provider_name,
                 value,
-            } => {
-                match crate::onboard::save_persistent_api_key(env_key, &value) {
-                    Ok(saved_path) => {
-                        self.onboarding_notice = None;
-                        self.harness = "morpheus".to_string();
-                        if let Ok(spec) = adapter_for("morpheus") {
-                            self.adapter_tier = spec.tier;
-                        }
-                        self.provider = Some(provider_name.to_string());
-                        self.base_url = None;
-                        self.api_key_env = Some(env_key.to_string());
-                        let (picked_id, picked_tier) =
-                            self.pick_builtin_model_for_provider(provider_name, "auto");
-                        self.model = picked_id;
-                        self.model_tier = picked_tier;
-                        self.model_auto = true;
-                        self.reset_cli_session();
-                        self.refresh_harness_commands();
-                        self.bump_auth_epoch("morpheus");
-                        self.auth_hub.mark_bumped_for_probe("morpheus");
-                        self.auth_hub.probe_one(
-                            "morpheus",
-                            self.provider.clone(),
-                            self.dir.clone(),
-                        );
-                        self.model_catalog.refresh();
-                        self.record_current_role_binding();
-                        self.save_prefs();
-                        if let Some(m) = self.onboard_modal.as_mut() {
-                            m.status_banner = Some((
+            } => match crate::onboard::save_persistent_api_key(env_key, &value) {
+                Ok(saved_path) => {
+                    self.onboarding_notice = None;
+                    self.harness = "morpheus".to_string();
+                    if let Ok(spec) = adapter_for("morpheus") {
+                        self.adapter_tier = spec.tier;
+                    }
+                    self.provider = Some(provider_name.to_string());
+                    self.base_url = None;
+                    self.api_key_env = Some(env_key.to_string());
+                    let (picked_id, picked_tier) =
+                        self.pick_builtin_model_for_provider(provider_name, "auto");
+                    self.model = picked_id;
+                    self.model_tier = picked_tier;
+                    self.model_auto = true;
+                    self.reset_cli_session();
+                    self.refresh_harness_commands();
+                    self.bump_auth_epoch("morpheus");
+                    self.auth_hub.mark_bumped_for_probe("morpheus");
+                    self.auth_hub
+                        .probe_one("morpheus", self.provider.clone(), self.dir.clone());
+                    self.model_catalog.refresh();
+                    self.record_current_role_binding();
+                    self.save_prefs();
+                    if let Some(m) = self.onboard_modal.as_mut() {
+                        m.status_banner = Some((
                                 format!(
                                     "Saved {provider_label} ({env_key}) to 0600 {} & activated morpheus ({})",
                                     saved_path.display(),
@@ -26909,15 +26897,14 @@ impl TuiState {
                                 ),
                                 true,
                             ));
-                        }
-                    }
-                    Err(err) => {
-                        if let Some(m) = self.onboard_modal.as_mut() {
-                            m.status_banner = Some((err, false));
-                        }
                     }
                 }
-            }
+                Err(err) => {
+                    if let Some(m) = self.onboard_modal.as_mut() {
+                        m.status_banner = Some((err, false));
+                    }
+                }
+            },
             OnboardAction::ProbeLocalEndpoints => {
                 let probes = crate::onboard::probe_local_llm_endpoints();
                 let live = probes.iter().find(|p| p.reachable).cloned();
@@ -26969,7 +26956,10 @@ impl TuiState {
                 self.save_prefs();
                 if let Some(m) = self.onboard_modal.as_mut() {
                     m.status_banner = Some((
-                        format!("Connected to local {label} at {base_url} (model: {})", self.model),
+                        format!(
+                            "Connected to local {label} at {base_url} (model: {})",
+                            self.model
+                        ),
                         true,
                     ));
                 }
@@ -27026,7 +27016,10 @@ impl TuiState {
                     self.prewarm_acp();
                     if let Some(m) = self.onboard_modal.as_mut() {
                         m.status_banner = Some((
-                            format!("Switched active harness to {} ({})", self.harness, self.model),
+                            format!(
+                                "Switched active harness to {} ({})",
+                                self.harness, self.model
+                            ),
                             true,
                         ));
                     }
@@ -27039,7 +27032,11 @@ impl TuiState {
                 let target = !self.workspace_trusted;
                 match self.set_workspace_trust(target) {
                     Ok(summary) => {
-                        let first_line = summary.lines().next().unwrap_or("updated trust").to_string();
+                        let first_line = summary
+                            .lines()
+                            .next()
+                            .unwrap_or("updated trust")
+                            .to_string();
                         if let Some(m) = self.onboard_modal.as_mut() {
                             m.status_banner = Some((first_line, true));
                         }
@@ -27064,7 +27061,10 @@ impl TuiState {
                 self.set_permission(next);
                 if let Some(m) = self.onboard_modal.as_mut() {
                     m.status_banner = Some((
-                        format!("Tool permission posture set to `{}`", self.permission.label()),
+                        format!(
+                            "Tool permission posture set to `{}`",
+                            self.permission.label()
+                        ),
                         true,
                     ));
                 }
@@ -27076,7 +27076,11 @@ impl TuiState {
                     m.status_banner = Some((
                         format!(
                             "429 / quota auto-failover {}",
-                            if self.auto_failover { "enabled" } else { "disabled" }
+                            if self.auto_failover {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            }
                         ),
                         true,
                     ));
@@ -27101,8 +27105,10 @@ impl TuiState {
                         self.rebuild_rendered_entries();
                         self.save_prefs();
                         if let Some(m) = self.onboard_modal.as_mut() {
-                            m.status_banner =
-                                Some((format!("Live theme switched to `{}`", self.palette.name), true));
+                            m.status_banner = Some((
+                                format!("Live theme switched to `{}`", self.palette.name),
+                                true,
+                            ));
                         }
                     }
                 }
@@ -27115,7 +27121,11 @@ impl TuiState {
                     m.status_banner = Some((
                         format!(
                             "Mouse capture {}",
-                            if self.mouse_capture { "enabled" } else { "disabled" }
+                            if self.mouse_capture {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            }
                         ),
                         true,
                     ));
@@ -27134,10 +27144,8 @@ impl TuiState {
             OnboardAction::TryResumePicker => {
                 self.open_resume_picker(String::new());
                 if let Some(m) = self.onboard_modal.as_mut() {
-                    m.status_banner = Some((
-                        "Tried /resume cross-harness session search.".into(),
-                        true,
-                    ));
+                    m.status_banner =
+                        Some(("Tried /resume cross-harness session search.".into(), true));
                 }
             }
             OnboardAction::TryGitSafetyCheck => {
@@ -27167,10 +27175,8 @@ impl TuiState {
             OnboardAction::CopySnippet { label, text } => match copy_to_clipboard(&text) {
                 Ok(method) => {
                     if let Some(m) = self.onboard_modal.as_mut() {
-                        m.status_banner = Some((
-                            format!("Copied {label} via {method}: {text}"),
-                            true,
-                        ));
+                        m.status_banner =
+                            Some((format!("Copied {label} via {method}: {text}"), true));
                     }
                 }
                 Err(_) => {
@@ -27809,20 +27815,20 @@ fn handle_auth_key(state: &mut TuiState, key: KeyEvent) {
                                 }
                             }
                             Ok(cleaned) => {
-                                let status_msg =
-                                    match crate::onboard::save_persistent_api_key(env_key, cleaned)
-                                    {
-                                        Ok(saved_path) => format!(
-                                            "saved {label} key ({env_key}) to 0600 {}",
-                                            saved_path.display()
-                                        ),
-                                        Err(_) => {
-                                            std::env::set_var(env_key, cleaned);
-                                            format!(
+                                let status_msg = match crate::onboard::save_persistent_api_key(
+                                    env_key, cleaned,
+                                ) {
+                                    Ok(saved_path) => format!(
+                                        "saved {label} key ({env_key}) to 0600 {}",
+                                        saved_path.display()
+                                    ),
+                                    Err(_) => {
+                                        std::env::set_var(env_key, cleaned);
+                                        format!(
                                                 "saved {label} key ({env_key}) for this session · export in shell rc to persist"
                                             )
-                                        }
-                                    };
+                                    }
+                                };
                                 state.onboarding_notice = None;
                                 state.bump_auth_epoch("morpheus");
                                 state.auth_hub.mark_bumped_for_probe("morpheus");
@@ -28119,10 +28125,7 @@ fn draw_auth_login_subview(frame: &mut Frame, area: Rect, state: &mut TuiState, 
     );
 
     if snap.cursor.2 {
-        let cx = pty_area
-            .x
-            .saturating_add(2)
-            .saturating_add(snap.cursor.1);
+        let cx = pty_area.x.saturating_add(2).saturating_add(snap.cursor.1);
         let cy = pty_area.y.saturating_add(snap.cursor.0);
         set_cursor_in_bounds(frame, pty_area, cx, cy);
     }

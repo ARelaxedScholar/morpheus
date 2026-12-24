@@ -69,8 +69,15 @@ impl Eq for Regex {}
 #[derive(Debug, Clone)]
 enum CharMatcher {
     AnyExceptNewline,
-    Literal { ch: char, ci: bool },
-    Class { ranges: Vec<ClassItem>, negated: bool, ci: bool },
+    Literal {
+        ch: char,
+        ci: bool,
+    },
+    Class {
+        ranges: Vec<ClassItem>,
+        negated: bool,
+        ci: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,7 +239,10 @@ impl RegexParser {
             '\\' => self.parse_escape(),
             '[' => self.parse_char_class(),
             '(' => self.parse_group(),
-            '*' | '+' | '?' => Err(format!("unexpected quantifier '{c}' at position {}", self.pos)),
+            '*' | '+' | '?' => Err(format!(
+                "unexpected quantifier '{c}' at position {}",
+                self.pos
+            )),
             other => Ok(Ast::Matcher(CharMatcher::Literal {
                 ch: other,
                 ci: self.ci,
@@ -647,9 +657,11 @@ impl Regex {
             for state_idx in existing {
                 self.add_epsilon_closure(state_idx, &chars, pos, &mut current, &mut stack);
             }
-            if current.iter().enumerate().any(|(idx, &active)| {
-                active && matches!(self.states[idx], NfaState::Match)
-            }) {
+            if current
+                .iter()
+                .enumerate()
+                .any(|(idx, &active)| active && matches!(self.states[idx], NfaState::Match))
+            {
                 return true;
             }
             if pos == chars.len() {
@@ -962,7 +974,9 @@ fn claude_tool_aliases(morpheus_tool: &str) -> &'static [&'static str] {
     }
 }
 
-fn compile_matcher(raw: Option<&str>) -> std::result::Result<(Option<String>, Option<Regex>), String> {
+fn compile_matcher(
+    raw: Option<&str>,
+) -> std::result::Result<(Option<String>, Option<Regex>), String> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok((None, None));
     };
@@ -1191,11 +1205,7 @@ impl HookRegistry {
         self.hooks.iter().any(|h| h.event == event)
     }
 
-    fn matching<'a>(
-        &'a self,
-        event: HookEvent,
-        target: Option<&str>,
-    ) -> Vec<&'a HookDefinition> {
+    fn matching<'a>(&'a self, event: HookEvent, target: Option<&str>) -> Vec<&'a HookDefinition> {
         self.hooks
             .iter()
             .filter(|h| h.event == event && h.matches_target(target))
@@ -1271,11 +1281,7 @@ impl HookRegistry {
         out
     }
 
-    pub fn run_pre_tool_use(
-        &self,
-        workspace: &Path,
-        input: &PreToolUseInput,
-    ) -> PreToolUseOutcome {
+    pub fn run_pre_tool_use(&self, workspace: &Path, input: &PreToolUseInput) -> PreToolUseOutcome {
         let matched = self.matching(HookEvent::PreToolUse, Some(&input.tool_name));
         if matched.is_empty() {
             return PreToolUseOutcome {
@@ -1610,9 +1616,8 @@ impl HookRegistry {
                     record_hook_failure(hook, &detail);
                     if hook.fail_closed {
                         out.policy_failed = true;
-                        out.reason = Some(format!(
-                            "Stop policy hook failed (fail-closed): {detail}"
-                        ));
+                        out.reason =
+                            Some(format!("Stop policy hook failed (fail-closed): {detail}"));
                         return out;
                     }
                 }
@@ -1860,16 +1865,9 @@ fn parse_hooks_section(
                 else {
                     continue;
                 };
-                if let Some(def) = parse_single_hook_obj(
-                    event,
-                    obj,
-                    None,
-                    None,
-                    false,
-                    group_name,
-                    source,
-                    path,
-                ) {
+                if let Some(def) =
+                    parse_single_hook_obj(event, obj, None, None, false, group_name, source, path)
+                {
                     out.push(def);
                 }
             }
@@ -1896,10 +1894,7 @@ fn parse_event_entries(
         let parent_matcher = obj.get("matcher").and_then(Value::as_str);
         let parent_timeout = parse_timeout_ms(obj);
         let parent_fail_closed = parse_fail_closed(obj);
-        let parent_name = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .or(group_name);
+        let parent_name = obj.get("name").and_then(Value::as_str).or(group_name);
 
         if let Some(nested) = obj.get("hooks").and_then(Value::as_array) {
             for inner in nested {
@@ -1919,16 +1914,9 @@ fn parse_event_entries(
                     out.push(def);
                 }
             }
-        } else if let Some(def) = parse_single_hook_obj(
-            event,
-            obj,
-            None,
-            None,
-            false,
-            group_name,
-            source,
-            path,
-        ) {
+        } else if let Some(def) =
+            parse_single_hook_obj(event, obj, None, None, false, group_name, source, path)
+        {
             out.push(def);
         }
     }
@@ -1975,7 +1963,11 @@ fn parse_single_hook_obj(
             crate::diagnostics::record_error(
                 "hook_regex",
                 Some("hooks"),
-                format!("ignoring hook in {} with invalid regex {:?}: {err}", path.display(), matcher_str),
+                format!(
+                    "ignoring hook in {} with invalid regex {:?}: {err}",
+                    path.display(),
+                    matcher_str
+                ),
             );
             return None;
         }
@@ -2717,7 +2709,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(dead, "background sleep child (pid {bg_pid}) leaked as orphan");
+        assert!(
+            dead,
+            "background sleep child (pid {bg_pid}) leaked as orphan"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

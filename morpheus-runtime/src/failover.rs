@@ -455,7 +455,12 @@ const BUILTIN_PROVIDER_KEYS: &[(&str, &str, &str, Option<&str>)] = &[
     ("XAI_API_KEY", "xai", "grok-4", None),
     ("GROQ_API_KEY", "groq", "llama-3.3-70b-versatile", None),
     ("MISTRAL_API_KEY", "mistral", "mistral-large-latest", None),
-    ("TOGETHER_API_KEY", "together", "deepseek-ai/DeepSeek-V3", None),
+    (
+        "TOGETHER_API_KEY",
+        "together",
+        "deepseek-ai/DeepSeek-V3",
+        None,
+    ),
     (
         "FIREWORKS_API_KEY",
         "fireworks",
@@ -975,7 +980,10 @@ mod tests {
             None
         );
         assert_eq!(extract_http_status("line 429 of 529 bytes"), None);
-        assert_eq!(extract_http_status("openai returned HTTP 429: slow down"), Some(429));
+        assert_eq!(
+            extract_http_status("openai returned HTTP 429: slow down"),
+            Some(429)
+        );
         assert_eq!(extract_http_status("API Error: 529 overloaded"), Some(529));
     }
 

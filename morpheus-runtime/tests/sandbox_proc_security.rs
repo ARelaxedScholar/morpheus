@@ -1,15 +1,15 @@
 #![cfg(unix)]
 
-use morpheus_runtime::ask::{
-    ensure_morpheus_source_checkout_from_url, is_valid_morpheus_checkout,
+use morpheus_core::{BudgetMeterMode, EdgMode, FreehandMode, Grant, PolicyAxes, ReceiptsMode};
+use morpheus_runtime::ask::{ensure_morpheus_source_checkout_from_url, is_valid_morpheus_checkout};
+use morpheus_runtime::hooks::{
+    HookDefinition, HookEvent, HookRegistry, HookSource, PreToolDecision, PreToolUseInput,
 };
-use morpheus_runtime::hooks::{HookDefinition, HookEvent, HookRegistry, HookSource, PreToolDecision, PreToolUseInput};
 use morpheus_runtime::mcp::{McpManager, McpRegistry, McpServer, McpTransport};
 use morpheus_runtime::memory::MemoryStore;
 use morpheus_runtime::plugins::{invoke_plugin_json, PluginKind, PluginManifest};
 use morpheus_runtime::sandbox::SandboxMode;
 use morpheus_runtime::tools::{active_tools, ToolCall, ToolExecutor};
-use morpheus_core::{BudgetMeterMode, EdgMode, FreehandMode, Grant, PolicyAxes, ReceiptsMode};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
@@ -246,8 +246,7 @@ done
         .call_tool_direct("env-default", "dump_env", json!({}), true)
         .expect("mcp call_tool_direct");
     assert_eq!(
-        out,
-        "A=|O=|G=|W=|H=|P=|B=safe-visible-value|E=",
+        out, "A=|O=|G=|W=|H=|P=|B=safe-visible-value|E=",
         "inherited secrets leaked to stdio MCP server: {out}"
     );
     drop(manager);
@@ -278,8 +277,7 @@ done
         .call_tool_direct("env-explicit", "dump_env", json!({}), true)
         .expect("mcp explicit call_tool_direct");
     assert_eq!(
-        out2,
-        "A=|O=|G=explicit-mcp-gh-token|W=|H=|P=|B=safe-visible-value|E=explicit-val",
+        out2, "A=|O=|G=explicit-mcp-gh-token|W=|H=|P=|B=safe-visible-value|E=explicit-val",
         "explicit MCP server env override or stripping failed: {out2}"
     );
     drop(manager2);

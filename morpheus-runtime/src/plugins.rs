@@ -1122,7 +1122,10 @@ printf '{"output":"%s!!!"}\n' "$upper"
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(dead, "plugin background child (pid {bg_pid}) leaked as orphan");
+        assert!(
+            dead,
+            "plugin background child (pid {bg_pid}) leaked as orphan"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

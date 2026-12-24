@@ -394,11 +394,7 @@ impl SightLedger {
     /// Returns `Ok(true)` if a torn trailing line was quarantined and
     /// truncated, or `Ok(false)` if the ledger was already clean or absent.
     pub fn recover_torn_tail(&self) -> Result<bool> {
-        let mut file = match OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&self.path)
-        {
+        let mut file = match OpenOptions::new().read(true).append(true).open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),

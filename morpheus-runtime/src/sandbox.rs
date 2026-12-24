@@ -685,10 +685,12 @@ fn looks_like_file_path(path: &Path) -> bool {
     if let Ok(meta) = std::fs::metadata(path) {
         return meta.is_file();
     }
-    path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-        matches!(name, ".netrc" | ".git-credentials")
-            || (!name.starts_with('.') && name.contains('.'))
-    })
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            matches!(name, ".netrc" | ".git-credentials")
+                || (!name.starts_with('.') && name.contains('.'))
+        })
 }
 
 /// Generate a strict macOS Seatbelt SBPL profile string for `/usr/bin/sandbox-exec`.
@@ -713,8 +715,18 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> String {
             escape_sbpl(&path.to_string_lossy())
         ));
     }
-    for mac_ro in ["/System", "/Library", "/dev", "/private/etc", "/private/var/run"] {
-        if !policy.read_only_paths.iter().any(|p| p == Path::new(mac_ro)) {
+    for mac_ro in [
+        "/System",
+        "/Library",
+        "/dev",
+        "/private/etc",
+        "/private/var/run",
+    ] {
+        if !policy
+            .read_only_paths
+            .iter()
+            .any(|p| p == Path::new(mac_ro))
+        {
             ro_clauses.push(format!("(subpath \"{mac_ro}\")"));
         }
     }
@@ -1028,16 +1040,13 @@ mod tests {
             &unsupported,
         )
         .unwrap_err();
-        assert!(strict_err.to_string().contains("sandbox strict mode refused"));
+        assert!(strict_err
+            .to_string()
+            .contains("sandbox strict mode refused"));
 
-        let auto_cmd = wrap_bash_command_with_probe(
-            SandboxMode::Auto,
-            &policy,
-            &ws,
-            "echo hi",
-            &unsupported,
-        )
-        .unwrap();
+        let auto_cmd =
+            wrap_bash_command_with_probe(SandboxMode::Auto, &policy, &ws, "echo hi", &unsupported)
+                .unwrap();
         assert!(!auto_cmd.sandboxed);
         assert_eq!(auto_cmd.backend, Some(SandboxBackend::Unsupported));
         assert!(auto_cmd.warning.is_some());
@@ -1069,14 +1078,20 @@ mod tests {
             "command(cargo test *)".to_string(),
             "command(git status)".to_string(),
         ];
-        assert!(command_allowed_by_rules(&rules, "cargo test -p morpheus-runtime"));
+        assert!(command_allowed_by_rules(
+            &rules,
+            "cargo test -p morpheus-runtime"
+        ));
         assert!(command_allowed_by_rules(&rules, "git status"));
         assert!(!command_allowed_by_rules(&rules, "rm -rf /"));
         assert!(!command_allowed_by_rules(
             &rules,
             "cargo test -p foo && rm -rf /"
         ));
-        assert!(!command_allowed_by_rules(&rules, "cargo test; cat ~/.ssh/id_rsa"));
+        assert!(!command_allowed_by_rules(
+            &rules,
+            "cargo test; cat ~/.ssh/id_rsa"
+        ));
     }
 
     #[test]
@@ -1225,7 +1240,11 @@ mod tests {
         // Verify symlinked XDG_CONFIG_HOME is also canonicalized for auth.json / hosts.yml / secrets.toml.
         let xdg_denied = default_denied_paths(Some(&link_home), Some(&link_xdg));
         for base in [&link_xdg, &canon_xdg] {
-            for rel in ["morpheus/secrets.toml", "morpheus/auth.json", "gh/hosts.yml"] {
+            for rel in [
+                "morpheus/secrets.toml",
+                "morpheus/auth.json",
+                "gh/hosts.yml",
+            ] {
                 let expected = base.join(rel);
                 assert!(
                     xdg_denied.contains(&expected),

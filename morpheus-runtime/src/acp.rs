@@ -1074,8 +1074,7 @@ impl AcpSession {
                             let name = tool_field(update, params, "name")
                                 .or_else(|| tool_field(update, params, "kind"))
                                 .unwrap_or_else(|| "tool".to_string());
-                            let title =
-                                tool_field(update, params, "title").unwrap_or_else(|| name.clone());
+                            let title = tool_display_title(update, params, &name);
                             let terminal_ok = tool_terminal_status(update);
                             let already_started = call_id
                                 .as_deref()
@@ -2015,6 +2014,123 @@ fn tool_field(update: &Value, params: &Value, key: &str) -> Option<String> {
         .and_then(Value::as_str)
         .or_else(|| params.get(key).and_then(Value::as_str))
         .map(str::to_string)
+}
+
+fn compact_tool_path(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    let tail = if parts.len() > 3 {
+        parts[parts.len() - 3..].join("/")
+    } else if !parts.is_empty() {
+        parts.join("/")
+    } else {
+        normalized
+    };
+    if tail.chars().count() <= 96 {
+        tail
+    } else {
+        let mut out: String = tail.chars().take(93).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+fn extract_line_number_hint(obj: &Value) -> Option<u64> {
+    for key in ["StartLine", "start_line", "line", "offset"] {
+        if let Some(val) = obj.get(key) {
+            if let Some(n) = val.as_u64() {
+                if n > 1 {
+                    return Some(n);
+                }
+            } else if let Some(s) = val.as_str().and_then(|s| s.trim().parse::<u64>().ok()) {
+                if s > 1 {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn tool_target_hint(update: &Value, params: &Value) -> Option<String> {
+    if let Some(locs) = update
+        .get("locations")
+        .or_else(|| params.get("locations"))
+        .and_then(Value::as_array)
+    {
+        if let Some(first) = locs.first() {
+            if let Some(path) = first.get("path").and_then(Value::as_str) {
+                if !path.trim().is_empty() {
+                    let short = compact_tool_path(path);
+                    return Some(match extract_line_number_hint(first) {
+                        Some(line) => format!("{short}:L{line}"),
+                        None => short,
+                    });
+                }
+            }
+        }
+    }
+
+    for key in ["rawInput", "raw_input", "input", "arguments", "args"] {
+        let Some(val) = update.get(key).or_else(|| params.get(key)) else {
+            continue;
+        };
+        let parsed_owned;
+        let obj = match val {
+            Value::Object(_) => val,
+            Value::String(raw) => {
+                let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+                    continue;
+                };
+                parsed_owned = parsed;
+                &parsed_owned
+            }
+            _ => continue,
+        };
+        for path_key in ["Path", "path", "file_path", "file", "TargetFile"] {
+            if let Some(raw_path) = obj.get(path_key).and_then(Value::as_str) {
+                let cleaned = raw_path.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    let short = compact_tool_path(cleaned);
+                    return Some(match extract_line_number_hint(obj) {
+                        Some(line) => format!("{short}:L{line}"),
+                        None => short,
+                    });
+                }
+            }
+        }
+        for query_key in ["pattern", "query", "url", "command", "CommandLine"] {
+            if let Some(raw_q) = obj.get(query_key).and_then(Value::as_str) {
+                let single_line = raw_q.lines().next().unwrap_or("").trim();
+                if !single_line.is_empty() {
+                    let mut clamped: String = single_line.chars().take(72).collect();
+                    if single_line.chars().count() > 72 {
+                        clamped.push_str("...");
+                    }
+                    return Some(clamped);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Human-informative tool title for ACP `tool_call` notifications, preserving
+/// explicit agent titles when distinct from `name` and falling back to
+/// structured `locations` / `rawInput` file or query targets when `title` is
+/// absent or merely echoes `name` (as in `agy acp` `read_file` calls).
+fn tool_display_title(update: &Value, params: &Value, name: &str) -> String {
+    let raw_title = tool_field(update, params, "title");
+    if let Some(ref t) = raw_title {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(name) {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(hint) = tool_target_hint(update, params) {
+        return hint;
+    }
+    raw_title.unwrap_or_else(|| name.to_string())
 }
 
 /// Text from a content block or an array of content blocks.
@@ -4873,10 +4989,7 @@ for raw in sys.stdin:
             }
         }));
         let filtered = acp_mcp_servers_from_registry_with_caps(&registry, caps);
-        let names: Vec<&str> = filtered
-            .iter()
-            .filter_map(|v| v["name"].as_str())
-            .collect();
+        let names: Vec<&str> = filtered.iter().filter_map(|v| v["name"].as_str()).collect();
         assert_eq!(names, vec!["alpha-stdio", "beta-http"]);
     }
 
@@ -4964,8 +5077,7 @@ enabled = false
         //    mask the trust boundary).
         let empty_home = dir.join("empty-home");
         std::fs::create_dir_all(&empty_home).unwrap();
-        let untrusted_reg =
-            crate::mcp::McpRegistry::discover(Some(&dir), Some(&empty_home), false);
+        let untrusted_reg = crate::mcp::McpRegistry::discover(Some(&dir), Some(&empty_home), false);
         let untrusted_entries = acp_mcp_servers_from_registry(&untrusted_reg);
         assert!(
             untrusted_entries.is_empty(),
@@ -5103,7 +5215,10 @@ enabled = false
             stderr: String::new(),
             metrics: metrics(),
         };
-        assert_eq!(result.detect_failover(), Some(FailoverReason::QuotaExceeded));
+        assert_eq!(
+            result.detect_failover(),
+            Some(FailoverReason::QuotaExceeded)
+        );
 
         let ok_result = AcpRunResult {
             request_id: "req-2".into(),
@@ -5228,10 +5343,16 @@ done
     fn acp_executor_and_protocol_error_helpers_reject_silent_ok_misclassification() {
         let banner = "⚠ agent executor error: building toolbox: tool \"mcp_google-workspace_chat_sendDm\" advertises an invalid parameter schema:";
         assert!(detect_acp_executor_error(banner).is_some());
-        assert!(detect_acp_executor_error("Normal answer mentioning agent executor error: fixed.").is_none());
+        assert!(
+            detect_acp_executor_error("Normal answer mentioning agent executor error: fixed.")
+                .is_none()
+        );
 
         assert!(extract_prompt_result_error(&json!({"stopReason": "error"})).is_some());
-        assert!(extract_prompt_result_error(&json!({"stopReason": "end_turn", "isError": true})).is_some());
+        assert!(
+            extract_prompt_result_error(&json!({"stopReason": "end_turn", "isError": true}))
+                .is_some()
+        );
         assert!(extract_prompt_result_error(&json!({"stopReason": "end_turn"})).is_none());
 
         assert!(extract_session_update_error(&json!({
@@ -5242,5 +5363,40 @@ done
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}
         }))
         .is_none());
+    }
+
+    #[test]
+    fn tool_display_title_extracts_target_paths_when_title_echoes_tool_name() {
+        let raw_input_update = json!({
+            "name": "read_file",
+            "title": "read_file",
+            "rawInput": {
+                "Path": "/home/user/Documents/morpheus/morpheus-core/src/sight.rs",
+                "StartLine": 180
+            }
+        });
+        assert_eq!(
+            tool_display_title(&raw_input_update, &json!({}), "read_file"),
+            "morpheus-core/src/sight.rs:L180"
+        );
+
+        let locations_update = json!({
+            "name": "read_file",
+            "locations": [{"path": "/tmp/ws/morpheus-core/src/grant.rs", "line": 1}]
+        });
+        assert_eq!(
+            tool_display_title(&locations_update, &json!({}), "read_file"),
+            "morpheus-core/src/grant.rs"
+        );
+
+        let explicit_update = json!({
+            "name": "run_command",
+            "title": "rg -n morpheus",
+            "rawInput": {"CommandLine": "rg -n morpheus src/"}
+        });
+        assert_eq!(
+            tool_display_title(&explicit_update, &json!({}), "run_command"),
+            "rg -n morpheus"
+        );
     }
 }

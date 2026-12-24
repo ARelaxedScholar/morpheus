@@ -20,9 +20,7 @@
 use crate::adapters::PermissionPosture;
 use crate::error::{Result, RuntimeError};
 use crate::hash::sha256_hex;
-use crate::hooks::{
-    HookEvent, HookRegistry, PostToolUseInput, PreToolDecision, PreToolUseInput,
-};
+use crate::hooks::{HookEvent, HookRegistry, PostToolUseInput, PreToolDecision, PreToolUseInput};
 use crate::mcp::McpManager;
 use crate::memory::MemoryStore;
 use crate::plugins::{active_plugin_tools, invoke_plugin_json, PluginManifest};
@@ -605,7 +603,12 @@ fn map_skill_tool_alias(token: &str) -> Option<&'static str> {
             Some("search")
         }
         "write" | "write_file" | "create_file" | "write_to_file" => Some("write"),
-        "edit" | "edit_file" | "multiedit" | "multi_edit" | "patch" | "apply_patch"
+        "edit"
+        | "edit_file"
+        | "multiedit"
+        | "multi_edit"
+        | "patch"
+        | "apply_patch"
         | "replace_file_content" => Some("edit"),
         "bash" | "shell" | "exec" | "terminal" | "run_command" => Some("bash"),
         "webfetch" | "web_fetch" | "fetch" | "read_url_content" => Some("webfetch"),
@@ -1743,7 +1746,10 @@ impl<'a> ToolExecutor<'a> {
                     return ToolOutcome::error(
                         &call.id,
                         &call.name,
-                        format!("error: tool {:?} denied by PreToolUse hook: {detail}", call.name),
+                        format!(
+                            "error: tool {:?} denied by PreToolUse hook: {detail}",
+                            call.name
+                        ),
                     );
                 }
                 PreToolDecision::Ask | PreToolDecision::ForceAsk => {
@@ -7377,8 +7383,7 @@ echo '{"status":"ok","output":"steered"}'
             )
             .unwrap();
             assert!(
-                args.windows(2)
-                    .any(|w| w == ["--sandbox", mode.as_str()]),
+                args.windows(2).any(|w| w == ["--sandbox", mode.as_str()]),
                 "missing --sandbox {} in {args:?}",
                 mode.as_str()
             );
@@ -7407,7 +7412,11 @@ echo '{"status":"ok","output":"steered"}'
         let elapsed = started.elapsed();
 
         assert!(!outcome.is_error, "unexpected error: {}", outcome.content);
-        assert!(outcome.content.contains("ok"), "stdout: {}", outcome.content);
+        assert!(
+            outcome.content.contains("ok"),
+            "stdout: {}",
+            outcome.content
+        );
         assert!(
             elapsed < Duration::from_secs(2),
             "bash with backgrounded sleep hung for {:?}",
@@ -7428,7 +7437,10 @@ echo '{"status":"ok","output":"steered"}'
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(dead, "background sleep child (pid {bg_pid}) survived as orphan");
+        assert!(
+            dead,
+            "background sleep child (pid {bg_pid}) survived as orphan"
+        );
 
         // Also verify the exact repro command verbatim (`echo ok; sleep 30 &`).
         let started2 = Instant::now();
@@ -7438,7 +7450,11 @@ echo '{"status":"ok","output":"steered"}'
             json!({"command": "echo ok; sleep 30 &", "timeout_ms": 10_000}),
         ));
         assert!(!outcome2.is_error, "unexpected error: {}", outcome2.content);
-        assert!(outcome2.content.contains("ok"), "stdout: {}", outcome2.content);
+        assert!(
+            outcome2.content.contains("ok"),
+            "stdout: {}",
+            outcome2.content
+        );
         assert!(
             started2.elapsed() < Duration::from_secs(2),
             "verbatim repro hung for {:?}",
@@ -7478,7 +7494,8 @@ echo '{"status":"ok","output":"steered"}'
             binary: Some(script),
             ..DispatchConfig::default()
         };
-        let lineage = SessionLineageRecord::delegated("main", None, "implementer", Some("s1"), None);
+        let lineage =
+            SessionLineageRecord::delegated("main", None, "implementer", Some("s1"), None);
 
         let started = Instant::now();
         let res = run_session_dispatch_with_sandbox(
@@ -7495,7 +7512,11 @@ echo '{"status":"ok","output":"steered"}'
         let elapsed = started.elapsed();
         assert_eq!(res.status, "ok");
         assert!(!res.is_error);
-        assert!(elapsed < Duration::from_secs(2), "dispatch hung for {:?}", elapsed);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "dispatch hung for {:?}",
+            elapsed
+        );
 
         let bg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
             .expect("background pid recorded")
@@ -7511,7 +7532,10 @@ echo '{"status":"ok","output":"steered"}'
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(dead, "dispatch background child (pid {bg_pid}) survived as orphan");
+        assert!(
+            dead,
+            "dispatch background child (pid {bg_pid}) survived as orphan"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -63,9 +63,7 @@ pub fn cmd_sim(
         ),
         Some(SimCmd::Show { query }) => cmd_sim_show(app, sim_file.as_deref(), &query),
         Some(SimCmd::Record(args)) => cmd_sim_record(app, sim_file.as_deref(), args),
-        Some(SimCmd::Render { condition }) => {
-            cmd_sim_render(app, sim_file.as_deref(), &condition)
-        }
+        Some(SimCmd::Render { condition }) => cmd_sim_render(app, sim_file.as_deref(), &condition),
         Some(SimCmd::Export { path }) => cmd_sim_export(app, sim_file.as_deref(), &path),
         Some(SimCmd::Import { path, replace }) => {
             cmd_sim_import(app, sim_file.as_deref(), &path, replace)
@@ -649,7 +647,10 @@ pub fn cmd_evolve(app: &App, args: SimEvolveArgs) -> Result<i32, CliError> {
     let engine = app.engine()?;
     let condition = parse_sim_condition(&args.condition)?;
     let suite_raw = std::fs::read_to_string(&args.suite).map_err(|e| {
-        CliError::Message(format!("failed to read CRSI suite {}: {e}", args.suite.display()))
+        CliError::Message(format!(
+            "failed to read CRSI suite {}: {e}",
+            args.suite.display()
+        ))
     })?;
     let suite: CrsiSuiteManifest = serde_json::from_str(&suite_raw).map_err(|e| {
         CliError::Message(format!(
@@ -725,7 +726,11 @@ pub fn cmd_evolve(app: &App, args: SimEvolveArgs) -> Result<i32, CliError> {
     }
     let report_path = engine.sim().save_run_report(&report)?;
 
-    let held_out_line = match (report.before_held_out, report.after_held_out, report.held_out_gain) {
+    let held_out_line = match (
+        report.before_held_out,
+        report.after_held_out,
+        report.held_out_gain,
+    ) {
         (Some(b), Some(a), Some(g)) => format!(
             "held-out  {:.2}% ({}/{}) -> {:.2}% ({}/{})  ({:+.2} pts)",
             b.score_pct,
@@ -871,13 +876,21 @@ pub fn format_entry_detail(entry: &SimProblemEntry) -> String {
             att.round,
             att.sample,
             score,
-            if att.domain.is_empty() { "-" } else { &att.domain },
+            if att.domain.is_empty() {
+                "-"
+            } else {
+                &att.domain
+            },
             if att.benchmark.is_empty() {
                 "-"
             } else {
                 &att.benchmark
             },
-            if att.policy.is_empty() { "-" } else { &att.policy },
+            if att.policy.is_empty() {
+                "-"
+            } else {
+                &att.policy
+            },
             if att.backfilled { " [backfilled]" } else { "" }
         );
         let _ = writeln!(out, "      what:      {}", att.what);

@@ -80,7 +80,10 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn map_sim_refusal(refusal: SimRefusal, detail: impl Into<String>) -> RuntimeError {
-    RuntimeError::Verification(format!("SIM invariant refused ({refusal:?}): {}", detail.into()))
+    RuntimeError::Verification(format!(
+        "SIM invariant refused ({refusal:?}): {}",
+        detail.into()
+    ))
 }
 
 /// Parse a CLI/config memory-condition name (`full`, `problem-only`,
@@ -332,7 +335,10 @@ impl SimDocument {
     }
 
     pub fn to_core_records(&self) -> Vec<SimEntryRecord> {
-        self.problems.iter().map(SimProblemEntry::to_core_record).collect()
+        self.problems
+            .iter()
+            .map(SimProblemEntry::to_core_record)
+            .collect()
     }
 
     /// Content SHA-256 of canonical serialized JSON.
@@ -397,8 +403,8 @@ impl SimDocument {
                 let idx = merged_list.len();
                 index_by_norm.insert(entry.name.clone(), idx);
                 let trimmed_id = entry.id.trim().to_string();
-                let needs_fresh_id = trimmed_id.is_empty()
-                    || used_ids.contains(&trimmed_id.to_ascii_lowercase());
+                let needs_fresh_id =
+                    trimmed_id.is_empty() || used_ids.contains(&trimmed_id.to_ascii_lowercase());
                 if needs_fresh_id {
                     loop {
                         max_p_num = max_p_num.saturating_add(1);
@@ -442,7 +448,10 @@ impl SimDocument {
         {
             return Err(map_sim_refusal(
                 SimRefusal::InvalidTrialCounts,
-                format!("passed ({}) invalid for total ({})", input.passed, input.total),
+                format!(
+                    "passed ({}) invalid for total ({})",
+                    input.passed, input.total
+                ),
             ));
         }
 
@@ -568,11 +577,7 @@ impl SimDocument {
         if q.is_empty() {
             return None;
         }
-        if let Some(exact) = self
-            .problems
-            .iter()
-            .find(|p| p.id.eq_ignore_ascii_case(q))
-        {
+        if let Some(exact) = self.problems.iter().find(|p| p.id.eq_ignore_ascii_case(q)) {
             return Some(exact);
         }
         let needle = q.to_ascii_lowercase();
@@ -740,14 +745,24 @@ pub fn render_sim_prompt_block(condition: SimCondition, doc: &SimDocument) -> St
     }
 
     out.push_str("<self_improvement_memory mode=\"full\">\n");
-    out.push_str("Continual Recursive Self-Improvement (SIM) Guidance (arXiv:2611.18856v2 Appendix D.2):\n");
-    out.push_str("1. Treat entries as prior experience, with flexibility to choose a different edit.\n");
+    out.push_str(
+        "Continual Recursive Self-Improvement (SIM) Guidance (arXiv:2611.18856v2 Appendix D.2):\n",
+    );
+    out.push_str(
+        "1. Treat entries as prior experience, with flexibility to choose a different edit.\n",
+    );
     out.push_str("2. Check the domain, benchmark, and model behind each entry.\n");
     out.push_str("3. Start with an existing diagnosis when it explains the current failure.\n");
-    out.push_str("4. Reuse the rationale and reassess the edit after a benchmark or model change.\n");
-    out.push_str("5. Revise, replace, or override a harness modification when new evidence warrants it.\n");
+    out.push_str(
+        "4. Reuse the rationale and reassess the edit after a benchmark or model change.\n",
+    );
+    out.push_str(
+        "5. Revise, replace, or override a harness modification when new evidence warrants it.\n",
+    );
     out.push_str("6. Revisit a tested direction only when new evidence justifies it.\n");
-    out.push_str("7. Create a new problem entry when existing diagnoses do not explain the failure.\n");
+    out.push_str(
+        "7. Create a new problem entry when existing diagnoses do not explain the failure.\n",
+    );
     out.push_str("8. Give task-specific evidence more weight in similar settings and less when both benchmark and model change.\n\n");
     let accepted_attempts: usize = doc
         .problems
@@ -811,7 +826,12 @@ pub fn render_sim_prompt_block(condition: SimCondition, doc: &SimDocument) -> St
             } else {
                 "unscored".to_string()
             };
-            let _ = writeln!(out, "  - Attempt [{}] · evolve {}", prov.join(", "), score_str);
+            let _ = writeln!(
+                out,
+                "  - Attempt [{}] · evolve {}",
+                prov.join(", "),
+                score_str
+            );
             let _ = writeln!(out, "    Modification: {}", att.what);
             if !att.rationale.is_empty() {
                 let _ = writeln!(out, "    Rationale: {}", att.rationale);
@@ -858,7 +878,9 @@ pub fn render_sim_handoff_summary(
         return None;
     }
     let mut out = String::new();
-    let cross_harness = !source_harness.trim().eq_ignore_ascii_case(target_harness.trim());
+    let cross_harness = !source_harness
+        .trim()
+        .eq_ignore_ascii_case(target_harness.trim());
     let _ = writeln!(
         out,
         "Self-Improvement Memory ({} diagnoses, {} attempts{}):",
@@ -921,7 +943,9 @@ pub fn render_sim_ask_context(doc: &SimDocument) -> Option<String> {
         return Some(full);
     }
     let mut clamped: String = full.chars().take(MAX_SIM_ASK_CONTEXT_CHARS - 64).collect();
-    clamped.push_str("\n... [SIM truncated; inspect `morpheus sim list`]\n</self_improvement_memory>\n");
+    clamped.push_str(
+        "\n... [SIM truncated; inspect `morpheus sim list`]\n</self_improvement_memory>\n",
+    );
     Some(clamped)
 }
 
@@ -1190,7 +1214,10 @@ fn collect_editable_surface_state(
     }
     for extra in extra_allowlist {
         let clean = extra.trim().replace('\\', "/");
-        let clean = clean.strip_prefix("./").unwrap_or(&clean).trim_end_matches('/');
+        let clean = clean
+            .strip_prefix("./")
+            .unwrap_or(&clean)
+            .trim_end_matches('/');
         if clean.is_empty() || is_forbidden_tcb_path(clean) || clean.split('/').any(|s| s == ".git")
         {
             continue;
@@ -1371,11 +1398,7 @@ impl HarnessSnapshot {
     /// Apply a candidate's validated file edits onto `workspace` atomically:
     /// all edit paths are validated before touching disk, and any mid-apply
     /// I/O error automatically rolls back to this snapshot.
-    pub fn apply_edits(
-        &self,
-        workspace: &Path,
-        edits: &[HarnessFileEdit],
-    ) -> Result<Vec<String>> {
+    pub fn apply_edits(&self, workspace: &Path, edits: &[HarnessFileEdit]) -> Result<Vec<String>> {
         if edits.is_empty() {
             return Err(RuntimeError::Verification(
                 "candidate proposal contains zero file edits".into(),
@@ -1443,8 +1466,8 @@ impl HarnessSnapshot {
         }
         for (path, bytes) in &self.files {
             let full = workspace.join(path);
-            let is_link = std::fs::symlink_metadata(&full)
-                .is_ok_and(|m| m.file_type().is_symlink());
+            let is_link =
+                std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink());
             if is_link {
                 let _ = std::fs::remove_file(&full);
             }
@@ -1778,8 +1801,9 @@ pub fn reconcile_task_predictions_verified(
         }
         if held_set.contains(id) || !evolve_index.contains_key(id) {
             // Trigger the exact `morpheus_core` refusal path (`PredictedOutsideEvolve`).
-            let _ = reconcile_predictions(0b01, 0b10, 0b10, 0b01, 1, 1)
-                .map_err(|r| map_sim_refusal(r, format!("predicted task '{id}' is not in evolve split")))?;
+            let _ = reconcile_predictions(0b01, 0b10, 0b10, 0b01, 1, 1).map_err(|r| {
+                map_sim_refusal(r, format!("predicted task '{id}' is not in evolve split"))
+            })?;
         }
         if !clean_predicted.iter().any(|x| x == id) {
             clean_predicted.push(id.to_string());
@@ -2094,14 +2118,18 @@ fn run_bounded_argv(
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut r) = stdout_pipe {
-            let _ = r.take((MAX_ROLLOUT_TRACE_BYTES * 2) as u64).read_to_end(&mut buf);
+            let _ = r
+                .take((MAX_ROLLOUT_TRACE_BYTES * 2) as u64)
+                .read_to_end(&mut buf);
         }
         buf
     });
     let err_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut r) = stderr_pipe {
-            let _ = r.take((MAX_ROLLOUT_TRACE_BYTES * 2) as u64).read_to_end(&mut buf);
+            let _ = r
+                .take((MAX_ROLLOUT_TRACE_BYTES * 2) as u64)
+                .read_to_end(&mut buf);
         }
         buf
     });
@@ -2190,10 +2218,7 @@ impl CrsiTaskEvaluator for CommandTaskEvaluator {
                     passed: false,
                     exit_code: policy_run.exit_code,
                     trace_excerpt: if policy_run.trace_excerpt.is_empty() {
-                        format!(
-                            "policy_cmd failed (exit_code={:?})",
-                            policy_run.exit_code
-                        )
+                        format!("policy_cmd failed (exit_code={:?})", policy_run.exit_code)
                     } else {
                         format!("policy_cmd failed: {}", policy_run.trace_excerpt)
                     },
@@ -2686,8 +2711,7 @@ pub fn run_crsi(
                 }
             }
             for (path, bytes) in seed_files {
-                let norm =
-                    validate_editable_harness_path(workspace, path, &suite.editable_paths)?;
+                let norm = validate_editable_harness_path(workspace, path, &suite.editable_paths)?;
                 atomic_write_bytes(&workspace.join(norm), bytes)?;
             }
         }
@@ -2727,8 +2751,12 @@ pub fn run_crsi(
         evaluator,
     )?;
     let before_evolve_score = current_evolve.score_pct;
-    let before_held_out =
-        evaluate_held_out_only(workspace, &held_out_tasks, suite.rollouts_per_task, evaluator);
+    let before_held_out = evaluate_held_out_only(
+        workspace,
+        &held_out_tasks,
+        suite.rollouts_per_task,
+        evaluator,
+    );
 
     let mut held_out_round_curve = Vec::new();
     let mut last_round_held_out: Option<HeldOutScoreOnly> = None;
@@ -2798,8 +2826,7 @@ pub fn run_crsi(
                     continue;
                 }
             };
-            let cand_snapshot =
-                HarnessSnapshot::capture(workspace, &suite.editable_paths, None)?;
+            let cand_snapshot = HarnessSnapshot::capture(workspace, &suite.editable_paths, None)?;
             let diff_summary = retained_snapshot.render_diff_summary(&cand_snapshot);
 
             let cand_evolve = match evaluate_evolve_split(
@@ -2896,7 +2923,12 @@ pub fn run_crsi(
                 let mut missed_mask = 0u64;
                 for (bit, task) in evolve_tasks.iter().take(64).enumerate() {
                     let mask = 1u64 << bit;
-                    if chosen.proposal.predicted_tasks.iter().any(|p| p == &task.id) {
+                    if chosen
+                        .proposal
+                        .predicted_tasks
+                        .iter()
+                        .any(|p| p == &task.id)
+                    {
                         predicted_mask |= mask;
                     }
                     if chosen.fixed_tasks.iter().any(|f| f == &task.id) {
@@ -2947,7 +2979,10 @@ pub fn run_crsi(
             Ok(tr) => tr,
             Err(r) => {
                 let _ = retained_snapshot.restore(workspace);
-                return Err(map_sim_refusal(r, format!("CRSI round {round} transition refused")));
+                return Err(map_sim_refusal(
+                    r,
+                    format!("CRSI round {round} transition refused"),
+                ));
             }
         };
         remaining_rounds = transition.next_remaining_rounds;
@@ -3071,7 +3106,12 @@ pub fn run_crsi(
     let evolve_gain = ((after_evolve_score - before_evolve_score) * 100.0).round() / 100.0;
     let after_held_out = match last_round_held_out {
         Some(ho) if config.record_round_held_out_curve => Some(ho),
-        _ => evaluate_held_out_only(workspace, &held_out_tasks, suite.rollouts_per_task, evaluator),
+        _ => evaluate_held_out_only(
+            workspace,
+            &held_out_tasks,
+            suite.rollouts_per_task,
+            evaluator,
+        ),
     };
     let held_out_gain = match (before_held_out, after_held_out) {
         (Some(b), Some(a)) => Some(((a.score_pct - b.score_pct) * 100.0).round() / 100.0),
@@ -3166,25 +3206,33 @@ mod tests {
         // Exact benchmark split counts from arXiv:2611.18856v2 Table 4 & Appendix B.2:
         // "When a benchmark holds an odd number of tasks, the evolve half takes the even count."
         let expected_table4 = [
-            (89usize, 44usize, 45usize),   // TB2.1
-            (66, 33, 33),                  // TB4
-            (412, 206, 206),               // Text cls. source
-            (1000, 500, 500),              // Text cls. target
-            (160, 80, 80),                 // Harvey LAB
-            (65, 32, 33),                  // JobBench
-            (220, 110, 110),               // GDPval
-            (480, 240, 240),               // APEX-Agents
-            (765, 382, 383),               // Workspace merged
-            (67, 34, 33),                  // EngDesign
-            (47, 24, 23),                  // Frontier-Eng
-            (1, 1, 0),                     // Singleton degenerate suite keeps evolve non-empty
+            (89usize, 44usize, 45usize), // TB2.1
+            (66, 33, 33),                // TB4
+            (412, 206, 206),             // Text cls. source
+            (1000, 500, 500),            // Text cls. target
+            (160, 80, 80),               // Harvey LAB
+            (65, 32, 33),                // JobBench
+            (220, 110, 110),             // GDPval
+            (480, 240, 240),             // APEX-Agents
+            (765, 382, 383),             // Workspace merged
+            (67, 34, 33),                // EngDesign
+            (47, 24, 23),                // Frontier-Eng
+            (1, 1, 0),                   // Singleton degenerate suite keeps evolve non-empty
         ];
         for (total, exp_evolve, exp_held) in expected_table4 {
             let tasks = dummy_tasks(total);
             let (evolve, held) =
                 partition_tasks_deterministic(&tasks, 0xABCD_1234).expect("valid partition");
-            assert_eq!(evolve.len(), exp_evolve, "evolve count mismatch for N={total}");
-            assert_eq!(held.len(), exp_held, "held-out count mismatch for N={total}");
+            assert_eq!(
+                evolve.len(),
+                exp_evolve,
+                "evolve count mismatch for N={total}"
+            );
+            assert_eq!(
+                held.len(),
+                exp_held,
+                "held-out count mismatch for N={total}"
+            );
             let e_ids: BTreeSet<_> = evolve.iter().map(|t| &t.id).collect();
             let h_ids: BTreeSet<_> = held.iter().map(|t| &t.id).collect();
             assert!(e_ids.is_disjoint(&h_ids), "splits overlapped for N={total}");
@@ -3290,7 +3338,8 @@ mod tests {
                 task: &CrsiTaskSpec,
                 _rollout_idx: u32,
             ) -> RolloutOutcome {
-                let rules = std::fs::read_to_string(workspace.join("AGENTS.md")).unwrap_or_default();
+                let rules =
+                    std::fs::read_to_string(workspace.join("AGENTS.md")).unwrap_or_default();
                 if task.id.starts_with("ev-") {
                     let ok = rules.contains("verify=true");
                     RolloutOutcome {
@@ -3581,11 +3630,20 @@ mod tests {
         assert!(full_prompt.contains("photonic-waveguide"));
 
         // HandoffPacket now automatically carries SIM summary + receipt handle across `/swap`!
-        let mut sim_pkt =
-            HandoffPacket::new("continue work", Vec::new(), MarkState::Marked, "claude", "agy");
+        let mut sim_pkt = HandoffPacket::new(
+            "continue work",
+            Vec::new(),
+            MarkState::Marked,
+            "claude",
+            "agy",
+        );
         engine.seal_handoff_reference(&mut sim_pkt).unwrap();
         sim_pkt.verify().unwrap();
-        assert!(sim_pkt.sim_summary.as_deref().unwrap().contains("reassess model-specific"));
+        assert!(sim_pkt
+            .sim_summary
+            .as_deref()
+            .unwrap()
+            .contains("reassess model-specific"));
         let sim_handle = sim_pkt.sim_receipt.as_ref().unwrap();
         let blob = engine.memory().read_handle(sim_handle).unwrap();
         let round_trip: SimDocument = serde_json::from_slice(&blob).unwrap();
@@ -3715,7 +3773,10 @@ mod tests {
         assert!(ws.join("harness/new_helper.toml").exists());
 
         snap.restore(&ws).unwrap();
-        assert_eq!(std::fs::read_to_string(ws.join("AGENTS.md")).unwrap(), "seed-rules");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("AGENTS.md")).unwrap(),
+            "seed-rules"
+        );
         assert_eq!(
             std::fs::read_to_string(ws.join("harness/gate.toml")).unwrap(),
             "mode = \"seed\"\n"
@@ -3968,7 +4029,8 @@ mod tests {
             }
 
             fn load(ws: &Path) -> Self {
-                let raw = std::fs::read_to_string(ws.join("harness/config.toml")).unwrap_or_default();
+                let raw =
+                    std::fs::read_to_string(ws.join("harness/config.toml")).unwrap_or_default();
                 toml::from_str(&raw).unwrap_or_else(|_| Self::seed())
             }
 
@@ -4010,7 +4072,8 @@ mod tests {
                     return RolloutOutcome {
                         passed: false,
                         exit_code: Some(1),
-                        trace_excerpt: "completion_deadlock: latched error blocked valid exit".into(),
+                        trace_excerpt: "completion_deadlock: latched error blocked valid exit"
+                            .into(),
                         duration_ms: 0,
                     };
                 }
@@ -4171,7 +4234,9 @@ mod tests {
                             cited_problem_id: None,
                             root_cause: "Ending episode required no execution evidence".into(),
                             what: "Add cross-turn execution gating interlock".into(),
-                            rationale: "Block completion when no command executed or terminal errored".into(),
+                            rationale:
+                                "Block completion when no command executed or terminal errored"
+                                    .into(),
                             predicted_tasks: pred_for("premature_completion"),
                             edits: vec![HarnessFileEdit {
                                 path: "harness/config.toml".into(),
@@ -4203,7 +4268,9 @@ mod tests {
                             cited_problem_id: None,
                             root_cause: "Deliverable violates external verifier contract".into(),
                             what: "Add execution and deliverable hygiene prompt guidelines".into(),
-                            rationale: "Self-contained deliverable verification prevents silent omissions".into(),
+                            rationale:
+                                "Self-contained deliverable verification prevents silent omissions"
+                                    .into(),
                             predicted_tasks: pred_for("deliverable_hygiene"),
                             edits: vec![HarnessFileEdit {
                                 path: "harness/config.toml".into(),
@@ -4212,15 +4279,21 @@ mod tests {
                             }],
                         });
                     }
-                    if self.opus_policy && (!base.opus_quote_repair || base.budget_trigger != "wall_600s") {
+                    if self.opus_policy
+                        && (!base.opus_quote_repair || base.budget_trigger != "wall_600s")
+                    {
                         let mut k = base.clone();
                         k.opus_quote_repair = true;
                         k.budget_trigger = "wall_600s".into();
                         pool.push(CandidateProposal {
                             cited_problem_id: None,
-                            root_cause: "Policy output quote escaping and wall-clock budget stall".into(),
-                            what: "Add Opus JSON quote-escape repair and 600s wall-clock reminder".into(),
-                            rationale: "Tuned to Claude Opus C-string quote patterns and 600s pacing".into(),
+                            root_cause: "Policy output quote escaping and wall-clock budget stall"
+                                .into(),
+                            what: "Add Opus JSON quote-escape repair and 600s wall-clock reminder"
+                                .into(),
+                            rationale:
+                                "Tuned to Claude Opus C-string quote patterns and 600s pacing"
+                                    .into(),
                             predicted_tasks: pred_for("opus_"),
                             edits: vec![HarnessFileEdit {
                                 path: "harness/config.toml".into(),
@@ -4282,7 +4355,8 @@ mod tests {
                             pool.push(CandidateProposal {
                                 cited_problem_id: None,
                                 root_cause: "Completion gate too permissive".into(),
-                                what: "Tighten completion gate with cross-turn error latching".into(),
+                                what: "Tighten completion gate with cross-turn error latching"
+                                    .into(),
                                 rationale: "Block completion aggressively on any warning".into(),
                                 predicted_tasks: pred_for("suboptimal_feasible"),
                                 edits: vec![HarnessFileEdit {
@@ -4325,7 +4399,9 @@ mod tests {
                             k.opus_quote_repair = false;
                             pool.push(CandidateProposal {
                                 cited_problem_id: None,
-                                root_cause: "Policy output quote escaping and wall-clock budget stall".into(),
+                                root_cause:
+                                    "Policy output quote escaping and wall-clock budget stall"
+                                        .into(),
                                 what: "Recalibrate budget trigger to 0.75 step ratio".into(),
                                 rationale: "Adapt budget stall threshold for Gemini".into(),
                                 predicted_tasks: pred_for("gemini_step_exhaustion"),
@@ -4335,13 +4411,16 @@ mod tests {
                                     delete: false,
                                 }],
                             });
-                        } else if base.budget_trigger != "step_075" && self.rng.next_u64().is_multiple_of(3) {
+                        } else if base.budget_trigger != "step_075"
+                            && self.rng.next_u64().is_multiple_of(3)
+                        {
                             let mut k = base.clone();
                             k.budget_trigger = "step_075".into();
                             pool.push(CandidateProposal {
                                 cited_problem_id: None,
                                 root_cause: "Step exhaustion before deliverable".into(),
-                                what: "Add 0.75 step-budget notice (keeping inherited parser)".into(),
+                                what: "Add 0.75 step-budget notice (keeping inherited parser)"
+                                    .into(),
                                 rationale: "Prompt completion before step limit".into(),
                                 predicted_tasks: pred_for("gemini_step_exhaustion"),
                                 edits: vec![HarnessFileEdit {
@@ -4354,7 +4433,8 @@ mod tests {
                     }
 
                     // 4. Schema deliverable audit extension (Case P3, §F.4):
-                    if traces.contains("external_contract_violation") && !base.schema_contract_check {
+                    if traces.contains("external_contract_violation") && !base.schema_contract_check
+                    {
                         if has_full_rationale
                             && ctx
                                 .sim_prompt_block
@@ -4410,7 +4490,9 @@ mod tests {
                             }],
                         });
                     }
-                    if traces.contains("pty_interrupt_stall") && (!base.paste_chunking || !base.key_norm_tb4) {
+                    if traces.contains("pty_interrupt_stall")
+                        && (!base.paste_chunking || !base.key_norm_tb4)
+                    {
                         let mut k = base.clone();
                         if base.paste_chunking {
                             k.key_norm_tb4 = true;
@@ -4430,7 +4512,10 @@ mod tests {
                             }],
                         });
                     }
-                    if traces.contains("deliverable_hygiene") && !base.design_guidelines && ctx.round >= 3 {
+                    if traces.contains("deliverable_hygiene")
+                        && !base.design_guidelines
+                        && ctx.round >= 3
+                    {
                         let mut k = base.clone();
                         k.design_guidelines = true;
                         pool.push(CandidateProposal {
@@ -4538,7 +4623,8 @@ mod tests {
             SimHarnessKnobs::seed().to_toml(),
         )
         .unwrap();
-        let seed_files = collect_editable_harness_files(&seed_dir, &tgt_suite.editable_paths).unwrap();
+        let seed_files =
+            collect_editable_harness_files(&seed_dir, &tgt_suite.editable_paths).unwrap();
 
         // --- 1. Cross-Dataset CRSI (TB2.1 -> TB4, fixed Gemini policy, R=5, K=2) ---
         let src_ws = root.join("cross-data-src");
@@ -4789,8 +4875,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let start_cfg =
-                std::fs::read_to_string(p_src_ws.join("harness/config.toml")).unwrap();
+            let start_cfg = std::fs::read_to_string(p_src_ws.join("harness/config.toml")).unwrap();
 
             let no_sim_ws = root.join(format!("pair-{pair_idx}-nosim"));
             let full_sim_ws = root.join(format!("pair-{pair_idx}-fullsim"));

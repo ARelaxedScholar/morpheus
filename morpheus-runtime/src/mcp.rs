@@ -819,7 +819,11 @@ impl McpRegistry {
             }
         }
 
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         scored
             .into_iter()
             .take(limit)
@@ -1945,7 +1949,10 @@ impl StdioClient {
         };
         let Some(stdout) = child.stdout.take() else {
             let _ = crate::hooks::kill_process_tree(&mut child);
-            return Err(RuntimeError::Mcp(format!("{}: no stdout pipe", server.name)));
+            return Err(RuntimeError::Mcp(format!(
+                "{}: no stdout pipe",
+                server.name
+            )));
         };
         let (tx, rx) = mpsc::sync_channel(256);
         std::thread::spawn(move || {
@@ -3710,7 +3717,13 @@ impl McpManager {
                 let score = if tokens.is_empty() {
                     1
                 } else {
-                    score_mcp_tool_match(&query_lower, &tokens, &server_lower, &name_lower, &desc_lower)
+                    score_mcp_tool_match(
+                        &query_lower,
+                        &tokens,
+                        &server_lower,
+                        &name_lower,
+                        &desc_lower,
+                    )
                 };
                 if score == 0 {
                     continue;
@@ -3982,9 +3995,9 @@ fn probe_servers_filtered(
         handles
             .into_iter()
             .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err(RuntimeError::Mcp("MCP tool discovery panicked".into())))
+                handle.join().unwrap_or_else(|_| {
+                    Err(RuntimeError::Mcp("MCP tool discovery panicked".into()))
+                })
             })
             .collect()
     });
@@ -5510,11 +5523,7 @@ for line in sys.stdin:
         }
         let mut tools_b = Vec::new();
         for idx in 0..5 {
-            tools_b.push(make_tool(
-                &format!("write_{idx}"),
-                "mutate resource",
-                false,
-            ));
+            tools_b.push(make_tool(&format!("write_{idx}"), "mutate resource", false));
         }
         seed_tool_cache(&srv_a, tools_a);
         seed_tool_cache(&srv_b, tools_b);
@@ -5537,7 +5546,13 @@ for line in sys.stdin:
 
         // More than LAZY_MCP_TOOL_THRESHOLD uncached servers -> lazy immediately without spawning.
         let many: Vec<McpServer> = (0..=LAZY_MCP_TOOL_THRESHOLD)
-            .map(|i| stdio_server(&format!("srv-{i}"), "/nonexistent-binary-never-spawned", &[]))
+            .map(|i| {
+                stdio_server(
+                    &format!("srv-{i}"),
+                    "/nonexistent-binary-never-spawned",
+                    &[],
+                )
+            })
             .collect();
         let reg_many = McpRegistry::from_servers(many);
         assert!(reg_many.should_use_lazy_mode(false));
@@ -5810,7 +5825,10 @@ done
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(dead, "MCP stdio background child (pid {bg_pid}) leaked as orphan");
+        assert!(
+            dead,
+            "MCP stdio background child (pid {bg_pid}) leaked as orphan"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6037,8 +6055,8 @@ done
                     };
                     let mut pbuf = [0u8; 4096];
                     let _ = post_stream.read(&mut pbuf);
-                    let _ = post_stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\n");
+                    let _ =
+                        post_stream.write_all(b"HTTP/1.1 200 OK\r\nbadheaderwithoutcolon\r\n\r\n");
                     let _ = post_stream.flush();
                 }
             });

@@ -311,7 +311,9 @@ pub(crate) fn format_hooks_report(registry: &morpheus_runtime::HookRegistry) -> 
         }
     }
     if !skipped.is_empty() {
-        out.push_str("\n\nSkipped untrusted workspace hook file(s) (run `morpheus trust` to enable):");
+        out.push_str(
+            "\n\nSkipped untrusted workspace hook file(s) (run `morpheus trust` to enable):",
+        );
         for path in skipped {
             let _ = write!(out, "\n- {}", path.display());
         }
@@ -669,12 +671,12 @@ fn cmd_skills(app: &App, action: Option<crate::cli::SkillsCmd>) -> Result<i32, C
                     worktree_wave: std::sync::Arc::new(std::sync::Mutex::new(None)),
                     sandbox_mode,
                 };
-                let mut runner =
-                    PlanRunnerSkillAdapter::new(&app.dir, plan_runner).with_sandbox_mode(sandbox_mode);
+                let mut runner = PlanRunnerSkillAdapter::new(&app.dir, plan_runner)
+                    .with_sandbox_mode(sandbox_mode);
                 execute_compiled_skill(dag, dag_hash, &inputs, &mut runner, timeout_ms)
             } else {
-                let mut runner = LocalSkillRunner::deterministic_only(&app.dir)
-                    .with_sandbox_mode(sandbox_mode);
+                let mut runner =
+                    LocalSkillRunner::deterministic_only(&app.dir).with_sandbox_mode(sandbox_mode);
                 execute_compiled_skill(dag, dag_hash, &inputs, &mut runner, timeout_ms)
             };
             let mut human = vec![format!(
@@ -3801,8 +3803,12 @@ fn cmd_plan_resume(
         sandbox_mode,
     };
     runner.attach_journal(journal)?;
-    let outcome =
-        execute_plan_with_options(&run.plan, &mut runner, DEFAULT_PLAN_STEP_TIMEOUT_MS, &options);
+    let outcome = execute_plan_with_options(
+        &run.plan,
+        &mut runner,
+        DEFAULT_PLAN_STEP_TIMEOUT_MS,
+        &options,
+    );
     let cancelled = runner.is_cancelled();
     runner.finish_run(&outcome, cancelled)?;
     let status = plan_status(&outcome);
@@ -4625,10 +4631,9 @@ fn resolve_builtin_provider_config(
     // When explicit --provider and --base-url are supplied and no user/workspace
     // models.toml exists, skip ambient catalog scanning entirely.
     let explicit_route = spec.provider.is_some() && explicit_base_url.is_some();
-    let has_user_models_file =
-        morpheus_runtime::models::user_model_paths(trusted_workspace, home)
-            .into_iter()
-            .any(|path| path.is_file());
+    let has_user_models_file = morpheus_runtime::models::user_model_paths(trusted_workspace, home)
+        .into_iter()
+        .any(|path| path.is_file());
     let routed = if explicit_route && !has_user_models_file {
         None
     } else {
@@ -5099,7 +5104,11 @@ fn render_builtin_preview(
     let sandbox_mode = crate::cli::effective_sandbox_mode();
     let sandbox_probe = morpheus_runtime::SandboxProbe::detect();
     let sandbox_text = if sandbox_mode.is_enabled() {
-        format!("{} ({})", sandbox_mode.as_str(), sandbox_probe.backend.as_str())
+        format!(
+            "{} ({})",
+            sandbox_mode.as_str(),
+            sandbox_probe.backend.as_str()
+        )
     } else {
         sandbox_mode.as_str().to_string()
     };
@@ -8258,9 +8267,20 @@ api_key_env = "MODELS_TOML_KEY"
         let mut unsloth_ctx = base_ctx.clone();
         unsloth_ctx.provider = "unsloth".into();
         unsloth_ctx.model = "unsloth/Qwen3.6-27B-GGUF".into();
-        let unsloth_spec = make_spec(Some("unsloth"), None, None, Some("unsloth/Qwen3.6-27B-GGUF"));
-        let cfg = resolve_builtin_provider_config(&profile, &unsloth_ctx, &unsloth_spec, None, Some(&home))
-            .unwrap();
+        let unsloth_spec = make_spec(
+            Some("unsloth"),
+            None,
+            None,
+            Some("unsloth/Qwen3.6-27B-GGUF"),
+        );
+        let cfg = resolve_builtin_provider_config(
+            &profile,
+            &unsloth_ctx,
+            &unsloth_spec,
+            None,
+            Some(&home),
+        )
+        .unwrap();
         assert_ne!(cfg.base_url, "https://profile-proxy.example/v1");
         assert_ne!(cfg.api_key_env, "PROFILE_PROXY_KEY");
 
@@ -8279,14 +8299,9 @@ api_key_env = "MODELS_TOML_KEY"
             Some("EXPLICIT_KEY"),
             None,
         );
-        let cfg_explicit = resolve_builtin_provider_config(
-            &profile,
-            &base_ctx,
-            &explicit_spec,
-            None,
-            Some(&home),
-        )
-        .unwrap();
+        let cfg_explicit =
+            resolve_builtin_provider_config(&profile, &base_ctx, &explicit_spec, None, Some(&home))
+                .unwrap();
         assert_eq!(cfg_explicit.base_url, "https://explicit.example/v1");
         assert_eq!(cfg_explicit.api_key_env, "EXPLICIT_KEY");
 
@@ -8308,8 +8323,14 @@ api_key_env = "MODELS_TOML_KEY"
         for bad in ["-BAD", "HAS SPACE", "A;B", ""] {
             let bad_spec = make_spec(None, None, Some(bad), None);
             assert!(
-                resolve_builtin_provider_config(&profile, &base_ctx, &bad_spec, None, Some(&empty_home))
-                    .is_err(),
+                resolve_builtin_provider_config(
+                    &profile,
+                    &base_ctx,
+                    &bad_spec,
+                    None,
+                    Some(&empty_home)
+                )
+                .is_err(),
                 "expected invalid --api-key-env {bad:?} to fail"
             );
         }

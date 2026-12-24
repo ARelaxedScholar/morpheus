@@ -740,8 +740,8 @@ impl ProviderConfig {
                     return Ok(value);
                 }
             }
-            let loaded =
-                store.get_or_insert_with(|| crate::secrets::SecretStore::load().unwrap_or_default());
+            let loaded = store
+                .get_or_insert_with(|| crate::secrets::SecretStore::load().unwrap_or_default());
             if let Some(value) = loaded.get(env) {
                 if !value.trim().is_empty() {
                     return Ok(value.to_string());
@@ -4098,9 +4098,12 @@ mod tests {
 
         // All local presets stay key_optional=true even on a remote/LAN base_url
         for local_preset in ["ollama", "lmstudio", "vllm", "llamacpp", "sglang", "mlx"] {
-            let lan = ProviderConfig::resolve(local_preset, Some("http://192.168.1.42:8000/v1"))
-                .unwrap();
-            assert!(lan.key_optional, "{local_preset} on LAN should be key_optional");
+            let lan =
+                ProviderConfig::resolve(local_preset, Some("http://192.168.1.42:8000/v1")).unwrap();
+            assert!(
+                lan.key_optional,
+                "{local_preset} on LAN should be key_optional"
+            );
         }
 
         let fireworks = ProviderConfig::resolve("fireworks", None).unwrap();
@@ -4254,11 +4257,7 @@ mod tests {
 
         fn spawn_capturing_server(
             responses: Vec<Vec<u8>>,
-        ) -> (
-            String,
-            Arc<Mutex<Vec<String>>>,
-            std::thread::JoinHandle<()>,
-        ) {
+        ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -4307,8 +4306,7 @@ mod tests {
             (format!("http://{addr}/v1"), bodies, handle)
         }
 
-        let json_ok_body =
-            r#"{"choices":[{"message":{"content":"non-stream-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#;
+        let json_ok_body = r#"{"choices":[{"message":{"content":"non-stream-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#;
         let json_ok = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             json_ok_body.len(),
@@ -4484,7 +4482,8 @@ mod tests {
         );
 
         // 2) HTTP 529 overloaded body
-        let body_529 = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+        let body_529 =
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
         let resp_529 = format!(
             "HTTP/1.1 529 Overloaded\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body_529.len(),
@@ -4507,8 +4506,8 @@ mod tests {
             "data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"You exceeded your current quota\"}}\n\n",
             "data: [DONE]\n\n"
         );
-        let err = parse_openai_stream(std::io::Cursor::new(sse.as_bytes()), &mut |_| {})
-            .unwrap_err();
+        let err =
+            parse_openai_stream(std::io::Cursor::new(sse.as_bytes()), &mut |_| {}).unwrap_err();
         assert_eq!(
             detect_failover_trigger(&err.to_string(), None),
             Some(FailoverReason::QuotaExceeded)
@@ -4576,7 +4575,9 @@ mod tests {
                 let _ = handle.join();
                 let msg = err.to_string();
                 assert!(
-                    !msg.contains(secret) && !msg.contains("custom-token-secret") && !msg.contains("custom"),
+                    !msg.contains(secret)
+                        && !msg.contains("custom-token-secret")
+                        && !msg.contains("custom"),
                     "complete() leaked api_key for {kind:?} {status_line}: {msg}"
                 );
                 assert!(
@@ -4593,7 +4594,9 @@ mod tests {
                 let _ = handle.join();
                 let msg = err.to_string();
                 assert!(
-                    !msg.contains(secret) && !msg.contains("custom-token-secret") && !msg.contains("custom"),
+                    !msg.contains(secret)
+                        && !msg.contains("custom-token-secret")
+                        && !msg.contains("custom"),
                     "complete_streaming() leaked api_key for {kind:?} {status_line}: {msg}"
                 );
                 assert!(
@@ -4603,8 +4606,7 @@ mod tests {
             }
 
             // 2) HTTP 200 JSON payload carrying an `"error"` object echoing the api_key.
-            let ok_err_body =
-                format!(r#"{{"error":{{"message":"auth failed for {secret}"}}}}"#);
+            let ok_err_body = format!(r#"{{"error":{{"message":"auth failed for {secret}"}}}}"#);
             let ok_err_http = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_err_body}",
                 ok_err_body.len()

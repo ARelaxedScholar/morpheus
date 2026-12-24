@@ -26,8 +26,8 @@ use super::clipboard::copy_to_clipboard;
 use super::layout::str_display_width;
 use super::markdown::Markdown;
 use super::{
-    acp_launch, new_req_id, truncate_single_line, wrapped_single_line_count, EntryKind, TuiPalette,
-    TuiState, SLASH_COMMANDS, SPINNER_FRAMES,
+    acp_launch, format_compact_chars, new_req_id, truncate_single_line, wrap_thought_tail,
+    wrapped_single_line_count, EntryKind, TuiPalette, TuiState, SLASH_COMMANDS, SPINNER_FRAMES,
 };
 use crate::theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -37,13 +37,12 @@ use morpheus_core::{
 };
 use morpheus_runtime::ask::{
     build_ask_prompt, build_fix_worker_prompt_with_sim, ensure_morpheus_git_checkout,
-    ensure_morpheus_source_checkout, format_keybindings_summary, parse_bug_proposal,
-    prepare_fix_worktree, read_morpheus_source_file, record_ask_fix_to_sim,
-    resolve_morpheus_source, run_ask_fix_worker, search_morpheus_source, AskFixWorkerConfig,
-    AskFixWorkerResult, AskPromptInput, AskRuntimeMeta, AskSessionSnapshot, AskSourceExcerpt,
-    AskTurnExcerpt, BugFixProposal, BuildInfo, MorpheusSource, MorpheusSourceKind, SelfKnowledge,
-    MAX_PROPOSAL_AREA_CHARS, MAX_PROPOSAL_REPRO_CHARS, MAX_PROPOSAL_SUMMARY_CHARS,
-    MAX_PROPOSAL_TITLE_CHARS,
+    ensure_morpheus_source_checkout, format_keybindings_summary, gather_ask_source_excerpts,
+    parse_bug_proposal, prepare_fix_worktree, record_ask_fix_to_sim, resolve_morpheus_source,
+    run_ask_fix_worker, AskFixWorkerConfig, AskFixWorkerResult, AskPromptInput, AskRuntimeMeta,
+    AskSessionSnapshot, AskTurnExcerpt, BugFixProposal, BuildInfo, MorpheusSource,
+    MorpheusSourceKind, SelfKnowledge, MAX_PROPOSAL_AREA_CHARS, MAX_PROPOSAL_REPRO_CHARS,
+    MAX_PROPOSAL_SUMMARY_CHARS, MAX_PROPOSAL_TITLE_CHARS,
 };
 use morpheus_runtime::builtin_loop::{
     run_builtin_loop, BuiltinEvent, BuiltinLoopRequest, EventSink,
@@ -54,8 +53,8 @@ use morpheus_runtime::profiles::{
     ProfileModelTier, ReceiptsCfg, RoleProfile,
 };
 use morpheus_runtime::providers::{provider_for, ProviderConfig};
-use morpheus_runtime::SandboxMode;
 use morpheus_runtime::tools::read_only_grant;
+use morpheus_runtime::SandboxMode;
 use morpheus_runtime::{
     adapter_for, cli_permission_args_for, is_acp_harness, read_only_native_tools,
     resolve_unenforced_axes, sha256_hex, supports_native_read_only, AcpCancelHandle, AcpEvent,
@@ -67,7 +66,6 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -76,10 +74,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const ASK_EPHEMERAL_TAB: &str = "ask-ephemeral";
-const MAX_TIER2_EXCERPTS: usize = 3;
-const MAX_TIER2_EXCERPT_BYTES: usize = 3_500;
 const MAX_ASK_TURNS_KEPT: usize = 32;
 const MAX_ASK_LIVE_TEXT_BYTES: usize = 128 * 1024;
+const MAX_ASK_LIVE_THOUGHT_BYTES: usize = 16 * 1024;
 const MAX_ASK_TURN_QUESTION_BYTES: usize = 8 * 1024;
 const MAX_ASK_TURN_ANSWER_BYTES: usize = 64 * 1024;
 const ASK_TRUNCATED_MARKER: &str = "\n... [truncated]";
@@ -500,6 +497,9 @@ pub(super) enum AskOverlayAction {
 
 enum AskWorkerMsg {
     Status(String),
+    ThoughtChunk(String),
+    ToolStart { name: String, detail: String },
+    ToolEnd { name: String, ok: bool },
     TextChunk(String),
     SourceResolved(MorpheusSource),
     Done { answer: String, note: String },
@@ -515,6 +515,11 @@ pub(super) struct AskOverlay {
     pub(super) in_flight_question: Option<String>,
     pub(super) live_text: String,
     live_text_truncated: bool,
+    pub(super) live_thought: String,
+    live_thought_chars: usize,
+    live_tool_calls: usize,
+    active_tool_calls: usize,
+    last_tool_label: Option<String>,
     pub(super) live_status: Option<String>,
     pub(super) busy_since: Option<Instant>,
     worker_rx: Option<Receiver<AskWorkerMsg>>,
@@ -558,6 +563,11 @@ impl AskOverlay {
             in_flight_question: None,
             live_text: String::new(),
             live_text_truncated: false,
+            live_thought: String::new(),
+            live_thought_chars: 0,
+            live_tool_calls: 0,
+            active_tool_calls: 0,
+            last_tool_label: None,
             live_status: None,
             busy_since: None,
             worker_rx: None,
@@ -640,6 +650,58 @@ impl AskOverlay {
         true
     }
 
+    fn append_live_thought(
+        live_thought: &mut String,
+        live_thought_chars: &mut usize,
+        chunk: &str,
+    ) -> bool {
+        if chunk.is_empty() {
+            return false;
+        }
+        *live_thought_chars = live_thought_chars.saturating_add(chunk.chars().count());
+        live_thought.push_str(chunk);
+        if live_thought.len() > MAX_ASK_LIVE_THOUGHT_BYTES {
+            let mut drop_to = live_thought.len() - MAX_ASK_LIVE_THOUGHT_BYTES;
+            while drop_to < live_thought.len() && !live_thought.is_char_boundary(drop_to) {
+                drop_to += 1;
+            }
+            live_thought.drain(0..drop_to);
+        }
+        true
+    }
+
+    fn reset_live_progress(&mut self) {
+        self.live_thought.clear();
+        self.live_thought_chars = 0;
+        self.live_tool_calls = 0;
+        self.active_tool_calls = 0;
+        self.last_tool_label = None;
+    }
+
+    fn format_thinking_status(&self) -> String {
+        let chars_badge = format_compact_chars(self.live_thought_chars);
+        if self.live_tool_calls > 0 {
+            let calls_word = if self.live_tool_calls == 1 {
+                "read"
+            } else {
+                "reads"
+            };
+            if let Some(last) = self.last_tool_label.as_deref() {
+                format!(
+                    "read-only · thinking ({} {calls_word} · {chars_badge}) · last: {last}",
+                    self.live_tool_calls
+                )
+            } else {
+                format!(
+                    "read-only · thinking ({} {calls_word} · {chars_badge})",
+                    self.live_tool_calls
+                )
+            }
+        } else {
+            format!("read-only · thinking ({chars_badge})")
+        }
+    }
+
     pub(super) fn is_busy(&self) -> bool {
         self.worker_rx.is_some() || self.source_fetch_rx.is_some()
     }
@@ -682,6 +744,7 @@ impl AskOverlay {
         self.in_flight_question = Some(trimmed.clone());
         self.live_text.clear();
         self.live_text_truncated = false;
+        self.reset_live_progress();
         self.live_status = Some("thinking (read-only)…".to_string());
         self.busy_since = Some(Instant::now());
         self.auto_scroll = true;
@@ -821,6 +884,7 @@ impl AskOverlay {
         self.worker_rx = None;
         self.source_fetch_rx = None;
         self.live_text_truncated = false;
+        self.reset_live_progress();
         self.live_status = None;
         self.busy_since = None;
     }
@@ -898,6 +962,50 @@ impl AskOverlay {
                         self.live_status = Some(status);
                         changed = true;
                     }
+                    Ok(AskWorkerMsg::ThoughtChunk(chunk)) => {
+                        if Self::append_live_thought(
+                            &mut self.live_thought,
+                            &mut self.live_thought_chars,
+                            &chunk,
+                        ) {
+                            if self.active_tool_calls == 0 {
+                                self.live_status = Some(self.format_thinking_status());
+                            }
+                            changed = true;
+                        }
+                    }
+                    Ok(AskWorkerMsg::ToolStart { name, detail }) => {
+                        self.live_tool_calls = self.live_tool_calls.saturating_add(1);
+                        self.active_tool_calls = self.active_tool_calls.saturating_add(1);
+                        let label = format_ask_tool_label(&name, &detail);
+                        self.last_tool_label = Some(label.clone());
+                        self.live_status = Some(format!(
+                            "read-only · step {} · {label}",
+                            self.live_tool_calls
+                        ));
+                        changed = true;
+                    }
+                    Ok(AskWorkerMsg::ToolEnd { name, ok }) => {
+                        self.active_tool_calls = self.active_tool_calls.saturating_sub(1);
+                        if self.active_tool_calls == 0 {
+                            let target = self.last_tool_label.as_deref().unwrap_or(name.as_str());
+                            let calls_word = if self.live_tool_calls == 1 {
+                                "read"
+                            } else {
+                                "reads"
+                            };
+                            let phase = if ok {
+                                "synthesizing after"
+                            } else {
+                                "continuing after"
+                            };
+                            self.live_status = Some(format!(
+                                "read-only · {phase} {} {calls_word} (last: {target})…",
+                                self.live_tool_calls
+                            ));
+                        }
+                        changed = true;
+                    }
                     Ok(AskWorkerMsg::TextChunk(chunk)) => {
                         if Self::append_live_chunk(
                             &mut self.live_text,
@@ -915,6 +1023,7 @@ impl AskOverlay {
                         let question = self.in_flight_question.take().unwrap_or_default();
                         self.live_text.clear();
                         self.live_text_truncated = false;
+                        self.reset_live_progress();
                         self.live_status = None;
                         self.busy_since = None;
                         self.apply_completed_reply(question, answer, Some(note), false);
@@ -926,6 +1035,7 @@ impl AskOverlay {
                         let question = self.in_flight_question.take().unwrap_or_default();
                         self.live_text.clear();
                         self.live_text_truncated = false;
+                        self.reset_live_progress();
                         self.live_status = None;
                         self.busy_since = None;
                         self.apply_completed_reply(
@@ -956,6 +1066,7 @@ impl AskOverlay {
                             });
                         }
                         self.live_text_truncated = false;
+                        self.reset_live_progress();
                         self.live_status = None;
                         self.busy_since = None;
                         done = true;
@@ -980,6 +1091,7 @@ impl AskOverlay {
                             );
                         }
                         self.live_text_truncated = false;
+                        self.reset_live_progress();
                         self.live_status = None;
                         self.busy_since = None;
                         done = true;
@@ -1590,6 +1702,7 @@ fn run_ask_worker_thread(
             morpheus_source = Some(resolved);
         }
     }
+    let self_knowledge = SelfKnowledge::embedded();
     let source_excerpts = if let Some(src) = morpheus_source.as_ref() {
         if src.kind == MorpheusSourceKind::Workspace
             || looks_morpheus_related(&question, &config.snapshot)
@@ -1597,7 +1710,7 @@ fn run_ask_worker_thread(
             let _ = tx.send(AskWorkerMsg::Status(
                 "searching local Morpheus source (read-only)…".into(),
             ));
-            gather_tier2_excerpts(src, &question, &cancel_flag)
+            gather_ask_source_excerpts(src, &question, !self_knowledge.is_empty(), &cancel_flag)
         } else {
             Vec::new()
         }
@@ -1612,7 +1725,7 @@ fn run_ask_worker_thread(
 
     let prompt = build_ask_prompt(&AskPromptInput {
         build_info,
-        self_knowledge: SelfKnowledge::embedded(),
+        self_knowledge,
         slash_commands_table: &config.slash_commands_table,
         keybindings_summary: &config.keybindings_summary,
         snapshot: &config.snapshot,
@@ -1873,15 +1986,19 @@ fn run_ask_worker_thread(
                 AcpEvent::Text(chunk) => {
                     let _ = stream_tx.send(AskWorkerMsg::TextChunk(chunk));
                 }
+                AcpEvent::Thought(chunk) => {
+                    let _ = stream_tx.send(AskWorkerMsg::ThoughtChunk(chunk));
+                }
                 AcpEvent::ToolStart { name, title } => {
-                    let _ = stream_tx
-                        .send(AskWorkerMsg::Status(format!("read-only · {name}: {title}")));
+                    let _ = stream_tx.send(AskWorkerMsg::ToolStart {
+                        name,
+                        detail: title,
+                    });
                 }
-                AcpEvent::ToolEnd { name, .. } => {
-                    let _ =
-                        stream_tx.send(AskWorkerMsg::Status(format!("read-only · {name} done")));
+                AcpEvent::ToolEnd { name, ok } => {
+                    let _ = stream_tx.send(AskWorkerMsg::ToolEnd { name, ok });
                 }
-                AcpEvent::Thought(_) | AcpEvent::Commands(_) | AcpEvent::Usage(_) => {}
+                AcpEvent::Commands(_) | AcpEvent::Usage(_) => {}
             },
             // Strictly read-only: explicitly reject every permission request.
             |request| {
@@ -1918,15 +2035,19 @@ fn run_ask_worker_thread(
                         AcpEvent::Text(chunk) => {
                             let _ = stream_tx_retry.send(AskWorkerMsg::TextChunk(chunk));
                         }
+                        AcpEvent::Thought(chunk) => {
+                            let _ = stream_tx_retry.send(AskWorkerMsg::ThoughtChunk(chunk));
+                        }
                         AcpEvent::ToolStart { name, title } => {
-                            let _ = stream_tx_retry
-                                .send(AskWorkerMsg::Status(format!("read-only · {name}: {title}")));
+                            let _ = stream_tx_retry.send(AskWorkerMsg::ToolStart {
+                                name,
+                                detail: title,
+                            });
                         }
-                        AcpEvent::ToolEnd { name, .. } => {
-                            let _ = stream_tx_retry
-                                .send(AskWorkerMsg::Status(format!("read-only · {name} done")));
+                        AcpEvent::ToolEnd { name, ok } => {
+                            let _ = stream_tx_retry.send(AskWorkerMsg::ToolEnd { name, ok });
                         }
-                        AcpEvent::Thought(_) | AcpEvent::Commands(_) | AcpEvent::Usage(_) => {}
+                        AcpEvent::Commands(_) | AcpEvent::Usage(_) => {}
                     },
                     |request| {
                         let label = request
@@ -2128,18 +2249,50 @@ impl EventSink for AskBuiltinSink {
             BuiltinEvent::AssistantDelta { text, .. } => {
                 let _ = self.tx.send(AskWorkerMsg::TextChunk(text.clone()));
             }
-            BuiltinEvent::ToolCall { tool, .. } => {
-                let _ = self
-                    .tx
-                    .send(AskWorkerMsg::Status(format!("read-only · {tool}…")));
+            BuiltinEvent::ThinkingDelta { text, .. } => {
+                let _ = self.tx.send(AskWorkerMsg::ThoughtChunk(text.clone()));
             }
-            BuiltinEvent::ToolResult { tool, .. } => {
-                let _ = self
-                    .tx
-                    .send(AskWorkerMsg::Status(format!("read-only · {tool} done")));
+            BuiltinEvent::ToolCall {
+                tool, arguments, ..
+            } => {
+                let detail = extract_builtin_tool_detail(arguments);
+                let _ = self.tx.send(AskWorkerMsg::ToolStart {
+                    name: tool.clone(),
+                    detail,
+                });
+            }
+            BuiltinEvent::ToolResult { tool, is_error, .. } => {
+                let _ = self.tx.send(AskWorkerMsg::ToolEnd {
+                    name: tool.clone(),
+                    ok: !is_error,
+                });
             }
             _ => {}
         }
+    }
+}
+
+fn extract_builtin_tool_detail(args: &serde_json::Value) -> String {
+    for key in ["path", "Path", "file_path", "pattern", "query"] {
+        if let Some(s) = args.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return truncate_single_line(trimmed, 72);
+            }
+        }
+    }
+    String::new()
+}
+
+fn format_ask_tool_label(name: &str, detail: &str) -> String {
+    let name_trim = name.trim();
+    let detail_trim = detail.trim();
+    if detail_trim.is_empty() || detail_trim.eq_ignore_ascii_case(name_trim) {
+        truncate_single_line(name_trim, 80)
+    } else if detail_trim.starts_with(name_trim) {
+        truncate_single_line(detail_trim, 80)
+    } else {
+        truncate_single_line(&format!("{name_trim} {detail_trim}"), 80)
     }
 }
 
@@ -2273,87 +2426,6 @@ fn looks_morpheus_related(question: &str, snapshot: &AskSessionSnapshot) -> bool
         .recent_diagnostics
         .iter()
         .any(|ev| ev.kind.eq_ignore_ascii_case("error") || ev.kind.eq_ignore_ascii_case("refusal"))
-}
-
-fn extract_source_search_terms(question: &str) -> Vec<String> {
-    const STOP: &[&str] = &[
-        "what", "when", "where", "which", "does", "dont", "doesn", "with", "from", "that", "this",
-        "have", "about", "there", "their", "would", "could", "should", "morpheus", "please",
-        "thanks", "help", "work", "works", "working", "issue", "problem",
-    ];
-    let mut terms = Vec::new();
-    let mut seen = HashSet::new();
-    for raw in
-        question.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')))
-    {
-        let tok = raw.trim_matches(|c: char| matches!(c, '.' | '-' | '/'));
-        if tok.len() < 4 || tok.len() > 48 {
-            continue;
-        }
-        let lower = tok.to_ascii_lowercase();
-        if STOP.contains(&lower.as_str()) {
-            continue;
-        }
-        if seen.insert(lower) {
-            terms.push(tok.to_string());
-            if terms.len() >= 3 {
-                break;
-            }
-        }
-    }
-    terms
-}
-
-fn gather_tier2_excerpts(
-    source: &MorpheusSource,
-    question: &str,
-    cancel_flag: &AtomicBool,
-) -> Vec<AskSourceExcerpt> {
-    let terms = extract_source_search_terms(question);
-    let mut candidate_paths: Vec<String> = Vec::new();
-    let mut seen = HashSet::new();
-
-    for term in terms {
-        if cancel_flag.load(Ordering::Relaxed) || candidate_paths.len() >= MAX_TIER2_EXCERPTS {
-            break;
-        }
-        if let Ok(hits) = search_morpheus_source(&source.root, &term, 8) {
-            // Prefer Rust source files under morpheus-core/src, morpheus-cli/src, and morpheus-runtime/src.
-            let mut prioritized = hits;
-            prioritized.sort_by_key(|h| {
-                if h.path.starts_with("morpheus-core/src/")
-                    || h.path.starts_with("morpheus-cli/src/")
-                    || h.path.starts_with("morpheus-runtime/src/")
-                {
-                    0u8
-                } else if h.path.ends_with(".rs") {
-                    1u8
-                } else {
-                    2u8
-                }
-            });
-            for hit in prioritized {
-                if seen.insert(hit.path.clone()) {
-                    candidate_paths.push(hit.path);
-                    if candidate_paths.len() >= MAX_TIER2_EXCERPTS {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut excerpts = Vec::new();
-    for path in candidate_paths {
-        if cancel_flag.load(Ordering::Relaxed) {
-            break;
-        }
-        if let Ok(content) = read_morpheus_source_file(&source.root, &path, MAX_TIER2_EXCERPT_BYTES)
-        {
-            excerpts.push(AskSourceExcerpt { path, content });
-        }
-    }
-    excerpts
 }
 
 fn draft_sanitized_proposal_from_turn(turn: &AskTurn) -> BugFixProposal {
@@ -2683,6 +2755,21 @@ fn draw_ask_transcript(
                 Span::styled(format!("  {spin} "), Style::default().fg(p.accent)),
                 Span::styled(status.to_string(), Style::default().fg(p.text_dim)),
             ]));
+            if overlay.live_text.is_empty() && !overlay.live_thought.trim().is_empty() {
+                let thought_w = (width as usize).saturating_sub(6).max(16);
+                let tail = wrap_thought_tail(&overlay.live_thought, thought_w, 3);
+                let last_idx = tail.len().saturating_sub(1);
+                for (idx, line_text) in tail.into_iter().enumerate() {
+                    let fg = if idx == last_idx { p.text_dim } else { p.muted };
+                    lines.push(Line::from(vec![
+                        Span::styled("  ▎ ", Style::default().fg(p.accent_alt)),
+                        Span::styled(
+                            line_text,
+                            Style::default().fg(fg).add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                }
+            }
             if !overlay.live_text.is_empty() {
                 md.render(&mut lines, &overlay.live_text);
             }
@@ -3704,7 +3791,10 @@ mod tests {
     fn looks_morpheus_related_matches_core_concepts_like_fuel_and_marks() {
         let snap = AskSessionSnapshot::default();
         assert!(looks_morpheus_related("what's fuel?", &snap));
-        assert!(looks_morpheus_related("how do marks and grants work?", &snap));
+        assert!(looks_morpheus_related(
+            "how do marks and grants work?",
+            &snap
+        ));
     }
 
     #[cfg(unix)]
@@ -3863,5 +3953,71 @@ for raw in sys.stdin:
         assert_eq!(perm_reply["result"]["outcome"]["optionId"], "deny");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_overlay_renders_tool_steps_and_streaming_thought_without_stale_done_status() {
+        let mut overlay = AskOverlay::open(sample_config());
+        let (tx, rx) = mpsc::channel::<AskWorkerMsg>();
+        overlay.worker_rx = Some(rx);
+        overlay.in_flight_question = Some("what does the fuel system do?".into());
+
+        tx.send(AskWorkerMsg::ToolStart {
+            name: "read_file".into(),
+            detail: "morpheus-core/src/sight.rs:L180".into(),
+        })
+        .unwrap();
+        assert!(overlay.poll());
+        assert_eq!(
+            overlay.live_status.as_deref(),
+            Some("read-only · step 1 · read_file morpheus-core/src/sight.rs:L180")
+        );
+
+        tx.send(AskWorkerMsg::ToolEnd {
+            name: "read_file".into(),
+            ok: true,
+        })
+        .unwrap();
+        assert!(overlay.poll());
+        let post_tool = overlay.live_status.clone().unwrap_or_default();
+        assert!(!post_tool.contains("read_file done"), "{post_tool}");
+        assert!(post_tool.contains("1 read"), "{post_tool}");
+        assert!(post_tool.contains("sight.rs"), "{post_tool}");
+
+        tx.send(AskWorkerMsg::ThoughtChunk(
+            "Checking SightPolicy remaining_fuel decrement and BudgetExhausted refusal.".into(),
+        ))
+        .unwrap();
+        assert!(overlay.poll());
+
+        let p = TuiPalette::morpheus();
+        let mut terminal = Terminal::new(TestBackend::new(110, 28)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                draw_ask_overlay(f, area, &mut overlay, None, 0, &p);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("Checking SightPolicy remaining_fuel"),
+            "thought preview missing:\n{screen}"
+        );
+        assert!(
+            screen.contains("sight.rs"),
+            "last tool path missing:\n{screen}"
+        );
+        assert!(
+            !screen.contains("read_file done"),
+            "stale read_file done status remained:\n{screen}"
+        );
     }
 }

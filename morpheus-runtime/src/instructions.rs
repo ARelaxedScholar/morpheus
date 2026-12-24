@@ -18,7 +18,9 @@
 //!   non-matching `glob` rules stay discoverable instead of disappearing.
 
 use crate::hash::sha256_hex;
-use crate::skills::{parse_inline_list, parse_yaml_list_block, split_frontmatter, unquote, workspace_ancestors};
+use crate::skills::{
+    parse_inline_list, parse_yaml_list_block, split_frontmatter, unquote, workspace_ancestors,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -91,11 +93,9 @@ impl ProjectInstruction {
             RuleTrigger::ModelDecision => false,
             RuleTrigger::Glob => {
                 !self.globs.is_empty()
-                    && active_paths.iter().any(|path| {
-                        self.globs
-                            .iter()
-                            .any(|pattern| glob_matches(pattern, path))
-                    })
+                    && active_paths
+                        .iter()
+                        .any(|path| self.globs.iter().any(|pattern| glob_matches(pattern, path)))
             }
         }
     }
@@ -356,9 +356,13 @@ fn collect_md_dir(
             (Some(ws), Some(anc)) => format_workspace_rel(ws, anc, &rel),
             _ => rel,
         };
-        if let Some(rule) =
-            load_rule_file(canon_file, display_rel, spec.source, spec.is_global, seen_hashes)
-        {
+        if let Some(rule) = load_rule_file(
+            canon_file,
+            display_rel,
+            spec.source,
+            spec.is_global,
+            seen_hashes,
+        ) {
             out.push(rule);
         }
     }
@@ -595,10 +599,7 @@ pub fn render_all_instructions_block(
 
 /// Render all active rules for `workspace` using process `HOME` and
 /// [`crate::trust::is_workspace_trusted`].
-pub fn render_instructions_for(
-    workspace: Option<&Path>,
-    active_paths: &[&str],
-) -> Option<String> {
+pub fn render_instructions_for(workspace: Option<&Path>, active_paths: &[&str]) -> Option<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let trusted = workspace.is_some_and(crate::trust::is_workspace_trusted);
     render_all_instructions_block(workspace, home.as_deref(), trusted, active_paths)
@@ -633,8 +634,7 @@ fn glob_match_slice(pat: &[char], text: &[char]) -> bool {
                     }
                     let mut scan = ti;
                     while scan < text.len() {
-                        if text[scan] == '/'
-                            && glob_match_slice(&pat[next_pi..], &text[scan + 1..])
+                        if text[scan] == '/' && glob_match_slice(&pat[next_pi..], &text[scan + 1..])
                         {
                             return true;
                         }
@@ -804,13 +804,9 @@ mod tests {
         assert!(!no_match.contains("Use Result over unwrap."));
 
         // With matching Rust path, rust.md is inlined while release.md remains a pointer.
-        let matched = render_all_instructions_block(
-            Some(&dir),
-            None,
-            true,
-            &["morpheus-runtime/src/lib.rs"],
-        )
-        .unwrap();
+        let matched =
+            render_all_instructions_block(Some(&dir), None, true, &["morpheus-runtime/src/lib.rs"])
+                .unwrap();
         assert!(matched.contains("Use Result over unwrap."));
         assert!(matched.contains("[rule pointer] .agents/rules/release.md — Release checklist"));
 

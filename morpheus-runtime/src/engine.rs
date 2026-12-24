@@ -273,10 +273,7 @@ impl MorpheusEngine {
     pub fn reload_skills(&self) -> SkillRegistry {
         let fp = SkillRegistry::fingerprint(Some(&self.workspace));
         let registry = SkillRegistry::discover_for(Some(&self.workspace));
-        let mut guard = self
-            .skills_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.skills_cache.write().unwrap_or_else(|e| e.into_inner());
         *guard = Some((fp, registry.clone()));
         registry
     }

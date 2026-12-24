@@ -2126,7 +2126,8 @@ pub fn run_builtin_loop(
             // PostInvocation force_continue (strictly bounded by remaining_fuel).
             if let Some(reason) = post_invocation_force_continue {
                 if state.remaining_fuel > 0 {
-                    Arc::make_mut(&mut state.messages).push(Message::assistant_text(assistant_stub));
+                    Arc::make_mut(&mut state.messages)
+                        .push(Message::assistant_text(assistant_stub));
                     Arc::make_mut(&mut state.messages).push(Message::user_text(reason));
                     consecutive_truncations = 0;
                     continue;
@@ -2156,7 +2157,8 @@ pub fn run_builtin_loop(
                     let nudge = stop_out.reason.unwrap_or_else(|| {
                         "A Stop hook requested continuation; address the remaining requirement before finishing.".into()
                     });
-                    Arc::make_mut(&mut state.messages).push(Message::assistant_text(assistant_stub));
+                    Arc::make_mut(&mut state.messages)
+                        .push(Message::assistant_text(assistant_stub));
                     Arc::make_mut(&mut state.messages).push(Message::user_text(nudge));
                     consecutive_truncations = 0;
                     continue;
@@ -2176,7 +2178,8 @@ pub fn run_builtin_loop(
                             state.remaining_fuel
                         ),
                     );
-                    Arc::make_mut(&mut state.messages).push(Message::assistant_text(assistant_stub));
+                    Arc::make_mut(&mut state.messages)
+                        .push(Message::assistant_text(assistant_stub));
                     Arc::make_mut(&mut state.messages).push(Message::user_text(format!(
                         "[GOAL GATE: verification incomplete for objective {:?}] You attempted to finish without recorded tool/Mark verification evidence or an explicit `<goal_complete>` evidence checklist. Run concrete verification checks (or include a `<goal_complete>...</goal_complete>` evidence checklist summarizing verified checks) before stopping. ({} turns of fuel remaining.)",
                         goal, state.remaining_fuel
@@ -2869,20 +2872,18 @@ fn split_shell_commands(cmd: &str) -> Vec<ShellSegment> {
     let mut in_word = false;
     let mut skip_next_redir_target = false;
 
-    let flush_word = |words: &mut Vec<String>,
-                      cur: &mut String,
-                      in_word: &mut bool,
-                      skip_next: &mut bool| {
-        if *in_word {
-            if *skip_next {
-                *skip_next = false;
-            } else {
-                words.push(std::mem::take(cur));
+    let flush_word =
+        |words: &mut Vec<String>, cur: &mut String, in_word: &mut bool, skip_next: &mut bool| {
+            if *in_word {
+                if *skip_next {
+                    *skip_next = false;
+                } else {
+                    words.push(std::mem::take(cur));
+                }
+                cur.clear();
+                *in_word = false;
             }
-            cur.clear();
-            *in_word = false;
-        }
-    };
+        };
 
     let flush_segment = |segments: &mut Vec<ShellSegment>,
                          words: &mut Vec<String>,
@@ -2956,7 +2957,12 @@ fn split_shell_commands(cmd: &str) -> Vec<ShellSegment> {
                 }
             }
             ' ' | '\t' | '\r' => {
-                flush_word(&mut words, &mut cur, &mut in_word, &mut skip_next_redir_target);
+                flush_word(
+                    &mut words,
+                    &mut cur,
+                    &mut in_word,
+                    &mut skip_next_redir_target,
+                );
                 i += 1;
             }
             '\n' | ';' | '(' | ')' | '{' | '}' => {
@@ -3023,7 +3029,12 @@ fn split_shell_commands(cmd: &str) -> Vec<ShellSegment> {
                     cur.clear();
                     in_word = false;
                 } else {
-                    flush_word(&mut words, &mut cur, &mut in_word, &mut skip_next_redir_target);
+                    flush_word(
+                        &mut words,
+                        &mut cur,
+                        &mut in_word,
+                        &mut skip_next_redir_target,
+                    );
                 }
                 i += 1;
                 if i < chars.len() && matches!(chars[i], '>' | '<' | '&') {
@@ -3279,13 +3290,9 @@ fn is_simple_command_verification(words: &[String], depth: usize) -> bool {
             ) || (rest
                 .first()
                 .is_some_and(|s| s.eq_ignore_ascii_case("build"))
-                && rest
-                    .get(1)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("test")))
+                && rest.get(1).is_some_and(|s| s.eq_ignore_ascii_case("test")))
         }
-        "swift" | "dotnet" => rest
-            .first()
-            .is_some_and(|s| s.eq_ignore_ascii_case("test")),
+        "swift" | "dotnet" => rest.first().is_some_and(|s| s.eq_ignore_ascii_case("test")),
         "python" | "python3" => {
             let mut i = 0usize;
             while i < rest.len() {
@@ -5936,7 +5943,11 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
 
         assert_eq!(result.status, "ok");
         assert!(!result.is_error);
-        assert!(result.output.contains("child-ok"), "output: {}", result.output);
+        assert!(
+            result.output.contains("child-ok"),
+            "output: {}",
+            result.output
+        );
         let raw_req = captured.lock().unwrap().to_ascii_lowercase();
         assert!(
             raw_req.contains("authorization: bearer sk-inproc-local-test-123"),
@@ -6317,9 +6328,8 @@ api_key_env = "OPENAI_API_KEY"
             is_error: true,
             images: Vec::new(),
         };
-        let bash_call = |command: &str| {
-            ToolCall::new("t1", "bash", serde_json::json!({ "command": command }))
-        };
+        let bash_call =
+            |command: &str| ToolCall::new("t1", "bash", serde_json::json!({ "command": command }));
 
         // Fake / quoted / commented / masked verification attempts MUST be rejected.
         for fake in [
