@@ -6601,8 +6601,41 @@ print(json.dumps({"output": inp.get("output", "").upper()}))
         let server = std::thread::spawn(move || {
             for req_idx in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 8192];
-                let _ = stream.read(&mut buf);
+                // Drain full HTTP headers + Content-Length body so closing the
+                // socket never emits a Linux TCP RST while POST body bytes are unread.
+                let mut req_bytes = Vec::with_capacity(8192);
+                let mut buf = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_bytes.extend_from_slice(&buf[..n]);
+                            if expected_total.is_none() {
+                                if let Some(hdr_end) =
+                                    req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let body_start = hdr_end + 4;
+                                    let hdr_str = String::from_utf8_lossy(&req_bytes[..hdr_end]);
+                                    let cl = hdr_str
+                                        .lines()
+                                        .find_map(|line| {
+                                            let (k, v) = line.split_once(':')?;
+                                            k.trim()
+                                                .eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                    expected_total = Some(body_start + cl);
+                                }
+                            }
+                            if expected_total.is_some_and(|tot| req_bytes.len() >= tot) {
+                                break;
+                            }
+                        }
+                    }
+                }
                 let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                 let _ = stream.write_all(headers.as_bytes());
                 let _ = stream.flush();
@@ -8944,12 +8977,17 @@ api_key_env = "OPENAI_API_KEY"
 
     #[test]
     fn magic_low_effort_smol_lower_tier_refuses_freehand_below_tier_crossover() {
+        let _guard = crate::test_support::env_lock();
         let dir = std::env::temp_dir().join(format!(
             "morpheus-magic-crossover-{}-{}",
             std::process::id(),
             crate::now_unix_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        let xdg = dir.join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
         std::fs::create_dir_all(dir.join(".morpheus")).unwrap();
         crate::trust::trust_workspace(&dir).unwrap();
         std::fs::write(
@@ -8989,6 +9027,10 @@ provider = "anthropic"
             Some(morpheus_core::RefusalReason::BelowTierCrossover)
         );
 
+        match prev_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

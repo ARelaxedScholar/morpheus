@@ -1,6 +1,22 @@
 # Performance baseline
 
-## Binary size, CLI boot, PTY metrics, and TCB measurements on 2026-12-27
+## Binary size, CLI boot, PTY metrics, and TCB measurements on 2026-12-27 (`0.2.0-beta.7`)
+
+Measured on the Linux x86-64 release build (`target/release/morpheus`, `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`, version `0.2.0-beta.7`; interactive PTY metrics report the 3-run median):
+
+| Metric | Measured | Notes |
+|---|---:|---|
+| Stripped release binary (`target/release/morpheus`) | **22.5 MiB** (23,628,752 bytes) | `strip = "symbols"` release artifact |
+| Gzipped release tarball (`morpheus-<target>.tar.gz`) | **9.5 MiB** (9,944,434 bytes) | `tar -czf` of the stripped binary |
+| CLI boot (`morpheus --version`, 50 runs after 5 warmups) | **1.7 ms** median | min 1.4 ms, p95 2.3 ms |
+| First interactive TUI frame (`perf_release`, 3-run median) | **7 ms** | runs `[11, 7, 7]` ms, budget `< 1,500 ms` |
+| Idle RSS (`perf_release`, 3-run median, `0` idle child processes) | **11.4 MiB** (11,632 KiB) | runs `[10952, 11632, 11744]` KiB, budget `< 150 MiB` |
+| Mid-thread `/swap` to sealed handoff (`perf_release`, 3-run median) | **2 ms** | runs `[2, 2, 1]` ms, SHA-256 handoff packet |
+| Search 10,001 sessions (`perf_release`, 3-run median) | **33 ms** | runs `[33, 31, 36]` ms, budget `< 500 ms` |
+| Verified policy core (`morpheus-core/src/*.rs`) | **3,493 LOC** | Verus + Edelweiss checked (0 `assume`, 0 `admit`, 0 `unsafe`) |
+| Unverified imperative shell (`morpheus-runtime/src` + `morpheus-cli/src`) | **222,381 LOC** (~222k LOC) | 123,503 LOC runtime + 98,878 LOC CLI (outside formal proof) |
+
+## Binary size, CLI boot, PTY metrics, and TCB measurements on 2026-12-27 (`0.2.0-beta.6`)
 
 Measured on the Linux x86-64 release build (`target/release/morpheus`, `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`, version `0.2.0-beta.6`; interactive PTY metrics report the 3-run median):
 

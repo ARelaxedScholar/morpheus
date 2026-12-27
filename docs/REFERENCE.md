@@ -38,18 +38,18 @@ For the quick overview and install guide, see [README.md](../README.md).
 
 ## Why Morpheus vs. Electron ADEs or Single-Vendor CLIs
 
-Desktop Agent Development Environments (like Orca or Conductor) are built around an Electron GUI with embedded browser tabs. Morpheus is built for engineers who live in the terminal and refuse Electron overhead:
+Desktop Agent Development Environments and daemon-backed dashboards (such as `t3code`, `Orca`, or `Paseo`) are built around Electron GUIs, browser tabs, and persistent Node/TypeScript servers. Morpheus is built for engineers who live in the terminal and refuse Electron and daemon overhead:
 
-| Capability | Morpheus | Electron ADEs (e.g. Orca) | Single-vendor CLI (Claude Code, Codex, etc.) |
+| Capability | Morpheus | Electron / Daemon ADEs (`t3code`, `Orca`, `Paseo`) | Single-vendor CLI (Claude Code, Codex, etc.) |
 |---|---|---|---|
-| **Runtime & footprint** | Single Rust binary (17.0 MiB stripped), ~8.3 MiB idle RSS, 0 daemons | Electron + Node/Chromium desktop app | Node/Python/Go per vendor |
-| **SSH / `tmux` / Neovim `:terminal`** | Native (OSC 52, `Ctrl+Z`/`fg`, inline `!<cmd>`) | Desktop GUI required (remote via companion/SSH bridge) | Native, one vendor at a time |
-| **Mid-conversation harness swap** | `Ctrl+P` / `/swap` (13 ms sealed handoff) | Separate agent pods per worktree | Locked to one vendor |
-| **Absorbs foreign sessions, MCP & skills** | Unified `/resume`, `/mcp`, `/skills`, `/rules` | Per-pod CLI configs | Own ecosystem only |
-| **Git undo without touching `HEAD`/stash** | Per-turn `refs/morpheus/checkpoints/*` + `/undo` | Worktree/branch isolation | Varies / manual |
+| **Runtime & footprint** | Single Rust binary (22.5 MiB stripped), ~11.4 MiB idle RSS, 0 daemons | Electron + Node/TypeScript server + Chromium/React | Node/Python/Go/Rust per vendor |
+| **SSH / `tmux` / Neovim `:terminal`** | Native (OSC 52, `Ctrl+Z`/`fg`, inline `!<cmd>`) | Desktop/web GUI or persistent local server required | Native, one vendor at a time |
+| **Mid-conversation harness swap** | `Ctrl+P` / `/swap` (~2 ms sealed SHA-256 handoff) + inline 429 banner | Separate agent pods/worktrees or manual thread switch | Locked to one vendor |
+| **Absorbs foreign sessions, MCP & skills** | Unified `/resume`, lazy `/mcp` (`>12` tools), `/skills`, `/rules` | Per-pod CLI configs (eager MCP schema load) | Own ecosystem only |
+| **Git undo without touching `HEAD`/stash** | Per-turn `refs/morpheus/checkpoints/*` + `/undo` + `/worktree` | Worktree/branch isolation | Varies / manual |
 | **Context compaction** | Zero-LLM deterministic blackhole compaction (`sha256:` handles) | Vendor-dependent | LLM prose summarization |
-| **Scriptable UNIX primitive** | Every core command supports `--json` headlessly | GUI-first | Varies |
-| **Formal policy kernel** | Verus-verified `morpheus-core` (1,615 LOC; ~148k LOC runtime/CLI unverified) | None | None |
+| **Scriptable UNIX primitive** | Every core command supports `--json` headlessly + standalone Rust loop | GUI/daemon-first (requires external CLIs installed) | Varies |
+| **Formal policy kernel** | Verus + Edelweiss `morpheus-core` (3,493 LOC; ~222k LOC runtime/CLI unverified) | None | None |
 
 **No downside with `/naked`:** if Morpheus's default context shaping or policy layer ever gets in the way, run `/naked on` to attach straight to native harness sessions and pass full verbatim history on hotswaps.
 
@@ -57,7 +57,7 @@ Desktop Agent Development Environments (like Orca or Conductor) are built around
 
 ## Supported Harnesses
 
-Morpheus auto-discovers models from your local configs (`reasonix`, `pi`, `opencode`, `claude`, `codex`, `agy`, plus BYOK and local presets) and reports honestly how each harness executes:
+Morpheus auto-discovers models from your local configs (`reasonix`, `omp`, `pi`, `opencode`, `claude`, `codex`, `agy`, plus BYOK and local presets) and reports honestly how each harness executes:
 
 | Harness | Mode | Live Streaming | Multi-turn | Thinking Effort |
 |---|---|---|---|---|
@@ -67,6 +67,7 @@ Morpheus auto-discovers models from your local configs (`reasonix`, `pi`, `openc
 | `claude` (Claude Code) | `cli` | Yes (stream-json) | Yes (`--resume`) | Yes (`--effort`) |
 | `codex` | `cli` | Yes (`exec --json`) | Yes (`exec resume`) | Yes (`model_reasoning_effort`) |
 | `opencode` | `cli` | Yes (`--format json`) | Yes (`--session`) | Yes (`provider/model#effort`) |
+| `omp` (`oh-my-pi`) | `cli` | Yes (`--mode json`) | Yes (`--session-id`) | Yes (`--thinking`) |
 | `pi` | `cli` | Yes (`--mode json`) | Yes (`--session-id`) | Yes (`--thinking`) |
 
 ### 1-Keystroke 429 Auto-Failover & Native CLI Image Attachments

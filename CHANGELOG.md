@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0-beta.7 (2026-12-27)
+
+### Fixed
+
+- **Eliminate false-positive failover banners on clean assistant replies.**
+  Gated TUI `maybe_emit_failure_hint` on failed turn footers (`footer_failed`) so normal `ok · ...` assistant prose or code discussing HTTP 429, 5-hour/weekly quotas, or error constants never triggers the failover banner or `auto_failover`. Preserved exit-0 structured JSONL CLI errors (`is_error: true`, `error` / `turn.failed` / `api_error`, or non-`"success"` result envelopes) via `NativeCliResult::has_turn_error()` (`error · ...` footer), ignored non-fatal `stderr` noise on clean exit-0 turns, promoted `agy acp` `⚠ Individual quota reached` / network warning banners into real ACP turn errors, and replaced an `O(depth * |line|)` CommonMark thematic-break rescan in `detect_magic_thinking_effort` with a single `O(|line|)` right-to-left suffix-range pass.
+
 ## 0.2.0-beta.6 (2026-12-27)
 
 ### Fixed

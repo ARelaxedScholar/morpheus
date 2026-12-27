@@ -4,7 +4,7 @@
 # back to `cargo install --locked --git` or `nix profile install`.
 #
 # Optional environment variables:
-#   MORPHEUS_VERSION      Pin a specific release tag (e.g. v0.2.0-beta.6)
+#   MORPHEUS_VERSION      Pin a specific release tag (e.g. v0.2.0-beta.7)
 #   MORPHEUS_CHANNEL      Set to "stable" to skip pre-releases
 #   MORPHEUS_INSTALL_DIR  Destination directory (default: $HOME/.local/bin)
 set -eu

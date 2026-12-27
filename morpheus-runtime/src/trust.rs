@@ -224,16 +224,10 @@ pub fn trust_workspace_for_test(workspace: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
-
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
 
     #[test]
     fn trust_file_round_trips_and_untrusts() {
-        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_support::env_lock();
         let root = crate::test_support::temp_dir("trust-roundtrip");
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -264,7 +258,7 @@ mod tests {
 
     #[test]
     fn trust_workspace_rejects_broad_parent_roots_fail_closed() {
-        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_support::env_lock();
         let root = crate::test_support::temp_dir("trust-reject-roots");
         let xdg = root.join("xdg");
         let untrusted_sub = root.join("fresh-untrusted-repo");
@@ -344,7 +338,7 @@ mod tests {
     fn trust_workspace_rejects_symlink_pointing_to_forbidden_root() {
         use std::os::unix::fs::symlink;
 
-        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_support::env_lock();
         let root = crate::test_support::temp_dir("trust-symlink-root");
         let link_to_tmp = root.join("sneaky-tmp-link");
         symlink(Path::new("/tmp"), &link_to_tmp).unwrap();
